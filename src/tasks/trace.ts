@@ -9,7 +9,7 @@ import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { createHash } from 'node:crypto';
 import { randomId, fail } from '../core/security.js';
-import { historyData, historyRefBytes, logContent, modelSnapshot, runSnapshot, storedRunSnapshot, unreadable } from '../storage/payloads.js';
+import { historyData, historyRefBytes, logContent, modelSnapshot, resolvedTaskCandidate, runSnapshot, storedRunSnapshot, unreadable } from '../storage/payloads.js';
 
 const botVersion=(()=>{try{return process.env.BOT_VERSION||execFileSync('git',['rev-parse','HEAD'],{cwd:fileURLToPath(new URL('../../',import.meta.url)),encoding:'utf8',stdio:['ignore','pipe','ignore']}).trim();}catch{return 'unknown';}})();
 const now=()=>new Date().toISOString();
@@ -173,7 +173,10 @@ export function traceSource(store:Store,taskId:string,source:string,access?:Memo
     try{return capturedSource(JSON.parse(historyData(store,row)));}catch(error){return unreadable(error);}}}
   // A role run snapshot of this task's project: what a run was configured with, by its content hash.
   const role=/^role_snapshots:([a-f0-9]{64})$/.exec(source);if(role&&store.hasTable('role_snapshots')){const row=store.get('SELECT s.snapshot FROM role_snapshots s JOIN tasks t ON t.repository_id=s.repository_id WHERE t.id=? AND s.id=?',taskId,role[1]!);if(row)return safe(JSON.parse(row.snapshot));}
-  const run=/^task_runs:([^:]+):(context|config)$/.exec(source);if(run){permitRun(run[1]);const row=store.get(`SELECT ${run[2]}_snapshot AS snapshot FROM task_runs WHERE id=? AND task_id=?`,run[1]!,taskId);if(row){let snapshot:string;try{snapshot=runSnapshot(store,row.snapshot);}catch(error){return unreadable(error);}return safe(JSON.parse(snapshot));}}
+  const run=/^task_runs:([^:]+):(context|config)$/.exec(source);if(run){permitRun(run[1]);const row=store.get(`SELECT ${run[2]}_snapshot AS snapshot FROM task_runs WHERE id=? AND task_id=?`,run[1]!,taskId);if(row){let snapshot:string;try{snapshot=runSnapshot(store,row.snapshot);}catch(error){return unreadable(error);}
+    // The context keeps the candidate as stored, file lists as blob references (#1403); a reader gets them back whole.
+    const value=JSON.parse(snapshot);if(run[2]==='context'&&value?.data?.input_candidate)try{value.data.input_candidate=resolvedTaskCandidate(store,value.data.input_candidate);}catch(error){return unreadable(error);}
+    return safe(value);}}
   const entity=/^(task_tools|task_logs|github_effects):/.test(source);if(entity){const row=store.get('SELECT id,data,run_id,type FROM task_history WHERE task_id=? AND source_ref=? ORDER BY id DESC LIMIT 1',taskId,source);if(row){permitRun(row.run_id);
     let data:string;try{data=historyData(store,row);}catch(error){return {...unreadable(error),source_event_id:'task_history:'+row.id};}
     return {...capturedSource(JSON.parse(data)),source_event_id:'task_history:'+row.id};}

@@ -11,6 +11,7 @@ import { listTaskDirectories, removeTaskDirectories } from '../../../../runner/t
 import { Workspace } from '../../../../dist/agent/workspace.js';
 import { Redactor } from '../../../../dist/agent/common.js';
 import { planWorktree } from '../../../../dist/projects/worktrees.js';
+import { storedTaskCandidate } from '../../../../dist/storage/payloads.js';
 
 const id = () => randomBytes(24).toString('hex'), hour = 3600_000, day = 24 * hour, iso = time => new Date(time).toISOString();
 
@@ -313,6 +314,22 @@ test('#1268 pending retry/recovery/integration and undecided role_candidate keep
   await f.sweep();
   assert.deepEqual(f.left(), sorted(ownWs, recoveryWs, integrationWs, devCandWs));
   assert.deepEqual(f.released(roleCandWs).map(row => row.release_reason), ['superseded_attempt']);
+});
+
+// #1403: an undecided candidate keeps its code file lists as blobs; the source workspace it names stays in the row, so the
+// workspace is still kept until acceptance decides the candidate.
+test('#1403 an undecided candidate whose file lists are blobs still keeps its source workspace', async t => {
+  const f = fixture(t), oldAge = 3 * hour;
+  const ownWs = f.directory(oldAge), sourceWs = f.directory(oldAge);
+  const waiting = f.task('retry_wait', { age: oldAge, kind: 'development.issue', workspace: ownWs });
+  useWorkspace(f.store, { id: waiting.id, repository_id: '101', kind: 'development.issue', object_number: 1, workspace_id: sourceWs }, 'task', Date.now() - oldAge);
+  const files = Array.from({ length: 80 }, (_, i) => ({ path: `src/module-${i}/file-${i}.ts`, sha: 'a'.repeat(40) }));
+  const candidate = storedTaskCandidate(f.store, { id: 'cand-big', revision: 1, evidence: [], artifacts: [{ kind: 'code', reference: 'task:x:candidate', version: 'b'.repeat(40),
+    content: { files, snapshot_files: files, local_sha: 'c'.repeat(40), source_workspace_id: sourceWs } }] }, '101');
+  assert.ok(candidate.artifacts[0].content.files.$blob, 'the file lists are blobs');
+  f.store.run('UPDATE task_records SET candidate=? WHERE task_id=?', JSON.stringify(candidate), waiting.id);
+  await f.sweep();
+  assert.deepEqual(f.left(), sorted(ownWs, sourceWs));
 });
 
 // #1398: a task's role checkouts are read once through indexes, then only from the rows added since. What stays is what

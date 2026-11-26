@@ -583,6 +583,17 @@ test('legacy actions.failures tasks settle cleanly as legacy_work_retired while 
   for (const name of ['submit_report', 'read_job_log', 'run_command']) assert.ok(config.tools.some(tool => tool.function.name === name), name);
   assert.equal(JSON.parse(task.result).summary, 'One external, one code failure.');
   assert.equal(h.store.get('SELECT count(*) n FROM github_effects').n, 0);
+  // 3) The run.json written at dispatch is kept when the stored context files are a blob reference (#1403), instead of
+  // being replaced by the shorter run summary in actions_failure.
+  const runJson = JSON.stringify({ ...actionsFailure, log_tail: 'line\n'.repeat(1024) }, null, 2);
+  const storedInput = { ...unifiedInput, actions_failure: { attempt: 1, head_sha: head }, context_files: h.store.trajectories.putBlob({ 'run.json': runJson }, '101') };
+  h.store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,unique_key,input,head_sha,claim_token,created_at) VALUES('stored','101','task.request','running','analysis','101:actions.failures:800:2',?,?,'claim',?)", JSON.stringify(storedInput), head, new Date().toISOString());
+  setGrant(h.store, h.store.get("SELECT * FROM tasks WHERE id='stored'"), [], 'fixture', null);
+  h.store.run("INSERT INTO task_claims VALUES('stored','101','claim',?)", new Date().toISOString());
+  delete context['run.json'];
+  await engine.run('stored', 'claim');
+  assert.equal(h.store.get("SELECT status FROM tasks WHERE id='stored'").status, 'completed', JSON.stringify(h.store.all("SELECT content FROM task_logs WHERE task_id='stored'")));
+  assert.equal(context['run.json'], runJson);
 });
 
 test('a later call for the same Issue appends to the same bot branch and PR', async t => {

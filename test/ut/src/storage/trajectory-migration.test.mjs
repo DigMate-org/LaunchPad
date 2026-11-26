@@ -10,6 +10,8 @@ import { operationId, Redactor } from '../../../../dist/agent/common.js';
 import { PayloadMigration, migrationKey } from '../../../../dist/storage/migration.js';
 import { TrajectoryError } from '../../../../dist/storage/trajectories.js';
 import { deliveryBody } from '../../../../dist/storage/webhook-bodies.js';
+import { historyData, resolvedTaskCandidate } from '../../../../dist/storage/payloads.js';
+import { TaskRecords } from '../../../../dist/tasks/service.js';
 import { deliveryResult } from '../../../../dist/review/delivery.js';
 import { blobValue, logContent, modelSnapshot, operationRequestText, operationResult } from '../../../../dist/storage/payloads.js';
 import { taskTrace, traceSnapshot, traceSource } from '../../../../dist/tasks/trace.js';
@@ -99,7 +101,7 @@ async function migrate(store, options = {}) {
   migration.start();
   for (let i = 0; i < 2000; i++) {
     const state = store.get('SELECT value FROM settings WHERE key=?', migrationKey);
-    if (state && ['task_tools', 'role_conversation_operations', 'model_requests', 'task_logs', 'task_history'].every(name => JSON.parse(state.value).phases[name]?.finished_at) && JSON.parse(state.value).phases.tasks?.finished_at) break;
+    if (state && ['task_tools', 'role_conversation_operations', 'model_requests', 'task_logs', 'task_history', 'task_history_candidates'].every(name => JSON.parse(state.value).phases[name]?.finished_at) && JSON.parse(state.value).phases.tasks?.finished_at) break;
     await new Promise(resolve => setTimeout(resolve, 10));
   }
   await migration.stop();
@@ -166,8 +168,10 @@ test('the migration resumes from its cursor after a restart and never moves a ro
 });
 
 test('stopping during a file sync commits the current slice without waiting for another pause', async t => {
-  // Without runs, the first slice synced is one of task_tools.
+  // Without runs, the first slice synced is one of task_tools. The phases before it only skip rows, waiting no longer
+  // than they ran; the migration's own timers do not hold the process, so the test does while they wait.
   const store = open(t, database(t)); legacy(store, { tasks: 1, operations: 2, runs: false });
+  const alive = setInterval(() => {}, 50); t.after(() => clearInterval(alive));
   const migration = new PayloadMigration(store, { readMs: 0, pauseMs: 60_000 });
   const syncing = Promise.withResolvers(), release = Promise.withResolvers();
   const sync = store.trajectories.sync.bind(store.trajectories);
@@ -307,9 +311,59 @@ test('webhook bodies written before #1403 move to their own files and read the s
   assert.equal(Buffer.from(rows.refused.payload).toString('utf8'), 'R'.repeat(4000));
 });
 
+test('candidates, their history copies and context files written before #1403 move to blobs and read the same', async t => {
+  const store = open(t, database(t));
+  store.run("INSERT INTO accounts VALUES('a','Fixture','bot_account',NULL,'{}','2026-01-01')");
+  store.run("INSERT INTO repositories VALUES('101','fixture/project','10','a')");
+  const list = (count, sha) => Array.from({ length: count }, (_, i) => ({ path: `src/module-${i}/file-${i}.ts`, sha: sha.repeat(40) }));
+  const candidate = (id, count) => ({ id, revision: 1, artifacts: [{ kind: 'report', reference: 'r', version: 'v', content: 'done' },
+    { kind: 'code', reference: 'task:' + id, version: 'b'.repeat(40), content: { files: list(count, 'a'), snapshot_files: list(count, 'c'), local_sha: 'd'.repeat(40) } }], evidence: [], claims: {} });
+  for (const [task, count, context] of [['large', 60, { 'object.json': 'o'.repeat(3000) }], ['small', 2, { 'object.json': 'small' }]]) {
+    store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,input) VALUES(?,'101','development.issue','running','Fixture',?)", task, JSON.stringify({ request: task, context_files: context }));
+    store.run('UPDATE task_records SET candidate=? WHERE task_id=?', JSON.stringify(candidate(task, count)), task);
+    store.run("INSERT INTO task_history(task_id,type,data,created_at) VALUES(?,'candidate',?,'now')", task, JSON.stringify(candidate(task, count)));
+  }
+  const records = new TaskRecords(store);
+  const view = () => ['large', 'small'].map(task => [JSON.stringify(resolvedTaskCandidate(store, records.get(task).candidate)),
+    store.all("SELECT * FROM task_history WHERE task_id=? AND type='candidate'", task).map(row => historyData(store, row)),
+    blobValue(store, JSON.parse(store.get('SELECT input FROM tasks WHERE id=?', task).input).context_files)]);
+  const before = view();
+  // Every statement the migration prepares, kept to explain the new phases' reads and writes below.
+  const prepared = new Set(), prepare = store.db.prepare;
+  store.db.prepare = function (sql) { prepared.add(sql); return prepare.call(this, sql); };
+  const migration = await migrate(store);
+  delete store.db.prepare;
+  assert.deepEqual(view(), before);
+  // Production has no statistics: on a Store without them, each new phase walks and rewrites its table by primary key.
+  const fresh = new Store(':memory:', key); t.after(() => fresh.close());
+  for (const [statement, plan] of [
+    [/FROM task_records WHERE rowid>\?/, /^SEARCH task_records USING INTEGER PRIMARY KEY \(rowid>\?\)$/],
+    [/CASE WHEN type='candidate' THEN data END AS data FROM task_history WHERE rowid>\?/, /^SEARCH task_history USING INTEGER PRIMARY KEY \(rowid>\?\)$/],
+    [/^SELECT rowid AS migration_rowid,\* FROM tasks WHERE rowid>\?/, /^SEARCH tasks USING INTEGER PRIMARY KEY \(rowid>\?\)$/],
+    [/^UPDATE task_records SET candidate=\? WHERE task_id=\? AND candidate=\?$/, /^SEARCH task_records USING INDEX sqlite_autoindex_task_records_1 \(task_id=\?\)$/],
+    [/^UPDATE task_history SET data=\? WHERE id=\? AND data=\?$/, /^SEARCH task_history USING INTEGER PRIMARY KEY \(rowid=\?\)$/],
+    [/^UPDATE tasks SET input=\? WHERE id=\? AND input=\?$/, /^SEARCH tasks USING INDEX sqlite_autoindex_tasks_1 \(id=\?\)$/],
+    [/^SELECT repository_id FROM tasks WHERE id=\?$/, /^SEARCH tasks USING INDEX sqlite_autoindex_tasks_1 \(id=\?\)$/],
+  ]) {
+    const matched = [...prepared].filter(sql => statement.test(sql));
+    assert.ok(matched.length, `the migration prepared ${statement}`);
+    for (const sql of matched) assert.match(fresh.all('EXPLAIN QUERY PLAN ' + sql).map(row => row.detail).join(' | '), plan, sql);
+  }
+  const phases = finished(store).phases;
+  assert.deepEqual([phases.task_records_files.migrated, phases.task_history_candidates.migrated, phases.tasks_context_files.migrated], [1, 1, 1]);
+  assert.deepEqual([phases.task_records_files.failed, phases.task_history_candidates.failed, phases.tasks_context_files.failed], [0, 0, 0]);
+  const large = JSON.parse(store.get("SELECT candidate FROM task_records WHERE task_id='large'").candidate).artifacts[1].content;
+  assert.ok(large.files.$blob && large.snapshot_files.$blob);
+  assert.ok(JSON.parse(store.get("SELECT data FROM task_history WHERE task_id='large' AND type='candidate'").data).artifacts[1].content.files.$blob);
+  assert.ok(JSON.parse(store.get("SELECT input FROM tasks WHERE id='large'").input).context_files.$blob);
+  assert.ok(Array.isArray(JSON.parse(store.get("SELECT candidate FROM task_records WHERE task_id='small'").candidate).artifacts[1].content.files), 'small lists stay');
+  assert.equal(JSON.parse(store.get("SELECT input FROM tasks WHERE id='small'").input).context_files['object.json'], 'small');
+  for (const phase of ['task_records_files', 'tasks_context_files', 'task_history_candidates']) assert.equal(migration.state().remaining[phase], 0, phase);
+});
+
 test('the migration reads tables by rowid ranges', t => {
   const store = open(t, ':memory:');
-  for (const table of ['task_runs', 'deliveries', 'task_tools', 'model_requests', 'task_logs', 'task_history', 'role_conversation_operations', 'tasks']) {
+  for (const table of ['task_runs', 'deliveries', 'task_records', 'task_tools', 'model_requests', 'task_logs', 'task_history', 'role_conversation_operations', 'tasks']) {
     const plan = store.all(`EXPLAIN QUERY PLAN SELECT rowid AS migration_rowid,* FROM ${table} WHERE rowid>? ORDER BY rowid LIMIT 1`).map(row => row.detail).join(' | ');
     assert.match(plan, /SEARCH \w+ USING INTEGER PRIMARY KEY \(rowid>\?\)/, plan);
   }

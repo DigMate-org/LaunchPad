@@ -65,6 +65,12 @@ export function unreadable(error: unknown) {
  * refs; it is rebuilt from the trajectory file exactly as the full snapshot was stored before.
  */
 export function historyData(store: Store, row: Row): string {
+  // A submitted candidate keeps its file lists as blobs (#1403); it is read back whole, exactly as it was stored before.
+  if (row.type === 'candidate') {
+    let stored: any; try { stored = JSON.parse(row.data); } catch { return row.data; }
+    const resolved = resolvedTaskCandidate(store, stored);
+    return resolved === stored ? row.data : JSON.stringify(resolved);
+  }
   if (row.type !== 'operation' && row.type !== 'runtime_log') return row.data;
   const stored = JSON.parse(row.data), data = stored?.data;
   // A snapshot the background migration moved to a file as it was.
@@ -80,6 +86,11 @@ export function historyData(store: Store, row: Row): string {
 
 /** The size of the body a history snapshot refers to (characters when recorded, else record bytes), or null for one that holds its own data. */
 export function historyRefBytes(row: Row): number | null {
+  if (row.type === 'candidate') {
+    let stored: any; try { stored = JSON.parse(row.data); } catch { return null; }
+    const refs = taskCandidateBlobs(stored);
+    return refs.hashes.length ? String(row.data).length + refs.bytes : null;
+  }
   if (row.type !== 'operation' && row.type !== 'runtime_log') return null;
   let stored: any; try { stored = JSON.parse(row.data); } catch { return null; }
   if (typeof stored?.$trajectory === 'string' && Number.isSafeInteger(stored.characters)) return stored.characters;
@@ -153,9 +164,17 @@ export const inputBlobBytes = 2048;
 
 const candidateBlobRefs = new WeakMap<object, Map<string, { value: unknown; ref: { $blob: string; bytes: number } }>>();
 
+/** Task input keys whose large object values (the context files a task is given, by name) are stored as blobs (#1403). */
+export const inputBlobObjectKeys = ['context_files'] as const;
+
+/** A value that a stored row holds as a blob reference. */
+export const isBlobRef = (value: unknown): value is { $blob: string; bytes: number } =>
+  !!value && typeof value === 'object' && !Array.isArray(value) && typeof (value as { $blob?: unknown }).$blob === 'string';
+
 /**
- * The JSON text a task's input is stored as: its large file lists replaced by blob references. Readers of those keys
- * resolve them with blobValue; every other key, and code that copies the input forward, sees the input as before.
+ * The JSON text a task's input is stored as: its large file lists and context files replaced by blob references.
+ * Readers of those keys resolve them with blobValue; every other key, and code that copies the input forward, sees the
+ * input as before. A value that already is a reference is kept as it is.
  */
 export function storedInput(store: Store, input: Record<string, any>, repositoryId: string): string {
   const stored = { ...input };
@@ -163,7 +182,63 @@ export function storedInput(store: Store, input: Record<string, any>, repository
     const value = stored[key];
     if (Array.isArray(value) && JSON.stringify(value).length > inputBlobBytes) stored[key] = store.trajectories.putBlob(value, repositoryId);
   }
+  for (const key of inputBlobObjectKeys) {
+    const value = stored[key];
+    if (value && typeof value === 'object' && !Array.isArray(value) && !isBlobRef(value) && JSON.stringify(value).length > inputBlobBytes)
+      stored[key] = store.trajectories.putBlob(value, repositoryId);
+  }
   return JSON.stringify(stored);
+}
+
+/** The blobs a stored task input refers to, for the background migration to read back. */
+export const inputBlobHashes = (text: string): string[] => {
+  const stored = JSON.parse(text);
+  return [...inputBlobKeys, ...inputBlobObjectKeys].map(key => stored?.[key]).filter(isBlobRef).map(ref => ref.$blob);
+};
+
+// A task_records candidate (#1403): the file lists of its code and files artifacts (artifacts[].content.files,
+// snapshot_files, skipped_files; about 1.1 MB per candidate in production) are stored as content-addressed blobs, and
+// every other field stays in the row, so readers of kind, reference, version, the shas or source_workspace_id read the
+// row as before. The task_history copy of a submitted candidate is stored the same way. Readers that need the files
+// themselves call resolvedTaskCandidate; the candidate id hashes the full artifacts and does not change.
+const fileArtifact = (artifact: any) => (artifact?.kind === 'code' || artifact?.kind === 'files') && artifact.content && typeof artifact.content === 'object' && !Array.isArray(artifact.content);
+
+/** A candidate with its large artifact file lists replaced by blob references; the same object when nothing is moved. */
+export function storedTaskCandidate<T>(store: Store, candidate: T, repositoryId: string): T {
+  const artifacts = (candidate as any)?.artifacts;
+  if (!Array.isArray(artifacts)) return candidate;
+  let moved = false;
+  const next = artifacts.map((artifact: any) => {
+    if (!fileArtifact(artifact)) return artifact;
+    let content: any = null;
+    for (const key of candidateBlobKeys) {
+      const value = artifact.content[key];
+      if (Array.isArray(value) && JSON.stringify(value).length > inputBlobBytes) (content ??= { ...artifact.content })[key] = store.trajectories.putBlob(value, repositoryId);
+    }
+    if (!content) return artifact;
+    moved = true;
+    return { ...artifact, content };
+  });
+  return moved ? { ...(candidate as any), artifacts: next } : candidate;
+}
+
+/** A candidate with every file list it keeps as a blob read back, in place, so it reads (and hashes) like the original. */
+export function resolvedTaskCandidate<T>(store: Store, candidate: T): T {
+  const artifacts = (candidate as any)?.artifacts;
+  if (!Array.isArray(artifacts) || !artifacts.some((artifact: any) => fileArtifact(artifact) && candidateBlobKeys.some(key => isBlobRef(artifact.content[key])))) return candidate;
+  return { ...(candidate as any), artifacts: artifacts.map((artifact: any) => {
+    if (!fileArtifact(artifact) || !candidateBlobKeys.some(key => isBlobRef(artifact.content[key]))) return artifact;
+    const content = { ...artifact.content };
+    for (const key of candidateBlobKeys) if (isBlobRef(content[key])) content[key] = blobValue(store, content[key]);
+    return { ...artifact, content };
+  }) };
+}
+
+/** The blobs a stored candidate refers to, and their total size. */
+export function taskCandidateBlobs(candidate: any): { hashes: string[]; bytes: number } {
+  const refs = (Array.isArray(candidate?.artifacts) ? candidate.artifacts : []).filter(fileArtifact)
+    .flatMap((artifact: any) => candidateBlobKeys.map(key => artifact.content[key]).filter(isBlobRef));
+  return { hashes: refs.map((ref: { $blob: string }) => ref.$blob), bytes: refs.reduce((sum: number, ref: { bytes: number }) => sum + Number(ref.bytes || 0), 0) };
 }
 
 /** A task input value that may be a blob reference. */

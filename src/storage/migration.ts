@@ -1,6 +1,6 @@
 import type { Row, Store } from './database.js';
 import { payloadHeader, segment, type RecordType, type TrajectoryScope } from './trajectories.js';
-import { candidateBlobKeys, inlineLogBytes, inlineSnapshotBytes, inputBlobBytes, inputBlobKeys, legacySnapshot, logData, runSnapshotHeader, storedCandidate, storedInput, storedRunSnapshot } from './payloads.js';
+import { candidateBlobKeys, inlineLogBytes, inlineSnapshotBytes, inputBlobBytes, inputBlobHashes, isBlobRef, legacySnapshot, logData, runSnapshotHeader, storedCandidate, storedInput, storedRunSnapshot, storedTaskCandidate, taskCandidateBlobs } from './payloads.js';
 import { diskFull } from './disk.js';
 import { deliveryBody, deliverySummary, inlineDeliveryBytes, removeDeliveryBody, syncDeliveryBody, writeDeliveryBodyUnsynced } from './webhook-bodies.js';
 import { createHash } from 'node:crypto';
@@ -32,8 +32,12 @@ export interface MigrationState { started_at: string | null; updated_at: string 
  * wrote a file of its own says how to wait until it is on disk (sync) and how to read it back (verify).
  */
 interface Move { refs: string[]; blobs?: string[]; sync?: () => Promise<void>; verify?: () => void; bytes: number; apply: () => void }
-/** maxRows: the most rows one slice moves (default 200); a phase whose rows each free a large body keeps its transaction short with fewer. */
-interface Phase { name: string; table: string; maxRows?: number; move(row: Row): Move | null }
+/**
+ * maxRows: the most rows one slice moves (default 200); a phase whose rows each free a large body keeps its transaction
+ * short with fewer. select: the columns a phase reads (default every column), so a phase that only moves some rows of a
+ * table can leave the bodies of the others unread.
+ */
+interface Phase { name: string; table: string; maxRows?: number; select?: string; move(row: Row): Move | null }
 
 /** A per-task file for records written before their run was known. */
 export function legacyScope(repositoryId: string, taskId: string): TrajectoryScope {
@@ -112,12 +116,13 @@ export class PayloadMigration {
 
   private async run(phase: Phase, state: MigrationState): Promise<number> {
     const progress = state.phases[phase.name] ??= { cursor: 0, migrated: 0, skipped: 0, failed: 0, bytes: 0, last_error: null, finished_at: null };
-    const next = this.store.db.prepare(`SELECT rowid AS migration_rowid,* FROM ${phase.table} WHERE rowid>? ORDER BY rowid LIMIT 1`);
+    const next = this.store.db.prepare(`SELECT rowid AS migration_rowid,${phase.select ?? '*'} FROM ${phase.table} WHERE rowid>? ORDER BY rowid LIMIT 1`);
     let total = 0;
     while (!this.stopped) {
       if ((this.options.guard === undefined ? this.store.disk : this.options.guard)?.check()?.low) { await this.waitForSpace(state, 'low_disk'); continue; }
       if (state.paused) { state.paused = null; this.save(state); }
-      const started = this.now(), moves: Move[] = [];
+      // `now` may be a test's clock for the slow-step logs; the pause below is measured in real time.
+      const started = this.now(), startedAt = performance.now(), moves: Move[] = [];
       let cursor = progress.cursor, skipped = 0, failed = 0, readRows = 0, error: string | null = null, full = false, short = false;
       // Read at least one row, then until the slice's time is used; a single row is bounded by its own size.
       for (let read = 0; read === 0 || this.now() - started < (this.options.readMs ?? 25) && moves.length < (phase.maxRows ?? 200); read++) {
@@ -180,8 +185,10 @@ export class PayloadMigration {
       this.closeTouched(this.options.openFiles ?? 32);
       if (full) { await this.waitForSpace(state, 'disk_full'); continue; }
       if (short) { await this.waitForResources(); continue; }
-      // Leave at least as much time to everything else as this slice took.
-      await this.pause(Math.max(this.options.pauseMs ?? 10, this.now() - started));
+      // Leave at least as much time to everything else as this slice took; a slice that only skipped rows wrote nothing,
+      // so it waits no longer than it ran (a phase that moves few rows of a large table walks the rest quickly).
+      const ran = performance.now() - startedAt;
+      await this.pause(moves.length ? Math.max(this.options.pauseMs ?? 10, ran) : ran);
     }
     return total;
   }
@@ -258,6 +265,17 @@ export class PayloadMigration {
               stored.ref, stored.sha256, stored.bytes, summary, row.id).changes) removeDeliveryBody(s, stored.ref);
           } };
       } },
+      // Third and fourth (#1403): a submitted candidate's file lists (about 1.1 MB a row) and a task's context files
+      // become blobs. Their own phase names: the tasks phase already walked its rows, and a cursor never goes back.
+      // putBlob writes and syncs each blob and closes it before it returns, so it holds no descriptor past the row.
+      { name: 'task_records_files', table: 'task_records', maxRows: 4, move: row => this.candidateMove(row, 'task_records', 'candidate', 'task_id') },
+      { name: 'tasks_context_files', table: 'tasks', maxRows: 20, move: row => {
+        const raw = String(row.input || ''), input = raw.length > inputBlobBytes ? JSON.parse(raw) : null, value = input?.context_files;
+        if (!value || typeof value !== 'object' || Array.isArray(value) || isBlobRef(value)) return null;
+        const text = storedInput(s, input, String(row.repository_id));
+        if (text === raw) return null;
+        return { refs: [], blobs: inputBlobHashes(text), bytes: raw.length - text.length, apply: () => s.run('UPDATE tasks SET input=? WHERE id=? AND input=?', text, row.id, raw) };
+      } },
       operation('task_tools'), operation('role_conversation_operations'), operation('service_role_operations'),
       { name: 'model_requests', table: 'model_requests', move: row => {
         if (row.finished_at === null || row.request_ref || row.response_ref || (row.request_snapshot === null && row.response_snapshot === null)) return null;
@@ -283,8 +301,7 @@ export class PayloadMigration {
         // A task's large file lists become blobs (written and synced by putBlob); a task changed meanwhile keeps its input.
         const input = JSON.parse(String(row.input || '{}')), text = storedInput(s, input, String(row.repository_id));
         if (text.length === String(row.input).length) return null;
-        const blobs = inputBlobKeys.map(key => JSON.parse(text)[key]?.$blob).filter((hash): hash is string => typeof hash === 'string');
-        return { refs: [], blobs, bytes: String(row.input).length - text.length, apply: () => s.run('UPDATE tasks SET input=? WHERE id=? AND input=?', text, row.id, row.input) };
+        return { refs: [], blobs: inputBlobHashes(text), bytes: String(row.input).length - text.length, apply: () => s.run('UPDATE tasks SET input=? WHERE id=? AND input=?', text, row.id, row.input) };
       } },
       { name: 'development_candidates', table: 'development_candidates', move: row => {
         // Large candidate file lists move out of SQLite into content-addressed blobs (#1304); rows already externalized skip.
@@ -311,7 +328,23 @@ export class PayloadMigration {
         const text = String(row.data), characters = text.length - (text.match(/[\uD800-\uDBFF]/g)?.length ?? 0);
         return { refs: [ref], bytes: text.length, apply: () => s.run('UPDATE task_history SET data=? WHERE id=?', JSON.stringify({ $trajectory: ref, characters }), row.id) };
       } },
+      // The task_history copy of each submitted candidate, stored like the row's (#1403). Only candidate rows' bodies are
+      // read; the walk over the other rows reads their small leading columns.
+      { name: 'task_history_candidates', table: 'task_history', maxRows: 4, select: "id,task_id,type,CASE WHEN type='candidate' THEN data END AS data",
+        move: row => row.type === 'candidate' ? this.candidateMove(row, 'task_history', 'data', 'id') : null },
     ];
+  }
+  /** A candidate column's move: its file lists become blobs, the row keeps the rest; a row changed meanwhile keeps its own. */
+  private candidateMove(row: Row, table: 'task_records' | 'task_history', column: 'candidate' | 'data', key: 'task_id' | 'id'): Move | null {
+    const raw = row[column] == null ? '' : String(row[column]);
+    if (raw.length <= inputBlobBytes) return null;
+    const repository = this.repository(String(row.task_id));
+    if (!repository) return null;
+    const candidate = JSON.parse(raw), stored = storedTaskCandidate(this.store, candidate, repository);
+    if (stored === candidate) return null;
+    const text = JSON.stringify(stored);
+    return { refs: [], blobs: taskCandidateBlobs(stored).hashes, bytes: raw.length - text.length,
+      apply: () => this.store.run(`UPDATE ${table} SET ${column}=? WHERE ${key}=? AND ${column}=?`, text, row[key], raw) };
   }
   private conversationOf(table: string, row: Row): TrajectoryScope | null {
     if (table === 'role_conversation_operations') {
@@ -322,8 +355,11 @@ export class PayloadMigration {
   }
 }
 
-/** The tables the migration walks, in order. */
-export const migratedTables = ['task_runs', 'deliveries', 'task_tools', 'role_conversation_operations', 'service_role_operations', 'model_requests', 'task_logs', 'tasks', 'development_candidates', 'task_history'];
+/** The phases the migration walks, in order, with the table each walks (a phase name is its table's unless it shares one). */
+export const migratedPhases: [phase: string, table: string][] = [['task_runs', 'task_runs'], ['deliveries', 'deliveries'], ['task_records_files', 'task_records'],
+  ['tasks_context_files', 'tasks'], ['task_tools', 'task_tools'], ['role_conversation_operations', 'role_conversation_operations'],
+  ['service_role_operations', 'service_role_operations'], ['model_requests', 'model_requests'], ['task_logs', 'task_logs'], ['tasks', 'tasks'],
+  ['development_candidates', 'development_candidates'], ['task_history', 'task_history'], ['task_history_candidates', 'task_history']];
 
 /**
  * Progress per table (cursor, counts, bytes, last error, finished time), the rate, and the rows not examined yet per
@@ -331,9 +367,9 @@ export const migratedTables = ['task_runs', 'deliveries', 'task_tools', 'role_co
  */
 export function migrationProgress(store: Store): MigrationState & { remaining: Record<string, number> } {
   const state = readState(store), remaining: Record<string, number> = {};
-  for (const table of migratedTables) {
+  for (const [phase, table] of migratedPhases) {
     const last = store.hasTable(table) ? Number(store.get(`SELECT max(rowid) n FROM ${table}`)?.n ?? 0) : 0;
-    remaining[table] = Math.max(0, last - (state.phases[table]?.cursor ?? 0));
+    remaining[phase] = Math.max(0, last - (state.phases[phase]?.cursor ?? 0));
   }
   return { ...state, remaining };
 }

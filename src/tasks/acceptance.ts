@@ -17,11 +17,17 @@ import { randomId } from '../core/security.js';
 export { acceptanceInstructions as acceptanceSystem } from '../roles/pool.js';
 import { acceptanceInstructions as acceptanceSystem } from '../roles/pool.js';
 import { acceptanceParticipation } from '../roles/participation.js';
+import { blobValue, isBlobRef, resolvedTaskCandidate } from '../storage/payloads.js';
 
 const tool = (name: string, description: string, properties: any, required: string[]) => ({
   type: 'function',
   function: { name, description, parameters: { type: 'object', properties, required, additionalProperties: false } },
 });
+
+/** The context file names of stored task inputs, whose context files may be a blob reference (#1403): listed by the files' names. */
+export function storedContextFileNames(store: Store, ...inputs: any[]): string[] {
+  return acceptanceContextFiles(...inputs.map(input => input && isBlobRef(input.context_files) ? { ...input, context_files: blobValue(store, input.context_files) } : input));
+}
 
 /** Issue execution keeps its file index under context; managed requests also use a top-level file map. */
 export function acceptanceContextFiles(...inputs: any[]): string[] {
@@ -117,7 +123,9 @@ export function isTestFixturePath(filePath: string): boolean {
   return false;
 }
 
-export async function deterministicCandidateIssues(store: Store, task: Row, workspace: Workspace, candidate: any, redactor: Redactor): Promise<string[]> {
+export async function deterministicCandidateIssues(store: Store, task: Row, workspace: Workspace, stored: any, redactor: Redactor): Promise<string[]> {
+  // Callers may pass the candidate as TaskRecords.get() returns it, with its file lists still blob references (#1403).
+  const candidate = resolvedTaskCandidate(store, stored);
   const issues: string[] = [];
   const serializedClaims = JSON.stringify(candidate.claims ?? '');
   if (redactor.contains(Buffer.from(serializedClaims))) {
@@ -196,11 +204,13 @@ export async function evaluateDelivery(store: Store, task: Row, workspace: Works
 }
 
 async function evaluateCandidate(store: Store, task: Row, workspace: Workspace, redactor: Redactor, guard: () => Promise<void>, shell = true): Promise<Verdict> {
-  const records = new TaskRecords(store), record = records.get(task.id), candidate = record.candidate;
+  // Acceptance checks the submitted files themselves (deterministic checks, delivery handoff, the QA's bounded view):
+  // the candidate's file lists are read back from their blobs (#1403).
+  const records = new TaskRecords(store), record = records.get(task.id), candidate = resolvedTaskCandidate(store, record.candidate);
   if (!candidate) throw new Error('acceptance_candidate_required');
   const related = relatedDeliveries(store, task), relatedIndex = relatedDeliveryIndex(related);
   const parentContext = related.find(r => r.description.relationship === 'parent');
-  const contextFiles = acceptanceContextFiles(JSON.parse(task.input || '{}'), parentContext ? JSON.parse(parentContext.row.input || '{}') : null);
+  const contextFiles = storedContextFileNames(store, JSON.parse(task.input || '{}'), parentContext ? JSON.parse(parentContext.row.input || '{}') : null);
   if (parentContext) contextFiles.push('../context/parent-delivery.json', '../context/related-deliveries.json');
   const tools = [
     tool('read_evidence', 'Read a paginated original observation by offered source or task_history:<id> belonging to this task', { source: { type: 'string' }, offset: { type: 'integer' }, length: { type: 'integer' } }, ['source']),

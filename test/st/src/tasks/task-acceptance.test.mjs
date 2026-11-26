@@ -5,7 +5,7 @@ import { once } from 'node:events';
 import { harness, setup, account, repository } from '../../../fixtures/helpers.mjs';
 import { scriptedRoles } from '../../../fixtures/scripted-roles.mjs';
 import { TaskRecords } from '../../../../dist/tasks/service.js';
-import { evaluateDelivery, acceptanceContextFiles, shouldRunQa } from '../../../../dist/tasks/acceptance.js';
+import { evaluateDelivery, acceptanceContextFiles, shouldRunQa, deterministicCandidateIssues } from '../../../../dist/tasks/acceptance.js';
 import { Redactor } from '../../../../dist/agent/common.js';
 import { TaskEngine } from '../../../../dist/agent/engine.js';
 const pass={outcome:'pass',reason:'Raw artifact meets the requested contract',gaps:[],residuals:[],core_complete:true,required_evidence_complete:true,acceptable_risk:true};
@@ -280,4 +280,25 @@ test('QA sees which roles produced results for the candidate and the Manager\'s 
  await evaluateDelivery(f.h.store,f.task,{call:async()=>({content:'Actual observed artifact'})},new Redactor(),async()=>{},false);
  assert.deepEqual(seen[0].candidate_participation,{candidate_ref:dev,dev_results:1,inspected_by:[],earlier_candidates_only:[],summary:'dev only: no independent role inspected this candidate',checks_note:'Wording-only change.'});
  assert.equal(seen[0].checklist.length,3,'the facts add no checklist item');
+});
+// #1403: a submitted candidate keeps its code file lists as blobs. Acceptance reads them back, so a forbidden file inside
+// a large list is still found before QA runs, and an API caller gets the full lists, not the references.
+test('a forbidden file inside a large stored file list is still found before QA, and the API returns the full lists', async t => {
+  const f = await fixture(t, () => { throw new Error('QA must not run: the deterministic preflight returns first'); });
+  const baseline = Array.from({ length: 80 }, (_, i) => ({ path: `src/module-${i}/file-${i}.ts`, sha: 'a'.repeat(40) }));
+  const changed = [...baseline.slice(0, 40), { path: '.env', sha: 'b'.repeat(40) }];
+  f.records.submit('delivery', [{ kind: 'report', reference: 'report.md', version: 'v3', content: 'Changed files' },
+    { kind: 'code', reference: 'task:delivery:candidate', version: 'c'.repeat(40), content: { files: changed, snapshot_files: baseline, local_sha: 'd'.repeat(40) } }],
+    [{ source: 'executor', version: 'v3', verified: false, result: 'changed' }], { summary: 'changed' });
+  const stored = JSON.parse(f.h.store.get("SELECT candidate FROM task_records WHERE task_id='delivery'").candidate).artifacts[1].content;
+  assert.ok(stored.files.$blob && stored.snapshot_files.$blob, 'both lists are blobs in the row');
+  const verdict = await evaluateDelivery(f.h.store, f.task, { call: async () => ({ content: 'plain text' }) }, new Redactor(), async () => {}, false);
+  assert.equal(verdict.outcome, 'return');
+  assert.match(JSON.stringify(verdict), /Forbidden or dirty file staged in candidate: \.env/);
+  // With the pull-request QA gate off, the preflight gets the candidate as TaskRecords.get() returns it (references).
+  const issues = await deterministicCandidateIssues(f.h.store, f.task, { call: async () => ({ content: 'plain text' }) }, f.records.get('delivery').candidate, new Redactor());
+  assert.ok(issues.some(issue => issue.includes('Forbidden or dirty file staged in candidate: .env')), JSON.stringify(issues));
+  const paused = await f.admin('/api/tasks/delivery/pause', 'POST', {});
+  assert.equal(paused.status, 201);
+  assert.deepEqual(paused.value.task.candidate.artifacts[1].content.files, changed);
 });

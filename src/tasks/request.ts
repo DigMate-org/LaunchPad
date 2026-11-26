@@ -1,7 +1,7 @@
 import { RUNNER_TRANSFER_CHUNK_BYTES, commandTool, resolveCommandTimeout, runCommand } from '../agent/command.js';
 import { versionTools, versionTool } from './versions.js';
 import { applyIntegration, integratedPublication } from './integration.js';
-import { blobValue, loadDevelopmentCandidateMeta, saveDevelopmentCandidate, storedInput } from '../storage/payloads.js';
+import { blobValue, loadDevelopmentCandidateMeta, resolvedTaskCandidate, saveDevelopmentCandidate, storedInput } from '../storage/payloads.js';
 import { sourceRef } from '../roles/role-run.js';
 import { assessRetryReport } from '../roles/retries.js';
 import { taskTraceAccess } from '../memory/access.js';
@@ -462,7 +462,7 @@ export async function runRequest(
   const inheritedBase = remoteParent || parentSnapshot?.base_sha || parent?.head_sha;
   const inheritedContext = parentRecord
     ? {
-        'parent-delivery.json': JSON.stringify({ task_id: parent!.id, contract: parentRecord.contract, candidate: boundedCandidate(parentRecord.candidate), acceptance: parentRecord.acceptance }, null, 2),
+        'parent-delivery.json': JSON.stringify({ task_id: parent!.id, contract: parentRecord.contract, candidate: boundedCandidate(resolvedTaskCandidate(store, parentRecord.candidate)), acceptance: parentRecord.acceptance }, null, 2),
         'related-deliveries.json': JSON.stringify(
           {
             instruction: 'Related versioned artifacts may contain reusable corrections. Read them with read_related_artifact; unaccepted drafts remain claims. Independently verify applicability without overwriting another task or changing your goal.',
@@ -1121,7 +1121,7 @@ export async function runRequest(
       }
 
       if (!targetSha) stop('repository_has_no_commit', 'waiting_configuration', `基础分支 ${baseBranch} 没有可读取的提交，请先初始化仓库或检查分支配置。`);
-      if (input.actions_failure && !input.context_files?.['run.json']) targetContextFiles['run.json'] = JSON.stringify(input.actions_failure, null, 2);
+      if (input.actions_failure && !blobValue(store, input.context_files)?.['run.json']) targetContextFiles['run.json'] = JSON.stringify(input.actions_failure, null, 2);
       // Repository skills come strictly from the trusted base branch (never an external PR head or untrusted branch/commit).
       let trustedSkillBranch = policyBase || (input.bot_pr && baseBranch ? baseBranch : github.defaultBranch);
       mirrorRefs.add(`refs/heads/${trustedSkillBranch}`);
@@ -1292,7 +1292,7 @@ export async function runRequest(
         trusted_claude_md: trustedClaudeMd,
         repository_skill_bundle: pinnedSkillBundle,
         ...(baseRefSha ? { base_ref_sha: baseRefSha } : {}),
-        ...(Object.keys(targetContextFiles).length ? { context_files: { ...(input.context_files ?? {}), ...targetContextFiles } } : {}),
+        ...(Object.keys(targetContextFiles).length ? { context_files: mergeTargetContextFiles(store, input, targetContextFiles) } : {}),
         ...(targetSummaryMeta ? { target_meta: targetSummaryMeta } : {}),
       });
       update({ head_sha: targetSha, input: storedInput(store, input, task.repository_id) });
@@ -1337,7 +1337,7 @@ export async function runRequest(
     const rulePolicy = taskConfiguration(store, task)?.policy ?? store.get('SELECT * FROM policies WHERE repository_id=?', task.repository_id) ?? {};
     const effectiveRules = resolveRules(rulePolicy, pinnedSkillSource, {}, projectLabels(store, task.repository_id));
     const projectInstructionBlocks = ruleBlocks(effectiveRules, false);
-    const contextFiles = { ...(parent ? JSON.parse(parent.input || '{}').context_files : {}), ...blobValue(store, input.context_files), ...targetContextFiles, ...inheritedContext, ...wakeupContextFile };
+    const contextFiles = { ...(parent ? blobValue(store, JSON.parse(parent.input || '{}').context_files) : {}), ...blobValue(store, input.context_files), ...targetContextFiles, ...inheritedContext, ...wakeupContextFile };
     const stagedContextFiles = { ...contextFiles, ...repoSkillContextFiles };
     if (Object.keys(stagedContextFiles).length) await workspace.context(stagedContextFiles);
     if (!validatedPhase) await validateTarget(undefined, task.phase !== 'publish');
@@ -2427,4 +2427,12 @@ async function withoutQa(store: Store, task: Row, workspace: Workspace, candidat
     method: preflightIssues.length ? 'deterministic_preflight' : 'pull_request_qa_gate_off',
   });
   return verdict;
+}
+
+/**
+ * A task's stored context files with the target's merged over them. The stored files may be a blob reference (#1403):
+ * they are merged as the files they stand for, never as the reference's own fields.
+ */
+export function mergeTargetContextFiles(store: Store, input: { context_files?: unknown }, target: Record<string, string>): Record<string, string> {
+  return { ...(blobValue(store, input.context_files) as Record<string, string> | undefined ?? {}), ...target };
 }

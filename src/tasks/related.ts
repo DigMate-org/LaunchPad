@@ -2,6 +2,7 @@ import type { Store, Row } from '../storage/database.js';
 import { TaskRecords } from './service.js';
 import { Workspace } from '../agent/workspace.js';
 import { safePath } from '../agent/common.js';
+import { resolvedTaskCandidate } from '../storage/payloads.js';
 
 /** Read-only discovery within one versioned delivery family; no source checkout is replaced. */
 export function relatedDeliveries(store: Store, task: Row) {
@@ -17,7 +18,8 @@ export function relatedDeliveries(store: Store, task: Row) {
     t.id IN (SELECT value FROM json_each(?))
     AND t.status NOT IN ('cancelled','superseded') ORDER BY t.created_at,t.id`,
     task.repository_id,task.id,JSON.stringify(family)).flatMap(row=>{
-      const record=records.get(row.id),candidate=record.candidate;
+      // The index counts a delivery's files and read_related_artifact lists them: its file lists are read back (#1403).
+      const record=records.get(row.id),candidate=resolvedTaskCandidate(store,record.candidate);
       if(!candidate)return [];
       const accepted=record.acceptance?.revision===record.revision&&candidate.revision===record.revision&&record.acceptance?.candidate_id===candidate.id&&['pass','pass_with_issues'].includes(record.acceptance.outcome)&&['completed','succeeded','pr_opened'].includes(row.status);
       const artifact=candidate.artifacts.find(a=>a.kind==='files'||a.kind==='code'),snapshot=artifact?.content as any;

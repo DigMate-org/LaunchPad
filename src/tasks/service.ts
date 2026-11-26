@@ -1,5 +1,5 @@
 import {traceClean} from './trace.js';
-import {historyData,unreadable} from '../storage/payloads.js';
+import {historyData,storedTaskCandidate,unreadable} from '../storage/payloads.js';
 import {childTaskContext} from './children.js';
 import {captureTaskConfiguration} from './configuration.js';
 import {followupDecision,followupTarget,followupRefusal,recordFollowupRelation,completedFollowupTarget} from './followups.js';
@@ -177,7 +177,10 @@ export class TaskRecords {
     if(current.candidate?.id===key)return current.candidate;
     if(['completed','succeeded','pr_opened'].includes(current.progress.status))throw new Error('task_already_delivered');
     const candidate={id:key,revision:current.revision,artifacts,evidence,claims,created_at:new Date().toISOString()};
-    this.store.run('UPDATE task_records SET candidate=?,acceptance=NULL,pending=NULL WHERE task_id=?',JSON.stringify(candidate),id);this.history(id,'candidate',candidate);return candidate;
+    // The row and its history copy keep the large file lists of code and files artifacts as blobs (#1403); the id
+    // above hashes the full artifacts, and the caller gets the candidate it submitted.
+    const repository=String(this.store.get('SELECT repository_id FROM tasks WHERE id=?',id)!.repository_id),stored=storedTaskCandidate(this.store,candidate,repository);
+    this.store.run('UPDATE task_records SET candidate=?,acceptance=NULL,pending=NULL WHERE task_id=?',JSON.stringify(stored),id);this.history(id,'candidate',stored);return candidate;
     });
   }
 

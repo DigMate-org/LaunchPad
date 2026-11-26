@@ -21,6 +21,7 @@ import { assertGrantable, grantedWrites, grantTaskWrites, projectRefusal, reques
 import { assertCeiling } from '../projects/ceiling.js';
 import { recordBasis, requestBasis } from '../dispatch/basis.js';
 import { cancelTaskEventSubscription } from './event-subscriptions.js';
+import { resolvedTaskCandidate } from '../storage/payloads.js';
 
 export interface NormalizedTaskTarget {
   type: 'issue' | 'pr' | 'branch' | 'commit';
@@ -148,7 +149,7 @@ export class TaskCommands {
         this.store.audit(user.id,'task.'+action,task.id,task.repository_id);
       });
       if(action==='adopt-config')this.hooks.tick?.();
-      return {task:records.get(task.id)};
+      return {task:withResolvedCandidate(this.store,records.get(task.id))};
     }
     const contractMatch=/^\/api\/tasks\/([^/]+)\/contract$/.exec(url.pathname);
     if(contractMatch&&method==='PATCH'){
@@ -173,7 +174,7 @@ export class TaskCommands {
         if(pullRequest)assertCeiling(this.store,String(revised.repository_id),'develop');
         if(pullRequest)try{assertRequestPullRequest(this.store,revised);}catch(error){if(error instanceof TaskError)fail(403,error.code);throw error;}
         this.store.audit(user.id,'task.contract',task!.id,task!.repository_id);
-      });this.hooks.tick?.();return {task:new TaskRecords(this.store).get(task!.id)};
+      });this.hooks.tick?.();return {task:withResolvedCandidate(this.store,new TaskRecords(this.store).get(task!.id))};
     }
     const contextMatch=/^\/api\/repositories\/([^/]+)\/context$/.exec(url.pathname);
     if(contextMatch&&(method==='GET'||method==='PATCH')){
@@ -375,4 +376,9 @@ export class TaskCommands {
     }
     return fail(403,'task_tool_not_allowed');
   }
+}
+
+/** A record handed to an API caller: the candidate's file lists, kept as blobs in the row (#1403), are read back. */
+function withResolvedCandidate<T extends { candidate: unknown }>(store: Store, record: T): T {
+  return { ...record, candidate: resolvedTaskCandidate(store, record.candidate) };
 }

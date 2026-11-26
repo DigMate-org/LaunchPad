@@ -21,7 +21,7 @@ import { taskTools,taskRecordInstructions } from '../tasks/record-tools.js';
 import { publicationDecision } from '../tasks/publication.js';
 import { buildDeliveryContext,summarizeFileChanges,type ChangeSummary } from '../tasks/delivery-context.js';
 import { resolveBotIdentity } from '../github/identity.js';
-import { blobValue } from '../storage/payloads.js';
+import { blobValue, resolvedTaskCandidate } from '../storage/payloads.js';
 import { runRole,roleConfig,roleInstance,type RoleRunOptions } from './run.js';
 import { findingsSchema,nominationSchema } from './catalog.js';
 import { UnsupportedCapabilityError } from './role-run.js';
@@ -92,7 +92,7 @@ export async function runTeam<T>(spec:AgentSpec<T>,environment:TeamEnvironment):
     if(Array.isArray(snap?.files)){latestCandidateChanges=summarizeFileChanges(snap.files,baseline);return latestCandidateChanges;}
    }catch{/* workspace may not be bound or mock may omit files */}
   }
-  const cand=records.get(task.id).candidate;
+  const cand=resolvedTaskCandidate(s,records.get(task.id).candidate);
   const filesArtifact=cand?.artifacts.find(a=>a.kind==='code'||a.kind==='files')?.content as any;
   if(Array.isArray(filesArtifact?.files)){latestCandidateChanges=summarizeFileChanges(filesArtifact.files,baseline);return latestCandidateChanges;}
   return latestCandidateChanges;
@@ -101,7 +101,7 @@ export async function runTeam<T>(spec:AgentSpec<T>,environment:TeamEnvironment):
   if(latestCandidateChanges)return latestCandidateChanges.total;
   const baseline=baselineSnapshotFiles();
   if(!baseline)return undefined;
-  const cand=records.get(task.id).candidate;
+  const cand=resolvedTaskCandidate(s,records.get(task.id).candidate);
   const filesArtifact=cand?.artifacts.find(a=>a.kind==='code'||a.kind==='files')?.content as any;
   if(Array.isArray(filesArtifact?.files))return summarizeFileChanges(filesArtifact.files,baseline).total;
   return undefined;

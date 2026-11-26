@@ -6,6 +6,7 @@ import { roleRunProtocol, validateRunContext, validateEvent, validateCandidateRe
   type Budget, type CandidateRef, type CapabilityName, type HarnessCapabilities, type RecoveryMode, type RunContext, type RunEvent } from './protocol.js';
 import type { RoleSnapshot } from './definition.js';
 import { roleCapacity } from './board.js';
+import { resolvedTaskCandidate } from '../storage/payloads.js';
 /**
  * Control-plane side of the RoleRun protocol. The rows it adds hang off the existing task_runs (one row per execution
  * attempt), role_instances and role_assignments; nothing here queues or completes tasks.
@@ -201,13 +202,15 @@ export function sourceRef(s: Store, task: Row) {
   return base && /^[a-f0-9]{40}$/.test(base) ? 'commit:' + base : 'contract:revision:' + Number(s.get('SELECT revision FROM task_records WHERE task_id=?', task.id)?.revision ?? 0);
 }
 /** The candidate a record describes: code with commit and tree, otherwise the content hash of its artifacts. */
-export function candidateFromRecord(candidate: any): CandidateRef | null {
+export function candidateFromRecord(candidate: any, resolve: (candidate: any) => any = value => value): CandidateRef | null {
   if (!candidate?.id) return null;
   const code = (candidate.artifacts ?? []).find((a: any) => ['code', 'files'].includes(a?.kind));
   // The artifact version is the tree acceptance checks out and verifies; the content's own tree is the fallback.
   const commit = code?.content?.local_sha ?? code?.content?.sha, tree = /^[a-f0-9]{40}$/.test(code?.version ?? '') ? code.version : code?.content?.tree_sha;
   if (/^[a-f0-9]{40}$/.test(commit ?? '') && /^[a-f0-9]{40}$/.test(tree ?? '')) return { kind: 'code', ref: 'candidate:' + candidate.id, commit_sha: commit, tree_hash: tree };
-  return { kind: 'artifact', ref: 'candidate:' + candidate.id, revision: 'revision:' + Number(candidate.revision ?? 0), content_hash: contentHash({ artifacts: candidate.artifacts ?? [], evidence: candidate.evidence ?? [] }) };
+  // The content hash covers the full artifacts, so file lists kept as blobs (#1403) are read back first.
+  const full = resolve(candidate);
+  return { kind: 'artifact', ref: 'candidate:' + candidate.id, revision: 'revision:' + Number(candidate.revision ?? 0), content_hash: contentHash({ artifacts: full.artifacts ?? [], evidence: full.evidence ?? [] }) };
 }
 /**
  * The fixed input of a run. Observers read the exact snapshot their checkout was made from (role_candidate); QA reads the
@@ -219,7 +222,7 @@ export function inputCandidate(s: Store, task: Row, role: string, kind: string):
     const data = row ? JSON.parse(String(row.data)) : null;
     if (data && /^[a-f0-9]{40}$/.test(data.sha ?? '') && /^[a-f0-9]{40}$/.test(data.version ?? '')) return { ref: { kind: 'code', ref: 'task_history:' + row!.id, commit_sha: data.sha, tree_hash: data.version }, evidence: 'task_history:' + row!.id };
   }
-  const record = s.get('SELECT candidate FROM task_records WHERE task_id=?', task.id), candidate = record?.candidate ? JSON.parse(String(record.candidate)) : null, ref = candidateFromRecord(candidate);
+  const record = s.get('SELECT candidate FROM task_records WHERE task_id=?', task.id), candidate = record?.candidate ? JSON.parse(String(record.candidate)) : null, ref = candidateFromRecord(candidate, value => resolvedTaskCandidate(s, value));
   if (kind === 'evaluator' && ref?.kind === 'code') {
     const started = s.get("SELECT id FROM task_history WHERE task_id=? AND type='acceptance_started' AND json_extract(data,'$.candidate_id')=? AND json_extract(data,'$.source_tree')=? ORDER BY id DESC LIMIT 1", task.id, candidate.id, ref.tree_hash);
     return { ref, evidence: started ? 'task_history:' + started.id : null };

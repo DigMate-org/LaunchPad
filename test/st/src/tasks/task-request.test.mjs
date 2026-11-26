@@ -106,7 +106,7 @@ test('historical ordinary tasks omit retired guidance, correct invalid paths, an
  const runLegacy = (id, token) => { pinLegacyTaskConfiguration(store, id); return engine.run(id, token); };
  for(const mode of ['single','multiple','return','insufficient_evidence','write-outage']){
   const id=randomBytes(24).toString('hex'),contract={goal:'Write an observed report '+mode,scope:['report'],criteria:['Report a concrete repository observation'],endpoint:'report',source:'request'};
-  store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,input,claim_token) VALUES(?,'101','task.request','running',?,?,'claim')",id,mode,JSON.stringify({request:mode+' guide report',contract,...(mode==='multiple'?{context_files:{'parent-proof.txt':'PARENT_AUTHORIZED_CONTEXT'}}:{})}));
+  store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,input,claim_token) VALUES(?,'101','task.request','running',?,?,'claim')",id,mode,JSON.stringify({request:mode+' guide report',contract,...(mode==='multiple'?{context_files:{'parent-proof.txt':'PARENT_AUTHORIZED_CONTEXT '+'p'.repeat(3000)}}:{})}));
   authorizeKnowledgeTask(store,id);store.run("INSERT INTO task_claims VALUES(?,'101','claim','now')",id);
   records.history(id,'execution_evidence',{execution:'old-execution',name:'run_command',version:'old-tree',result:{exit_code:0,output:'STALE_EVIDENCE_SENTINEL'}});
   await runLegacy(id,'claim');
@@ -147,6 +147,8 @@ test('historical ordinary tasks omit retired guidance, correct invalid paths, an
  if(JSON.parse(child.input).contract.source.residual==='follow-report')writeFileSync(join(root,'tasks',store.get('SELECT workspace_id FROM tasks WHERE id=?',child.id).workspace_id,'repo','report.md'),'MUTATED_AFTER_ACCEPTANCE');
  }
  assert.ok(siblingRead);assert.ok(inheritedContextRead);
+ // #1403: the parent's context files (over 2 KiB) are stored as a blob, and its follow-ups still read them.
+ assert.ok(JSON.parse(store.get('SELECT input FROM tasks WHERE id=?',legacyParent).input).context_files.$blob,'the parent keeps its context files as a blob');
  assert.equal(store.get('SELECT count(*) n FROM task_followups').n,2,'legacy related work must not grow a new chain');
  assert.ok(invalidPathObserved);assert.ok(acceptanceCalls>=5);
  assert.equal(firstOutage,0);assert.equal(writeOutage,6,'all six requests fail before the saved work is restored');
