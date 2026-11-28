@@ -481,8 +481,8 @@ test('#1331 end-to-end 3-round continuous bot PR task: in-place worktree reuse (
       let devInput;
       try {
         devInput = JSON.parse(rawUser);
-      } catch (err) {
-        throw new Error(`Unexpected non-JSON user prompt in phase ${currentRoundPhase} (tools=${JSON.stringify(tools)}, lastUser=${JSON.stringify(rawUser)}, recentTools=${JSON.stringify(roundTools.slice(-3))}): ${err.message}`);
+      } catch {
+        assert.fail(`Expected a JSON dev input in round ${currentRoundPhase}`);
       }
       const srcCtx = (() => { try { return JSON.parse(devInput.source_context || '{}'); } catch { return {}; } })();
       if (currentRoundPhase === 1) {
@@ -552,21 +552,33 @@ test('#1331 end-to-end 3-round continuous bot PR task: in-place worktree reuse (
 
   const drainTask = async (taskId, expectedStatus) => {
     const deadline = Date.now() + 25000;
+    const readTask = () => taskId
+      ? store.get('SELECT * FROM tasks WHERE id=?', taskId)
+      : store.get("SELECT * FROM tasks WHERE repository_id='101' ORDER BY rowid DESC LIMIT 1");
     while (Date.now() < deadline) {
       dispatcher.tick();
       await dispatcher.idle();
       engine.tick();
       if (engine.working('101').length) await Promise.allSettled(engine.working('101'));
-      const tRow = taskId
-        ? store.get('SELECT * FROM tasks WHERE id=?', taskId)
-        : store.get("SELECT * FROM tasks WHERE repository_id='101' ORDER BY rowid DESC LIMIT 1");
+      const tRow = readTask();
       if (tRow && tRow.status === expectedStatus) return tRow;
       if (tRow && ['failed', 'cancelled', 'waiting_configuration', 'waiting_permission', 'waiting_environment', 'needs_replan'].includes(tRow.status)) {
         assert.fail(`Task ${tRow.id} stopped unexpectedly: ${tRow.status} (${tRow.error_code})`);
       }
       await new Promise(r => setTimeout(r, 25));
     }
-    assert.fail(`Timed out waiting for status ${expectedStatus}`);
+    // Only report control-plane markers. Requests, transcripts and error details can contain secrets.
+    const dispatch = store.get(
+      "SELECT state, decision, attempts, json_extract(error,'$.code') AS error_code FROM dispatch_events WHERE repository_id='101' AND delivery_id=? ORDER BY rowid DESC LIMIT 1",
+      `del-r${currentRoundPhase}`,
+    );
+    const row = readTask();
+    const task = row && {
+      status: row.status, phase: row.phase, error_code: row.error_code,
+      last_event: store.get('SELECT type FROM task_history WHERE task_id=? ORDER BY id DESC LIMIT 1', row.id)?.type ?? null,
+    };
+    const snapshot = { round: currentRoundPhase, dispatch: dispatch ?? null, task: task ?? null };
+    assert.fail(`Timed out waiting for status ${expectedStatus}: ${JSON.stringify(snapshot)}`);
   };
 
   // === ROUND 1: Issue #42 labeled -> unified Task Manager team opens PR #88 ===
