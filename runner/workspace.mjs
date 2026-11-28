@@ -198,7 +198,7 @@ export async function workspace(input,workspaceRoot=tasksDirectory,gitRoot=store
   const snapshotWorkingTree=async()=>{
     const indexPath=(await git(['rev-parse','--git-path','index'])).toString().trim();
     const absIndex=resolve(repo,indexPath);
-    const idxInfo=await lstat(absIndex).catch(()=>null);
+    const idxInfo=await lstat(absIndex,{bigint:true}).catch(()=>null);
     if(idxInfo&&!idxInfo.isFile()){
       // Corrupted non-file index (e.g. a directory): invoke git directly so git's exact stderr is surfaced.
       await git(['add','--all']);
@@ -206,7 +206,13 @@ export async function workspace(input,workspaceRoot=tasksDirectory,gitRoot=store
     }
     const tmpIndex=root+'/.snapshot-index-'+randomBytes(8).toString('hex');
     try{
-      if(idxInfo)await cp(absIndex,tmpIndex);
+      if(idxInfo){
+        await cp(absIndex,tmpIndex);
+        // Git rechecks entries as new as the index. A fresh copy can make a same-size
+        // edit look clean. Round the source mtime down so we never advance that cutoff.
+        const indexSecond=Number(idxInfo.mtimeNs/1_000_000_000n);
+        await utimes(tmpIndex,indexSecond,indexSecond);
+      }
       const idxEnv={GIT_INDEX_FILE:tmpIndex};
       await git(['add','--all'],undefined,undefined,idxEnv);
       return (await git(['write-tree'],undefined,undefined,idxEnv)).toString().trim();

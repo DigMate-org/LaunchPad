@@ -189,6 +189,8 @@ WorkSwarm 的 ACP 桥不接受客户端注入的 HTTP MCP。runner 用 WorkSwarm
 
 ### 项目电脑（`manager/projects.mjs`）
 
+生成工作树快照时，runner 在临时 Git 索引上执行 `git add --all` 和 `git write-tree`，保留开发者的暂存内容。复制索引后，将副本的修改时间向下取整到原索引所在的秒，使 Git 仍会检查可能与索引同时写入的等长文件。
+
 - **每仓一台、并发复用**：同一仓库共享一台长期容器、工作卷与笔记卷，支持 `N`（1–32）个任务并发执行各自目录；启停、重置、重建与配置操作在项目锁内排队独占执行（镜像预编译在锁外异步执行，构建完成后再原子切换容器）。
 - **代次（`generation`）与权限分层**：重置电脑时停旧代容器、递增代次并创建新工作卷与新网络（旧代次封存不复用）；项目管理员可配置本项目增量 `packages`、`setup_script`、`env` 并手动停止构建，CPU/内存/进程数/`/tmp` 与 `egress` 保持仅超级管理员可写。
 - **项目隔离只读工具卷（`project-tools`、`src/projects/tools.ts`）**：控制面独享 `project-tools` 卷可写挂载（`/project-tools/<repository_id>/rev-<N>`），`manager` 仅只读挂载用于校验目标版本目录存在性并经 `VolumeOptions: { NoCopy: true, Subpath }` 挂入项目电脑 `/opt/project-tools`（`ReadOnly: true`）。基础镜像与 `runner/command.mjs` 将 `/opt/project-tools/bin` 严格追加至 `PATH` 末尾，绝不遮蔽系统或 `/opt/preinstalled` 二进制。发布、回滚或清空时通过 `PUT /v1/projects/:id/tools` 更新目标版本并上报 `tools_pending`（`manager` 不可达时控制面 `view()` 显式返回 `tools_pending: null` 与 `rotation_status: 'unknown'`），运行中任务继续使用旧快照；`ProjectService.reconcileProject` 复用 `task_claims` + `environment_operations` 单事务空闲门禁发起 `refresh` 整卷轮换（清空时同步卸载）。项目任务与管理助手提示词统一声明三层工具优先级（基础镜像预装 → 预编译镜像 `packages`/`setup_script` → 私有/离线二进制才使用项目工具卷）。

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdtempSync,rmSync,writeFileSync,mkdirSync} from 'node:fs';
+import {mkdtempSync,rmSync,writeFileSync,mkdirSync,readFileSync,utimesSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {execFileSync} from 'node:child_process';
@@ -32,4 +32,34 @@ test('workspace_tree reports the tree a finalize would record, without a commit 
   assert.equal(execFileSync('git',['rev-parse','HEAD'],{cwd:c.repo,encoding:'utf8'}).trim(),head,'HEAD stays');
   // The same tree finalize then records for the candidate.
   assert.equal((await c.run({type:'workspace_finalize'})).tree_sha,live);
+});
+
+test('workspace snapshots capture a same-second, same-size edit and preserve staging', async t => {
+  const c=computer(t);
+  await c.run({type:'workspace_checkout',sha:c.sha,tree_sha:c.tree});
+  const git=args=>execFileSync('git',args,{cwd:c.repo,encoding:'utf8'}).trim();
+  git(['config','core.checkStat','minimal']);
+  git(['config','core.trustctime','false']);
+
+  // Model a Git build that compares whole seconds. A new copy of the index is
+  // newer than either write, but the original index is as old as its cached entry.
+  const second=1700000000,file=join(c.repo,'base.txt');
+  const index=git(['rev-parse','--path-format=absolute','--git-path','index']);
+  writeFileSync(file,'v0\n');
+  utimesSync(file,second,second+0.25);
+  git(['add','base.txt']);
+  utimesSync(index,second,second+0.25);
+  const staged=readFileSync(index);
+  writeFileSync(file,'v1\n');
+  utimesSync(file,second,second+0.75);
+  writeFileSync(join(c.repo,'.gitignore'),'ignored.txt\n');
+  writeFileSync(join(c.repo,'ignored.txt'),'ignored\n');
+  writeFileSync(join(c.repo,'new.txt'),'new\n');
+
+  const {tree_sha:tree}=await c.run({type:'workspace_tree'});
+  assert.equal(git(['show',tree+':base.txt']),'v1');
+  assert.deepEqual(git(['ls-tree','--name-only',tree]).split('\n'),['.gitignore','base.txt','new.txt']);
+  assert.equal((await c.run({type:'workspace_finalize'})).tree_sha,tree);
+  assert.deepEqual(readFileSync(index),staged);
+  assert.equal(git(['show',':base.txt']),'v0');
 });
