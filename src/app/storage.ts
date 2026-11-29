@@ -7,11 +7,11 @@ import { scope, superAdmin, type Actor } from './auth.js';
 import { RetentionCleanup, retentionBounds, retentionDefaults, retentionSettings, saveRetention } from '../storage/retention.js';
 import { fail, HttpError, type Json } from '../core/security.js';
 import { migrationProgress } from '../storage/migration.js';
-import { diskState } from '../storage/disk.js';
+import { diskState, noteTaskUsage } from '../storage/disk.js';
 import { storageFootprint, type Footprint, type Category } from '../../manager/storage-footprint.mjs';
 import { machineSample, storageOverview, type MachineSample } from '../storage/overview.js';
 import { ManualReclaim } from '../storage/reclaim.js';
-import { noteTaskUsage, primeRoleCandidates, unfinishedTaskWorkspaces, workspaceClasses } from '../projects/workspace-cleanup.js';
+import { primeRoleCandidates, unfinishedTaskWorkspaces, workspaceClasses } from '../projects/workspace-cleanup.js';
 import { projectToolsQuotaBytes } from '../projects/tools.js';
 
 // The storage page (#436, #671): every kind of storage the bot uses. Per project, what its trajectory files, records and

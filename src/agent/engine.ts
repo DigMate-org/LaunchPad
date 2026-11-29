@@ -24,7 +24,7 @@ import { TaskRecords } from '../tasks/service.js';
 import { evaluateDelivery, shouldRunQa, skipQa } from '../tasks/acceptance.js';
 import { type Store, type Row } from '../storage/database.js';
 import { insertTaskLog, logContent, storedInput } from '../storage/payloads.js';
-import { diskFull, floorBytes } from '../storage/disk.js';
+import { diskFull, floorBytes, taskUsageBytes } from '../storage/disk.js';
 import { type Manager } from '../projects/service.js';
 import { randomId, fail, HttpError, type Json } from '../core/security.js';
 import { type Actor, scope } from '../app/auth.js';
@@ -51,7 +51,6 @@ import { covers, projectCeiling, stopAboveCeiling, taskRequiredCeiling } from '.
 import { eventAdapterId, eventWork } from '../tasks/event-adapters.js';
 import { Dispatcher } from '../dispatch/worker.js';
 import { managerDecision } from '../dispatch/manager.js';
-import { taskUsageBytes } from '../projects/workspace-cleanup.js';
 import { releaseWorktrees } from '../projects/worktrees.js';
 // The modules that own active domain event work register it when loaded.
 import '../releases/observe.js';

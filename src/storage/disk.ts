@@ -1,4 +1,5 @@
 import { statfsSync } from 'node:fs';
+import type { Store } from './database.js';
 
 // The free-space guard (#671). Background work that writes (the payload migration here, the ledger migration in the
 // manager, manager/disk.mjs) pauses while the data disk has less than its reserve left, the smaller of 5 % of the disk
@@ -11,11 +12,31 @@ export const reserveBytes = (total: number) => Math.min(Math.floor(total * 0.05)
 /**
  * The task-start floor: room for a task's checkouts, dependency installs and test output. 10 GiB (5 % of a disk under
  * 200 GiB), or three times what one task of the project recently took on its computer when that is more
- * (taskUsageBytes, src/projects/workspace-cleanup.ts), but never more than a quarter of the disk. It is separate from
+ * (taskUsageBytes), but never more than a quarter of the disk. It is separate from
  * the reserve: a large disk below its reserve still starts tasks.
  */
 export const floorBytes = (total: number, taskBytes = 0) =>
   Math.min(Math.max(Math.min(Math.floor(total * 0.05), 10 * GiB), 3 * taskBytes), Math.floor(total * 0.25));
+
+// The most one task of each project took on its computer at the last volume scan, per store (noteTaskUsage).
+const taskUsage = new WeakMap<Store, Map<string, number>>();
+/**
+ * Records, from a computer's volume scan (the size of each task directory), the most disk one task of the project took
+ * there: its task directories together, since a task checks out one for itself and one for each role or evaluator; a
+ * directory no record names counts on its own. The directories a scan finds are the recent ones (they are removed a day
+ * or a week after their task ends). StorageReport calls it once per scan; the task-start floor reads it (taskUsageBytes).
+ */
+export function noteTaskUsage(store: Store, repo: string, entries: { name: string; bytes: number }[]): number {
+  const size = new Map(entries.map(entry => [entry.name, Math.max(0, Number(entry.bytes) || 0)])), perTask = new Map<string, number>();
+  for (const row of store.all(`SELECT workspace_id,task_id FROM task_workspaces WHERE repository_id=? AND task_id<>'' AND workspace_id IN (SELECT value FROM json_each(?))`,
+    repo, JSON.stringify([...size.keys()]))) perTask.set(row.task_id, (perTask.get(row.task_id) ?? 0) + (size.get(row.workspace_id) ?? 0));
+  const most = Math.max(0, ...perTask.values(), ...size.values());
+  let projects = taskUsage.get(store); if (!projects) taskUsage.set(store, projects = new Map());
+  projects.set(repo, most);
+  return most;
+}
+/** What noteTaskUsage last recorded for the project; 0 before its computer's first scan since this process started. */
+export const taskUsageBytes = (store: Store, repo: string): number => taskUsage.get(store)?.get(repo) ?? 0;
 
 export interface DiskState { free_bytes: number; total_bytes: number; used_bytes: number; reserve_bytes: number; floor_bytes: number; low: boolean }
 

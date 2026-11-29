@@ -31,7 +31,7 @@ flowchart LR
 - **按天数清理**：控制面启动后及每日分批按保留天数清理过期轨迹文件、Webhook 正文、超龄 `commit_checks` 与已结束 `event_subscriptions`；manager 默认每小时清理关闭超过 2 天的重复操作正文（过期后重放返回 `410 operation_result_expired`）。
 - **三层剩余空间保护**：
   1. 低于保留空间（总容量 5% 与 50 GiB 取小）时暂停后台迁移写入并告警；
-  2. 新任务启动前校验数据盘底线（≥ 10 GiB 或近期单任务峰值的 3 倍）；
+  2. 新任务启动前校验数据盘底线。存储报告每次扫描项目电脑时，按任务汇总目录占用；`src/storage/disk.ts` 按项目记录本次扫描的单任务最大值，供任务引擎调用 `floorBytes`。基础底线取 10 GiB 和磁盘容量 5% 中的较小值，可随单任务占用的 3 倍上调，最高为磁盘容量的 25%；
   3. 项目电脑 `runner/disk.mjs` 实时监控工作卷（< 1% 或 < 1 GiB 判定写满），拒绝写盘并返回 `disk_full` 进入等待环境，不消耗失败重试次数。
 
 ## 3. 代码快照与共享 Git Worktree 工作区（`src/agent/git-cache.ts`、`src/projects/worktrees.ts`）
