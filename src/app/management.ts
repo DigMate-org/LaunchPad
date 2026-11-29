@@ -18,6 +18,7 @@ import { authorize, listEffectiveProjectAccess, listEffectiveScopes } from '../i
 import { isCeiling, legacySwitchCeiling, projectCeiling, setCeiling, type Ceiling } from '../projects/ceiling.js';
 import { autoMergePolicy, isAutoMergePolicy } from '../github/merge-policy.js';
 import { saveLabels, validLabel } from '../rules/service.js';
+import { sshAccess } from '../projects/ssh-access.js';
 
 export const publicUser = (row: Row) => ({ id: row.id, username: row.username, role: row.role, active: !!row.active });
 // A user created by signing in with GitHub has no local password: the column is NOT NULL, so it carries this sentinel
@@ -183,7 +184,7 @@ export async function management(store: Store, user: Actor, method: string, url:
     if (method === 'PATCH' && path === `/api/users/${id}`) {
       fields(body, ['active']);
       if (typeof body.active !== 'boolean') fail(400, 'invalid_active');
-      return store.transaction(() => {
+      const result = store.transaction(() => {
         const row = store.get('SELECT * FROM users WHERE id=?', id);
         if (!row) return fail(404, 'user_not_found');
         if (!body.active && row.role === 'super_admin' && store.get("SELECT count(*) AS n FROM users WHERE role='super_admin' AND active=1")!.n <= 1) fail(409, 'last_super_admin');
@@ -192,12 +193,14 @@ export async function management(store: Store, user: Actor, method: string, url:
         store.audit(user.id, 'user.updated', id);
         return { user: publicUser(store.get('SELECT * FROM users WHERE id=?', id)!) };
       });
+      if (!body.active) sshAccess.reconcile();
+      return result;
     }
     // Deleting a user ends its sessions, drops its repository and organization grants and personal board, and frees the login name.
     // The audit keeps its records; deleting yourself needs another active super administrator, as disabling does.
     if (method === 'DELETE' && path === `/api/users/${id}`) {
       fields(body, ['confirm']); if (body.confirm !== true) fail(400, 'confirmation_required');
-      return store.transaction(() => {
+      const result = store.transaction(() => {
         const row = store.get('SELECT * FROM users WHERE id=?', id);
         if (!row) return fail(404, 'user_not_found');
         if (row.role === 'super_admin' && row.active && store.get("SELECT count(*) AS n FROM users WHERE role='super_admin' AND active=1")!.n <= 1) fail(409, 'last_super_admin');
@@ -210,6 +213,8 @@ export async function management(store: Store, user: Actor, method: string, url:
         store.audit(user.id, 'user.deleted', id);
         return { deleted: true, id, self: id === user.id };
       });
+      sshAccess.reconcile();
+      return result;
     }
   }
   if (path === '/api/project-admin-assignments') {
@@ -221,11 +226,13 @@ export async function management(store: Store, user: Actor, method: string, url:
       const id = text(body.user_id);
       if (body.repository_ids === undefined && body.organization_ids === undefined) fail(400, 'invalid_repository_ids');
       if (!store.get("SELECT id FROM users WHERE id=? AND role='project_admin'", id)) fail(400, 'project_admin_not_found');
-      return store.transaction(() => {
+      const result = store.transaction(() => {
         saveGrants(store, id, grants(store, body, id), user.id);
         store.audit(user.id, 'assignments.updated', id);
         return { ok: true };
       });
+      sshAccess.reconcile();
+      return result;
     }
   }
   if (path === '/api/accounts' || path.startsWith('/api/accounts/')) {

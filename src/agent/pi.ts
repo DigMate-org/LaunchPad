@@ -7,7 +7,7 @@ import type { AgentModel } from './gateway.js';
 import type { Row, Store } from '../storage/database.js';
 import { finalizationReserve, hasImageContent, imageRequestLimit, requestLimit, textRequestBytes } from './tool-context.js';
 import { deliverMailboxToolReply } from '../roles/task-tools.js';
-import { sshAccess } from '../projects/ssh-access.js';
+import { sshAccess, type AssistantSshProvider, type SshGrantPayload } from '../projects/ssh-access.js';
 import { registerModelGatewaySession } from '../harness/model-gateway.js';
 import type { ModelInterfaceType } from '../models/catalog.js';
 import { consumePendingTaskUpdates } from '../review/bot-pr-wake.js';
@@ -99,9 +99,8 @@ export interface PiSession<T> {
   signal?: AbortSignal;
   /** Runs the session as one service assistant turn (#1253). */
   service?: PiServiceTurn;
-  /** The SSH context (#1379): role, whether the checkout was trusted at the start, and how long the run lives (the run
-   * token when absent). */
-  ssh?: { role: string; trusted: boolean; live?: () => boolean };
+  /** The SSH context (#1379, #1436): project role context, or assistant computer controlled SSH provider. */
+  ssh?: { role: string; trusted: boolean; live?: () => boolean } | { assistant: AssistantSshProvider };
 }
 
 function toolNameOf(tool: any): string {
@@ -333,13 +332,37 @@ export function piAdapter<T>(session: PiSession<T>) {
       onSessionFault: err => failSession(err),
     });
 
-    // The SSH grant lives as long as the run: commands of the Pi process (#1379) may use the targets this role may use,
-    // until the run ends, is cancelled or a target is revoked. The call that starts, reattaches or continues the process
-    // carries it; the daemon moves a session it started earlier to the new grant.
-    const sshLive = session.ssh?.live ?? (session.runAccess ? () => { runAccess.check(runAccess.token); return true; } : null);
-    const sshGrant = session.ssh && sshLive && task.repository_id ? sshAccess.issue({
-      store, repository: String(task.repository_id), task: String(task.id), role: session.ssh.role, trusted: session.ssh.trusted, live: sshLive,
-    }) : null;
+    // The SSH grant lives as long as the run: commands of the Pi process (#1379, #1436) may use the targets authorized
+    // for this role or assistant turn, until the run ends, is cancelled or a target/permission is revoked. The call
+    // that starts, reattaches or continues the process carries it; the daemon moves a session it started earlier to the new grant.
+    let sshGrant: { payload: SshGrantPayload; close: () => void } | null = null;
+    if (session.ssh) {
+      if ('assistant' in session.ssh) {
+        const provider = session.ssh.assistant;
+        sshGrant = sshAccess.issueAssistant({
+          store,
+          computerKey: provider.computerKey,
+          subject: provider.subject,
+          repository: provider.repository ?? null,
+          resolve: provider.resolve,
+          live: () => {
+            try {
+              if (session.runAccess) runAccess.check(runAccess.token);
+              return provider.live();
+            } catch {
+              return false;
+            }
+          },
+        });
+      } else {
+        const sshLive = session.ssh.live ?? (session.runAccess ? () => { runAccess.check(runAccess.token); return true; } : null);
+        if (sshLive && task.repository_id) {
+          sshGrant = sshAccess.issue({
+            store, repository: String(task.repository_id), task: String(task.id), role: session.ssh.role, trusted: session.ssh.trusted, live: sshLive,
+          });
+        }
+      }
+    }
     const starting = sshGrant ? { ssh: sshGrant.payload } : {};
     try {
       const fresh = !conversation?.resume && !session.resume;

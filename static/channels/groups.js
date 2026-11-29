@@ -129,11 +129,13 @@ function buildGroupBindingEditor(data, { targetChatId = null, onClose = () => { 
   const projectOrganization = new Map(data.projects.map(p => [p.id, p.organization]));
 
   let updateModelOptions = () => {};
+  let updateSshTargets = () => {};
   const updateRepoCounter = () => {
     const allowed = [...boxes.values()].filter(control => control.closest('label').dataset.orgHidden !== '1');
     const checked = allowed.filter(control => control.checked);
     repoCounter.textContent = allowed.length ? `已勾选 ${checked.length} / ${allowed.length} 个你有配置权限的仓库` : '当前群所属组织下暂无可配置仓库';
     updateModelOptions();
+    updateSshTargets();
   };
   const applyRepoVisibility = () => {
     const keyword = repoFilter ? repoFilter.value.trim().toLocaleLowerCase() : '';
@@ -167,6 +169,7 @@ function buildGroupBindingEditor(data, { targetChatId = null, onClose = () => { 
     const orgId = organization.value, count = data.projects.filter(p => p.organization === orgId).length;
     orgScopeNote.textContent = orgId ? `当前按整个组织授权（覆盖你在该组织下可配置的 ${count} 个仓库）。如需仅开放部分仓库，请切换上方「选择仓库」逐个勾选。` : '';
     updateModelOptions();
+    updateSshTargets();
   };
   organization.addEventListener('change', updateOrgNote);
   scope.append(repositoriesLabel, repositoriesWrap, organizationLabel, organizationField, orgScopeNote,
@@ -239,8 +242,39 @@ function buildGroupBindingEditor(data, { targetChatId = null, onClose = () => { 
     }, 'quiet'));
   }
 
-  form.append(presetBar, githubFieldset, taskModes, platformFieldset,
-    element('p', '保存后，群内所有成员（包括没有平台账号的人和其他企业的外部成员）都按以上权限配置使用助手，不核对发言人。实际能做的还不超过你本人在这些仓库的当前权限、各项目的能力上限和 GitHub App 的安装权限。', 'endpoint-warning'));
+  // Controlled SSH access (#1436): explicit opt-in switch (default off) + per-host allowlist filtered to the selected scope.
+  const sshCatalog = Array.isArray(data.ssh_targets) ? data.ssh_targets : [];
+  const selectedSshIds = new Set();
+  let sshLocked = false;
+  const sshFieldset = element('fieldset', '', 'role-choices feishu-ssh-fieldset');
+  sshFieldset.dataset.testid = 'group-ssh-section';
+  sshFieldset.append(element('legend', 'SSH 远程主机'));
+  const sshToggleWrap = checkbox('binding_ssh_enabled', false, '允许本群聊助手在助手电脑中使用受控 SSH');
+  const sshToggle = sshToggleWrap.querySelector('input');
+  sshToggle.dataset.testid = 'group-ssh-toggle';
+  const sshUnavailableWarn = element('p', '', 'endpoint-warning feishu-ssh-warning');
+  sshUnavailableWarn.dataset.testid = 'group-ssh-unavailable-warning';
+  sshUnavailableWarn.hidden = true;
+  const sshPicker = element('div', '', 'feishu-ssh-picker');
+  sshPicker.dataset.testid = 'group-ssh-picker';
+  sshPicker.hidden = true;
+  const sshCounter = note('');
+  const sshToolbar = element('div', '', 'actions');
+  const sshList = element('div', '', 'feishu-ssh-list');
+  sshList.dataset.testid = 'group-ssh-targets';
+  sshList.setAttribute('aria-label', '可勾选的 SSH 远程主机');
+  const sshEmptyHint = note('');
+  sshEmptyHint.hidden = true;
+  sshPicker.append(sshCounter, sshToolbar, sshList, sshEmptyHint);
+  sshFieldset.append(
+    sshToggleWrap,
+    note('默认关闭。开启后，仅允许助手按别名连接下方勾选的已验证密钥主机；私钥、真实地址、端口和跳板拓扑始终留在控制面。项目专属主机在助手电脑内自动添加「<owner>__<repo>--<别名>」前缀，全局主机保留原别名。'),
+    sshUnavailableWarn,
+    sshPicker,
+  );
+
+  form.append(presetBar, githubFieldset, taskModes, platformFieldset, sshFieldset,
+    element('p', '保存后，群内所有成员（包括没有平台账号的人和其他企业的外部成员）都按以上权限与 SSH 主机配置使用助手，不核对发言人。实际能做的还不超过你本人在这些仓库的当前权限、各项目的能力上限和 GitHub App 的安装权限。', 'endpoint-warning'));
 
   // Inline group assistant configuration (#1249): model (filtered to the selected scope) and prompt/responsibility. The
   // assistant runs only on Pi (#1337), so there is no backend to choose.
@@ -262,6 +296,94 @@ function buildGroupBindingEditor(data, { targetChatId = null, onClose = () => { 
     return [...boxes].filter(([, control]) => control.checked && control.closest('label').dataset.orgHidden !== '1')
       .map(([id]) => projectById.get(id)).filter(Boolean);
   };
+  const inScopeSshTargets = () => {
+    const scopeIds = new Set(selectedScopeProjects().map(p => p.id));
+    if (!scopeIds.size) return [];
+    return sshCatalog.filter(t => Array.isArray(t.project_ids) && t.project_ids.some(pid => scopeIds.has(pid)));
+  };
+  const updateSshSummary = visible => {
+    const checkedVisible = visible.filter(t => selectedSshIds.has(t.id));
+    sshCounter.textContent = `已勾选 ${checkedVisible.length} / ${visible.length} 台当前范围内的已验证 SSH 主机`;
+    if (!checkedVisible.length) {
+      sshEmptyHint.textContent = '已开启 SSH 总开关但尚未勾选主机；请至少勾选一台，否则群聊助手不会获得 SSH 连接权限。';
+      sshEmptyHint.hidden = false;
+    } else {
+      sshEmptyHint.hidden = true;
+    }
+  };
+  updateSshTargets = () => {
+    const scopeProjects = selectedScopeProjects();
+    const scopeIdSet = new Set(scopeProjects.map(p => p.id));
+    const scopeNameById = new Map(scopeProjects.map(p => [p.id, p.full_name]));
+    const visible = inScopeSshTargets();
+    sshToggle.disabled = unavailable || sshLocked;
+    sshPicker.hidden = !sshToggle.checked;
+    sshToolbar.replaceChildren();
+    sshList.replaceChildren();
+    if (!sshToggle.checked) return;
+    if (!visible.length) {
+      sshCounter.textContent = scopeProjects.length
+        ? '当前所选仓库范围内暂无已验证的 SSH 主机（请先在「全局设置 → SSH 远程主机」或对应项目的「SSH 远程主机」页完成验证并绑定）。'
+        : '请先在上方选择至少一个仓库或组织，再勾选该范围内可用的 SSH 主机。';
+      sshEmptyHint.hidden = true;
+      return;
+    }
+    const targetChecks = new Map();
+    if (visible.length > 1) {
+      const selectAllBtn = button('全选可用主机', () => {
+        for (const t of visible) {
+          selectedSshIds.add(t.id);
+          const ctrl = targetChecks.get(t.id);
+          if (ctrl) ctrl.checked = true;
+        }
+        updateSshSummary(visible);
+      }, 'quiet');
+      const clearAllBtn = button('清空勾选', () => {
+        for (const t of visible) {
+          selectedSshIds.delete(t.id);
+          const ctrl = targetChecks.get(t.id);
+          if (ctrl) ctrl.checked = false;
+        }
+        updateSshSummary(visible);
+      }, 'quiet');
+      selectAllBtn.disabled = unavailable || sshLocked;
+      clearAllBtn.disabled = unavailable || sshLocked;
+      sshToolbar.append(selectAllBtn, clearAllBtn);
+    }
+    for (const target of visible) {
+      const row = element('label', '', 'check feishu-ssh-item');
+      const ctrl = document.createElement('input');
+      ctrl.type = 'checkbox';
+      ctrl.name = 'binding_ssh_target:' + target.id;
+      ctrl.value = target.id;
+      ctrl.checked = selectedSshIds.has(target.id);
+      ctrl.disabled = unavailable || sshLocked;
+      ctrl.dataset.sshTargetId = target.id;
+      ctrl.dataset.sshAlias = target.effective_alias;
+      ctrl.addEventListener('change', () => {
+        if (ctrl.checked) selectedSshIds.add(target.id);
+        else selectedSshIds.delete(target.id);
+        updateSshSummary(visible);
+      });
+      targetChecks.set(target.id, ctrl);
+      const body = element('span', '', 'feishu-ssh-item-body');
+      const head = element('span', '', 'feishu-ssh-item-head');
+      head.append(
+        element('code', target.effective_alias, 'feishu-ssh-alias'),
+        element('span', target.scope === 'global' ? '全局主机' : '项目专属', 'feishu-binding-badge ' + (target.scope === 'global' ? 'feishu-binding-badge-info' : 'feishu-binding-badge-muted')),
+      );
+      if (target.has_jump) head.append(element('span', '经跳板机', 'feishu-binding-badge feishu-binding-badge-warning'));
+      const coveringNames = (target.project_ids || []).filter(pid => scopeIdSet.has(pid)).map(pid => scopeNameById.get(pid) || pid);
+      const metaText = target.scope === 'project'
+        ? `所属项目：${target.owner_project_name || coveringNames[0] || ''}（原别名 ${target.alias}）`
+        : `范围内已绑定项目：${coveringNames.join('、')}`;
+      body.append(head, element('span', metaText, 'feishu-ssh-item-meta'));
+      row.append(ctrl, body);
+      sshList.append(row);
+    }
+    updateSshSummary(visible);
+  };
+  sshToggle.addEventListener('change', updateSshTargets);
   const modelServesProject = (m, projectId) => m.project_id !== null
     ? m.project_id === projectId
     : m.all_projects || (Array.isArray(m.authorized_projects) && m.authorized_projects.includes(projectId));
@@ -428,6 +550,7 @@ function buildGroupBindingEditor(data, { targetChatId = null, onClose = () => { 
     orgScopeNote.hidden = !organizationKind.checked;
     updateOrgNote();
     updateModelOptions();
+    updateSshTargets();
   };
   const fill = () => {
     const current = data.bindings.find(b => b.chat_id === chat.value), organizationOnly = chatOrganization.get(chat.value) || null;
@@ -442,6 +565,7 @@ function buildGroupBindingEditor(data, { targetChatId = null, onClose = () => { 
     if (organizationOnly && [...organization.options].some(o => o.value === organizationOnly)) organization.value = organizationOnly;
     organizationKind.disabled = !data.organizations.some(o => !organizationOnly || o.id === organizationOnly);
     const locked = !!current && !current.can_manage;
+    sshLocked = locked;
     ownership.textContent = locked ? `这个群的助手由 ${current.owner || '原负责人'} 负责；只有负责人、所属组织的管理员和超级管理员可以修改。` : current?.owner ? '负责人：' + current.owner : '';
     save.disabled = unavailable || locked;
     const initial = current?.permissions ? { ...current.permissions } : defaultPermissions();
@@ -450,6 +574,16 @@ function buildGroupBindingEditor(data, { targetChatId = null, onClose = () => { 
     githubStartFrom = { ...initial }; githubItemsWrap.replaceChildren(); showGithubItems();
     fillTaskMode(current?.task_mode || 'none');
     renderPlatformItems(initial);
+    sshToggle.checked = Boolean(current?.ssh_enabled);
+    selectedSshIds.clear();
+    for (const targetId of current?.ssh_target_ids || []) selectedSshIds.add(targetId);
+    if (current?.ssh_unavailable_count > 0) {
+      sshUnavailableWarn.textContent = `此群原本勾选的 ${current.ssh_unavailable_count} 台 SSH 主机已不可用（可能已删除、取消验证、解绑或项目已暂停），本次保存将自动移除这些失效勾选。`;
+      sshUnavailableWarn.hidden = false;
+    } else {
+      sshUnavailableWarn.textContent = '';
+      sshUnavailableWarn.hidden = true;
+    }
     participation.value = current?.participation || 'mentions';
     promptInput.value = current ? (current.prompt || '') : '';
     preferredModelId = current ? (current.model_id || '') : '';
@@ -481,6 +615,8 @@ function buildGroupBindingEditor(data, { targetChatId = null, onClose = () => { 
       const selectedSkillBundles = skillBundlesFollowDefault
         ? null
         : [...skillBundleChecks].filter(([, ctrl]) => ctrl.checked).map(([bid]) => bid);
+      const visibleSshIds = new Set(inScopeSshTargets().map(t => t.id));
+      const sshTargetIds = [...selectedSshIds].filter(id => visibleSshIds.has(id));
       await api('/api/channels/chats/' + chat.value + '/service-binding', 'PUT', {
         scope: selected,
         participation: participation.value,
@@ -488,6 +624,8 @@ function buildGroupBindingEditor(data, { targetChatId = null, onClose = () => { 
         model_id: modelSelect.value || null,
         prompt: promptInput.value,
         ...(skillBundleCatalog.length ? { skill_bundle_ids: selectedSkillBundles } : {}),
+        ssh_enabled: sshToggle.checked,
+        ssh_target_ids: sshTargetIds,
         enabled: true,
         expected_revision: expected,
       });
@@ -506,7 +644,7 @@ function buildGroupBindingEditor(data, { targetChatId = null, onClose = () => { 
     if (unbound && [...chat.options].some(o => o.value === unbound.id)) chat.value = unbound.id;
   }
   if (chats.size) fill();
-  else updateModelOptions({ autoSelectDefault: true });
+  else { updateModelOptions({ autoSelectDefault: true }); updateSshTargets(); }
 
   return section;
 }
@@ -533,9 +671,18 @@ function buildGroupBindingsList(data) {
     const modelLabel = b.model ? `${modelChoiceName(b.model)}${b.model.key_configured ? '' : '（Key 已撤销）'}` : '未配置模型';
     const modelBadge = element('span', modelLabel, b.model?.key_configured ? 'feishu-binding-badge' : 'feishu-binding-badge feishu-binding-badge-warning');
     titleWrap.append(groupName, stateBadge, modelBadge);
+    if (b.ssh_enabled) {
+      const sshCount = Array.isArray(b.ssh_targets) ? b.ssh_targets.length : 0;
+      titleWrap.append(element('span', `SSH ${sshCount} 台`, sshCount ? 'feishu-binding-badge feishu-binding-badge-info' : 'feishu-binding-badge feishu-binding-badge-warning'));
+    }
 
     const participationLabel = participationOptions.find(([id]) => id === b.participation)?.[1] || b.participation;
     const permSummary = `GitHub ${bindingGithubSummary(b, data.permission_items)} · 项目任务 ${groupTaskShort(b)} · 平台 ${bindingPlatformSummary(b, data.permission_items)}`;
+    const sshSummary = b.ssh_enabled
+      ? (b.ssh_targets?.length
+        ? `已开启（${b.ssh_targets.slice(0, 4).map(t => t.effective_alias).join('、')}${b.ssh_targets.length > 4 ? ` 等 ${b.ssh_targets.length} 台` : ''}）${b.ssh_unavailable_count ? ` · ${b.ssh_unavailable_count} 台已失效` : ''}`
+        : `已开启（当前无可用主机${b.ssh_unavailable_count ? `，${b.ssh_unavailable_count} 台已失效` : ''}）`)
+      : '';
     const ownerLine = `发言范围：${participationLabel} · 负责人：${b.owner || '账户已删除'}${b.configured_by && b.configured_by !== b.owner ? '（最近修改：' + b.configured_by + '）' : ''}`;
     const promptPreview = b.prompt ? (b.prompt.length > 80 ? b.prompt.slice(0, 80) + '…' : b.prompt) : '';
     const profileDetails = element('details', '', 'feishu-chat-profile-fold');
@@ -545,6 +692,7 @@ function buildGroupBindingsList(data) {
       titleWrap,
       note('项目范围：' + scopeText + (b.scope.organization && b.enabled ? `（可达 ${b.reachable.length} 个仓库）` : '')),
       note('权限：' + permSummary),
+      ...(sshSummary ? [note('SSH 远程主机：' + sshSummary)] : []),
       ...(promptPreview ? [note('提示词：' + promptPreview)] : []),
       ...(b.usage?.requests && typeof serviceUsageText === 'function' ? [note('累计用量：' + serviceUsageText(b.usage))] : []),
       note(ownerLine),

@@ -10,6 +10,7 @@ import { removeBrowserEvidence } from '../browser/evidence.js';
 import { removeProjectSkillStore, resolveSkillStoreRoot } from '../roles/skill-store.js';
 import { deleteConsolidationScope, releaseConsolidationModels } from '../memory/consolidation-storage.js';
 import { deleteProjectSyncData, sweepUnreferencedSyncBlobs } from '../sync/storage.js';
+import { sshAccess } from './ssh-access.js';
 
 // The task engine's running work on a repository's computer; a deletion waits for it before removing task rows.
 export interface RunningTasks { working(repositoryId: string): Promise<unknown>[] }
@@ -133,24 +134,28 @@ export class ProjectRemoval {
       const access = await this.installations.access(account, id);
       if (access.state !== 'gone') fail(409, access.state === 'limited' ? 'repository_permissions_insufficient' : 'repository_still_accessible');
     }
-    if (!registered) return this.store.transaction(() => {
-      if (this.store.get('SELECT 1 FROM repositories WHERE id=?', id)) fail(409, 'repository_started');
-      for (const [table, sql] of [
-        ['onboarding_requests', 'DELETE FROM onboarding_requests WHERE repository_id=?'],
-        ['onboarding_receipts', 'DELETE FROM onboarding_receipts WHERE application_id IN (SELECT id FROM onboarding_applications WHERE repository_id=?)'],
-        ['onboarding_applications', 'DELETE FROM onboarding_applications WHERE repository_id=?'],
-        ['onboarding_plans', 'DELETE FROM onboarding_plans WHERE repository_id=?'],
-        ['onboarding_sessions', 'DELETE FROM onboarding_sessions WHERE repository_id=?'],
-        ['github_repository_collaborators', 'DELETE FROM github_repository_collaborators WHERE repository_id=?'],
-        ['github_repository_assignees', 'DELETE FROM github_repository_assignees WHERE repository_id=?'],
-        ['github_repository_member_cache', 'DELETE FROM github_repository_member_cache WHERE repository_id=?'],
-      ] as const) if (this.store.hasTable(table)) this.store.run(sql, id);
-      this.store.run('DELETE FROM installed_repositories WHERE repository_id=?', id); dropUninstalledIntegrations(this.store);
-      // A grant made before the repository was enabled goes with it, as a project's grants go with the project.
-      this.store.run('DELETE FROM project_admin_assignments WHERE repository_id=?', id);
-      this.store.audit(user.id, 'repository.removed', id, id);
-      return { deleted: true, repository_id: id, registered: false };
-    });
+    if (!registered) {
+      const removed = this.store.transaction(() => {
+        if (this.store.get('SELECT 1 FROM repositories WHERE id=?', id)) fail(409, 'repository_started');
+        for (const [table, sql] of [
+          ['onboarding_requests', 'DELETE FROM onboarding_requests WHERE repository_id=?'],
+          ['onboarding_receipts', 'DELETE FROM onboarding_receipts WHERE application_id IN (SELECT id FROM onboarding_applications WHERE repository_id=?)'],
+          ['onboarding_applications', 'DELETE FROM onboarding_applications WHERE repository_id=?'],
+          ['onboarding_plans', 'DELETE FROM onboarding_plans WHERE repository_id=?'],
+          ['onboarding_sessions', 'DELETE FROM onboarding_sessions WHERE repository_id=?'],
+          ['github_repository_collaborators', 'DELETE FROM github_repository_collaborators WHERE repository_id=?'],
+          ['github_repository_assignees', 'DELETE FROM github_repository_assignees WHERE repository_id=?'],
+          ['github_repository_member_cache', 'DELETE FROM github_repository_member_cache WHERE repository_id=?'],
+        ] as const) if (this.store.hasTable(table)) this.store.run(sql, id);
+        this.store.run('DELETE FROM installed_repositories WHERE repository_id=?', id); dropUninstalledIntegrations(this.store);
+        // A grant made before the repository was enabled goes with it, as a project's grants go with the project.
+        this.store.run('DELETE FROM project_admin_assignments WHERE repository_id=?', id);
+        this.store.audit(user.id, 'repository.removed', id, id);
+        return { deleted: true, repository_id: id, registered: false };
+      });
+      sshAccess.reconcile();
+      return removed;
+    }
     return this.removeRegistered(user, id);
   }
   private async removeRegistered(user: Actor, id: string): Promise<Json> {
@@ -182,6 +187,7 @@ export class ProjectRemoval {
         this.store.audit(user.id, 'repository.deleted', id, id);
         return { deleted: true, repository_id: id, registered: true };
       });
+      sshAccess.reconcile();
       // The notes volume goes only once the rows are committed: a refusal before or inside the transaction leaves the
       // project, its notes and its evidence intact, and a manager that cannot delete the volume no longer turns a
       // committed deletion into an error. The failure is recorded, and the volume may be left behind.

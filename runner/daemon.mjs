@@ -202,9 +202,18 @@ export async function startRunnerDaemon(options = {}) {
     onAttach: pid => { if (taken.kind === 'agent') sshBroker.rearm(pid, taken.grant, taken.workspace); },
     sshEnv: sshBroker.environment(),
   } : (onSpawn ? { onSpawn } : {});
-  // A finished command's group is released; agents and kept background services stay until their leader exits.
+  // A finished command's group is released; agents and kept background services stay until their leader exits or a reap clears them.
   const releaseSsh = taken => {
-    if (taken.grant && taken.kind === 'command' && taken.request.keep_background !== true) for (const pid of taken.spawned) sshBroker.release(pid);
+    if (taken.grant && taken.kind === 'command' && taken.request.keep_background !== true) {
+      for (const pid of taken.spawned) sshBroker.release(pid);
+    }
+    if (sshBroker && taken.request?.type === 'reap') {
+      if (!taken.request.workspace_id || taken.request.idle === true) sshBroker.clear();
+      else {
+        sshBroker.releaseWorkspace(taken.request.workspace_id, { keepAgents: taken.request.keep_agent === true });
+        sshBroker.sweep();
+      }
+    }
   };
 
   const activeOperations = new Map(); // operationId -> Set<pid>

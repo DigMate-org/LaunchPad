@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { createHash, randomBytes } from 'node:crypto';
 import { once } from 'node:events';
 import { createServer } from 'node:http';
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -11,6 +11,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { spawn } from 'node:child_process';
 import { Docker } from '../../../manager/docker.mjs';
 import { Projects } from '../../../manager/projects.mjs';
+import { AssistantComputers } from '../../../manager/assistant-computers.mjs';
 import { createManagerServer } from '../../../manager/server.mjs';
 import { DockerComputeDriver } from '../../../manager/compute-driver.mjs';
 import { RunnerClient } from '../../../manager/runner-client.mjs';
@@ -69,7 +70,7 @@ test('the manager forwards a run\'s SSH grant only to the daemon, writes address
   const docker = new FakeDocker();
   docker.volumeName = async () => null;
   docker.runnerClient = () => client;
-  docker.runner = (_container, input, timeout) => { docker.runs.push(input); return client.execute(input, { timeoutMs: timeout }); };
+  docker.runner = async (_container, input, timeout) => { docker.runs.push(input); return client.execute(input, { timeoutMs: timeout }); };
   const projects = new Projects({ database: join(dir, 'manager.sqlite'), docker, deployment: 'ssh1434', image: 'approved', runnerSockets: sockets });
   undo.push(() => projects.shutdown());
   // Calls go through the manager's own HTTP routing (manager/server.mjs), which checks the body's fields.
@@ -157,6 +158,46 @@ test('the manager forwards a run\'s SSH grant only to the daemon, writes address
   assert.equal((await execute({ operation_id: opId(), generation: 1, request: { type: 'workspace_agent_continue', workspace_id: taskA }, ssh: grantA2 })).ok, true);
   assert.equal(daemon.ssh.agents.get(agentA.pid).grant.secret, grantA2.grant);
 
+  // Daemon-level regression (#1379/#1434): manager/projects.mjs sends `{ type: 'reap', workspace_id, keep_agent: true }`
+  // after every non-background workspace_command. That reap must keep the live agent's broker registration intact so a
+  // second ssh-gate check still succeeds, while releasing non-agent command registrations; a full reap without keep_agent revokes it.
+  const keepWs = opId();
+  assert.equal((await execute({ operation_id: opId(), generation: 1, request: { type: 'workspace_init', workspace_id: keepWs } })).ok, true);
+  const agentRunner = spawn(process.execPath, ['--input-type=module', '-e', `
+    import { spawnSync } from 'node:child_process';
+    import readline from 'node:readline';
+    for await (const _ of readline.createInterface({ input: process.stdin })) {
+      const r = spawnSync(process.execPath, [process.env.GATE, 'check', process.env.SOCK, process.env.TARGET], { stdio: 'ignore' });
+      console.log(String(r.status));
+    }
+  `], { detached: true, env: { ...process.env, GATE: gate, SOCK: daemon.ssh.socketPath, TARGET: target.id }, stdio: ['pipe', 'pipe', 'inherit'] });
+  undo.push(() => { try { process.kill(-agentRunner.pid, 'SIGKILL'); } catch {} });
+  const keepGrant = { ...ssh, grant: 'rsg_' + randomBytes(32).toString('base64url') };
+  assert.ok(daemon.ssh.register(agentRunner.pid, keepGrant, 'agent', keepWs));
+  const bgCmd = spawn('sleep', ['30'], { detached: true, stdio: 'ignore' });
+  undo.push(() => { try { process.kill(bgCmd.pid, 'SIGKILL'); } catch {} });
+  assert.ok(daemon.ssh.register(bgCmd.pid, keepGrant, 'command', keepWs));
+  const askAgentCheck = () => new Promise(resolve => {
+    agentRunner.stdout.once('data', d => resolve(Number(String(d).trim())));
+    agentRunner.stdin.write('go\n');
+  });
+  const checksBeforeKeepReap = checks.length;
+  assert.equal(await askAgentCheck(), 0);
+  // Running a non-background workspace_command triggers manager/projects.mjs's real post-command reap with keep_agent: true.
+  const runsBeforeWsCmd = docker.runs.length;
+  assert.equal((await execute({ operation_id: opId(), generation: 1, request: { type: 'workspace_command', workspace_id: keepWs, command: 'echo ok', timeout_ms: 20_000 } })).ok, true);
+  assert.ok(docker.runs.slice(runsBeforeWsCmd).some(r => r.type === 'reap' && r.workspace_id === keepWs && r.keep_agent === true),
+    'manager sent real post-command reap with keep_agent: true');
+  assert.equal(daemon.ssh.groups.has(bgCmd.pid), false, 'keep_agent reap still releases command registrations in that workspace');
+  assert.equal(daemon.ssh.agents.get(agentRunner.pid)?.grant.secret, keepGrant.grant, 'keep_agent reap preserves live agent registration');
+  assert.equal(await askAgentCheck(), 0, 'live agent still passes ssh-gate check after keep_agent reap');
+  assert.equal(checks.slice(checksBeforeKeepReap).filter(r => r.authorization === 'Bearer ' + keepGrant.grant).length, 2);
+  // Full workspace reap (without keep_agent) revokes the agent registration so subsequent checks fail.
+  assert.equal((await execute({ operation_id: opId(), generation: 1, request: { type: 'reap', workspace_id: keepWs } })).ok, true);
+  assert.equal(daemon.ssh.agents.get(agentRunner.pid), undefined);
+  assert.notEqual(await askAgentCheck(), 0);
+  agentRunner.stdin.end();
+
   // A compute node (#1380) routes an execute to the same Projects; its driver accepts the grant beside the cluster fields.
   const driver = new DockerComputeDriver({ dataDir: join(dir, 'node'), docker });
   driver.projects = projects; driver.ready = true;
@@ -178,4 +219,173 @@ test('a one-shot exec of the runner never carries an SSH grant', async () => {
   docker.execRunner = async (_container, input) => { sent = input; return { ok: true }; };
   await docker.runner('computer', { operation_id: opId(), type: 'command', command: 'true', ssh: { grant: 'rsg_x' } });
   assert.equal(Object.hasOwn(sent, 'ssh'), false);
+});
+
+test('assistant computers seal /run/bot-runner, forward validated SSH grants, clear ssh_config & broker state on release/reuse, and fail closed on clear error', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'mgr-ac-ssh-')), work = join(dir, 'work'), sockets = join(dir, 'sockets'), homes = join(dir, 'homes');
+  const sockDir = Buffer.byteLength(join(dir, 'sock', 'ssh-agent.sock')) < 100 ? join(dir, 'sock') : mkdtempSync(join('/tmp', 'mgr-ac-ssh-'));
+  for (const path of [work, sockets, homes, sockDir]) mkdirSync(path, { recursive: true, mode: 0o770 });
+  const undo = [];
+  t.after(async () => { for (const step of undo.reverse()) await step(); });
+  undo.push(() => { rmSync(dir, { recursive: true, force: true }); rmSync(sockDir, { recursive: true, force: true }); });
+  const previous = { local: process.env.BOT_LOCAL_EXECUTION, work: process.env.BOT_LOCAL_WORKSPACE };
+  process.env.BOT_LOCAL_EXECUTION = 'true'; process.env.BOT_LOCAL_WORKSPACE = work;
+  undo.push(() => {
+    for (const [name, value] of [['BOT_LOCAL_EXECUTION', previous.local], ['BOT_LOCAL_WORKSPACE', previous.work]]) {
+      if (value === undefined) delete process.env[name]; else process.env[name] = value;
+    }
+  });
+
+  const checks = [];
+  const controlPlane = createServer((req, res) => {
+    let body = ''; req.on('data', data => { body += data; });
+    req.on('end', () => { checks.push({ path: req.url, authorization: req.headers.authorization, body: JSON.parse(body) }); res.end(JSON.stringify({ ok: true })); });
+  });
+  controlPlane.listen(0, '127.0.0.1'); await once(controlPlane, 'listening');
+  undo.push(() => new Promise(resolve => { controlPlane.closeAllConnections(); controlPlane.close(resolve); }));
+
+  const { startRunnerDaemon } = await import('../../../runner/daemon.mjs');
+  const token = randomBytes(32).toString('hex'), socketPath = join(sockDir, 'r.sock');
+  const daemon = await startRunnerDaemon({ socketPath, token, ssh: { upstream: { url: `http://127.0.0.1:${controlPlane.address().port}` } } });
+  undo.push(() => daemon.close());
+  const client = new RunnerClient({ socketPath, token });
+  undo.push(() => client.close());
+
+  const docker = new FakeDocker();
+  docker.homesMount = homes;
+  docker.info = { NCPU: 8, MemTotal: 32 * 1024 ** 3 };
+  await docker.request('POST', '/volumes/create', { Name: 'bot_runner-sockets', Labels: { 'department.bot.kind': 'runner-sockets' } });
+  docker.volumeName = async mount => mount === homes ? 'assistant-homes-vol' : mount === sockets ? 'bot_runner-sockets' : null;
+  docker.runnerClient = () => client;
+  let containerModeReap = false;
+  docker.runner = async (_container, input, timeout) => {
+    docker.runs.push(input);
+    const res = await client.execute(input, { timeoutMs: timeout });
+    // In host-mode unit tests, runner/executor.mjs refuses container-wide kill (`reap_failed`) to protect host PIDs;
+    // daemon releaseSsh (`sshBroker.clear()`) still runs before returning. Toggle containerModeReap to test BOTH the
+    // real fail-closed discard path on reap_failed AND the normal container-mode idle/reuse lifecycle.
+    if (containerModeReap && input.type === 'reap' && !input.workspace_id && !res.ok && res.error === 'reap_failed') {
+      return { ok: true, result: { killed: 0, remaining: 0 } };
+    }
+    return res;
+  };
+
+  const projects = new Projects({ database: join(dir, 'manager.sqlite'), docker, deployment: 'acssh1436', image: 'approved', runnerSockets: sockets });
+  undo.push(() => projects.shutdown());
+  const assistants = new AssistantComputers({
+    docker,
+    db: projects.db,
+    deployment: projects.deployment,
+    image: 'approved',
+    homes,
+    runnerSocket: {
+      prepare: cname => projects.prepareRunnerSocket(cname),
+      seal: info => projects.sealRunnerSocketDir(info),
+      writeSshConfig: (cname, targets) => projects.writeSshConfig(cname, targets),
+      clearSshConfig: cname => projects.clearSshConfig(cname),
+      cleanup: cname => projects.cleanupRunnerSocket(cname),
+    },
+  });
+  undo.push(() => assistants.shutdown());
+
+  const owner = '1'.repeat(32), fence = 'f'.repeat(64);
+  mkdirSync(join(homes, owner, 'home-1'), { recursive: true, mode: 0o700 });
+  const managerToken = randomBytes(32);
+  const { server, recovered } = createManagerServer({ projects, token: managerToken, assistants });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  undo.push(() => new Promise(resolve => { server.closeAllConnections(); server.close(resolve); }));
+  await recovered;
+
+  const acCall = async (method, path, body) => {
+    const res = await fetch(`http://127.0.0.1:${server.address().port}${path}`, {
+      method,
+      headers: { authorization: 'Bearer ' + managerToken.toString('base64'), 'content-type': 'application/json' },
+      ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+    });
+    const value = await res.json();
+    if (res.status !== 200) throw Object.assign(new Error(value.error), { status: res.status });
+    return value.result;
+  };
+
+  // Acquire creates the assistant container and seals /run/bot-runner to 0750 after health succeeds.
+  const acquired = await acCall('PUT', `/v1/assistant-computers/${owner}`, { turn: 'turn-1', fence, home_generation: 1, home_mode: 'rw', harness: true });
+  assert.equal(acquired.state, 'ready');
+  const containerName = assistants.name(owner);
+  const runnerDir = join(sockets, createHash('sha256').update(containerName).digest('hex').slice(0, 24));
+  assert.equal(statSync(runnerDir).mode & 0o777, 0o750);
+
+  // Execute forwards validated SSH grant with normalized project prefix and writes ssh_config + ssh-keys/.
+  const prefixedTarget = { ...target, alias: 'acme__web--build-box' };
+  const grant = 'rsg_' + randomBytes(32).toString('base64url');
+  const ssh = { grant, targets: [prefixedTarget, labBoard], allowed: [prefixedTarget.id] };
+  const cmd = `env | grep -E '^(SSH_|BOT_SSH)' | sort; ${process.execPath} ${gate} check ${daemon.ssh.socketPath} ${prefixedTarget.id} && echo allowed`;
+  const ran = await acCall('POST', `/v1/assistant-computers/${owner}/execute`, {
+    turn: 'turn-1', operation_id: opId(), request: { type: 'command', command: cmd, timeout_ms: 20_000, keep_background: true }, ssh,
+  });
+  assert.equal(ran.ok, true, JSON.stringify(ran));
+  assert.match(ran.result.output, /^allowed$/m);
+  assert.deepEqual(checks.map(row => [row.path, row.authorization, row.body.target]), [['/v1/ssh/check', 'Bearer ' + grant, prefixedTarget.id]]);
+  const config = readFileSync(join(runnerDir, 'ssh_config'), 'utf8');
+  assert.match(config, /^Match originalhost acme__web--build-box exec /m);
+  assert.match(config, /^ {2}HostName acme__web--build-box\.ssh\.bot\.invalid$/m);
+  assert.equal(statSync(join(runnerDir, 'ssh_config')).mode & 0o777, 0o640);
+  assert.deepEqual(readdirSync(join(runnerDir, 'ssh-keys')).sort(), [prefixedTarget.id + '.pub', labBoard.id + '.pub'].sort());
+  // Because keep_background=true, the broker still holds the command group until turn release reaps it.
+  assert.ok(daemon.ssh.groups.size >= 1);
+
+  // Compute node driver routes /v1/assistant-computers/:owner/execute with SSH grants identically.
+  const driver = new DockerComputeDriver({ dataDir: join(dir, 'node'), docker });
+  driver.projects = projects; driver.assistants = assistants; driver.ready = true;
+  const relayed = await driver.dispatchLocalManagerRequest('POST', `/v1/assistant-computers/${owner}/execute`, {
+    turn: 'turn-1', operation_id: opId(), request: { type: 'command', command: 'echo "$SSH_AUTH_SOCK"', timeout_ms: 20_000 }, ssh,
+  });
+  assert.equal(relayed.result.output.trim(), daemon.ssh.socketPath);
+
+  // Invalid SSH grant shapes or non-process calls fail closed with invalid_ssh_grant.
+  await assert.rejects(acCall('POST', `/v1/assistant-computers/${owner}/execute`, {
+    turn: 'turn-1', operation_id: opId(), request: { type: 'assistant_read', path: '/workspace/a' }, ssh,
+  }), /invalid_ssh_grant/);
+  await assert.rejects(acCall('POST', `/v1/assistant-computers/${owner}/execute`, {
+    turn: 'turn-1', operation_id: opId(), request: { type: 'command', command: 'true' }, ssh: { ...ssh, targets: [{ ...prefixedTarget, host: '10.0.0.1' }] },
+  }), /invalid_ssh_grant/);
+
+  // First verify real fail-closed release when reap returns reap_failed (not masked): container is discarded and broker is cleared.
+  const reapFailedRelease = await acCall('POST', `/v1/assistant-computers/${owner}/release`, { turn: 'turn-1', remove: false });
+  assert.equal(reapFailedRelease.state, 'removed');
+  assert.equal(daemon.ssh.groups.size, 0);
+  assert.equal(daemon.ssh.agents.size, 0);
+
+  // Now exercise container-mode idle release + reuse with zero residue.
+  containerModeReap = true;
+  const acquired2 = await acCall('PUT', `/v1/assistant-computers/${owner}`, { turn: 'turn-1b', fence, home_generation: 1, home_mode: 'rw', harness: true });
+  assert.equal(acquired2.state, 'ready');
+  const ran2 = await acCall('POST', `/v1/assistant-computers/${owner}/execute`, {
+    turn: 'turn-1b', operation_id: opId(), request: { type: 'command', command: cmd, timeout_ms: 20_000, keep_background: true }, ssh,
+  });
+  assert.equal(ran2.ok, true, JSON.stringify(ran2));
+  assert.ok(daemon.ssh.groups.size >= 1);
+  const released = await acCall('POST', `/v1/assistant-computers/${owner}/release`, { turn: 'turn-1b', remove: false });
+  assert.equal(released.state, 'idle');
+  assert.equal(daemon.ssh.groups.size, 0);
+  assert.equal(daemon.ssh.agents.size, 0);
+  assert.equal(existsSync(join(runnerDir, 'ssh_config')), false);
+  assert.equal(existsSync(join(runnerDir, 'ssh-keys')), false);
+
+  // Reusing the idle container for a turn without SSH starts clean (and clears any stray ssh_config).
+  await projects.writeSshConfig(containerName, [prefixedTarget]);
+  assert.equal(existsSync(join(runnerDir, 'ssh_config')), true);
+  const reused = await acCall('PUT', `/v1/assistant-computers/${owner}`, { turn: 'turn-2', fence, home_generation: 1, home_mode: 'rw', harness: true });
+  assert.equal(reused.reused, true);
+  assert.equal(existsSync(join(runnerDir, 'ssh_config')), false);
+  const bare = await acCall('POST', `/v1/assistant-computers/${owner}/execute`, {
+    turn: 'turn-2', operation_id: opId(), request: { type: 'command', command: cmd, timeout_ms: 20_000 },
+  });
+  assert.doesNotMatch(bare.result.output, /SSH_AUTH_SOCK|allowed/);
+
+  // If clearing ssh_config fails on release, the manager fails closed by discarding the container.
+  const origClear = assistants.runnerSocket.clearSshConfig;
+  assistants.runnerSocket.clearSshConfig = async () => { throw new Error('EACCES'); };
+  const failedRelease = await acCall('POST', `/v1/assistant-computers/${owner}/release`, { turn: 'turn-2', remove: false });
+  assert.equal(failedRelease.state, 'removed');
+  assistants.runnerSocket.clearSshConfig = origClear;
 });

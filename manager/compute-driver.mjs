@@ -118,6 +118,9 @@ export class DockerComputeDriver {
       modelGateway: () => this.projects.modelGatewayVolume(),
       runnerSocket: {
         prepare: containerName => this.projects.prepareRunnerSocket(containerName),
+        seal: info => this.projects.sealRunnerSocketDir(info),
+        writeSshConfig: (containerName, targets) => this.projects.writeSshConfig(containerName, targets),
+        clearSshConfig: containerName => this.projects.clearSshConfig(containerName),
         cleanup: containerName => this.projects.cleanupRunnerSocket(containerName),
       },
       projectToolsMount: this.projects.projectToolsMount,

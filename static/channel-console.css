@@ -77,6 +77,18 @@
 .feishu-level-choices > label + p { margin: 0 0 var(--space-2) 1.6rem; }
 .feishu-level-items:not([hidden]) { display: grid; gap: var(--space-3); min-width: 0; }
 .feishu-repo-grid:not([hidden]) { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: var(--space-2); max-height: 280px; overflow-y: auto; padding: var(--space-3); background: var(--color-surface); border: 1px solid var(--color-border); border-radius: var(--radius-3); min-width: 0; }
+.feishu-ssh-fieldset { display: grid; gap: var(--space-3); margin: var(--space-3) 0; min-width: 0; }
+.feishu-ssh-picker:not([hidden]) { display: grid; gap: var(--space-3); padding: var(--space-3); background: var(--color-surface-alt); border: 1px solid var(--color-border); border-radius: var(--radius-3); min-width: 0; }
+.feishu-ssh-picker > p { margin: 0; }
+.feishu-ssh-list { display: grid; gap: var(--space-2); max-height: 280px; overflow-y: auto; min-width: 0; }
+.feishu-ssh-item { display: flex; align-items: flex-start; gap: var(--space-3); padding: var(--space-3); background: var(--color-surface); border: 1px solid var(--color-border); border-radius: var(--radius-3); min-height: var(--control-min); min-width: 0; margin: 0; cursor: pointer; }
+.feishu-ssh-item:hover { border-color: var(--color-brand); background: var(--color-hover); }
+.feishu-ssh-item > input[type=checkbox] { flex: none; margin-top: 3px; }
+.feishu-ssh-item-body { display: grid; gap: var(--space-1); flex: 1 1 auto; min-width: 0; }
+.feishu-ssh-item-head { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); min-width: 0; }
+.feishu-ssh-alias { font-size: var(--font-size-2); font-weight: 600; color: var(--color-text); overflow-wrap: anywhere; }
+.feishu-ssh-item-meta { font-size: var(--font-size-1); color: var(--color-text-muted); overflow-wrap: anywhere; }
+.feishu-ssh-warning:not([hidden]) { margin: 0; }
 @media (max-width: 1279px) { .channel-console-layout { grid-template-columns: 210px minmax(0,1fr); } .channel-related { grid-column: 2; } }
 @media (max-width: 767px) {
   .channel-console-layout { grid-template-columns: minmax(0,1fr); }

@@ -27,6 +27,9 @@ const assistants = new AssistantComputers({ docker: projects.docker, db: project
   modelGateway: () => projects.modelGatewayVolume(),
   runnerSocket: {
     prepare: containerName => projects.prepareRunnerSocket(containerName),
+    seal: info => projects.sealRunnerSocketDir(info),
+    writeSshConfig: (containerName, targets) => projects.writeSshConfig(containerName, targets),
+    clearSshConfig: containerName => projects.clearSshConfig(containerName),
     cleanup: containerName => projects.cleanupRunnerSocket(containerName),
   },
   projectToolsMount: projects.projectToolsMount, projectToolsVolume: () => projects.projectToolsVolume(),

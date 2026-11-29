@@ -11,6 +11,7 @@ import type { ChannelEvent } from './types.js';
 import { tenantName } from './applications.js';
 import { chatProfile } from './profiles.js';
 import { deleteConsolidationScope } from '../memory/consolidation-storage.js';
+import { isVerifiedKeyTarget, resolveAssistantSshTargets, sshAccess, toAssistantSshTarget, type ResolvedAssistantSshTarget } from '../projects/ssh-access.js';
 
 // A group binding owns one project scope (a whole organization or chosen repositories), the group's own permission level,
 // and its assistant configuration: model, prompt and Agent harness (#849, #1206, #1249). The scope is held as scoped_grants
@@ -24,7 +25,19 @@ import { deleteConsolidationScope } from '../memory/consolidation-storage.js';
 /** Bot replies of a binding are scoped to it in the local ledger, so another binding or project never reads them back. */
 export const bindingScope = (id: string) => 'binding:' + id;
 const participations = ['mentions', 'questions', 'all'];
+const sshTargetIdPattern = /^[a-f0-9]{48}$/;
 const terminal = (error: unknown) => error instanceof HttpError && error.status < 500;
+/** Parses stored JSON array of SSH target IDs on a group binding, ignoring malformed or duplicate entries. */
+export function parseStoredSshTargetIds(raw: unknown): string[] {
+  if (typeof raw !== 'string' || !raw.trim()) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return [...new Set(parsed.filter((id): id is string => typeof id === 'string' && sshTargetIdPattern.test(id)))];
+  } catch {
+    return [];
+  }
+}
 function optionalText(value: unknown, max: number, field: string): string {
   if (typeof value !== 'string' || value.length > max || value.includes('\0')) return fail(400, 'invalid_field', field);
   return value.trim();
@@ -141,6 +154,10 @@ export function serviceBindingStorage(store: Store): void {
   if (!bindingCols.includes('harness')) store.db.exec("ALTER TABLE channel_service_bindings ADD COLUMN harness TEXT NOT NULL DEFAULT 'pi'");
   // Explicit skill bundle bindings (#1359); NULL follows skills/bundles.json defaults without changing fence() or revision.
   if (!bindingCols.includes('skill_bundle_ids')) store.db.exec('ALTER TABLE channel_service_bindings ADD COLUMN skill_bundle_ids TEXT');
+  // Controlled SSH support for Feishu group assistants (#1436): disabled by default with an explicit target ID allowlist.
+  // Adding defaults leaves untouched bindings' revision and fence() unchanged on upgrade.
+  if (!bindingCols.includes('ssh_enabled')) store.db.exec('ALTER TABLE channel_service_bindings ADD COLUMN ssh_enabled INTEGER NOT NULL DEFAULT 0');
+  if (!bindingCols.includes('ssh_target_ids')) store.db.exec("ALTER TABLE channel_service_bindings ADD COLUMN ssh_target_ids TEXT NOT NULL DEFAULT '[]'");
   migrateEmployees(store);
   migrateLevels(store);
   migrateActionsWrite(store);
@@ -307,6 +324,19 @@ export class ChannelServiceBindings {
       }
     }
     return { projects, paused };
+  }
+  /** Verified key-only SSH hosts currently authorized for this group binding: requires enabled + ssh_enabled + explicit allowlist + live grantor config.write reach. */
+  sshTargets(binding: Row, reachableProjects?: Reachable[]): ResolvedAssistantSshTarget[] {
+    if (!binding.enabled || !binding.ssh_enabled) return [];
+    const allowIds = parseStoredSshTargetIds(binding.ssh_target_ids);
+    if (!allowIds.length) return [];
+    const projects = reachableProjects ?? this.reach(binding, ['config.write']).projects;
+    if (!projects.length) return [];
+    return resolveAssistantSshTargets(this.store, {
+      projectIds: projects.map(p => p.id),
+      includeAllGlobal: false,
+      allowIds,
+    });
   }
   /** Resolves a model-supplied repository (full name or project ID) inside the reachable scope; anything else is refused. */
   project(binding: Row, repository: unknown, capabilities = ['tasks.read']): Reachable | null {
@@ -512,15 +542,61 @@ export class ChannelServiceBindings {
     return next;
   }
   /**
+   * Validates explicit `ssh_target_ids` against the selected scope, actor's `config.write` authority and host verification.
+   * When omitted on an edit, preserves previously saved IDs that remain verified inside the new scope.
+   */
+  private sshTargetIdsInput(
+    actor: ActorContext,
+    scope: { kind: string; rows: { tenant_id: string; project_id: string | null }[] },
+    value: unknown,
+    previous?: Row,
+  ): string[] {
+    const scopeProjects = this.scopeProjectIds(scope);
+    if (value === undefined) {
+      const prev = parseStoredSshTargetIds(previous?.ssh_target_ids);
+      if (!prev.length || !scopeProjects.length) return [];
+      const allowed = new Set(resolveAssistantSshTargets(this.store, {
+        projectIds: scopeProjects,
+        includeAllGlobal: false,
+        allowIds: prev,
+      }).map(entry => String(entry.row.id)));
+      return prev.filter(id => allowed.has(id));
+    }
+    if (!Array.isArray(value) || value.length > 256 || value.some(id => typeof id !== 'string' || !sshTargetIdPattern.test(id)) || new Set(value).size !== value.length) {
+      return fail(400, 'channel_service_ssh_target_invalid', 'ssh_target_ids');
+    }
+    const ids = value as string[];
+    if (!ids.length) return [];
+    const scopeSet = new Set(scopeProjects);
+    const hasTable = this.store.hasTable('ssh_targets');
+    for (const targetId of ids) {
+      const row = hasTable ? this.store.get('SELECT * FROM ssh_targets WHERE id=?', targetId) : undefined;
+      if (!row) return fail(403, 'channel_service_ssh_target_forbidden', 'ssh_target_ids');
+      const covering = row.owner_project
+        ? (scopeSet.has(String(row.owner_project)) ? [String(row.owner_project)] : [])
+        : this.store.all('SELECT repository_id FROM ssh_target_projects WHERE target_id=?', targetId)
+          .map(r => String(r.repository_id))
+          .filter(pid => scopeSet.has(pid));
+      if (!covering.length || !covering.some(pid => permitted(() => authorize(actor, 'config.write', { project_id: pid })))) {
+        return fail(403, 'channel_service_ssh_target_forbidden', 'ssh_target_ids');
+      }
+      if (!isVerifiedKeyTarget(row)) {
+        return fail(400, 'channel_service_ssh_target_unverified', 'ssh_target_ids');
+      }
+    }
+    return ids;
+  }
+  /**
    * Bind (or rebind) a group. The editor holds config.write over the whole new scope. The first configurer becomes the owner
    * and must be bound to Feishu through the group's app and currently in the group; the owner's later edits need the same.
    * Changing an existing binding needs its owner or someone who governs it, who may do so from outside the group.
    */
   async configure(actor: ActorContext, id: string, input: Json): Promise<Json> {
-    fields(input, ['scope', 'participation', 'level', 'permissions', 'model_id', 'prompt', 'harness', 'skill_bundle_ids', 'enabled', 'expected_revision']);
+    fields(input, ['scope', 'participation', 'level', 'permissions', 'model_id', 'prompt', 'harness', 'skill_bundle_ids', 'ssh_enabled', 'ssh_target_ids', 'enabled', 'expected_revision']);
     assertCurrent(actor);
     if (!Number.isSafeInteger(input.expected_revision)) fail(400, 'expected_revision_required', 'expected_revision');
     if (typeof input.enabled !== 'boolean') fail(400, 'invalid_field', 'enabled');
+    if (input.ssh_enabled !== undefined && typeof input.ssh_enabled !== 'boolean') fail(400, 'invalid_field', 'ssh_enabled');
     const previous = this.get(id);
     if ((previous?.revision ?? 0) !== input.expected_revision) fail(409, 'channel_revision_conflict', 'expected_revision');
     if (previous && !this.manageable(actor, previous)) fail(403, 'channel_service_binding_forbidden');
@@ -538,6 +614,7 @@ export class ChannelServiceBindings {
       ? validateServiceSkillBundleIds(input.skill_bundle_ids, 'skill_bundle_ids')
       : parseStoredServiceSkillBundles(previous?.skill_bundle_ids);
     const storedSkillBundleIds = skillBundleIds === null ? null : JSON.stringify(skillBundleIds);
+    const sshEnabled = input.ssh_enabled !== undefined ? input.ssh_enabled : Boolean(previous?.ssh_enabled);
     const permissions = this.levelInput(input, previous);
     const previewScope = this.scopeInput(actor, input.scope, chat);
     const resolveModel = (scope: { kind: string; rows: { tenant_id: string; project_id: string | null }[] }): string | null => {
@@ -551,6 +628,7 @@ export class ChannelServiceBindings {
     };
     const modelId = resolveModel(previewScope);
     this.modelScope(modelId, previewScope);
+    this.sshTargetIdsInput(actor, previewScope, input.ssh_target_ids, previous);
     const identity = !previous || !this.governs(actor, previous) ? this.employees.feishuIdentity(chat, actor.principal_id) : undefined;
     // The audience lookup is a network call; the decision below reads the snapshot it stored, inside the transaction.
     if (identity) await this.employees.verify(id, true);
@@ -563,6 +641,8 @@ export class ChannelServiceBindings {
       const locked = this.get(id);
       if ((locked?.revision ?? 0) !== input.expected_revision) fail(409, 'channel_revision_conflict', 'expected_revision');
       if (locked && !this.manageable(actor, locked)) fail(403, 'channel_service_binding_forbidden');
+      const nextSshTargetIds = this.sshTargetIdsInput(actor, scope, input.ssh_target_ids, locked);
+      const storedSshTargetIds = JSON.stringify(nextSshTargetIds);
       const time = Date.now(), principal = locked?.principal_id ?? randomId(), binding = locked?.id ?? randomId(), next = (locked?.revision ?? 0) + 1;
       const before = locked ? activeScopes(this.store, principal) : [];
       if (locked) this.store.run('UPDATE principals SET active=1,maintenance=? WHERE id=?', 'channel-binding:' + id, principal);
@@ -572,21 +652,22 @@ export class ChannelServiceBindings {
       const items = permissions;
       for (const row of scope.rows) grant(this.store, principal, id, row.tenant_id, row.project_id, actor.principal_id, time, items);
       if (locked) {
-        this.store.run(`UPDATE channel_service_bindings SET service_role_id=?,scope=?,configured_by=?,participation=?,permissions=?,model_id=?,prompt=?,harness=?,skill_bundle_ids=?,enabled=1,revision=?,updated_at=? WHERE id=?`,
-          groupAssistant, scope.kind, actor.principal_id, participation, stored(items), nextModel, prompt, harness, storedSkillBundleIds, next, time, binding);
+        this.store.run(`UPDATE channel_service_bindings SET service_role_id=?,scope=?,configured_by=?,participation=?,permissions=?,model_id=?,prompt=?,harness=?,skill_bundle_ids=?,ssh_enabled=?,ssh_target_ids=?,enabled=1,revision=?,updated_at=? WHERE id=?`,
+          groupAssistant, scope.kind, actor.principal_id, participation, stored(items), nextModel, prompt, harness, storedSkillBundleIds, sshEnabled ? 1 : 0, storedSshTargetIds, next, time, binding);
         // Preserve a pre-#1249 binding's persistent assistant HOME when migrating its role slot to group-assistant;
         // AssistantHomes.prepare() still seals the HOME if repositories were narrowed.
         if (locked.service_role_id !== groupAssistant && this.store.hasTable('assistant_homes')) {
           this.store.run('UPDATE assistant_homes SET service_role_id=? WHERE binding_id=? AND service_role_id=?', groupAssistant, binding, locked.service_role_id);
         }
-      } else this.store.run(`INSERT INTO channel_service_bindings(id,chat_id,service_role_id,scope,principal_id,configured_by,owner_id,participation,permissions,model_id,prompt,harness,skill_bundle_ids,enabled,revision,created_at,updated_at)
-        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,1,?,?,?)`, binding, id, groupAssistant, scope.kind, principal, actor.principal_id, actor.principal_id, participation, stored(items), nextModel, prompt, harness, storedSkillBundleIds, next, time, time);
+      } else this.store.run(`INSERT INTO channel_service_bindings(id,chat_id,service_role_id,scope,principal_id,configured_by,owner_id,participation,permissions,model_id,prompt,harness,skill_bundle_ids,ssh_enabled,ssh_target_ids,enabled,revision,created_at,updated_at)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,?,?,?)`, binding, id, groupAssistant, scope.kind, principal, actor.principal_id, actor.principal_id, participation, stored(items), nextModel, prompt, harness, storedSkillBundleIds, sshEnabled ? 1 : 0, storedSshTargetIds, next, time, time);
       invalidateIfLost(this.store, principal, before, 'channel_service_binding_configured');
       // Summaries and replies derived under the previous scope must not return into the new one.
       this.store.run('DELETE FROM channel_chat_summaries WHERE chat_id=?', id);
       this.store.audit(actor.principal_id, 'channel.service_binding.configured', binding);
       return this.view(this.get(id)!);
     });
+    sshAccess.reconcile();
     // #1360: a group is named when it is bound, or on a later edit while it still has no name, so its assistant and the
     // schedule destinations can call it by name. Only after the binding is saved: a failed lookup never undoes it.
     if (previous?.enabled && chat.display_name) return saved;
@@ -620,6 +701,7 @@ export class ChannelServiceBindings {
       return this.view(this.get(binding.chat_id)!);
     });
     this.onDisabled?.(String(binding.chat_id));
+    sshAccess.reconcile();
     return result;
   }
   private usage(chatId: string): Json {
@@ -643,6 +725,14 @@ export class ChannelServiceBindings {
     if (state === 'active' && gaps.length) { state = 'paused'; error = 'channel_service_model_unavailable'; }
     const organization = grants.find(g => g.scope === 'tenant'), chat = this.store.get('SELECT h.chat_id,c.app_name,c.owner_tenant FROM channel_chats h LEFT JOIN channel_connectors c ON c.id=h.connector_id WHERE h.id=?', binding.chat_id);
     const username = (principal: string) => this.store.get('SELECT username FROM users WHERE id=?', principal)?.username ?? null;
+    const storedSshIds = parseStoredSshTargetIds(binding.ssh_target_ids);
+    const sshReach = binding.enabled ? this.reach(binding, ['config.write']) : { projects: [], paused: [] };
+    const activeSshTargets = binding.enabled && binding.ssh_enabled ? this.sshTargets(binding, sshReach.projects) : [];
+    const checkScopeIds = binding.enabled ? sshReach.projects.map(p => p.id) : scopeProjects(this.store, binding.principal_id);
+    const validStoredSshIds = storedSshIds.length && checkScopeIds.length
+      ? new Set(resolveAssistantSshTargets(this.store, { projectIds: checkScopeIds, includeAllGlobal: false, allowIds: storedSshIds }).map(entry => String(entry.row.id)))
+      : new Set<string>();
+    const sshUnavailableCount = storedSshIds.filter(id => !validStoredSshIds.has(id)).length;
     return { id: binding.id, chat_id: binding.chat_id, chat: { id: binding.chat_id, chat_id: chat?.chat_id ?? null, organization: chat?.owner_tenant || null, ...chatProfile(this.store, binding.chat_id) },
       model_id: binding.model_id ?? null,
       model: modelRow ? { id: modelRow.id, provider_name: modelRow.provider_name ?? null, model_name: modelRow.model_name, api_url: modelRow.api_url, key_configured: !!modelRow.api_key, project_id: modelRow.repository_id ?? null } : null,
@@ -650,6 +740,10 @@ export class ChannelServiceBindings {
       harness: String(binding.harness ?? 'pi'),
       skill_bundle_ids: parseStoredServiceSkillBundles(binding.skill_bundle_ids),
       effective_skill_bundle_ids: parseStoredServiceSkillBundles(binding.skill_bundle_ids) ?? defaultServiceRoleBundleIds(groupAssistant),
+      ssh_enabled: Boolean(binding.ssh_enabled),
+      ssh_target_ids: storedSshIds,
+      ssh_targets: activeSshTargets.map(toAssistantSshTarget) as unknown as Json,
+      ssh_unavailable_count: sshUnavailableCount,
       usage: this.usage(binding.chat_id),
       model_gaps: gaps,
       scope: { kind: binding.scope, organization: organization ? { id: organization.tenant_id, name: tenantName(this.store, organization.tenant_id) } : null,
@@ -666,6 +760,7 @@ export class ChannelServiceBindings {
     const bindings = this.store.all('SELECT * FROM channel_service_bindings ORDER BY created_at,id').filter(b => platform || chats.some(c => c.id === b.chat_id) ||
       b.owner_id === actor.principal_id || b.configured_by === actor.principal_id || this.grants(b).some(g => g.grantor_id === actor.principal_id) || this.governs(actor, b));
     const projects = listEffectiveProjectAccess(this.store, actor.principal_id).filter(p => p.can_configure), configurable = new Set(projects.map(p => String(p.id)));
+    const projectNameById = new Map(projects.map(p => [String(p.id), String(p.full_name)]));
     const organizations = this.store.all('SELECT * FROM tenants ORDER BY display_name').filter(t => {
       try { authorize(actor, 'config.write', { tenant_id: t.id }); return true; } catch (error) { if (!terminal(error)) throw error; return false; }
     }).map(t => ({ id: t.id, name: tenantName(this.store, t.id) }));
@@ -684,6 +779,23 @@ export class ChannelServiceBindings {
         return { id: m.id, provider_name: m.provider_name ?? null, model_name: m.model_name, api_url: m.api_url, key_configured: m.api_key !== null,
           project_id: m.repository_id ?? null, all_projects: m.repository_id === null && !m.restricted, authorized_projects: authorized };
       });
+    // Verified key-only SSH hosts selectable for group bindings (#1436): scoped strictly to the caller's configurable projects,
+    // without exposing real host addresses, ports, usernames, jump addresses or keys.
+    const sshTargets = configurable.size
+      ? resolveAssistantSshTargets(this.store, { projectIds: [...configurable], includeAllGlobal: false }).map(entry => {
+        const coveringIds = entry.scope === 'project'
+          ? [String(entry.row.owner_project)]
+          : this.store.all('SELECT repository_id FROM ssh_target_projects WHERE target_id=?', entry.row.id)
+            .map(r => String(r.repository_id))
+            .filter(pid => configurable.has(pid))
+            .sort((a, b) => (projectNameById.get(a) ?? a).localeCompare(projectNameById.get(b) ?? b));
+        return {
+          ...toAssistantSshTarget(entry),
+          project_ids: coveringIds,
+          project_names: coveringIds.map(pid => projectNameById.get(pid) ?? pid),
+        };
+      })
+      : [];
     const fallbackModel = defaultSharedModel(this.store);
     const defaultModelId = fallbackModel && models.some(m => m.id === fallbackModel) ? fallbackModel : null;
     return { bindings: bindings.map(b => { const governs = this.governs(actor, b);
@@ -692,6 +804,7 @@ export class ChannelServiceBindings {
       models, default_model_id: defaultModelId, default_prompt: defaultGroupAssistantPrompt,
       skill_bundles: serviceSkillBundleCatalog() as unknown as Json,
       default_skill_bundle_ids: defaultServiceRoleBundleIds(groupAssistant),
+      ssh_targets: sshTargets as unknown as Json,
       levels: bindingLevels.map(level => ({ id: level, permissions: levelPermissions(level) })),
       github_levels: bindingGithubLevels.map(level => ({ id: level, permissions: githubLevelPermissions(level) })),
       default_permissions: levelPermissions('read'),

@@ -5,6 +5,7 @@ import { activeScopes, authorize, createProjectServicePrincipal, invalidateIfLos
 import { projectCapabilities, explicitDelegationCapabilities } from './storage.js';
 import { revokeIdentity } from './bindings.js';
 import { githubConnection } from './github-status.js';
+import { sshAccess } from '../projects/ssh-access.js';
 
 // A grant names two people: the holder and, when one was recorded, the person who granted it. Both resolve the same
 // way — verified GitHub identity first, then local username, then the raw id — so the console never guesses at one.
@@ -142,7 +143,9 @@ export function identityApi(store: Store, user: Actor, token: string, method: st
       const before = activeScopes(store, grant.principal_id);
       store.run('UPDATE scoped_grants SET revoked_at=? WHERE id=?', Date.now(), grant.id);
       invalidateIfLost(store, grant.principal_id, before, 'delegation.revoked'); store.audit(user.id, 'delegation.revoked', grant.id, grant.project_id);
-    }); return { ok: true };
+    });
+    sshAccess.reconcile();
+    return { ok: true };
   }
   return undefined;
 }

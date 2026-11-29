@@ -390,6 +390,9 @@ const employeeErrors = { channel_employee_revalidation_required: '群成员正�
   channel_service_permission_invalid: '逐项设置里有无效的选项，请刷新本页后重新选择。',
   channel_service_model_unavailable: '所选模型没有授权给本群范围内的全部项目，本群暂停回答。',
   channel_service_model_not_configured: '本群尚未配置模型，请维护人在本群配置中选择可用模型。',
+  channel_service_ssh_target_invalid: '所选 SSH 远程主机参数格式无效，请刷新页面后重新选择。',
+  channel_service_ssh_target_forbidden: '部分所选 SSH 远程主机不在当前群的仓库范围内，或你缺少对应项目的配置权限，请刷新页面后重新选择。',
+  channel_service_ssh_target_unverified: '仅支持勾选已通过连接验证的密钥认证 SSH 主机，请先在 SSH 远程主机页完成验证。',
   shared_model_required: '绑定整个组织时只能选择部署共享模型。',
   model_not_found: '所选模型已不存在，请刷新本页重新选择。',
   service_role_model_not_configured: '管理助手尚未配置模型，请超级管理员在「全局设置 → 管理助手」中选择。' };

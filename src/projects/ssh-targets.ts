@@ -5,7 +5,7 @@ import { fail, fields, randomId, type Json } from '../core/security.js';
 import { requireProjectConfigWrite } from './service.js';
 import type { Row, Store } from '../storage/database.js';
 import { probeSshConnection, testSshTarget } from './ssh-target-test.js';
-import { sshPublicKey } from './ssh-access.js';
+import { sshAccess, sshPublicKey } from './ssh-access.js';
 
 const columns = 'id,owner_project,alias,host,port,username,host_key_sha256,auth,route,jump_id,relay_node,allowed_roles,allow_untrusted_pr,jump_host,jump_port,jump_username,jump_host_key_sha256,verified,verified_at';
 const probeParameters = ['target_id', 'address', 'private_key', 'jump_address', 'jump_private_key', 'reuse_target_key_for_jump'];
@@ -455,7 +455,7 @@ export function sshTargetsApi(store: Store, user: Actor, method: string, url: UR
     if (method === 'PUT' && (global.auth !== 'key' || global.verified !== 1)) {
       return fail(400, 'ssh_target_unverified');
     }
-    return store.transaction(() => {
+    const result = store.transaction(() => {
       if (method === 'PUT') {
         if (store.get('SELECT 1 FROM ssh_targets WHERE owner_project=? AND alias=?', project, global.alias)) fail(409, 'ssh_alias_in_use');
         store.run('INSERT OR IGNORE INTO ssh_target_projects VALUES(?,?)', project, id);
@@ -465,6 +465,8 @@ export function sshTargetsApi(store: Store, user: Actor, method: string, url: UR
       store.audit(user.id, method === 'PUT' ? 'ssh_target.bound' : 'ssh_target.unbound', id, project);
       return { id };
     });
+    if (method === 'DELETE') sshAccess.reconcile();
+    return result;
   }
 
   if (action || (id ? !['PUT', 'DELETE'].includes(method) : method !== 'POST')) return fail(405, 'method_not_allowed');
@@ -474,11 +476,13 @@ export function sshTargetsApi(store: Store, user: Actor, method: string, url: UR
   if (id && method === 'DELETE') {
     fields(input, []);
     if (store.get('SELECT 1 FROM ssh_targets WHERE jump_id=?', id)) return fail(409, 'ssh_target_in_use');
-    return store.transaction(() => {
+    const result = store.transaction(() => {
       store.run('DELETE FROM ssh_targets WHERE id=?', id);
       store.audit(user.id, 'ssh_target.deleted', id, project);
       return { id };
     });
+    sshAccess.reconcile();
+    return result;
   }
 
   rejectPasswordInput(input);
@@ -565,7 +569,7 @@ export function sshTargetsApi(store: Store, user: Actor, method: string, url: UR
     }, 'ssh-target:' + targetId)
     : null;
 
-  return store.transaction(() => {
+  const saved = store.transaction(() => {
     if (rawTargets(store, project).some(target => target.id !== targetId && target.alias === alias)) fail(409, 'ssh_alias_in_use');
     if (!project && id && store.get(`SELECT 1 FROM ssh_target_projects b JOIN ssh_targets t ON t.owner_project=b.repository_id
         WHERE b.target_id=? AND t.alias=?`, id, alias)) fail(409, 'ssh_alias_in_use');
@@ -600,4 +604,6 @@ export function sshTargetsApi(store: Store, user: Actor, method: string, url: UR
       jump_host_key_sha256: jumpHostKeySha256,
     };
   });
+  if (id) sshAccess.reconcile();
+  return saved;
 }

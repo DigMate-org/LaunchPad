@@ -3,6 +3,7 @@ import { lstat } from 'node:fs/promises';
 import { ManagerError } from './docker.mjs';
 import { CONSERVATIVE_FALLBACK_CPUS, CONSERVATIVE_FALLBACK_MEMORY_MB, clampMemoryToHost, hostMemoryCap, resourceBounds, validResource } from './computer-resources.mjs';
 import { logFailure, validateCall as validateProjectCall } from './projects.mjs';
+import { SSH_AGENT_TYPES, SSH_COMMAND_TYPES, validSshGrant } from '../runner/ssh-config.mjs';
 
 /**
  * Assistant computers (#457): one short-lived container per conversation owner (a group, or a person's private chats and
@@ -394,8 +395,19 @@ export class AssistantComputers {
         const running = current && (await this.inspect(owner).catch(() => null))?.State?.Running === true;
         if (running) {
           const reused = lease.state === 'idle';
-          lease.state = 'busy'; lease.turn = turn; lease.renewed = now;
-          return { state: 'ready', reused, computer: this.view(lease) };
+          let clean = true;
+          if (reused && this.runnerSocket?.clearSshConfig) {
+            try {
+              await this.runnerSocket.clearSshConfig(this.name(owner));
+            } catch (error) {
+              logFailure(`assistant computer ${owner} reused ssh config clear failed, replaced`, error);
+              clean = false;
+            }
+          }
+          if (clean) {
+            lease.state = 'busy'; lease.turn = turn; lease.renewed = now;
+            return { state: 'ready', reused, computer: this.view(lease) };
+          }
         }
         // A changed fence, HOME generation or mode, other resources or image, or a container past its lifetime: replaced,
         // keeping the owner's slot.
@@ -529,6 +541,7 @@ export class AssistantComputers {
       })
       : await this.docker.runner(name, { operation_id: randomBytes(24).toString('hex'), type: 'health' });
     if (!health?.ok || !health.result?.ready) throw new ManagerError('runner_not_ready');
+    if (preparedSocket) await this.runnerSocket?.seal?.(preparedSocket);
   }
   held(owner, turn) {
     const lease = this.leases.get(owner);
@@ -554,6 +567,13 @@ export class AssistantComputers {
   }
   async execute(owner, input) {
     this.validate(owner);
+    let ssh = null;
+    if (input && typeof input === 'object' && Object.hasOwn(input, 'ssh')) {
+      const { ssh: grant, ...rest } = input;
+      if (![...SSH_COMMAND_TYPES, ...SSH_AGENT_TYPES].includes(rest.request?.type)) throw new ManagerError('invalid_ssh_grant', 400);
+      try { ssh = validSshGrant(grant); } catch { throw new ManagerError('invalid_ssh_grant', 400); }
+      input = rest;
+    }
     if (!input || Object.keys(input).some(k => !['turn', 'operation_id', 'request'].includes(k)) || !turnPattern.test(input.turn || '') || !idPattern.test(input.operation_id || '')) throw new ManagerError('invalid_operation', 400);
     const lease = this.held(owner, input.turn);
     validateCall(input.request, lease.harness);
@@ -565,7 +585,9 @@ export class AssistantComputers {
       : input.request.type === 'assistant_archive_extract' ? 180_000 : 90_000;
     lease.inflight++; lease.renewed = Date.now();
     try {
-      return await this.docker.runner(this.name(owner), { ...input.request, operation_id: input.operation_id }, timeoutMs);
+      const containerName = this.name(owner);
+      if (ssh) await this.runnerSocket?.writeSshConfig?.(containerName, ssh.targets);
+      return await this.docker.runner(containerName, { ...input.request, operation_id: input.operation_id, ...(ssh ? { ssh } : {}) }, timeoutMs);
     } catch (error) {
       if (lease.removed) throw new ManagerError('assistant_computer_released', 410);
       throw error;
@@ -584,6 +606,15 @@ export class AssistantComputers {
       if (!reaped?.ok) { logFailure(`assistant computer ${owner} reap failed, removed`, reaped?.error || 'no detail'); await this.discard(lease, 'reap_failed'); return { state: 'removed', released: true }; }
       // The runner journal only serves retries within a turn; clearing it keeps the tmpfs for the next turn's work.
       await this.docker.runner(this.name(owner), { operation_id: randomBytes(24).toString('hex'), type: 'journal_clear' }).catch(error => logFailure(`assistant computer ${owner} journal clear failed`, error));
+      if (this.runnerSocket?.clearSshConfig) {
+        try {
+          await this.runnerSocket.clearSshConfig(this.name(owner));
+        } catch (error) {
+          logFailure(`assistant computer ${owner} ssh config clear failed, removed`, error);
+          await this.discard(lease, 'ssh_clear_failed');
+          return { state: 'removed', released: true };
+        }
+      }
       lease.state = 'idle'; lease.turn = null; lease.used = Date.now();
       return { state: 'idle', released: true };
     });

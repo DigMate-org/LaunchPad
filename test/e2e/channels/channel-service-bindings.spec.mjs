@@ -1,7 +1,10 @@
 import { test, expect } from '@playwright/test';
+import { randomBytes } from 'node:crypto';
+import ssh2 from 'ssh2';
 import { harness, setup, account, repository } from '../../fixtures/helpers.mjs';
 import { transport, connector, bindFixture, inGroup, post } from '../../fixtures/channel-fixture.mjs';
 import { TaskEngine } from '../../../dist/agent/engine.js';
+import { sshPublicKey } from '../../../dist/projects/ssh-access.js';
 
 for (const width of [1440, 390]) test(`maintainer binds a group to the repository assistant over chosen repositories, chooses its permission level, manages schedules inside Feishu conversations and disables it at ${width}px (protocol fixtures)`, async ({ page }) => {
   const wire = transport(), errors = [], h = await harness(undefined, undefined, store => ({
@@ -165,6 +168,154 @@ test('saving explains an app without the member scope, and a gateway page, inste
     const boundRow = page.getByRole('article', { name: '群聊助手绑定' });
     await expect(boundRow.getByText('生效中', { exact: true })).toBeVisible();
     await expect(boundRow.getByText('未配置模型', { exact: true })).toBeVisible();
+    expect(errors).toEqual([]);
+  } finally { await h.stop(); }
+});
+
+function seedSshTarget(store, { alias, ownerProject = null, host = '198.51.100.42', port = 2242, verified = 1, jumpHost = null }) {
+  const id = randomBytes(24).toString('hex');
+  let pair, pub;
+  for (;;) {
+    pair = ssh2.utils.generateKeyPairSync('ed25519');
+    pub = sshPublicKey(pair.private);
+    if (pub) break;
+  }
+  const sealed = store.secrets.seal({ private_key: pair.private }, 'ssh-target:' + id);
+  store.run(
+    `INSERT INTO ssh_targets(id,owner_project,alias,host,port,username,host_key_sha256,auth,sealed,route,jump_id,allowed_roles,allow_untrusted_pr,public_key,relay_node,jump_host,jump_port,jump_username,jump_host_key_sha256,verified,verified_at)
+     VALUES(?,?,?,?,?,'deploy',?,'key',?,'tunnel',NULL,'[]',0,?,NULL,?,?,?,?,?,?)`,
+    id, ownerProject, alias, host, port, 'SHA256:' + 'A'.repeat(43), sealed, pub,
+    jumpHost, jumpHost ? 22 : null, jumpHost ? 'bastion' : null, jumpHost ? 'SHA256:' + 'J'.repeat(43) : null,
+    verified, verified ? new Date().toISOString() : null,
+  );
+  return id;
+}
+
+for (const width of [1440, 390]) test(`Feishu group SSH toggle defaults off, filters verified hosts by scope, persists allowlist, hides real addresses, and respects project admin scope at ${width}px`, async ({ page }) => {
+  const wire = transport(), errors = [], h = await harness(undefined, undefined, store => ({
+    engine: new TaskEngine(store, { call: async () => null }), channels: { origin: 'https://console.example.test', fetch: wire.fetch, longConnections: false }
+  }));
+  page.on('pageerror', error => errors.push(error.message));
+  try {
+    const { admin, password } = await setup(h), a = await account(admin);
+    await repository(admin, a.id, '101');
+    await repository(admin, a.id, '102');
+    const id = await connector(admin), principal = (await admin('/api/auth/me')).value.id;
+    bindFixture(h, id, principal);
+    const quiet = inGroup('', 'ou_alice'); quiet.event.message.mentions = []; quiet.event.message.content = JSON.stringify({ text: 'SSH setup discussion' }); await post(h, id, quiet);
+
+    const globalBound101 = seedSshTarget(h.store, { alias: 'shared-lab', ownerProject: null, host: '198.51.100.77', port: 2299 });
+    h.store.run('INSERT INTO ssh_target_projects(repository_id,target_id) VALUES(?,?)', '101', globalBound101);
+    seedSshTarget(h.store, { alias: 'unbound-global', ownerProject: null, host: '198.51.100.88', port: 2288 });
+    const proj101Host = seedSshTarget(h.store, { alias: 'prod-1', ownerProject: '101', host: '198.51.100.11', port: 2211, jumpHost: '198.51.100.2' });
+    const proj102Host = seedSshTarget(h.store, { alias: 'prod-1', ownerProject: '102', host: '198.51.100.22', port: 2222 });
+    seedSshTarget(h.store, { alias: 'unverified-101', ownerProject: '101', verified: 0 });
+
+    await page.setViewportSize({ width, height: 900 });
+    await page.goto(h.admin + '/#/identity/feishu/groups/new');
+    await page.getByLabel('用户名', { exact: true }).fill('administrator');
+    await page.getByLabel('密码', { exact: true }).fill(password);
+    await page.getByRole('button', { name: '登录', exact: true }).click();
+
+    const sshSection = page.getByTestId('group-ssh-section');
+    const sshToggle = page.getByTestId('group-ssh-toggle');
+    const sshPicker = page.getByTestId('group-ssh-picker');
+    await expect(sshSection).toBeVisible();
+    await expect(sshToggle).not.toBeChecked();
+    await expect(sshPicker).toBeHidden();
+
+    // Selecting project 101 and toggling SSH ON reveals only 101's verified hosts (global bound + prefixed project host).
+    await page.getByRole('checkbox', { name: 'fixture/project-101', exact: true }).check();
+    await sshToggle.check();
+    await expect(sshPicker).toBeVisible();
+    const targetsList = page.getByTestId('group-ssh-targets');
+    await expect(targetsList).toContainText('shared-lab');
+    await expect(targetsList).toContainText('fixture__project-101--prod-1');
+    await expect(targetsList).toContainText('经跳板机');
+    await expect(targetsList).not.toContainText('fixture__project-102--prod-1');
+    await expect(targetsList).not.toContainText('unbound-global');
+    await expect(targetsList).not.toContainText('unverified-101');
+    // Real host IPs and ports never appear in the console DOM.
+    const bodyText = await page.locator('#feishu-group-editor').innerText();
+    expect(bodyText).not.toMatch(/198\.51\.100\.|2299|2288|2211|2222/);
+
+    // Checking project 102 dynamically adds 102's prefixed host.
+    await page.getByRole('checkbox', { name: 'fixture/project-102', exact: true }).check();
+    await expect(targetsList).toContainText('fixture__project-102--prod-1');
+
+    // Check shared-lab via keyboard Space (verifying focus stays on the checkbox) and fixture__project-101--prod-1, leave 102 unchecked, then save.
+    const sharedBox = page.locator(`input[data-ssh-target-id="${globalBound101}"]`);
+    await sharedBox.focus();
+    await page.keyboard.press('Space');
+    await expect(sharedBox).toBeChecked();
+    await expect(sharedBox).toBeFocused();
+    await page.locator(`input[data-ssh-target-id="${proj101Host}"]`).check();
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+    await page.getByRole('button', { name: '保存群聊助手', exact: true }).click();
+    await expect(page).toHaveURL(/#\/identity\/feishu$/);
+
+    const bindingCard = page.getByRole('article', { name: '群聊助手绑定' });
+    await expect(bindingCard.getByText('SSH 2 台', { exact: true })).toBeVisible();
+    await expect(bindingCard).toContainText('fixture__project-101--prod-1');
+    await expect(bindingCard).toContainText('shared-lab');
+    await expect(bindingCard).not.toContainText('fixture__project-102--prod-1');
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+
+    // Reopen editor and verify round-trip persistence + unavailable host warning when one checked host is deleted.
+    h.store.run('DELETE FROM ssh_targets WHERE id=?', proj101Host);
+    await bindingCard.getByRole('link', { name: '配置群聊助手', exact: true }).click();
+    await expect(sshToggle).toBeChecked();
+    await expect(page.getByTestId('group-ssh-unavailable-warning')).toContainText('1 台 SSH 主机已不可用');
+    await expect(page.locator(`input[data-ssh-target-id="${globalBound101}"]`)).toBeChecked();
+    await expect(page.locator(`input[data-ssh-target-id="${proj102Host}"]`)).not.toBeChecked();
+    // Saving cleanly drops the deleted host without throwing a 403/400.
+    await page.getByRole('button', { name: '保存群聊助手', exact: true }).click();
+    await expect(page).toHaveURL(/#\/identity\/feishu$/);
+    await expect(bindingCard.getByText('SSH 1 台', { exact: true })).toBeVisible();
+
+    // Verify DB state after cleanup, then test toggling SSH back OFF and saving (non-default -> default round-trip).
+    const row = h.store.get('SELECT ssh_enabled, ssh_target_ids FROM channel_service_bindings');
+    expect(row.ssh_enabled).toBe(1);
+    expect(JSON.parse(row.ssh_target_ids)).toEqual([globalBound101]);
+    await bindingCard.getByRole('link', { name: '配置群聊助手', exact: true }).click();
+    await sshToggle.uncheck();
+    await expect(sshPicker).toBeHidden();
+    await page.getByRole('button', { name: '保存群聊助手', exact: true }).click();
+    await expect(page).toHaveURL(/#\/identity\/feishu$/);
+    await expect(bindingCard.getByText('SSH 1 台', { exact: true })).toHaveCount(0);
+    expect(h.store.get('SELECT ssh_enabled FROM channel_service_bindings').ssh_enabled).toBe(0);
+
+    // Create a project_admin scoped only to repository 101 and verify /api/channels/service-bindings & editor isolation.
+    const paPassword = 'ProjectAdmin1436!Pass';
+    const createdPa = await admin('/api/users', 'POST', { username: 'pa101', password: paPassword, role: 'project_admin', repository_ids: ['101'] });
+    expect(createdPa.status).toBe(201);
+    const paId = createdPa.value.user.id;
+    bindFixture(h, id, paId, 'ou_bob');
+    const quiet2 = inGroup('', 'ou_bob');
+    quiet2.event.message.chat_id = 'oc_group_pa';
+    quiet2.event.message.mentions = [];
+    quiet2.event.message.content = JSON.stringify({ text: 'Project admin group discussion' });
+    await post(h, id, quiet2);
+
+    const paCtx = await page.context().browser().newContext({ locale: 'zh-CN', viewport: { width, height: 900 } });
+    const paPage = await paCtx.newPage();
+    paPage.on('pageerror', error => errors.push(error.message));
+    try {
+      await paPage.goto(h.admin + '/#/identity/feishu/groups/new');
+      await paPage.getByLabel('用户名', { exact: true }).fill('pa101');
+      await paPage.getByLabel('密码', { exact: true }).fill(paPassword);
+      await paPage.getByRole('button', { name: '登录', exact: true }).click();
+      await paPage.getByRole('checkbox', { name: 'fixture/project-101', exact: true }).check();
+      await paPage.getByTestId('group-ssh-toggle').check();
+      const paTargets = paPage.getByTestId('group-ssh-targets');
+      await expect(paTargets).toContainText('shared-lab');
+      await expect(paTargets).not.toContainText('fixture__project-102--prod-1');
+      await expect(paTargets).not.toContainText('unbound-global');
+      expect(await paPage.locator('#feishu-group-editor').innerText()).not.toMatch(/198\.51\.100\.|2299|2288|2211|2222/);
+      expect(await paPage.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+    } finally {
+      await paCtx.close();
+    }
     expect(errors).toEqual([]);
   } finally { await h.stop(); }
 });

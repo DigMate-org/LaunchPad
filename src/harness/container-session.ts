@@ -468,10 +468,23 @@ export async function withContainerHarnessSession<T, R>(
 
   // The CLI and the commands it runs in the computer may use this role's SSH targets while the run token stands (#1379).
   // A local runner has no agent socket, so it gets none.
-  const sshGrant = transport.kind === 'workspace' && spec.roleRun && spec.task?.repository_id ? sshAccess.issue({
-    store: spec.store, repository: String(spec.task.repository_id), task: String(spec.task.id), role: spec.roleRun.role,
-    trusted: spec.harnessAccess?.trustedCheckout === true, live: () => { runAccess.check(runAccess.token); return true; },
-  }) : null;
+  const sshGrant = transport.kind === 'workspace' && spec.roleRun && spec.task?.repository_id
+    ? sshAccess.issue({
+      store: spec.store, repository: String(spec.task.repository_id), task: String(spec.task.id), role: spec.roleRun.role,
+      trusted: spec.harnessAccess?.trustedCheckout === true, live: () => { runAccess.check(runAccess.token); return true; },
+    })
+    : transport.kind === 'workspace' && spec.assistantSsh
+      ? sshAccess.issueAssistant({
+        store: spec.store,
+        computerKey: spec.assistantSsh.computerKey,
+        subject: spec.assistantSsh.subject,
+        repository: spec.assistantSsh.repository ?? null,
+        resolve: spec.assistantSsh.resolve,
+        live: () => {
+          try { runAccess.check(runAccess.token); return spec.assistantSsh!.live(); } catch { return false; }
+        },
+      })
+      : null;
   const githubApiUrl = spec.containerOptions?.githubApiUrl;
   const scopedReadTokens = new ScopedReadTokens(spec, 64);
   const readTokens = scopedReadTokens.available ? scopedReadTokens : null;

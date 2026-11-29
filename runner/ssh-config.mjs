@@ -22,7 +22,9 @@ export const SSH_AGENT_TYPES = Object.freeze(['workspace_agent_config', 'workspa
 export const SSH_TARGET_LIMIT = 256;
 
 const id = /^[a-f0-9]{48}$/;
-const alias = /^[a-z0-9][a-z0-9.-]{0,119}$/;
+// Project computers use raw host aliases (`[a-z0-9.-]`, <=120); assistant computers prefix project-owned hosts
+// with normalized `<owner>__<repo>--<alias>` (`[a-z0-9._-]`, <=240) so global and multi-project aliases never collide.
+const alias = /^[a-z0-9][a-z0-9._-]{0,239}$/;
 const user = /^[A-Za-z0-9_][A-Za-z0-9_.@\\-]{0,127}$/;
 const pin = /^SHA256:[A-Za-z0-9+/]{43}$/;
 const blob = /^[A-Za-z0-9+/]{16,16384}={0,2}$/;

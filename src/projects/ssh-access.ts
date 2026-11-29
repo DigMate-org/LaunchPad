@@ -136,7 +136,69 @@ export interface SshTargetView {
 /** What the manager and the computer receive with a call that starts processes (runner/ssh-config.mjs validates it). */
 export interface SshGrantPayload { grant: string; targets: SshTargetView[]; allowed: string[]; limits?: SshGrantTunnelLimits }
 export interface SshGrantOptions { store: Store; repository: string; task: string; role?: string; trusted: boolean; live: () => boolean }
-interface Grant extends SshGrantOptions { key: string; allowed: Map<string, string>; tunnels: Set<{ close(): void }>; closed: boolean }
+
+/** Model-facing / UI-facing metadata for an SSH target authorized in an assistant computer (never carries real host/port/jump/key). */
+export interface AssistantSshTarget {
+  id: string;
+  alias: string;
+  effective_alias: string;
+  scope: 'global' | 'project';
+  owner_project: string | null;
+  owner_project_name: string | null;
+  has_jump: boolean;
+}
+
+export interface ResolvedAssistantSshTarget {
+  row: Row;
+  effectiveAlias: string;
+  scope: 'global' | 'project';
+  ownerProjectName: string | null;
+}
+
+export interface AssistantSshGrantOptions {
+  store: Store;
+  /** Audit actor/subject (e.g. `management:<messageId>` or `channel:<turnId>`). */
+  subject: string;
+  /** Per-computer tunnel quota isolation key (e.g. `assistant:<ownerId>`). */
+  computerKey: string;
+  /** Single repository ID for audit logging when scoped to one project, otherwise null. */
+  repository?: string | null;
+  /** Re-evaluated on grant issue and on every check/sign/tunnel/reconcile to enforce real-time authorization. */
+  resolve: () => ResolvedAssistantSshTarget[];
+  /** Live turn/session guard; returning false revokes the grant and tears down all active tunnels. */
+  live: () => boolean;
+}
+
+export interface AssistantSshProvider {
+  subject: string;
+  computerKey: string;
+  repository?: string | null;
+  resolve: () => ResolvedAssistantSshTarget[];
+  live: () => boolean;
+}
+
+interface ActiveTunnel { targetId: string; close(): void }
+interface BaseGrant {
+  store: Store;
+  key: string;
+  computerKey: string;
+  auditActor: string;
+  auditRepository: string | null;
+  allowed: Map<string, string>;
+  tunnels: Set<ActiveTunnel>;
+  live: () => boolean;
+  closed: boolean;
+}
+interface ProjectGrant extends BaseGrant {
+  kind: 'project';
+  repository: string;
+  trusted: boolean;
+}
+interface AssistantGrant extends BaseGrant {
+  kind: 'assistant';
+  resolve: () => ResolvedAssistantSshTarget[];
+}
+type Grant = ProjectGrant | AssistantGrant;
 
 // A target is used under the identity it had when the run started; any change of address, jump, pin, key or verification refuses it.
 const identity = [
@@ -149,7 +211,7 @@ const projectTargets = (store: Store, project: string) => store.all(`SELECT * FR
 const projectTarget = (store: Store, project: string, id: string) => store.get(`SELECT * FROM ssh_targets WHERE id=? AND (owner_project=? OR
   (owner_project IS NULL AND EXISTS (SELECT 1 FROM ssh_target_projects WHERE target_id=? AND repository_id=?)))`, id, project, id, project);
 
-const isVerifiedKeyTarget = (row: Row): boolean =>
+export const isVerifiedKeyTarget = (row: Row): boolean =>
   row.verified === 1
   && row.auth === 'key'
   && typeof row.public_key === 'string' && row.public_key.length > 0
@@ -164,15 +226,160 @@ const isVerifiedKeyTarget = (row: Row): boolean =>
 const permits = (row: Row, trusted: boolean): boolean =>
   isVerifiedKeyTarget(row) && (trusted || row.allow_untrusted_pr === 1);
 
-const view = (row: Row): SshTargetView => ({
+const view = (row: Row, effectiveAlias = String(row.alias)): SshTargetView => ({
   id: String(row.id),
-  alias: String(row.alias),
+  alias: effectiveAlias,
   username: String(row.username),
   host_key_sha256: String(row.host_key_sha256),
   public_key: String(row.public_key),
 });
 const digest = (secret: string) => createHash('sha256').update(secret).digest('hex');
 const targetId = /^[a-f0-9]{48}$/;
+const assistantAliasPattern = /^[a-z0-9][a-z0-9._-]{0,239}$/;
+const MAX_ASSISTANT_SSH_TARGETS = 256;
+
+/**
+ * Normalizes a repository's `owner/repo` full name into a lowercase OpenSSH-safe prefix matching `/opt/project-tools/<owner>__<repo>`.
+ * Used to disambiguate project-owned SSH hosts inside multi-project assistant computers as `<owner>__<repo>--<alias>`.
+ */
+export function normalizeAssistantSshProjectPrefix(fullName: string, repositoryId: string): string {
+  const parts = String(fullName || '').split('/').filter(Boolean);
+  const clean = (segment: string, fallback: string) => {
+    const normalized = segment
+      .toLowerCase()
+      .replace(/[^a-z0-9._-]/g, '_')
+      .replace(/\.{2,}/g, '.')
+      .replace(/^\.+/, '');
+    return normalized || fallback;
+  };
+  const owner = clean(parts[0] || '', 'repo');
+  const repo = clean(parts.slice(1).join('_'), repositoryId || 'project');
+  let prefix = `${owner}__${repo}`.replace(/^[^a-z0-9]+/, '');
+  if (!prefix) {
+    prefix = `repo_${String(repositoryId || 'project').toLowerCase().replace(/[^a-z0-9._-]/g, '_')}`;
+  }
+  if (prefix.length > 100) {
+    const hash = createHash('sha256').update(`${fullName}:${repositoryId}`).digest('hex').slice(0, 8);
+    prefix = `${prefix.slice(0, 91)}_${hash}`;
+  }
+  return prefix;
+}
+
+/**
+ * Resolves the verified key-only SSH targets authorized for an assistant computer turn.
+ * - Global targets (`owner_project IS NULL`) keep their original `<alias>` (deduplicated across projects).
+ * - Project-owned targets always get a normalized `<owner>__<repo>--<alias>` prefix so global and multi-project
+ *   hosts never collide inside an assistant computer.
+ */
+export function resolveAssistantSshTargets(
+  store: Store,
+  options: { projectIds: readonly string[]; includeAllGlobal?: boolean; allowIds?: ReadonlySet<string> | readonly string[] },
+): ResolvedAssistantSshTarget[] {
+  if (!store.hasTable('ssh_targets')) return [];
+  const projectIds = [...new Set(options.projectIds.map(id => String(id)).filter(Boolean))];
+  const includeAllGlobal = options.includeAllGlobal === true;
+  const allowIds = options.allowIds ? (options.allowIds instanceof Set ? options.allowIds : new Set(options.allowIds)) : undefined;
+  if (allowIds && allowIds.size === 0) return [];
+  if (!includeAllGlobal && !projectIds.length) return [];
+
+  const globalRows = includeAllGlobal
+    ? store.all('SELECT * FROM ssh_targets WHERE owner_project IS NULL ORDER BY alias, id')
+    : projectIds.length
+      ? store.all(
+        `SELECT DISTINCT t.* FROM ssh_targets t
+         JOIN ssh_target_projects b ON b.target_id = t.id
+         WHERE t.owner_project IS NULL AND b.repository_id IN (${projectIds.map(() => '?').join(',')})
+         ORDER BY t.alias, t.id`,
+        ...projectIds,
+      )
+      : [];
+
+  const projectRows = projectIds.length
+    ? store.all(
+      `SELECT t.*, r.full_name AS owner_project_name
+       FROM ssh_targets t
+       JOIN repositories r ON r.id = t.owner_project
+       WHERE t.owner_project IN (${projectIds.map(() => '?').join(',')})
+       ORDER BY r.full_name COLLATE NOCASE, t.alias, t.id`,
+      ...projectIds,
+    )
+    : [];
+
+  // Pre-compute unique normalized prefixes across all projects represented in projectRows.
+  const basePrefixes = new Map<string, string>();
+  const prefixCounts = new Map<string, number>();
+  for (const row of projectRows) {
+    const repoId = String(row.owner_project);
+    if (basePrefixes.has(repoId)) continue;
+    const base = normalizeAssistantSshProjectPrefix(String(row.owner_project_name ?? ''), repoId);
+    basePrefixes.set(repoId, base);
+    prefixCounts.set(base, (prefixCounts.get(base) ?? 0) + 1);
+  }
+  const finalPrefix = (repoId: string): string => {
+    const base = basePrefixes.get(repoId) ?? normalizeAssistantSshProjectPrefix('', repoId);
+    if ((prefixCounts.get(base) ?? 0) <= 1) return base;
+    const cleanId = repoId.toLowerCase().replace(/[^a-z0-9]/g, '') || createHash('sha256').update(repoId).digest('hex').slice(0, 8);
+    const suffix = '_' + cleanId;
+    return `${base.slice(0, Math.max(1, 100 - suffix.length))}${suffix}`;
+  };
+
+  const resolved: ResolvedAssistantSshTarget[] = [];
+  const seenIds = new Set<string>();
+  const seenAliases = new Set<string>();
+
+  for (const row of globalRows) {
+    const id = String(row.id);
+    if (seenIds.has(id) || !isVerifiedKeyTarget(row)) continue;
+    if (allowIds && !allowIds.has(id)) continue;
+    const effectiveAlias = String(row.alias);
+    if (!assistantAliasPattern.test(effectiveAlias) || effectiveAlias.includes('..') || effectiveAlias.endsWith('.')) continue;
+    if (seenAliases.has(effectiveAlias)) continue;
+    seenIds.add(id);
+    seenAliases.add(effectiveAlias);
+    resolved.push({ row, effectiveAlias, scope: 'global', ownerProjectName: null });
+  }
+
+  for (const row of projectRows) {
+    const id = String(row.id);
+    if (seenIds.has(id) || !isVerifiedKeyTarget(row)) continue;
+    if (allowIds && !allowIds.has(id)) continue;
+    const repoId = String(row.owner_project);
+    const ownerProjectName = String(row.owner_project_name ?? repoId);
+    const effectiveAlias = `${finalPrefix(repoId)}--${String(row.alias)}`;
+    if (!assistantAliasPattern.test(effectiveAlias) || effectiveAlias.includes('..') || effectiveAlias.endsWith('.')) continue;
+    if (seenAliases.has(effectiveAlias)) continue;
+    seenIds.add(id);
+    seenAliases.add(effectiveAlias);
+    resolved.push({ row, effectiveAlias, scope: 'project', ownerProjectName });
+  }
+
+  resolved.sort((a, b) => a.effectiveAlias.localeCompare(b.effectiveAlias));
+  return resolved.slice(0, MAX_ASSISTANT_SSH_TARGETS);
+}
+
+/** Projects a resolved assistant SSH target to a safe metadata view (no real address, port, jump host or private key). */
+export function toAssistantSshTarget(entry: ResolvedAssistantSshTarget): AssistantSshTarget {
+  return {
+    id: String(entry.row.id),
+    alias: String(entry.row.alias),
+    effective_alias: entry.effectiveAlias,
+    scope: entry.scope,
+    owner_project: entry.row.owner_project ? String(entry.row.owner_project) : null,
+    owner_project_name: entry.ownerProjectName,
+    has_jump: Boolean(entry.row.jump_host),
+  };
+}
+
+/** English system prompt snippet announcing authorized SSH aliases for an assistant turn (no secrets or real addresses). */
+export function assistantSshInstructions(targets: readonly AssistantSshTarget[], contextPath: string): string {
+  if (!targets.length) return '';
+  const shown = targets
+    .slice(0, 50)
+    .map(t => `${t.effective_alias} (${t.scope === 'global' ? 'global' : t.owner_project_name ?? 'project'}${t.has_jump ? ', via jump host' : ''})`)
+    .join(', ');
+  const more = targets.length > 50 ? ` (+${targets.length - 50} more in ${contextPath})` : '';
+  return ` Controlled SSH hosts authorized for this turn (also listed in ${contextPath}): ${shown}${more}. Connect directly by alias using ssh, scp, sftp, rsync, or SSH port forwarding (-L/-R/-D) on your assistant computer (for example \`ssh ${targets[0]!.effective_alias} ...\`); project-owned hosts use their normalized \`<owner>__<repo>--<alias>\` alias while global hosts keep their original alias. Private keys, real host addresses, ports and jump topology stay in the control plane and are never present in the container—never pass custom host/IP overrides or attempt to extract credentials. Assistant SSH grants are not gated by each host's allow_untrusted_pr flag: whenever a request involves an external pull request or untrusted branch/ref, you MUST pre-inspect its changed files and diff in the context of the project and confirm there are no obvious malicious modifications before running any command on your assistant computer or over SSH (refuse execution and report findings if anything looks suspicious).`;
+}
 
 export class SshAccess {
   readonly limits: SshTunnelLimits = resolveSshTunnelLimits();
@@ -181,29 +388,100 @@ export class SshAccess {
   private grants = new Map<string, Grant>();
   private watcher: NodeJS.Timeout | null = null;
 
-  /** A grant for one run, or null when the project has no verified key-only SSH host. close() ends it and its tunnels. */
+  private grantLimits(): SshGrantTunnelLimits {
+    return {
+      perGrant: this.limits.perGrant,
+      perComputer: this.limits.perComputer,
+      idleMs: this.limits.idleMs,
+      lifetimeMs: this.limits.lifetimeMs,
+    };
+  }
+
+  /** A grant for one project-computer run, or null when the project has no verified key-only SSH host. close() ends it and its tunnels. */
   issue(options: SshGrantOptions): { payload: SshGrantPayload; close: () => void } | null {
     const rows = projectTargets(options.store, options.repository).filter(isVerifiedKeyTarget);
     if (!rows.length) return null;
     const allowed = rows.filter(row => permits(row, options.trusted));
     const secret = 'rsg_' + randomBytes(32).toString('base64url'), key = digest(secret);
-    const grant: Grant = { ...options, key, allowed: new Map(allowed.map(row => [String(row.id), revision(row)])), tunnels: new Set(), closed: false };
+    const grant: ProjectGrant = {
+      kind: 'project',
+      store: options.store,
+      repository: options.repository,
+      trusted: options.trusted,
+      live: options.live,
+      key,
+      computerKey: 'project:' + options.repository,
+      auditActor: 'task:' + options.task,
+      auditRepository: options.repository,
+      allowed: new Map(allowed.map(row => [String(row.id), revision(row)])),
+      tunnels: new Set(),
+      closed: false,
+    };
     this.grants.set(key, grant);
     return {
       payload: {
         grant: secret,
-        targets: rows.map(view),
+        targets: rows.map(row => view(row)),
         allowed: allowed.map(row => String(row.id)),
-        limits: {
-          perGrant: this.limits.perGrant,
-          perComputer: this.limits.perComputer,
-          idleMs: this.limits.idleMs,
-          lifetimeMs: this.limits.lifetimeMs,
-        },
+        limits: this.grantLimits(),
       },
       close: () => this.revoke(grant),
     };
   }
+
+  /**
+   * A grant for one assistant-computer turn (management assistant or Feishu group assistant, including start_own_task),
+   * or null when no verified key-only SSH host is authorized for this turn. Re-evaluates `resolve()` and `live()` on
+   * every check, sign, tunnel open and reconcile call.
+   */
+  issueAssistant(options: AssistantSshGrantOptions): { payload: SshGrantPayload; targets: AssistantSshTarget[]; close: () => void } | null {
+    let resolved: ResolvedAssistantSshTarget[];
+    try {
+      resolved = options.resolve().filter(entry => isVerifiedKeyTarget(entry.row));
+    } catch {
+      return null;
+    }
+    if (!resolved.length) return null;
+    const secret = 'rsg_' + randomBytes(32).toString('base64url'), key = digest(secret);
+    const grant: AssistantGrant = {
+      kind: 'assistant',
+      store: options.store,
+      resolve: options.resolve,
+      live: options.live,
+      key,
+      computerKey: options.computerKey,
+      auditActor: options.subject,
+      auditRepository: options.repository ?? null,
+      allowed: new Map(resolved.map(entry => [String(entry.row.id), revision(entry.row)])),
+      tunnels: new Set(),
+      closed: false,
+    };
+    this.grants.set(key, grant);
+    return {
+      payload: {
+        grant: secret,
+        targets: resolved.map(entry => view(entry.row, entry.effectiveAlias)),
+        allowed: resolved.map(entry => String(entry.row.id)),
+        limits: this.grantLimits(),
+      },
+      targets: resolved.map(toAssistantSshTarget),
+      close: () => this.revoke(grant),
+    };
+  }
+
+  /** Re-checks all active grants and open tunnels immediately, tearing down any whose authorization or target changed. */
+  reconcile(): void {
+    for (const grant of [...this.grants.values()]) {
+      if (!this.live(grant)) {
+        this.revoke(grant);
+        continue;
+      }
+      for (const tunnel of [...grant.tunnels]) {
+        if (!this.target(grant, tunnel.targetId)) tunnel.close();
+      }
+    }
+  }
+
   private revoke(grant: Grant) {
     grant.closed = true;
     if (this.grants.get(grant.key) === grant) this.grants.delete(grant.key);
@@ -213,20 +491,29 @@ export class SshAccess {
     if (grant.closed) return false;
     try { return grant.live() === true; } catch { return false; }
   }
-  /** The target, if this run may use it now: verified key-only host, same identity as at start, and trust satisfied. */
+  /** The target, if this run may use it now: verified key-only host, same identity as at start, and live authorization satisfied. */
   private target(grant: Grant, id: string): Row | null {
     if (!this.live(grant) || !targetId.test(id)) return null;
+    const expectedRevision = grant.allowed.get(id);
+    if (!expectedRevision) return null;
+    if (grant.kind === 'assistant') {
+      let current: ResolvedAssistantSshTarget[];
+      try { current = grant.resolve(); } catch { return null; }
+      const entry = current.find(item => String(item.row.id) === id);
+      if (!entry || !isVerifiedKeyTarget(entry.row) || revision(entry.row) !== expectedRevision) return null;
+      return entry.row;
+    }
     const row = projectTarget(grant.store, grant.repository, id);
-    if (!row || grant.allowed.get(id) !== revision(row) || !permits(row, grant.trusted)) return null;
+    if (!row || expectedRevision !== revision(row) || !permits(row, grant.trusted)) return null;
     return row;
   }
   private grantOf(req: IncomingMessage) {
     const match = /^Bearer (rsg_[A-Za-z0-9_-]{43})$/.exec(String(req.headers.authorization ?? ''));
     return match ? this.grants.get(digest(match[1]!)) : undefined;
   }
-  // Every refusal and every use is audited under the task, never with key material.
+  // Every refusal and every use is audited under the task/session, never with key material.
   private audit(grant: Grant, action: string, target: string) {
-    try { grant.store.audit('task:' + grant.task, 'ssh_target.' + action, targetId.test(target) ? target : 'invalid', grant.repository); } catch { /* A closed store. */ }
+    try { grant.store.audit(grant.auditActor, 'ssh_target.' + action, targetId.test(target) ? target : 'invalid', grant.auditRepository); } catch { /* A closed store. */ }
   }
 
   /** POST /v1/ssh/{check,sign} on the computers' gateway socket. Returns false for other paths. */
@@ -286,7 +573,7 @@ export class SshAccess {
     if (!row) { this.audit(grant, 'tunnel.denied', id); refuse(403, 'ssh_target_denied'); return true; }
     // A tunnel through a compute node (#1380) has no relay yet: refused, never opened from here instead.
     if (row.relay_node) { this.audit(grant, 'tunnel.unavailable', id); refuse(503, 'ssh_relay_unavailable'); return true; }
-    const computer = [...this.grants.values()].filter(other => other.repository === grant.repository).reduce((sum, other) => sum + other.tunnels.size, 0);
+    const computer = [...this.grants.values()].filter(other => other.computerKey === grant.computerKey).reduce((sum, other) => sum + other.tunnels.size, 0);
     if (grant.tunnels.size >= this.limits.perGrant || computer >= this.limits.perComputer) {
       this.audit(grant, 'tunnel.limited', id); refuse(429, 'ssh_tunnel_limit'); return true;
     }
@@ -310,7 +597,7 @@ export class SshAccess {
       destroyJump();
     };
     // Only an error, a timeout, early abort or a revoked grant cuts the connection; a normal end runs each direction to EOF.
-    const tunnel = { close: () => { if (closed) return; end(); socket.destroy(); } };
+    const tunnel: ActiveTunnel = { targetId: id, close: () => { if (closed) return; end(); socket.destroy(); } };
     // Before the 101 switch the caller still reads an HTTP answer: end with it instead of cutting the connection.
     const fail = (status: number, error: string, action?: string) => {
       if (closed) return;
@@ -427,15 +714,13 @@ export class SshAccess {
     return true;
   }
 
-  // A run can end before its caller closes the grant (a cancel revokes its token): its tunnels close within a minute.
+  // A run can end before its caller closes the grant (a cancel revokes its token or permissions/targets change): tunnels close promptly.
   private watch() {
     if (this.watcher) return;
     this.watcher = setInterval(() => {
+      this.reconcile();
       let open = 0;
-      for (const grant of [...this.grants.values()]) {
-        if (!grant.tunnels.size) continue;
-        if (!this.live(grant)) this.revoke(grant); else open += grant.tunnels.size;
-      }
+      for (const grant of this.grants.values()) open += grant.tunnels.size;
       if (!open && this.watcher) { clearInterval(this.watcher); this.watcher = null; }
     }, 30_000);
     this.watcher.unref?.();

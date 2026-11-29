@@ -331,3 +331,59 @@ test('a message that arrives in pieces is answered once complete, and a partial 
   });
   assert.deepEqual([...again], [0, 0, 0, 1, AGENT.FAILURE]);
 });
+
+test('assistant prefixed aliases pass validation and render safely while invalid prefixed shapes are rejected', () => {
+  const prefixed = target(1, { alias: 'acme__web_app--prod-box.1' });
+  const globalHost = target(2, { alias: 'prod-box.1' });
+  const grant = validSshGrant(payload([prefixed.id, globalHost.id], [prefixed, globalHost]));
+  assert.equal(grant.targets.length, 2);
+  const config = renderSshConfig(grant.targets);
+  assert.match(config, /^Match originalhost acme__web_app--prod-box\.1 exec /m);
+  assert.match(config, /^ {2}HostName acme__web_app--prod-box\.1\.ssh\.bot\.invalid$/m);
+  assert.match(config, /^Match originalhost prod-box\.1 exec /m);
+  for (const badAlias of ['_leading', 'Upper__Case--box', 'acme__web--bad..box', 'acme__web--trail.', 'a'.repeat(241)]) {
+    assert.throws(() => validSshGrant(payload([id(1)], [target(1, { alias: badAlias })])), /invalid_ssh_grant/);
+  }
+});
+
+test('broker releaseWorkspace revokes only that workspace while clear removes every grant and closes tunnels', async t => {
+  const { broker, socket } = await fixture(t);
+  const wsMain = '1'.repeat(48), wsOwn = '2'.repeat(48);
+  const mainGrant = payload([id(1)], [target(1)], 'm');
+  const ownGrant = payload([id(2)], [target(2)], 'o');
+  const script = `
+    const { spawn } = await import('node:child_process');
+    const child = () => new Promise(resolve => { const c = spawn(process.execPath, ['--input-type=module', '-e', process.env.CLIENT], { detached: true, stdio: ['ignore', 'pipe', 'inherit'] }); let out = ''; c.stdout.on('data', d => out += d); c.on('close', () => resolve(out.trim())); });
+    const lines = (await import('node:readline')).createInterface({ input: process.stdin });
+    for await (const _ of lines) console.log(await child());`;
+  const mainAgent = spawn(process.execPath, ['--input-type=module', '-e', script], { detached: true, env: { ...process.env, CLIENT: client(socket) }, stdio: ['pipe', 'pipe', 'inherit'] });
+  const ownAgent = spawn(process.execPath, ['--input-type=module', '-e', script], { detached: true, env: { ...process.env, CLIENT: client(socket) }, stdio: ['pipe', 'pipe', 'inherit'] });
+  t.after(() => { for (const proc of [mainAgent, ownAgent]) try { process.kill(-proc.pid, 'SIGKILL'); } catch {} });
+  assert.ok(broker.register(mainAgent.pid, mainGrant, 'agent', wsMain));
+  assert.ok(broker.register(ownAgent.pid, ownGrant, 'agent', wsOwn));
+  const ask = async proc => new Promise(resolve => {
+    proc.stdout.once('data', data => resolve(JSON.parse(String(data).trim()).keys));
+    proc.stdin.write('next\n');
+  });
+  assert.deepEqual(await ask(mainAgent), ['host-1']);
+  assert.deepEqual(await ask(ownAgent), ['host-2']);
+  // Post-command reap with keepAgents=true releases command registrations in wsMain without revoking mainAgent.
+  const cmdProc = spawn('sleep', ['30'], { detached: true, stdio: 'ignore' });
+  t.after(() => { try { process.kill(cmdProc.pid, 'SIGKILL'); } catch {} });
+  assert.ok(broker.register(cmdProc.pid, mainGrant, 'command', wsMain));
+  broker.releaseWorkspace(wsMain, { keepAgents: true });
+  assert.equal(broker.groups.has(cmdProc.pid), false);
+  assert.equal(broker.agents.has(mainAgent.pid), true);
+  assert.deepEqual(await ask(mainAgent), ['host-1']);
+  // Ending a start_own_task workspace revokes only wsOwn, leaving wsMain alive.
+  broker.releaseWorkspace(wsOwn);
+  assert.deepEqual(await ask(ownAgent), []);
+  assert.deepEqual(await ask(mainAgent), ['host-1']);
+  // Turn release calls clear(), removing every remaining grant so a reused container has zero residue.
+  broker.clear();
+  assert.equal(broker.groups.size, 0);
+  assert.equal(broker.agents.size, 0);
+  assert.deepEqual(await ask(mainAgent), []);
+  mainAgent.stdin.end();
+  ownAgent.stdin.end();
+});

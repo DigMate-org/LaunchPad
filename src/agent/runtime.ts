@@ -85,6 +85,8 @@ export interface AgentSpec<T> {
   cancelSignal?: AbortSignal;
   /** The run's capability token for adapters that present it (worker RPC, MCP), and the server-side check of a presented one. */
   runAccess?: { readonly token: string; check: (presented: unknown, capability?: string) => void };
+  /** Controlled SSH provider for assistant-computer sessions (management assistant and Feishu group assistant). */
+  assistantSsh?: import('../projects/ssh-access.js').AssistantSshProvider;
   /** Fresh external session working directory when physical context must not be resumed. */
   harnessSessionKey?:string;
   /** Original authorized input for backends that must rebuild during a later send(). */

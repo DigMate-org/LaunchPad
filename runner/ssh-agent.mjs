@@ -220,6 +220,26 @@ export class SshAgentBroker {
     if (this.agents.get(pid) === registration) this.agents.delete(pid);
     this.forget(registration.grant);
   }
+  /** Releases registrations belonging to one task/session workspace (preserving live agents when keepAgents is true). */
+  releaseWorkspace(workspace, { keepAgents = false } = {}) {
+    if (!workspace) return;
+    for (const registration of [...this.groups.values()]) {
+      if (registration.workspace !== workspace) continue;
+      if (keepAgents && this.agents.get(registration.pid) === registration) continue;
+      this.release(registration.pid);
+    }
+  }
+  /** Clears every registration, in-memory grant secret and active broker tunnel (e.g. on full assistant turn release). */
+  clear() {
+    for (const tunnel of [...this.tunnels]) tunnel.close();
+    for (const grant of [...this.grants.values()]) {
+      for (const tunnel of [...grant.tunnels]) tunnel.close();
+    }
+    this.groups.clear();
+    this.agents.clear();
+    this.grants.clear();
+    this.tunnels.clear();
+  }
   forget(grant) {
     if ([...this.groups.values()].some(row => row.grant === grant)) return;
     for (const tunnel of [...grant.tunnels]) tunnel.close();

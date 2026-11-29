@@ -938,6 +938,12 @@ export class Projects {
     await replace(`${dir}/${SSH_CONFIG_NAME}`, renderSshConfig(targets));
     for (const name of await readdir(keys).catch(() => [])) if (!wanted.has(name)) await unlink(`${keys}/${name}`).catch(() => {});
   }
+  async clearSshConfig(containerName) {
+    if (!this.runnerSocketsMount) return;
+    const dir = `${this.runnerSocketsMount}/${this.runnerSocketKey(containerName)}`;
+    await unlink(`${dir}/${SSH_CONFIG_NAME}`).catch(error => { if (error?.code !== 'ENOENT') throw error; });
+    await rm(`${dir}/${SSH_KEYS_NAME}`, { recursive: true, force: true });
+  }
   async prepareRunnerSocket(containerName) {
     const info = await this.expectedRunnerSocketMount(containerName);
     if (!info) return null;

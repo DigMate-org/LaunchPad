@@ -2,6 +2,7 @@ import type { Store, Row } from '../storage/database.js';
 import { fail, fields, HttpError, randomId, text, type Json } from '../core/security.js';
 import { TaskError } from '../agent/common.js';
 import { sendMessageName } from './stage-messages.js';
+import { sshAccess } from '../projects/ssh-access.js';
 
 // A service role's own independent tasks (#312): it works one question through in a separate context, with the same tools
 // and permissions as the conversation that started it, and only the conclusion returns to that conversation. They are not
@@ -85,6 +86,7 @@ export class OwnTasks {
         if(!['pause','cancel'].includes(String(input.operation)))return {error:'invalid_arguments'};
         const control=input.operation==='pause'?'paused':'cancelled';
         this.store.run('UPDATE service_role_own_tasks SET control=?,updated_at=? WHERE id=?',control,Date.now(),own.id);
+        sshAccess.reconcile();
         return {task_id:own.id,state:control};
       }
       if (name === 'start_own_task') {

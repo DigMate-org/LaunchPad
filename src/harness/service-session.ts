@@ -83,8 +83,13 @@ export async function serviceHarnessTurn(
   }:spec.onHarnessEvent;
   // A steered turn answers in text, so the answer streams; it ends silently only through stay_silent.
   const silent=!!steered?.silence&&(spec.tools??[]).some(t=>t.function.name===staySilentName);
+  const assistantSsh=spec.assistantSsh?{
+   ...spec.assistantSsh,
+   live:()=>!silenced&&(!steered?.source||Object.is(steered.source.version(),version))&&spec.assistantSsh!.live(),
+  }:undefined;
   const finishTool={type:'function',function:{name:'finish',description:'Finish this conversational turn. This does not accept or complete a business task.',parameters:{type:'object',properties:{message:{type:'string'}},required:['message'],additionalProperties:false}}};
   const current:AgentSpec<string>={...spec,adapter:undefined,prompt,tools:[...(spec.tools??[]).filter(t=>t.function.name!=='finish'),...(steered?[]:[finishTool])],
+   ...(assistantSsh?{assistantSsh}:{}),
    ...(steered?{execute:async(name:string,args:any)=>{edited();return spec.execute?.(name,args);}}:{}),
    ...(media?{takeToolImages:(name,observation)=>media.takeToolImages(name,observation)}:{}),
    finish:steered?(silent?{name:staySilentName,validate:async args=>{
