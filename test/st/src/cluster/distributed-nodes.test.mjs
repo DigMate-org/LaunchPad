@@ -891,18 +891,26 @@ test('assistant single-writer cross-node handoff (stop-old-before-start-new), UD
       kickUpload = () => { if (!uploadWaitingDrain) pump(); };
       pump();
     });
-    const frozenUploadSent = await waitUntilSettled(() => uploadSent, () => uploadWriterBlocked);
-    assert.equal(uploadWriterBlocked, true, `${label} slow target reader must exert backpressure on container writer`);
-    assert.ok(frozenUploadSent < maxBackpressureBytes, `${label} container writer must pause below ${maxBackpressureBytes} bytes (sent ${frozenUploadSent})`);
-    await new Promise(r => setTimeout(r, 150));
-    assert.equal(uploadSent, frozenUploadSent, `${label} container writer must stay frozen while target reader stays paused`);
-    if (label === 'ws-node-a') {
-      const wsEntries = [...nodeA.agent.modelProxy._wsTunnels.values()];
-      assert.equal(wsEntries.length, 1);
-      assert.ok(wsEntries[0].pendingBytes <= 512 * 1024, `ws-node-a outbound pendingBytes must stay bounded (${wsEntries[0].pendingBytes})`);
+    let frozenUploadSent;
+    try {
+      frozenUploadSent = await waitUntilSettled(() => uploadSent, () => uploadWriterBlocked);
+      assert.equal(uploadWriterBlocked, true, `${label} slow target reader must exert backpressure on container writer`);
+      assert.ok(frozenUploadSent < maxBackpressureBytes, `${label} container writer must pause below ${maxBackpressureBytes} bytes (sent ${frozenUploadSent})`);
+      await new Promise(r => setTimeout(r, 150));
+      assert.equal(uploadSent, frozenUploadSent, `${label} container writer must stay frozen while target reader stays paused`);
+      if (label === 'ws-node-a') {
+        const wsEntries = [...nodeA.agent.modelProxy._wsTunnels.values()];
+        assert.equal(wsEntries.length, 1);
+        assert.ok(wsEntries[0].pendingBytes <= 512 * 1024, `ws-node-a outbound pendingBytes must stay bounded (${wsEntries[0].pendingBytes})`);
+      }
+      uploadPhase = 'extra';
+    } catch (error) {
+      // Abort the writer before releasing the reader so a failed assertion cannot restart the fill loop.
+      up.socket.destroy();
+      throw error;
+    } finally {
+      releaseUploadReader();
     }
-    uploadPhase = 'extra';
-    releaseUploadReader();
     kickUpload?.();
     await uploadWriteDone;
 
