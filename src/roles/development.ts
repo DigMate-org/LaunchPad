@@ -45,7 +45,7 @@ const teamMilestoneTool={...milestoneTool,function:{...milestoneTool.function,de
 export async function developmentTeam(workspace:Workspace,system:string,prompt:string,publish:(id:string,args:any)=>Promise<any>,access:{read:boolean;write:boolean;shell:boolean},githubWrite?:(args:unknown)=>Promise<any>,milestone?:(args:unknown)=>Promise<any>,remote?:()=>Promise<GitHub>,explorer?:RepositoryExplorer){
  const {store,task,redactor,guard}=workspace,records=new TaskRecords(store),spaces=roleWorkspaces(workspace);
  const submit=tool('submit_delivery','Submit code candidate metadata for mandatory QA and framework publication. Never publish yourself.',{summary:{type:'string',description:summaryDescription},
-  test_command:{type:'string',description:'The command you ran to test the change. The pull request description shows it as your report; the platform reruns only a project test command it has configured.'},
+  test_command:{type:'string',description:'The verification command you ran to test the change. Recorded in the pull request description as your reported verification evidence; the control plane does not rerun it.'},
   change_title:{type:'string',description:'The commit subject and pull request title: a concise description of the code change.'},labels:pullRequestLabelsSchema,media:pullRequestMediaSchema},['summary','test_command']);
  const validate=(v:any)=>{if(!v||typeof v.summary!=='string'||!v.summary.trim()||typeof v.test_command!=='string'||!v.test_command.trim())return stop('role_delivery_invalid','retry_wait');return redactor.clean(v);};
  const canWriteCheckout=()=>access.write&&(!spaces.role||spaces.role==='dev'||spaces.role==='manager');

@@ -57,7 +57,8 @@ function model(input){
     if(!calls.some(c=>c.function.name==='read_file'))return call('read_file',{path:'calc.mjs'},'inspect');
     const source=context.candidate.evidence.find(e=>/^(task_log|task_history):/.test(e.source)&&!calls.some(c=>c.function.name==='read_evidence'&&JSON.parse(c.function.arguments).source===e.source))?.source;
     if(source)return call('read_evidence',{source},'evidence-'+calls.length);
-    if(context.policy.test_command&&!calls.some(c=>c.function.name==='run_command'))return call('run_command',{command:context.policy.test_command},'verify');
+    const verifyCommand=context.policy?.test_command||context.candidate?.claims?.test_command;
+    if(verifyCommand&&!calls.some(c=>c.function.name==='run_command'))return call('run_command',{command:verifyCommand},'verify');
     const results=input.messages.filter(m=>m.role==='tool').map(m=>JSON.parse(m.content));
     const failed=results.some(r=>r.error||r.exit_code!==undefined&&r.exit_code!==0);
     return call('submit_acceptance',{outcome:failed?'return':'pass',reason:failed?'Candidate inspection or verification failed.':'Inspected the candidate and its original evidence; required tests passed.',gaps:failed?['Candidate verification failed.']:[],residuals:[],core_complete:!failed,required_evidence_complete:!failed,acceptable_risk:!failed},'accept');
@@ -79,7 +80,7 @@ function model(input){
       findings:[{body:'The arithmetic implementation requires attention.',format:issue?'discussion':'inline',actionable:true,within_goal:true,requires_human_decision:false,selection_reason:issue?'Issue has no inline diff.':'Evidence is on the changed arithmetic line.',path:'calc.mjs',line:number===44?999:1,side:'RIGHT'}]};
     return call('finish_review',result,'finish');
   }
-  if(number===6&&input.messages.some(m=>m.role==='tool'&&JSON.stringify(m.content).includes('validation_failed'))){
+  if(number===6&&input.messages.some(m=>m.role==='tool'&&/validation_failed|acceptance_return/.test(JSON.stringify(m.content)))){
     if(!tools.some(t=>t.id==='call-repair'))return call('write_file',{path:'calc.mjs',content:goodBody(repoId)},'repair');
     if(!tools.some(t=>t.id==='call-retest'))return call('run_command',{command:'node --test'},'retest');
   }

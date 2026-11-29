@@ -32,7 +32,7 @@ test('a trusted organization administrator starts an unstarted repository and ap
       const cfg = obs.at(-1);
       return [call(2,
         ['management_command', { operation: 'project.update', target: { project_id: '103' }, expected_revision: cfg.revision,
-          arguments: { test_command: 'npm test', review_language: 'zh' } }])];
+          arguments: { review_language: 'zh' } }])];
     }
     if (steps === 3) {
       const afterPolicy = obs.at(-1).after_revision;
@@ -80,7 +80,7 @@ test('a trusted organization administrator starts an unstarted repository and ap
   assert.deepEqual([startResult.state, startResult.by, startResult.capability_ceiling], ['started', 'trusted_organization', 'develop']);
 
   const policy = h.store.get("SELECT * FROM policies WHERE repository_id='103'");
-  assert.deepEqual([projectCeiling(h.store, '103'), policy.test_command, policy.review_language, !!policy.actions_failures_enabled], ['develop', 'npm test', 'zh', true]);
+  assert.deepEqual([projectCeiling(h.store, '103'), policy.review_language, !!policy.actions_failures_enabled], ['develop', 'zh', true]);
   assert.match(dispatchPrompt(h.store, '103'), /## 本仓库约定[\s\S]*kind\/ 前缀表示问题类型/);
   const roles = roleConfiguration(h.store, '103').roles.filter(r => r.enabled);
   assert.ok(roles.length > 1 && roles.every(r => r.persona_prompt.includes('## 本仓库约定')));

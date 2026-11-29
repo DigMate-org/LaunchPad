@@ -558,7 +558,6 @@ function renderSnapshotPanel(entry, env) {
       ['能力上限', project.capability_ceiling || '—'],
       ['基准分支', project.base_branch || '默认分支'],
       ['自动合并策略', project.auto_merge_policy || '—'],
-      ['测试命令', project.test_command_configured ? '已配置' : '未配置'],
     ];
     body.append(element('h3', '项目与策略摘要'), facts(projRows));
   }

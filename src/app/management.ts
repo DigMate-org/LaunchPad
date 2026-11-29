@@ -348,7 +348,7 @@ export async function management(store: Store, user: Actor, method: string, url:
 /** Shared policy mutation used by console and management commands. */
 export function updatePolicy(store:Store,user:Actor,id:string,body:Json):Json {
   repository(store,user,id);
-      fields(body, ['model_id', 'capability_ceiling', 'review_enabled', 'development_enabled', 'actions_failures_enabled', 'enabled','test_command','base_branch',
+      fields(body, ['model_id', 'capability_ceiling', 'review_enabled', 'development_enabled', 'actions_failures_enabled', 'enabled', 'base_branch',
         'review_issues','review_pull_requests','review_pr_updates','review_issue_updates','review_pr_discussion','review_language','task_concurrency','role_concurrency','command_timeout_seconds','delivery_gates',
         'review_label','development_label','developing_label','needs_human_label','auto_merge_policy']);
       for (const key of ['review_label', 'development_label', 'developing_label', 'needs_human_label'] as const) if (body[key] !== undefined) validLabel(body[key], key);
@@ -366,7 +366,6 @@ export function updatePolicy(store:Store,user:Actor,id:string,body:Json):Json {
       // are still accepted and move it (see legacySwitchCeiling), never both in one request.
       if (body.capability_ceiling !== undefined && (!isCeiling(body.capability_ceiling) || body.review_enabled !== undefined || body.development_enabled !== undefined)) fail(400, 'invalid_capability_ceiling', 'capability_ceiling');
       const ceiling = body.capability_ceiling !== undefined ? body.capability_ceiling as Ceiling : legacySwitchCeiling(projectCeiling(store, id, previous), body.review_enabled, body.development_enabled);
-      if(body.test_command!==undefined&&(typeof body.test_command!=='string'||body.test_command.length>2048))fail(400,'invalid_test_command');
       if(body.base_branch!==undefined&&(typeof body.base_branch!=='string'||body.base_branch.length>256||body.base_branch.includes('\0')))fail(400,'invalid_base_branch');
       const model = body.model_id === undefined ? previous.model_id : body.model_id === null ? null : text(body.model_id);
       // A super administrator choosing a deployment-shared model also makes it available to this repository.
@@ -391,7 +390,7 @@ export function updatePolicy(store:Store,user:Actor,id:string,body:Json):Json {
         // An explicit update switch of the Manager follows the review switch changed here.
         syncEventFilters(store, id, body);
         store.audit(user.id, 'policy.updated', id, id);
-        store.run('UPDATE policies SET test_command=?,base_branch=? WHERE repository_id=?',body.test_command===undefined?previous.test_command:String(body.test_command),body.base_branch===undefined?previous.base_branch:String(body.base_branch),id);
+        store.run('UPDATE policies SET base_branch=? WHERE repository_id=?',body.base_branch===undefined?previous.base_branch:String(body.base_branch),id);
         // Whether agents may merge on their own (#1170); only a change is audited on its own, with both levels.
         if (body.auto_merge_policy !== undefined && body.auto_merge_policy !== autoMergePolicy(store, id, previous)) {
           store.run('UPDATE policies SET auto_merge_policy=? WHERE repository_id=?', body.auto_merge_policy as string, id);

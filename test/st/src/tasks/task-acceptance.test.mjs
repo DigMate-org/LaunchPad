@@ -135,37 +135,28 @@ test('only a trusted runtime budget can raise provider output tokens; model requ
  await assert.rejects(runAgent({store:f.h.store,task:f.task,redactor:new Redactor(),guard:async()=>{},system:'Return JSON',prompt:'Return result',maxOutputTokens:32769,adapter:ask}),{code:'agent_limits_invalid'});
 });
 
-test('a missing current policy proof runs deterministic verification and returns a real failed check without model approval',async t=>{
+test('evaluateDelivery ignores legacy policies.test_command and still blocks deterministic preflight issues without model calls',async t=>{
  const f=await fixture(t,()=>({role:'assistant',content:JSON.stringify(pass)}));
- f.h.store.run("UPDATE policies SET test_command='required-check' WHERE repository_id='101'");f.task.workspace_id='a'.repeat(48);f.task.generation=1;
- f.records.submit(f.task.id,[{kind:'code',reference:'candidate',version:'b'.repeat(40),content:{local_sha:'c'.repeat(40)}}],[],{});
- const calls=[],workspace={task:f.task,call:async(_k,request)=>{calls.push(request);return request.type==='workspace_command'?{exit_code:1,output:'A real mandatory check failed'}:{tree_sha:'b'.repeat(40)};},log:()=>{}};
- const result=await evaluateDelivery(f.h.store,f.task,workspace,new Redactor(),async()=>{});
- assert.equal(result.outcome,'return');assert.equal(result.pass,false);assert.ok(result.gaps[0].includes('mandatory check failed'));assert.equal(f.requests.length,0);assert.ok(calls.some(r=>r.command==='required-check'));
- const c=f.records.get(f.task.id).candidate;f.records.decide(f.task.id,c.id,c.revision,result);const final=f.h.store.get("SELECT run_id,caused_by FROM task_history WHERE task_id=? AND type='acceptance' ORDER BY id DESC LIMIT 1",f.task.id);const verification=f.h.store.get("SELECT id FROM task_runs WHERE task_id=? AND kind='verification' ORDER BY rowid DESC LIMIT 1",f.task.id);assert.equal(final.run_id,verification.id);assert.equal(JSON.parse(final.caused_by).length,1);
-});
-
-// #1121 review: the project check runs in the shared workspace, so it certifies the candidate only while the workspace still holds
-// the candidate's tree. A changed workspace returns the candidate instead of attributing another tree's result to it.
-test('a workspace that changed after the submission returns the candidate without running the project check against it',async t=>{
- const f=await fixture(t,()=>({role:'assistant',content:JSON.stringify(pass)}));
- f.h.store.run("UPDATE policies SET test_command='required-check' WHERE repository_id='101'");f.task.workspace_id='a'.repeat(48);f.task.generation=1;
+ f.h.store.run("UPDATE policies SET test_command='exit 1' WHERE repository_id='101'");f.task.workspace_id='a'.repeat(48);f.task.generation=1;
+ // 1. Clean candidate passes QA without ever running legacy policies.test_command or leaking it into the QA prompt.
  f.records.submit(f.task.id,[{kind:'code',reference:'candidate',version:'b'.repeat(40),content:{local_sha:'c'.repeat(40),tree_sha:'b'.repeat(40)}}],[],{});
- const calls=[],workspace={task:f.task,call:async(_k,request)=>{calls.push(request);return request.type==='workspace_tree'?{tree_sha:'d'.repeat(40)}:request.type==='workspace_command'?{exit_code:0,output:'passes on another tree'}:{tree_sha:'b'.repeat(40)};},log:()=>{}};
- const result=await evaluateDelivery(f.h.store,f.task,workspace,new Redactor(),async()=>{});
- assert.equal(result.outcome,'return');assert.equal(result.pass,false);
- assert.match(result.gaps[0],/workspace changed after this candidate was submitted \(candidate tree bbbbbbbbbbbb, workspace tree dddddddddddd\)/);
- assert.ok(!calls.some(r=>r.type==='workspace_command'),'the check never ran against the other tree');assert.equal(f.requests.length,0);
- const evidence=f.h.store.all("SELECT data FROM task_history WHERE task_id=? AND type='acceptance_evidence'",f.task.id).map(r=>JSON.parse(r.data));
- assert.deepEqual(evidence.map(e=>[e.version,e.candidate_version,e.skipped]),[['d'.repeat(40),'b'.repeat(40),'workspace_changed']]);
- // The same workspace still holding the candidate's tree runs the check and records the tree it tested.
- const again=await fixture(t,()=>({role:'assistant',content:JSON.stringify(pass)}));
- again.h.store.run("UPDATE policies SET test_command='required-check' WHERE repository_id='101'");again.task.workspace_id='a'.repeat(48);again.task.generation=1;
- again.records.submit(again.task.id,[{kind:'code',reference:'candidate',version:'b'.repeat(40),content:{local_sha:'c'.repeat(40),tree_sha:'b'.repeat(40)}}],[],{});
- const same={task:again.task,call:async(_k,request)=>request.type==='workspace_command'?{exit_code:1,output:'A real mandatory check failed'}:{tree_sha:'b'.repeat(40)},log:()=>{}};
- assert.ok((await evaluateDelivery(again.h.store,again.task,same,new Redactor(),async()=>{})).gaps[0].includes('mandatory check failed'));
- const tested=again.h.store.all("SELECT data FROM task_history WHERE task_id=? AND type='acceptance_evidence'",again.task.id).map(r=>JSON.parse(r.data));
- assert.deepEqual(tested.map(e=>[e.version,e.tested_tree]),[['b'.repeat(40),'b'.repeat(40)]]);
+ const calls=[],workspace={task:f.task,call:async(_k,request)=>{calls.push(request);return request.type==='workspace_command'?{exit_code:1,output:'legacy policy command must never run'}:{tree_sha:'b'.repeat(40)};},log:()=>{}};
+ const passed=await evaluateDelivery(f.h.store,f.task,workspace,new Redactor(),async()=>{});
+ assert.equal(passed.outcome,'pass');assert.equal(passed.pass,true);
+ assert.ok(!calls.some(r=>r.type==='workspace_command'),'legacy policies.test_command must never execute');
+ assert.equal(f.requests.length,1);
+ assert.ok(!JSON.stringify(f.requests[0]).includes('test_command'),'legacy policies.test_command must not enter QA prompt');
+
+ // 2. Deterministic safety preflight (dirty files / conflict markers) still returns immediately with 0 model calls.
+ const unsafe=await fixture(t,()=>({role:'assistant',content:JSON.stringify(pass)}));
+ unsafe.h.store.run("UPDATE policies SET test_command='exit 1' WHERE repository_id='101'");unsafe.task.workspace_id='a'.repeat(48);unsafe.task.generation=1;
+ unsafe.records.submit(unsafe.task.id,[{kind:'code',reference:'candidate',version:'b'.repeat(40),content:{local_sha:'c'.repeat(40),tree_sha:'b'.repeat(40),snapshot_files:[],files:[{path:'.env.production',sha:'1'.repeat(40)}]}}],[],{});
+ const blocked=await evaluateDelivery(unsafe.h.store,unsafe.task,{task:unsafe.task,call:async()=>({}),log:()=>{}},new Redactor(),async()=>{});
+ assert.equal(blocked.outcome,'return');assert.equal(blocked.pass,false);assert.match(blocked.gaps[0],/\.env\.production/);assert.equal(unsafe.requests.length,0);
+ const c=unsafe.records.get(unsafe.task.id).candidate;unsafe.records.decide(unsafe.task.id,c.id,c.revision,blocked);
+ const final=unsafe.h.store.get("SELECT run_id,caused_by FROM task_history WHERE task_id=? AND type='acceptance' ORDER BY id DESC LIMIT 1",unsafe.task.id);
+ const verification=unsafe.h.store.get("SELECT id FROM task_runs WHERE task_id=? AND kind='verification' ORDER BY rowid DESC LIMIT 1",unsafe.task.id);
+ assert.equal(final.run_id,verification.id);assert.equal(JSON.parse(final.caused_by).length,1);
 });
 
 test('lightweight QA runs verification commands in-place inside the shared task workspace without executor_workspace_reference',async t=>{

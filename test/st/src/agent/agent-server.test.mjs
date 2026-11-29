@@ -63,7 +63,7 @@ test('the Docker model fixture serves checked Manager decisions and preserves ta
     assert.equal(response.status, 200);
     assert.equal((await response.json()).choices[0].message.tool_calls[0].function.name, mode === 'review' ? 'read_file' : 'write_file');
   }
-  const messages = [{ role: 'user', content: JSON.stringify({ candidate: { id: 'candidate', evidence: [{ source: 'task_log:proof' }] }, policy: { test_command: 'node --test' } }) }];
+  const messages = [{ role: 'user', content: JSON.stringify({ candidate: { id: 'candidate', claims: { test_command: 'node --test' }, evidence: [{ source: 'task_log:proof' }] } }) }];
   const acceptance = async () => {
     const response = await fetch(base + '/model/chat/completions', { method: 'POST', headers: { Authorization: 'Bearer dispatch-fixture-key' }, body: JSON.stringify({
       model: 'qa-model', tools: [{ function: { name: 'submit_acceptance' } }], messages

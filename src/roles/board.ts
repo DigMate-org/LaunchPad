@@ -64,8 +64,8 @@ export function roleConcurrencyValue(store: Store, repositoryId: string, value: 
 
 export function policyView(store: Store, policy: Json | undefined, repositoryId: string): Json | undefined {
   if (!policy) return policy;
-  // Retired policy columns (#935, #1104, #1122): max_revisions, work_settings, task_models, automation.
-  const { max_revisions: _retired, work_settings: _work, task_models: _models, automation: _auto, ...kept } = policy as any;
+  // Retired policy columns (#935, #1104, #1122): max_revisions, work_settings, task_models, automation, test_command.
+  const { max_revisions: _retired, work_settings: _work, task_models: _models, automation: _auto, test_command: _testCommand, ...kept } = policy as any;
   return { ...kept, ...projectLabels(store, repositoryId), capability_ceiling: projectCeiling(store, repositoryId, policy), role_concurrency: roleConcurrency(store, repositoryId),
     delivery_gates: { pull_request_qa: pullRequestQaGate(store, repositoryId, policy as any) } };
 }

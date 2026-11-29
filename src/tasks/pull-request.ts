@@ -10,7 +10,7 @@ import { pullRequestSummaryForProgress } from '../github/pull-request-media.js';
 import { roleConfiguration } from '../roles/definition.js';
 import { permitsTool } from '../roles/permissions.js';
 import { assertManagedExecution, assertTaskExternalEffect, sourcePolicies, taskToolAllowed } from './management.js';
-import { grantedWrites, projectRefusal, sourceRefusal } from './grants.js';
+import { grantedWrites, projectRefusal, pullRequestQaRequired, sourceRefusal } from './grants.js';
 import { taskPermissions } from './configuration.js';
 import { TaskRecords } from './service.js';
 import { stopAboveCeiling } from '../projects/ceiling.js';
@@ -132,8 +132,17 @@ export function assertRequestPullRequest(store: Store, task: Row): void {
   assertTaskExternalEffect(store, task, 'pull_request');
 }
 
+const QA_ON_POLICY_HASH = sha('pull_request_qa:on');
+const QA_OFF_POLICY_HASH = sha('pull_request_qa:off');
+
 export function requestPolicyHash(store: Store, task: Row): string {
-  return sha(String(store.get('SELECT test_command FROM policies WHERE repository_id=?', task.repository_id)?.test_command || ''));
+  return pullRequestQaRequired(store, String(task.repository_id)) ? QA_ON_POLICY_HASH : QA_OFF_POLICY_HASH;
+}
+
+export function policyHashSatisfies(store: Store, task: Row, hash: unknown): boolean {
+  if (typeof hash !== 'string' || !hash) return false;
+  if (pullRequestQaRequired(store, String(task.repository_id))) return hash === QA_ON_POLICY_HASH;
+  return hash === QA_ON_POLICY_HASH || hash === QA_OFF_POLICY_HASH;
 }
 
 export async function publishRequestPullRequest(store: Store, task: Row, redactor: Redactor, guard: () => Promise<void>, log: (value: any) => void, apiUrl?: string, gitCache?: GitCache) {
@@ -150,13 +159,13 @@ export async function publishRequestPullRequest(store: Store, task: Row, redacto
       !['pass', 'pass_with_issues'].includes(accepted.outcome) ||
       accepted.candidate_id !== record.candidate?.id ||
       accepted.revision !== record.revision ||
-      accepted.policy_hash !== requestPolicyHash(store, task) ||
+      !policyHashSatisfies(store, task, accepted.policy_hash) ||
       !code ||
       code.version !== candidate?.tree_sha ||
       (code.content as any)?.branch !== candidate.branch ||
       (code.content as any)?.base_sha !== candidate.base_sha
     ) {
-      stop('acceptance_required', 'retry_wait', '当前软件候选必须先通过独立 QA 与当前项目验证策略。');
+      stop('acceptance_required', 'retry_wait', '当前软件候选必须先通过当前项目交付门禁（独立 QA / 安全预检）。');
     }
   };
   await validate();

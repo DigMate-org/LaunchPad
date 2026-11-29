@@ -246,8 +246,8 @@ test('upgrading relaxes older NOT NULL application_id schemas and preserves appr
   const approved = await admin(`/api/management/onboarding-requests/${legacyReqId}/approve`, 'POST', { capability_ceiling: 'comment' });
   assert.equal(approved.status, 201, JSON.stringify(approved.value));
   assert.equal(projectCeiling(h.store, '103'), 'comment');
-  assert.equal(h.store.get("SELECT test_command FROM policies WHERE repository_id='103'").test_command, 'npm test');
+  assert.equal(h.store.get("SELECT test_command FROM policies WHERE repository_id='103'").test_command, '');
   assert.deepEqual(github.created.map(c => c.body.name), ['kind/bug']);
   const states = Object.fromEntries(h.store.all("SELECT item,state FROM onboarding_receipts WHERE application_id='leg-a'").map(r => [r.item, r.state]));
-  assert.deepEqual(states, { start: 'succeeded', capability_ceiling: 'skipped', test_command: 'succeeded', labels: 'succeeded' });
+  assert.deepEqual(states, { start: 'succeeded', capability_ceiling: 'skipped', test_command: 'skipped', labels: 'succeeded' });
 });

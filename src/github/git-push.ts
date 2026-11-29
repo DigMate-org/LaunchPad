@@ -19,7 +19,7 @@ export const pushBotBranchTool = {
     description:
       'Push verified real Git commits from this task workspace to a bot-owned branch (bot/*) through the control plane using real `git push` (GitHub write credentials never enter the container). '
       + 'First create clean commits in the workspace with native `git add` / `git commit` (or `git merge` / `git rebase` when updating or resolving conflicts on a bot branch) and inspect `git diff <base>...HEAD`. '
-      + 'The control plane scans every commit in the push range for credentials, private keys, dirty files, conflict markers, and `.github/workflows/` permissions, runs the project policy `test_command` and independent QA gate (when enabled), and then executes an atomic real `git push` (with `--force-with-lease` when rebasing a bot branch). '
+      + 'The control plane scans every commit in the push range for credentials, private keys, dirty files, conflict markers, and `.github/workflows/` permissions, runs the independent QA gate (when enabled), and then executes an atomic real `git push` (with `--force-with-lease` when rebasing a bot branch). '
       + 'Returns the confirmed `branch` and `remote_sha` (identical to your local commit SHA). '
       + 'Never cite unpushed local commit SHAs in PR descriptions, comments, image captions, or file links: always call `push_bot_branch` first and cite only the confirmed `remote_sha`. '
       + 'After `push_bot_branch` succeeds, call `github_write` (`POST /pulls` to open a new PR, or `PATCH /pulls/{n}` to keep the bot-owned PR body updated to the latest complete state, plus comments/labels as needed), then finish with `submit_report`.',

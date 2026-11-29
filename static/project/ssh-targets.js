@@ -189,7 +189,7 @@ function sshTargetsCard(project, canManage) {
   status.setAttribute('role', 'status');
   listing.append(note('正在读取 SSH 主机…'));
   root.append(
-    note('项目电脑里的任务（含项目测试命令与独立 QA 门禁）可直接对已生效别名使用 ssh、scp、sftp、rsync：只有允许角色可用，不可信 PR 默认关闭。此处绑定与增删改操作即时生效，无需点击页面保存栏。'),
+    note('项目电脑里的任务（含独立 QA 门禁）可直接对已生效别名使用 ssh、scp、sftp、rsync：只有允许角色可用，不可信 PR 默认关闭。此处绑定与增删改操作即时生效，无需点击页面保存栏。'),
     status,
     listing,
   );

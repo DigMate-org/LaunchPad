@@ -252,7 +252,7 @@ async function createRealGitHubFixture(t, { app = false, installationPermissions
     store.run('INSERT INTO accounts VALUES(?,?,?,?,?,?)', 'a', 'fixture', 'bot_account', null, store.secrets.seal({ token: 'fixture-token' }, 'account:a'), 'now');
   }
   store.run("INSERT INTO repositories VALUES('101','fixture/repo','10','a')");
-  store.run("INSERT INTO policies(repository_id,enabled,development_enabled,capability_ceiling,test_command) VALUES('101',1,1,'develop','node --test')");
+  store.run("INSERT INTO policies(repository_id,enabled,development_enabled,capability_ceiling,test_command) VALUES('101',1,1,'develop','exit 1')");
   scriptedRoles(store, '101');
 
   return { root, bareDir, seedDir, mainSha, cloneUrl, apiUrl, store, computer, gitCache, state, readRef };
@@ -579,7 +579,7 @@ test('push_bot_branch enforces force_with_lease, stale lease, dirty tree, branch
   assert.ok(fx.state.revokedTokens.includes(wfMint.token), 'short-lived push token must be revoked in finally');
 });
 
-test('push_bot_branch blocks push on failing test_command or QA rejection; legacy Publisher.branch uses real git push; workspace_verify_merge rejects unmerged edits with base_not_integrated', { timeout: 240000 }, async t => {
+test('push_bot_branch ignores legacy policies.test_command and blocks push on QA rejection; legacy Publisher.branch uses real git push; workspace_verify_merge rejects unmerged edits with base_not_integrated', { timeout: 240000 }, async t => {
   const fx = await createRealGitHubFixture(t);
   let qaOutcome = 'return';
 
@@ -638,19 +638,13 @@ test('push_bot_branch blocks push on failing test_command or QA rejection; legac
     apiUrl: fx.apiUrl, gitCache: fx.gitCache, budgetRole: 'dev', args: {}, execution: 'exec-gate',
   });
 
-  // 1. Failing test_command blocks push
-  await runCmd("printf 'export const add = (a, b) => a * b;\\n' > calc.mjs && git add calc.mjs && git commit -m 'broken add'");
-  const testFail = await push();
-  assert.equal(testFail.error, 'policy_test_failed', JSON.stringify(testFail));
-  assert.equal(fx.readRef('bot/issue-30'), null, 'failing test_command must block push');
-
-  // 2. Passing test_command but QA rejects -> blocks push
+  // 1. Legacy policies.test_command='exit 1' is silently ignored; QA rejection still blocks push
   await runCmd("printf 'export const add = (a, b) => a + b;\\n' > calc.mjs && git add calc.mjs && git commit -m 'fix add'");
   const qaFail = await push();
   assert.equal(qaFail.error, 'qa_rejected', JSON.stringify(qaFail));
   assert.equal(fx.readRef('bot/issue-30'), null, 'QA rejection must block push');
 
-  // 3. QA passes -> pushes cleanly!
+  // 2. QA passes -> pushes cleanly even with legacy policies.test_command='exit 1'
   qaOutcome = 'pass';
   const qaOk = await push();
   assert.equal(qaOk.ok, true, JSON.stringify(qaOk));

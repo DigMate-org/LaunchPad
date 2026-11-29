@@ -1,7 +1,6 @@
 import { commandTool, resolveCommandTimeout, runCommand } from '../agent/command.js';
 import { taskTraceAccess } from '../memory/access.js';
 import { runRole, roleExecutionModel } from '../roles/run.js';
-import { withTaskSsh } from './ssh-context.js';
 import { roleBackendWorkspace } from '../roles/workspace.js';
 import { memoryTools, memoryTool } from '../memory/project.js';
 import { beginRun, endRun } from './trace.js';
@@ -260,67 +259,7 @@ async function evaluateCandidate(store: Store, task: Row, workspace: Workspace, 
       ...(worktreeId ? { verification_worktree: worktreeId } : {}),
     });
 
-    // Step 1a: Deterministic test_command check (0 tokens).
-    const required = candidate.artifacts.some(a => a.kind === 'code' && !(a.content as any)?.no_changes)
-      ? String(store.get('SELECT test_command FROM policies WHERE repository_id=?', task.repository_id)?.test_command || '').trim()
-      : '';
-    const proof = candidate.evidence.some(
-      e =>
-        e.source === 'policy_validation' &&
-        candidate.artifacts.some(a => a.kind === 'code' && (a.version === e.version || (a.content as any)?.tree_sha === e.version)) &&
-        e.verified &&
-        (e.result as any)?.command === required &&
-        (e.result as any)?.exit_code === 0 &&
-        !(e.result as any)?.timed_out,
-    );
-    let additionalVerification: any = null;
-    if (required && !proof) {
-      // The command runs in the shared task workspace, so it certifies the candidate only while the workspace still holds the
-      // candidate's tree (#1121 review): another role or a resumed run may have changed it since the submission. A runner
-      // without the tree operation leaves it unknown, and the result is recorded as before.
-      const expected = String((snapshot as any)?.tree_sha || sourceTree || '');
-      const pushedHeadSha = Boolean((snapshot as any)?.commit_ancestry_verified) && typeof (snapshot as any)?.head_sha === 'string' && /^[0-9a-f]{40}$/i.test((snapshot as any).head_sha)
-        ? String((snapshot as any).head_sha).toLowerCase()
-        : null;
-      let tested: string | null = null;
-      let workspaceDrifted = false;
-      if (pushedHeadSha) {
-        // For a pushed Git commit candidate, verify HEAD, committed tree, and tracked cleanliness via workspace_git_inspect
-        // so untracked workspace artifacts (e.g. screenshots for hosted PR media) do not falsely invalidate the commit.
-        const inspect = await verification.call(`accept:${evaluationId}:inspect`, { type: 'workspace_git_inspect' }).catch(() => null);
-        const liveHead = typeof inspect?.head_sha === 'string' && /^[0-9a-f]{40}$/i.test(inspect.head_sha) ? inspect.head_sha.toLowerCase() : null;
-        const liveTree = typeof inspect?.tree_sha === 'string' && /^[0-9a-f]{40,64}$/i.test(inspect.tree_sha) ? inspect.tree_sha.toLowerCase() : null;
-        const dirtyTracked = Array.isArray(inspect?.tracked_dirty_files) ? inspect.tracked_dirty_files : [];
-        const unmerged = Array.isArray(inspect?.unmerged_files) ? inspect.unmerged_files : [];
-        tested = liveTree;
-        if (liveHead && (liveHead !== pushedHeadSha || (expected && liveTree && liveTree !== expected) || dirtyTracked.length > 0 || unmerged.length > 0)) {
-          workspaceDrifted = true;
-        }
-      } else {
-        const live = await verification.call(`accept:${evaluationId}:tree`, { type: 'workspace_tree' }).catch(() => null);
-        tested = typeof live?.tree_sha === 'string' && /^[0-9a-f]{40,64}$/.test(live.tree_sha) ? live.tree_sha : null;
-        if (expected && tested && tested !== expected) workspaceDrifted = true;
-      }
-      if (workspaceDrifted) {
-        const gap = `The shared task workspace changed after this candidate was submitted (candidate tree ${expected.slice(0, 12)}, workspace tree ${(tested || 'dirty').slice(0, 12)}), so the project check \`${required}\` cannot certify it. Submit the delivery again from the current workspace, or restore the candidate's files first.`;
-        records.history(task.id, 'acceptance_evidence', { evaluation_id: evaluationId, name: 'policy_validation', version: tested, candidate_version: expected, command: required, skipped: 'workspace_changed' });
-        const verdict: Verdict = { pass: false, issues: [gap], outcome: 'return', reason: 'The workspace no longer holds the submitted candidate', gaps: [gap], residuals: [], core_complete: false, required_evidence_complete: false, acceptable_risk: true };
-        records.history(task.id, 'acceptance_evaluated', { evaluation_id: evaluationId, candidate_id: candidate.id, elapsed_ms: Date.now() - start, verdict, method: 'deterministic_policy' }, verificationRun?.id);
-        verificationOutcome = verdict.outcome;
-        return verdict;
-      }
-      additionalVerification = await withTaskSsh(store, task, 'qa', ssh => verification.call(`accept:${evaluationId}:policy`, { type: 'workspace_command', command: required, timeout_ms: null }, { ssh }));
-      records.history(task.id, 'acceptance_evidence', { evaluation_id: evaluationId, name: 'policy_validation', version: tested ?? sourceTree, tested_tree: tested, command: required, result: additionalVerification });
-      if (additionalVerification.error || additionalVerification.exit_code !== 0 || additionalVerification.timed_out) {
-        const failure = required + '; ' + String(additionalVerification.output || additionalVerification.error || 'verification incomplete').slice(-4000);
-        const verdict: Verdict = { pass: false, issues: [failure], outcome: 'return', reason: 'Required project verification failed for the submitted candidate', gaps: [failure], residuals: [], core_complete: false, required_evidence_complete: false, acceptable_risk: true };
-        records.history(task.id, 'acceptance_evaluated', { evaluation_id: evaluationId, candidate_id: candidate.id, elapsed_ms: Date.now() - start, verdict, method: 'deterministic_policy' }, verificationRun?.id);
-        verificationOutcome = verdict.outcome;
-        return verdict;
-      }
-    }
-
-    // Step 1b: Deterministic dirty-file, conflict-marker and secret-leak scan (0 tokens).
+    // Step 1: Deterministic dirty-file, conflict-marker, HEAD-drift and secret-leak scan (0 tokens).
     const preflightIssues = await deterministicCandidateIssues(store, task, verification, candidate, redactor);
     if (preflightIssues.length) {
       const verdict = validateVerdict({ pass: false, issues: preflightIssues });
@@ -354,10 +293,8 @@ async function evaluateCandidate(store: Store, task: Row, workspace: Workspace, 
           related_deliveries: relatedIndex.deliveries,
           related_deliveries_page: { ...relatedIndex, deliveries: undefined },
           context_files: [...new Set(contextFiles)],
-          additional_verification: additionalVerification ? { ...additionalVerification, output: String(additionalVerification.output || '').slice(-8000) } : undefined,
           previous_acceptance: record.pending || record.acceptance,
           delivery_boundary: files?.kind === 'code' ? { stage: 'pre_publication', remaining: 'Framework creates or updates the PR after acceptance; judge candidate readiness, do not require an unpublished URL.' } : undefined,
-          policy: { test_command: candidate.artifacts.some(a => a.kind === 'code') ? store.get('SELECT test_command FROM policies WHERE repository_id=?', task.repository_id)?.test_command || null : null },
           workspace: 'Shared task workspace: candidate files, installed dependencies and build caches are available in place.',
         }),
         tools,

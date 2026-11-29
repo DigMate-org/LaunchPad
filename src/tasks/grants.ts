@@ -13,7 +13,7 @@ import { pullRequestRefusal } from './pull-request.js';
 export interface GrantDefinition { id: string; title: string; tool: string; level: Ceiling; detail: string }
 export const grantCatalog: GrantDefinition[] = [
   { id: 'pull_request', title: '开或更新 bot PR', tool: 'open_pull_request', level: 'develop',
-    detail: '把当前候选交给项目测试和 PR 门槛（默认要求独立 QA 通过），通过后由控制面推 bot 分支、开或更新 bot PR。' },
+    detail: '把当前候选交给控制面安全预检和 PR 门槛（默认要求独立 QA 通过），通过后由控制面推 bot 分支、开或更新 bot PR。' },
   { id: 'review', title: '发布正式检视', tool: 'post_review', level: 'comment',
     detail: '在本项目的 PR 或 Issue 上发布正式检视（支持 diff 锚点校验、汇总评论原地更新与已修复线程自动 resolve）；从不批准或要求修改。' },
   { id: 'github', title: '评论、标签和 Issue', tool: 'github_write', level: 'comment',
@@ -143,7 +143,7 @@ export function pullRequestQaGate(store: Store, repositoryId: string, policy = p
 }
 
 export function pullRequestQaRequired(store: Store, repositoryId: string, policy = policyOf(store, repositoryId)): boolean {
-  return pullRequestQaGate(store, repositoryId, policy) || !String(policy?.test_command ?? '').trim();
+  return pullRequestQaGate(store, repositoryId, policy);
 }
 
 export function setDeliveryGates(store: Store, repositoryId: string, value: unknown, actor: string) {

@@ -293,7 +293,6 @@ async function createPatrolFixture(t, { accountType = 'github_app', initialPermi
   await admin('/api/repositories/101/policy', 'PATCH', {
     model_id: mod.id,
     capability_ceiling: 'develop',
-    test_command: 'node --test app.test.mjs',
   });
   h.store.run("UPDATE policies SET automation=? WHERE repository_id='101'", JSON.stringify({ pull_request_qa_gate: false }));
   scriptedRoles(h.store, '101');

@@ -190,7 +190,7 @@ test('a change GitHub reports, a local settings change and webhooks about a PR, 
 
   // A change to the project's own settings (here its base branch policy) makes every PR due once its minimum is up.
   for (const step of [5, 10, 20, 40]) { f.advance(step * MINUTE); await f.tick(); }
-  f.h.store.run("UPDATE policies SET test_command='npm test' WHERE repository_id='101'");
+  f.h.store.run("UPDATE policies SET base_branch='release' WHERE repository_id='101'");
   f.advance(BOT_PR_RECONCILE_MIN_MS);
   assert.deepEqual(f.queried(await f.tick()), [...f.state.pulls.keys()]);
 });

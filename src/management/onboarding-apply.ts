@@ -27,15 +27,18 @@ import { OnboardingRequests } from './onboarding-requests.js';
  * planned are not listed, and a change made by someone else after the plan was proposed shows up as its current value. The
  * confirmation names the difference it was given (`changes_revision`); a different one means the page is outdated.
  */
-export const onboardingItems = ['start', 'capability_ceiling', 'events', 'test_command', 'review_language', 'conventions', 'labels', 'schedules', 'ci'] as const;
+export const onboardingItems = ['start', 'capability_ceiling', 'events', 'review_language', 'conventions', 'labels', 'schedules', 'ci'] as const;
 export type OnboardingItem = typeof onboardingItems[number];
 const now = () => new Date().toISOString();
 const hash = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex').slice(0, 16);
 // Where each item takes effect, for the confirmation list and the receipts.
 const where: Record<OnboardingItem, string> = {
-  start: '启动项目', capability_ceiling: '项目设置 · 能力上限', events: 'Manager · 监听与触发', test_command: '项目设置 · 测试命令',
+  start: '启动项目', capability_ceiling: '项目设置 · 能力上限', events: 'Manager · 监听与触发',
   review_language: '项目设置 · 检视语言', conventions: 'Manager 提示词与角色提示词（独立段落）', labels: 'GitHub 标签', schedules: '定时任务与通知 · 项目定时任务',
   ci: '开发任务（开 bot PR，人合并）',
+};
+const retiredWhere: Record<string, string> = {
+  test_command: '项目设置 · 测试命令（已移除）',
 };
 
 /** The repository as the onboarding sees it (onboarding.ts) and the person's actor for it, re-read before each item. */
@@ -46,7 +49,7 @@ export interface ApplyHost {
 }
 // A start waiting for a super administrator's approval (#933) stays pending, with the request in its detail.
 // A decision on it (rejected, withdrawn, lapsed) fails it with that reason.
-type Outcome = { state: 'succeeded' | 'exists' | 'pending' | 'failed'; error?: string; detail?: Json };
+type Outcome = { state: 'succeeded' | 'exists' | 'pending' | 'failed' | 'skipped'; error?: string; detail?: Json };
 
 /** The heading that marks one plan version's conventions in a prompt; its presence means they were appended already. */
 const conventionsMark = (version: number) => `## 本仓库约定（接入向导第 ${version} 版`;
@@ -95,7 +98,6 @@ export class OnboardingApply {
       const differs = Object.keys(wanted).filter(key => !now || JSON.stringify(normal(now[key])) !== JSON.stringify(normal(wanted[key])));
       if (differs.length) add('events', now ? Object.fromEntries(differs.map(key => [key, now[key]])) : null, Object.fromEntries(differs.map(key => [key, wanted[key]])));
     }
-    if (value('test_command') !== undefined && (policy?.test_command || null) !== value('test_command')) add('test_command', policy ? policy.test_command || null : null, value('test_command'));
     if (value('review_language') !== undefined && (policy ? policy.review_language ?? 'auto' : null) !== value('review_language')) add('review_language', policy ? policy.review_language ?? 'auto' : null, value('review_language'));
     if (plan.conventions && !(started && this.conventionsPresent(id, plan.conventions as Json))) add('conventions', null, plan.conventions);
     // Labels to create, except those an earlier confirmation created or found; any other label on GitHub is found when applying.
@@ -134,7 +136,7 @@ export class OnboardingApply {
     const row = this.store.get('SELECT * FROM onboarding_applications WHERE repository_id=? ORDER BY confirmed_at DESC,rowid DESC LIMIT 1', repositoryId);
     if (!row) return null;
     const receipts = this.store.all('SELECT * FROM onboarding_receipts WHERE application_id=? ORDER BY position', row.id)
-      .map(r => ({ item: r.item, where: where[r.item as OnboardingItem], state: r.state, error: r.error ?? null, detail: r.detail ? JSON.parse(r.detail) : null, executed_by: r.executed_by ?? null, attempts: r.attempts, updated_at: r.updated_at }));
+      .map(r => ({ item: r.item, where: where[r.item as OnboardingItem] ?? retiredWhere[String(r.item)] ?? String(r.item), state: r.state, error: r.error ?? null, detail: r.detail ? JSON.parse(r.detail) : null, executed_by: r.executed_by ?? null, attempts: r.attempts, updated_at: r.updated_at }));
     return { id: row.id, plan_id: row.plan_id, version: row.version, confirmed_by: row.confirmed_by, confirmed_at: row.confirmed_at, applying: this.applying.has(repositoryId), receipts };
   }
 
@@ -236,10 +238,6 @@ export class OnboardingApply {
         if (Object.keys(wanted).every(key => JSON.stringify(normal(current[key])) === JSON.stringify(normal(wanted[key])))) return { state: 'exists' };
         return this.command(c, 'manager.update', { events: wanted });
       }
-      case 'test_command':
-        if ((policy().test_command || null) === value('test_command')) return { state: 'exists' };
-        // Not run here: the first task or the CI task runs it, so it stays unverified until then.
-        return { ...await this.command(c, 'project.update', { test_command: value('test_command') }), detail: { verified: false } };
       case 'review_language':
         if ((policy().review_language ?? 'auto') === value('review_language')) return { state: 'exists' };
         return this.command(c, 'project.update', { review_language: value('review_language') });
@@ -247,6 +245,9 @@ export class OnboardingApply {
       case 'labels': return this.labels(c);
       case 'schedules': return this.schedules(c);
       case 'ci': return this.ci(c);
+      default:
+        // Smoothly skip retired onboarding items (such as legacy `test_command`) from pre-upgrade pending applications.
+        return { state: 'skipped' };
     }
   }
 

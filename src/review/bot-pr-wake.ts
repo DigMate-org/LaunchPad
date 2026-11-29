@@ -323,7 +323,6 @@ export interface PatrolEnvironmentSummary {
     capability_ceiling: string;
     auto_merge_policy: string;
     base_branch: string;
-    test_command_sha: string;
     enabled_roles: string[];
     dev_harness: string | null;
   };
@@ -462,7 +461,6 @@ export function computePatrolEnvironmentSnapshot(
       capability_ceiling: projectCeiling(store, repositoryId, policy),
       auto_merge_policy: String(policy?.auto_merge_policy || 'disallow'),
       base_branch: String(policy?.base_branch || '').trim(),
-      test_command_sha: policy?.test_command ? digest(String(policy.test_command)).slice(0, 12) : '',
       enabled_roles: enabledRoles,
       dev_harness: devHarness,
     },
@@ -517,9 +515,6 @@ export function diffPatrolEnvironments(
   }
   if ((prev.policy?.base_branch ?? '') !== curr.policy.base_branch) {
     changes.push(`policy.base_branch: ${prev.policy?.base_branch || '(default)'} -> ${curr.policy.base_branch || '(default)'}`);
-  }
-  if ((prev.policy?.test_command_sha ?? '') !== curr.policy.test_command_sha) {
-    changes.push('policy.test_command: updated');
   }
   if (JSON.stringify(prev.policy?.enabled_roles ?? []) !== JSON.stringify(curr.policy.enabled_roles)) {
     changes.push(`policy.enabled_roles: [${(prev.policy?.enabled_roles ?? []).join(',')}] -> [${curr.policy.enabled_roles.join(',')}]`);

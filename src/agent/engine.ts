@@ -1,4 +1,3 @@
-import { withTaskSsh } from '../tasks/ssh-context.js';
 import { assertRequestPullRequest, isRequestedTask } from '../tasks/pull-request.js';
 import { resumeParentTasks } from '../tasks/children.js';
 import { hasActiveEventSubscriptions, nextEventSubscriptionTimeout, onSubscriptionWake, resumeExpiredEventSubscriptions } from '../tasks/event-subscriptions.js';
@@ -254,7 +253,6 @@ export class TaskEngine {
   async run(id:string,token:string){
     const task=this.store.get('SELECT * FROM tasks WHERE id=?',id)!;const records=new TaskRecords(this.store);const redactor=new Redactor();
     const adapterId=eventAdapterId(task),event=adapterId?eventWork(adapterId):undefined,requestMode=isRequestedTask(task)&&!event;
-    const policyHashFor=(artifacts:any[])=>sha(artifacts.some(a=>a.kind==='code')?String(this.store.get('SELECT test_command FROM policies WHERE repository_id=?',task.repository_id)?.test_command||''):'');
     const log=(value:any)=>{
       const clean=redactor.clean(value);
       if(value.type==='tool')clean.attempt=task.attempt;
@@ -310,7 +308,6 @@ export class TaskEngine {
       if(['succeeded','pr_opened','completed'].includes(String(values.status))) {
         const record=records.get(id);
         const accepted=record.pending||record.acceptance;
-        if(record.pending?.policy_hash!==policyHashFor(record.candidate?.artifacts||[]))stop('acceptance_context_changed','retry_wait','交付前必需验证策略已变化，将重新验收。');
         if(!record.candidate||accepted?.candidate_id!==record.candidate.id||accepted?.revision!==record.revision||!['pass','pass_with_issues'].includes(accepted?.outcome))
           stop('acceptance_required','retry_wait','交付必须先通过独立验收。');
         if(record.pending)records.decide(id,record.candidate!.id,record.revision,record.pending,String(values.status),true,token);
@@ -490,7 +487,7 @@ export class TaskEngine {
         const before=records.get(id);
         const goal=development?inputNow.context?.implementation_goal||inputNow.object?.body||task.summary
           :event?`${task.kind}: ${task.summary}`:`${task.kind}: ${inputNow.object?.title||task.summary}. Deliver a factual report with actual repository evidence, address the requested discussion, distinguish defects and suggestions. Source request: ${inputNow.object?.body||''}`;
-        const contract=inputNow.contract||{goal,scope:[development?String(goal):task.kind],criteria:[development?'Implement the recorded goal and approved findings; mandatory project verification must pass.':'Deliver the requested result, supported by verifiable evidence; do not invent observations.'],endpoint:development?'reviewable_pull_request':'report',source:{kind:task.kind,object_number:task.object_number,delivery_id:task.source_delivery_id},completeness:'derived_from_source'};
+        const contract=inputNow.contract||{goal,scope:[development?String(goal):task.kind],criteria:[development?'Implement the recorded goal and approved findings; repository checks and independent QA must pass.':'Deliver the requested result, supported by verifiable evidence; do not invent observations.'],endpoint:development?'reviewable_pull_request':'report',source:{kind:task.kind,object_number:task.object_number,delivery_id:task.source_delivery_id},completeness:'derived_from_source'};
         if(before.contract.completeness==='unspecified'||before.contract.completeness==='legacy_unknown')records.contract(id,contract);
         const version=artifact.tree_sha||sha(JSON.stringify(artifact));
         const compact=(value:any)=>({...value,...(Array.isArray(value.files)?{files:value.files.map(({base64,...file}:any)=>file)}:{})});
@@ -499,20 +496,17 @@ export class TaskEngine {
         // A task's final report delivers its intermediate PR too. Do not drop the code or its residual findings.
         if(!artifact.tree_sha){
           const code=loadDevelopmentCandidate(this.store,id);
-          if(code?.published){artifacts.push({kind:'code',reference:code.published.html_url,version:code.published_tree_sha||code.tree_sha,content:redactor.clean(compact(code))});
-            evidence=[...evidence,{source:'policy_validation',version:code.tree_sha,verified:code.validation?.source==='policy',result:code.validation}];}
+          if(code?.published){artifacts.push({kind:'code',reference:code.published.html_url,version:code.published_tree_sha||code.tree_sha,content:redactor.clean(compact(code))});}
         }
         const candidate=records.submit(id,artifacts,evidence,redactor.clean({summary:artifact.summary,test_command:artifact.test_command}),token);
-        const policyHash=policyHashFor(artifacts);
         const savedDecision=records.get(id);const existing=savedDecision.pending||savedDecision.acceptance;
-        if(existing?.policy_hash===policyHash&&existing?.candidate_id===candidate.id&&['pass','pass_with_issues'].includes(existing.outcome))return {ok:true};
+        if(existing&&existing.candidate_id===candidate.id&&['pass','pass_with_issues'].includes(existing.outcome))return {ok:true};
         const access=taskPermissions(this.store,task);
         const verdict=this.evaluate===evaluateDelivery&&!shouldRunQa(this.store,task,candidate)
           ?skipQa(this.store,task,candidate)
           :await this.evaluate(this.store,task,workspace!,redactor,guard,access.workspace.shell);
         await validate();
-        if(policyHash!==policyHashFor(artifacts))stop('acceptance_context_changed','retry_wait','验收期间必需验证策略变化，将重新验收。');
-        if(['pass','pass_with_issues'].includes(verdict.outcome)){records.stage(id,candidate.id,candidate.revision,verdict,token,{policy_hash:policyHash});return {ok:true};}
+        if(['pass','pass_with_issues'].includes(verdict.outcome)){records.stage(id,candidate.id,candidate.revision,verdict,token);return {ok:true};}
         records.decide(id,candidate.id,candidate.revision,verdict,'running',false,token);
         if(verdict.outcome==='needs_human')traceEvent(this.store,id,'qa_help_suggestion',{reason:verdict.reason,gaps:verdict.gaps},task.trace_run_id,'role:qa');
         // Continue this same execution when called as a tool; a finished report retries with explicit feedback.
@@ -545,7 +539,7 @@ export class TaskEngine {
         log({type:'phase',phase:'pull_request',target:'pull_request',detail:'正在发布到 GitHub：创建或更新 PR…'});
         const publisher=new Publisher(this.store,github,task,validate,undefined,log,undefined,undefined,this.gitCache);
         const candidate=loadDevelopmentCandidate(this.store,id)!;
-        const checked=await accept(candidate,[{source:'policy_validation',version:candidate.tree_sha,verified:candidate.validation?.source==='policy',result:candidate.validation}]);
+        const checked=await accept(candidate);
         if(checked.error)return checked;
         const commit=await publisher.branch(candidate),pr=await publisher.pullRequest(candidate,commit);
         log({type:'published',outputs:[{html_url:pr.html_url,branch:candidate.branch,sha:commit}]});
@@ -560,7 +554,7 @@ export class TaskEngine {
         update({status:'publishing'});log({type:'phase',phase:'publish',target:'pull_request',detail:'正在发布到 GitHub：创建或更新 PR…'});
         const publisher=new Publisher(this.store,github,task,validate,undefined,log,undefined,undefined,this.gitCache);
         const candidate=loadDevelopmentCandidate(this.store,id)!;
-        const checked=await accept(candidate,[{source:'policy_validation',version:candidate.tree_sha,verified:candidate.validation?.source==='policy',result:candidate.validation}]);
+        const checked=await accept(candidate);
         if(checked.error)return checked;
         const commit=await publisher.branch(candidate),pr=await publisher.pullRequest(candidate,commit);
         log({type:'published',outputs:[{html_url:pr.html_url,branch:candidate.branch,sha:commit}]});
@@ -750,37 +744,30 @@ export class TaskEngine {
             ...(task.kind==='development.issue'&&taskBasis(this.store,id)?{development_basis:taskBasis(this.store,id)}:{}),
             // Work saved on an earlier head (the pull request got other commits meanwhile) is not restored over the new one.
             ...(development&&input.recovery?.sha&&input.recovery.base_sha!==ref.object.sha?{earlier_work:{commit:input.recovery.sha,base:input.recovery.base_sha,
-              instruction:`This task worked on ${input.recovery.base_sha} before the pull request moved to ${ref.object.sha}; that work is saved as commit ${input.recovery.sha}. If git cat-file -e ${input.recovery.sha} succeeds here, git diff ${input.recovery.base_sha} ${input.recovery.sha} shows it: re-apply what still applies to the new head.`}}:{}),...(input.integration?{integration:{...input.integration,instruction:'Continue the same task on the current main checkout with your earlier delta preserved. Resolve listed conflicts, inspect failed integration checks, rerun required policy, and submit a NEW candidate; historical QA does not approve it.'}}:{}),
+              instruction:`This task worked on ${input.recovery.base_sha} before the pull request moved to ${ref.object.sha}; that work is saved as commit ${input.recovery.sha}. If git cat-file -e ${input.recovery.sha} succeeds here, git diff ${input.recovery.base_sha} ${input.recovery.sha} shows it: re-apply what still applies to the new head.`}}:{}),...(input.integration?{integration:{...input.integration,instruction:'Continue the same task on the current main checkout with your earlier delta preserved. Resolve listed conflicts, inspect failed integration checks, rerun repository tests, and submit a NEW candidate; historical QA does not approve it.'}}:{}),
             // On a revision people or other review bots asked for: their comments, which the findings above carry out.
             ...(development&&input.revision?.requests?.length?{revision_requests:input.revision.requests}:{}),review:development&&task.kind.endsWith('.pr')?null:input.review||null,effective_rules:effectiveRules,
             ...(input.comment?{trigger_comment:input.comment}:{}),...(input.trigger?{trigger:input.trigger}:{}),
             // A finished review's next round (#770): what it continues and how to see what changed since. The earlier round
             // is summarized here; a session that still holds it is told so at its start (the conversation's boundary below).
             ...(review&&Number(input.round)>1?{continuation:continuationContext(input,ref.object.sha,pr,false)}:{}),
-            ...(input.merged_updates?.length?{merged_updates:input.merged_updates}:{}),coverage:snapshot.coverage,required_test_command:policy.test_command||null,
+            ...(input.merged_updates?.length?{merged_updates:input.merged_updates}:{}),coverage:snapshot.coverage,
             review_rules:{language:policy.review_language},...(labeling?{repository_labels:labels}:{}),
             // What the project computer offers: limits, installed toolchain and packages, variable names (not values).
             computer:computerSummary(environment.computer),...managerContext(input)}};
         update({input:storedInput(this.store,redactor.clean(input),task.repository_id),head_sha:task.head_sha||ref.object.sha,phase:'model'});await validate();validatedPhase='model';log({type:'prepared',sha:ref.object.sha,coverage:input.coverage});
         if(development&&input.integration)await restoreCheckpoint(this.store,task,workspace,ref.object.sha);
         if(development&&input.integration&&!input.integration.conflicts?.length&&!investigateRetry&&!['return','insufficient_evidence'].includes(records.get(id).acceptance?.outcome)){
-          // Clean three-way integration needs verification, not a fresh development loop.
+          // Clean three-way integration goes straight to fresh QA verification without a fresh development loop.
           const integration=input.integration,prior=loadDevelopmentCandidateMeta(this.store,id)!;
           const artifact=await workspace.artifact('integration-artifact:'+integration.id+':'+ref.object.sha);
-          const command=String(this.store.get('SELECT test_command FROM policies WHERE repository_id=?',task.repository_id)?.test_command||'').trim();
-          const validation=command?{...await withTaskSsh(this.store,task,'dev',ssh=>workspace!.call('integration-tests:'+integration.id+':'+ref.object.sha,{type:'workspace_command',command,timeout_ms:null},{ssh})),command,source:'policy'}:{command:'',source:'policy',skipped:true};
-          const valid=!validation.error&&(validation.skipped||validation.exit_code===0&&!validation.timed_out);
-          const checked=traceEvent(this.store,id,'integration_validation',{integration_id:integration.id,base_sha:ref.object.sha,source_sha:integration.sha,tree_sha:artifact.tree_sha,passed:valid,validation},task.trace_run_id,'framework');
-          if(valid){
-            const candidate={...prior,...artifact,source_workspace_id:task.workspace_id,files:await workspace.contents(artifact.files,blobValue(this.store,input.snapshot_files)),source_tree:input.source_tree,snapshot_files:blobValue(this.store,input.snapshot_files),skipped_files:blobValue(this.store,input.skipped_files),
-              base_sha:ref.object.sha,expected_sha:input.bot_pr?.head?.sha??null,pr_number:input.bot_pr?.number??prior.pr_number,publication_key:integration.id,integration,validation,
-              remote_sha:undefined,published_tree_sha:undefined,published:undefined};
-            saveDevelopmentCandidate(this.store,id,candidate,String(task.repository_id));
-            update({phase:'publish',result:JSON.stringify({summary:prior.summary,test_command:prior.test_command})});
-          }else{
-            input.integration={...integration,failure_ref:checked};input.context.integration={...input.context.integration,failure_ref:checked,instruction:'The three-way merge was clean but combined policy tests failed. Read this failure record and repair this integrated checkout in the SAME Dev context; do not overwrite changes from main.'};
-            update({input:storedInput(this.store,redactor.clean(input),task.repository_id)});
-          }
+          const validation={command:prior.test_command??null,source:'agent',skipped:true};
+          traceEvent(this.store,id,'integration_validation',{integration_id:integration.id,base_sha:ref.object.sha,source_sha:integration.sha,tree_sha:artifact.tree_sha,passed:true,validation},task.trace_run_id,'framework');
+          const candidate={...prior,...artifact,source_workspace_id:task.workspace_id,files:await workspace.contents(artifact.files,blobValue(this.store,input.snapshot_files)),source_tree:input.source_tree,snapshot_files:blobValue(this.store,input.snapshot_files),skipped_files:blobValue(this.store,input.skipped_files),
+            base_sha:ref.object.sha,expected_sha:input.bot_pr?.head?.sha??null,pr_number:input.bot_pr?.number??prior.pr_number,publication_key:integration.id,integration,validation,
+            remote_sha:undefined,published_tree_sha:undefined,published:undefined};
+          saveDevelopmentCandidate(this.store,id,candidate,String(task.repository_id));
+          update({phase:'publish',result:JSON.stringify({summary:prior.summary,test_command:prior.test_command})});
         }
 
       }
@@ -820,7 +807,7 @@ export class TaskEngine {
       if(['unspecified','legacy_unknown'].includes(initial.contract.completeness||'')) {
         const goal=development?input.context?.implementation_goal||input.object?.body||task.summary
           :event?input.context?.work_prompt||input.context?.workflow_prompt||`${task.kind}: ${task.summary}`:`${task.kind}: ${input.object?.title||task.summary}. Requested result: ${input.object?.body||task.summary}`;
-        records.contract(id,input.contract||{goal,scope:[development?goal:task.kind],criteria:[development?'Implement the recorded goal and approved actionable findings; mandatory project verification must pass.':'Deliver a factual requested report, inspect relevant artifacts, distinguish findings from suggestions, and support conclusions with evidence.'],endpoint:development?'reviewable_pull_request':'report',source:{kind:task.kind,object_number:task.object_number,delivery_id:task.source_delivery_id},completeness:'derived_from_source'});
+        records.contract(id,input.contract||{goal,scope:[development?goal:task.kind],criteria:[development?'Implement the recorded goal and approved actionable findings; repository checks and independent QA must pass.':'Deliver a factual requested report, inspect relevant artifacts, distinguish findings from suggestions, and support conclusions with evidence.'],endpoint:development?'reviewable_pull_request':'report',source:{kind:task.kind,object_number:task.object_number,delivery_id:task.source_delivery_id},completeness:'derived_from_source'});
       }
       if(task.phase==='model'){
         // The agent is idle here unless a restart found its process still running: then the next turn's boundary moves it.
@@ -883,14 +870,7 @@ export class TaskEngine {
             return {status:'no_changes',message:'The working tree has no changes; no pull request was created.'};
           }
           await validate();
-          // Mandatory delivery checks remain live even when the execution behavior is fixed.
-          const policy=this.store.get('SELECT * FROM policies WHERE repository_id=?',task.repository_id)!;
-          const command=String(policy.test_command||'').trim();
-          let validation:any={command:args.test_command,source:'agent',skipped:true};
-          if(command){
-            validation={...await withTaskSsh(this.store,task,'dev',ssh=>workspace!.call('create-pr:'+requestId+':tests',{type:'workspace_command',command,timeout_ms:null},{ssh})),command,source:'policy'};
-            if(validation.error||validation.exit_code!==0||validation.timed_out)return {...validation,error:'validation_failed'};
-          }
+          const validation:any={command:args.test_command,source:'agent',skipped:true};
           let branch:string,ownerTask=id,prNumber:number|null=null;
           if(task.kind.endsWith('.pr')||input.bot_pr){
             const pr=input.bot_pr||input.object,owned=this.store.get('SELECT * FROM bot_pull_requests WHERE repository_id=? AND number=?',task.repository_id,pr.number);

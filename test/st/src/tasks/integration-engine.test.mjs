@@ -91,7 +91,7 @@ export async function fixture(t,mode='clean',options={}){
  const s=new Store(join(root,'control.sqlite'),key);t.after(()=>{s.close();server.closeAllConnections();server.close();});
  s.run('INSERT INTO accounts VALUES(?,?,?,?,?,?)','account','fixture','bot_account',null,s.secrets.seal({token:'fixture-token-for-GitHub'},'account:account'),'');s.run("INSERT INTO repositories VALUES('101','fixture/project','10','account')");
  s.run('INSERT INTO models(id,repository_id,api_url,model_name,api_key,updated_at) VALUES(?,?,?,?,?,?)','m','101',endpoint+'/v1','fixture',s.secrets.seal({value:'fixture-model-key'},'model:m'),'');
- s.run("INSERT INTO policies(repository_id,model_id,enabled,development_enabled,test_command) VALUES('101','m',1,1,'node check.cjs')");
+ s.run("INSERT INTO policies(repository_id,model_id,enabled,development_enabled) VALUES('101','m',1,1)");
  s.run("INSERT INTO settings VALUES('roles:101',?)",JSON.stringify({enabled:true,harnesses:scriptedHarnesses(),roles:[]}));
  const workspaceId=randomWorkspaceId(),input={object_hash:null,base_branch:'main',snapshot_sha:base,snapshot_tree:treeA,source_tree:treeA,context:{implementation_goal:'Keep bounded totals and preserve all features.'}};
  s.run("INSERT INTO tasks(id,repository_id,kind,object_number,status,phase,summary,input,workspace_id,generation,head_sha,created_at) VALUES('t','101','development.issue',7,'queued','publish','fixture',?,?,1,?,?)",JSON.stringify(input),workspaceId,base,new Date().toISOString());
@@ -106,7 +106,7 @@ export async function fixture(t,mode='clean',options={}){
  // Another PR advances main before this task publishes. The old fence rejected even this PR creation.
  const changes=['clean','qa-return'].includes(mode)?{'other.txt':'independent feature'}:mode==='conflict'?{'a.txt':'3'}:{'b.txt':'2'};
  const treeB=makeTree(changes,treeA);main=git(['commit-tree',treeB,'-p',base],'other feature\n');git(['update-ref','refs/heads/main',main]);
- let qaCalls=0;const engine=new TaskEngine(s,manager,endpoint,undefined,async(...args)=>{qaCalls++;if(options.evaluate)return options.evaluate(qaCalls,...args);if(mode==='qa-return'&&qaCalls===2){const raw=await args[2].call('fixture-conflict-read',{type:'workspace_read',path:'regression.cjs'});assert.match(raw.content,/<<<<<<< ours/);return {outcome:'return',reason:'QA_REPAIR_REQUIRED: regression.cjs contains conflict markers',gaps:['Remove the conflict markers and validate the existing PR'],residuals:[],core_complete:false,required_evidence_complete:true,acceptable_risk:false};}return acceptanceFixture(...args);});t.after(()=>engine.close());
+ let qaCalls=0;const engine=new TaskEngine(s,manager,endpoint,undefined,async(...args)=>{qaCalls++;if(options.evaluate)return options.evaluate(qaCalls,...args);if(mode==='qa-return'&&qaCalls===2){const raw=await args[2].call('fixture-conflict-read',{type:'workspace_read',path:'regression.cjs'});assert.match(raw.content,/<<<<<<< ours/);return {outcome:'return',reason:'QA_REPAIR_REQUIRED: regression.cjs contains conflict markers',gaps:['Remove the conflict markers and validate the existing PR'],residuals:[],core_complete:false,required_evidence_complete:true,acceptable_risk:false};}if(mode==='semantic'&&qaCalls===2){const check=await args[2].call('fixture-semantic-check',{type:'workspace_command',command:'node check.cjs'});if(check.exit_code!==0)return {outcome:'return',reason:'QA detected semantic regression after three-way integration',gaps:['node check.cjs failed on integrated tree'],residuals:[],core_complete:false,required_evidence_complete:true,acceptable_risk:false};}return acceptanceFixture(...args);});t.after(()=>engine.close());
  return {root,s,engine,key,manager,endpoint,space,pauseFacts(){let release;factsWait=new Promise(r=>release=r);return ()=>{factsWait=null;release();};},get factsEntered(){return factsEntered;},set stalePRBase(value){staleBase=value;},dev:instance.id,get main(){return main;},git,counts:()=>({puts,branchWrites,modelCalls,qaCalls})};
 }
 
@@ -139,11 +139,13 @@ for(const mode of ['clean','conflict','semantic'])test(`full engine ${mode}: sta
  const before=h.counts().modelCalls,result=await revalidate(h,{id:'operator',role:'super_admin',repositories:[]},JSON.parse(task.result).sha,'squash');
  assert.equal(result.status,'integrating');assert.equal(result.merged,false);
  h.s.run("UPDATE tasks SET next_run_at=0 WHERE id='t'");h.engine.tick();await Promise.all(h.engine.active.values());
- task=h.s.get("SELECT * FROM tasks WHERE id='t'");assert.ok(['completed','pr_opened'].includes(task.status),JSON.stringify({status:task.status,error_code:task.error_code}));
+ task=h.s.get("SELECT * FROM tasks WHERE id='t'");
+ if(mode==='semantic'&&task.status==='queued'){h.s.run("UPDATE tasks SET next_run_at=0 WHERE id='t'");h.engine.tick();await Promise.all(h.engine.active.values());task=h.s.get("SELECT * FROM tasks WHERE id='t'");}
+ assert.ok(['completed','pr_opened'].includes(task.status),JSON.stringify({status:task.status,error_code:task.error_code}));
  if(process.env.DEBUG_INTEGRATION)console.error(mode,h.counts(),h.s.all("SELECT data FROM task_history WHERE type IN ('integration_result','integration_validation')").map(r=>JSON.parse(r.data)),h.s.all('SELECT id,role,sequence FROM role_instances'));
  if(mode==='clean')assert.equal(h.counts().modelCalls,before,'clean integration should not ask the developer to reimplement');
  else{assert.equal(h.s.get('SELECT sequence FROM role_instances WHERE id=?',h.dev).sequence,2);assert.ok(h.counts().modelCalls>before);}
- assert.equal(h.counts().qaCalls,2,'new integrated candidate needs fresh QA');
+ assert.equal(h.counts().qaCalls,mode==='semantic'?3:2,'new integrated candidate needs fresh QA');
  h.s.run('UPDATE task_merge_requests SET next_run_at=0');h.engine.tick();await Promise.all(h.engine.merging?.values()||[]);
  assert.equal(h.counts().puts,1);assert.equal(h.s.get("SELECT count(*) n FROM task_history WHERE type='repository_evolved'").n,1);
  if(process.env.DEBUG_INTEGRATION)console.error(mode,h.counts(),h.s.all("SELECT data FROM task_history WHERE type IN ('integration_result','integration_validation')").map(r=>JSON.parse(r.data)),h.s.all('SELECT id,role,sequence FROM role_instances'));
@@ -218,10 +220,10 @@ for(const kind of ['task.request','task.development'])test(`${kind} preserves th
   return toolCall('submit_delivery',{summary:'Verified the integrated candidate while preserving main changes',change_title:'Preserve the integrated candidate and main changes',artifacts:[],evidence:[],unknowns:[],test_command:'node check.cjs'});
  }});
  if(kind==='task.development'){const {roleApi}=await import('../../../../dist/roles/api.js'),{roleConfiguration}=await import('../../../../dist/roles/definition.js');roleApi(h.s,{id:'operator',role:'super_admin',repositories:[]},'PUT',new URL('http://local/api/repositories/101/roles'),{expected_revision:roleConfiguration(h.s,'101').revision,enabled:true,controller:{role:'manager',entries:{development:true,request:false,review:true,actions:true}}});}
- const {sha}=await import('../../../../dist/agent/common.js'),{setGrant}=await import('../../../../dist/tasks/grants.js');const records=new TaskRecords(h.s),row=h.s.get("SELECT * FROM tasks WHERE id='t'"),code=JSON.parse(h.s.get("SELECT data FROM development_candidates WHERE task_id='t'").data);
+ const {requestPolicyHash}=await import('../../../../dist/tasks/pull-request.js'),{setGrant}=await import('../../../../dist/tasks/grants.js');const records=new TaskRecords(h.s),row=h.s.get("SELECT * FROM tasks WHERE id='t'"),code=JSON.parse(h.s.get("SELECT data FROM development_candidates WHERE task_id='t'").data);
  h.s.run("UPDATE tasks SET kind=?,object_number=NULL,input=? WHERE id='t'",kind,JSON.stringify({...JSON.parse(row.input),request:'Preserve both features',contract:records.get('t').contract}));
  if(kind==='task.request')setGrant(h.s,h.s.get("SELECT * FROM tasks WHERE id='t'"),['pull_request'],'user:operator','Allow PR delivery');
- const candidate=records.submit('t',[{kind:'code',reference:'task:t:candidate',version:code.tree_sha,content:code}],[],{summary:'Accepted original candidate'});records.stage('t',candidate.id,candidate.revision,verdict,undefined,{policy_hash:sha('node check.cjs')});
+ const candidate=records.submit('t',[{kind:'code',reference:'task:t:candidate',version:code.tree_sha,content:code}],[],{summary:'Accepted original candidate'});records.stage('t',candidate.id,candidate.revision,verdict,undefined,{policy_hash:requestPolicyHash(h.s,h.s.get("SELECT * FROM tasks WHERE id='t'"))});
  h.engine.tick();await Promise.all(h.engine.active.values());let task=h.s.get("SELECT * FROM tasks WHERE id='t'");assert.equal(task.status,'pr_opened',JSON.stringify({status:task.status,error_code:task.error_code}));const oldHead=JSON.parse(task.result).sha;
  const request=await revalidate(h,{id:'operator',role:'super_admin',repositories:[]},oldHead);assert.equal(request.status,'integrating');
  h.s.run("UPDATE tasks SET next_run_at=0 WHERE id='t'");h.engine.tick();await Promise.all(h.engine.active.values());task=h.s.get("SELECT * FROM tasks WHERE id='t'");assert.equal(task.status,'pr_opened',JSON.stringify(h.s.all("SELECT type,data FROM task_history WHERE type IN ('retry_failure','checkpoint_fault')")));

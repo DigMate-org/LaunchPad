@@ -132,7 +132,6 @@ export function collectProjectSummary(store: Store, repositoryId: string | null 
     base_branch: policy?.base_branch ? String(policy.base_branch) : null,
     auto_merge_policy: policy?.auto_merge_policy ? String(policy.auto_merge_policy) : null,
     review_language: policy?.review_language ? String(policy.review_language) : null,
-    test_command_configured: Boolean(policy?.test_command && String(policy.test_command).trim()),
     task_concurrency: policy?.task_concurrency == null ? null : Number(policy.task_concurrency),
     command_timeout_seconds: policy?.command_timeout_seconds == null ? null : Number(policy.command_timeout_seconds),
   };

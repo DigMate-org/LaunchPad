@@ -27,7 +27,7 @@ const script = (context, body) => {
       const cfg = obs.at(-1);
       return [call(1,
         ['management_command', { operation: 'project.update', target: { project_id: '103' }, expected_revision: cfg.revision,
-          arguments: { test_command: 'npm test' } }],
+          arguments: { review_language: 'zh' } }],
         ['github_write', { repository: 'fixture/project-103', method: 'POST', path: '/labels', key: 'e2e-kind-bug',
           body: { name: 'kind/bug', color: 'd73a4a', description: '缺陷' } }],
         ['github_write', { repository: 'fixture/project-103', method: 'POST', path: '/labels', key: 'e2e-developing',
@@ -43,7 +43,7 @@ const script = (context, body) => {
             contract: { goal: '在 .github/workflows/ci.yml 中增加 PR 自动运行 npm test 的检查', scope: ['.github/workflows/ci.yml'],
               criteria: ['改动经 bot PR 交付，由人检视并合并', 'PR 触发 npm test'], endpoint: 'reviewable_pull_request' } } }])];
     }
-    return [{ role: 'assistant', content: '已保存测试命令 `npm test`（待首次运行验证）、创建标签并直接创建修改 `.github/workflows/ci.yml` 的开发 PR 任务。' }];
+    return [{ role: 'assistant', content: '已保存检视语言 `zh`、创建标签并直接创建修改 `.github/workflows/ci.yml` 的开发 PR 任务。' }];
   }
   if (steps === 0) {
     return [call(0,

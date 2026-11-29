@@ -453,8 +453,7 @@ export async function workspace(input,workspaceRoot=tasksDirectory,gitRoot=store
     await ensureGitAuthor(repo,author.email);
     return {tree_sha:tree,local_sha:commit,...unlocked};
   }
-  // The tree a finalize would record now, without a commit or a ref (#1121 review): acceptance compares it with the submitted
-  // candidate's tree before the project's test_command runs in this shared workspace.
+  // The tree a finalize would record now, without a commit or a ref (#1121 review).
   if(input.type==='workspace_tree')return withWorkspaceLock(root+'/finalize.lock',async()=>{const unlocked=await unlock();return {tree_sha:await snapshotWorkingTree(),...unlocked};});
   if(input.type==='workspace_source'){
     const local_sha=(await git(['rev-parse','HEAD'])).toString().trim(),tree_sha=(await git(['rev-parse','HEAD^{tree}'])).toString().trim();

@@ -11,7 +11,7 @@ const githubLevelOptions = [
 const groupTaskOptions = [
   ['none', '不可访问', '无法查看、创建或管理项目任务。'],
   ['read', '只读', '查看范围内任务的列表、进展与详情。'],
-  ['create', '只读 + 可新增', '查看范围内任务，经 Manager 派活，只能给本群创建的任务补充说明或取消；开发任务按项目测试与 QA 流程开 bot PR（需项目能力上限为开发），不依赖本群 Contents 写权限。'],
+  ['create', '只读 + 可新增', '查看范围内任务，经 Manager 派活，只能给本群创建的任务补充说明或取消；开发任务按安全预检与独立 QA 流程开 bot PR（需项目能力上限为开发），不依赖本群 Contents 写权限。'],
   ['write', '完全可读写', '查看和创建任务，还可暂停、重试、取消、补充说明或修改范围内任何任务的约定。'],
 ];
 const groupQuickPresets = [

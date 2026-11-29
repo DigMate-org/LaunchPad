@@ -95,7 +95,7 @@ try{
   const model=(await api('/api/models','POST',{repository_id:'101',api_url:'http://127.0.0.1:9100/model',api_key:modelKey,model_name:'fixture-model'})).model;
   const coding=(await api('/api/models','POST',{repository_id:'101',api_url:'http://127.0.0.1:9100/model',api_key:modelKey,model_name:'coding-model'})).model;
   const manager=(await api('/api/models','POST',{repository_id:'101',api_url:'http://127.0.0.1:9100/model',api_key:modelKey,model_name:'manager-model'})).model;
-  await api('/api/repositories/101/policy','PATCH',{model_id:null,task_models:{manager:manager.id,'review.issue':model.id,'review.pr':model.id,'development.issue':coding.id,'development.pr':coding.id},review_enabled:true,development_enabled:true,test_command:'node --test'});
+  await api('/api/repositories/101/policy','PATCH',{model_id:null,task_models:{manager:manager.id,'review.issue':model.id,'review.pr':model.id,'development.issue':coding.id,'development.pr':coding.id},review_enabled:true,development_enabled:true});
   const disabled=await hook('202',2);assert.equal(disabled.tasks_created,0);passed('review-disabled repository only archives');
   // The account sees three repositories; 303 is installed but not started, so its events only archive until an administrator starts it.
   const listed=(await api('/api/installations/sync','POST',{})).repositories;
@@ -112,7 +112,7 @@ try{
   const opened=await decided('101',1,'issue.opened','create'),published=await decided('101',1,'review.published','create');
   assert.equal(opened.model,'manager-model');assert.equal(published.model,'manager-model');assert.deepEqual(published.result.created,[development.id]);
   let state=await fake('state');assert.equal(state.prs.length,1);assert.equal(development.result.pr_number,state.prs[0].number);
-  assert.ok(development.result.branch.startsWith('bot/issue-1-'));assert.equal(development.result.validation.exit_code,0);
+  assert.ok(development.result.branch.startsWith('bot/issue-1-'));assert.equal(development.result.test_command,'node --test');
   assert.equal(state.comments.filter(c=>c.repository_id===101&&c.number===1).length,2);
   assert.ok(state.models.some(m=>m.repository==='101'&&JSON.stringify(m.messages).includes('a - b')&&JSON.stringify(m.messages).includes('REPO_101_ONLY')));
   assert.ok(state.refWrites.every(r=>r.branch.startsWith('bot/issue-')&&r.branch!=='trunk'&&r.force!==true));
@@ -147,8 +147,8 @@ try{
   await comment('101',4,'Thanks!');await decided('101',4,'issue.updated','ignore');
   assert.equal((await tasks('101',4)).length,1);assert.equal((await fake('state')).comments.filter(c=>c.repository_id===101&&c.number===4).length,1);passed('Manager ignores a trusted thank-you without creating work or publishing again');
   await hook('101',6);const repaired=await done('101',6,'development.issue','pr_opened');
-  const repairLogs=await api('/api/tasks/'+repaired.id+'/logs');assert.ok(JSON.stringify(repairLogs).includes('validation_failed'));
-  state=await fake('state');assert.equal(state.prs.length,2);passed('failed policy tests return to Pi, which repairs and creates the PR on a later call');
+  const repairLogs=await api('/api/tasks/'+repaired.id+'/logs');assert.ok(JSON.stringify(repairLogs).includes('acceptance_return'));
+  state=await fake('state');assert.equal(state.prs.length,2);passed('failed QA verification returns to Pi, which repairs and creates the PR on a later call');
   await api('/api/repositories/202/policy','PATCH',{review_enabled:true});await hook('202',2);
   const unconfigured=await wait(async()=>(await dispatches('202',2)).find(e=>e.error?.code==='model_not_configured'),'Manager configuration fault');
   assert.equal(unconfigured.state,'pending');assert.equal((await tasks('202',2)).length,0);
@@ -156,7 +156,7 @@ try{
   await api('/api/repositories/202/policy','PATCH',{task_models:{manager:model2.id}});
   await wait(async()=>(await dispatches('202',2)).find(e=>e.state==='decided'),'Manager resumes after configuration');
   const missing=await done('202',2,'review.issue','waiting_configuration');assert.equal(missing.error_code,'model_not_configured');
-  await api('/api/repositories/202/policy','PATCH',{model_id:model2.id,development_enabled:true,test_command:'node --test'});await api('/api/tasks/'+missing.id+'/retry','POST',{});await done('202',2,'review.issue','succeeded');
+  await api('/api/repositories/202/policy','PATCH',{model_id:model2.id,development_enabled:true});await api('/api/tasks/'+missing.id+'/retry','POST',{});await done('202',2,'review.issue','succeeded');
   assert.ok((await fake('state')).labels.some(l=>l.repository_id===202&&l.labels.includes('bot-reviewed')));passed('missing model is a configuration fault and resumes with the built-in label after configuration');
   await fake('faults',{tree_mismatch:true});const writesBefore=(await fake('state')).refWrites.length;await hook('202',3);
   const treeFailed=await wait(async()=>(await tasks('202',3,'development.issue')).find(t=>t.status==='failed'),'tree mismatch');assert.equal(treeFailed.error_code,'github_tree_mismatch');

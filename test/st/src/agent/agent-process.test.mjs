@@ -201,7 +201,8 @@ test('a super administrator choosing a restricted shared model grants it to the 
   // Shared models serve every project unless restricted (#850); restricted to none, 101 may not choose it.
   await admin(`/api/models/${shared.id}/projects`, 'PUT', { repository_ids: [] });
   assert.equal((await member('/api/repositories/101/policy', 'PATCH', { model_id: shared.id })).status, 400);
-  assert.equal((await admin('/api/repositories/101/policy', 'PATCH', { model_id: shared.id, test_command: 'npm test' })).value.policy.model_id, shared.id);
+  assert.equal((await admin('/api/repositories/101/policy', 'PATCH', { model_id: shared.id })).value.policy.model_id, shared.id);
+  assert.equal((await admin('/api/repositories/101/policy', 'PATCH', { test_command: 'npm test' })).status, 400);
   assert.ok(h.store.get('SELECT 1 FROM model_projects WHERE model_id=? AND repository_id=?', shared.id, '101'));
   assert.equal((await member('/api/repositories/101/policy', 'PATCH', { review_pr_updates: false })).value.policy.review_pr_updates, 0);
 });
@@ -209,7 +210,7 @@ test('a super administrator choosing a restricted shared model grants it to the 
 test('review rules choose the triggers, and the comment language and only the effective file text reaches the model, with language as a separate setting', async t => {
   const h = await harness(t), { admin } = await setup(h), a = await account(admin); await repository(admin, a.id, '101');
   // Review guidance is the Manager's review sections, so the policy no longer accepts it; the labels are settings (#935).
-  for (const body of [{ review_issues: 'yes' }, { review_language: 'fr' }, { review_language: ['zh'] }, { review_instructions: 'x' }])
+  for (const body of [{ review_issues: 'yes' }, { review_language: 'fr' }, { review_language: ['zh'] }, { review_instructions: 'x' }, { test_command: 'npm test' }])
     assert.equal((await admin('/api/repositories/101/policy', 'PATCH', body)).status, 400);
   const saved = (await admin('/api/repositories/101/policy', 'PATCH', { review_enabled: true, review_issues: false, review_pr_updates: false, review_language: 'zh' })).value.policy;
   assert.deepEqual([saved.review_issues, saved.review_pull_requests, saved.review_pr_updates, saved.review_language], [0, 1, 0, 'zh']);
@@ -370,7 +371,8 @@ async function developmentHarness(t, { policy = '', change = true, extraFiles = 
   if (faults) await fetch(endpoint + '/fixture/faults', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(faults) });
   const model = (await admin('/api/models', 'POST', { repository_id: '101', api_url: 'https://model.invalid/v1', api_key: 'publication-fixture-key', model_name: 'fixture' })).value.model;
   // development: false keeps the project's capability ceiling at comment (#850), so replies still post but deliver no code.
-  await admin('/api/repositories/101/policy', 'PATCH', { model_id: model.id, capability_ceiling: custom?.development === false ? 'comment' : 'develop', test_command: policy });
+  await admin('/api/repositories/101/policy', 'PATCH', { model_id: model.id, capability_ceiling: custom?.development === false ? 'comment' : 'develop' });
+  if (policy) h.store.run('UPDATE policies SET test_command=? WHERE repository_id=?', policy, '101');
   const taskId = randomBytes(24).toString('hex'), input = custom ? { ...(custom.writes ? { manager: { writes: custom.writes } } : {}) } : { review: { implementation_goal: 'Fix requested addition' } };
   if (custom) assert.equal((await saveManager(admin, '101', { content: 'Fix what the Issue asks.\n' })).status, 200);
   h.store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,claim_token,input,created_at) VALUES(?,'101',?,'running','dev',1,'claim',?,?)", taskId, custom ? 'workflow.issue' : 'development.issue', JSON.stringify(input), new Date().toISOString());
@@ -572,18 +574,6 @@ for (const [fault, writes] of [['ref_server_errors', ['POST', 'POST']], ['ref_lo
   assert.equal(state.repositories.find(r => r.id === 101).createdPrs.filter(p => p.head.ref === branch).length, 1);
 });
 
-test('policy-generated untracked files and tracked edits stay outside the published snapshot', async t => {
-  const policy = `node -e "const fs=require('node:fs');fs.mkdirSync('__pycache__');fs.writeFileSync('__pycache__/test.pyc','generated');fs.writeFileSync('calc.mjs','changed by policy');console.log('OK')"`;
-  const d = await developmentHarness(t, { policy });
-  assert.equal(d.task.status, 'pr_opened'); assert.deepEqual(d.commands, [policy]); assert.equal(d.snapshots, 1);
-  assert.ok(existsSync(join(d.repoDirectory, '__pycache__/test.pyc')));
-  assert.ok(!d.candidate.files.some(f => f.path.startsWith('__pycache__/')));
-  const publishedCalc = d.candidate.files.find(f => f.path === 'calc.mjs');
-  assert.equal(publishedCalc.base64, undefined, 'inline base64 body is stripped from development_candidates after publication');
-  assert.match(d.git('cat-file', 'blob', publishedCalc.sha), /a \+ b/);
-  assert.equal(readFileSync(join(d.repoDirectory, 'calc.mjs'), 'utf8'), 'changed by policy');
-});
-
 test('custom workflow with an externalized (>2KiB) candidate completes report acceptance after PR publication', async t => {
   const extraFiles = Array.from({ length: 30 }, (_, i) => [`src/ext-${i}.mjs`, `export const v${i} = '${'a'.repeat(120)}';\n`]);
   const d = await developmentHarness(t, { custom: { writes: ['pull_request', 'reply'] }, extraFiles });
@@ -593,12 +583,17 @@ test('custom workflow with an externalized (>2KiB) candidate completes report ac
   assert.ok(d.candidate.files.length >= 30 && d.candidate.files.every(f => f.base64 === undefined), 'loaded candidate keeps full manifest without base64');
 });
 
-test('policy failure returns output without publication and the same agent can repair and call again', async t => {
-  const policy = `node -e "if(!require('node:fs').existsSync('ready')){console.log('not ready');process.exit(1)}console.log('OK')"`;
-  const d = await developmentHarness(t, { policy });
-  assert.equal(d.task.status, 'pr_opened'); assert.equal(d.snapshots, 2); assert.equal(d.commands.length, 2);
-  assert.equal(d.replies[0].error, 'validation_failed'); assert.equal(d.replies[0].exit_code, 1); assert.match(d.replies[0].output, /not ready/);
-  assert.ok(d.replies[1].pr); assert.ok(d.candidate.files.some(f => f.path === 'ready'));
+test('legacy policies.test_command in upgraded SQLite is silently ignored during create_pull_request and inline base64 is stripped after publication', async t => {
+  const d = await developmentHarness(t, { policy: 'exit 99', repair: false });
+  assert.equal(d.task.status, 'pr_opened', JSON.stringify(d.replies));
+  assert.deepEqual(d.commands, [], 'retired policies.test_command must never run');
+  assert.equal(d.snapshots, 1);
+  assert.ok(d.replies[0].pr);
+  assert.equal(d.candidate.test_command, 'agent-already-ran-tests');
+  assert.equal(d.candidate.validation.source, 'agent');
+  const publishedCalc = d.candidate.files.find(f => f.path === 'calc.mjs');
+  assert.equal(publishedCalc.base64, undefined, 'inline base64 body is stripped from development_candidates after publication');
+  assert.match(d.git('cat-file', 'blob', publishedCalc.sha), /a \+ b/);
   assert.equal(d.h.store.get("SELECT count(*) n FROM github_effects WHERE kind='branch'").n, 1);
 });
 
@@ -616,18 +611,6 @@ test('create_pull_request refuses labels the repository lacks or reserves, and t
   assert.deepEqual(state.labels.filter(l => l.number === pr.number), [{ repository_id: 101, number: pr.number, labels: ['release:fix'] }]);
   const logged = d.h.store.all('SELECT content FROM task_logs WHERE task_id=?', d.task.id).map(r => JSON.parse(r.content)).find(l => l.type === 'pr_labels');
   assert.deepEqual([logged.pr_number, logged.added], [pr.number, ['release:fix']]);
-});
-
-for (const failure of [{ exit_code: 1 }, { timed_out: true }, { error: 'command_output_unavailable' }]) test('invalid policy result blocks publication: ' + JSON.stringify(failure), async t => {
-  const d = await developmentHarness(t, { policy: 'true', validationResult: failure, repair: false });
-  assert.equal(d.replies[0].error, 'validation_failed'); assert.equal(d.candidate, undefined);
-  assert.equal(d.h.store.get('SELECT count(*) n FROM github_effects').n, 0);
-  assert.ok(!d.replies.some(reply => reply.pr));
-});
-
-test('a truncated successful policy preview still permits publication',async t=>{
-  const d=await developmentHarness(t,{policy:'true',validationResult:{truncated:true,output:'head\n[omitted]\ntail'},repair:false});
-  assert.equal(d.task.status,'pr_opened');assert.ok(d.replies.some(reply=>reply.pr));
 });
 
 test('an unchanged workspace ends development normally without tests, a candidate or a PR', async t => {
@@ -745,12 +728,12 @@ test('a restarted publish phase rejected by acceptance queues execution repair a
  row=d.h.store.get('SELECT * FROM tasks WHERE id=?',d.task.id);assert.equal(row.status,'pr_opened',JSON.stringify(d.h.store.all('SELECT content FROM task_logs WHERE task_id=?',row.id)));
  assert.equal(calls,3);assert.ok(d.h.store.get("SELECT 1 FROM task_history WHERE task_id=? AND type='checkpoint_restored'",row.id));
 });
-test('a policy change during evaluation invalidates the verdict before any GitHub publication',async t=>{
+test('mutating retired policies.test_command during evaluation does not invalidate the QA verdict',async t=>{
  const d=await developmentHarness(t,{acceptor:async(store,task)=>{
   store.run("UPDATE policies SET test_command='new-required-command' WHERE repository_id=?",task.repository_id);
   return acceptanceFixture(store,task);
  }});
- assert.equal(d.task.status,'retry_wait');assert.equal(d.task.error_code,'acceptance_context_changed');assert.equal(d.h.store.get('SELECT count(*) n FROM github_effects').n,0);
+ assert.equal(d.task.status,'pr_opened');assert.equal(d.task.error_code,null);assert.ok(d.h.store.get('SELECT count(*) n FROM github_effects').n>0);
 });
 
 for (const outcome of ['return','insufficient_evidence']) test('a rejected reply report reaps the old workspace before clearing its identity: '+outcome, async t => {

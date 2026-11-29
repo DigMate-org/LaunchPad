@@ -45,7 +45,7 @@
 
 ```sh
 node test/acceptance/console.mjs GET '/api/tasks?repository_id={repo}&limit=20'
-node test/acceptance/console.mjs PATCH /api/repositories/{repo}/policy '{"test_command":"sh scripts/test.sh"}'
+node test/acceptance/console.mjs PATCH /api/repositories/{repo}/policy '{"review_language":"zh"}'
 node test/acceptance/wait.mjs --number 12            # Issue/PR #12 的任务出现且全部不再排队或运行，并保持 60 秒不变
 node test/acceptance/wait.mjs --number 7 --allow-none   # 预期 Bot 不处理时（如草稿 PR）也能结束
 ```

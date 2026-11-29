@@ -118,7 +118,7 @@ test('#1331 continuations, genericRefusal, multi-baseline isolation, legacy fall
     now,
   );
   store.run("UPDATE task_records SET candidate='{\"id\":\"c1\"}',acceptance='{\"outcome\":\"pass\"}',pending='{\"outcome\":\"pass\"}',rounds=1 WHERE task_id='t-main'");
-  store.run("UPDATE policies SET test_command='npm test' WHERE repository_id='101'");
+  store.run("UPDATE policies SET review_language='zh' WHERE repository_id='101'");
 
   const applied = applyDecision(store, ev88, { decision: 'continue', option_ids: ['continue:t-main'], reason: '在原任务第 2 轮修订 PR #88' }, null);
   assert.deepEqual(applied.continued, ['t-main']);
@@ -145,7 +145,7 @@ test('#1331 continuations, genericRefusal, multi-baseline isolation, legacy fall
   assert.deepEqual([rec.candidate, rec.acceptance, rec.pending, rec.rounds], [null, null, null, 0]);
   assert.equal(store.get("SELECT count(*) n FROM model_requests WHERE task_id='t-main'").n, 1);
   const refreshedCfg = JSON.parse(store.get('SELECT snapshot FROM task_execution_configs WHERE task_id=?', 't-main').snapshot);
-  assert.equal(refreshedCfg.policy.test_command, 'npm test', 'task_execution_configs refreshed for round 2');
+  assert.equal(refreshedCfg.policy.review_language, 'zh', 'task_execution_configs refreshed for round 2');
 
   // Multi-round revisionFacts counts distinct (task_id, round): round 2 request 501 => 1; another comment in same round 2 => still 1; round 3 request => 2!
   assert.equal(revisionFacts(store, '101', 88, '5').for_requests, 1);

@@ -121,6 +121,7 @@ test('Entry 1 (project_role): runRole injects submit_feedback, captures authorit
   assert.ok(snap.role_config.permissions && typeof snap.role_config.permissions === 'object');
   assert.ok(snap.role_config.offered_tools.includes(SUBMIT_FEEDBACK_TOOL_NAME));
   assert.equal(snap.model.name, 'fixture-dev');
+  assert.equal(snap.project.test_command_configured, undefined);
   assert.equal(snap.execution.task_id, 't');
   assert.ok(Array.isArray(snap.execution.recent_tools));
   assert.ok(!JSON.stringify(payload).includes('sk-project-role-secret-123456'));

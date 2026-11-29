@@ -2,7 +2,7 @@
 // The test AI's door to the console: one request as the project administrator bootstrap created, printed as JSON.
 //
 //   node test/acceptance/console.mjs GET '/api/tasks?repository_id={repo}&limit=20'
-//   node test/acceptance/console.mjs PATCH /api/repositories/{repo}/policy '{"test_command":"sh scripts/test.sh"}'
+//   node test/acceptance/console.mjs PATCH /api/repositories/{repo}/policy '{"review_language":"zh"}'
 //   echo '{"…":…}' | node test/acceptance/console.mjs POST /api/repositories/{repo}/workflows -
 //
 // {repo} stands for the fixture's repository id from target.json. Only /api/ paths on the instance under test are accepted;

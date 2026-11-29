@@ -20,7 +20,7 @@ import { roleConfiguration } from '../../../../dist/roles/definition.js';
 import { policyView } from '../../../../dist/roles/board.js';
 import { grantTaskWrites, grantView, grantedWrites, pullRequestQaGate, pullRequestQaRequired, setDeliveryGates, taskWritesDetail } from '../../../../dist/tasks/grants.js';
 import { grantedTaskWrite } from '../../../../dist/tasks/github-write.js';
-import { assertRequestPullRequest } from '../../../../dist/tasks/pull-request.js';
+import { assertRequestPullRequest, policyHashSatisfies, requestPolicyHash } from '../../../../dist/tasks/pull-request.js';
 import { taskPermissions } from '../../../../dist/tasks/configuration.js';
 import { server as github } from '../../../fixtures/agent-server.mjs';
 import { authorizeKnowledgeTask } from '../../../fixtures/knowledge-fixture.mjs';
@@ -62,7 +62,7 @@ async function engineFixture(t, { manager, dev, qa }) {
   store.run('INSERT INTO accounts VALUES(?,?,?,?,?,?)', 'a', 'fixture', 'bot_account', null, store.secrets.seal({ token: 'delivery-fixture-token' }, 'account:a'), 'now');
   store.run("INSERT INTO repositories VALUES('101','fixture/project-101','10','a')");
   store.run('INSERT INTO models(id,repository_id,api_url,model_name,api_key,updated_at) VALUES(?,?,?,?,?,?)', 'm', '101', 'http://127.0.0.1:' + model.address().port + '/v1', 'fixture', store.secrets.seal({ value: 'delivery-model-token' }, 'model:m'), 'now');
-  store.run("INSERT INTO policies(repository_id,model_id,enabled,development_enabled,capability_ceiling,test_command) VALUES('101','m',1,1,'develop','node --test')");
+  store.run("INSERT INTO policies(repository_id,model_id,enabled,development_enabled,capability_ceiling,test_command) VALUES('101','m',1,1,'develop','exit 1')");
   // The scripted Manager reads the in-process message format; the default Pi backend has its own coverage.
   scriptedRoles(store, '101');
   const commands = new TaskCommands(store);
@@ -211,7 +211,7 @@ test('a task the Task Manager creates for its team runs as the team on its first
   assert.ok(!h.seen.dev.at(-1).includes('delegate_role'));
 });
 
-test('a project that turns off the QA gate publishes a tested candidate without independent QA; failing tests still block it', { timeout: 240000 }, async t => {
+test('a project that turns off the QA gate skips independent QA regardless of legacy test_command, while deterministic safety preflight still blocks unsafe candidates', { timeout: 240000 }, async t => {
   // Role sessions continue across attempts, so the script follows the task's attempt rather than the conversation.
   const attempt = store => store.get("SELECT attempt FROM tasks WHERE kind='task.request'").attempt;
   const h = await engineFixture(t, {
@@ -222,9 +222,11 @@ test('a project that turns off the QA gate publishes a tested candidate without 
       return delegated < attempt(store) ? call('delegate_role', { role: 'dev', purpose: 'Fix add and open the PR (attempt ' + attempt(store) + ')', refs: [prompt.task_ref] }) : call('nominate_delivery', { result_ref: latestResult(results) });
     },
     dev: ({ names, store }) => {
-      // The first attempt submits the unchanged, failing code; the second fixes it.
-      if (attempt(store) > 1 && !names.includes('write_file')) return call('write_file', { path: 'calc.mjs', content: fixed });
-      return call('open_pull_request', { summary: 'Deliver add', artifacts: [{ path: 'calc.mjs', description: 'add' }], evidence: [], unknowns: [], change_title: 'fix: add sums both numbers' });
+      // Attempt 1 leaves unresolved conflict markers (blocked by deterministic safety preflight); attempt 2 delivers clean fixed code.
+      const writes = names.filter(name => name === 'write_file').length;
+      if (attempt(store) === 1 && writes < 1) return call('write_file', { path: 'calc.mjs', content: '<<<<<<< HEAD\nexport const add = (a, b) => a - b;\n=======\nexport const add = (a, b) => a + b;\n>>>>>>> branch\n' });
+      if (attempt(store) > 1 && writes < attempt(store)) return call('write_file', { path: 'calc.mjs', content: fixed });
+      return call('open_pull_request', { summary: 'Deliver add', artifacts: [{ path: 'calc.mjs', description: 'add' }], evidence: [], unknowns: [], change_title: 'fix: add sums both numbers', test_command: 'node --test' });
     }
   });
   setDeliveryGates(h.store, '101', { pull_request_qa: false }, 'operator');
@@ -235,12 +237,14 @@ test('a project that turns off the QA gate publishes a tested candidate without 
   let task = await h.run(id);
   assert.equal(task.status, 'queued', h.logs(id));
   const first = JSON.parse(h.store.get("SELECT data FROM task_history WHERE task_id=? AND type='acceptance_evaluated' ORDER BY id DESC LIMIT 1", id).data);
-  assert.equal(first.method, 'pull_request_qa_gate_off');assert.equal(first.verdict.outcome, 'return');
-  assert.equal((await h.state()).prs.length, before, 'a failing project test blocks the PR');
+  assert.equal(first.method, 'deterministic_preflight'); assert.equal(first.verdict.outcome, 'return');
+  assert.equal((await h.state()).prs.length, before, 'deterministic safety preflight still blocks unsafe candidates even with QA gate off');
   task = await h.run(id);
   assert.equal(task.status, 'pr_opened', h.logs(id));
   assert.equal((await h.state()).prs.length, before + 1);
   assert.equal(h.seen.qa, 0, 'no independent QA ran');
+  const second = JSON.parse(h.store.get("SELECT data FROM task_history WHERE task_id=? AND type='acceptance_evaluated' ORDER BY id DESC LIMIT 1", id).data);
+  assert.equal(second.method, 'pull_request_qa_gate_off');
 });
 
 // The Manager's GitHub resources set to read: it then holds no GitHub write to lend.
@@ -346,17 +350,30 @@ test('post_review and github_write refuse without the grant and write nothing', 
   assert.equal(requests, 0);
 });
 
-test('the QA gate before a PR is on by default, shown with the policy and only takes a boolean', t => {
+test('the QA gate before a PR is on by default, shown with the policy, decoupled from legacy test_command, and only takes a boolean', t => {
   const { s } = grantFixture(t);
   assert.equal(pullRequestQaGate(s, 'r'), true, 'independent QA before a PR is on by default');
+  assert.equal(pullRequestQaRequired(s, 'r'), true);
   assert.deepEqual(policyView(s, s.get("SELECT * FROM policies WHERE repository_id='r'"), 'r').delivery_gates, { pull_request_qa: true });
   assert.throws(() => setDeliveryGates(s, 'r', { pull_request_qa: 'no' }, 'operator'), { code: 'invalid_delivery_gates' });
   assert.throws(() => setDeliveryGates(s, 'r', { merge: true }, 'operator'), { code: 'invalid_delivery_gates' });
   setDeliveryGates(s, 'r', { pull_request_qa: false }, 'operator');
   assert.equal(pullRequestQaGate(s, 'r'), false);
-  // With the gate off, QA is skipped only for a project whose test command checks the candidate instead.
-  assert.equal(pullRequestQaRequired(s, 'r'), true, 'no test command: QA still runs');
-  s.run("UPDATE policies SET test_command='node --test' WHERE repository_id='r'");
+  // Decoupled from retired policies.test_command: turning the gate off takes effect immediately without requiring any test_command.
   assert.equal(pullRequestQaRequired(s, 'r'), false);
-  assert.deepEqual(policyView(s, s.get("SELECT * FROM policies WHERE repository_id='r'"), 'r').delivery_gates, { pull_request_qa: false });
+  // Retired test_command column is silently ignored and omitted from policyView even when a legacy DB row still holds a value.
+  s.run("UPDATE policies SET test_command='node --test' WHERE repository_id='r'");
+  const view = policyView(s, s.get("SELECT * FROM policies WHERE repository_id='r'"), 'r');
+  assert.equal(view.test_command, undefined);
+  assert.deepEqual(view.delivery_gates, { pull_request_qa: false });
+  // Tightening pull_request_qa back on invalidates any QA-off policy hash, whereas relaxing it keeps a QA-on hash valid.
+  const taskRow = { repository_id: 'r' };
+  const qaOffHash = requestPolicyHash(s, taskRow);
+  assert.equal(policyHashSatisfies(s, taskRow, qaOffHash), true);
+  setDeliveryGates(s, 'r', { pull_request_qa: true }, 'operator');
+  assert.equal(policyHashSatisfies(s, taskRow, qaOffHash), false);
+  const qaOnHash = requestPolicyHash(s, taskRow);
+  assert.equal(policyHashSatisfies(s, taskRow, qaOnHash), true);
+  setDeliveryGates(s, 'r', { pull_request_qa: false }, 'operator');
+  assert.equal(policyHashSatisfies(s, taskRow, qaOnHash), true);
 });

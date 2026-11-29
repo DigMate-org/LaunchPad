@@ -4,7 +4,7 @@ function renderTaskNext(task, roles, purposes) {
   if (line.textContent !== text) line.textContent = text;
   $('task-next').hidden = false;
 }
-const evidenceSource = source => source === 'policy_validation' ? '项目测试命令' : /^task_history:\d+$/.test(source) ? '任务记录 #' + source.slice(13) : source;
+const evidenceSource = source => source === 'policy_validation' ? '历史策略校验' : /^task_history:\d+$/.test(source) ? '任务记录 #' + source.slice(13) : source;
 // Goal, candidate, evidence, acceptance and publication, each read from the task's own record. A part that has not
 // happened yet says what produces it, so the card never looks like a plan the page made up.
 function taskFactsCard(task, record, publications) {
@@ -22,7 +22,7 @@ function taskFactsCard(task, record, publications) {
   else part('候选', candidate.revision === record.revision ? badge('当前', 'info') : badge('基于旧需求版本', 'warning'),
     facts([['编号', shortId(candidate.id)], ['需求版本', candidate.revision], ['成果', candidate.artifacts.map(a => `${a.kind === 'code' ? '代码' : a.kind === 'report' ? '报告' : a.kind} ${shortId(a.version)}`).join('、')], ['提交时间', timestamp(candidate.created_at)]]));
   const evidence = candidate?.evidence || [];
-  if (!evidence.length) part('证据', badge(candidate ? '没有附带' : '还没有'), mutedLine(candidate ? '这个候选没有附带证据；独立 QA 会自己检查，证据不足时退回。' : '随候选一起提交，例如测试命令的结果和任务记录。'));
+  if (!evidence.length) part('证据', badge(candidate ? '没有附带' : '还没有'), mutedLine(candidate ? '这个候选没有附带证据；独立 QA 会自己检查，证据不足时退回。' : '随候选一起提交，例如命令执行结果和任务记录。'));
   else part('证据', badge(`${evidence.filter(e => e.verified).length}/${evidence.length} 已核验`, evidence.every(e => e.verified) ? 'success' : 'warning'),
     list(evidence.map(e => { const li = element('li', ''); li.append(element('span', evidenceSource(e.source)), badge(e.verified ? '已核验' : '未核验', e.verified ? 'success' : 'warning'), element('code', shortId(e.version))); return li; })));
   const verdict = record.pending || record.acceptance;
@@ -104,7 +104,7 @@ function taskWritesCard(writes) {
   const narrowed = writes.granted.filter(write => !writes.effective.includes(write));
   section.append(facts([['已授予', writeList(writes.granted)], ['现在生效', narrowed.length ? `${writeList(writes.effective)}（项目或来源上限收窄了：${writeList(narrowed)}）` : null],
     ['交付工具', writes.tools.map(tool => deliveryToolTitles[tool] || tool).join('、')],
-    ['开 PR 前', writes.pull_request_qa ? '需要独立 QA 通过' : '项目已关闭独立 QA 门槛，仍要通过项目测试命令']]));
+    ['开 PR 前', writes.pull_request_qa ? '需要独立 QA 通过' : '项目已关闭独立 QA 门槛（仍执行安全与冲突预检）']]));
   if (writes.changes?.length) {
     const list = element('ul', '', 'history wrap');
     for (const change of writes.changes) {
@@ -317,7 +317,7 @@ function resultCard(task) {
     section.append(list);
   } else if (!review) {
     section.append(facts([['分支', result.branch], ['PR', result.pr_url ? link(result.pr_url, 'PR #' + result.pr_number) : null],
-      ['测试', result.validation ? `${result.validation.command} · 退出码 ${result.validation.exit_code}` : result.test_command], ['提交', result.sha?.slice(0, 12)]]));
+      ['测试', result.validation?.command && result.validation?.exit_code !== undefined ? `${result.validation.command} · 退出码 ${result.validation.exit_code}` : (result.test_command || result.validation?.command || null)], ['提交', result.sha?.slice(0, 12)]]));
   }
   return section;
 }

@@ -29,10 +29,9 @@ import { RUNNER_TRANSFER_CHUNK_BYTES } from '../agent/command.js';
 import { blobValue } from '../storage/payloads.js';
 import { isWorkflowPath, workflowsPermissionMissingDetail } from '../github/workflow-changes.js';
 import { evaluateDelivery, isTestFixturePath } from './acceptance.js';
-import { assertRequestPullRequest, genericTask, pullRequestRefusal, requestPolicyHash } from './pull-request.js';
+import { assertRequestPullRequest, genericTask, policyHashSatisfies, pullRequestRefusal, requestPolicyHash } from './pull-request.js';
 import { pullRequestQaRequired } from './grants.js';
 import { resolveExpectedWorkspaceHead } from './delivery-context.js';
-import { withTaskSsh } from './ssh-context.js';
 import { publicationFact } from './publication.js';
 import { TaskRecords, type Verdict } from './service.js';
 import { syncBotPullRequestState } from '../review/bot-pr-wake.js';
@@ -67,7 +66,7 @@ export interface PushBranchParams {
 }
 
 export async function pushBranchFromWorkspace(params: PushBranchParams): Promise<Record<string, any>> {
-  const { store, task, input, workspace, redactor, guard, log, apiUrl, gitCache, budgetRole, args, execution, previousQaPass, skipGates } = params;
+  const { store, task, input, workspace, redactor, guard, log, apiUrl, gitCache, args, previousQaPass, skipGates } = params;
   await guard();
 
   // 1. Validate arguments
@@ -634,13 +633,13 @@ export async function pushBranchFromWorkspace(params: PushBranchParams): Promise
       }
     }
 
-    // 11. Run project policy `test_command` and independent QA gate before pushing (unless already verified for this exact commit/tree/policy)
+    // 11. Run independent QA gate before pushing (unless disabled or already verified for this exact commit/tree/gate)
     const policyHash = requestPolicyHash(store, task);
-    const policyCommand = String(store.get('SELECT test_command FROM policies WHERE repository_id=?', repoId)?.test_command || '').trim();
     const qaRequired = pullRequestQaRequired(store, repoId);
-    let validation: any = { command: agentTestCommand, source: 'agent', skipped: true };
+    const validation: any = { command: agentTestCommand, source: 'agent', skipped: true };
     let qaVerdict: Verdict | null = null;
     let qaCandidateId: string | null = null;
+    let effectiveQaPolicyHash = policyHash;
 
     const headFiles = await listTreeFiles(stageDir, headSha);
 
@@ -649,47 +648,14 @@ export async function pushBranchFromWorkspace(params: PushBranchParams): Promise
         previousQaPass &&
         previousQaPass.head_sha === headSha &&
         previousQaPass.tree_sha === treeSha &&
-        previousQaPass.policy_hash === policyHash &&
+        policyHashSatisfies(store, task, previousQaPass.policy_hash) &&
         ['pass', 'pass_with_issues'].includes(previousQaPass.verdict.outcome),
       );
       if (reuseQa) {
         qaVerdict = previousQaPass!.verdict;
         qaCandidateId = previousQaPass!.candidate_id;
+        effectiveQaPolicyHash = previousQaPass!.policy_hash;
       } else {
-        if (policyCommand) {
-          const testRes = await withTaskSsh(store, task, budgetRole, ssh =>
-            workspace.call(`push:tests:${execution}:${randomId()}`, { type: 'workspace_command', command: policyCommand, timeout_ms: null }, { ssh }),
-          );
-          validation = { ...testRes, command: policyCommand, source: 'policy' };
-          if (testRes?.error || testRes?.exit_code !== 0 || testRes?.timed_out) {
-            return {
-              error: 'policy_test_failed',
-              command: policyCommand,
-              exit_code: testRes?.exit_code ?? null,
-              timed_out: Boolean(testRes?.timed_out),
-              output: redactor.text(String(testRes?.output || testRes?.error || 'policy verification failed')).slice(-4000),
-              detail: `Project policy test_command \`${policyCommand}\` failed. Fix the failure, create a new commit, and call push_bot_branch again.`,
-            };
-          }
-          const afterTest = await workspace.call(`push:inspect-after-test:${randomId()}`, {
-            type: 'workspace_git_inspect',
-            ...(headRef ? { ref: headRef } : {}),
-          });
-          if (afterTest?.error || String(afterTest.head_sha || '').toLowerCase() !== headSha || String(afterTest.tree_sha || '').toLowerCase() !== treeSha) {
-            return {
-              error: 'workspace_changed_during_test',
-              detail: 'Workspace HEAD or tree changed while running project test_command. Commit or clean up changes and call push_bot_branch again.',
-            };
-          }
-          if (Array.isArray(afterTest.tracked_dirty_files) && afterTest.tracked_dirty_files.length) {
-            return {
-              error: 'workspace_changed_during_test',
-              files: afterTest.tracked_dirty_files,
-              detail: `Project test_command left tracked files dirty (${afterTest.tracked_dirty_files.slice(0, 10).join(', ')}). Clean up or commit changes and call push_bot_branch again.`,
-            };
-          }
-        }
-
         const records = new TaskRecords(store);
         const snapshotFiles = blobValue(store, input?.snapshot_files) ?? [];
         const codeArtifactContent = {
@@ -710,9 +676,6 @@ export async function pushBranchFromWorkspace(params: PushBranchParams): Promise
           validation,
           no_changes: false,
         };
-        const policyEvidence = policyCommand
-          ? [{ source: 'policy_validation', version: treeSha, verified: true, result: validation }]
-          : [];
         const submitted = records.submit(
           String(task.id),
           [
@@ -723,7 +686,7 @@ export async function pushBranchFromWorkspace(params: PushBranchParams): Promise
               content: codeArtifactContent,
             },
           ],
-          policyEvidence,
+          [],
           { summary: pushSummary || inspect.subject || `Push ${commitsToPush.length} commit(s) to ${branch}`, branch, head_sha: headSha },
           task.claim_token,
         );
@@ -731,9 +694,6 @@ export async function pushBranchFromWorkspace(params: PushBranchParams): Promise
 
         if (qaRequired) {
           const verdict = await evaluateDelivery(store, task, workspace, redactor, guard);
-          if (policyHash !== requestPolicyHash(store, task)) {
-            stop('acceptance_context_changed', 'retry_wait', '独立 QA 期间项目验证策略已变化，候选将重新验收。');
-          }
           if (!['pass', 'pass_with_issues'].includes(verdict.outcome)) {
             return {
               error: 'qa_rejected',
@@ -747,7 +707,7 @@ export async function pushBranchFromWorkspace(params: PushBranchParams): Promise
         } else {
           const verdict: Verdict = {
             outcome: 'pass',
-            reason: `项目关闭了 PR 前的独立 QA 门槛；项目测试命令在提交 ${headSha.slice(0, 12)} 上通过：${policyCommand}`,
+            reason: `项目已关闭 PR 前的独立 QA 门槛；提交 ${headSha.slice(0, 12)} 已通过受控安全扫描。`,
             gaps: [],
             residuals: [],
             core_complete: true,
@@ -768,6 +728,9 @@ export async function pushBranchFromWorkspace(params: PushBranchParams): Promise
 
     // 12. Final live re-check before real `git push`
     await guard();
+    if (!skipGates && !policyHashSatisfies(store, task, effectiveQaPolicyHash)) {
+      stop('acceptance_context_changed', 'retry_wait', '独立 QA 门禁已开启，候选将重新验收。');
+    }
     if (genericTask(task)) {
       const refusal = pullRequestRefusal(store, task);
       if (refusal) {
@@ -966,14 +929,14 @@ export async function pushBranchFromWorkspace(params: PushBranchParams): Promise
       existing_pr_number: activePrNumber,
       existing_pr_url: activePrUrl,
       ...(closedPrNumber ? { closed_pr_number: closedPrNumber } : {}),
-      test_command: agentTestCommand || (policyCommand || null),
+      test_command: agentTestCommand,
       validation,
       next_step: activePrNumber
         ? `Branch "${branch}" is confirmed on remote at ${headSha}. Update bot PR #${activePrNumber} body/title via github_write PATCH /pulls/${activePrNumber} if progress changed the summary/verification/media, post any stage/reply comments, then finish with submit_report.`
         : `Branch "${branch}" is confirmed on remote at ${headSha}${closedPrNumber ? ` (previous PR #${closedPrNumber} is closed)` : ''}. Open the PR via github_write POST /pulls { head: "${branch}", base: "${baseBranch}", title, body } (citing only confirmed remote SHA ${headSha}), then finish with submit_report.`,
       _qa_verdict: qaVerdict,
       _qa_candidate_id: qaCandidateId,
-      _qa_policy_hash: policyHash,
+      _qa_policy_hash: effectiveQaPolicyHash,
       _pushed_files: headFiles,
     };
   } finally {

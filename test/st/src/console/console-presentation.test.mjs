@@ -63,7 +63,7 @@ test('under the controller the next step names the role at work, its executor an
   assert.match(side, /委派记录\ndev\nNative\n已交回\nImplement the redirect fix/); assert.match(side, /Release reviewer\nCodex\n进行中\nCheck the redirect against the criteria\n看的是候选版本 tree98765432/);
   // The delegation list is a record, not a plan or a grant.
   assert.match(side, /这不是预设流程，也不授予权限/);
-  assert.match(side, /候选\n当前\n编号\ncand12345678/); assert.match(side, /项目测试命令\n已核验/); assert.match(side, /任务记录 #41\n未核验/); assert.match(side, /1\/2 已核验/);
+  assert.match(side, /候选\n当前\n编号\ncand12345678/); assert.match(side, /历史策略校验\n已核验/); assert.match(side, /任务记录 #41\n未核验/); assert.match(side, /1\/2 已核验/);
   assert.match(side, /验收\n退回修改/); assert.match(side, /还缺\nKeep #fragment as well/);
   // Purposes are read again only when the number of delegations changes.
   await view.page.run('(async () => { await refreshTask(); clearTimeout(taskTimer); })()');

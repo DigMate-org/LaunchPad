@@ -100,7 +100,8 @@ test('concurrent writes commit one revision; task commands create only one busin
 test('run configuration stays pinned; explicit adoption ends the old run and uses a new execution revision',async t=>{
   const {h,admin}=await managementFixture(t),row=h.store.get("SELECT * FROM tasks WHERE id='blocked'");
   const original=executionModel(h.store,row);const before=taskConfiguration(h.store,row);
-  await command(admin,'project.update',project,{test_command:'npm test'});
+  const rejected=await command(admin,'project.update',project,{test_command:'npm test'});assert.equal(rejected.status,400);assert.equal(rejected.value.error,'unexpected_management_field');
+  await command(admin,'project.update',project,{base_branch:'release/v1'});
   assert.deepEqual(executionModel(h.store,row),original);assert.deepEqual(taskConfiguration(h.store,row),before);
   await command(admin,'task.pause',task);const adopted=await command(admin,'task.adopt-config',task);assert.equal(adopted.value.state,'succeeded');
   executionModel(h.store,h.store.get("SELECT * FROM tasks WHERE id='blocked'"));

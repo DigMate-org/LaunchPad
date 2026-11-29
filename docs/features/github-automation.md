@@ -31,7 +31,7 @@
 - **单条进展评论与状态标签**：开发期间控制面在 Issue 上加「开发中」标签（默认 `bot-developing`）并维护**一条持续编辑的里程碑进展评论**（包含开发依据、非默认基线分支说明、目标与验收标准、分析与计划、完成摘要及最终 PR 链接或结束/受阻原因）。任务正常结束但未开出 PR（如以报告收尾或无代码改动）时，进展评论状态显示「已结束（未开出 PR）」并展示停止说明或脱敏摘要，不再误标为开发失败或提示重试。
 - **支持指定非默认目标分支**：当 Issue 面向非默认分支（如发布分支或特性分支）时，Manager 可通过 `target: { type: "issue", number, ref: "<branch>" }` 指定目标远端分支，控制面检出该分支并将其作为后续 PR 的 `base` 分支。既有 bot PR 的复用按基线判定：指名分支时只复用 `base` 与指名分支一致的开放 bot PR；未指名分支时沿用最新的开放 bot PR。两者不一致时旧 PR 原样保留（不改其 `base`/head），新交付落在按基线区分的分支名上（默认基线为 `bot/issue-<N>`，其他基线为 `bot/issue-<N>-<base>`（`/` 等字符写作 `-`），分支登记给当前任务）并在指名基线上开新 PR。只读或诊断任务还可在 `target.ref` 中指定提交 SHA 或标签，开发任务遇到不存在的分支或非分支 ref 时明确报错而不静默回退到默认分支。仓库 `.agents/skills/`、`AGENTS.md` 与 `CLAUDE.md` 仍严格只从项目可信基准分支加载。
 - **统一由 Task Manager 团队开发与独立检视**：所有携带 `pull_request` 写权限的开发与修订任务均统一交由 Task Manager 团队编排（`dev` 实现后，Manager 按改动范围与风险派独立 `reviewer` 检视，行为改动且单测覆盖不足时再派 `test`；纯文案、注释或文档小改可跳过观察者并在 `checks_note` 说明；纯回复或重跑等无需改代码的轮次可经报告收尾）。Manager 提名时和 QA 验收时都能看到当前轮次候选由哪些角色产出了结果（例如「只有 dev，没有独立检视」）。
-- **验证、受控真实推送与自主 PR 交付**：开发在项目电脑独立工作区中用原生 `git` 整理真实提交、跑测试并用 `git diff <base>...HEAD` 自检；交付时优先调用 `push_bot_branch`，由控制面在推送前统一扫描全提交区间（防凭据/私钥/脏文件/冲突标记/未授权工作流改动）、核验基线祖先与分支归属、运行项目配置的 `test_command` 与独立 QA 门槛，再以控制面短期凭据执行真实 `git push`（写凭据绝不进入容器，远端提交 SHA 与本地真实提交完全一致，彻底避免大仓库 `POST /git/trees` 502；未推送的本地提交 SHA 绝不写入 PR 正文、评论或图片链接）。推送确认后，Agent 通过受控 `github_write` 自主开 PR（`POST /pulls`）或更新自有 PR（`PATCH /pulls/{n}`）并保持 `bot/issue-*` 任务分支与归属记录同步；同时保留 `open_pull_request` 作为无远端历史快照工作区的兜底路径。
+- **验证、受控真实推送与自主 PR 交付**：开发在项目电脑独立工作区中用原生 `git` 整理真实提交、跑测试并用 `git diff <base>...HEAD` 自检；交付时优先调用 `push_bot_branch`，由控制面在推送前统一扫描全提交区间（防凭据/私钥/脏文件/冲突标记/未授权工作流改动）、核验基线祖先与分支归属并执行独立 QA 门槛（未关闭时），再以控制面短期凭据执行真实 `git push`（写凭据绝不进入容器，远端提交 SHA 与本地真实提交完全一致，彻底避免大仓库 `POST /git/trees` 502；未推送的本地提交 SHA 绝不写入 PR 正文、评论或图片链接）。推送确认后，Agent 通过受控 `github_write` 自主开 PR（`POST /pulls`）或更新自有 PR（`PATCH /pulls/{n}`）并保持 `bot/issue-*` 任务分支与归属记录同步；同时保留 `open_pull_request` 作为无远端历史快照工作区的兜底路径。
 - **Bot 自建 Issue/PR 正文维护通则**：凡由 bot 自己创建的 PR 或 Issue，只要有值得保留的新进展（方案或范围调整、最新结论、验证结果、最新截图/媒体、状态变化），bot 始终用 `PATCH` 更新正文以保持完整最新状态，并将阶段性进展与讨论回复写在下方评论；他人创建的 Issue/PR 正文仍严格要求原提交者或维护者在该 GitHub 讨论串中明确要求后才可编辑。
 - **结果标签**：成功开出/更新 PR 后去掉 `bot-developing` 并保留 `bot-developed`；若检视发现需补充信息/需人工决定或开发受阻未产出 PR，自动加上「需人工」标签（默认 `bot-needs-human`），待恢复开发或开出 PR 后移除。
 - **PR/Issue 媒体附带与工作角色按需获取**：
@@ -41,7 +41,7 @@
 ## 3. bot PR 的持续多轮修订
 
 - **单 PR 单任务持续演进（复用会话与工作区）**：每个开放中的 bot PR 对应**同一个持续多轮开发任务**，PR 开出后进入可续接休眠态（不占并发槽位）。后续该 PR 收到人工评论/评审、其他检视机器人意见、CI 检查失败、合并冲突或内部巡检信号时，Manager 优先通过 `continue_task` 续接同一任务的下一轮（`round + 1`），原地将既有 git worktree 对齐到最新远端 PR head（保留依赖与构建缓存且不覆盖人类推送）并复用原 `dev` 会话上下文，由 Task Manager 统一编排并在原 bot 分支追加提交、原地更新 PR；全部轮次的轨迹与模型成本汇总在同一个任务下，PR 合入或关闭后自动结束续接并回收工作区。
-- **开出后不再自动检视**：bot 自己开出的 PR 与推送不会触发自动检视。首轮开出前及后续修订轮次的团队检视、项目测试与 QA，就是人看之前全部的独立检查。
+- **开出后不再自动检视**：bot 自己开出的 PR 与推送不会触发自动检视。首轮开出前及后续修订轮次的团队检视、自主验证与独立 QA，就是人看之前全部的独立检查。
 - **仓库成员意见直接续接修订**：仓库成员（`OWNER`/`MEMBER`/`COLLABORATOR`）在 bot PR 上发表评论、评审或行内意见后，Manager 判断处理——需要改代码就续接同一任务进入下一轮修订并在原 bot 分支追加提交（不强推、不另开 PR），纯提问或不同意则带证据回复并 `@` 提意见的人。
 - **其他检视机器人意见**：其他 App 留在 bot PR 上的意见同样交给 Manager 判断是否采纳，并向其展示历史修订次数以防止机器人互刷循环。
 - **检查失败、Merge Queue 失败与合并冲突自动唤醒**：对开放的非草稿 bot PR，控制面检测到普通 PR 分支或 Merge Queue（`merge_group` 合成临时分支 `gh-readonly-queue/<base>/pr-<N>-<base_sha>` 及 `CI_FAILURE`/`CHECKS_FAILED`/`STATUS_CHECK_FAILURE`/`TIMEOUT` 等非冲突 `pull_request.dequeued` 出队）上的 CI 检查失败，或相对目标分支出现合并冲突时，会自动唤醒对应 Issue 线程的 Manager 评估并安排修复/解冲（支持双亲合并或在 bot 自有分支上安全变基），同一运行失败或同一冲突组合严格同源去重（`workflow_run`/`check_suite`/`check_run`/`dequeued` 互不重复唤醒；`MERGE`/`MANUAL`/`PR_CLOSED` 出队不误触发）。若 Manager 已在当前 `head_sha` 下将某冲突 PR 明确忽略（例如等待人工裁定或目标代码已退役），在无新人类评论/编辑、无新提交推送且环境/权限未变化前，控制面会抑制随主干每次前进重复投递冲突事件，避免无效空烧模型。
@@ -74,6 +74,6 @@
 
 具备开发交付权限的任务（包括控制台/管理助手新建的开发任务、Issue 自动开发任务以及 Manager 派发的 bot PR 修订任务）均可按正常 PR 流程修改 `.github/workflows/`，不再需要单独的任务级控制台强制确认；`github_write` 工具仍禁止直接写入工作流文件：
 
-1. bot 在项目电脑内按仓库实际技术栈与脚本修改 workflow（涉及 `.github/workflows/` 或门禁设计时自动附带内置 `layered-ci-gates` Skill），经过项目测试与独立 QA 后提交候选快照。
+1. bot 在项目电脑内按仓库实际技术栈与脚本修改 workflow（涉及 `.github/workflows/` 或门禁设计时自动附带内置 `layered-ci-gates` Skill），经过自主验证与独立 QA 后提交候选快照。
 2. 发布阶段当候选改动实际涉及 `.github/workflows/` 时，控制面仅在推送该 bot 分支前自动在 GitHub App 安装令牌中按需申请 `workflows: write` 权限；若 GitHub App 安装未开通 `Workflows: Read and write`，任务会停在 `waiting_permission` 并给出清晰的 `github_workflows_permission_missing` 权限开通提示。
 3. CI 改动必须由人类维护者在 GitHub 检视并合并 PR 后才在默认分支生效（控制面 `github_write` 永不直接写 `.github/workflows/`，且即使在 `auto_merge_policy=allow_all` 下也强制拒绝合并或入队包含 `.github/workflows/` 改动的 PR）。
