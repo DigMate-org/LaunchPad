@@ -1,5 +1,5 @@
-import { closeSync, existsSync, fdatasync, fdatasyncSync, close as closeAsync, ftruncateSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readSync, renameSync, rmSync, statSync, writeSync } from 'node:fs';
-import { open as openAsync, rm as rmAsync } from 'node:fs/promises';
+import { closeSync, existsSync, fdatasync, fdatasyncSync, close as closeAsync, ftruncateSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, renameSync, rmSync, writeSync } from 'node:fs';
+import { open as openAsync, opendir as opendirAsync, rm as rmAsync, stat as statAsync } from 'node:fs/promises';
 import { createHash, randomBytes } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve, sep } from 'node:path';
@@ -107,6 +107,9 @@ export class Trajectories {
   private readonly handles = new Map<string, Handle>();
   private readonly paths = new Map<string, string>();
   private timer?: ReturnType<typeof setInterval>;
+  private closed = false;
+  private sweepStopped = false;
+  private sweeping: Promise<number> | null = null;
   /** Set by the store: a post-commit cleanup failure is audited instead of escaping or disappearing. */
   onCleanupFailure?: (where: { repository_id?: string; conversation_id?: string }, error: unknown) => void;
 
@@ -242,12 +245,25 @@ export class Trajectories {
 
   /** Closes every open file; for shutdown. */
   closeAll(): void {
+    this.closed = true;
+    this.sweepStopped = true;
     if (this.timer) clearInterval(this.timer);
     for (const handle of [...this.open.values()]) this.finish(handle);
   }
 
-  /** Waits for pending fdatasync and descriptor closes; tests and shutdown. */
-  async settle(): Promise<void> { await Promise.all([...this.handles.values()].map(handle => handle.chain)); }
+  /** Stops any in-flight orphan sweep and waits for it to finish cleanly before shutdown. */
+  stopSweep(): Promise<void> {
+    this.sweepStopped = true;
+    return this.sweeping ? this.sweeping.then(() => {}, () => {}) : Promise.resolve();
+  }
+
+  /** Waits for pending fdatasync, descriptor closes and any active orphan sweep; tests and shutdown. */
+  async settle(): Promise<void> {
+    await Promise.all([
+      ...[...this.handles.values()].map(handle => handle.chain),
+      ...(this.sweeping ? [this.sweeping.then(() => {}, () => {})] : []),
+    ]);
+  }
 
   /**
    * Stores a value once by the sha256 of its JSON text and returns the reference that replaces it. The file is on disk
@@ -373,45 +389,119 @@ export class Trajectories {
    * would otherwise be read as a truncated one instead of an absent one (#787).
    * An entry retention expired on purpose is not an orphan: its file is meant to be gone and the entry stays, so a ref
    * of it reads as expired instead of the work running again (#803). Sweeping it would also take its totals back twice.
+   *
+   * Runs asynchronously in primary-key cursor batches with bounded stat concurrency and setImmediate yields so large
+   * trajectory tables never block the main event loop, and uses a re-entrancy guard against overlapping timer ticks.
    */
-  sweepOrphans(): number {
+  sweepOrphans(options?: { batchSize?: number; concurrency?: number }): Promise<number> {
+    if (this.sweeping) return this.sweeping;
+    if (this.closed || this.sweepStopped) return Promise.resolve(0);
+    const run = this.runSweepOrphans(options).finally(() => {
+      if (this.sweeping === run) this.sweeping = null;
+    });
+    this.sweeping = run;
+    return run;
+  }
+
+  /**
+   * O(1) root health check (#803): verifies the trajectories root is readable and contains at least one entry without
+   * enumerating the full directory (avoids O(batches * entries) I/O amplification during large orphan cleanups).
+   */
+  private async rootHasEntries(phase: 'skipped' | 'aborted', liveCount?: number): Promise<boolean> {
+    let dir: Awaited<ReturnType<typeof opendirAsync>>;
+    try { dir = await opendirAsync(this.root); }
+    catch (error) {
+      console.error(`[trajectories] orphan sweep ${phase}, the root cannot be listed:`, (error as NodeJS.ErrnoException).code);
+      return false;
+    }
+    try {
+      const first = await dir.read();
+      if (!first) {
+        if (liveCount !== undefined) console.error(`[trajectories] orphan sweep ${phase}, the root is empty while entries exist:`, liveCount);
+        else console.error(`[trajectories] orphan sweep ${phase}, the root is empty while entries exist`);
+        return false;
+      }
+      return true;
+    } catch (error) {
+      console.error(`[trajectories] orphan sweep ${phase}, the root cannot be listed:`, (error as NodeJS.ErrnoException).code);
+      return false;
+    } finally {
+      await dir.close().catch(() => {});
+    }
+  }
+
+  private async runSweepOrphans(options?: { batchSize?: number; concurrency?: number }): Promise<number> {
+    const batchSize = Math.max(1, Math.floor(options?.batchSize ?? 500));
+    const concurrency = Math.max(1, Math.floor(options?.concurrency ?? 32));
+    const stopped = () => this.closed || this.sweepStopped;
     // A root that cannot be read is not an empty root: a permission change, an absent mount or a restore that brought
     // the database without the file tree would otherwise make every entry look like an orphan in one pass (#803).
-    try { statSync(this.root); }
+    try { await statAsync(this.root); }
     catch (error) {
       console.error('[trajectories] orphan sweep skipped, the root cannot be read:', (error as NodeJS.ErrnoException).code);
       return 0;
     }
-    const rows = this.db.prepare('SELECT id,repository_id,path,bytes,counts FROM trajectory_files WHERE expired_at IS NULL AND deleted_at IS NULL').all() as Record<string, any>[];
-    // The constructor recreates the root, so a restore that brought the database without the file tree leaves an empty
-    // root next to live entries — every entry would read as an orphan in that one pass (#803).
-    if (rows.length) {
-      let entries: string[];
-      try { entries = readdirSync(this.root); }
-      catch (error) {
-        console.error('[trajectories] orphan sweep skipped, the root cannot be listed:', (error as NodeJS.ErrnoException).code);
-        return 0;
+    if (stopped()) return 0;
+    const firstBatch = this.db.prepare('SELECT id,path FROM trajectory_files WHERE expired_at IS NULL AND deleted_at IS NULL ORDER BY id ASC LIMIT ?');
+    const nextBatch = this.db.prepare('SELECT id,path FROM trajectory_files WHERE id>? AND expired_at IS NULL AND deleted_at IS NULL ORDER BY id ASC LIMIT ?');
+    const selectLive = this.db.prepare('SELECT id,repository_id,bytes,counts FROM trajectory_files WHERE id=? AND expired_at IS NULL AND deleted_at IS NULL');
+    const deleteLive = this.db.prepare('DELETE FROM trajectory_files WHERE id=? AND expired_at IS NULL AND deleted_at IS NULL');
+    let lastId: string | null = null;
+    let rootChecked = false;
+    let swept = 0;
+    for (;;) {
+      if (stopped()) return swept;
+      const rows = (lastId === null ? firstBatch.all(batchSize) : nextBatch.all(lastId, batchSize)) as { id: string; path: string }[];
+      if (!rows.length) return swept;
+      lastId = String(rows.at(-1)!.id);
+      // The constructor recreates the root, so a restore that brought the database without the file tree leaves an empty
+      // root next to live entries — every entry would read as an orphan in that one pass (#803).
+      if (!rootChecked) {
+        if (!await this.rootHasEntries('skipped', rows.length)) return 0;
+        if (stopped()) return swept;
+        rootChecked = true;
       }
-      if (!entries.length) {
-        console.error('[trajectories] orphan sweep skipped, the root is empty while entries exist:', rows.length);
-        return 0;
+      // Only a path that is not there is missing: a file the process cannot inspect (EACCES, EIO) still exists, and its
+      // entry is the only reference to it (#803).
+      const missing: string[] = [];
+      let cursor = 0;
+      await Promise.all(Array.from({ length: Math.min(concurrency, rows.length) }, async () => {
+        while (cursor < rows.length && !stopped()) {
+          const row = rows[cursor++]!;
+          try { await statAsync(join(this.root, String(row.path))); }
+          catch (error) {
+            const code = (error as NodeJS.ErrnoException).code;
+            if (code === 'ENOENT' || code === 'ENOTDIR') missing.push(String(row.id));
+          }
+        }
+      }));
+      if (stopped()) return swept;
+      if (missing.length) {
+        // Re-verify the root via O(1) stat + first-entry check before deleting a batch in case the mount disappeared or
+        // was cleared mid-sweep (#803).
+        try { await statAsync(this.root); }
+        catch (error) {
+          console.error('[trajectories] orphan sweep aborted, the root cannot be read:', (error as NodeJS.ErrnoException).code);
+          return swept;
+        }
+        if (stopped() || !await this.rootHasEntries('aborted') || stopped()) return swept;
+        atomic(this.db, () => {
+          for (const id of missing) {
+            // Re-read inside the transaction so an entry expired or removed concurrently during async stat is never
+            // deleted or double-subtracted from trajectory_usage.
+            const live = selectLive.get(id) as Record<string, any> | undefined;
+            if (!live) continue;
+            if (!deleteLive.run(id).changes) continue;
+            if (live.bytes !== null) this.usage(String(live.repository_id ?? ''), -1, -Number(live.bytes), JSON.parse(live.counts || '{}'), -1);
+            this.handles.delete(id);
+            this.paths.delete(id);
+            swept++;
+          }
+        });
       }
+      if (rows.length < batchSize) return swept;
+      await new Promise<void>(resolve => setImmediate(resolve));
     }
-    // Only a path that is not there is missing: a file the process cannot inspect (EACCES, EIO) still exists, and its
-    // entry is the only reference to it (#803).
-    const missing = rows.filter(row => {
-      try { statSync(join(this.root, String(row.path))); return false; }
-      catch (error) { const code = (error as NodeJS.ErrnoException).code; return code === 'ENOENT' || code === 'ENOTDIR'; }
-    });
-    if (!missing.length) return 0;
-    atomic(this.db, () => {
-      for (const row of missing) {
-        if (row.bytes !== null) this.usage(String(row.repository_id ?? ''), -1, -Number(row.bytes), JSON.parse(row.counts || '{}'), -1);
-        this.db.prepare('DELETE FROM trajectory_files WHERE id=?').run(row.id);
-        this.handles.delete(String(row.id)); this.paths.delete(String(row.id));
-      }
-    });
-    return missing.length;
   }
 
   /**

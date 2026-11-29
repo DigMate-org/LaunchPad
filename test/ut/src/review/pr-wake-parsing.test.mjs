@@ -176,6 +176,24 @@ test('genericRefusal enforces non_bot_pr_write_forbidden for non-bot PR pull_req
   });
   const ctxBot = dispatchContext(store, store.get('SELECT * FROM dispatch_events WHERE event_key=?', botKey));
   assert.equal(genericRefusal(store, ctxBot, null, ['pull_request'], { type: 'pr', number: 88 }), null);
+
+  // Explicit `bot_pull_request: false` on non-bot PR update/mention events also blocks `writes: ['pull_request']`
+  // targeting that PR while allowing review/comment tasks and separate Issue development tasks.
+  const nonBotUpdatedKey = 'r:pull_request.updated:90:update:d1';
+  recordEvent(store, {
+    repositoryId: 'r',
+    key: nonBotUpdatedKey,
+    type: 'pull_request.updated',
+    source: 'github',
+    summary: '更新：他人 PR #90',
+    facts: { bot_pull_request: false, object: { number: 90 } },
+    object: { type: 'pr', number: 90 },
+    options: [],
+  });
+  const ctxNonBotUpdated = dispatchContext(store, store.get('SELECT * FROM dispatch_events WHERE event_key=?', nonBotUpdatedKey));
+  assert.equal(genericRefusal(store, ctxNonBotUpdated, null, ['pull_request'], { type: 'pr', number: 90 })?.code, 'non_bot_pr_write_forbidden');
+  assert.equal(genericRefusal(store, ctxNonBotUpdated, 'reviewer', ['review'], { type: 'pr', number: 90 }), null);
+  assert.equal(genericRefusal(store, ctxNonBotUpdated, null, ['pull_request'], { type: 'issue', number: 42 }), null);
 });
 
 test('promptedBy maps edited review and review comment reasons consistently', () => {

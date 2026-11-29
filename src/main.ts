@@ -128,13 +128,14 @@ const actionsFailures = new ActionsFailures(store, process.env.BOT_GITHUB_API_UR
 // Logs a blocked event loop with the requests in flight, and slow requests (see core/stalls.ts).
 const stalls = new StallMonitor(); stalls.start();
 // Cleanup by days (#671): daily, from ten minutes after the start.
-// Entries whose file is gone are swept, so a cleanup interrupted between its rows and its files cannot leave a row the
-// reader reports as a truncated file (#787). Ten minutes is the same cadence as the installation sync.
-const trajectorySweep = setInterval(() => {
-  try { store.trajectories.sweepOrphans(); } catch (error) { console.error('[trajectories] orphan sweep failed:', error); }
-}, 10 * 60_000);
+// Entries whose file is gone are swept asynchronously in small batches, so a cleanup interrupted between its rows and
+// its files cannot leave a row the reader reports as a truncated file (#787) without blocking startup or the event loop.
+// Ten minutes is the same cadence as the installation sync.
+const runTrajectorySweep = (label: string) => {
+  void store.trajectories.sweepOrphans().catch(error => console.error(`[trajectories] ${label} failed:`, error));
+};
+const trajectorySweep = setInterval(() => runTrajectorySweep('orphan sweep'), 10 * 60_000);
 trajectorySweep.unref?.();
-try { store.trajectories.sweepOrphans(); } catch (error) { console.error('[trajectories] first orphan sweep failed:', error); }
 const retention = new RetentionCleanup(store, manager);
 const projectToolsRoot = process.env.BOT_PROJECT_TOOLS_DIR || DEFAULT_PROJECT_TOOLS_ROOT;
 const projectTools = new ProjectToolsService(store, {
@@ -206,6 +207,7 @@ server.listen(8791, '0.0.0.0', () => {
   // payloads written before #436 out of their rows, slice by slice.
   const seal = () => store.trajectories.seal().catch(error => console.error('[trajectories] sealing failed:', error));
   void seal().then(() => { if (!stopping) migration.start(); }); setInterval(seal, 10 * 60_000).unref();
+  runTrajectorySweep('first orphan sweep');
   let migrationAttempts = 0;
   const runLegacyMemoryMigration = () => migrateLegacyProjectMemories(store, manager).then(res => {
     if (res.migrated || res.failed) console.log(`[memory] legacy migration: migrated=${res.migrated} skipped=${res.skipped} failed=${res.failed}`);
@@ -219,14 +221,14 @@ const shutdownDrainMs = 5_000, shutdownLimitMs = 80_000;
 let stopping = false;
 for (const signal of ['SIGTERM', 'SIGINT']) process.on(signal, () => {
   if (stopping) return; stopping = true;
-  clearInterval(timer); clearInterval(syncTimer); clearInterval(trajectorySweep); clearInterval(reclaimTimer); stalls.stop(); workspaces.close(); engine.obsolete.close();
+  clearInterval(timer); clearInterval(syncTimer); clearInterval(trajectorySweep); void store.trajectories.stopSweep(); clearInterval(reclaimTimer); stalls.stop(); workspaces.close(); engine.obsolete.close();
   const forceExit = setTimeout(() => { console.error('[bot] shutdown timed out before stop_grace_period, exiting'); process.exit(1); }, shutdownLimitMs);
   forceExit.unref?.();
   const forceConnections = setTimeout(() => server.closeAllConnections?.(), shutdownDrainMs);
   forceConnections.unref?.();
   server.close(async () => {
     clearTimeout(forceConnections);
-    const settled = await Promise.allSettled([modelGatewayServer?.close(), projectTools.stop(), agentToolsAuto.stop(), storage.stop(), githubRefresh.close(), modelCatalog(store).close(), installations.close(), engine.close(), external.forwarder.close(), releases.close(), boards.close(), actionsFailures.close(), migration.stop(), vacuum.stop(), retention.stop()]);
+    const settled = await Promise.allSettled([modelGatewayServer?.close(), projectTools.stop(), agentToolsAuto.stop(), storage.stop(), githubRefresh.close(), modelCatalog(store).close(), installations.close(), engine.close(), external.forwarder.close(), releases.close(), boards.close(), actionsFailures.close(), migration.stop(), vacuum.stop(), retention.stop(), store.trajectories.stopSweep()]);
     for (const entry of settled) if (entry.status === 'rejected') console.error('[bot] shutdown step failed:', entry.reason);
     try { store.close(); } catch (error) { console.error('[bot] store close failed:', error); }
     clearTimeout(forceExit);

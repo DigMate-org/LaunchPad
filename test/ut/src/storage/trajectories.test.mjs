@@ -259,7 +259,7 @@ test('removing a project deletes its trajectory files, entries and totals', t =>
   assert.equal(store.get("SELECT count(*) n FROM trajectory_files WHERE repository_id='102'").n, 1);
 });
 
-test('a cleanup whose file cannot be removed still deletes the entry, and an entry whose file is gone is swept', t => {
+test('a cleanup whose file cannot be removed still deletes the entry, and an entry whose file is gone is swept', async t => {
   const { directory, path } = database(t), store = new Store(path, key); t.after(() => store.close());
   // Rows are committed before the files go, so a file this process cannot remove cannot keep its entry alive.
   const scope = runScope('101', 't', 'run-x'); const ref = store.trajectories.append(scope, 'log', 'l', { text: 'x' });
@@ -276,11 +276,11 @@ test('a cleanup whose file cannot be removed still deletes the entry, and an ent
   const lostScope = runScope('103', 'v', 'run-l'), lost = store.trajectories.append(lostScope, 'log', 'l', { text: 'z' });
   store.trajectories.close(lostScope.key);
   rmSync(join(directory, 'trajectories', fileOf(store, lost).path));
-  assert.equal(store.trajectories.sweepOrphans(), 1);
+  assert.equal(await store.trajectories.sweepOrphans(), 1);
   assert.equal(store.get('SELECT count(*) n FROM trajectory_files WHERE id=?', lost.split(':')[0]).n, 0, 'the orphaned entry is deleted');
   assert.equal(store.get("SELECT count FROM trajectory_usage WHERE repository_id='103' AND kind='files'").count, 0, 'its totals are taken back');
   assert.equal(store.get('SELECT count(*) n FROM trajectory_files WHERE id=?', kept.split(':')[0]).n, 1, 'other entries are untouched');
-  assert.equal(store.trajectories.sweepOrphans(), 0, 'a second pass finds nothing');
+  assert.equal(await store.trajectories.sweepOrphans(), 0, 'a second pass finds nothing');
 });
 
 test('the orphan sweep leaves the entries retention expired on purpose, and their totals', async t => {
@@ -294,7 +294,7 @@ test('the orphan sweep leaves the entries retention expired on purpose, and thei
   await store.trajectories.deleted({ id: entry.id, path: entry.path });
   const expired = store.get("SELECT * FROM trajectory_usage WHERE repository_id='101' AND kind='expired'");
   assert.equal(existsSync(join(directory, 'trajectories', entry.path)), false, 'the file is gone by choice, not behind the store');
-  assert.equal(store.trajectories.sweepOrphans(), 0, 'an expired entry has no file on purpose, so it is not an orphan');
+  assert.equal(await store.trajectories.sweepOrphans(), 0, 'an expired entry has no file on purpose, so it is not an orphan');
   assert.ok(store.get('SELECT expired_at FROM trajectory_files WHERE id=?', entry.id).expired_at, 'its entry stays: a ref of it reads as expired');
   assert.deepEqual(store.get("SELECT * FROM trajectory_usage WHERE repository_id='101' AND kind='expired'"), expired, 'its expired totals are not taken back a second time');
 });
@@ -312,7 +312,7 @@ test('removing a project removes the conversation turn files under conversations
   assert.equal(existsSync(conversation), false, 'the project deletion takes its conversation turn files with it');
 });
 
-test('a project deletion keeps the conversation turns of the projects that still share the conversation', t => {
+test('a project deletion keeps the conversation turns of the projects that still share the conversation', async t => {
   const { directory, path } = database(t), store = new Store(path, key); t.after(() => store.close());
   // One chat can hold a grant per project, so one conversation directory holds the turns of several projects (#787).
   const mine = store.trajectories.scopeOf({ id: 'turn-a', conversation_id: 'chat-1', repository_id: '101' });
@@ -326,7 +326,7 @@ test('a project deletion keeps the conversation turns of the projects that still
   assert.equal(existsSync(join(conversation, 'turn-a.jsonl')), false, 'the deleted project takes its own turn file');
   assert.ok(existsSync(join(conversation, 'turn-b.jsonl')), "another project's turn file stays");
   assert.equal(store.get("SELECT count(*) n FROM trajectory_files WHERE repository_id='102'").n, 1, 'and so does its entry');
-  assert.equal(store.trajectories.sweepOrphans(), 0, 'so the sweep has nothing to collect');
+  assert.equal(await store.trajectories.sweepOrphans(), 0, 'so the sweep has nothing to collect');
   assert.equal(store.get("SELECT count(*) n FROM trajectory_files WHERE repository_id='102'").n, 1, 'and the entry survives the sweep');
 });
 
@@ -342,35 +342,98 @@ test('a failure before the entries are deleted still lets the cleanup delete the
   assert.deepEqual(failures.map(failure => failure[0]), ['101'], 'the failure is recorded through the cleanup hook');
 });
 
-test('the orphan sweep leaves an entry whose file cannot be inspected', t => {
+test('the orphan sweep leaves an entry whose file cannot be inspected', async t => {
   const { directory, path } = database(t), store = new Store(path, key); t.after(() => store.close());
   const scope = runScope('101', 't', 'run-u'), ref = store.trajectories.append(scope, 'log', 'l', {});
   store.trajectories.close(scope.key);
   const entry = fileOf(store, ref), parent = join(directory, 'trajectories', '101', 't');
   chmodSync(parent, 0o000);
   try {
-    assert.equal(store.trajectories.sweepOrphans(), 0, 'a file the sweep cannot inspect is not a missing file');
+    assert.equal(await store.trajectories.sweepOrphans(), 0, 'a file the sweep cannot inspect is not a missing file');
     assert.equal(store.get('SELECT count(*) n FROM trajectory_files WHERE id=?', entry.id).n, 1, 'so its entry stays');
   } finally { chmodSync(parent, 0o700); }
 });
 
-test('the orphan sweep does nothing while the trajectories root is not there', t => {
+test('the orphan sweep does nothing while the trajectories root is not there', async t => {
   const { directory, path } = database(t), store = new Store(path, key); t.after(() => store.close());
   const scope = runScope('101', 't', 'run-m'); store.trajectories.append(scope, 'log', 'l', {}); store.trajectories.close(scope.key);
   rmSync(join(directory, 'trajectories'), { recursive: true, force: true });
-  assert.equal(store.trajectories.sweepOrphans(), 0, 'an absent root is not an empty one');
+  assert.equal(await store.trajectories.sweepOrphans(), 0, 'an absent root is not an empty one');
   assert.equal(store.get("SELECT count(*) n FROM trajectory_files WHERE repository_id='101'").n, 1, 'its entries stay');
 });
 
-test('the orphan sweep does nothing while the root is empty but entries exist', t => {
+test('the orphan sweep does nothing while the root is empty but entries exist', async t => {
   const { directory, path } = database(t), store = new Store(path, key); t.after(() => store.close());
   const scope = runScope('101', 't', 'run-e1'); store.trajectories.append(scope, 'log', 'l', {}); store.trajectories.close(scope.key);
   // A restore can bring the database without the file tree, and the constructor recreates the root, so an empty root
   // next to live entries is a store that lost its files, not a store whose files were all deleted on purpose (#803).
   const root = join(directory, 'trajectories');
   rmSync(root, { recursive: true, force: true }); mkdirSync(root);
-  assert.equal(store.trajectories.sweepOrphans(), 0, 'an empty root is not an empty store');
+  assert.equal(await store.trajectories.sweepOrphans(), 0, 'an empty root is not an empty store');
   assert.equal(store.get("SELECT count(*) n FROM trajectory_files WHERE repository_id='101'").n, 1, 'its entries stay');
+});
+
+test('the orphan sweep paginates asynchronously, yields between batches, deduplicates overlapping calls, and stops cleanly', async t => {
+  const { directory, path } = database(t), store = new Store(path, key); t.after(() => store.close());
+  const refs = [];
+  for (let i = 0; i < 15; i++) {
+    const scope = runScope(i % 2 === 0 ? '101' : '102', 't', `run-${i}`);
+    const ref = store.trajectories.append(scope, 'log', 'l', { i });
+    store.trajectories.close(scope.key);
+    refs.push(ref);
+  }
+  await store.trajectories.settle();
+  // Delete 6 files spread across batches and keep 9 intact.
+  const removedIds = new Set();
+  for (const idx of [0, 3, 5, 8, 11, 14]) {
+    const entry = fileOf(store, refs[idx]);
+    removedIds.add(entry.id);
+    rmSync(join(directory, 'trajectories', entry.path));
+  }
+  // Verify the cursor pagination query uses the primary-key index without temporary sorting.
+  const plan = store.all("EXPLAIN QUERY PLAN SELECT id,path FROM trajectory_files WHERE id>'0' AND expired_at IS NULL AND deleted_at IS NULL ORDER BY id ASC LIMIT 500")
+    .map(row => row.detail).join(' | ');
+  assert.match(plan, /USING INDEX sqlite_autoindex_trajectory_files_1/);
+  assert.doesNotMatch(plan, /USE TEMP B-TREE FOR ORDER BY/);
+
+  // Track event-loop turns while the batched sweep runs and verify overlapping calls coalesce via re-entrancy guard.
+  let turns = 0;
+  let running = true;
+  const tick = () => { if (!running) return; turns++; setImmediate(tick); };
+  setImmediate(tick);
+  const first = store.trajectories.sweepOrphans({ batchSize: 4, concurrency: 2 });
+  const overlapping = store.trajectories.sweepOrphans({ batchSize: 4, concurrency: 2 });
+  assert.equal(overlapping, first, 'concurrent sweepOrphans calls reuse the in-flight pass');
+  const [sweptA, sweptB] = await Promise.all([first, overlapping]);
+  running = false;
+  assert.equal(sweptA, 6);
+  assert.equal(sweptB, 6);
+  assert.ok(turns >= 2, `expected event loop to receive turns between batches, got ${turns}`);
+  assert.equal(store.get('SELECT count(*) n FROM trajectory_files').n, 9);
+  for (const id of removedIds) assert.equal(store.get('SELECT count(*) n FROM trajectory_files WHERE id=?', id).n, 0);
+  const kept101 = store.get("SELECT count(*) n FROM trajectory_files WHERE repository_id='101'").n;
+  const kept102 = store.get("SELECT count(*) n FROM trajectory_files WHERE repository_id='102'").n;
+  assert.equal(store.get("SELECT count FROM trajectory_usage WHERE repository_id='101' AND kind='files'").count, kept101);
+  assert.equal(store.get("SELECT count FROM trajectory_usage WHERE repository_id='102' AND kind='files'").count, kept102);
+
+  // An entry expired & deleted concurrently mid-sweep must not be deleted or double-subtracted.
+  const expScope = runScope('103', 't', 'run-concurrent-exp');
+  const expRef = store.trajectories.append(expScope, 'log', 'l', { x: 1 });
+  store.trajectories.close(expScope.key);
+  await store.trajectories.settle();
+  const expEntry = fileOf(store, expRef);
+  const sweepPromise = store.trajectories.sweepOrphans({ batchSize: 1, concurrency: 1 });
+  store.trajectories.expire([store.get('SELECT * FROM trajectory_files WHERE id=?', expEntry.id)]);
+  await store.trajectories.deleted({ id: expEntry.id, path: expEntry.path });
+  assert.equal(await sweepPromise, 0);
+  assert.ok(store.get('SELECT expired_at FROM trajectory_files WHERE id=?', expEntry.id)?.expired_at, 'concurrently expired entry survives');
+  assert.equal(store.get("SELECT count FROM trajectory_usage WHERE repository_id='103' AND kind='expired'").count, 1);
+
+  // stopSweep() stops an in-flight sweep cleanly without throwing when the store closes immediately afterwards.
+  const stopPromise = store.trajectories.sweepOrphans({ batchSize: 1, concurrency: 1 });
+  await store.trajectories.stopSweep();
+  assert.equal(typeof await stopPromise, 'number');
+  assert.equal(await store.trajectories.sweepOrphans(), 0, 'after stopSweep, further sweeps return 0');
 });
 
 test('trajectory lookups use their indexes', t => {

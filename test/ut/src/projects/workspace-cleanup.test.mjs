@@ -479,3 +479,151 @@ test('#1331 continuous multi-round bot PR task retains reused workspace, worktre
     assert.deepEqual(f.released(name).map(r => r.release_reason), ['pr_closed'], `${name} reclaimed as pr_closed`);
   }
 });
+
+test('task_records lookup extracts candidate ids and undecided artifacts in SQL without loading full candidate JSON and reuses cached summaries', async t => {
+  const f = fixture(t), oldAge = 3 * hour;
+  const kept = names => {
+    const planned = new Set(removableWorkspaces(f.store, '101', names.map(name => ({ name, active_at: Date.now() - oldAge }))).map(entry => entry.name));
+    return names.filter(name => !planned.has(name)).sort();
+  };
+  const register = (task, ...workspaces) => {
+    for (const ws of workspaces) useWorkspace(f.store, { id: task.id, repository_id: '101', kind: 'development.issue', object_number: 1, workspace_id: ws }, 'task', Date.now() - oldAge);
+  };
+  const addRoleCand = (task, ws) => f.store.run("INSERT INTO task_history(task_id,type,data,created_at) VALUES(?,'role_candidate',?,?)",
+    task.id, JSON.stringify({ role: 'developer', workspace_id: ws }), iso(Date.now() - oldAge));
+
+  const bigEvidence = [{ source: 'op:big', version: '1', verified: true, result: { output: 'E'.repeat(1_500_000) } }];
+
+  // 1) Undecided candidate with both content.source_workspace_id and workspace:<48-hex> reference (plus mixed non-object elements).
+  const tUndecided = f.task('retry_wait', { age: oldAge, kind: 'development.issue', number: 10 });
+  const undSrcWs = f.directory(oldAge), undRefWs = f.directory(oldAge), undRoleWs = f.directory(oldAge), undStaleWs = f.directory(oldAge);
+  register(tUndecided, undSrcWs, undRefWs, undRoleWs, undStaleWs);
+  addRoleCand(tUndecided, undRoleWs);
+  f.store.run('UPDATE task_records SET candidate=?,acceptance=NULL,pending=NULL WHERE task_id=?', JSON.stringify({
+    id: 'cand-undecided-1',
+    artifacts: [null, 'str', 42, { content: 'not-an-object', reference: 'git:abc' }, { content: { source_workspace_id: undSrcWs }, reference: `workspace:${undRefWs}` }],
+    evidence: bigEvidence,
+  }), tUndecided.id);
+
+  // 2) Decided candidate (acceptance.candidate_id === candidate.id, no pending, phase='prepare'):
+  //    neither its artifacts nor its role_candidate should be kept, and artifacts must NEVER be scanned.
+  const tDecided = f.task('retry_wait', { age: oldAge, kind: 'development.issue', number: 11 });
+  const decArtWs = f.directory(oldAge), decRoleWs = f.directory(oldAge);
+  register(tDecided, decArtWs, decRoleWs);
+  addRoleCand(tDecided, decRoleWs);
+  f.store.run('UPDATE task_records SET candidate=?,acceptance=?,pending=NULL WHERE task_id=?',
+    JSON.stringify({ id: 'cand-decided-1', artifacts: [{ content: { source_workspace_id: decArtWs }, reference: `workspace:${decArtWs}` }], evidence: bigEvidence }),
+    JSON.stringify({ candidate_id: 'cand-decided-1', outcome: 'return' }),
+    tDecided.id);
+
+  // 3) Decided candidate whose `phase` is 'acceptance' or has non-null `pending` becomes undecided and keeps artifacts + role_candidate.
+  const tPending = f.task('running', { age: oldAge, kind: 'development.issue', number: 12 });
+  const pendArtWs = f.directory(oldAge), pendRoleWs = f.directory(oldAge);
+  register(tPending, pendArtWs, pendRoleWs);
+  addRoleCand(tPending, pendRoleWs);
+  f.store.run('UPDATE task_records SET candidate=?,acceptance=?,pending=? WHERE task_id=?',
+    JSON.stringify({ id: 'cand-pending-1', artifacts: [{ reference: `workspace:${pendArtWs}` }] }),
+    JSON.stringify({ candidate_id: 'cand-pending-1', outcome: 'pass' }),
+    JSON.stringify({ staged: true }),
+    tPending.id);
+
+  // 4) Malformed JSON / JSON 'null' / NULL candidates: never crash, treated as no candidate (role_candidate stays).
+  const tBroken = f.task('running', { age: oldAge, kind: 'development.issue', number: 13 });
+  const brokenRoleWs = f.directory(oldAge);
+  register(tBroken, brokenRoleWs);
+  addRoleCand(tBroken, brokenRoleWs);
+  f.store.run('UPDATE task_records SET candidate=?,acceptance=?,pending=? WHERE task_id=?', '{not valid json', '{bad', '{bad', tBroken.id);
+
+  const tJsonNull = f.task('running', { age: oldAge, kind: 'development.issue', number: 14 });
+  const nullRoleWs = f.directory(oldAge);
+  register(tJsonNull, nullRoleWs);
+  addRoleCand(tJsonNull, nullRoleWs);
+  f.store.run('UPDATE task_records SET candidate=?,acceptance=?,pending=? WHERE task_id=?', 'null', 'null', 'null', tJsonNull.id);
+
+  // 5) Non-object valid JSON candidate ('42') with no pending: decided (candidate != null && !undecided), so role_candidate is released.
+  const tPrimitive = f.task('running', { age: oldAge, kind: 'development.issue', number: 15 });
+  const primRoleWs = f.directory(oldAge);
+  register(tPrimitive, primRoleWs);
+  addRoleCand(tPrimitive, primRoleWs);
+  f.store.run('UPDATE task_records SET candidate=?,acceptance=NULL,pending=NULL WHERE task_id=?', '42', tPrimitive.id);
+
+  const allDirs = [
+    tUndecided.workspace, undSrcWs, undRefWs, undRoleWs, undStaleWs,
+    tDecided.workspace, decArtWs, decRoleWs,
+    tPending.workspace, pendArtWs, pendRoleWs,
+    tBroken.workspace, brokenRoleWs,
+    tJsonNull.workspace, nullRoleWs,
+    tPrimitive.workspace, primRoleWs,
+  ];
+
+  // Instrument store.all to verify SQL queries never fetch full candidate column into JS and cache avoids re-parsing on repeat passes.
+  const observed = [];
+  const origAll = f.store.all.bind(f.store);
+  f.store.all = (sql, ...args) => {
+    const rows = origAll(sql, ...args);
+    if (/FROM task_records\b/.test(sql)) {
+      observed.push({ sql, args, rows });
+      assert.doesNotMatch(sql, /\bSELECT\s+task_id\s*,\s*candidate\b/i, 'must never select raw candidate column into V8');
+      for (const row of rows) {
+        assert.ok(JSON.stringify(row).length < 4096, 'returned task_records row payload must stay lightweight');
+      }
+    }
+    return rows;
+  };
+
+  // Pass 1 (cold): semantic equivalence across all 6 cases.
+  const expectedKept = sorted(
+    tUndecided.workspace, undSrcWs, undRefWs, undRoleWs,
+    tDecided.workspace,
+    tPending.workspace, pendArtWs, pendRoleWs,
+    tBroken.workspace, brokenRoleWs,
+    tJsonNull.workspace, nullRoleWs,
+    tPrimitive.workspace,
+  );
+  assert.deepEqual(kept(allDirs), expectedKept);
+  const coldArtifactQueriedIds = new Set(
+    observed.filter(q => /json_each\([\s\S]*\$\.artifacts/.test(q.sql)).flatMap(q => JSON.parse(q.args[0])),
+  );
+  assert.ok(coldArtifactQueriedIds.has(tUndecided.id) && coldArtifactQueriedIds.has(tPending.id), 'undecided candidates extract $.artifacts');
+  assert.equal(coldArtifactQueriedIds.has(tDecided.id), false, 'decided task must not scan $.artifacts on cold load');
+
+  // Pass 2 (warm cache): zero candidate JSON extraction or artifacts queries!
+  observed.length = 0;
+  assert.deepEqual(kept(allDirs), expectedKept);
+  assert.equal(observed.length, 1, 'warm repeat pass runs only the lightweight metadata query');
+  assert.doesNotMatch(observed[0].sql, /json_extract\(candidate/i, 'warm pass must not parse candidate JSON');
+  assert.doesNotMatch(observed[0].sql, /json_each\([\s\S]*\$\.artifacts/i, 'warm pass must not rescan artifacts');
+
+  // Transition 1: tDecided moves to phase='publish' -> lazily extracts its artifacts on demand and keeps decArtWs + decRoleWs.
+  observed.length = 0;
+  f.store.run("UPDATE tasks SET phase='publish' WHERE id=?", tDecided.id);
+  assert.deepEqual(kept(allDirs), sorted(...expectedKept, decArtWs, decRoleWs));
+  const lazyArtQueries = observed.filter(q => /json_each\([\s\S]*\$\.artifacts/.test(q.sql));
+  assert.equal(lazyArtQueries.length, 1);
+  assert.deepEqual(JSON.parse(lazyArtQueries[0].args[0]), [tDecided.id], 'only the newly undecided task loads artifacts');
+
+  // Transition 2: tUndecided gets accepted with matching candidate_id -> becomes decided, releasing undSrcWs/undRefWs/undRoleWs without re-parsing candidate.
+  observed.length = 0;
+  f.store.run('UPDATE task_records SET acceptance=? WHERE task_id=?', JSON.stringify({ candidate_id: 'cand-undecided-1', outcome: 'return' }), tUndecided.id);
+  f.store.run("UPDATE tasks SET phase='prepare' WHERE id=?", tDecided.id);
+  assert.deepEqual(
+    kept(allDirs),
+    sorted(
+      tUndecided.workspace,
+      tDecided.workspace,
+      tPending.workspace, pendArtWs, pendRoleWs,
+      tBroken.workspace, brokenRoleWs,
+      tJsonNull.workspace, nullRoleWs,
+      tPrimitive.workspace,
+    ),
+  );
+  assert.equal(observed.length, 1, 'acceptance update reuses cached candidate summary without re-parsing candidate');
+
+  // Transition 3: candidate column changes in place -> fingerprint invalidates cache and picks up the new artifact workspace.
+  const newArtWs = f.directory(oldAge);
+  register(tUndecided, newArtWs);
+  f.store.run('UPDATE task_records SET candidate=?,acceptance=NULL WHERE task_id=?',
+    JSON.stringify({ id: 'cand-undecided-2', artifacts: [{ reference: `workspace:${newArtWs}` }] }),
+    tUndecided.id);
+  assert.ok(kept([...allDirs, newArtWs]).includes(newArtWs), 'updated candidate invalidates cache and keeps new artifact workspace');
+});

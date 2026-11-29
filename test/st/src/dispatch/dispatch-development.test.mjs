@@ -279,3 +279,93 @@ test('an Issue comment can continue the Issue\'s running development, which take
   assert.equal(events(f.h).at(-1).decision, 'continue');
   assert.equal(f.h.store.get("SELECT count(*) n FROM review_updates WHERE task_id='dev'").n, 1);
 });
+
+test('dispatch passes github.bot_login and every PR event explicitly reports facts.bot_pull_request as a boolean', async t => {
+  const f = await fixture(t), botPr = botPullRequest(f);
+  const current = (await f.admin('/api/repositories/101/manager')).value.manager;
+  assert.equal((await f.admin('/api/repositories/101/manager', 'PUT', {
+    expected_revision: current.prompt.revision,
+    events: { 'pull_request.labels': ['ci-ready'] },
+  })).status, 200);
+
+  const seenInputs = [];
+  f.state.decide = input => {
+    seenInputs.push(input);
+    return { decision: 'ignore', reason: 'fixture capture' };
+  };
+
+  // 1) Before github_actors has an entry for the repository account, github.bot_login is null.
+  const humanPr = {
+    number: 25,
+    state: 'open',
+    draft: false,
+    title: 'Human feature PR',
+    body: 'Human changes.',
+    user: { id: 5, login: 'alice', type: 'User' },
+    head: { sha: head, ref: 'alice/feat' },
+    base: { ref: 'main' },
+  };
+  assert.equal(queueWebhook(f.h.store, '101', 'pull_request', { action: 'opened', pull_request: humanPr, sender: alice }, 'human-pr-opened'), 1);
+  await f.run();
+  assert.equal(seenInputs.at(-1).github.bot_login, null);
+  assert.equal(seenInputs.at(-1).event.type, 'pull_request.opened');
+  assert.strictEqual(seenInputs.at(-1).event.facts.bot_pull_request, false);
+  // Assert the real assembled Manager system prompt sent to the model carries all tuned dispatch clauses.
+  const assembledSystem = f.requests[0].messages[0].content.replace(/\s+/g, ' ');
+  assert.ok(assembledSystem.includes('`facts.bot_pull_request === false` means it is never the bot\'s own PR regardless of author name or comment style—never start `writes: ["pull_request"]` on it'));
+  assert.ok(assembledSystem.includes('compared against `github.bot_login`, including the Issue author self-assigning'));
+  assert.ok(assembledSystem.includes('do not use other historical Issues to override the current Issue\'s claim or assignee'));
+  assert.ok(assembledSystem.includes('check `list_project_tasks` (`status: "active"`) first to avoid parallel overlapping PRs'));
+
+  // 2) Once github_actors records the repository account login, github.bot_login exposes it.
+  f.h.store.run("INSERT OR REPLACE INTO github_actors SELECT account_id,'999','fixture-bot[bot]',? FROM repositories WHERE id='101'", new Date().toISOString());
+  const nextHead = 'd'.repeat(40);
+  assert.equal(queueWebhook(f.h.store, '101', 'pull_request', { action: 'synchronize', pull_request: { ...humanPr, head: { sha: nextHead, ref: 'alice/feat' } }, before: head, after: nextHead, sender: alice }, 'human-pr-sync'), 1);
+  assert.equal(queueWebhook(f.h.store, '101', 'pull_request', { action: 'labeled', pull_request: humanPr, label: { name: 'ci-ready' }, sender: alice }, 'human-pr-labeled'), 1);
+  assert.equal(queueWebhook(f.h.store, '101', 'issue_comment', {
+    action: 'created',
+    sender: alice,
+    issue: { number: 25, state: 'open', title: humanPr.title, pull_request: {}, user: { id: 5, login: 'alice' } },
+    comment: { id: 501, body: '@bot please check this', author_association: 'MEMBER', html_url: 'https://github.invalid/pull/25#issuecomment-501', user: { login: 'alice', type: 'User' } },
+  }, 'human-pr-mention', humanPr), 1);
+  assert.equal(queueWebhook(f.h.store, '101', 'issue_comment', {
+    action: 'created',
+    sender: alice,
+    issue: { number: 25, state: 'open', title: humanPr.title, pull_request: {}, user: { id: 5, login: 'alice' } },
+    comment: { id: 502, body: 'Updated description.', author_association: 'MEMBER', html_url: 'https://github.invalid/pull/25#issuecomment-502', user: { login: 'alice', type: 'User' } },
+  }, 'human-pr-updated', humanPr), 1);
+  // 3) Bot PR events carry explicit bot_pull_request: true (including human push synchronize, labeled, mention, updated).
+  assert.equal(queueWebhook(f.h.store, '101', 'pull_request', { action: 'synchronize', pull_request: { ...botPr, head: { sha: 'e'.repeat(40) } }, before: head, after: 'e'.repeat(40), sender: alice }, 'bot-pr-human-sync'), 1);
+  assert.equal(queueWebhook(f.h.store, '101', 'pull_request', { action: 'labeled', pull_request: botPr, label: { name: 'ci-ready' }, sender: alice }, 'bot-pr-labeled'), 1);
+  assert.equal(queueWebhook(f.h.store, '101', 'issue_comment', {
+    action: 'created',
+    sender: alice,
+    issue: { number: 12, state: 'open', title: botPr.title, pull_request: {}, user: { id: 999 } },
+    comment: { id: 503, body: '@bot please check tests', author_association: 'MEMBER', html_url: 'https://github.invalid/pull/12#issuecomment-503', user: { login: 'alice', type: 'User' } },
+  }, 'bot-pr-mention', botPr), 1);
+  // 4) Non-PR Issue event omits bot_pull_request.
+  assert.equal(queueWebhook(f.h.store, '101', 'issue_comment', {
+    action: 'created',
+    sender: alice,
+    issue: { ...issue, number: 5 },
+    comment: { id: 504, body: 'Issue note', author_association: 'MEMBER', html_url: 'https://github.invalid/issues/5#issuecomment-504', user: { login: 'alice', type: 'User' } },
+  }, 'issue-updated-check'), 1);
+
+  for (let i = 0; i < 6; i++) await f.run();
+
+  const byDelivery = new Map(events(f.h).map(e => [e.delivery_id, e]));
+  for (const delivery of ['human-pr-opened', 'human-pr-sync', 'human-pr-labeled', 'human-pr-mention', 'human-pr-updated']) {
+    const ev = byDelivery.get(delivery);
+    assert.ok(ev, `missing event for ${delivery}`);
+    assert.strictEqual(JSON.parse(ev.facts).bot_pull_request, false, `${delivery} must explicitly set bot_pull_request: false`);
+  }
+  for (const delivery of ['bot-pr-human-sync', 'bot-pr-labeled', 'bot-pr-mention']) {
+    const ev = byDelivery.get(delivery);
+    assert.ok(ev, `missing event for ${delivery}`);
+    assert.strictEqual(JSON.parse(ev.facts).bot_pull_request, true, `${delivery} must explicitly set bot_pull_request: true`);
+  }
+  const issueEv = byDelivery.get('issue-updated-check');
+  assert.ok(issueEv);
+  assert.equal('bot_pull_request' in JSON.parse(issueEv.facts), false, 'issue events should not carry bot_pull_request');
+  assert.ok(seenInputs.slice(1).every(input => input.github.bot_login === 'fixture-bot[bot]'), 'subsequent dispatches receive github.bot_login from github_actors');
+});

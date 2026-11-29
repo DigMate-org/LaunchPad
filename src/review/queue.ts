@@ -336,7 +336,7 @@ function webhookEvent(store: Store, repositoryId: string, event: string, payload
     const revision: CreateOption | null = request ? { id: 'development', work: 'development.pr', title: `修订 bot PR #${number}`, default: false,
       spec: { type: 'object', kind: 'development.pr', number, head, input: { revision: { source: 'request', requests: [request] } }, delivery, requests: [request] } } : null;
     return { ...base(type, `${type}:${number}:${discriminator}`, object, number, `${type === `${object === 'pr' ? 'pull_request' : 'issue'}.mention` ? '提到 bot' : '更新'}：${clip(target?.title, 120)} #${number}`,
-      { object: objectFacts(target), trigger, ...(development ? { development: developmentFacts(development) } : {}), ...(own ? { bot_pull_request: true, revisions: revisionFacts(store, repositoryId, number, (trigger as any)?.actor_id) } : {}), ...extra }),
+      { object: objectFacts(target), trigger, ...(development ? { development: developmentFacts(development) } : {}), ...(object === 'pr' ? { bot_pull_request: Boolean(own), ...(own ? { revisions: revisionFacts(store, repositoryId, number, (trigger as any)?.actor_id) } : {}) } : {}), ...extra }),
       options: [{ id: 'review', work: kind, title: `${object === 'pr' ? '检视 PR' : '检视 Issue'} #${number}`, default: true,
         spec: { type: 'object', kind, number, head, input, delivery, comment_id: review.commentId ?? null, update_id: review.commentId ? null : delivery } },
         replyOption(object, number, head, input, discriminator, delivery), ...(development ? [development.option] : []), ...(revision ? [revision] : [])],
@@ -406,6 +406,7 @@ function webhookEvent(store: Store, repositoryId: string, event: string, payload
       const activeWork = opened ? queryRepositoryActiveWork(store, repositoryId, number) : null;
       return { ...base(type, `${type}:${number}:${head}`, 'pr', number, `${opened ? 'PR 打开' : 'PR 推送新提交'}：${clip(pr.title, 120)} #${number}`, {
         object: objectFacts(pr),
+        bot_pull_request: Boolean(own),
         ...(pushed ? { push: trigger } : {}),
         ...(activeWork && hasRepositoryActiveWork(activeWork) ? { repository_active_work: activeWork } : {}),
       }),

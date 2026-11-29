@@ -164,6 +164,122 @@ const addId = (map: Map<string, Set<string>>, taskId: string, ws: unknown) => {
   set.add(value);
 };
 
+interface CachedTaskCandidate {
+  fingerprint: string;
+  valid: boolean;
+  isObject: boolean;
+  id: unknown;
+  artifactsLoaded: boolean;
+  artifactWorkspaces: string[];
+}
+const taskRecordCaches = new WeakMap<Store, Map<string, CachedTaskCandidate>>();
+const taskRecordCache = (store: Store) => {
+  let cache = taskRecordCaches.get(store);
+  if (!cache) taskRecordCaches.set(store, cache = new Map());
+  return cache;
+};
+const sqlJsonValue = (value: unknown, type: unknown): unknown => {
+  if (type == null || type === 'null') return null;
+  if (type === 'true') return true;
+  if (type === 'false') return false;
+  if (type === 'object' || type === 'array') return Symbol('json_container');
+  return value;
+};
+
+const parseArtifactPairs = (raw: unknown): string[] => {
+  if (typeof raw !== 'string' || !raw) return [];
+  let pairs: unknown;
+  try { pairs = JSON.parse(raw); } catch { return []; }
+  if (!Array.isArray(pairs)) return [];
+  const out = new Set<string>();
+  for (const pair of pairs) {
+    if (!Array.isArray(pair)) continue;
+    const src = String(pair[0] || '');
+    if (workspaceId.test(src)) out.add(src);
+    const m = /^workspace:([a-f0-9]{48})$/.exec(String(pair[1] || ''));
+    if (m) out.add(m[1]!);
+  }
+  return [...out];
+};
+
+// Fast SQLite extraction skips redundant `json_valid(candidate)` (which doubles full-string scan cost on multi-MB
+// payloads); only if a batch contains malformed JSON does it fall back to per-row `json_valid`-guarded extraction.
+const candidateMetaFastSql = `SELECT task_id,
+  json_type(candidate) AS candidate_type,
+  CASE WHEN json_type(candidate) = 'object' THEN json_extract(candidate, '$.id') END AS candidate_id,
+  CASE WHEN json_type(candidate) = 'object' THEN json_type(candidate, '$.id') END AS candidate_id_type
+FROM task_records
+WHERE task_id IN (SELECT value FROM json_each(?))`;
+
+const candidateMetaSafeSql = `SELECT task_id,
+  CASE WHEN json_valid(candidate) THEN json_type(candidate) END AS candidate_type,
+  CASE WHEN json_valid(candidate) AND json_type(candidate) = 'object' THEN json_extract(candidate, '$.id') END AS candidate_id,
+  CASE WHEN json_valid(candidate) AND json_type(candidate) = 'object' THEN json_type(candidate, '$.id') END AS candidate_id_type
+FROM task_records
+WHERE task_id IN (SELECT value FROM json_each(?))`;
+
+const candidateWithArtifactsFastSql = `SELECT r.task_id,
+  json_type(r.candidate) AS candidate_type,
+  CASE WHEN json_type(r.candidate) = 'object' THEN json_extract(r.candidate, '$.id') END AS candidate_id,
+  CASE WHEN json_type(r.candidate) = 'object' THEN json_type(r.candidate, '$.id') END AS candidate_id_type,
+  CASE WHEN json_type(r.candidate) = 'object' AND json_type(r.candidate, '$.artifacts') = 'array' THEN (
+    SELECT json_group_array(json_array(
+      CASE WHEN a.type = 'object' AND json_type(a.value, '$.content') = 'object' THEN json_extract(a.value, '$.content.source_workspace_id') END,
+      CASE WHEN a.type = 'object' THEN json_extract(a.value, '$.reference') END
+    ))
+    FROM json_each(r.candidate, '$.artifacts') a
+  ) END AS artifact_pairs
+FROM task_records r
+WHERE r.task_id IN (SELECT value FROM json_each(?))`;
+
+const candidateWithArtifactsSafeSql = `SELECT r.task_id,
+  CASE WHEN json_valid(r.candidate) THEN json_type(r.candidate) END AS candidate_type,
+  CASE WHEN json_valid(r.candidate) AND json_type(r.candidate) = 'object' THEN json_extract(r.candidate, '$.id') END AS candidate_id,
+  CASE WHEN json_valid(r.candidate) AND json_type(r.candidate) = 'object' THEN json_type(r.candidate, '$.id') END AS candidate_id_type,
+  CASE WHEN json_valid(r.candidate) AND json_type(r.candidate) = 'object' AND json_type(r.candidate, '$.artifacts') = 'array' THEN (
+    SELECT json_group_array(json_array(
+      CASE WHEN a.type = 'object' AND json_type(a.value, '$.content') = 'object' THEN json_extract(a.value, '$.content.source_workspace_id') END,
+      CASE WHEN a.type = 'object' THEN json_extract(a.value, '$.reference') END
+    ))
+    FROM json_each(
+      CASE WHEN json_valid(r.candidate) AND json_type(r.candidate) = 'object' AND json_type(r.candidate, '$.artifacts') = 'array' THEN r.candidate ELSE '{}' END,
+      '$.artifacts'
+    ) a
+  ) END AS artifact_pairs
+FROM task_records r
+WHERE r.task_id IN (SELECT value FROM json_each(?))`;
+
+const candidateArtifactsOnlyFastSql = `SELECT r.task_id,
+  CASE WHEN json_type(r.candidate) = 'object' AND json_type(r.candidate, '$.artifacts') = 'array' THEN (
+    SELECT json_group_array(json_array(
+      CASE WHEN a.type = 'object' AND json_type(a.value, '$.content') = 'object' THEN json_extract(a.value, '$.content.source_workspace_id') END,
+      CASE WHEN a.type = 'object' THEN json_extract(a.value, '$.reference') END
+    ))
+    FROM json_each(r.candidate, '$.artifacts') a
+  ) END AS artifact_pairs
+FROM task_records r
+WHERE r.task_id IN (SELECT value FROM json_each(?))`;
+
+const candidateArtifactsOnlySafeSql = `SELECT r.task_id,
+  CASE WHEN json_valid(r.candidate) AND json_type(r.candidate) = 'object' AND json_type(r.candidate, '$.artifacts') = 'array' THEN (
+    SELECT json_group_array(json_array(
+      CASE WHEN a.type = 'object' AND json_type(a.value, '$.content') = 'object' THEN json_extract(a.value, '$.content.source_workspace_id') END,
+      CASE WHEN a.type = 'object' THEN json_extract(a.value, '$.reference') END
+    ))
+    FROM json_each(
+      CASE WHEN json_valid(r.candidate) AND json_type(r.candidate) = 'object' AND json_type(r.candidate, '$.artifacts') = 'array' THEN r.candidate ELSE '{}' END,
+      '$.artifacts'
+    ) a
+  ) END AS artifact_pairs
+FROM task_records r
+WHERE r.task_id IN (SELECT value FROM json_each(?))`;
+
+function queryTaskRecordsWithFallback(store: Store, fastSql: string, safeSql: string, ids: string[]): Row[] {
+  const list = JSON.stringify(ids);
+  try { return store.all(fastSql, list); }
+  catch { return store.all(safeSql, list); }
+}
+
 function unfinishedWorkspacesState(store: Store, repo: string, unfinishedIds: string[]): UnfinishedState {
   const keep = new Map<string, Set<string>>(), bindingTracked = new Map<string, Set<string>>(), roundCutoff = new Map<string, string | null>();
   if (!unfinishedIds.length) return { keep, bindingTracked, roundCutoff };
@@ -228,28 +344,114 @@ function unfinishedWorkspacesState(store: Store, repo: string, unfinishedIds: st
   }
   const decidedTasks = new Set<string>();
   if (store.hasTable('task_records')) {
-    for (const row of store.all(
-      'SELECT task_id,candidate,acceptance,pending FROM task_records WHERE task_id IN (SELECT value FROM json_each(?))',
+    const cache = taskRecordCache(store);
+    // Avoid reading/parsing multi-megabyte `candidate` JSON in V8: skip NULL/empty candidates at the record header,
+    // reuse per-store cached summaries when `(revision, octet_length, head)` is unchanged, and extract only `$.id`
+    // and (for undecided candidates only) `$.artifacts` workspace references in SQLite.
+    // Cache-key invariant: `TaskRecords.submit()` serializes the content-hash `id` (sha256 over revision, execution
+    // revision, artifacts, evidence, and claims) as the first JSON field well within the leading 256 characters, while
+    // compact hand-crafted test JSON payloads fit completely inside those 256 characters.
+    const metaRows = store.all(
+      `SELECT task_id, revision,
+         octet_length(candidate) AS candidate_bytes,
+         substr(candidate, 1, 256) AS candidate_head,
+         CASE WHEN pending IS NOT NULL AND json_valid(pending) AND json_type(pending) <> 'null' THEN 1 ELSE 0 END AS has_pending,
+         CASE WHEN acceptance IS NOT NULL AND json_valid(acceptance) AND json_type(acceptance) = 'object' THEN json_extract(acceptance, '$.candidate_id') END AS acceptance_candidate_id,
+         CASE WHEN acceptance IS NOT NULL AND json_valid(acceptance) AND json_type(acceptance) = 'object' THEN json_type(acceptance, '$.candidate_id') END AS acceptance_candidate_id_type
+       FROM task_records
+       WHERE task_id IN (SELECT value FROM json_each(?))
+         AND candidate IS NOT NULL
+         AND octet_length(candidate) > 0`,
       idList,
-    )) {
+    );
+    const missMetaOnly: string[] = [];
+    const missWithArtifacts: string[] = [];
+    const fingerprints = new Map<string, string>();
+    for (const row of metaRows) {
       const id = String(row.task_id), phase = taskInfo.get(id)?.phase;
-      let candidate: any = null, acceptance: any = null, pending: any = null;
-      try { candidate = row.candidate ? JSON.parse(String(row.candidate)) : null; } catch {}
-      try { acceptance = row.acceptance ? JSON.parse(String(row.acceptance)) : null; } catch {}
-      try { pending = row.pending ? JSON.parse(String(row.pending)) : null; } catch {}
+      const fingerprint = `${Number(row.revision ?? 0)}:${Number(row.candidate_bytes ?? 0)}:${String(row.candidate_head ?? '')}`;
+      fingerprints.set(id, fingerprint);
+      const cached = cache.get(id);
+      if (cached && cached.fingerprint === fingerprint) {
+        cache.delete(id);
+        cache.set(id, cached);
+      } else {
+        // Likely undecided on cold load: extract both $.id and $.artifacts in a single SQLite pass over `candidate`;
+        // likely decided tasks (acceptance present, no pending, outside acceptance/publish phase) skip $.artifacts.
+        const likelyUndecided = Boolean(row.has_pending || phase === 'acceptance' || phase === 'publish' || row.acceptance_candidate_id_type == null || row.acceptance_candidate_id_type === 'null');
+        if (likelyUndecided) missWithArtifacts.push(id);
+        else missMetaOnly.push(id);
+      }
+    }
+    if (missMetaOnly.length) {
+      for (const row of queryTaskRecordsWithFallback(store, candidateMetaFastSql, candidateMetaSafeSql, missMetaOnly)) {
+        const id = String(row.task_id);
+        const type = row.candidate_type == null ? null : String(row.candidate_type);
+        const entry: CachedTaskCandidate = {
+          fingerprint: fingerprints.get(id) ?? '',
+          valid: type != null && type !== 'null',
+          isObject: type === 'object',
+          id: type === 'object' ? sqlJsonValue(row.candidate_id, row.candidate_id_type) : undefined,
+          artifactsLoaded: false,
+          artifactWorkspaces: [],
+        };
+        cache.delete(id);
+        cache.set(id, entry);
+      }
+    }
+    if (missWithArtifacts.length) {
+      for (const row of queryTaskRecordsWithFallback(store, candidateWithArtifactsFastSql, candidateWithArtifactsSafeSql, missWithArtifacts)) {
+        const id = String(row.task_id);
+        const type = row.candidate_type == null ? null : String(row.candidate_type);
+        const entry: CachedTaskCandidate = {
+          fingerprint: fingerprints.get(id) ?? '',
+          valid: type != null && type !== 'null',
+          isObject: type === 'object',
+          id: type === 'object' ? sqlJsonValue(row.candidate_id, row.candidate_id_type) : undefined,
+          artifactsLoaded: type === 'object',
+          artifactWorkspaces: type === 'object' ? parseArtifactPairs(row.artifact_pairs) : [],
+        };
+        cache.delete(id);
+        cache.set(id, entry);
+      }
+    }
+    const undecidedIds: string[] = [];
+    const needArtifacts: string[] = [];
+    for (const row of metaRows) {
+      const id = String(row.task_id), phase = taskInfo.get(id)?.phase;
+      const cached = cache.get(id);
+      if (!cached) continue;
+      const acceptanceCandidateId = sqlJsonValue(row.acceptance_candidate_id, row.acceptance_candidate_id_type);
       const undecided = Boolean(
-        pending != null || phase === 'acceptance' || phase === 'publish'
-        || (candidate?.id && acceptance?.candidate_id !== candidate.id),
+        row.has_pending || phase === 'acceptance' || phase === 'publish'
+        || (Boolean(cached.id) && acceptanceCandidateId !== cached.id),
       );
-      if (undecided && Array.isArray(candidate?.artifacts)) {
-        for (const art of candidate.artifacts) {
-          addId(keep, id, art?.content?.source_workspace_id);
-          const m = /^workspace:([a-f0-9]{48})$/.exec(String(art?.reference || ''));
-          if (m) addId(keep, id, m[1]);
+      if (undecided) {
+        undecidedIds.push(id);
+        if (cached.isObject && !cached.artifactsLoaded) needArtifacts.push(id);
+      } else if (cached.valid) {
+        decidedTasks.add(id);
+      }
+    }
+    if (needArtifacts.length) {
+      for (const row of queryTaskRecordsWithFallback(store, candidateArtifactsOnlyFastSql, candidateArtifactsOnlySafeSql, needArtifacts)) {
+        const cached = cache.get(String(row.task_id));
+        if (cached) {
+          cached.artifactWorkspaces = parseArtifactPairs(row.artifact_pairs);
+          cached.artifactsLoaded = true;
         }
       }
-      if (!undecided && candidate != null) decidedTasks.add(id);
+      for (const id of needArtifacts) {
+        const cached = cache.get(id);
+        if (cached) cached.artifactsLoaded = true;
+      }
     }
+    for (const id of undecidedIds) {
+      const cached = cache.get(id);
+      if (!cached) continue;
+      for (const ws of cached.artifactWorkspaces) addId(keep, id, ws);
+    }
+    while (cache.size > 10_000) cache.delete(cache.keys().next().value!);
   }
   if (store.hasTable('task_history')) {
     // The newest checkout of each role, unless it belongs to an earlier review round.

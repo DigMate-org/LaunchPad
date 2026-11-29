@@ -243,6 +243,10 @@ export async function managerDecision(store: Store, context: DispatchContext, gi
     if (event.lease && !renewDispatchLease(store, event)) throw new InvalidDecision('dispatch_lease_lost', 'The event was claimed again.');
   };
   const repository = store.get('SELECT * FROM repositories WHERE id=?', repositoryId)!;
+  const botActor = store.hasTable('github_actors')
+    ? store.get('SELECT login FROM github_actors WHERE account_id=?', repository.account_id)
+    : undefined;
+  const botLogin = typeof botActor?.login === 'string' && botActor.login.trim() ? botActor.login.trim() : null;
   const scopes = () => githubReadScopes(live());
   const tokens = new ReadTokens(store, repository, redactor, guard, githubUrl, scopes(), scopes), explorer = new RepositoryExplorer(tokens, redactor, guard);
   const writeScope = 'dispatch:' + event.id;
@@ -802,7 +806,7 @@ export async function managerDecision(store: Store, context: DispatchContext, gi
           unavailable: context.unavailable.map(({ id, work, code, reason }) => ({ id, work, code, reason })),
           continue: context.continuations.map(({ id, ...task }) => task),
         },
-        github: { repository: repository.full_name, writes_made: earlierWrites(store, writeScope) },
+        github: { repository: repository.full_name, bot_login: botLogin, writes_made: earlierWrites(store, writeScope) },
       }),
     },
   ];

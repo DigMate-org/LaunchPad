@@ -88,3 +88,15 @@ test('built-in Manager prompt covers Merge Queue failures, non-bot PR check fail
     assert.ok(flat.includes(phrase), `missing #1427 contract phrase: ${phrase}`);
   }
 });
+
+test('built-in Manager prompt clarifies non-bot PR identity, github.bot_login claim checks, and list_project_tasks overlap check', () => {
+  const flat = text.replace(/\s+/g, ' ');
+  for (const phrase of [
+    '`facts.bot_pull_request === false` means it is never the bot\'s own PR regardless of author name or comment style—never start `writes: ["pull_request"]` on it',
+    'compared against `github.bot_login`, including the Issue author self-assigning',
+    'do not use other historical Issues to override the current Issue\'s claim or assignee',
+    'check `list_project_tasks` (`status: "active"`) first to avoid parallel overlapping PRs',
+  ]) {
+    assert.ok(flat.includes(phrase), `missing Manager prompt tuning phrase: ${phrase}`);
+  }
+});

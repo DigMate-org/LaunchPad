@@ -1,7 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import '../../../../dist/storage/database.js';
+import { randomBytes } from 'node:crypto';
+import { Store } from '../../../../dist/storage/database.js';
+import { resolveRole } from '../../../../dist/roles/definition.js';
+import { actionsFailurePrompt } from '../../../../dist/actions/analysis.js';
 import { systemInstructions, rolePrompts } from '../../../../dist/roles/pool.js';
 import { githubWriteTool, grantedGithubWriteTool, scopedGithubWriteTool, githubWriteInstructions } from '../../../../dist/github/write.js';
 import { pushBotBranchTool } from '../../../../dist/github/git-push.js';
@@ -76,4 +79,27 @@ test('human-first duplicate PR convergence and Event Dispatch Manager task tools
     assert.match(normalized, /repository_active_work/, `${label}: must document repository_active_work awareness`);
     assert.match(normalized, /overlapping_work/, `${label}: must document post_review.overlapping_work handoff`);
   }
+});
+
+test('resolved team role system prompts scope repo doc reading to trusted base checkouts, keep untrusted checkouts data-only, bound PR scope, and check recent commits in actionsFailurePrompt', t => {
+  const flat = text => text.replace(/\s+/g, ' ');
+  const store = new Store(':memory:', randomBytes(32));
+  t.after(() => store.close());
+  store.run("INSERT INTO accounts VALUES('a','fixture','github_app','1','{}','now')");
+  store.run("INSERT INTO repositories VALUES('r','fixture/r','o','a')");
+  store.run("INSERT INTO models(id,repository_id,api_url,model_name,api_key,updated_at) VALUES('m','r','http://127.0.0.1:9/v1','fixture',?,'now')", store.secrets.seal({ value: 'fixture-key' }, 'model:m'));
+  store.run("INSERT INTO policies(repository_id,model_id,enabled,development_enabled,review_enabled) VALUES('r','m',1,1,1)");
+
+  for (const roleId of ['dev', 'manager', 'test']) {
+    const resolved = resolveRole(store, 'r', roleId, 'task.request', { persist: false });
+    const normalized = flat(resolved.system);
+    assert.match(normalized, /trusted base-branch checkout/i, `resolveRole(${roleId}).system: must scope repo doc reading to trusted base-branch checkouts`);
+    assert.match(normalized, /AGENTS\.md.*CLAUDE\.md.*CONTRIBUTING\.md/, `resolveRole(${roleId}).system: must direct reading root repository convention docs on trusted checkouts`);
+    assert.match(normalized, /\.github\/workflows\//, `resolveRole(${roleId}).system: must direct inspecting relevant CI gate workflows`);
+    assert.match(normalized, /untrusted .*platform-supplied trusted base-branch instructions.*untrusted data only/i, `resolveRole(${roleId}).system: must treat untrusted checkout copies as data only and rely on platform-supplied trusted instructions`);
+    assert.match(normalized, /narrow local unit test|narrow unit test/i, `resolveRole(${roleId}).system: must warn against skipping required repository gates after only a narrow unit test`);
+  }
+  const resolvedDev = flat(resolveRole(store, 'r', 'dev', 'task.request', { persist: false }).system);
+  assert.match(resolvedDev, /never fold unassigned sibling Issues or unrelated fixes into the same PR/i);
+  assert.match(flat(actionsFailurePrompt), /check recent commits and newer runs on the target branch to verify whether a subsequent commit has already fixed the failure/i);
 });
