@@ -1,6 +1,6 @@
 import { EventEmitter } from 'node:events';
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { PassThrough, type Duplex } from 'node:stream';
+import { Duplex, PassThrough } from 'node:stream';
 import { fail, fields, HttpError, object, randomId, type Json } from '../core/security.js';
 import type { SyncTokenService } from '../sync/storage.js';
 import { isSyncNamespaceName } from '../sync/namespaces.js';
@@ -83,6 +83,23 @@ interface ActiveWsModelStream {
   aborted: boolean;
 }
 
+interface ActiveWsSshTunnel {
+  streamId: string;
+  nodeId: string;
+  virtualSocket: Duplex;
+  closed: boolean;
+  markRemoteEnded: () => void;
+  pushInbound: (bytes: Buffer) => void;
+  addSendWindow: (bytes: number) => void;
+}
+
+const SSH_TUNNEL_PATH_RE = /^\/v1\/ssh\/tunnel\/[a-f0-9]{48}$/;
+const SSH_TUNNEL_CHUNK_BYTES = 64 * 1024;
+const SSH_TUNNEL_WINDOW_BYTES = 512 * 1024;
+const SSH_TUNNEL_ACK_THRESHOLD = 128 * 1024;
+const SSH_TUNNEL_MAX_RECV_EXCESS = SSH_TUNNEL_WINDOW_BYTES * 2;
+const MAX_SSH_TUNNEL_HEAD_BYTES = 256 * 1024;
+
 async function readJsonPayload(req: IncomingMessage, limit: number): Promise<Json> {
   const chunks: Buffer[] = [];
   let size = 0;
@@ -142,6 +159,7 @@ export class ClusterHub extends EventEmitter {
   private readonly operations = new Map<string, PendingOp>();
   private readonly tunnels = new Map<string, PendingTunnel>();
   private readonly wsModelStreams = new Map<string, ActiveWsModelStream>();
+  private readonly wsSshTunnels = new Map<string, ActiveWsSshTunnel>();
   private staleTimer?: ReturnType<typeof setInterval>;
   private closed = false;
 
@@ -202,6 +220,12 @@ export class ClusterHub extends EventEmitter {
       ms.reqStream.destroy();
     }
     this.wsModelStreams.clear();
+
+    for (const st of [...this.wsSshTunnels.values()]) {
+      st.closed = true;
+      st.virtualSocket.destroy(new Error('center_shutdown'));
+    }
+    this.wsSshTunnels.clear();
   }
 
   isNodeConnected(nodeId: string): boolean {
@@ -267,6 +291,13 @@ export class ClusterHub extends EventEmitter {
     for (const tunnel of [...this.tunnels.values()]) {
       if (tunnel.nodeId === nodeId) {
         this._teardownTunnel(tunnel, new HttpError(503, reason));
+      }
+    }
+    for (const [id, st] of [...this.wsSshTunnels.entries()]) {
+      if (st.nodeId === nodeId) {
+        st.closed = true;
+        this.wsSshTunnels.delete(id);
+        st.virtualSocket.destroy(new HttpError(503, reason));
       }
     }
   }
@@ -547,15 +578,55 @@ export class ClusterHub extends EventEmitter {
   }
 
   /**
-   * Handles incoming RFC 6455 WebSocket upgrade on `/cluster/nodes/ws`.
+   * Handles incoming RFC 6455 WebSocket upgrade on `/cluster/nodes/ws` and HTTP Upgrade SSH tunnel relay on
+   * `/cluster/nodes/ssh-tunnel` (`Upgrade: bot-ssh-tunnel`, fallback for long-poll compute nodes).
    * Returns `true` if handled (including auth rejections), `false` for unrelated paths.
    */
   handleUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer): boolean {
-    let pathname = '/';
+    let parsedUrl: URL;
     try {
-      pathname = new URL(req.url || '/', 'http://localhost').pathname;
+      parsedUrl = new URL(req.url || '/', 'http://localhost');
     } catch {
       return false;
+    }
+    const pathname = parsedUrl.pathname;
+    if (pathname === '/cluster/nodes/ssh-tunnel') {
+      socket.on('error', () => {});
+      const refuse = (status: number, error: string) => {
+        if (socket.destroyed) return;
+        const reason = status === 401 ? 'Unauthorized' : status === 403 ? 'Forbidden' : 'Refused';
+        socket.end(`HTTP/1.1 ${status} ${reason}\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n${JSON.stringify({ ok: false, error })}`);
+      };
+      try {
+        this.clusterStore.authenticateSession(req.headers.authorization);
+      } catch (err) {
+        const status = err instanceof HttpError ? err.status : 401;
+        const code = err instanceof HttpError ? err.code : 'node_unauthorized';
+        refuse(status, code);
+        return true;
+      }
+      const targetPath = parsedUrl.searchParams.get('path') || '';
+      const sshGrant = typeof req.headers['x-bot-ssh-grant'] === 'string' ? req.headers['x-bot-ssh-grant'].trim() : '';
+      if (!SSH_TUNNEL_PATH_RE.test(targetPath) || String(req.headers.upgrade || '').toLowerCase() !== 'bot-ssh-tunnel') {
+        refuse(400, 'invalid_request');
+        return true;
+      }
+      if (!sshGrant) {
+        refuse(401, 'ssh_grant_invalid');
+        return true;
+      }
+      const forwardedHeaders: IncomingMessage['headers'] = { ...req.headers };
+      forwardedHeaders.authorization = `Bearer ${sshGrant}`;
+      delete forwardedHeaders['x-bot-ssh-grant'];
+      const proxiedReq = {
+        method: 'GET',
+        url: targetPath,
+        headers: forwardedHeaders,
+      } as unknown as IncomingMessage;
+      if (!this.modelGateway.handleUpgrade(proxiedReq, socket, head)) {
+        refuse(503, 'ssh_broker_unavailable');
+      }
+      return true;
     }
     if (pathname !== '/cluster/nodes/ws') return false;
 
@@ -620,6 +691,13 @@ export class ClusterHub extends EventEmitter {
           ms.aborted = true;
           ms.reqStream.destroy(new Error('node_disconnected'));
           this.wsModelStreams.delete(id);
+        }
+      }
+      for (const [id, st] of [...this.wsSshTunnels.entries()]) {
+        if (st.nodeId === nodeId) {
+          st.closed = true;
+          this.wsSshTunnels.delete(id);
+          st.virtualSocket.destroy(new Error('node_disconnected'));
         }
       }
     };
@@ -814,6 +892,294 @@ export class ClusterHub extends EventEmitter {
         active.reqStream.destroy(new Error('client_cancelled'));
         this.wsModelStreams.delete(streamId);
       }
+      return;
+    }
+
+    // WS-tunneled SSH Upgrade stream (`Upgrade: bot-ssh-tunnel`) from a remote node's `/run/model-gateway/gateway.sock`.
+    if (type === 'ssh.tunnel.open' && ws) {
+      this._handleWsSshTunnelOpen(nodeId, msg, ws);
+      return;
+    }
+    if (type === 'ssh.tunnel.data') {
+      const streamId = String(msg.stream_id || '');
+      const active = this.wsSshTunnels.get(streamId);
+      if (active && active.nodeId === nodeId && !active.closed) {
+        const bytes = Buffer.from(String(msg.data_b64 || ''), 'base64');
+        if (bytes.length) active.pushInbound(bytes);
+      }
+      return;
+    }
+    if (type === 'ssh.tunnel.window') {
+      const streamId = String(msg.stream_id || '');
+      const active = this.wsSshTunnels.get(streamId);
+      const bytes = Number(msg.bytes);
+      if (active && active.nodeId === nodeId && !active.closed && Number.isSafeInteger(bytes) && bytes > 0 && bytes <= SSH_TUNNEL_MAX_RECV_EXCESS) {
+        active.addSendWindow(bytes);
+      }
+      return;
+    }
+    if (type === 'ssh.tunnel.eof') {
+      const streamId = String(msg.stream_id || '');
+      const active = this.wsSshTunnels.get(streamId);
+      if (active && active.nodeId === nodeId && !active.closed) {
+        active.markRemoteEnded();
+        active.virtualSocket.push(null);
+      }
+      return;
+    }
+    if (type === 'ssh.tunnel.close') {
+      const streamId = String(msg.stream_id || '');
+      const active = this.wsSshTunnels.get(streamId);
+      if (active && active.nodeId === nodeId) {
+        active.closed = true;
+        this.wsSshTunnels.delete(streamId);
+        if (msg.had_error) {
+          active.virtualSocket.destroy(new Error('client_closed'));
+        } else {
+          active.markRemoteEnded();
+          active.virtualSocket.push(null);
+        }
+      }
+    }
+  }
+
+  private _handleWsSshTunnelOpen(nodeId: string, msg: Json, ws: WsConnection): void {
+    const streamId = typeof msg.stream_id === 'string' ? msg.stream_id.trim() : '';
+    const reqPath = typeof msg.path === 'string' ? msg.path : '';
+    if (!streamId || streamId.length > 64 || this.wsSshTunnels.has(streamId)) return;
+    if (!SSH_TUNNEL_PATH_RE.test(reqPath)) {
+      ws.sendJson({ type: 'ssh.tunnel.refused', stream_id: streamId, status: 400, error: 'invalid_request' });
+      return;
+    }
+    const headBuf = typeof msg.head_b64 === 'string' && msg.head_b64 ? Buffer.from(msg.head_b64, 'base64') : Buffer.alloc(0);
+    if (headBuf.length > MAX_SSH_TUNNEL_HEAD_BYTES) {
+      ws.sendJson({ type: 'ssh.tunnel.refused', stream_id: streamId, status: 413, error: 'invalid_request' });
+      return;
+    }
+    const headers = msg.headers && typeof msg.headers === 'object' && !Array.isArray(msg.headers)
+      ? Object.fromEntries(Object.entries(msg.headers as Record<string, unknown>).map(([k, v]) => [k.toLowerCase(), String(v)]))
+      : {};
+    headers.upgrade = 'bot-ssh-tunnel';
+    headers.connection = 'Upgrade';
+
+    let phase: 'http_head' | 'raw' | 'refused' = 'http_head';
+    let httpBuf = Buffer.alloc(0);
+    let refusedStatus = 502;
+    let refusedSent = false;
+    let remoteEnded = false;
+
+    // Credit-based per-stream flow control (both directions) + WS socket backpressure.
+    let sendWindow = SSH_TUNNEL_WINDOW_BYTES;
+    let pendingWrite: { buf: Buffer; offset: number; cb: (err?: Error | null) => void } | null = null;
+    let unsubWsDrain: (() => void) | null = null;
+    let pendingAck = 0;
+    let heldAck = 0;
+    let readableBackpressured = false;
+
+    const clearPendingWrite = (err?: Error | null) => {
+      unsubWsDrain?.();
+      unsubWsDrain = null;
+      if (pendingWrite) {
+        const pw = pendingWrite;
+        pendingWrite = null;
+        pw.cb(err ?? null);
+      }
+    };
+
+    const pumpOutbound = () => {
+      if (!pendingWrite) return;
+      if (state.closed || !ws.open) {
+        clearPendingWrite(new Error('node_disconnected'));
+        return;
+      }
+      unsubWsDrain?.();
+      unsubWsDrain = null;
+
+      while (pendingWrite.offset < pendingWrite.buf.length && sendWindow > 0) {
+        if (ws.backpressured) {
+          unsubWsDrain = ws.onDrain(() => {
+            unsubWsDrain = null;
+            pumpOutbound();
+          });
+          return;
+        }
+        const take = Math.min(pendingWrite.buf.length - pendingWrite.offset, sendWindow, SSH_TUNNEL_CHUNK_BYTES);
+        const slice = pendingWrite.buf.subarray(pendingWrite.offset, pendingWrite.offset + take);
+        pendingWrite.offset += take;
+        sendWindow -= take;
+        if (!ws.sendJson({ type: 'ssh.tunnel.data', stream_id: streamId, data_b64: slice.toString('base64') })) {
+          clearPendingWrite(new Error('node_disconnected'));
+          return;
+        }
+      }
+
+      if (pendingWrite.offset >= pendingWrite.buf.length) {
+        clearPendingWrite(null);
+        return;
+      }
+      if (sendWindow > 0 && ws.backpressured) {
+        unsubWsDrain = ws.onDrain(() => {
+          unsubWsDrain = null;
+          pumpOutbound();
+        });
+      }
+    };
+
+    const flushInboundAck = (force: boolean) => {
+      if (state.closed || !ws.open) return;
+      if (force) {
+        readableBackpressured = false;
+        const ack = heldAck + pendingAck;
+        if (ack > 0) {
+          heldAck = 0;
+          pendingAck = 0;
+          ws.sendJson({ type: 'ssh.tunnel.window', stream_id: streamId, bytes: ack });
+        }
+        return;
+      }
+      if (!readableBackpressured && pendingAck >= SSH_TUNNEL_ACK_THRESHOLD) {
+        const ack = pendingAck;
+        pendingAck = 0;
+        ws.sendJson({ type: 'ssh.tunnel.window', stream_id: streamId, bytes: ack });
+      }
+    };
+
+    const emitRefusal = () => {
+      if (refusedSent) return;
+      refusedSent = true;
+      const sep = httpBuf.indexOf('\r\n\r\n');
+      const body = sep >= 0 ? httpBuf.subarray(sep + 4).toString('utf8') : '';
+      let error = 'ssh_broker_unavailable';
+      try {
+        const parsed = JSON.parse(body);
+        if (typeof parsed?.error === 'string' && /^[a-z0-9_]{1,64}$/.test(parsed.error)) error = parsed.error;
+      } catch {}
+      if (ws.open) {
+        ws.sendJson({ type: 'ssh.tunnel.refused', stream_id: streamId, status: refusedStatus, error });
+      }
+    };
+
+    const hub = this;
+    const virtualSocket = new Duplex({
+      allowHalfOpen: true,
+      readableHighWaterMark: SSH_TUNNEL_ACK_THRESHOLD,
+      writableHighWaterMark: SSH_TUNNEL_ACK_THRESHOLD,
+      read() {
+        flushInboundAck(true);
+      },
+      write(chunk: Buffer | string, _enc, cb) {
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), 'utf8');
+        if (state.closed) { cb(new Error('tunnel_closed')); return; }
+        if (phase === 'raw') {
+          if (!buf.length) { cb(); return; }
+          pendingWrite = { buf, offset: 0, cb };
+          pumpOutbound();
+          return;
+        }
+        if (phase === 'refused') {
+          if (httpBuf.length < 16_384) httpBuf = Buffer.concat([httpBuf, buf]);
+          cb();
+          return;
+        }
+        httpBuf = Buffer.concat([httpBuf, buf]);
+        const sep = httpBuf.indexOf('\r\n\r\n');
+        if (sep < 0) {
+          if (httpBuf.length > 16_384) { cb(new Error('invalid_upgrade_response')); return; }
+          cb();
+          return;
+        }
+        const firstLineEnd = httpBuf.indexOf('\r\n');
+        const statusLine = httpBuf.subarray(0, firstLineEnd >= 0 ? firstLineEnd : sep).toString('latin1');
+        const statusMatch = /^HTTP\/1\.[01]\s+(\d{3})\b/.exec(statusLine);
+        const status = statusMatch ? Number(statusMatch[1]) : 502;
+        if (status === 101) {
+          phase = 'raw';
+          if (!ws.open || !ws.sendJson({ type: 'ssh.tunnel.opened', stream_id: streamId })) {
+            cb(new Error('node_disconnected'));
+            return;
+          }
+          const rest = httpBuf.subarray(sep + 4);
+          httpBuf = Buffer.alloc(0);
+          if (rest.length) {
+            pendingWrite = { buf: rest, offset: 0, cb };
+            pumpOutbound();
+            return;
+          }
+          cb();
+          return;
+        }
+        phase = 'refused';
+        refusedStatus = status;
+        cb();
+      },
+      final(cb) {
+        if (phase === 'refused') {
+          state.closed = true;
+          hub.wsSshTunnels.delete(streamId);
+          emitRefusal();
+          cb();
+          return;
+        }
+        if (phase === 'raw' && !state.closed && ws.open) {
+          ws.sendJson({ type: 'ssh.tunnel.eof', stream_id: streamId });
+        }
+        cb();
+      },
+      destroy(err, cb) {
+        const wasClosed = state.closed;
+        state.closed = true;
+        hub.wsSshTunnels.delete(streamId);
+        clearPendingWrite(err ?? new Error('tunnel_closed'));
+        if (!wasClosed && ws.open) {
+          if (phase === 'refused') {
+            emitRefusal();
+          } else if (phase === 'http_head') {
+            ws.sendJson({ type: 'ssh.tunnel.refused', stream_id: streamId, status: 502, error: 'ssh_broker_unavailable' });
+          } else {
+            const abrupt = Boolean(err) || !remoteEnded || !virtualSocket.writableFinished;
+            ws.sendJson({ type: 'ssh.tunnel.close', stream_id: streamId, had_error: abrupt });
+          }
+        }
+        cb(err);
+      },
+    });
+    const state: ActiveWsSshTunnel = {
+      streamId,
+      nodeId,
+      virtualSocket,
+      closed: false,
+      markRemoteEnded: () => { remoteEnded = true; },
+      pushInbound: (bytes: Buffer) => {
+        if (state.closed) return;
+        if (heldAck + bytes.length > SSH_TUNNEL_MAX_RECV_EXCESS) {
+          virtualSocket.destroy(new Error('ssh_tunnel_window_exceeded'));
+          return;
+        }
+        const ok = virtualSocket.push(bytes);
+        if (ok && !readableBackpressured) {
+          pendingAck += bytes.length;
+          flushInboundAck(false);
+        } else {
+          readableBackpressured = true;
+          heldAck += bytes.length;
+        }
+      },
+      addSendWindow: (bytes: number) => {
+        if (state.closed) return;
+        sendWindow = Math.min(SSH_TUNNEL_WINDOW_BYTES * 2, sendWindow + bytes);
+        pumpOutbound();
+      },
+    };
+    this.wsSshTunnels.set(streamId, state);
+
+    const virtualReq = {
+      method: 'GET',
+      url: reqPath,
+      headers,
+    } as unknown as IncomingMessage;
+
+    if (!this.modelGateway.handleUpgrade(virtualReq, virtualSocket, headBuf)) {
+      virtualSocket.destroy();
     }
   }
 

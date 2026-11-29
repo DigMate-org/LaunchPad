@@ -4,10 +4,12 @@ import http from 'node:http';
 import net from 'node:net';
 import { once } from 'node:events';
 import { createHash, randomBytes } from 'node:crypto';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import ssh2 from 'ssh2';
 import { fixtureStore } from '../../../fixtures/database-fixture.mjs';
 import { FakeDocker } from '../../../fixtures/fake-docker.mjs';
 import { fixtureClient, account, repository, setup } from '../../../fixtures/helpers.mjs';
@@ -19,6 +21,9 @@ import { claimQueuedTask } from '../../../../dist/tasks/priority.js';
 import { SyncTokenService } from '../../../../dist/sync/storage.js';
 import { ClusterManager } from '../../../../dist/cluster/manager.js';
 import { defaultModelGateway } from '../../../../dist/harness/model-gateway.js';
+import { sshAccess, sshPublicKey } from '../../../../dist/projects/ssh-access.js';
+import { SshAgentBroker } from '../../../../runner/ssh-agent.mjs';
+import { publicKeyLine, renderSshConfig } from '../../../../runner/ssh-config.mjs';
 import { Redactor } from '../../../../dist/agent/common.js';
 import { allocateLease, issueRunToken, verifyRunToken } from '../../../../dist/roles/role-run.js';
 import { beginRun } from '../../../../dist/tasks/trace.js';
@@ -554,6 +559,398 @@ test('assistant single-writer cross-node handoff (stop-old-before-start-new), UD
   assert.equal(gwHttp.status, 200);
   assert.match(gwHttp.body, /"delta":"hello"/);
   assert.equal(seenUpstreamAuth, `Bearer ${upstreamSecret}`);
+
+  // 3b. End-to-end SSH (/v1/ssh/{check,sign,tunnel} with Upgrade: bot-ssh-tunnel) through BOTH remote compute nodes:
+  //     node-a relays over authenticated WS (`ssh.tunnel.*`), node-b relays over HTTP Upgrade (`/cluster/nodes/ssh-tunnel`).
+  const genEd25519 = () => {
+    for (;;) {
+      const pair = ssh2.utils.generateKeyPairSync('ed25519');
+      if (!(ssh2.utils.parseKey(pair.private) instanceof Error) && !(ssh2.utils.parseKey(pair.public) instanceof Error)) return pair;
+    }
+  };
+  const sshHostPair = genEd25519();
+  const sshUserPair = genEd25519();
+  const sshUserKey = ssh2.utils.parseKey(sshUserPair.private);
+  const sshHostFp = 'SHA256:' + createHash('sha256').update(ssh2.utils.parseKey(sshHostPair.private).getPublicSSH()).digest('base64').replace(/=+$/, '');
+  const sshClients = new Set();
+  const sshSrv = new ssh2.Server({ hostKeys: [sshHostPair.private] }, client => {
+    sshClients.add(client);
+    client.on('close', () => sshClients.delete(client));
+    client.on('error', () => {});
+    client.on('authentication', ctx => {
+      if (ctx.username === 'deploy' && ctx.method === 'publickey' && ctx.key.data.equals(sshUserKey.getPublicSSH())
+        && (!ctx.signature || sshUserKey.verify(ctx.blob, ctx.signature, ctx.hashAlgo) === true)) {
+        return ctx.accept();
+      }
+      ctx.reject(['publickey']);
+    });
+    client.on('ready', () => {
+      client.on('session', accept => {
+        const session = accept();
+        session.on('exec', (acceptExec, _reject, info) => {
+          const stream = acceptExec();
+          stream.write(`remote-node-ran:${info.command}\n`);
+          stream.exit(0);
+          stream.end();
+        });
+      });
+    });
+  });
+  sshSrv.listen(0, '127.0.0.1');
+  await once(sshSrv, 'listening');
+  t.after(() => new Promise(r => { for (const c of sshClients) try { c.end(); } catch {} sshSrv.close(r); }));
+  const sshTargetPort = sshSrv.address().port;
+
+  const sshTargetId = 'a'.repeat(48);
+  const deniedTargetId = 'b'.repeat(48);
+  h.store.run(`INSERT INTO ssh_targets(id,owner_project,alias,host,port,username,host_key_sha256,auth,sealed,route,jump_id,allowed_roles,allow_untrusted_pr,public_key,verified,verified_at)
+    VALUES(?,'101','remote-box','127.0.0.1',?,'deploy',?,'key',?,'tunnel',NULL,'[]',0,?,1,'2026-11-29T00:00:00Z')`,
+    sshTargetId, sshTargetPort, sshHostFp, h.store.secrets.seal({ private_key: sshUserPair.private }, 'ssh-target:' + sshTargetId), sshPublicKey(sshUserPair.private));
+  const halfCloseSrv = net.createServer({ allowHalfOpen: true }, sock => {
+    const parts = [];
+    sock.on('data', d => parts.push(d));
+    sock.on('end', () => {
+      setTimeout(() => { sock.end(Buffer.concat([Buffer.from('half:'), ...parts])); }, 40);
+    });
+  });
+  halfCloseSrv.listen(0, '127.0.0.1');
+  await once(halfCloseSrv, 'listening');
+  t.after(() => new Promise(r => halfCloseSrv.close(r)));
+  const halfTargetId = 'c'.repeat(48);
+  const halfPair = genEd25519();
+  h.store.run(`INSERT INTO ssh_targets(id,owner_project,alias,host,port,username,host_key_sha256,auth,sealed,route,jump_id,allowed_roles,allow_untrusted_pr,public_key,verified,verified_at)
+    VALUES(?,'101','half-box','127.0.0.1',?,'deploy',?,'key',?,'tunnel',NULL,'[]',0,?,1,'2026-11-29T00:00:00Z')`,
+    halfTargetId, halfCloseSrv.address().port, sshHostFp, h.store.secrets.seal({ private_key: halfPair.private }, 'ssh-target:' + halfTargetId), sshPublicKey(halfPair.private));
+
+  const sshGrant = sshAccess.issue({ store: h.store, repository: '101', task: taskId, role: 'developer', trusted: true, live: () => true });
+  assert.ok(sshGrant);
+  t.after(() => sshGrant.close());
+
+  const upgradeViaUds = (socketPath, targetId, token) => new Promise((resolveUp, rejectUp) => {
+    const req = http.request({
+      socketPath,
+      path: `/v1/ssh/tunnel/${targetId}`,
+      method: 'GET',
+      headers: {
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        Connection: 'Upgrade',
+        Upgrade: 'bot-ssh-tunnel',
+      },
+    });
+    req.on('upgrade', (res, sock, head) => resolveUp({ status: res.statusCode, socket: sock, head }));
+    req.on('response', res => {
+      let body = '';
+      res.on('data', d => { body += d; });
+      res.on('end', () => resolveUp({ status: res.statusCode, body: JSON.parse(body || '{}') }));
+    });
+    req.on('error', rejectUp);
+    req.end();
+  });
+
+  // Real OpenSSH over BOTH remote nodes (WS on node-a, HTTP Upgrade fallback on node-b) hides real IP/port!
+  const runnerCode = fileURLToPath(new URL('../../../../runner', import.meta.url));
+  for (const [label, gwSocketPath] of [['ws-node-a', join(nodeA.gwDir, 'gateway.sock')], ['http-node-b', join(nodeB.gwDir, 'gateway.sock')]]) {
+    let sshDir = mkdtempSync(join(tmpdir(), `rssh-${label}-`));
+    if (Buffer.byteLength(join(sshDir, 'a.sock')) >= 100) { rmSync(sshDir, { recursive: true, force: true }); sshDir = mkdtempSync(join('/tmp', `rssh-${label}-`)); }
+    t.after(() => rmSync(sshDir, { recursive: true, force: true }));
+    const agentSock = join(sshDir, 'a.sock');
+    const keyDir = join(sshDir, 'keys');
+    mkdirSync(keyDir);
+    for (const row of sshGrant.payload.targets) writeFileSync(join(keyDir, `${row.id}.pub`), publicKeyLine(row));
+    const cfgPath = join(sshDir, 'ssh_config');
+    writeFileSync(cfgPath, renderSshConfig(sshGrant.payload.targets, { node: process.execPath, code: runnerCode, socket: agentSock, keys: keyDir }));
+    const broker = await new SshAgentBroker({ socketPath: agentSock, upstream: { socketPath: gwSocketPath } }).start();
+    try {
+      const child = spawn('/bin/sh', ['-c', `ssh -v -F "${cfgPath}" remote-box hello-${label}`], {
+        env: { PATH: process.env.PATH, HOME: sshDir, LANG: 'C.UTF-8', ...broker.environment() },
+        detached: true,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      assert.ok(broker.register(child.pid, sshGrant.payload, 'command'));
+      let out = '', err = '';
+      child.stdout.on('data', d => { out += d; });
+      child.stderr.on('data', d => { err += d; });
+      const code = await new Promise(r => child.on('close', r));
+      broker.release(child.pid);
+      assert.equal(code, 0, `${label} ssh failed: ${err}`);
+      assert.equal(out, `remote-node-ran:hello-${label}\n`);
+      assert.match(err, /remote-box\.ssh\.bot\.invalid/);
+      assert.ok(!err.includes('127.0.0.1'), `${label} ssh -v leaked real IP`);
+      assert.ok(!err.includes(String(sshTargetPort)), `${label} ssh -v leaked real port`);
+    } finally {
+      await broker.close();
+    }
+
+    // Half-close round-trip through remote node proxy preserves trailing bytes after client EOF.
+    const half = await upgradeViaUds(gwSocketPath, halfTargetId, sshGrant.payload.grant);
+    assert.equal(half.status, 101, `${label} half-close upgrade failed`);
+    const halfReply = await new Promise((resolveHalf, rejectHalf) => {
+      const bufs = half.head?.length ? [half.head] : [];
+      half.socket.on('data', d => bufs.push(d));
+      half.socket.on('end', () => resolveHalf(Buffer.concat(bufs).toString('utf8')));
+      half.socket.on('error', rejectHalf);
+      half.socket.write(`payload-${label}`);
+      half.socket.end();
+    });
+    assert.equal(halfReply, `half:payload-${label}`);
+
+    // Refusal error codes propagate accurately across both remote node transports.
+    const denied = await upgradeViaUds(gwSocketPath, deniedTargetId, sshGrant.payload.grant);
+    assert.equal(denied.status, 403);
+    assert.equal(denied.body.error, 'ssh_target_denied');
+    const unauth = await upgradeViaUds(gwSocketPath, sshTargetId, 'rsg_' + 'x'.repeat(43));
+    assert.equal(unauth.status, 401);
+    assert.equal(unauth.body.error, 'ssh_grant_invalid');
+  }
+
+  // 3c. Deterministic large-payload slow-reader backpressure test in BOTH directions through BOTH WS (node-a,
+  //     explicit 512 KiB per-stream credit window) and HTTP Upgrade fallback (node-b, .pipe() + OS socket backpressure).
+  const bulkChunk = Buffer.alloc(64 * 1024);
+  for (let i = 0; i < bulkChunk.length; i++) bulkChunk[i] = (i * 31 + 17) & 0xff;
+  const maxBackpressureBytes = 64 * 1024 * 1024;
+  const postResumeExtraBytes = 2 * 1024 * 1024;
+  const hashRepeatedChunks = totalBytes => {
+    const hash = createHash('sha256');
+    for (let left = totalBytes; left > 0; left -= bulkChunk.length) {
+      hash.update(bulkChunk.subarray(0, Math.min(left, bulkChunk.length)));
+    }
+    return hash.digest('hex');
+  };
+
+  let downState = null;
+  let bulkUploadHoldUntil = null;
+  const bulkDownloadSrv = net.createServer({ allowHalfOpen: true }, sock => {
+    const st = downState;
+    sock.once('data', () => {
+      // Start streaming only after the client has paused its socket and sent the 1-byte trigger.
+      let extraRemaining = postResumeExtraBytes;
+      let waitingDrain = false;
+      const writeMore = () => {
+        waitingDrain = false;
+        if (st.phase === 'fill') {
+          while (st.sent < maxBackpressureBytes) {
+            st.sent += bulkChunk.length;
+            if (!sock.write(bulkChunk)) {
+              st.backpressured = true;
+              waitingDrain = true;
+              sock.once('drain', writeMore);
+              return;
+            }
+          }
+          sock.end();
+          return;
+        }
+        while (extraRemaining > 0) {
+          const piece = bulkChunk.subarray(0, Math.min(extraRemaining, bulkChunk.length));
+          extraRemaining -= piece.length;
+          st.sent += piece.length;
+          if (!sock.write(piece)) {
+            waitingDrain = true;
+            sock.once('drain', writeMore);
+            return;
+          }
+        }
+        sock.end();
+      };
+      st.kick = () => { if (!waitingDrain) writeMore(); };
+      writeMore();
+    });
+  });
+  bulkDownloadSrv.listen(0, '127.0.0.1');
+  await once(bulkDownloadSrv, 'listening');
+  t.after(() => new Promise(r => bulkDownloadSrv.close(r)));
+
+  const bulkUploadSrv = net.createServer({ allowHalfOpen: true }, sock => {
+    sock.pause();
+    const hash = createHash('sha256');
+    let received = 0;
+    sock.on('data', d => { hash.update(d); received += d.length; });
+    sock.on('end', () => { sock.end(JSON.stringify({ bytes: received, sha256: hash.digest('hex') })); });
+    const resumeNow = () => sock.resume();
+    if (bulkUploadHoldUntil) bulkUploadHoldUntil.then(resumeNow);
+    else setTimeout(resumeNow, 150);
+  });
+  bulkUploadSrv.listen(0, '127.0.0.1');
+  await once(bulkUploadSrv, 'listening');
+  t.after(() => new Promise(r => bulkUploadSrv.close(r)));
+
+  const waitUntilSettled = async (readVal, isBackpressured) => {
+    const deadline = Date.now() + 5000;
+    let last = -1;
+    let stableSince = 0;
+    while (Date.now() < deadline) {
+      await new Promise(r => setTimeout(r, 40));
+      const cur = readVal();
+      if (isBackpressured() && cur > 0 && cur === last) {
+        if (Date.now() - stableSince >= 160) return cur;
+      } else {
+        last = cur;
+        stableSince = Date.now();
+      }
+    }
+    return readVal();
+  };
+
+  const bulkDownId = 'e'.repeat(48);
+  const bulkUpId = 'f'.repeat(48);
+  const bulkDownPair = genEd25519();
+  const bulkUpPair = genEd25519();
+  h.store.run(`INSERT INTO ssh_targets(id,owner_project,alias,host,port,username,host_key_sha256,auth,sealed,route,jump_id,allowed_roles,allow_untrusted_pr,public_key,verified,verified_at)
+    VALUES(?,'101','bulk-down','127.0.0.1',?,'deploy',?,'key',?,'tunnel',NULL,'[]',0,?,1,'2026-11-29T00:00:00Z')`,
+    bulkDownId, bulkDownloadSrv.address().port, sshHostFp, h.store.secrets.seal({ private_key: bulkDownPair.private }, 'ssh-target:' + bulkDownId), sshPublicKey(bulkDownPair.private));
+  h.store.run(`INSERT INTO ssh_targets(id,owner_project,alias,host,port,username,host_key_sha256,auth,sealed,route,jump_id,allowed_roles,allow_untrusted_pr,public_key,verified,verified_at)
+    VALUES(?,'101','bulk-up','127.0.0.1',?,'deploy',?,'key',?,'tunnel',NULL,'[]',0,?,1,'2026-11-29T00:00:00Z')`,
+    bulkUpId, bulkUploadSrv.address().port, sshHostFp, h.store.secrets.seal({ private_key: bulkUpPair.private }, 'ssh-target:' + bulkUpId), sshPublicKey(bulkUpPair.private));
+
+  const bulkGrant = sshAccess.issue({ store: h.store, repository: '101', task: taskId, role: 'developer', trusted: true, live: () => true });
+  t.after(() => bulkGrant.close());
+
+  for (const [label, gwSocketPath] of [['ws-node-a', join(nodeA.gwDir, 'gateway.sock')], ['http-node-b', join(nodeB.gwDir, 'gateway.sock')]]) {
+    // Download direction (target -> container) with paused & slow container reader:
+    downState = { sent: 0, backpressured: false, phase: 'fill', kick: null };
+    const down = await upgradeViaUds(gwSocketPath, bulkDownId, bulkGrant.payload.grant);
+    assert.equal(down.status, 101, `${label} bulk download upgrade failed`);
+    down.socket.pause();
+    down.socket.write('G');
+    const frozenDownSent = await waitUntilSettled(() => downState.sent, () => downState.backpressured);
+    assert.equal(downState.backpressured, true, `${label} slow container reader must exert backpressure on target writer`);
+    assert.ok(frozenDownSent < maxBackpressureBytes, `${label} target writer must pause below ${maxBackpressureBytes} bytes (sent ${frozenDownSent})`);
+    await new Promise(r => setTimeout(r, 150));
+    assert.equal(downState.sent, frozenDownSent, `${label} target writer must stay frozen while container reader stays paused`);
+    if (label === 'ws-node-a') {
+      const wsEntries = [...nodeA.agent.modelProxy._wsTunnels.values()];
+      assert.equal(wsEntries.length, 1);
+      assert.ok(wsEntries[0].heldAck <= 1024 * 1024, `ws-node-a inbound heldAck must stay bounded (${wsEntries[0].heldAck})`);
+    }
+
+    downState.phase = 'extra';
+    const downResult = await new Promise((resolveDown, rejectDown) => {
+      const hash = createHash('sha256');
+      let got = 0;
+      if (down.head?.length) { hash.update(down.head); got += down.head.length; }
+      down.socket.on('data', d => {
+        hash.update(d);
+        got += d.length;
+        if (got % (1024 * 1024) < d.length) {
+          down.socket.pause();
+          setTimeout(() => down.socket.resume(), 10);
+        }
+      });
+      down.socket.on('end', () => resolveDown({ bytes: got, sha256: hash.digest('hex') }));
+      down.socket.on('error', rejectDown);
+      down.socket.resume();
+      downState.kick?.();
+    });
+    assert.equal(downResult.bytes, downState.sent, `${label} download byte count mismatch`);
+    assert.equal(downResult.bytes, frozenDownSent + postResumeExtraBytes, `${label} download did not deliver post-resume payload`);
+    assert.equal(downResult.sha256, hashRepeatedChunks(downResult.bytes), `${label} download sha256 mismatch`);
+
+    // Upload direction (container -> target) with paused & slow target reader:
+    let releaseUploadReader;
+    bulkUploadHoldUntil = new Promise(resolveHold => { releaseUploadReader = resolveHold; });
+    const up = await upgradeViaUds(gwSocketPath, bulkUpId, bulkGrant.payload.grant);
+    assert.equal(up.status, 101, `${label} bulk upload upgrade failed`);
+
+    let uploadWriterBlocked = false;
+    let uploadSent = 0;
+    let uploadPhase = 'fill';
+    let uploadWaitingDrain = false;
+    let extraRemaining = postResumeExtraBytes;
+    let kickUpload = null;
+    const uploadWriteDone = new Promise((resolveWrite, rejectWrite) => {
+      up.socket.on('error', rejectWrite);
+      const pump = () => {
+        uploadWaitingDrain = false;
+        if (uploadPhase === 'fill') {
+          while (uploadSent < maxBackpressureBytes) {
+            uploadSent += bulkChunk.length;
+            if (!up.socket.write(bulkChunk)) {
+              uploadWriterBlocked = true;
+              uploadWaitingDrain = true;
+              up.socket.once('drain', pump);
+              return;
+            }
+          }
+          up.socket.end();
+          resolveWrite();
+          return;
+        }
+        while (extraRemaining > 0) {
+          const piece = bulkChunk.subarray(0, Math.min(extraRemaining, bulkChunk.length));
+          extraRemaining -= piece.length;
+          uploadSent += piece.length;
+          if (!up.socket.write(piece)) {
+            uploadWaitingDrain = true;
+            up.socket.once('drain', pump);
+            return;
+          }
+        }
+        up.socket.end();
+        resolveWrite();
+      };
+      kickUpload = () => { if (!uploadWaitingDrain) pump(); };
+      pump();
+    });
+    const frozenUploadSent = await waitUntilSettled(() => uploadSent, () => uploadWriterBlocked);
+    assert.equal(uploadWriterBlocked, true, `${label} slow target reader must exert backpressure on container writer`);
+    assert.ok(frozenUploadSent < maxBackpressureBytes, `${label} container writer must pause below ${maxBackpressureBytes} bytes (sent ${frozenUploadSent})`);
+    await new Promise(r => setTimeout(r, 150));
+    assert.equal(uploadSent, frozenUploadSent, `${label} container writer must stay frozen while target reader stays paused`);
+    if (label === 'ws-node-a') {
+      const wsEntries = [...nodeA.agent.modelProxy._wsTunnels.values()];
+      assert.equal(wsEntries.length, 1);
+      assert.ok(wsEntries[0].pendingBytes <= 512 * 1024, `ws-node-a outbound pendingBytes must stay bounded (${wsEntries[0].pendingBytes})`);
+    }
+    uploadPhase = 'extra';
+    releaseUploadReader();
+    kickUpload?.();
+    await uploadWriteDone;
+
+    const upReply = await new Promise((resolveUpReply, rejectUpReply) => {
+      let text = up.head?.length ? up.head.toString('utf8') : '';
+      up.socket.on('data', d => { text += d.toString('utf8'); });
+      up.socket.on('end', () => resolveUpReply(JSON.parse(text)));
+      up.socket.on('error', rejectUpReply);
+    });
+    assert.equal(upReply.bytes, uploadSent, `${label} upload byte count mismatch`);
+    assert.equal(upReply.bytes, frozenUploadSent + postResumeExtraBytes, `${label} upload did not deliver post-resume payload`);
+    assert.equal(upReply.sha256, hashRepeatedChunks(upReply.bytes), `${label} upload sha256 mismatch`);
+  }
+  downState = null;
+  bulkUploadHoldUntil = null;
+  bulkGrant.close();
+
+  // Grant revocation immediately cuts an open WS-relayed SSH tunnel on node-a, and node WS disconnect cleans up both sides.
+  const holdSockets = new Set();
+  const holdSrv = net.createServer(s => {
+    holdSockets.add(s);
+    s.on('close', () => holdSockets.delete(s));
+  });
+  holdSrv.listen(0, '127.0.0.1');
+  await once(holdSrv, 'listening');
+  t.after(() => new Promise(r => { for (const s of holdSockets) s.destroy(); holdSrv.close(r); }));
+  const holdTargetId = 'd'.repeat(48);
+  const holdPair = genEd25519();
+  h.store.run(`INSERT INTO ssh_targets(id,owner_project,alias,host,port,username,host_key_sha256,auth,sealed,route,jump_id,allowed_roles,allow_untrusted_pr,public_key,verified,verified_at)
+    VALUES(?,'101','hold-box','127.0.0.1',?,'deploy',?,'key',?,'tunnel',NULL,'[]',0,?,1,'2026-11-29T00:00:00Z')`,
+    holdTargetId, holdSrv.address().port, sshHostFp, h.store.secrets.seal({ private_key: holdPair.private }, 'ssh-target:' + holdTargetId), sshPublicKey(holdPair.private));
+  const revocableGrant = sshAccess.issue({ store: h.store, repository: '101', task: taskId, role: 'developer', trusted: true, live: () => true });
+  const held = await upgradeViaUds(join(nodeA.gwDir, 'gateway.sock'), holdTargetId, revocableGrant.payload.grant);
+  assert.equal(held.status, 101);
+  const heldClosed = new Promise(resolveClose => held.socket.once('close', () => resolveClose(true)));
+  revocableGrant.close();
+  assert.equal(await Promise.race([heldClosed, new Promise(r => setTimeout(() => r(false), 3000))]), true, 'grant revocation must cut WS-relayed tunnel');
+
+  const dropGrant = sshAccess.issue({ store: h.store, repository: '101', task: taskId, role: 'developer', trusted: true, live: () => true });
+  t.after(() => dropGrant.close());
+  const dropConn = await upgradeViaUds(join(nodeA.gwDir, 'gateway.sock'), holdTargetId, dropGrant.payload.grant);
+  assert.equal(dropConn.status, 101);
+  const dropClosed = new Promise(resolveClose => dropConn.socket.once('close', () => resolveClose(true)));
+  nodeA.agent.disconnectTransport();
+  assert.equal(await Promise.race([dropClosed, new Promise(r => setTimeout(() => r(false), 3000))]), true, 'WS disconnect must tear down active remote SSH tunnel');
+  await nodeA.agent.waitUntilConnected(10_000);
+  dropGrant.close();
+  sshGrant.close();
 
   // 4. Default-deny TCP tunnel primitive: refused by default, allowed ONLY when explicitly opted-in
   const echoServer = net.createServer(sock => sock.pipe(sock));

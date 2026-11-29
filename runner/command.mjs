@@ -17,9 +17,9 @@ const projectEnvironment = Object.fromEntries(String(process.env.BOT_PROJECT_ENV
   .filter(key => process.env[key] !== undefined).map(key => [key, process.env[key]]));
 // An assistant's HOME is persistent and has a size limit: package caches go to /tmp, which ends with the computer.
 const caches = assistant ? { XDG_CACHE_HOME:'/tmp/.cache', PIP_CACHE_DIR:'/tmp/.cache/pip', UV_CACHE_DIR:'/tmp/.cache/uv', npm_config_cache:'/tmp/.npm' } : {};
-// An agent process the daemon started with an SSH grant (#1379) passes the agent socket and, for password targets, the
-// askpass helper on to the commands it runs. BOT_SSH_BROKER marks them, so a host's own SSH_AUTH_SOCK never leaks in.
-const sshKeys = ['BOT_SSH_BROKER', 'SSH_AUTH_SOCK', 'SSH_ASKPASS', 'SSH_ASKPASS_REQUIRE'];
+// An agent process the daemon started with an SSH grant (#1379, #1434) passes the agent socket on to the commands it
+// runs. BOT_SSH_BROKER marks it, so a host's own SSH_AUTH_SOCK never leaks in.
+const sshKeys = ['BOT_SSH_BROKER', 'SSH_AUTH_SOCK'];
 const inheritedSsh = process.env.BOT_SSH_BROKER === '1'
   ? Object.fromEntries(sshKeys.filter(key => process.env[key] !== undefined).map(key => [key, process.env[key]])) : {};
 export const environment = { LANG:'C.UTF-8', ...projectEnvironment, ...localEnvironment, ...caches, ...inheritedSsh,

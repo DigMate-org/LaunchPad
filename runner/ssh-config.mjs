@@ -1,6 +1,6 @@
-// SSH context of a project computer (#1379), shared by the manager, which writes the computer's ssh_config, and the
-// runner daemon, which answers the agent socket. Neither holds a private key or a password: the control plane signs and
-// releases passwords per call, after checking the run, its role and the target again.
+// SSH context of a project computer (#1379, #1434), shared by the manager, which writes the computer's ssh_config,
+// and the runner daemon, which answers the agent socket. Neither holds a private key, real target host/port or jump
+// topology: the control plane opens every tunnel (direct or via jump host) and signs per verified SIGN_REQUEST.
 
 // Fixed paths inside a computer. /run/bot-runner is the computer's runner directory (manager/projects.mjs): the manager
 // owns it and closes it for writing once the daemon has bound its sockets, so a task cannot replace a socket or the config.
@@ -23,7 +23,6 @@ export const SSH_TARGET_LIMIT = 256;
 
 const id = /^[a-f0-9]{48}$/;
 const alias = /^[a-z0-9][a-z0-9.-]{0,119}$/;
-const host = /^(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)*[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$|^[0-9A-Fa-f:.]{2,45}$/;
 const user = /^[A-Za-z0-9_][A-Za-z0-9_.@\\-]{0,127}$/;
 const pin = /^SHA256:[A-Za-z0-9+/]{43}$/;
 const blob = /^[A-Za-z0-9+/]{16,16384}={0,2}$/;
@@ -32,31 +31,46 @@ const fail = () => { throw Object.assign(new Error('invalid_ssh_grant'), { code:
 
 function target(value) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) fail();
-  const keys = ['id', 'alias', 'host', 'port', 'username', 'auth', 'route', 'jump_id', 'host_key_sha256', 'public_key'];
+  const keys = ['id', 'alias', 'username', 'host_key_sha256', 'public_key'];
   if (Object.keys(value).some(key => !keys.includes(key))) fail();
-  if (!id.test(value.id) || !alias.test(value.alias) || typeof value.host !== 'string' || !host.test(value.host)) fail();
-  if (!Number.isSafeInteger(value.port) || value.port < 1 || value.port > 65535 || !user.test(value.username ?? '')) fail();
-  if (!['key', 'password'].includes(value.auth) || !['direct', 'proxy_jump', 'tunnel'].includes(value.route) || !pin.test(value.host_key_sha256 ?? '')) fail();
-  if ((value.route === 'proxy_jump') !== id.test(value.jump_id ?? '') || value.route !== 'proxy_jump' && value.jump_id !== null) fail();
-  if (value.auth === 'key' ? !blob.test(value.public_key ?? '') : value.public_key !== null) fail();
-  return { id: value.id, alias: value.alias, host: value.host, port: value.port, username: value.username, auth: value.auth,
-    route: value.route, jump_id: value.jump_id, host_key_sha256: value.host_key_sha256, public_key: value.public_key };
+  if (!id.test(value.id ?? '') || !alias.test(value.alias ?? '') || value.alias.includes('..') || value.alias.endsWith('.')) fail();
+  if (!user.test(value.username ?? '') || !pin.test(value.host_key_sha256 ?? '') || !blob.test(value.public_key ?? '')) fail();
+  return {
+    id: value.id,
+    alias: value.alias,
+    username: value.username,
+    host_key_sha256: value.host_key_sha256,
+    public_key: value.public_key,
+  };
+}
+
+function tunnelLimits(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) fail();
+  const keys = ['perGrant', 'perComputer', 'idleMs', 'lifetimeMs'];
+  if (Object.keys(value).some(key => !keys.includes(key)) || Object.keys(value).length !== keys.length) fail();
+  const { perGrant, perComputer, idleMs, lifetimeMs } = value;
+  if (!Number.isSafeInteger(perGrant) || perGrant < 1 || perGrant > 512) fail();
+  if (!Number.isSafeInteger(perComputer) || perComputer < perGrant || perComputer > 1024) fail();
+  if (!Number.isSafeInteger(idleMs) || idleMs < 0 || idleMs > 24 * 3600_000) fail();
+  if (!Number.isSafeInteger(lifetimeMs) || lifetimeMs < 0 || lifetimeMs > 7 * 24 * 3600_000) fail();
+  return { perGrant, perComputer, idleMs, lifetimeMs };
 }
 
 /**
- * The SSH context the control plane attaches to a call that starts processes: a one-time grant secret, every alias the
- * project registered (so a refused alias fails with ssh_target_denied instead of an unknown host) and the ids this run
- * may use. Throws invalid_ssh_grant for anything else.
+ * The SSH context the control plane attaches to a call that starts processes: a one-time grant secret, every verified
+ * key-only alias the project registered (so a refused alias fails with ssh_target_denied instead of an unknown host)
+ * and the ids this run may use. Carries no real host, port, jump address or private key. Throws invalid_ssh_grant for
+ * anything else.
  */
 export function validSshGrant(value) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) fail();
-  if (Object.keys(value).some(key => !['grant', 'targets', 'allowed', 'password'].includes(key))) fail();
+  if (Object.keys(value).some(key => !['grant', 'targets', 'allowed', 'limits'].includes(key))) fail();
   if (!grantSecret.test(value.grant ?? '') || !Array.isArray(value.targets) || !value.targets.length || value.targets.length > SSH_TARGET_LIMIT) fail();
   const targets = value.targets.map(target), byId = new Map(targets.map(row => [row.id, row]));
   if (byId.size !== targets.length || new Set(targets.map(row => row.alias)).size !== targets.length) fail();
-  for (const row of targets) if (row.jump_id && (!byId.has(row.jump_id) || row.jump_id === row.id)) fail();
-  if (!Array.isArray(value.allowed) || value.allowed.some(item => !byId.has(item)) || typeof value.password !== 'boolean') fail();
-  return { grant: value.grant, targets, allowed: [...new Set(value.allowed)], password: value.password };
+  if (!Array.isArray(value.allowed) || value.allowed.some(item => !byId.has(item))) fail();
+  const limits = value.limits === undefined ? undefined : tunnelLimits(value.limits);
+  return { grant: value.grant, targets, allowed: [...new Set(value.allowed)], ...(limits ? { limits } : {}) };
 }
 
 // ssh_config tokenizes arguments like a shell: quote a username that holds a backslash (DOMAIN\user).
@@ -75,31 +89,47 @@ export function publicKeyLine(row) {
 }
 
 /**
- * Every registered alias gets a Match block gated by a check against the agent socket: the daemon finds the caller's
- * process group and the control plane checks the run, role and target again. A refused alias falls through to a block
- * whose ProxyCommand prints ssh_target_denied and exits, before any connection is made. Only registered aliases appear,
- * never `Host *`, so git@github.com and other hosts keep their defaults.
+ * Every verified alias gets a Match block gated by a check against the agent socket: the daemon finds the caller's
+ * process group and the control plane checks the run and target again. All connections route through the control-plane
+ * tunnel using a synthetic HostName (`<alias>.ssh.bot.invalid`) and Port 22 so real addresses and jump hosts never
+ * enter the container. A refused alias falls through to a block whose ProxyCommand prints ssh_target_denied and exits,
+ * before any connection is made. Only registered aliases appear, never `Host *`, so git@github.com keeps its defaults.
  */
 export function renderSshConfig(targets, { node = SSH_NODE, code = SSH_RUNNER_CODE, socket = SSH_AGENT_SOCKET, keys = SSH_KEYS_DIR } = {}) {
   const gate = (...args) => [safePath(node), `${safePath(code)}/ssh-gate.mjs`, ...args].join(' ');
   const agent = safePath(socket), keyDir = safePath(keys);
-  const byId = new Map(targets.map(row => [row.id, row]));
   const sorted = [...targets].sort((a, b) => a.alias.localeCompare(b.alias));
-  const lines = ['# Generated by the project computer manager from the SSH hosts registered for this project.'];
+  const lines = ['# Generated by the project computer manager from the verified SSH hosts registered for this project.'];
   for (const row of sorted) {
-    lines.push(`Match originalhost ${row.alias} exec "${gate('check', agent, row.id)}"`,
-      `  HostName ${row.host}`, `  Port ${row.port}`, `  User ${quoted(row.username)}`,
-      `  IdentityAgent ${agent}`, '  IdentitiesOnly yes',
-      ...(row.auth === 'key'
-        ? [`  IdentityFile ${keyDir}/${row.id}.pub`, '  PreferredAuthentications publickey', '  PasswordAuthentication no', '  KbdInteractiveAuthentication no']
-        : ['  PreferredAuthentications password,keyboard-interactive', '  PubkeyAuthentication no']),
-      // Only the registered fingerprint is known; the helper answers with the presented key when its SHA-256 matches.
-      '  StrictHostKeyChecking yes', '  UserKnownHostsFile /dev/null', '  GlobalKnownHostsFile /dev/null', '  CheckHostIP no', '  UpdateHostKeys no',
+    lines.push(
+      `Match originalhost ${row.alias} exec "${gate('check', agent, row.id)}"`,
+      `  HostName ${row.alias}.ssh.bot.invalid`,
+      '  Port 22',
+      `  User ${quoted(row.username)}`,
+      `  IdentityAgent ${agent}`,
+      '  IdentitiesOnly yes',
+      `  IdentityFile ${keyDir}/${row.id}.pub`,
+      '  PreferredAuthentications publickey',
+      '  PubkeyAuthentication yes',
+      '  PasswordAuthentication no',
+      '  KbdInteractiveAuthentication no',
+      // Only the verified fingerprint is known; the helper answers with the presented key when its SHA-256 matches.
+      '  StrictHostKeyChecking yes',
+      '  UserKnownHostsFile /dev/null',
+      '  GlobalKnownHostsFile /dev/null',
+      '  CheckHostIP no',
+      '  UpdateHostKeys no',
       `  KnownHostsCommand ${gate('known-host', agent, row.host_key_sha256)} %I %H %t %K`,
-      row.route === 'proxy_jump' ? `  ProxyJump ${byId.get(row.jump_id).alias}`
-        : row.route === 'tunnel' ? `  ProxyCommand ${gate('tunnel', agent, row.id)}` : '  ProxyCommand none',
-      // A connection serves this command only: no agent forwarding, port forwarding or shared master another run could reuse.
-      '  ForwardAgent no', '  ClearAllForwardings yes', '  ControlMaster no', '  ControlPath none', '  PermitLocalCommand no');
+      `  ProxyCommand ${gate('tunnel', agent, row.id)}`,
+      // Keep live interactive shells and idle -L/-R/-D port forwards alive across proxy hops while detecting dead peers.
+      '  ServerAliveInterval 60',
+      '  ServerAliveCountMax 3',
+      // Keep native -L/-R/-D port forwarding working while disabling agent forwarding, shared master sockets and local command hooks.
+      '  ForwardAgent no',
+      '  ControlMaster no',
+      '  ControlPath none',
+      '  PermitLocalCommand no',
+    );
   }
   for (const row of sorted) lines.push(`Host ${row.alias}`, `  ProxyCommand ${gate('deny', agent, row.alias)}`);
   return lines.join('\n') + '\n';

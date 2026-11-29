@@ -61,7 +61,7 @@ flowchart LR
 - **节点身份、双向传输与统一同步（`src/cluster/hub.ts`、`manager/node-agent.mjs`、`manager/node-sync.mjs`、`manager/node-model-proxy.mjs`）**：
   - 节点通过一次性配对令牌（`bnode_...`，数据库仅存哈希）绑定 Ed25519 公钥并换发绑定至 `node_id` 的短期会话（`bnsess_...`，均纳入全局红线脱敏）；所有远端调用采用异步 `operation_id` 立即 ack、断线重连后按 `op.resume` 幂等续传、超阈结果自动 `op.chunk` 分片传输（支持最长 35 分钟启停/构建与 `<=25s` HTTPS 长轮询回退）。
   - 节点目录同步严格复用统一 `FileSyncEngine` 与 `runner/sync-client.mjs`（共享本地 CAS 对象缓存池，向 `/cluster/nodes/sync-token` 申请严格按节点绑定与助手归属校验的短期 `bsync_...` 令牌），不引入第二套同步或冲突合并实现。
-  - 节点本地监听 `/run/model-gateway/gateway.sock`（只读挂入容器），将容器 `rrt_...` 请求经节点长连或流式 `/cluster/nodes/model-proxy` 转发至控制面 `ModelGatewayHub`，长期 API Key 永不离开控制面；认证 WS 上同步预留默认拒绝（`allowTunnel=false`）的通用 TCP 隧道原语供后续远端 SSH 目标接入复用。
+  - 节点本地监听 `/run/model-gateway/gateway.sock`（只读挂入容器），将容器 `rrt_...` 模型请求与 `rsg_...` SSH 请求（`/v1/ssh/{check,sign}` 及 `Upgrade: bot-ssh-tunnel`）经已认证节点 WebSocket（`model.*` / `ssh.tunnel.*`）或流式 HTTP/Upgrade 回退（`/cluster/nodes/model-proxy`、`/cluster/nodes/ssh-tunnel`）转发至控制面 `ModelGatewayHub` 与 `SshAccess`，长期 API Key、SSH 私钥与真实 SSH 主机地址永不离开控制面；认证 WS 上另保留默认拒绝（`allowTunnel=false`）的通用 TCP 隧道原语供后续 `relay_node` 接入复用。
 - **助手电脑单写者与排水/改绑安全**：
   - 控制面通过 `assistant_placements`（`owner, node_id, epoch, generation, turn, state, lease_expires_at, affinity_until`）执行 SQLite CAS 租约：同一归属任何时刻至多运行一台容器，保留亲和窗口与 `owner_busy` 排队语义；跨节点迁移严格遵循「先停旧节点容器并经 `SyncClient` 刷回 `assistant-homes` → 原子提交新 placement → 再在新节点拉起容器」，消除跨节点双写。
   - 绑定状态机维护 `bound | active | draining | offline | rebinding`；节点排水后 `claimQueuedTask` 与 `ProjectService.reconcileProject` 立即拒绝新任务认领与失败自动重启，待在跑任务结束或超时后再停止容器；项目改绑先写回 `project-notes` 并就地回收旧节点容器/工作卷（不跨节点拷贝工作卷），孤儿笔记卷回收（`reclaimNotes` / `NotesReclaimer`）严格按 `node_id` 命中真实持卷节点。

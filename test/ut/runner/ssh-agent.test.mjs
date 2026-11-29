@@ -8,17 +8,26 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { AGENT, AgentReader, SshAgentBroker, agentFrame, sshString } from '../../../runner/ssh-agent.mjs';
+import { AGENT, AgentReader, EXTENSION, SshAgentBroker, agentFrame, sshString } from '../../../runner/ssh-agent.mjs';
 import { renderSshConfig, validSshGrant } from '../../../runner/ssh-config.mjs';
 
 const agentModule = fileURLToPath(new URL('../../../runner/ssh-agent.mjs', import.meta.url));
-const askpass = fileURLToPath(new URL('../../../runner/ssh-askpass.mjs', import.meta.url));
 const id = n => String(n).repeat(48).slice(0, 48);
 const pin = 'SHA256:' + 'A'.repeat(43);
 const blob = name => Buffer.concat([sshString('ssh-ed25519'), sshString(Buffer.alloc(32, name))]).toString('base64');
-const target = (n, extra = {}) => ({ id: id(n), alias: `host-${n}`, host: '10.0.0.' + n, port: 22, username: 'deploy', auth: 'key', route: 'direct',
-  jump_id: null, host_key_sha256: pin, public_key: blob(n), ...extra });
-const payload = (allowed, targets, secret = 'a') => ({ grant: 'rsg_' + secret.repeat(43).slice(0, 43), targets, allowed, password: targets.some(row => allowed.includes(row.id) && row.auth === 'password') });
+const target = (n, extra = {}) => ({
+  id: id(n),
+  alias: `host-${n}`,
+  username: 'deploy',
+  host_key_sha256: pin,
+  public_key: blob(n),
+  ...extra,
+});
+const payload = (allowed, targets, secret = 'a') => ({
+  grant: 'rsg_' + secret.repeat(43).slice(0, 43),
+  targets,
+  allowed,
+});
 
 // A process that asks the agent for its identities and a signature with the first one, then prints what it got.
 const client = socket => `
@@ -123,56 +132,52 @@ test('an agent process passes its grant to the groups of its direct children, no
   assert.deepEqual(nested.keys, []);
 });
 
-test('askpass answers only the image\'s ssh binary in the same group with a prompt naming exactly one password target', async t => {
-  // The "ssh binary" here is node itself: the helper is started by a node process standing in for ssh.
-  const { broker } = await fixture(t, { broker: { sshBinary: process.execPath }, answer: path => path === '/v1/ssh/password' ? { ok: true, password: 'pw' } : undefined });
-  const board = target(4, { auth: 'password', public_key: null, username: 'root', host: 'board.lan' });
-  const twin = target(5, { auth: 'password', public_key: null, username: 'root', host: 'board.lan', port: 2222 });
-  const ask = async (grant, prompt, parent = process.execPath) => {
-    const launcher = parent === process.execPath
-      ? `"$NODE" -e "require('child_process').spawn(process.env.HELPER,[process.env.PROMPT],{stdio:'inherit'}).on('close',c=>process.exit(c))"`
-      : `/bin/sh -c '"$HELPER" "$PROMPT"; exit $?'`;
-    const pending = shell(launcher, { ...broker.environment(grant), PROMPT: prompt, HELPER: askpass });
-    assert.ok(broker.register(pending.child.pid, grant, 'command'));
-    return pending.done;
-  };
-  const only = payload([board.id], [board]);
-  assert.equal(broker.environment(only).SSH_ASKPASS, askpass);
-  assert.deepEqual(await ask(only, "root@board.lan's password: "), { code: 0, stdout: 'pw\n', stderr: '' });
-  assert.equal((await ask(only, '(root@board.lan) Password: ')).stdout, 'pw\n');
-  for (const [grant, prompt, parent] of [
-    [only, "admin@board.lan's password: "],
-    [only, "Enter passphrase for key '/x': "],
-    [payload([board.id, twin.id], [board, twin]), "root@board.lan's password: "],
-    [only, "root@board.lan's password: ", '/bin/sh'],
-  ]) {
-    const refused = await ask(grant, prompt, parent);
-    assert.equal(refused.code, 1);
-    assert.equal(refused.stdout, '');
-    assert.match(refused.stderr, /ssh_target_denied/);
-  }
+test('password askpass extension is completely removed from agent broker and environment', async t => {
+  const { broker, socket } = await fixture(t);
+  assert.equal(Object.hasOwn(EXTENSION, 'askpass'), false);
+  assert.deepEqual(broker.environment(), { BOT_SSH_BROKER: '1', SSH_AUTH_SOCK: socket });
+  const reply = await new Promise(resolve => {
+    const s = connect(socket); let got = Buffer.alloc(0);
+    s.on('data', chunk => { got = Buffer.concat([got, chunk]); });
+    s.on('close', () => resolve(got)); s.on('error', () => {});
+    s.on('connect', () => {
+      s.write(agentFrame(AGENT.EXTENSION, sshString('askpass@bot-runner'), sshString("root@box's password: ")));
+      setTimeout(() => s.end(), 200);
+    });
+  });
+  assert.deepEqual([...reply], [0, 0, 0, 1, AGENT.FAILURE]);
 });
 
-test('tunnels carry bytes for the registered target id only, within the per-run limit', async t => {
+test('tunnels carry bytes for allowed registered target ids only, within the per-run limit', async t => {
   const { broker, socket, seen } = await fixture(t, { broker: { limits: { perGrant: 1, perComputer: 32, idleMs: 60_000, lifetimeMs: 60_000 } } });
-  const lab = target(6, { route: 'tunnel' }), plain = target(7);
-  const grant = payload([lab.id, plain.id], [lab, plain]);
+  const allowedTarget = target(6), deniedTarget = target(7);
+  const grant = payload([allowedTarget.id], [allowedTarget, deniedTarget]);
   const gate = fileURLToPath(new URL('../../../runner/ssh-gate.mjs', import.meta.url));
-  const paths = { GATE: gate, SOCK: socket, LAB: lab.id, PLAIN: plain.id };
-  const both = shell('printf ping | "$NODE" "$GATE" tunnel "$SOCK" "$LAB" 203.0.113.9 9; echo; "$NODE" "$GATE" tunnel "$SOCK" "$PLAIN" </dev/null; echo " direct:$?"', paths);
+  const paths = { GATE: gate, SOCK: socket, LAB: allowedTarget.id, DENIED: deniedTarget.id };
+  const both = shell('printf ping | "$NODE" "$GATE" tunnel "$SOCK" "$LAB" 203.0.113.9 9; echo; "$NODE" "$GATE" tunnel "$SOCK" "$DENIED" </dev/null; echo " denied:$?"', paths);
   assert.ok(broker.register(both.child.pid, grant, 'command'));
   const { stdout, stderr } = await both.done;
   assert.match(stdout, /^ping\n/);
-  assert.match(stdout, /direct:1/);
+  assert.match(stdout, /denied:1/);
   assert.match(stderr, /ssh_target_denied/);
   const tunnels = seen.filter(row => row.path?.startsWith('/v1/ssh/tunnel/'));
-  assert.deepEqual(tunnels.map(row => row.path), [`/v1/ssh/tunnel/${lab.id}`]);
+  assert.deepEqual(tunnels.map(row => row.path), [`/v1/ssh/tunnel/${allowedTarget.id}`]);
   // A second open tunnel of the same run is refused while the first one lasts.
   const holder = shell('sleep 2 | "$NODE" "$GATE" tunnel "$SOCK" "$LAB" & sleep 0.5; "$NODE" "$GATE" tunnel "$SOCK" "$LAB" </dev/null; echo "second:$?"; kill $!', paths);
   assert.ok(broker.register(holder.child.pid, grant, 'command'));
   const second = await holder.done;
   assert.match(second.stdout, /second:1/);
   assert.match(second.stderr, /ssh_tunnel_limit/);
+
+  // Broker with default TUNNEL_LIMITS honors control-plane limits carried on grant payload (including idleMs=0/lifetimeMs=0).
+  const { broker: defaultBroker, socket: defaultSocket } = await fixture(t);
+  const grantWithLimits = { ...payload([allowedTarget.id], [allowedTarget]), limits: { perGrant: 1, perComputer: 64, idleMs: 0, lifetimeMs: 0 } };
+  const limitedPaths = { GATE: gate, SOCK: defaultSocket, LAB: allowedTarget.id };
+  const syncedLimit = shell('sleep 2 | "$NODE" "$GATE" tunnel "$SOCK" "$LAB" & sleep 0.5; "$NODE" "$GATE" tunnel "$SOCK" "$LAB" </dev/null; echo "synced:$?"; kill $!', limitedPaths);
+  assert.ok(defaultBroker.register(syncedLimit.child.pid, grantWithLimits, 'command'));
+  const syncedRes = await syncedLimit.done;
+  assert.match(syncedRes.stdout, /synced:1/);
+  assert.match(syncedRes.stderr, /ssh_tunnel_limit/);
 });
 
 test('the agent socket answers malformed or unknown messages with a failure or by closing', async t => {
@@ -191,38 +196,62 @@ test('the agent socket answers malformed or unknown messages with a failure or b
   assert.equal(new AgentReader(reply.subarray(4), 1).string().toString(), 'ssh_target_denied');
 });
 
-test('the grant and the generated ssh_config accept only registered aliases with safe values', () => {
-  const jump = target(1), behind = target(2, { route: 'proxy_jump', jump_id: id(1) }), lab = target(3, { route: 'tunnel', auth: 'password', public_key: null, username: 'CORP\\ops' });
-  const grant = validSshGrant(payload([id(1)], [jump, behind, lab]));
-  assert.equal(grant.targets.length, 3);
+test('the grant and generated ssh_config hide real addresses, allow port forwarding, and refuse legacy fields', () => {
+  const box = target(1), winUser = target(2, { username: 'CORP\\ops' });
+  const grant = validSshGrant({ ...payload([id(1)], [box, winUser]), limits: { perGrant: 48, perComputer: 96, idleMs: 0, lifetimeMs: 0 } });
+  assert.equal(grant.targets.length, 2);
+  assert.deepEqual(grant.limits, { perGrant: 48, perComputer: 96, idleMs: 0, lifetimeMs: 0 });
   for (const bad of [
     { ...payload([], [target(1, { alias: 'x\n  ProxyCommand sh' })]) },
-    { ...payload([], [target(1, { host: 'a b' })]) },
+    { ...payload([], [target(1, { alias: 'bad..alias' })]) },
+    { ...payload([], [target(1, { alias: 'trailing.' })]) },
     { ...payload([], [target(1), target(2, { alias: 'host-1' })]) },
-    { ...payload([], [target(2, { route: 'proxy_jump', jump_id: id(9) })]) },
     { ...payload([id(9)], [target(1)]) },
+    { ...payload([], [target(1)]), password: false },
     { ...payload([], [target(1)]), extra: true },
-    { ...payload([], [target(1, { auth: 'password' })]) },
+    { ...payload([], [target(1)]), limits: { perGrant: 10, perComputer: 5, idleMs: 0, lifetimeMs: 0 } },
+    { ...payload([], [target(1)]), limits: { perGrant: 0, perComputer: 10, idleMs: 0, lifetimeMs: 0 } },
+    { ...payload([], [target(1)]), limits: { perGrant: 10, perComputer: 10, idleMs: -1, lifetimeMs: 0 } },
+    { ...payload([], [{ ...target(1), host: '10.0.0.1' }]) },
+    { ...payload([], [{ ...target(1), port: 2222 }]) },
+    { ...payload([], [{ ...target(1), route: 'direct' }]) },
+    { ...payload([], [{ ...target(1), auth: 'password' }]) },
+    { ...payload([], [{ ...target(1), jump_id: id(2) }]) },
+    { ...payload([], [{ ...target(1), public_key: null }]) },
   ]) assert.throws(() => validSshGrant(bad), /invalid_ssh_grant/);
+
   const config = renderSshConfig(grant.targets);
   assert.doesNotMatch(config, /^Host \*/m);
   assert.match(config, new RegExp(`^Match originalhost host-1 exec "/usr/local/bin/node /opt/runner/ssh-gate.mjs check /run/bot-runner/ssh-agent.sock ${id(1)}"$`, 'm'));
+  assert.match(config, /^ {2}HostName host-1\.ssh\.bot\.invalid$/m);
+  assert.match(config, /^ {2}Port 22$/m);
   assert.match(config, /^Host host-2\n {2}ProxyCommand \/usr\/local\/bin\/node \/opt\/runner\/ssh-gate.mjs deny \/run\/bot-runner\/ssh-agent.sock host-2$/m);
-  assert.match(config, /ProxyJump host-1/);
-  assert.match(config, new RegExp(`ProxyCommand /usr/local/bin/node /opt/runner/ssh-gate.mjs tunnel /run/bot-runner/ssh-agent.sock ${id(3)}`));
+  assert.match(config, new RegExp(`ProxyCommand /usr/local/bin/node /opt/runner/ssh-gate.mjs tunnel /run/bot-runner/ssh-agent.sock ${id(1)}`));
+  assert.match(config, new RegExp(`ProxyCommand /usr/local/bin/node /opt/runner/ssh-gate.mjs tunnel /run/bot-runner/ssh-agent.sock ${id(2)}`));
   assert.match(config, /User "CORP\\\\ops"/);
   assert.match(config, /IdentityFile \/run\/bot-runner\/ssh-keys\/1{48}\.pub/);
   assert.match(config, /KnownHostsCommand \/usr\/local\/bin\/node \/opt\/runner\/ssh-gate.mjs known-host \/run\/bot-runner\/ssh-agent.sock SHA256:A{43} %I %H %t %K/);
+  assert.match(config, /PasswordAuthentication no/);
+  assert.match(config, /^ {2}ServerAliveInterval 60$/m);
+  assert.match(config, /^ {2}ServerAliveCountMax 3$/m);
+  assert.match(config, /ForwardAgent no/);
+  assert.match(config, /ControlMaster no/);
+  assert.match(config, /ControlPath none/);
+  assert.match(config, /PermitLocalCommand no/);
+  // ClearAllForwardings must be absent so -L / -R / -D port forwarding works natively.
+  assert.doesNotMatch(config, /ClearAllForwardings/i);
+  assert.doesNotMatch(config, /ProxyJump/i);
   assert.throws(() => renderSshConfig(grant.targets, { node: '/bin/node; rm' }), /invalid_ssh_path/);
 });
 
-test('commands inherit the SSH environment only from an agent the daemon started with a grant', async () => {
+test('commands inherit only BOT_SSH_BROKER and SSH_AUTH_SOCK from a granted agent, never SSH_ASKPASS or host sockets', async () => {
   const module = fileURLToPath(new URL('../../../runner/command.mjs', import.meta.url));
   const read = async env => JSON.parse((await run(process.execPath, ['--input-type=module', '-e',
     `const { environment } = await import(${JSON.stringify(module)}); console.log(JSON.stringify(environment))`], { PATH: process.env.PATH, ...env }).done).stdout);
   const granted = await read({ BOT_SSH_BROKER: '1', SSH_AUTH_SOCK: '/run/bot-runner/ssh-agent.sock', SSH_ASKPASS: '/opt/runner/ssh-askpass.mjs', SSH_ASKPASS_REQUIRE: 'force' });
   assert.equal(granted.SSH_AUTH_SOCK, '/run/bot-runner/ssh-agent.sock');
-  assert.equal(granted.SSH_ASKPASS_REQUIRE, 'force');
+  assert.equal(granted.SSH_ASKPASS, undefined);
+  assert.equal(granted.SSH_ASKPASS_REQUIRE, undefined);
   // A host's own agent (local execution, a developer shell) never reaches task commands.
   const host = await read({ SSH_AUTH_SOCK: '/home/someone/.ssh/agent.sock', SSH_ASKPASS: '/usr/bin/ksshaskpass' });
   assert.equal(host.SSH_AUTH_SOCK, undefined);

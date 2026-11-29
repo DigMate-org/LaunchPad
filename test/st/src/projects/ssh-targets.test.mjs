@@ -1,121 +1,474 @@
 import test from 'node:test';
-import {createHash, generateKeyPairSync} from 'node:crypto';
-import {once} from 'node:events';
+import { createHash, generateKeyPairSync } from 'node:crypto';
+import { once } from 'node:events';
+import { connect as tcpConnect } from 'node:net';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import ssh2 from 'ssh2';
 import assert from 'node:assert/strict';
 import { harness, setup, account, repository } from '../../../fixtures/helpers.mjs';
+import { SecretBox } from '../../../../dist/core/security.js';
 import { configuredRedactor } from '../../../../dist/core/redaction.js';
 import { ResultSession, commandResult } from '../../../../dist/agent/tool-results.js';
+import { parseSshAddress, formatSshAddress, sshProbeTokens } from '../../../../dist/projects/ssh-targets.js';
+import { sshAccess, sshPublicKey } from '../../../../dist/projects/ssh-access.js';
+import { testSshTarget } from '../../../../dist/projects/ssh-target-test.js';
+import { Store } from '../../../../dist/storage/database.js';
 
-test('SSH inventory seals credentials, scopes global bindings, pins updates, and redacts paginated output', async t => {
-  const h = await harness(t), {admin} = await setup(h), acc = await account(admin);
-  for (const id of ['101','202']) await repository(admin,acc.id,id);
-  const pool = '/api/ssh-targets', project = '/api/repositories/101/ssh-targets';
-  const spec = {alias:'board',host:'board.invalid',username:'tester',host_key_sha256:'SHA256:'+'A'.repeat(43),
-    auth:'password',password:'p!4z',allowed_roles:['qa']};
-  // A one-to-three character password would be redacted out of ordinary text: four is the minimum (short is fine).
-  assert.equal((await admin(pool,'POST',{...spec,password:'p!4'})).status,400);
-  const created = await admin(pool,'POST',spec);
-  assert.equal(created.status,201);
-  const id = created.value.id, binding = project+'/'+id+'/binding';
-  const poolBefore = (await admin(pool)).value.targets;
-  assert.equal(poolBefore.length,1);
-  assert.deepEqual(poolBefore[0].bound_projects,[]);
-  assert.deepEqual((await admin(project)).value.targets,[]);
-  assert.equal((await admin(binding,'PUT',{})).status,200);
-  assert.deepEqual((await admin(pool)).value.targets[0].bound_projects,[{id:'101',full_name:'fixture/project-101'}]);
-  assert.equal((await admin('/api/repositories/202/ssh-targets/'+id+'/binding','PUT',{})).status,200);
-  assert.deepEqual((await admin(pool)).value.targets[0].bound_projects,[
-    {id:'101',full_name:'fixture/project-101'},
-    {id:'202',full_name:'fixture/project-202'},
-  ]);
-  assert.equal((await admin('/api/repositories/202/ssh-targets/'+id+'/binding','DELETE',{})).status,200);
-  assert.deepEqual((await admin(pool)).value.targets[0].bound_projects,[{id:'101',full_name:'fixture/project-101'}]);
-  const dump = (await admin(project)).value.targets;
-  assert.deepEqual(dump.map(row=>[row.alias,row.allow_untrusted_pr]),[['board',false]]);
-  for (const field of ['password','private_key','sealed','bound_projects']) assert.ok(!Object.hasOwn(dump[0],field));
-  assert.deepEqual((await admin('/api/repositories/202/ssh-targets')).value.targets,[]);
-  const sealed = h.store.get('SELECT sealed FROM ssh_targets WHERE id=?',id).sealed;
-  assert.deepEqual(h.store.secrets.open(sealed,'ssh-target:'+id),{password:spec.password});
-  assert.throws(()=>h.store.secrets.open(sealed,'ssh-target:another'));
-  assert.equal((await admin(pool+'/'+id,'PUT',{host:'elsewhere.invalid'})).status,400);
-  assert.equal((await admin(project,'POST',spec)).status,409);
-  assert.equal((await admin(project,'POST',{...spec,alias:'bad-jump',route:'proxy_jump',jump_id:'unknown'})).status,400);
-  const jump = await admin(project,'POST',{...spec,alias:'behind',route:'proxy_jump',jump_id:id});
-  assert.equal(jump.status,201);
-  assert.equal((await admin(pool+'/'+id,'DELETE',{})).status,409);
-  const projectUser = h.client();
-  await admin('/api/users','POST',{username:'padmin',password:'project-admin-password-123',role:'project_admin',repository_ids:['101']});
-  await projectUser('/api/auth/login','POST',{username:'padmin',password:'project-admin-password-123'});
-  assert.equal((await projectUser(project)).status,200);
-  assert.equal((await projectUser(pool)).status,403);
-  assert.equal((await projectUser('/api/repositories/202/ssh-targets')).status,403);
-  assert.equal((await projectUser(binding,'DELETE',{})).status,403);
-  assert.equal(configuredRedactor(h.store,'101').text('got p!4z'),'got [REDACTED]');
-  assert.equal(configuredRedactor(h.store,'202').text('got p!4z'),'got p!4z');
-  const scope = h.store.trajectories.scopeOf({id:'turn',repository_id:'101',conversation_id:'chat'});
-  const session = new ResultSession(h.store,scope,()=>'owner',()=>{});
-  const parts = ['got p','!','4z.'];
-  let offset = 0;
-  const ref = await commandResult({output:'got p!4z.',truncated:true,output_file:'journal'},'command',async pos=>{
-    assert.equal(pos,offset);
-    const part = parts.shift(); offset += Buffer.byteLength(part);
-    return {data:part,offset,size:9};
-  },session);
-  assert.equal(ref.output,'got [REDACTED].');
-  assert.equal((await session.read({file:ref.file})).content,ref.output);
-  assert.equal((await admin(project+'/'+jump.value.id,'DELETE',{})).status,200);
-  assert.equal((await admin(binding,'DELETE',{})).status,200);
-  assert.deepEqual((await admin(pool)).value.targets[0].bound_projects,[]);
-  assert.deepEqual((await admin(project)).value.targets,[]);
-  assert.equal((await admin(pool+'/'+id,'DELETE',{})).status,200);
-  assert.ok(!JSON.stringify(h.store.all("SELECT * FROM audit WHERE action LIKE 'ssh_target.%'")).includes(spec.password));
-});
+function genKey(type = 'ed25519') {
+  if (type === 'rsa') return generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey.export({ format: 'pem', type: 'pkcs1' });
+  for (;;) {
+    const pair = ssh2.utils.generateKeyPairSync('ed25519');
+    if (!(ssh2.utils.parseKey(pair.private) instanceof Error) && !(ssh2.utils.parseKey(pair.public) instanceof Error)) return pair.private;
+  }
+}
 
-test('console authentication checks verify the registered host and credential, then close without a session', async t => {
-  const h = await harness(t), {admin} = await setup(h), acc = await account(admin);
-  await repository(admin,acc.id,'101');
-  const makeKey = () => generateKeyPairSync('rsa',{modulusLength:2048}).privateKey.export({format:'pem',type:'pkcs1'});
-  const hostKey = makeKey(), userKey = makeKey(), verifier = ssh2.utils.parseKey(userKey);
+function fingerprintOf(privateKeyPem) {
+  const pub = ssh2.utils.parseKey(privateKeyPem).getPublicSSH();
+  return 'SHA256:' + createHash('sha256').update(pub).digest('base64').replace(/=+$/, '');
+}
+
+async function startMockSshServer(t, { hostKey, users, allowTcpip = false }) {
   let sessions = 0;
   const auth = [];
-  const server = new ssh2.Server({hostKeys:[hostKey]},client => {
-    client.on('error',()=>{});
-    client.on('authentication',ctx=>{
-      auth.push(ctx.method);
-      if (ctx.username === 'tester') {
-        if (ctx.method === 'password' && ctx.password === 'p!4z') return ctx.accept();
-        if (ctx.method === 'publickey' && ctx.key.data.equals(verifier.getPublicSSH()) &&
-            (!ctx.signature || verifier.verify(ctx.blob,ctx.signature,ctx.hashAlgo) === true)) return ctx.accept();
+  const server = new ssh2.Server({ hostKeys: [hostKey] }, client => {
+    client.on('error', () => {});
+    client.on('authentication', ctx => {
+      auth.push(`${ctx.username}:${ctx.method}`);
+      const verifier = users[ctx.username];
+      if (verifier && ctx.method === 'publickey' && ctx.key.data.equals(verifier.getPublicSSH())
+        && (!ctx.signature || verifier.verify(ctx.blob, ctx.signature, ctx.hashAlgo) === true)) {
+        return ctx.accept();
       }
-      ctx.reject();
+      ctx.reject(['publickey']);
     });
-    client.on('session',(_accept,reject)=>{sessions++;reject();});
+    client.on('ready', () => {
+      client.on('session', (_accept, reject) => { sessions++; reject(); });
+      if (allowTcpip) {
+        client.on('tcpip', (accept, reject, info) => {
+          const upstream = tcpConnect(info.destPort, info.destIP);
+          upstream.on('error', () => { try { reject(); } catch {} });
+          upstream.once('connect', () => {
+            const stream = accept();
+            stream.pipe(upstream);
+            upstream.pipe(stream);
+            stream.on('error', () => upstream.destroy());
+            upstream.on('error', () => stream.destroy());
+          });
+        });
+      }
+    });
   });
-  server.listen(0,'127.0.0.1'); await once(server,'listening');
-  t.after(()=>new Promise(resolve=>server.close(resolve)));
-  const pool='/api/ssh-targets', projects='/api/repositories/101/ssh-targets';
-  const config={alias:'probe',username:'tester',auth:'password',password:'p!4z',host:'127.0.0.1',port:server.address().port,
-    host_key_sha256:'SHA256:'+createHash('sha256').update(ssh2.utils.parseKey(hostKey).getPublicSSH()).digest('base64').replace(/=+$/,'')};
-  const {id}=(await admin(pool,'POST',config)).value;
-  const probe = async (path,body={})=>(await admin(path+'/'+id+'/test','POST',body)).value;
-  assert.equal((await probe(projects)).error,'ssh_target_not_found');
-  await admin(projects+'/'+id+'/binding','PUT',{});
-  assert.equal((await probe(projects,{host:'unregistered.invalid'})).error,'unknown_field');
-  assert.deepEqual(await probe(projects),{ok:true});
-  assert.deepEqual(auth,['password']);
-  const change=async body=>assert.equal((await admin(pool+'/'+id,'PUT',body)).status,200);
-  await change({password:'invalid'});
-  assert.deepEqual(await probe(pool),{ok:false,error:'ssh_auth_failed'});
-  const count=auth.length;
-  await change({host_key_sha256:'SHA256:'+'A'.repeat(43), password:'p!4z'});
-  assert.deepEqual(await probe(pool),{ok:false,error:'ssh_host_key_mismatch'});
-  assert.equal(auth.length,count);
-  await change({host_key_sha256:config.host_key_sha256,auth:'key',private_key:userKey});
-  assert.deepEqual(await probe(pool),{ok:true});
-  assert.equal(auth.at(-1),'publickey');
-  assert.equal(sessions,0);
-  const audit=h.store.all("SELECT action,resource_id FROM audit WHERE action LIKE 'ssh_target.test.%'");
-  assert.ok(audit.every(row=>row.resource_id===id));
-  assert.ok(audit.some(row=>row.action==='ssh_target.test.ssh_host_key_mismatch'));
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  return {
+    port: server.address().port,
+    fingerprint: fingerprintOf(hostKey),
+    auth,
+    get sessions() { return sessions; },
+  };
+}
+
+test('parseSshAddress handles IPv4, hostnames, bracketed IPv6, default port 22, and @ in usernames while rejecting malformed inputs', () => {
+  assert.deepEqual(parseSshAddress('tester@10.0.1.25', 'address'), { username: 'tester', host: '10.0.1.25', port: 22 });
+  assert.deepEqual(parseSshAddress('tester@10.0.1.25:2222', 'address'), { username: 'tester', host: '10.0.1.25', port: 2222 });
+  assert.deepEqual(parseSshAddress('deploy@lab.internal', 'address'), { username: 'deploy', host: 'lab.internal', port: 22 });
+  assert.deepEqual(parseSshAddress('deploy@lab.internal:2200', 'address'), { username: 'deploy', host: 'lab.internal', port: 2200 });
+  assert.deepEqual(parseSshAddress('root@[::1]', 'address'), { username: 'root', host: '::1', port: 22 });
+  assert.deepEqual(parseSshAddress('root@[2001:db8::1]:2222', 'address'), { username: 'root', host: '2001:db8::1', port: 2222 });
+  assert.deepEqual(parseSshAddress('alice@corp.com@10.0.0.5:2201', 'address'), { username: 'alice@corp.com', host: '10.0.0.5', port: 2201 });
+  assert.deepEqual(parseSshAddress('CORP\\ops@10.0.0.5', 'address'), { username: 'CORP\\ops', host: '10.0.0.5', port: 22 });
+  assert.equal(formatSshAddress('root', '::1', 2222), 'root@[::1]:2222');
+  assert.equal(formatSshAddress('tester', '10.0.1.25', 22), 'tester@10.0.1.25:22');
+
+  for (const bad of [
+    '', '10.0.0.1', '@10.0.0.1', 'user@', 'user@::1', 'user@[::1]:', 'user@[not-ipv6]:22',
+    'user@10.0.0.1:0', 'user@10.0.0.1:65536', 'user@10.0.0.1:022', 'user@10.0.0.1:abc',
+    'user@host name:22', 'user@host\nProxyCommand sh', 'user@[::1]extra', 'user@10.0.0.1:22:33',
+  ]) {
+    assert.throws(() => parseSshAddress(bad, 'address'), err => err.code === 'invalid_ssh_target', `should reject ${JSON.stringify(bad)}`);
+  }
+});
+
+test('probe-before-save gate, key-only enforcement, jump forwardOut, single-use token, redaction, and role isolation', async t => {
+  const h = await harness(t), { admin } = await setup(h), acc = await account(admin);
+  for (const id of ['101', '202']) await repository(admin, acc.id, id);
+
+  const targetHostKey = genKey('ed25519');
+  const jumpHostKey = genKey('rsa');
+  const targetUserKey = genKey('ed25519');
+  const targetUserKey2 = genKey('ed25519');
+  const jumpUserKey = genKey('ed25519');
+  const wrongKey = genKey('ed25519');
+
+  const targetSrv = await startMockSshServer(t, {
+    hostKey: targetHostKey,
+    users: {
+      tester: ssh2.utils.parseKey(targetUserKey),
+      deploy: ssh2.utils.parseKey(targetUserKey2),
+    },
+  });
+  const jumpSrv = await startMockSshServer(t, {
+    hostKey: jumpHostKey,
+    users: {
+      bastion: ssh2.utils.parseKey(jumpUserKey),
+      shared: ssh2.utils.parseKey(targetUserKey2),
+    },
+    allowTcpip: true,
+  });
+
+  const pool = '/api/ssh-targets';
+  const project = '/api/repositories/101/ssh-targets';
+  const targetAddress = `tester@127.0.0.1:${targetSrv.port}`;
+  const jumpAddress = `bastion@127.0.0.1:${jumpSrv.port}`;
+
+  // 1. Password authentication is completely rejected on both probe and save.
+  assert.equal((await admin(`${pool}/probe`, 'POST', { address: targetAddress, auth: 'password', password: 'secret' })).value.error, 'ssh_password_not_supported');
+  assert.equal((await admin(pool, 'POST', { alias: 'pw', address: targetAddress, auth: 'password', password: 'secret' })).value.error, 'ssh_password_not_supported');
+  assert.equal((await admin(pool, 'POST', { alias: 'pw2', address: targetAddress, password: 'secret' })).value.error, 'ssh_password_not_supported');
+
+  // 2. Saving without a probe_token is strictly refused.
+  const noProbe = await admin(pool, 'POST', { alias: 'board', address: targetAddress, private_key: targetUserKey });
+  assert.equal(noProbe.status, 400);
+  assert.equal(noProbe.value.error, 'ssh_probe_required');
+
+  // 3. Probe with wrong key fails authentication and issues no probe_token.
+  const badProbe = await admin(`${pool}/probe`, 'POST', { address: targetAddress, private_key: wrongKey });
+  assert.equal(badProbe.status, 201);
+  assert.deepEqual(badProbe.value, { ok: false, error: 'ssh_auth_failed' });
+
+  // 4. Probe with jump host (separate jump_private_key) captures BOTH fingerprints and algorithms without opening shell sessions.
+  const probed = await admin(`${pool}/probe`, 'POST', {
+    address: targetAddress,
+    private_key: targetUserKey,
+    jump_address: jumpAddress,
+    jump_private_key: jumpUserKey,
+  });
+  assert.equal(probed.status, 201, JSON.stringify(probed.value));
+  assert.equal(probed.value.ok, true);
+  assert.match(probed.value.probe_token, /^spt_/);
+  assert.equal(probed.value.target.host_key_sha256, targetSrv.fingerprint);
+  assert.equal(probed.value.target.host_key_algorithm, 'ssh-ed25519');
+  assert.equal(probed.value.jump.host_key_sha256, jumpSrv.fingerprint);
+  assert.equal(probed.value.jump.host_key_algorithm, 'ssh-rsa');
+  assert.equal(targetSrv.sessions, 0);
+  assert.equal(jumpSrv.sessions, 0);
+
+  // 5. Tampering address, jump_address, or key against the probe_token is rejected (ssh_probe_mismatch).
+  assert.equal((await admin(pool, 'POST', {
+    alias: 'board', address: `tester@127.0.0.1:${targetSrv.port + 1}`, private_key: targetUserKey,
+    jump_address: jumpAddress, jump_private_key: jumpUserKey, probe_token: probed.value.probe_token,
+  })).value.error, 'ssh_probe_mismatch');
+  assert.equal((await admin(pool, 'POST', {
+    alias: 'board', address: targetAddress, private_key: targetUserKey,
+    jump_address: null, probe_token: probed.value.probe_token,
+  })).value.error, 'ssh_probe_mismatch');
+
+  // Cross-scope redemption (global token used on project endpoint) is rejected.
+  assert.equal((await admin(project, 'POST', {
+    alias: 'board', address: targetAddress, private_key: targetUserKey,
+    jump_address: jumpAddress, jump_private_key: jumpUserKey, probe_token: probed.value.probe_token,
+  })).value.error, 'ssh_probe_invalid');
+
+  // Cross-actor redemption is rejected.
+  await admin('/api/users', 'POST', { username: 'admin2', password: 'SecondAdminPassword123!', role: 'super_admin' });
+  const admin2 = h.client();
+  await admin2('/api/auth/login', 'POST', { username: 'admin2', password: 'SecondAdminPassword123!' });
+  assert.equal((await admin2(pool, 'POST', {
+    alias: 'board', address: targetAddress, private_key: targetUserKey,
+    jump_address: jumpAddress, jump_private_key: jumpUserKey, probe_token: probed.value.probe_token,
+  })).value.error, 'ssh_probe_invalid');
+
+  // 6. Valid redemption saves host with verified=1, pinned fingerprints, sealed private_key + jump_private_key, and consumes token.
+  const created = await admin(pool, 'POST', {
+    alias: 'board',
+    address: targetAddress,
+    private_key: targetUserKey,
+    jump_address: jumpAddress,
+    jump_private_key: jumpUserKey,
+    probe_token: probed.value.probe_token,
+  });
+  assert.equal(created.status, 201, JSON.stringify(created.value));
+  assert.equal(created.value.verified, true);
+  assert.equal(created.value.host_key_sha256, targetSrv.fingerprint);
+  assert.equal(created.value.jump_host_key_sha256, jumpSrv.fingerprint);
+  const id = created.value.id;
+
+  // Replay of consumed probe_token is rejected.
+  assert.equal((await admin(pool, 'POST', {
+    alias: 'board-replay', address: targetAddress, private_key: targetUserKey,
+    jump_address: jumpAddress, jump_private_key: jumpUserKey, probe_token: probed.value.probe_token,
+  })).value.error, 'ssh_probe_invalid');
+
+  // 7. Re-test verifies pinned target & jump fingerprints without opening a shell session.
+  const retest = await admin(`${pool}/${id}/test`, 'POST', {});
+  assert.equal(retest.value.ok, true);
+  assert.equal(retest.value.host_key_sha256, targetSrv.fingerprint);
+  assert.equal(retest.value.jump_host_key_sha256, jumpSrv.fingerprint);
+  assert.equal(targetSrv.sessions, 0);
+  assert.equal(jumpSrv.sessions, 0);
+
+  // 8. Editing metadata-only (alias / allow_untrusted_pr) on a verified host succeeds without re-probing.
+  const metaEdit = await admin(`${pool}/${id}`, 'PUT', { alias: 'board-v2', allow_untrusted_pr: true });
+  assert.equal(metaEdit.status, 200);
+  const afterMeta = (await admin(pool)).value.targets[0];
+  assert.equal(afterMeta.alias, 'board-v2');
+  assert.equal(afterMeta.allow_untrusted_pr, true);
+  assert.equal(afterMeta.verified, true);
+  assert.equal(afterMeta.has_jump, true);
+  assert.equal(afterMeta.has_jump_private_key, true);
+
+  // 9. Editing connection parameters without probe_token is refused; probing with target_id reuses sealed keys!
+  assert.equal((await admin(`${pool}/${id}`, 'PUT', { jump_address: null })).value.error, 'ssh_probe_required');
+  const reprobe = await admin(`${pool}/probe`, 'POST', { target_id: id, address: targetAddress, jump_address: null });
+  assert.equal(reprobe.value.ok, true);
+  assert.equal(reprobe.value.jump, null);
+  const removedJump = await admin(`${pool}/${id}`, 'PUT', {
+    alias: 'board-v2', address: targetAddress, jump_address: null, probe_token: reprobe.value.probe_token,
+  });
+  assert.equal(removedJump.status, 200);
+  const afterNoJump = (await admin(pool)).value.targets[0];
+  assert.equal(afterNoJump.has_jump, false);
+  assert.equal(afterNoJump.has_jump_private_key, false);
+
+  // 10. Project-exclusive host with jump reusing target private key (jump_private_key omitted).
+  const sharedProbe = await admin(`${project}/probe`, 'POST', {
+    address: `deploy@127.0.0.1:${targetSrv.port}`,
+    private_key: targetUserKey2,
+    jump_address: `shared@127.0.0.1:${jumpSrv.port}`,
+  });
+  assert.equal(sharedProbe.value.ok, true, JSON.stringify(sharedProbe.value));
+  assert.equal(sharedProbe.value.jump.host_key_sha256, jumpSrv.fingerprint);
+  const ownCreated = await admin(project, 'POST', {
+    alias: 'own-jump',
+    address: `deploy@127.0.0.1:${targetSrv.port}`,
+    private_key: targetUserKey2,
+    jump_address: `shared@127.0.0.1:${jumpSrv.port}`,
+    probe_token: sharedProbe.value.probe_token,
+  });
+  assert.equal(ownCreated.status, 201);
+  assert.equal((await admin(`${project}/${ownCreated.value.id}/test`, 'POST', {})).value.ok, true);
+
+  // 11. Bind global host to project 101 and verify non-super-admin (project_admin) never sees real addresses or jump topology!
+  assert.equal((await admin(`${project}/${id}/binding`, 'PUT', {})).status, 200);
+  assert.deepEqual((await admin(pool)).value.targets[0].bound_projects, [{ id: '101', full_name: 'fixture/project-101' }]);
+
+  const projectUser = h.client();
+  await admin('/api/users', 'POST', { username: 'padmin', password: 'project-admin-password-123', role: 'project_admin', repository_ids: ['101'] });
+  await projectUser('/api/auth/login', 'POST', { username: 'padmin', password: 'project-admin-password-123' });
+  const paRes = await projectUser(project);
+  assert.equal(paRes.status, 200);
+  assert.equal(paRes.value.targets.length, 2);
+  for (const row of paRes.value.targets) {
+    assert.deepEqual(Object.keys(row).sort(), ['alias', 'allow_untrusted_pr', 'has_jump', 'id', 'legacy_password', 'owner_project', 'verified', 'verified_at']);
+    for (const secretField of ['host', 'port', 'username', 'address', 'jump_host', 'jump_port', 'jump_username', 'jump_address', 'host_key_sha256', 'jump_host_key_sha256', 'sealed', 'private_key', 'jump_private_key', 'password']) {
+      assert.equal(Object.hasOwn(row, secretField), false, `project_admin must not see ${secretField}`);
+    }
+  }
+  const serializedPa = JSON.stringify(paRes.value);
+  assert.ok(!serializedPa.includes('127.0.0.1') && !serializedPa.includes(String(targetSrv.port)) && !serializedPa.includes(String(jumpSrv.port)));
+  assert.equal((await projectUser(pool)).status, 403);
+  assert.equal((await projectUser(`${project}/probe`, 'POST', { address: targetAddress, private_key: wrongKey })).status, 403);
+
+  // 12. Redaction covers both private_key and jump_private_key across paginated outputs.
+  // Restore jump_private_key on global target to verify both keys are redacted.
+  const reJumpProbe = await admin(`${pool}/probe`, 'POST', {
+    target_id: id, address: targetAddress, jump_address: jumpAddress, jump_private_key: jumpUserKey,
+  });
+  assert.equal(reJumpProbe.value.ok, true);
+  assert.equal((await admin(`${pool}/${id}`, 'PUT', {
+    alias: 'board-v2', address: targetAddress, jump_address: jumpAddress, jump_private_key: jumpUserKey, probe_token: reJumpProbe.value.probe_token,
+  })).status, 200);
+  const redactor101 = configuredRedactor(h.store, '101');
+  const redactor202 = configuredRedactor(h.store, '202');
+  assert.equal(redactor101.text(`leak ${targetUserKey.trim()} end`), 'leak [REDACTED] end');
+  assert.equal(redactor101.text(`leak ${jumpUserKey.trim()} end`), 'leak [REDACTED] end');
+  assert.equal(redactor202.text(`leak ${jumpUserKey.trim()} end`), `leak ${jumpUserKey.trim()} end`);
+
+  const scope = h.store.trajectories.scopeOf({ id: 'turn', repository_id: '101', conversation_id: 'chat' });
+  const session = new ResultSession(h.store, scope, () => 'owner', () => {});
+  const secretText = `key=${jumpUserKey.trim()}!`;
+  const parts = [secretText.slice(0, 40), secretText.slice(40)];
+  let offset = 0;
+  const ref = await commandResult({ output: secretText, truncated: true, output_file: 'journal' }, 'command', async pos => {
+    assert.equal(pos, offset);
+    const part = parts.shift(); offset += Buffer.byteLength(part);
+    return { data: part, offset, size: Buffer.byteLength(secretText) };
+  }, session);
+  assert.equal(ref.output, 'key=[REDACTED]!');
+  assert.equal((await session.read({ file: ref.file })).content, 'key=[REDACTED]!');
+
+  // 13. MITM detection on re-test when pinned fingerprint mismatches.
+  h.store.run('UPDATE ssh_targets SET jump_host_key_sha256=? WHERE id=?', 'SHA256:' + 'Z'.repeat(43), id);
+  assert.deepEqual((await admin(`${pool}/${id}/test`, 'POST', {})).value, { ok: false, error: 'ssh_jump_host_key_mismatch' });
+  h.store.run('UPDATE ssh_targets SET jump_host_key_sha256=?, host_key_sha256=? WHERE id=?', jumpSrv.fingerprint, 'SHA256:' + 'Y'.repeat(43), id);
+  assert.deepEqual((await admin(`${pool}/${id}/test`, 'POST', {})).value, { ok: false, error: 'ssh_host_key_mismatch' });
+
+  // 14. Expired probe_token is rejected.
+  const prevTtl = sshProbeTokens.ttlMs;
+  sshProbeTokens.ttlMs = 1;
+  t.after(() => { sshProbeTokens.ttlMs = prevTtl; });
+  const expProbe = await admin(`${pool}/probe`, 'POST', { address: targetAddress, private_key: wrongKey });
+  assert.equal(expProbe.value.ok, false);
+  const expProbeOk = await admin(`${pool}/probe`, 'POST', { target_id: id, address: targetAddress, jump_address: null });
+  assert.equal(expProbeOk.value.ok, true);
+  await new Promise(resolve => setTimeout(resolve, 15));
+  assert.equal((await admin(`${pool}/${id}`, 'PUT', {
+    alias: 'board-v2', address: targetAddress, jump_address: null, probe_token: expProbeOk.value.probe_token,
+  })).value.error, 'ssh_probe_invalid');
+});
+
+test('true legacy-schema database migration adds columns, disables all pre-existing hosts until sealed-key re-verification, and is idempotent across restarts', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'ssh-migrate-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const dbPath = join(dir, 'control.sqlite');
+  const masterKey = Buffer.alloc(32, 0x42);
+  const secrets = new SecretBox(masterKey);
+
+  const jumpKey = genKey('ed25519');
+  const behindKey = genKey('ed25519');
+  const jumpPub = sshPublicKey(jumpKey);
+  const behindPub = sshPublicKey(behindKey);
+  const jumpId = '1'.repeat(48);
+  const behindId = '2'.repeat(48);
+  const pwId = '3'.repeat(48);
+
+  // Real loopback SSH servers so we can verify Option A sealed-key re-verification after migration without re-pasting keys.
+  const jumpSrv = await startMockSshServer(t, {
+    hostKey: genKey('ed25519'),
+    users: { ops: ssh2.utils.parseKey(jumpKey) },
+    allowTcpip: true,
+  });
+  const targetSrv = await startMockSshServer(t, {
+    hostKey: genKey('ed25519'),
+    users: { deploy: ssh2.utils.parseKey(behindKey) },
+  });
+
+  // 1. Construct a genuine pre-#1434 SQLite database WITHOUT jump_host/jump_port/jump_username/jump_host_key_sha256/verified/verified_at.
+  const legacyDb = new DatabaseSync(dbPath);
+  legacyDb.exec(`
+    CREATE TABLE accounts(id TEXT PRIMARY KEY, name TEXT NOT NULL, type TEXT NOT NULL CHECK(type IN ('github_app','bot_account')),
+      app_id TEXT, credentials TEXT NOT NULL, created_at TEXT NOT NULL);
+    CREATE TABLE repositories(id TEXT PRIMARY KEY, full_name TEXT NOT NULL COLLATE NOCASE UNIQUE, owner_id TEXT NOT NULL, account_id TEXT NOT NULL REFERENCES accounts(id));
+    CREATE TABLE ssh_targets(
+      id TEXT PRIMARY KEY, owner_project TEXT REFERENCES repositories(id) ON DELETE CASCADE,
+      alias TEXT NOT NULL COLLATE NOCASE, host TEXT NOT NULL, port INTEGER NOT NULL CHECK(port BETWEEN 1 AND 65535),
+      username TEXT NOT NULL, host_key_sha256 TEXT NOT NULL, auth TEXT NOT NULL CHECK(auth IN ('key','password')),
+      sealed TEXT NOT NULL, route TEXT NOT NULL CHECK(route IN ('direct','proxy_jump','tunnel')),
+      jump_id TEXT REFERENCES ssh_targets(id), allowed_roles TEXT NOT NULL,
+      allow_untrusted_pr INTEGER NOT NULL DEFAULT 0 CHECK(allow_untrusted_pr IN (0,1)), public_key TEXT, relay_node TEXT,
+      CHECK((route='proxy_jump')=(jump_id IS NOT NULL)), CHECK((auth='key')=(public_key IS NOT NULL)),
+      CHECK(relay_node IS NULL OR route='tunnel'));
+    CREATE UNIQUE INDEX ssh_target_alias ON ssh_targets(COALESCE(owner_project,''),alias);
+    CREATE UNIQUE INDEX ssh_target_public_key ON ssh_targets(public_key) WHERE public_key IS NOT NULL;
+    CREATE TABLE ssh_target_projects(
+      repository_id TEXT NOT NULL REFERENCES repositories(id) ON DELETE CASCADE,
+      target_id TEXT NOT NULL REFERENCES ssh_targets(id) ON DELETE CASCADE, PRIMARY KEY(repository_id,target_id));
+  `);
+  legacyDb.prepare("INSERT INTO accounts(id,name,type,credentials,created_at) VALUES('acc1','A','bot_account','{}','2026-01-01T00:00:00Z')").run();
+  legacyDb.prepare("INSERT INTO repositories(id,full_name,owner_id,account_id) VALUES('101','acme/app','1','acc1')").run();
+  legacyDb.prepare(`INSERT INTO ssh_targets(id,owner_project,alias,host,port,username,host_key_sha256,auth,sealed,route,jump_id,allowed_roles,allow_untrusted_pr,public_key)
+    VALUES(?,'101','bastion','127.0.0.1',?,'ops',?,'key',?,'direct',NULL,'["dev"]',0,?)`).run(
+    jumpId, jumpSrv.port, jumpSrv.fingerprint, secrets.seal({ private_key: jumpKey }, 'ssh-target:' + jumpId), jumpPub);
+  legacyDb.prepare(`INSERT INTO ssh_targets(id,owner_project,alias,host,port,username,host_key_sha256,auth,sealed,route,jump_id,allowed_roles,allow_untrusted_pr,public_key)
+    VALUES(?,'101','behind','127.0.0.1',?,'deploy',?,'key',?,'proxy_jump',?,'["dev"]',0,?)`).run(
+    behindId, targetSrv.port, targetSrv.fingerprint, secrets.seal({ private_key: behindKey }, 'ssh-target:' + behindId), jumpId, behindPub);
+  legacyDb.prepare(`INSERT INTO ssh_targets(id,owner_project,alias,host,port,username,host_key_sha256,auth,sealed,route,jump_id,allowed_roles,allow_untrusted_pr,public_key)
+    VALUES(?,NULL,'old-pw','10.0.0.3',22,'root',?,'password',?,'direct',NULL,'["dev"]',0,NULL)`).run(
+    pwId, 'SHA256:' + 'P'.repeat(43), secrets.seal({ password: 'old-password-123' }, 'ssh-target:' + pwId));
+  const legacyCols = legacyDb.prepare('PRAGMA table_info(ssh_targets)').all().map(r => r.name);
+  assert.equal(legacyCols.includes('verified'), false);
+  assert.equal(legacyCols.includes('jump_host'), false);
+  legacyDb.close();
+
+  // 2. First Store open exercises real ALTER TABLE + backfill migration.
+  const first = new Store(dbPath, masterKey);
+  try {
+    const newCols = first.all('PRAGMA table_info(ssh_targets)').map(r => r.name);
+    for (const col of ['jump_host', 'jump_port', 'jump_username', 'jump_host_key_sha256', 'verified', 'verified_at']) {
+      assert.ok(newCols.includes(col), `missing migrated column ${col}`);
+    }
+
+    const bastionRow = first.get('SELECT * FROM ssh_targets WHERE id=?', jumpId);
+    assert.equal(bastionRow.route, 'tunnel');
+    assert.equal(bastionRow.jump_id, null);
+    assert.equal(bastionRow.verified, 0, 'legacy direct key row must start unverified until re-tested');
+    assert.equal(bastionRow.verified_at, null);
+
+    const behindRow = first.get('SELECT * FROM ssh_targets WHERE id=?', behindId);
+    assert.equal(behindRow.route, 'tunnel');
+    assert.equal(behindRow.jump_id, null);
+    assert.equal(behindRow.jump_host, '127.0.0.1');
+    assert.equal(behindRow.jump_port, jumpSrv.port);
+    assert.equal(behindRow.jump_username, 'ops');
+    assert.equal(behindRow.jump_host_key_sha256, jumpSrv.fingerprint);
+    assert.equal(behindRow.verified, 0, 'legacy proxy_jump key row must start unverified until re-tested');
+    const behindCred = first.secrets.open(behindRow.sealed, 'ssh-target:' + behindId);
+    assert.equal(behindCred.private_key, behindKey);
+    assert.equal(behindCred.jump_private_key, jumpKey);
+
+    const pwRow = first.get('SELECT * FROM ssh_targets WHERE id=?', pwId);
+    assert.equal(pwRow.auth, 'password');
+    assert.equal(pwRow.route, 'tunnel');
+    assert.equal(pwRow.verified, 0);
+    assert.equal(pwRow.verified_at, null);
+
+    // SshAccess must issue null because ALL legacy rows default to verified=0.
+    assert.equal(sshAccess.issue({ store: first, repository: '101', task: 't1', role: 'dev', trusted: true, live: () => true }), null);
+
+    // Option A: legacy key rows re-verify in place using control-plane sealed keys (no need to re-paste private keys).
+    const reVerified = await testSshTarget(first, 'admin', behindId, '101');
+    assert.equal(reVerified.ok, true, JSON.stringify(reVerified));
+    assert.equal(reVerified.verified, true);
+    const grantAfter = sshAccess.issue({ store: first, repository: '101', task: 't2', role: 'qa', trusted: true, live: () => true });
+    assert.ok(grantAfter);
+    assert.deepEqual(grantAfter.payload.allowed, [behindId], 'only re-verified legacy key row becomes usable');
+    grantAfter.close();
+
+    // Legacy password row cannot be re-verified via testSshTarget.
+    assert.deepEqual(await testSshTarget(first, 'admin', pwId, null), { ok: false, error: 'ssh_password_not_supported' });
+  } finally {
+    first.close();
+  }
+
+  // 3. Reopen Store a SECOND time to prove migration idempotence (verified rows stay verified; unverified/password rows stay disabled).
+  const reopened = new Store(dbPath, masterKey);
+  t.after(() => reopened.close());
+  const bastionAgain = reopened.get('SELECT * FROM ssh_targets WHERE id=?', jumpId);
+  const behindAgain = reopened.get('SELECT * FROM ssh_targets WHERE id=?', behindId);
+  const pwAgain = reopened.get('SELECT * FROM ssh_targets WHERE id=?', pwId);
+  assert.equal(bastionAgain.verified, 0);
+  assert.equal(behindAgain.verified, 1, 'second startup must preserve already re-verified key target');
+  assert.ok(typeof behindAgain.verified_at === 'string' && behindAgain.verified_at.length > 0);
+  assert.equal(behindAgain.jump_host, '127.0.0.1');
+  assert.equal(behindAgain.jump_port, jumpSrv.port);
+  assert.equal(reopened.secrets.open(behindAgain.sealed, 'ssh-target:' + behindId).jump_private_key, jumpKey);
+  assert.equal(pwAgain.verified, 0);
+  assert.equal(pwAgain.verified_at, null);
+
+  // Mid-test state mutation (e.g. relay_node or verified changed while testSshTarget is in flight) is caught by current().
+  const origCheckAuth = reopened.checkAuthorization.bind(reopened);
+  let mutatedOnce = false;
+  reopened.checkAuthorization = () => {
+    origCheckAuth();
+    if (!mutatedOnce) {
+      mutatedOnce = true;
+      reopened.run("UPDATE ssh_targets SET relay_node='edge-1' WHERE id=?", behindId);
+    }
+  };
+  const midTestChanged = await testSshTarget(reopened, 'admin', behindId, '101');
+  reopened.checkAuthorization = origCheckAuth;
+  assert.deepEqual(midTestChanged, { ok: false, error: 'ssh_target_changed' });
+
+  // Binding a legacy password / unverified global host is refused via API.
+  const h = await harness(t), { admin } = await setup(h), acc = await account(admin);
+  await repository(admin, acc.id, '101');
+  h.store.run(`INSERT INTO ssh_targets(id,owner_project,alias,host,port,username,host_key_sha256,auth,sealed,route,jump_id,allowed_roles,allow_untrusted_pr,public_key,verified)
+    VALUES(?,NULL,'legacy-pw','10.0.0.9',22,'root',?,'password',?,'tunnel',NULL,'[]',0,NULL,0)`,
+    pwId, 'SHA256:' + 'P'.repeat(43), h.store.secrets.seal({ password: 'secret-pw' }, 'ssh-target:' + pwId));
+  assert.equal((await admin(`/api/repositories/101/ssh-targets/${pwId}/binding`, 'PUT', {})).value.error, 'ssh_target_unverified');
+  assert.deepEqual((await admin(`/api/ssh-targets/${pwId}/test`, 'POST', {})).value, { ok: false, error: 'ssh_password_not_supported' });
 });

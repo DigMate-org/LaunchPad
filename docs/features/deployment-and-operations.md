@@ -57,6 +57,8 @@ BOT_BUILD_CONTEXT=. docker compose --project-directory . -f docker/compose.yaml 
 | `BOT_COOKIE_SECURE` | `false` | 设为 `true` 强制 Secure Cookie（经 HTTPS 访问也会自动启用） |
 | `BOT_PROJECT_EGRESS` | `true` | 设为 `false` 关闭项目电脑默认外网出口 |
 | `BOT_COMMAND_TIMEOUT_MAX_SECONDS` | `600` | 模型命令显式超时的统一上限（秒，1–2147363） |
+| `BOT_SSH_TUNNEL_PER_GRANT` / `BOT_SSH_TUNNEL_PER_COMPUTER` | `32` / `64` | 控制面统一 SSH 隧道单次运行（1–512）与单项目电脑（1–1024）最大并发连接数（经 grant 同步至容器代理） |
+| `BOT_SSH_TUNNEL_IDLE_MS` / `BOT_SSH_TUNNEL_LIFETIME_MS` / `BOT_SSH_TUNNEL_CONNECT_MS` | `3600000` / `28800000` / `15000` | 控制面统一 SSH 隧道空闲超时（毫秒，默认 60 分钟，`0` 关闭）、最长存活（默认 8 小时，`0` 关闭）与建连超时（默认 15 秒）；任务结束或撤权始终立即断开 |
 | `BOT_MENTION_NAMES` | `bot,agent-ci-infra-bot` | 评论中 `@` 触发检视的名字（逗号分隔，`off` 关闭） |
 | `BOT_OBSOLETE_FAILURE_DAYS` | `7` | 临时/平台类失败自动移出「待处理」的天数 |
 | `BOT_PUBLIC_BOARD_COOLDOWN_MS` | `300000` | 公开看板按仓库的 Webhook 刷新冷却窗口（毫秒，整数 `>= 0`；设为 `0` 关闭冷却防抖） |

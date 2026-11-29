@@ -122,26 +122,30 @@ label.check{flex-direction:row;align-items:flex-start;gap:8px;font-size:var(--fo
 .ssh-targets-subhead h4,.ssh-targets-subhead h3{margin:0}
 .ssh-target-editor{margin:var(--space-3) 0;padding:var(--space-4);border:1px solid var(--color-border);border-radius:var(--radius-3);background:var(--color-surface-alt);min-width:0}
 .ssh-target-editor>h3,.ssh-target-editor>h4{margin:0}
+.ssh-key-only-notice{margin:var(--space-2) 0;padding:var(--space-3) var(--space-4);border:1px solid var(--color-info-border);border-radius:var(--radius-2);background:var(--color-info-bg);color:var(--color-text);font-size:var(--font-size-label);line-height:var(--line-height-relaxed);overflow-wrap:anywhere}
+.ssh-key-block,.ssh-jump-group,.ssh-jump-key-wrap{display:grid;gap:var(--space-2);min-width:0}
+.ssh-jump-group{padding:var(--space-3);border:1px solid var(--color-border);border-radius:var(--radius-2);background:var(--color-surface)}
+.ssh-jump-key-wrap[hidden]{display:none}
 .ssh-alias-cell{display:flex;flex-wrap:wrap;align-items:center;gap:var(--space-2);min-width:0}
-.ssh-address-cell{min-width:0}
+.ssh-address-cell,.ssh-status-cell,.ssh-channel-cell{min-width:0}
 .ssh-address-cell>code{display:block;font-size:var(--font-size-1);color:var(--color-text);overflow-wrap:anywhere}
 .ssh-target-meta{margin:var(--space-1) 0 0;font-size:var(--font-size-1);overflow-wrap:anywhere}
 .ssh-bound-projects{display:flex;flex-wrap:wrap;gap:var(--space-1) var(--space-2);align-items:center;min-width:0}
 .ssh-bound-project-link{color:var(--color-brand);text-decoration:none;text-underline-offset:3px;font-size:var(--font-size-1);overflow-wrap:anywhere}
 .ssh-bound-project-link:hover{text-decoration:underline}
 .ssh-target-actions{display:flex;flex-wrap:wrap;gap:var(--space-2);align-items:center;min-width:0}.ssh-target-actions>p{flex-basis:100%;margin:0}
-.ssh-target-table-global th:nth-child(1){width:15%}.ssh-target-table-global th:nth-child(2){width:25%}.ssh-target-table-global th:nth-child(3){width:13%}.ssh-target-table-global th:nth-child(4){width:21%}.ssh-target-table-global th:nth-child(5){width:26%}
-.ssh-target-table-bind th:nth-child(1){width:22%}.ssh-target-table-bind th:nth-child(2){width:40%}.ssh-target-table-bind th:nth-child(3){width:14%}.ssh-target-table-bind th:nth-child(4){width:24%}
-.ssh-target-table-project th:nth-child(1){width:18%}.ssh-target-table-project th:nth-child(2){width:34%}.ssh-target-table-project th:nth-child(3){width:12%}.ssh-target-table-project th:nth-child(4){width:36%}
-.ssh-target-table-readonly th:nth-child(1){width:24%}.ssh-target-table-readonly th:nth-child(2){width:58%}.ssh-target-table-readonly th:nth-child(3){width:18%}
+.ssh-target-table-global th:nth-child(1){width:14%}.ssh-target-table-global th:nth-child(2){width:24%}.ssh-target-table-global th:nth-child(3){width:17%}.ssh-target-table-global th:nth-child(4){width:19%}.ssh-target-table-global th:nth-child(5){width:26%}
+.ssh-target-table-bind th:nth-child(1){width:22%}.ssh-target-table-bind th:nth-child(2){width:34%}.ssh-target-table-bind th:nth-child(3){width:22%}.ssh-target-table-bind th:nth-child(4){width:22%}
+.ssh-target-table-project th:nth-child(1){width:16%}.ssh-target-table-project th:nth-child(2){width:30%}.ssh-target-table-project th:nth-child(3){width:20%}.ssh-target-table-project th:nth-child(4){width:34%}
+.ssh-target-table-readonly th:nth-child(1){width:26%}.ssh-target-table-readonly th:nth-child(2){width:32%}.ssh-target-table-readonly th:nth-child(3){width:42%}
 @media(max-width:900px){.ssh-target-table thead{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
-.ssh-target-table,.ssh-target-table tbody{display:block}.ssh-target-table tr{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:var(--space-1) var(--space-3);padding:var(--space-3) 0;border-bottom:1px solid var(--color-border)}
+.ssh-target-table,.ssh-target-table tbody{display:block}.ssh-target-table tr{display:grid;grid-template-columns:minmax(0,1fr);gap:var(--space-2);padding:var(--space-3) 0;border-bottom:1px solid var(--color-border)}
 .ssh-target-table tr:last-child{border-bottom:0}.ssh-target-table td{display:block;padding:0;border:0;min-width:0}
-.ssh-target-table td[data-label="连接方式"]{grid-column:2;grid-row:1;color:var(--color-text-muted);font-size:var(--font-size-1)}
-.ssh-target-table td[data-label="地址"]{grid-column:1/-1}
-.ssh-target-table td[data-label="已绑定项目"]{grid-column:1/-1;margin-top:var(--space-1)}
+.ssh-target-table td[data-label="验证状态"] .ssh-status-cell{display:flex;flex-wrap:wrap;align-items:center;gap:var(--space-2)}
+.ssh-target-table td[data-label="验证状态"] .ssh-target-meta{margin:0}
+.ssh-target-table td[data-label="已绑定项目"]{margin-top:var(--space-1)}
 .ssh-target-table td[data-label="已绑定项目"]::before{content:"已绑定项目：";display:block;color:var(--color-text-muted);font-size:var(--font-size-1);margin-bottom:2px}
-.ssh-target-table td[data-label="操作"]{grid-column:1/-1;margin-top:var(--space-2)}
+.ssh-target-table td[data-label="操作"]{margin-top:var(--space-1)}
 .ssh-target-table button{min-height:var(--control-min)}}
 .add-model{margin-top:8px}.add-model>summary{font-weight:600;color:var(--color-brand)}.add-model .side-card{border:0;padding:8px 0 0}
 .member-add{margin-top:8px}.member-add select{width:auto;min-width:220px}
@@ -322,7 +326,7 @@ label.check{flex-direction:row;align-items:flex-start;gap:8px;font-size:var(--fo
 button.quiet.destructive{color:#a02b31}
 @media(min-width:761px){.external-group .row.has-actions{grid-template-columns:minmax(0,1fr) auto max-content}}
 /* In-page confirmation (confirmDialog in views.js) */
-dialog.confirm-dialog{width:min(500px,calc(100vw - 24px));padding:0;border:0;border-radius:10px;box-shadow:0 20px 56px #0f2f3b47;overflow:hidden}
+dialog.confirm-dialog{width:min(500px,calc(100vw - 24px));max-height:calc(100dvh - 24px);padding:0;border:0;border-radius:10px;background:var(--color-surface);color:var(--color-text);box-shadow:0 20px 56px #0f2f3b47;overflow-y:auto}
 dialog.confirm-dialog::backdrop{background:#16374485}
 .confirm-form{gap:0}
 .confirm-head{display:flex;align-items:center;gap:12px;padding:22px 24px 8px}

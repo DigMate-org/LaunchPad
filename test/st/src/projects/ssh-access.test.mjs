@@ -3,25 +3,25 @@ import assert from 'node:assert/strict';
 import { createHash, generateKeyPairSync } from 'node:crypto';
 import { once } from 'node:events';
 import { spawn } from 'node:child_process';
-import { createServer as createHttpServer } from 'node:http';
-import { createServer as createTcpServer } from 'node:net';
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
+import { createServer as createHttpServer, request as httpRequest } from 'node:http';
+import { createServer as createTcpServer, connect as tcpConnect } from 'node:net';
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import ssh2 from 'ssh2';
 import { harness, setup, account, repository } from '../../../fixtures/helpers.mjs';
-import { sshAccess } from '../../../../dist/projects/ssh-access.js';
+import { DEFAULT_SSH_TUNNEL_LIMITS, SshAccess, resolveSshTunnelLimits, sshAccess, sshPublicKey } from '../../../../dist/projects/ssh-access.js';
 import { configuredRedactor } from '../../../../dist/core/redaction.js';
 import { traceEvent } from '../../../../dist/tasks/trace.js';
 import { SshAgentBroker } from '../../../../runner/ssh-agent.mjs';
 import { publicKeyLine, renderSshConfig } from '../../../../runner/ssh-config.mjs';
 
-// Real OpenSSH (ssh, sshd-side ssh2 on loopback) against the control plane's grant checks and the computer's agent
-// broker: what a task's `ssh <alias>` does on a project computer, with -F instead of the image's system include.
+// Real OpenSSH (ssh, scp, rsync, -L/-R port forwarding against ssh2 servers on loopback) via the control plane's
+// unified tunnel (direct + jump-host forwardOut) and the computer's agent broker (#1379, #1434).
 const code = fileURLToPath(new URL('../../../../runner', import.meta.url));
-// ssh2's generator drops a leading zero byte of some ed25519 keys (about 1 in 250) and then cannot parse them itself;
-// ssh-keygen keys are not affected. Draw again until both halves parse.
+const sftpServerPath = ['/usr/lib/openssh/sftp-server', '/usr/lib/sftp-server', '/usr/libexec/openssh/sftp-server'].find(p => existsSync(p));
+
 function generated(type, options) {
   for (;;) {
     const pair = ssh2.utils.generateKeyPairSync(type, options);
@@ -31,28 +31,104 @@ function generated(type, options) {
 const keyPair = () => generated('ed25519').private;
 const rsaKey = () => generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey.export({ format: 'pem', type: 'pkcs1' });
 
-function sshServer(users) {
-  const seen = { auth: [], commands: [] };
-  const server = new ssh2.Server({ hostKeys: [rsaKey()] }, client => {
+function sshServer({ hostKey = keyPair(), users, workdir, allowTcpip = false, allowForwardIn = false }) {
+  const seen = { auth: [], commands: [], tcpip: [], connections: 0, active: 0 };
+  const clients = new Set();
+  const server = new ssh2.Server({ hostKeys: [hostKey] }, client => {
+    clients.add(client);
+    seen.connections++;
+    seen.active++;
+    const remoteForwardServers = [];
+    client.on('close', () => {
+      clients.delete(client);
+      seen.active--;
+      for (const srv of remoteForwardServers) try { srv.close(); } catch {}
+    });
     client.on('error', () => {});
     client.on('authentication', ctx => {
       seen.auth.push(`${ctx.username}:${ctx.method}`);
       const user = users[ctx.username];
-      if (user?.password !== undefined && ctx.method === 'password' && ctx.password === user.password) return ctx.accept();
       if (user?.key && ctx.method === 'publickey' && ctx.key.data.equals(user.key.getPublicSSH())) {
         if (!ctx.signature) return ctx.accept();
         if (user.key.verify(ctx.blob, ctx.signature, ctx.hashAlgo) === true) return ctx.accept();
       }
-      ctx.reject(['publickey', 'password']);
+      ctx.reject(['publickey']);
     });
-    client.on('ready', () => client.on('session', accept => accept().on('exec', (acceptExec, _reject, info) => {
-      seen.commands.push(info.command);
-      const stream = acceptExec();
-      stream.write(`ran ${info.command}\n`);
-      stream.exit(0); stream.end();
-    })));
+    client.on('ready', () => {
+      client.on('session', accept => {
+        const session = accept();
+        session.on('exec', (acceptExec, _reject, info) => {
+          seen.commands.push(info.command);
+          const stream = acceptExec();
+          if (workdir && /^(?:rsync |scp )/.test(info.command)) {
+            const child = spawn('/bin/sh', ['-c', info.command], { cwd: workdir, stdio: ['pipe', 'pipe', 'pipe'] });
+            stream.pipe(child.stdin);
+            child.stdout.pipe(stream, { end: false });
+            child.stderr.pipe(stream.stderr, { end: false });
+            child.on('close', exitCode => { stream.exit(exitCode ?? 1); stream.end(); });
+            child.on('error', () => { stream.exit(1); stream.end(); });
+            stream.on('close', () => { try { child.kill('SIGKILL'); } catch {} });
+          } else {
+            stream.write(`ran ${info.command}\n`);
+            stream.exit(0);
+            stream.end();
+          }
+        });
+        if (workdir && sftpServerPath) {
+          session.on('subsystem', (acceptSub, rejectSub, info) => {
+            if (info.name !== 'sftp') return rejectSub();
+            const stream = acceptSub();
+            const child = spawn(sftpServerPath, ['-d', workdir], { cwd: workdir, stdio: ['pipe', 'pipe', 'pipe'] });
+            stream.pipe(child.stdin);
+            child.stdout.pipe(stream, { end: false });
+            child.stderr.pipe(stream.stderr, { end: false });
+            child.on('close', exitCode => { stream.exit(exitCode ?? 0); stream.end(); });
+            child.on('error', () => { stream.exit(1); stream.end(); });
+            stream.on('close', () => { try { child.kill('SIGKILL'); } catch {} });
+          });
+        }
+      });
+      if (allowTcpip) {
+        client.on('tcpip', (accept, reject, info) => {
+          seen.tcpip.push(`${info.destIP}:${info.destPort}`);
+          const sock = tcpConnect(info.destPort, info.destIP);
+          sock.on('error', () => { try { reject(); } catch {} });
+          sock.once('connect', () => {
+            const stream = accept();
+            stream.pipe(sock);
+            sock.pipe(stream);
+            stream.on('error', () => sock.destroy());
+            sock.on('error', () => stream.destroy());
+          });
+        });
+      }
+      if (allowForwardIn) {
+        client.on('request', (accept, reject, name, info) => {
+          if (name !== 'tcpip-forward') return reject?.();
+          const listener = createTcpServer(incoming => {
+            const addr = listener.address();
+            client.forwardOut(info.bindAddr || '127.0.0.1', addr.port, incoming.remoteAddress || '127.0.0.1', incoming.remotePort || 12345, (err, stream) => {
+              if (err || !stream) { incoming.destroy(); return; }
+              incoming.pipe(stream);
+              stream.pipe(incoming);
+              incoming.on('error', () => stream.destroy());
+              stream.on('error', () => incoming.destroy());
+            });
+          });
+          listener.on('error', () => reject?.());
+          listener.listen(info.bindPort, info.bindAddr || '127.0.0.1', () => {
+            remoteForwardServers.push(listener);
+            accept?.(listener.address().port);
+          });
+        });
+      }
+    });
   });
-  return { server, seen };
+  const close = () => new Promise(resolve => {
+    for (const c of clients) try { c.end(); } catch {}
+    server.close(resolve);
+  });
+  return { server, close, seen, fingerprint: 'SHA256:' + createHash('sha256').update(ssh2.utils.parseKey(hostKey).getPublicSSH()).digest('base64').replace(/=+$/, '') };
 }
 
 function run(file, args, env) {
@@ -66,76 +142,201 @@ function run(file, args, env) {
   });
 }
 
-test('a registered process group uses its run\'s targets with native ssh; other processes, setsid and revoked runs get ssh_target_denied', { timeout: 120_000 }, async t => {
+async function freePort() {
+  const probe = createTcpServer();
+  probe.listen(0, '127.0.0.1');
+  await once(probe, 'listening');
+  const { port } = probe.address();
+  await new Promise(resolve => probe.close(resolve));
+  return port;
+}
+
+test('verified key-only targets hide real addresses, work for all roles, support jump forwardOut, scp, rsync, and -L/-R port forwarding', { timeout: 120_000 }, async t => {
   const h = await harness(t), { admin } = await setup(h), acc = await account(admin);
   await repository(admin, acc.id, '101');
-  const keys = { direct: keyPair(), tunnel: generated('rsa', { bits: 2048 }).private, qa: keyPair(), pinned: keyPair() };
-  const parsed = Object.fromEntries(Object.entries(keys).map(([name, key]) => [name, ssh2.utils.parseKey(key)]));
-  const { server, seen } = sshServer({ deploy: { key: parsed.direct }, tunnel: { key: parsed.tunnel }, board: { password: 'p!4z' }, qa: { key: parsed.qa } });
-  server.listen(0, '127.0.0.1'); await once(server, 'listening');
-  t.after(() => new Promise(resolve => server.close(resolve)));
-  // A slow echo service behind a tunnel: it answers after the caller has finished sending.
-  const echo = createTcpServer({ allowHalfOpen: true }, socket => {
-    socket.on('data', data => setTimeout(() => socket.write(data), 150));
-    socket.on('end', () => setTimeout(() => socket.end(), 300));
-  });
-  echo.listen(0, '127.0.0.1'); await once(echo, 'listening');
-  t.after(() => new Promise(resolve => echo.close(resolve)));
-  // A listener the caller might name instead of the registered address: it must never see a connection.
-  let decoy = 0;
-  const elsewhere = createTcpServer(socket => { decoy++; socket.destroy(); });
-  elsewhere.listen(0, '127.0.0.1'); await once(elsewhere, 'listening');
-  t.after(() => new Promise(resolve => elsewhere.close(resolve)));
-  const port = server.address().port;
-  const hostKey = await new Promise(resolve => {
-    const probe = new ssh2.Client();
-    probe.on('error', () => {});
-    probe.connect({ host: '127.0.0.1', port, username: 'none', hostVerifier: key => { resolve('SHA256:' + createHash('sha256').update(key).digest('base64').replace(/=+$/, '')); return false; } });
-  });
-  const base = { host: '127.0.0.1', port, host_key_sha256: hostKey, allowed_roles: ['dev'] };
-  const project = '/api/repositories/101/ssh-targets';
-  const create = async body => { const reply = await admin(project, 'POST', body); assert.equal(reply.status, 201, JSON.stringify(reply.value)); return reply.value.id; };
-  const ids = {
-    direct: await create({ ...base, alias: 'build-box', username: 'deploy', auth: 'key', private_key: keys.direct }),
-    tunnel: await create({ ...base, alias: 'lab-board', username: 'tunnel', auth: 'key', private_key: keys.tunnel, route: 'tunnel' }),
-    password: await create({ ...base, alias: 'old-board', username: 'board', auth: 'password', password: 'p!4z' }),
-    qa: await create({ ...base, alias: 'qa-only', username: 'qa', auth: 'key', private_key: keys.qa, allowed_roles: ['qa'] }),
-    pinned: await create({ ...base, alias: 'wrong-pin', username: 'deploy', auth: 'key', private_key: keys.pinned, host_key_sha256: 'SHA256:' + 'B'.repeat(43) }),
-    relayed: await create({ ...base, alias: 'relay-box', username: 'relay', auth: 'password', password: 'r3r3', route: 'tunnel', relay_node: 'lab-node-1' }),
-    echo: await create({ ...base, port: echo.address().port, alias: 'echo-box', username: 'echo', auth: 'password', password: 'e1e1', route: 'tunnel' }),
+
+  const remoteDir = mkdtempSync(join(tmpdir(), 'ssh-remote-'));
+  const localDir = mkdtempSync(join(tmpdir(), 'ssh-local-'));
+  t.after(() => { rmSync(remoteDir, { recursive: true, force: true }); rmSync(localDir, { recursive: true, force: true }); });
+
+  const keys = {
+    direct: keyPair(),
+    jumped: generated('rsa', { bits: 2048 }).private,
+    jumpKey: keyPair(),
+    untrustedAllowed: keyPair(),
+    unverified: keyPair(),
+    relayed: keyPair(),
   };
-  // A relay node is a tunnel setting; it is reserved for compute nodes and refused on other routes.
-  assert.equal((await admin(`${project}/${ids.relayed}`, 'PUT', { route: 'direct' })).status, 400);
-  // One dedicated key per target: a key registered once is refused for another host.
-  assert.equal((await admin(project, 'POST', { ...base, alias: 'reuse', username: 'deploy', auth: 'key', private_key: keys.direct })).status, 409);
+  const parsed = Object.fromEntries(Object.entries(keys).map(([name, key]) => [name, ssh2.utils.parseKey(key)]));
+
+  const targetSrv = sshServer({
+    hostKey: keyPair(),
+    users: {
+      deploy: { key: parsed.direct },
+      behind: { key: parsed.jumped },
+      open: { key: parsed.untrustedAllowed },
+      relay: { key: parsed.relayed },
+    },
+    workdir: remoteDir,
+    allowTcpip: true,
+    allowForwardIn: true,
+  });
+  targetSrv.server.listen(0, '127.0.0.1'); await once(targetSrv.server, 'listening');
+  t.after(() => targetSrv.close());
+
+  const jumpSrv = sshServer({
+    hostKey: rsaKey(),
+    users: { bastion: { key: parsed.jumpKey } },
+    allowTcpip: true,
+  });
+  jumpSrv.server.listen(0, '127.0.0.1'); await once(jumpSrv.server, 'listening');
+  t.after(() => jumpSrv.close());
+
+  // Backend TCP echo service for -L local port forwarding & half-close verification.
+  const backendEcho = createTcpServer({ allowHalfOpen: true }, socket => {
+    socket.on('data', data => socket.write(Buffer.concat([Buffer.from('echo:'), data])));
+    socket.on('end', () => socket.end());
+  });
+  backendEcho.listen(0, '127.0.0.1'); await once(backendEcho, 'listening');
+  t.after(() => new Promise(resolve => backendEcho.close(resolve)));
+
+  // Local TCP service exposed remotely via -R remote port forwarding.
+  const localService = createTcpServer(socket => {
+    socket.on('data', data => { socket.write(Buffer.concat([Buffer.from('local:'), data])); socket.end(); });
+  });
+  localService.listen(0, '127.0.0.1'); await once(localService, 'listening');
+  t.after(() => new Promise(resolve => localService.close(resolve)));
+
+  // A decoy listener the caller might pass as extra args to ssh-gate: it must never receive a connection.
+  let decoyHits = 0;
+  const decoy = createTcpServer(socket => { decoyHits++; socket.destroy(); });
+  decoy.listen(0, '127.0.0.1'); await once(decoy, 'listening');
+  t.after(() => new Promise(resolve => decoy.close(resolve)));
+
+  const targetPort = targetSrv.server.address().port;
+  const jumpPort = jumpSrv.server.address().port;
+  const project = '/api/repositories/101/ssh-targets';
+
+  const probeAndCreate = async ({ alias, address, private_key, jump_address = null, jump_private_key, allow_untrusted_pr = false, relay_node }) => {
+    const p = await admin(`${project}/probe`, 'POST', {
+      address, private_key, jump_address, ...(jump_private_key ? { jump_private_key } : {}),
+    });
+    assert.equal(p.value.ok, true, JSON.stringify(p.value));
+    const created = await admin(project, 'POST', {
+      alias, address, private_key, jump_address,
+      ...(jump_private_key ? { jump_private_key } : {}),
+      allow_untrusted_pr,
+      ...(relay_node ? { relay_node } : {}),
+      probe_token: p.value.probe_token,
+    });
+    assert.equal(created.status, 201, JSON.stringify(created.value));
+    return created.value.id;
+  };
+
+  const ids = {
+    direct: await probeAndCreate({ alias: 'build-box', address: `deploy@127.0.0.1:${targetPort}`, private_key: keys.direct }),
+    jumped: await probeAndCreate({
+      alias: 'lab-behind',
+      address: `behind@127.0.0.1:${targetPort}`,
+      private_key: keys.jumped,
+      jump_address: `bastion@127.0.0.1:${jumpPort}`,
+      jump_private_key: keys.jumpKey,
+    }),
+    untrustedAllowed: await probeAndCreate({
+      alias: 'pr-box',
+      address: `open@127.0.0.1:${targetPort}`,
+      private_key: keys.untrustedAllowed,
+      allow_untrusted_pr: true,
+    }),
+    relayed: await probeAndCreate({
+      alias: 'relay-box',
+      address: `relay@127.0.0.1:${targetPort}`,
+      private_key: keys.relayed,
+      relay_node: 'lab-node-1',
+    }),
+  };
+
+  // Insert an unverified key host and a legacy password host directly into SQLite: both must be strictly refused!
+  const unverifiedId = 'e'.repeat(48);
+  const legacyPwId = 'f'.repeat(48);
+  h.store.run(`INSERT INTO ssh_targets(id,owner_project,alias,host,port,username,host_key_sha256,auth,sealed,route,jump_id,allowed_roles,allow_untrusted_pr,public_key,verified)
+    VALUES(?,'101','unverified-box','127.0.0.1',?,'deploy',?,'key',?,'tunnel',NULL,'[]',0,?,0)`,
+    unverifiedId, targetPort, targetSrv.fingerprint, h.store.secrets.seal({ private_key: keys.unverified }, 'ssh-target:' + unverifiedId), sshPublicKey(keys.unverified));
+  h.store.run(`INSERT INTO ssh_targets(id,owner_project,alias,host,port,username,host_key_sha256,auth,sealed,route,jump_id,allowed_roles,allow_untrusted_pr,public_key,verified)
+    VALUES(?,'101','legacy-pw-box','127.0.0.1',?,'root',?,'password',?,'tunnel',NULL,'[]',0,NULL,0)`,
+    legacyPwId, targetPort, targetSrv.fingerprint, h.store.secrets.seal({ password: 'p!4z' }, 'ssh-target:' + legacyPwId));
 
   const gateway = createHttpServer((req, res) => { if (!sshAccess.request(req, res)) { res.statusCode = 404; res.end(); } });
   gateway.on('upgrade', (req, socket, head) => { if (!sshAccess.upgrade(req, socket, head)) socket.destroy(); });
   gateway.listen(0, '127.0.0.1'); await once(gateway, 'listening');
   t.after(() => new Promise(resolve => { gateway.closeAllConnections(); gateway.close(resolve); }));
-  // The agent socket must stay below the 107-byte sun_path limit, also inside deep worktree TMPDIRs.
+  const gatewayUrl = `http://127.0.0.1:${gateway.address().port}`;
+
   let dir = mkdtempSync(join(tmpdir(), 'ssh-'));
   if (Buffer.byteLength(join(dir, 'agent.sock')) >= 100) { rmSync(dir, { recursive: true, force: true }); dir = mkdtempSync(join('/tmp', 'ssh-')); }
   const socket = join(dir, 'agent.sock'), keyDir = join(dir, 'keys');
   t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const broker = await new SshAgentBroker({ socketPath: socket, upstream: { url: `http://127.0.0.1:${gateway.address().port}` } }).start();
+  const broker = await new SshAgentBroker({ socketPath: socket, upstream: { url: gatewayUrl } }).start();
   t.after(() => broker.close());
 
-  let running = true;
-  const grant = sshAccess.issue({ store: h.store, repository: '101', task: 'task-1', role: 'dev', trusted: true, live: () => running });
-  assert.deepEqual(new Set(grant.payload.allowed), new Set([ids.direct, ids.tunnel, ids.password, ids.pinned, ids.relayed, ids.echo]));
-  assert.equal(grant.payload.password, true);
-  assert.ok(!JSON.stringify(grant.payload).includes('p!4z') && !JSON.stringify(grant.payload).includes('PRIVATE KEY'));
-  mkdirSync(keyDir);
-  for (const row of grant.payload.targets) if (row.auth === 'key') writeFileSync(join(keyDir, row.id + '.pub'), publicKeyLine(row));
-  const config = join(dir, 'ssh_config');
-  writeFileSync(config, renderSshConfig(grant.payload.targets, { node: process.execPath, code, socket, keys: keyDir }));
-  // Paths reach the shell scripts below as environment variables, never spliced into the script text.
-  const env = { PATH: process.env.PATH, HOME: dir, LANG: 'C.UTF-8', ...broker.environment(grant.payload),
-    SSH_CONFIG_FILE: config, NODE: process.execPath, GATE: join(code, 'ssh-gate.mjs'), HELPER: join(code, 'ssh-askpass.mjs'), AGENT_SOCKET: socket };
-  assert.equal(env.SSH_ASKPASS_REQUIRE, 'force');
+  // 1. All roles (dev, qa, reviewer, release) receive the exact same verified key-only targets!
+  for (const role of ['dev', 'qa', 'reviewer', 'release']) {
+    const roleGrant = sshAccess.issue({ store: h.store, repository: '101', task: `task-${role}`, role, trusted: true, live: () => true });
+    assert.ok(roleGrant, `role ${role} should receive grant`);
+    assert.deepEqual(new Set(roleGrant.payload.allowed), new Set([ids.direct, ids.jumped, ids.untrustedAllowed, ids.relayed]));
+    assert.equal(roleGrant.payload.targets.some(item => item.id === unverifiedId || item.id === legacyPwId), false);
+    // Grant payload NEVER exposes real IP, real ports, jump addresses, or private keys!
+    const serialized = JSON.stringify(roleGrant.payload);
+    assert.ok(!serialized.includes('127.0.0.1'), 'grant payload leaked IP');
+    assert.ok(!serialized.includes(String(targetPort)), 'grant payload leaked target port');
+    assert.ok(!serialized.includes(String(jumpPort)), 'grant payload leaked jump port');
+    assert.ok(!serialized.includes('bastion'), 'grant payload leaked jump username');
+    assert.ok(!serialized.includes('PRIVATE KEY'), 'grant payload leaked private key');
+    assert.equal(Object.hasOwn(roleGrant.payload, 'password'), false);
+    roleGrant.close();
+  }
 
-  // The daemon registers a command's shell right after spawning it; every process in that group may use the grant.
+  // 2. Untrusted PR only gets targets with allow_untrusted_pr = true.
+  const untrustedGrant = sshAccess.issue({ store: h.store, repository: '101', task: 'task-pr', role: 'qa', trusted: false, live: () => true });
+  assert.deepEqual(untrustedGrant.payload.allowed, [ids.untrustedAllowed]);
+  untrustedGrant.close();
+
+  // 3. /v1/ssh/password endpoint is completely removed (404 not_found).
+  let running = true;
+  const grant = sshAccess.issue({ store: h.store, repository: '101', task: 'task-main', role: 'qa', trusted: true, live: () => running });
+  t.after(() => grant.close());
+  const pwResp = await fetch(`${gatewayUrl}/v1/ssh/password`, {
+    method: 'POST',
+    headers: { authorization: `Bearer ${grant.payload.grant}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ target: legacyPwId }),
+  });
+  assert.equal(pwResp.status, 404);
+
+  mkdirSync(keyDir);
+  for (const row of grant.payload.targets) writeFileSync(join(keyDir, row.id + '.pub'), publicKeyLine(row));
+  const config = join(dir, 'ssh_config');
+  const renderedConfig = renderSshConfig(grant.payload.targets, { node: process.execPath, code, socket, keys: keyDir });
+  writeFileSync(config, renderedConfig);
+
+  // Verify generated ssh_config hides all real addresses/ports/jump hosts and allows port forwarding.
+  assert.ok(!renderedConfig.includes('127.0.0.1'), 'ssh_config leaked real IP');
+  assert.ok(!renderedConfig.includes(String(targetPort)), 'ssh_config leaked target port');
+  assert.ok(!renderedConfig.includes(String(jumpPort)), 'ssh_config leaked jump port');
+  assert.ok(!renderedConfig.includes('bastion'), 'ssh_config leaked jump user');
+  assert.doesNotMatch(renderedConfig, /ClearAllForwardings/i);
+  assert.match(renderedConfig, /^ {2}ServerAliveInterval 60$/m);
+  assert.match(renderedConfig, /^ {2}ServerAliveCountMax 3$/m);
+  assert.match(renderedConfig, /HostName build-box\.ssh\.bot\.invalid/);
+  assert.match(renderedConfig, /HostName lab-behind\.ssh\.bot\.invalid/);
+
+  const env = {
+    PATH: process.env.PATH, HOME: dir, LANG: 'C.UTF-8', ...broker.environment(),
+    SSH_CONFIG_FILE: config, NODE: process.execPath, GATE: join(code, 'ssh-gate.mjs'), AGENT_SOCKET: socket,
+    LOCAL_DIR: localDir,
+  };
+  assert.equal(env.SSH_ASKPASS, undefined);
+  assert.equal(env.SSH_ASKPASS_REQUIRE, undefined);
+
   const registered = async (script, payload = grant.payload) => {
     const pending = run('/bin/sh', ['-c', script], env);
     assert.ok(broker.register(run.last.pid, payload, 'command'));
@@ -143,71 +344,276 @@ test('a registered process group uses its run\'s targets with native ssh; other 
     broker.release(run.last.pid);
     return result;
   };
-  const ssh = alias => `ssh -F "$SSH_CONFIG_FILE" -o BatchMode=no ${alias} hello`;
 
-  const direct = await registered(ssh('build-box'));
+  // 4. Real `ssh -v` direct target: works and hides real IP/port in verbose output!
+  const direct = await registered('ssh -v -F "$SSH_CONFIG_FILE" build-box hello');
   assert.equal(direct.code, 0, direct.stderr);
   assert.equal(direct.stdout, 'ran hello\n');
-  // Newer OpenSSH may warn about the test server's key exchange; a fingerprint complaint must never appear.
-  assert.doesNotMatch(direct.stderr, /ssh_host_key_mismatch|ssh_target_denied/);
-  env.TUNNEL_ID = ids.tunnel; env.DECOY_PORT = String(elsewhere.address().port); env.ECHO_ID = ids.echo;
-  const tunnel = await registered(`${ssh('lab-board')} && "$NODE" "$GATE" tunnel "$AGENT_SOCKET" "$TUNNEL_ID" 127.0.0.1 "$DECOY_PORT" </dev/null >/dev/null`);
-  assert.equal(tunnel.code, 0, tunnel.stderr);
-  const password = await registered(ssh('old-board'));
-  assert.equal(password.code, 0, password.stderr);
-  assert.ok(!password.stdout.includes('p!4z') && !password.stderr.includes('p!4z'));
-  assert.equal(decoy, 0);
-  // Through daemon and control plane, the last answer arrives after the caller ended its side.
-  const halfClosed = await registered('printf ping | "$NODE" "$GATE" tunnel "$AGENT_SOCKET" "$ECHO_ID"');
-  assert.equal(halfClosed.code, 0, halfClosed.stderr);
-  assert.equal(halfClosed.stdout, 'ping');
-  // Only the registered fingerprint is accepted for the host key.
-  const pinned = await registered(ssh('wrong-pin'));
-  assert.equal(pinned.code, 255); assert.match(pinned.stderr, /ssh_host_key_mismatch/); assert.match(pinned.stderr, /Host key verification failed/);
-  const relayed = await registered(ssh('relay-box'));
+  assert.match(direct.stderr, /build-box\.ssh\.bot\.invalid/);
+  assert.ok(!direct.stderr.includes('127.0.0.1'), 'ssh -v leaked real IP');
+  assert.ok(!direct.stderr.includes(String(targetPort)), 'ssh -v leaked real port');
+
+  // 5. Real `ssh -v` through control-plane jump host (ssh2 forwardOut): works, hides jump + target IP/port, and closes jump connection cleanly!
+  const jumped = await registered('ssh -v -F "$SSH_CONFIG_FILE" lab-behind jump-check');
+  assert.equal(jumped.code, 0, jumped.stderr);
+  assert.equal(jumped.stdout, 'ran jump-check\n');
+  assert.match(jumped.stderr, /lab-behind\.ssh\.bot\.invalid/);
+  assert.ok(!jumped.stderr.includes('127.0.0.1'), 'ssh -v leaked real IP');
+  assert.ok(!jumped.stderr.includes(String(targetPort)), 'ssh -v leaked target port');
+  assert.ok(!jumped.stderr.includes(String(jumpPort)), 'ssh -v leaked jump port');
+  assert.ok(!jumped.stderr.includes('bastion'), 'ssh -v leaked jump user');
+  // Wait briefly for TCP teardown and confirm zero leaked jump connections.
+  for (let i = 0; i < 30 && jumpSrv.seen.active > 0; i++) await new Promise(r => setTimeout(r, 50));
+  assert.equal(jumpSrv.seen.active, 0, 'jumpClient connection must close cleanly after ssh exits');
+  assert.ok(jumpSrv.seen.tcpip.includes(`127.0.0.1:${targetPort}`));
+
+  // Extra decoy args to ssh-gate tunnel are ignored; decoy never receives a connection.
+  env.TARGET_ID = ids.direct; env.DECOY_PORT = String(decoy.address().port);
+  await registered('"$NODE" "$GATE" tunnel "$AGENT_SOCKET" "$TARGET_ID" 127.0.0.1 "$DECOY_PORT" </dev/null >/dev/null');
+  assert.equal(decoyHits, 0);
+
+  // 6. Real `scp` file copy (both upload & download) through the unified tunnel.
+  const uploadSrc = join(localDir, 'upload.txt');
+  writeFileSync(uploadSrc, 'hello-via-scp-1434\n');
+  const scpFlag = sftpServerPath ? '' : '-O';
+  const scpUp = await registered(`scp ${scpFlag} -F "$SSH_CONFIG_FILE" "$LOCAL_DIR/upload.txt" build-box:uploaded.txt`);
+  assert.equal(scpUp.code, 0, scpUp.stderr);
+  assert.equal(readFileSync(join(remoteDir, 'uploaded.txt'), 'utf8'), 'hello-via-scp-1434\n');
+  const scpDown = await registered(`scp ${scpFlag} -F "$SSH_CONFIG_FILE" build-box:uploaded.txt "$LOCAL_DIR/downloaded.txt"`);
+  assert.equal(scpDown.code, 0, scpDown.stderr);
+  assert.equal(readFileSync(join(localDir, 'downloaded.txt'), 'utf8'), 'hello-via-scp-1434\n');
+
+  // 7. Real `rsync` sync through the unified tunnel (including through the jump-host target!).
+  writeFileSync(join(localDir, 'sync.txt'), 'hello-via-rsync-1434\n');
+  const rsyncRes = await registered('rsync -e "ssh -F $SSH_CONFIG_FILE" "$LOCAL_DIR/sync.txt" lab-behind:synced.txt');
+  assert.equal(rsyncRes.code, 0, rsyncRes.stderr);
+  assert.equal(readFileSync(join(remoteDir, 'synced.txt'), 'utf8'), 'hello-via-rsync-1434\n');
+
+  // 8. Real `ssh -L` local port forwarding through the unified tunnel.
+  const localForwardPort = await freePort();
+  const fwdChild = spawn('/bin/sh', ['-c', `exec ssh -F "$SSH_CONFIG_FILE" -o ExitOnForwardFailure=yes -L 127.0.0.1:${localForwardPort}:127.0.0.1:${backendEcho.address().port} -N build-box`], {
+    env, detached: true, stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let fwdStderr = '';
+  fwdChild.stderr.on('data', d => { fwdStderr += d; });
+  assert.ok(broker.register(fwdChild.pid, grant.payload, 'command'));
+  try {
+    let replyL = '';
+    for (let attempt = 0; attempt < 40; attempt++) {
+      try {
+        replyL = await new Promise((resolve, reject) => {
+          const s = tcpConnect(localForwardPort, '127.0.0.1');
+          let out = '';
+          s.on('error', reject);
+          s.on('data', d => { out += d; });
+          s.on('end', () => resolve(out));
+          s.on('connect', () => { s.write('ping-L'); s.end(); });
+        });
+        break;
+      } catch {
+        await new Promise(r => setTimeout(r, 100));
+      }
+    }
+    assert.equal(replyL, 'echo:ping-L', `ssh -L failed: ${fwdStderr}`);
+  } finally {
+    try { process.kill(-fwdChild.pid, 'SIGKILL'); } catch {}
+    broker.release(fwdChild.pid);
+  }
+
+  // 9. Real `ssh -R` remote port forwarding through the jump-host tunnel, and verify grant.close() kills jump tunnel cleanly!
+  const remoteForwardPort = await freePort();
+  const revChild = spawn('/bin/sh', ['-c', `exec ssh -F "$SSH_CONFIG_FILE" -o ExitOnForwardFailure=yes -R 127.0.0.1:${remoteForwardPort}:127.0.0.1:${localService.address().port} -N lab-behind`], {
+    env, detached: true, stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let revStderr = '';
+  revChild.stderr.on('data', d => { revStderr += d; });
+  assert.ok(broker.register(revChild.pid, grant.payload, 'command'));
+  try {
+    let replyR = '';
+    for (let attempt = 0; attempt < 40; attempt++) {
+      try {
+        replyR = await new Promise((resolve, reject) => {
+          const s = tcpConnect(remoteForwardPort, '127.0.0.1');
+          let out = '';
+          s.on('error', reject);
+          s.on('data', d => { out += d; });
+          s.on('end', () => resolve(out));
+          s.on('connect', () => s.write('ping-R'));
+        });
+        break;
+      } catch {
+        await new Promise(r => setTimeout(r, 100));
+      }
+    }
+    assert.equal(replyR, 'local:ping-R', `ssh -R failed: ${revStderr}`);
+    assert.ok(jumpSrv.seen.active >= 1, 'jump tunnel should be active while ssh -R runs');
+  } finally {
+    try { process.kill(-revChild.pid, 'SIGKILL'); } catch {}
+    broker.release(revChild.pid);
+  }
+  for (let i = 0; i < 30 && jumpSrv.seen.active > 0; i++) await new Promise(r => setTimeout(r, 50));
+  assert.equal(jumpSrv.seen.active, 0, 'jumpClient must close when client ssh process is killed');
+
+  // 10. Relay node returns ssh_relay_unavailable; unregistered/escaped callers get ssh_target_denied.
+  const relayed = await registered('ssh -F "$SSH_CONFIG_FILE" relay-box hello');
   assert.equal(relayed.code, 255); assert.match(relayed.stderr, /ssh_relay_unavailable/);
-
-  // The QA-only alias, a process outside any registered group, and a process that left its group are refused by name.
-  const qa = await registered(ssh('qa-only'));
-  assert.equal(qa.code, 255); assert.match(qa.stderr, /ssh_target_denied: qa-only/);
-  const outsider = await run('/bin/sh', ['-c', ssh('build-box')], env);
+  const outsider = await run('/bin/sh', ['-c', 'ssh -F "$SSH_CONFIG_FILE" build-box hello'], env);
   assert.equal(outsider.code, 255); assert.match(outsider.stderr, /ssh_target_denied: build-box/);
-  const escaped = await registered(`setsid ${ssh('build-box')}`);
+  const escaped = await registered('setsid ssh -F "$SSH_CONFIG_FILE" build-box hello');
   assert.equal(escaped.code, 255); assert.match(escaped.stderr, /ssh_target_denied/);
-  // The password helper answers only an ssh parent with a prompt for one registered user@host.
-  const askpass = await registered(`"$HELPER" "board@127.0.0.1's password: "`);
-  assert.equal(askpass.code, 1); assert.equal(askpass.stdout, '');
 
-  // Unregistered hosts keep their own settings: the generated config never wraps them.
+  // 11. Unregistered hosts (e.g. git@github.com) keep their own settings.
   const github = await run('ssh', ['-F', config, '-G', 'git@github.com'], env);
   assert.doesNotMatch(github.stdout, /ssh-gate|proxycommand \/|identityagent/i);
 
-  // A revoked role refuses the next connection; so does the end of the run.
-  await admin(`${project}/${ids.direct}`, 'PUT', { allowed_roles: ['qa'] });
-  const revoked = await registered(ssh('build-box'));
-  assert.equal(revoked.code, 255); assert.match(revoked.stderr, /ssh_target_denied/);
+  // 12. Jump host MITM detection during tunnel upgrade blocks connection before targetServer sees anything.
+  const targetConnBeforeMitm = targetSrv.seen.connections;
+  h.store.run('UPDATE ssh_targets SET jump_host_key_sha256=? WHERE id=?', 'SHA256:' + 'M'.repeat(43), ids.jumped);
+  const mitmGrant = sshAccess.issue({ store: h.store, repository: '101', task: 'task-mitm', role: 'dev', trusted: true, live: () => true });
+  const mitmRes = await registered('ssh -F "$SSH_CONFIG_FILE" lab-behind hello', mitmGrant.payload);
+  mitmGrant.close();
+  assert.equal(mitmRes.code, 255);
+  assert.match(mitmRes.stderr, /ssh_jump_host_key_mismatch/);
+  assert.equal(targetSrv.seen.connections, targetConnBeforeMitm, 'target server must never be contacted on jump MITM');
+
+  // 13. Setting verified=0 mid-run or ending the run immediately revokes access.
+  h.store.run('UPDATE ssh_targets SET verified=0 WHERE id=?', ids.direct);
+  const unverifiedMidRun = await registered('ssh -F "$SSH_CONFIG_FILE" build-box hello');
+  assert.equal(unverifiedMidRun.code, 255); assert.match(unverifiedMidRun.stderr, /ssh_target_denied/);
   running = false;
-  const ended = await registered(ssh('old-board'));
+  const ended = await registered('ssh -F "$SSH_CONFIG_FILE" pr-box hello');
   assert.equal(ended.code, 255); assert.match(ended.stderr, /ssh_target_denied/);
   grant.close();
 
-  assert.ok(seen.auth.includes('deploy:publickey') && seen.auth.includes('board:password') && seen.auth.includes('tunnel:publickey'));
-  assert.ok(!seen.auth.some(entry => entry.startsWith('qa:')));
   const audit = h.store.all("SELECT action,resource_id,user_id FROM audit WHERE action LIKE 'ssh_target.%'");
-  for (const action of ['ssh_target.sign.ok', 'ssh_target.password.released', 'ssh_target.tunnel.opened', 'ssh_target.check.denied'])
+  for (const action of ['ssh_target.sign.ok', 'ssh_target.tunnel.opened', 'ssh_target.check.denied']) {
     assert.ok(audit.some(row => row.action === action), action);
-  assert.ok(!JSON.stringify(audit).includes('p!4z'));
+  }
+  assert.equal(audit.some(row => row.action === 'ssh_target.password.released'), false);
 });
 
-test('short registered passwords are redacted from trace events and the tool output of the project', async t => {
+test('registered private keys and jump private keys are redacted from trace events', async t => {
   const h = await harness(t), { admin } = await setup(h), acc = await account(admin);
   await repository(admin, acc.id, '101');
-  const created = await admin('/api/repositories/101/ssh-targets', 'POST', { alias: 'board', host: 'board.invalid', username: 'root',
-    host_key_sha256: 'SHA256:' + 'A'.repeat(43), auth: 'password', password: 'pw7!', allowed_roles: ['dev'] });
-  assert.equal(created.status, 201);
-  assert.equal(configuredRedactor(h.store, '101').text('login pw7! ok'), 'login [REDACTED] ok');
+  const k1 = keyPair(), k2 = keyPair();
+  const id = 'd'.repeat(48);
+  h.store.run(`INSERT INTO ssh_targets(id,owner_project,alias,host,port,username,host_key_sha256,auth,sealed,route,jump_id,allowed_roles,allow_untrusted_pr,public_key,verified)
+    VALUES(?,'101','box','10.0.0.1',22,'root',?,'key',?,'tunnel',NULL,'[]',0,?,1)`,
+    id, 'SHA256:' + 'A'.repeat(43), h.store.secrets.seal({ private_key: k1.trim(), jump_private_key: k2.trim() }, 'ssh-target:' + id), sshPublicKey(k1));
+  assert.equal(configuredRedactor(h.store, '101').text(`a ${k1.trim()} b ${k2.trim()} c`), 'a [REDACTED] b [REDACTED] c');
   h.store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,input) VALUES('ssh-task','101','task.request','running','ssh fixture','{}')");
-  traceEvent(h.store, 'ssh-task', 'command', { output: 'echo pw7!' });
+  traceEvent(h.store, 'ssh-task', 'command', { output: `leak ${k2.trim()}` });
   const stored = JSON.stringify(h.store.all("SELECT * FROM task_history WHERE task_id='ssh-task'"));
-  assert.ok(stored.length > 2 && !stored.includes('pw7!'), stored);
+  assert.ok(stored.length > 2 && !stored.includes(k2.trim()), stored);
+});
+
+test('tunnel limits default above legacy caps, support env overrides/zero timers, and allow >16 concurrent tunnels per run', async t => {
+  // 1. Default & env override resolution (with clamping and 0 to disable idle/lifetime timers).
+  assert.deepEqual(resolveSshTunnelLimits({}), {
+    perGrant: 32,
+    perComputer: 64,
+    idleMs: 60 * 60_000,
+    lifetimeMs: 8 * 3600_000,
+    connectMs: 15_000,
+  });
+  assert.deepEqual(resolveSshTunnelLimits({
+    BOT_SSH_TUNNEL_PER_GRANT: '48',
+    BOT_SSH_TUNNEL_PER_COMPUTER: '20',
+    BOT_SSH_TUNNEL_IDLE_MS: '0',
+    BOT_SSH_TUNNEL_LIFETIME_MS: '0',
+    BOT_SSH_TUNNEL_CONNECT_MS: '30000',
+  }), {
+    perGrant: 48,
+    perComputer: 48,
+    idleMs: 0,
+    lifetimeMs: 0,
+    connectMs: 30_000,
+  });
+  assert.deepEqual(resolveSshTunnelLimits({
+    BOT_SSH_TUNNEL_PER_GRANT: 'not-a-number',
+    BOT_SSH_TUNNEL_PER_COMPUTER: '999999',
+    BOT_SSH_TUNNEL_IDLE_MS: '100',
+    BOT_SSH_TUNNEL_LIFETIME_MS: '9999999999',
+    BOT_SSH_TUNNEL_CONNECT_MS: '-5',
+  }), {
+    perGrant: DEFAULT_SSH_TUNNEL_LIMITS.perGrant,
+    perComputer: 1024,
+    idleMs: 5_000,
+    lifetimeMs: 7 * 24 * 3600_000,
+    connectMs: DEFAULT_SSH_TUNNEL_LIMITS.connectMs,
+  });
+
+  // 2. Real concurrency test exceeding the old perGrant=16 cap (20 simultaneous open tunnels in one grant).
+  const h = await harness(t), { admin } = await setup(h), acc = await account(admin);
+  await repository(admin, acc.id, '101');
+  const activeSockets = new Set();
+  const echoSrv = createTcpServer(sock => {
+    activeSockets.add(sock);
+    sock.on('close', () => activeSockets.delete(sock));
+    sock.on('data', d => sock.write(d));
+  });
+  echoSrv.listen(0, '127.0.0.1');
+  await once(echoSrv, 'listening');
+  t.after(() => new Promise(resolve => { for (const s of activeSockets) s.destroy(); echoSrv.close(resolve); }));
+
+  const targetId = '9'.repeat(48);
+  const key = keyPair();
+  h.store.run(`INSERT INTO ssh_targets(id,owner_project,alias,host,port,username,host_key_sha256,auth,sealed,route,jump_id,allowed_roles,allow_untrusted_pr,public_key,verified,verified_at)
+    VALUES(?,'101','many-box','127.0.0.1',?,'deploy',?,'key',?,'tunnel',NULL,'[]',0,?,1,'2026-11-29T00:00:00Z')`,
+    targetId, echoSrv.address().port, 'SHA256:' + 'A'.repeat(43),
+    h.store.secrets.seal({ private_key: key }, 'ssh-target:' + targetId), sshPublicKey(key));
+
+  const customAccess = new SshAccess();
+  const gw = createHttpServer((req, res) => { if (!customAccess.request(req, res)) { res.statusCode = 404; res.end(); } });
+  gw.on('upgrade', (req, socket, head) => { if (!customAccess.upgrade(req, socket, head)) socket.destroy(); });
+  gw.listen(0, '127.0.0.1');
+  await once(gw, 'listening');
+  t.after(() => new Promise(resolve => { gw.closeAllConnections(); gw.close(resolve); }));
+
+  const grant = customAccess.issue({ store: h.store, repository: '101', task: 't-many', role: 'dev', trusted: true, live: () => true });
+  assert.ok(grant);
+  t.after(() => grant.close());
+  assert.deepEqual(grant.payload.limits, {
+    perGrant: customAccess.limits.perGrant,
+    perComputer: customAccess.limits.perComputer,
+    idleMs: customAccess.limits.idleMs,
+    lifetimeMs: customAccess.limits.lifetimeMs,
+  });
+
+  const openTunnel = () => new Promise((resolve, reject) => {
+    const req = httpRequest({
+      host: '127.0.0.1',
+      port: gw.address().port,
+      path: `/v1/ssh/tunnel/${targetId}`,
+      method: 'GET',
+      headers: { authorization: `Bearer ${grant.payload.grant}`, connection: 'Upgrade', upgrade: 'bot-ssh-tunnel' },
+    });
+    req.on('upgrade', (res, socket) => resolve({ status: res.statusCode, socket }));
+    req.on('response', res => {
+      let body = '';
+      res.on('data', c => { body += c; });
+      res.on('end', () => resolve({ status: res.statusCode, body: JSON.parse(body || '{}') }));
+    });
+    req.on('error', reject);
+    req.end();
+  });
+
+  // Open 20 concurrent tunnels simultaneously (exceeds legacy limit of 16) and verify data round-trip on #20.
+  const opened = await Promise.all(Array.from({ length: 20 }, () => openTunnel()));
+  for (const item of opened) assert.equal(item.status, 101);
+  const lastEcho = await new Promise((resolve, reject) => {
+    const s = opened[19].socket;
+    s.once('data', d => resolve(d.toString('utf8')));
+    s.once('error', reject);
+    s.write('tunnel-20-ok');
+  });
+  assert.equal(lastEcho, 'tunnel-20-ok');
+
+  // Verify perGrant cap still returns 429 ssh_tunnel_limit when exceeded.
+  customAccess.limits.perGrant = 20;
+  const limited = await openTunnel();
+  assert.equal(limited.status, 429);
+  assert.equal(limited.body.error, 'ssh_tunnel_limit');
+  for (const item of opened) item.socket.destroy();
+  grant.close();
 });

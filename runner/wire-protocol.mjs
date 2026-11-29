@@ -113,16 +113,29 @@ export class WsConnection extends EventEmitter {
     this.maxMessageBytes = maxMessageBytes;
     this.closed = false;
     this.closeSent = false;
+    this.backpressured = false;
+    this._drainWaiters = new Set();
     this._buffer = Buffer.alloc(0);
     this._fragOpcode = null;
     this._fragChunks = [];
     this._fragBytes = 0;
 
     socket.on('data', chunk => this._onData(chunk));
+    socket.on('drain', () => {
+      this.backpressured = false;
+      if (this.closed || !this._drainWaiters.size) return;
+      const waiters = [...this._drainWaiters];
+      this._drainWaiters.clear();
+      for (const fn of waiters) {
+        try { fn(); } catch {}
+      }
+      this.emit('drain');
+    });
     socket.on('error', err => {
       if (!this.closed) this.emit('error', err);
     });
     socket.on('close', () => {
+      this._drainWaiters.clear();
       if (!this.closed) {
         this.closed = true;
         this.emit('close', { code: 1006, reason: '' });
@@ -139,11 +152,31 @@ export class WsConnection extends EventEmitter {
     return !this.closed && !this.socket.destroyed && this.socket.writable;
   }
 
+  get bufferedAmount() {
+    return this.socket?.writableLength ?? 0;
+  }
+
+  onDrain(listener) {
+    if (typeof listener !== 'function' || this.closed) return () => {};
+    if (!this.backpressured) {
+      queueMicrotask(() => {
+        if (!this.closed) {
+          try { listener(); } catch {}
+        }
+      });
+      return () => {};
+    }
+    this._drainWaiters.add(listener);
+    return () => {
+      this._drainWaiters.delete(listener);
+    };
+  }
+
   _sendFrame(opcode, payload = Buffer.alloc(0)) {
     if (!this.open) return false;
     const frame = encodeWsFrame(opcode, payload, { mask: !this.isServer, fin: true });
     try {
-      this.socket.write(frame);
+      if (!this.socket.write(frame)) this.backpressured = true;
       return true;
     } catch {
       return false;

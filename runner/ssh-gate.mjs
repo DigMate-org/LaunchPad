@@ -22,7 +22,7 @@ if (mode === 'known-host') {
     else process.stderr.write(`ssh_host_key_mismatch: the host presented ${fingerprint}, not the registered fingerprint\n`);
   }
   exit(0);
-} else if (mode === 'deny') refuse('ssh_target_denied', `${argument} is a registered SSH host that this command may not use (run, role, untrusted checkout or revoked access).`);
+} else if (mode === 'deny') refuse('ssh_target_denied', `${argument} is a registered SSH host that this command may not use (run, untrusted checkout, unverified host or revoked access).`);
 else if (!socketPath || !argument) refuse('ssh_target_denied', 'missing target');
 else if (mode === 'check') {
   const answer = await agentExtension(socketPath, EXTENSION.check, argument);

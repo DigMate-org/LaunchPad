@@ -129,6 +129,8 @@ export class NodeAgent extends EventEmitter {
           getSessionToken: () => this.sessionToken,
           sendWsFrame: frame => this._sendWsFrame(frame),
           isWsOpen: () => Boolean(this._ws?.open),
+          isWsBackpressured: () => Boolean(this._ws?.backpressured),
+          onWsDrain: fn => (this._ws?.onDrain ? this._ws.onDrain(fn) : () => {}),
         })
       : null;
 
@@ -651,7 +653,7 @@ export class NodeAgent extends EventEmitter {
 
   async _handleCenterMessage(msg) {
     const type = String(msg.type || '');
-    if (type.startsWith('model.response.')) {
+    if (type.startsWith('model.response.') || type.startsWith('ssh.tunnel.')) {
       this.modelProxy?.handleWsFrame(msg);
       return;
     }

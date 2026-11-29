@@ -1,4 +1,4 @@
-// Global SSH remote host pool (#1412): super-administrator settings page (#/settings/ssh-targets).
+// Global SSH remote host pool (#1412, #1434): super-administrator settings page (#/settings/ssh-targets).
 // Reuses shared SSH form, address summary and connectivity test helpers from static/project/ssh-targets.js.
 
 async function sshTargetsSettingsPage(request) {
@@ -11,9 +11,9 @@ async function sshTargetsSettingsPage(request) {
   const guidance = element('p', '整台虚拟电脑跑在远端 Linux Docker 主机上，请前往 ', 'ssh-targets-guidance');
   const computeNodesLink = settingsLink('#/settings/compute-nodes', '计算节点');
   computeNodesLink.dataset.testid = 'ssh-to-compute-nodes-link';
-  guidance.append(computeNodesLink, '；任务内通过 ssh / scp / rsync 访问异构主机、测试机或嵌入式设备，请在此登记全局 SSH 主机。');
+  guidance.append(computeNodesLink, '；任务内通过 ssh / scp / rsync 与端口转发访问异构主机、测试机或嵌入式设备，请在此登记全局 SSH 主机。');
 
-  const intro = note('全局主机由超级管理员在此统一登记、编辑、测试连通性与删除，所有变更即时生效。各项目在「项目设置 → 机器配置」按需绑定所需全局主机，也可单独维护仅归本项目使用的专属主机。每台主机使用一把专用私钥；连通性测试从控制面连接登记地址，核验主机指纹与凭据。');
+  const intro = note('全局主机由超级管理员统一登记、验证、编辑与删除，变更即时生效。仅支持 SSH 密钥认证，可直接填写跳板主机；保存前必须从控制面完成连接测试并由管理员确认主机公钥指纹，测试通过后才正式启用。任务容器内隐藏真实地址、跳板机与私钥，全角色可用。');
 
   const toolbar = element('div', '', 'actions ssh-targets-toolbar');
   const status = element('p', '', 'ssh-target-status muted');
@@ -38,7 +38,7 @@ async function sshTargetsSettingsPage(request) {
     sshTargetAnnounce(status, '', false);
     const { form, focusField } = sshTargetEditorForm({
       target,
-      available: rows,
+      probePath: `${poolPath}/probe`,
       scopeLabel: '全局主机',
       headingLevel: 'h3',
       isLive: live,
@@ -46,7 +46,7 @@ async function sshTargetsSettingsPage(request) {
       onSave: async body => {
         await api(poolPath + (target ? '/' + target.id : ''), target ? 'PUT' : 'POST', body);
         if (!live()) return;
-        await refresh(target ? `已更新全局主机「${body.alias}」。` : `已新增全局主机「${body.alias}」。`);
+        await refresh(target ? `已更新全局主机「${body.alias}」。` : `已新增并验证全局主机「${body.alias}」。`);
       },
     });
     editorHost.replaceChildren(form);
@@ -72,16 +72,15 @@ async function sshTargetsSettingsPage(request) {
       listHost.replaceChildren(note('尚未登记全局 SSH 主机。点击「新增全局主机」添加供各项目按需绑定的共享主机。'));
       return;
     }
-    const aliasById = new Map(rows.map(row => [row.id, row.alias]));
-    const { table, body } = projectTable(['别名', '地址', '连接方式', '已绑定项目', '操作'], '全局 SSH 远程主机池');
+    const { table, body } = projectTable(['别名', '地址', '验证状态', '已绑定项目', '操作'], '全局 SSH 远程主机池');
     table.classList.add('ssh-target-table', 'ssh-target-table-global');
     for (const row of rows) {
       const tr = document.createElement('tr');
       tr.dataset.sshId = row.id;
       tr.dataset.sshAlias = row.alias;
       tableCell(tr, '别名', element('strong', row.alias));
-      tableCell(tr, '地址', sshTargetAddressCell(row, aliasById));
-      tableCell(tr, '连接方式', element('span', sshRouteLabels[row.route] || row.route));
+      tableCell(tr, '地址', sshTargetAddressCell(row));
+      tableCell(tr, '验证状态', sshTargetStatusCell(row));
 
       const boundProjects = Array.isArray(row.bound_projects) ? row.bound_projects : [];
       const boundCell = element('div', '', 'ssh-bound-projects');
@@ -98,11 +97,11 @@ async function sshTargetsSettingsPage(request) {
 
       const actions = element('div', '', 'ssh-target-actions');
       actions.append(
-        sshTargetTestButton(poolPath, row, actions, live),
+        sshTargetTestButton(poolPath, row, actions, live, () => refresh(`已验证并启用全局主机「${row.alias}」。`)),
         button('编辑', () => openEditor(row), 'quiet'),
       );
       const remove = button('删除', async () => {
-        const confirmBody = [`地址：${row.username}@${row.host}:${row.port}`];
+        const confirmBody = [`地址：${sshTargetAddressText(row)}`];
         if (boundProjects.length) {
           confirmBody.push(`当前有 ${boundProjects.length} 个项目绑定了此全局主机，删除后这些项目将立即解除绑定并失去访问权限：`);
           confirmBody.push(boundProjects.map(project => project.full_name || project.id));

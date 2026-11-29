@@ -20,11 +20,23 @@ import { FakeDocker } from '../../fixtures/fake-docker.mjs';
 const opId = () => randomBytes(24).toString('hex');
 const gate = fileURLToPath(new URL('../../../runner/ssh-gate.mjs', import.meta.url));
 const key = Buffer.concat([sshString('ssh-ed25519'), sshString(Buffer.alloc(32, 7))]).toString('base64');
-const target = { id: 'a'.repeat(48), alias: 'build-box', host: '10.1.2.3', port: 2222, username: 'deploy', auth: 'key', route: 'direct',
-  jump_id: null, host_key_sha256: 'SHA256:' + 'A'.repeat(43), public_key: key };
-const board = { ...target, id: 'b'.repeat(48), alias: 'old-board', auth: 'password', public_key: null };
+const key2 = Buffer.concat([sshString('ssh-ed25519'), sshString(Buffer.alloc(32, 9))]).toString('base64');
+const target = {
+  id: 'a'.repeat(48),
+  alias: 'build-box',
+  username: 'deploy',
+  host_key_sha256: 'SHA256:' + 'A'.repeat(43),
+  public_key: key,
+};
+const labBoard = {
+  id: 'b'.repeat(48),
+  alias: 'lab-board',
+  username: 'tester',
+  host_key_sha256: 'SHA256:' + 'B'.repeat(43),
+  public_key: key2,
+};
 
-test('the manager forwards a run\'s SSH grant only to the daemon, writes the computer\'s ssh_config and never records the grant', async t => {
+test('the manager forwards a run\'s SSH grant only to the daemon, writes address-hidden ssh_config and never records the grant', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'mgr-ssh-')), work = join(dir, 'work'), sockets = join(dir, 'sockets');
   // Runner and agent sockets stay below the 107-byte sun_path limit, also inside deep worktree TMPDIRs.
   const sockDir = Buffer.byteLength(join(dir, 'sock', 'ssh-agent.sock')) < 100 ? join(dir, 'sock') : mkdtempSync(join('/tmp', 'mgr-ssh-'));
@@ -58,7 +70,7 @@ test('the manager forwards a run\'s SSH grant only to the daemon, writes the com
   docker.volumeName = async () => null;
   docker.runnerClient = () => client;
   docker.runner = (_container, input, timeout) => { docker.runs.push(input); return client.execute(input, { timeoutMs: timeout }); };
-  const projects = new Projects({ database: join(dir, 'manager.sqlite'), docker, deployment: 'ssh1379', image: 'approved', runnerSockets: sockets });
+  const projects = new Projects({ database: join(dir, 'manager.sqlite'), docker, deployment: 'ssh1434', image: 'approved', runnerSockets: sockets });
   undo.push(() => projects.shutdown());
   // Calls go through the manager's own HTTP routing (manager/server.mjs), which checks the body's fields.
   const managerToken = randomBytes(32);
@@ -77,15 +89,14 @@ test('the manager forwards a run\'s SSH grant only to the daemon, writes the com
   await projects.register('101');
 
   const grant = 'rsg_' + randomBytes(32).toString('base64url');
-  const ssh = { grant, targets: [target, board], allowed: [target.id, board.id], password: true };
+  const ssh = { grant, targets: [target, labBoard], allowed: [target.id] };
   const command = `env | grep -E '^(SSH_|BOT_SSH)' | sort; ${process.execPath} ${gate} check ${daemon.ssh.socketPath} ${target.id} && echo allowed`;
   const operation = opId();
   const result = await execute({ operation_id: operation, generation: 1, request: { type: 'command', command, timeout_ms: 20_000 }, ssh });
   assert.equal(result.ok, true, JSON.stringify(result));
   const output = result.result.output;
   assert.match(output, new RegExp(`^SSH_AUTH_SOCK=${daemon.ssh.socketPath}$`, 'm'));
-  assert.match(output, /^SSH_ASKPASS=.*ssh-askpass\.mjs$/m);
-  assert.match(output, /^SSH_ASKPASS_REQUIRE=force$/m);
+  assert.doesNotMatch(output, /SSH_ASKPASS/);
   assert.match(output, /^allowed$/m);
   assert.deepEqual(checks.map(row => [row.path, row.authorization, row.body.target]), [['/v1/ssh/check', 'Bearer ' + grant, target.id]]);
   // The same command without a grant has no SSH context and is refused.
@@ -96,9 +107,12 @@ test('the manager forwards a run\'s SSH grant only to the daemon, writes the com
   const computer = join(sockets, createHash('sha256').update(projects.names('101', 1).container).digest('hex').slice(0, 24));
   const config = readFileSync(join(computer, 'ssh_config'), 'utf8');
   assert.match(config, /^Match originalhost build-box exec /m);
-  assert.match(config, /^Host old-board$/m);
+  assert.match(config, /^ {2}HostName build-box\.ssh\.bot\.invalid$/m);
+  assert.match(config, /^ {2}Port 22$/m);
+  assert.match(config, /^Host lab-board$/m);
+  assert.doesNotMatch(config, /ClearAllForwardings/i);
   assert.equal(statSync(join(computer, 'ssh_config')).mode & 0o777, 0o640);
-  assert.deepEqual(readdirSync(join(computer, 'ssh-keys')), [target.id + '.pub']);
+  assert.deepEqual(readdirSync(join(computer, 'ssh-keys')).sort(), [target.id + '.pub', labBoard.id + '.pub'].sort());
   assert.equal(readFileSync(join(computer, 'ssh-keys', target.id + '.pub'), 'utf8'), `ssh-ed25519 ${key} build-box\n`);
 
   // Neither the ledger, its trajectory files nor the runner journal keep the grant; a replay answers without it.

@@ -1161,10 +1161,19 @@ export class ModelGatewayHub {
   /**
    * Handles a proxied HTTP request (e.g. from a remote node-agent relaying container `/run/model-gateway/gateway.sock`
    * traffic over an authenticated cluster session). Authentication still strictly requires a live `rrt_...` run token
-   * and all API keys remain exclusively on the control plane.
+   * (or `rsg_...` SSH grant on `/v1/ssh/*`) and all secrets remain exclusively on the control plane.
    */
   handleIncoming(req: IncomingMessage, res: ServerResponse): void {
     this.onRequest(req, res);
+  }
+
+  /**
+   * Handles a proxied HTTP Upgrade (e.g. `Upgrade: bot-ssh-tunnel` relayed from a remote node-agent's
+   * `/run/model-gateway/gateway.sock` over an authenticated cluster session).
+   * Returns `true` if handled (including refusals), `false` otherwise.
+   */
+  handleUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer): boolean {
+    return sshAccess.upgrade(req, socket, head);
   }
 
   async startUds(socketPath: string): Promise<ModelGatewayServerHandle> {

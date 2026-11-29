@@ -143,9 +143,12 @@ export class Store {
         id TEXT PRIMARY KEY, owner_project TEXT REFERENCES repositories(id) ON DELETE CASCADE,
         alias TEXT NOT NULL COLLATE NOCASE, host TEXT NOT NULL, port INTEGER NOT NULL CHECK(port BETWEEN 1 AND 65535),
         username TEXT NOT NULL, host_key_sha256 TEXT NOT NULL, auth TEXT NOT NULL CHECK(auth IN ('key','password')),
-        sealed TEXT NOT NULL, route TEXT NOT NULL CHECK(route IN ('direct','proxy_jump','tunnel')),
-        jump_id TEXT REFERENCES ssh_targets(id), allowed_roles TEXT NOT NULL,
+        sealed TEXT NOT NULL, route TEXT NOT NULL DEFAULT 'tunnel' CHECK(route IN ('direct','proxy_jump','tunnel')),
+        jump_id TEXT REFERENCES ssh_targets(id), allowed_roles TEXT NOT NULL DEFAULT '[]',
         allow_untrusted_pr INTEGER NOT NULL DEFAULT 0 CHECK(allow_untrusted_pr IN (0,1)), public_key TEXT, relay_node TEXT,
+        jump_host TEXT, jump_port INTEGER CHECK(jump_port IS NULL OR jump_port BETWEEN 1 AND 65535),
+        jump_username TEXT, jump_host_key_sha256 TEXT,
+        verified INTEGER NOT NULL DEFAULT 0 CHECK(verified IN (0,1)), verified_at TEXT,
         CHECK((route='proxy_jump')=(jump_id IS NOT NULL)), CHECK((auth='key')=(public_key IS NOT NULL)),
         CHECK(relay_node IS NULL OR route='tunnel'));
       CREATE UNIQUE INDEX IF NOT EXISTS ssh_target_alias ON ssh_targets(COALESCE(owner_project,''),alias);
@@ -204,6 +207,16 @@ export class Store {
       const names = this.all(`PRAGMA table_info(${table})`).map(row => row.name);
       for (const [name, type] of Object.entries(columns)) if (!names.includes(name)) this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${name} ${type}`);
     };
+    // Direct jump host fields and mandatory pre-save verification gate (#1434).
+    extend('ssh_targets', {
+      jump_host: 'TEXT',
+      jump_port: 'INTEGER',
+      jump_username: 'TEXT',
+      jump_host_key_sha256: 'TEXT',
+      verified: 'INTEGER NOT NULL DEFAULT 0',
+      verified_at: 'TEXT',
+    });
+    this.migrateSshTargets();
     extend('policies', { test_command: "TEXT NOT NULL DEFAULT ''", base_branch:"TEXT NOT NULL DEFAULT ''", max_revisions: 'INTEGER NOT NULL DEFAULT 3', review_label: "TEXT NOT NULL DEFAULT ''",
       automation: "TEXT NOT NULL DEFAULT '{}'", auto_merge_policy: "TEXT NOT NULL DEFAULT 'disallow'" });
     extend('tasks', { unique_key: 'TEXT', input: "TEXT NOT NULL DEFAULT '{}'", result: 'TEXT', phase: "TEXT NOT NULL DEFAULT 'prepare'",
@@ -371,6 +384,41 @@ export class Store {
     ceilingStorage(this);
     // One-time #1122 migration retiring work_settings, task_models and legacy work-type sections.
     migrateRetireWorkTypes(this);
+  }
+  private migrateSshTargets(): void {
+    const pending = this.all(`SELECT id,jump_id FROM ssh_targets
+      WHERE jump_id IS NOT NULL OR route!='tunnel' OR (auth!='key' AND (verified!=0 OR verified_at IS NOT NULL))`);
+    if (!pending.length) return;
+    const allRows = pending.some(row => row.jump_id != null)
+      ? new Map(this.all('SELECT id,host,port,username,host_key_sha256,auth,sealed,jump_id,jump_host,jump_port,jump_username,jump_host_key_sha256 FROM ssh_targets').map(row => [String(row.id), row]))
+      : null;
+    this.transaction(() => {
+      if (allRows) {
+        for (const row of allRows.values()) {
+          if (row.jump_id == null) continue;
+          const jump = allRows.get(String(row.jump_id));
+          const jumpHost = row.jump_host ?? jump?.host ?? null;
+          const jumpPort = row.jump_port ?? jump?.port ?? null;
+          const jumpUsername = row.jump_username ?? jump?.username ?? null;
+          const jumpPin = row.jump_host_key_sha256 ?? jump?.host_key_sha256 ?? null;
+          let sealed = row.sealed;
+          if (jump && jump.jump_id == null && row.jump_host == null && row.auth === 'key' && jump.auth === 'key') {
+            try {
+              const rowCred = this.secrets.open(String(row.sealed), 'ssh-target:' + row.id);
+              const jumpCred = this.secrets.open(String(jump.sealed), 'ssh-target:' + jump.id);
+              if (typeof rowCred?.private_key === 'string' && typeof jumpCred?.private_key === 'string' && jumpCred.private_key !== rowCred.private_key) {
+                sealed = this.secrets.seal({ ...rowCred, jump_private_key: jumpCred.private_key }, 'ssh-target:' + row.id);
+              }
+            } catch { /* Isolate corrupt sealed rows; target stays unverified until re-saved. */ }
+          }
+          this.db.prepare(`UPDATE ssh_targets
+            SET route='tunnel',jump_id=NULL,jump_host=?,jump_port=?,jump_username=?,jump_host_key_sha256=?,sealed=?,verified=0,verified_at=NULL
+            WHERE id=?`).run(jumpHost, jumpPort, jumpUsername, jumpPin, sealed, row.id);
+        }
+      }
+      this.db.exec("UPDATE ssh_targets SET route='tunnel' WHERE route!='tunnel' AND jump_id IS NULL;");
+      this.db.exec("UPDATE ssh_targets SET verified=0,verified_at=NULL WHERE auth!='key' AND (verified!=0 OR verified_at IS NOT NULL);");
+    });
   }
   private get now() { return this.options.now ?? (() => performance.now()); }
   private logSlow(ms: number, op: string, detail: string | (() => string)) {

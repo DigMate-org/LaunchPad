@@ -1,19 +1,21 @@
 import { createServer, connect as connectSocket } from 'node:net';
 import { request as httpRequest } from 'node:http';
 import { spawn } from 'node:child_process';
-import { chmodSync, readFileSync, statSync, unlinkSync } from 'node:fs';
+import { chmodSync, readFileSync, unlinkSync } from 'node:fs';
 import { createHash } from 'node:crypto';
-import { fileURLToPath } from 'node:url';
 import { SSH_AGENT_SOCKET, validSshGrant } from './ssh-config.mjs';
 
 // OpenSSH agent protocol (draft-miller-ssh-agent). A SIGN_REQUEST names only a key, so every target has its own key and
 // the control plane decides which keys a run may use; the agent socket itself grants nothing.
-export const AGENT = Object.freeze({ FAILURE: 5, SUCCESS: 6, REQUEST_IDENTITIES: 11, IDENTITIES_ANSWER: 12, SIGN_REQUEST: 13,
-  SIGN_RESPONSE: 14, EXTENSION: 27, EXTENSION_FAILURE: 28 });
-// Requests of the helpers in /opt/runner (ssh-gate.mjs, ssh-askpass.mjs), carried as agent extensions on the same socket.
-export const EXTENSION = Object.freeze({ check: 'check@bot-runner', askpass: 'askpass@bot-runner', tunnel: 'tunnel@bot-runner' });
-// Tunnel bounds: concurrent per run and per computer, idle and total lifetime.
-export const TUNNEL_LIMITS = Object.freeze({ perGrant: 16, perComputer: 32, idleMs: 10 * 60_000, lifetimeMs: 2 * 3600_000 });
+export const AGENT = Object.freeze({
+  FAILURE: 5, SUCCESS: 6, REQUEST_IDENTITIES: 11, IDENTITIES_ANSWER: 12, SIGN_REQUEST: 13,
+  SIGN_RESPONSE: 14, EXTENSION: 27, EXTENSION_FAILURE: 28,
+});
+// Requests of the helper in /opt/runner (ssh-gate.mjs), carried as agent extensions on the same socket.
+export const EXTENSION = Object.freeze({ check: 'check@bot-runner', tunnel: 'tunnel@bot-runner' });
+// Default tunnel bounds (synced with control plane SshGrantPayload.limits when provided):
+// concurrent per run and per computer, idle and total lifetime (0 disables the respective timer).
+export const TUNNEL_LIMITS = Object.freeze({ perGrant: 32, perComputer: 64, idleMs: 60 * 60_000, lifetimeMs: 8 * 3600_000 });
 const MAX_MESSAGE = 256 * 1024;
 
 export function sshString(value) {
@@ -128,25 +130,27 @@ class Grant {
     this.update(payload);
   }
   update(payload) {
-    this.secret = payload.grant; this.password = payload.password;
+    this.secret = payload.grant;
     this.targets = new Map(payload.targets.map(row => [row.id, row]));
     this.allowed = new Set(payload.allowed);
+    this.limits = payload.limits ?? null;
   }
   usable(id) { return this.allowed.has(id) ? this.targets.get(id) : undefined; }
 }
 
 /**
- * The computer's SSH agent (#1379). The daemon registers process groups it starts for a run (a command's shell, or an
- * agent process together with the groups of its direct children) with that run's grant. Every request reads the caller's
- * pid from SO_PEERCRED and is served only while the caller's process group is such a registered group whose leader is
- * the same process (pid and start time): a process that left with setsid, or any other process on the computer, is not.
- * The control plane still checks the run, role, trust and target on every signature, password and tunnel.
+ * The computer's SSH agent (#1379, #1434). The daemon registers process groups it starts for a run (a command's shell,
+ * or an agent process together with the groups of its direct children) with that run's grant. Every request reads the
+ * caller's pid from SO_PEERCRED and is served only while the caller's process group is such a registered group whose
+ * leader is the same process (pid and start time): a process that left with setsid, or any other process on the
+ * computer, is not. The control plane still checks the run, trust and target on every signature and tunnel.
  */
 export class SshAgentBroker {
-  constructor({ socketPath = SSH_AGENT_SOCKET, upstream = { socketPath: '/run/model-gateway/gateway.sock' }, sshBinary = '/usr/bin/ssh',
+  constructor({ socketPath = SSH_AGENT_SOCKET, upstream = { socketPath: '/run/model-gateway/gateway.sock' },
     peer = peerCredentials, stat = processStat, limits = TUNNEL_LIMITS } = {}) {
-    this.socketPath = socketPath; this.upstream = upstream; this.sshBinary = sshBinary;
+    this.socketPath = socketPath; this.upstream = upstream;
     this.peer = peer; this.stat = stat; this.limits = limits;
+    this._explicitLimits = limits !== TUNNEL_LIMITS;
     this.groups = new Map(); // pgid -> registration of a group leader started by the daemon
     this.agents = new Map(); // pid -> registration of an agent process: its direct children's groups inherit the grant
     this.grants = new Map(); // grant key -> Grant
@@ -169,10 +173,9 @@ export class SshAgentBroker {
     if (this.server) await new Promise(resolve => this.server.close(() => resolve()));
     try { unlinkSync(this.socketPath); } catch {}
   }
-  /** Environment of processes started with a grant; a password target also gets the askpass helper. */
-  environment(payload) {
-    return { BOT_SSH_BROKER: '1', SSH_AUTH_SOCK: this.socketPath,
-      ...(payload.password ? { SSH_ASKPASS: fileURLToPath(new URL('./ssh-askpass.mjs', import.meta.url)), SSH_ASKPASS_REQUIRE: 'force' } : {}) };
+  /** Environment of processes started with a grant (key-only: agent socket only, never askpass). */
+  environment() {
+    return { BOT_SSH_BROKER: '1', SSH_AUTH_SOCK: this.socketPath };
   }
   /**
    * Called synchronously from the spawn of a detached leader. Node's spawn() returns after the child has called setsid
@@ -278,14 +281,14 @@ export class SshAgentBroker {
     const registration = peer ? this.authorize(peer.pid, peer.start) : null;
     const reader = new AgentReader(body, 1);
     if (body[0] === AGENT.REQUEST_IDENTITIES) {
-      const keys = registration ? [...registration.grant.allowed].map(id => registration.grant.targets.get(id)).filter(row => row?.auth === 'key') : [];
+      const keys = registration ? [...registration.grant.allowed].map(id => registration.grant.targets.get(id)).filter(Boolean) : [];
       reply(agentFrame(AGENT.IDENTITIES_ANSWER, uint32(keys.length), ...keys.flatMap(row => [sshString(Buffer.from(row.public_key, 'base64')), sshString(row.alias)])));
       return null;
     }
     if (body[0] === AGENT.SIGN_REQUEST) {
       const key = reader.string(), data = reader.string(), flags = reader.uint32();
       const wanted = key.toString('base64');
-      const row = registration && [...registration.grant.allowed].map(id => registration.grant.targets.get(id)).find(item => item?.auth === 'key' && item.public_key === wanted);
+      const row = registration && [...registration.grant.allowed].map(id => registration.grant.targets.get(id)).find(item => item?.public_key === wanted);
       if (!row || data.length > 64 * 1024) return failure();
       const answer = await upstreamCall(this.upstream, '/v1/ssh/sign', registration.grant.secret, { target: row.id, key: wanted, data: data.toString('base64'), flags });
       if (!answer.ok || typeof answer.signature !== 'string') return failure();
@@ -303,53 +306,36 @@ export class SshAgentBroker {
       reply(agentFrame(AGENT.SUCCESS));
       return null;
     }
-    if (name === EXTENSION.askpass) {
-      const prompt = reader.string().toString('utf8');
-      const row = registration && peer && this.askpassTarget(peer.pid, registration, prompt);
-      if (!row) return deny();
-      const answer = await upstreamCall(this.upstream, '/v1/ssh/password', registration.grant.secret, { target: row.id });
-      if (!answer.ok || typeof answer.password !== 'string') return deny(answer.error);
-      reply(agentFrame(AGENT.SUCCESS, sshString(answer.password)));
-      return null;
-    }
     if (name === EXTENSION.tunnel) {
-      // Only the target id counts: the address always comes from the registration, never from the caller.
+      // Only the target id counts: the real address and any jump hop come strictly from the control plane.
       const id = reader.string().toString('utf8'), row = registration?.grant.usable(id);
-      if (!row || row.route !== 'tunnel') return deny();
-      if (registration.grant.tunnels.size >= this.limits.perGrant || this.tunnels.size >= this.limits.perComputer) return deny('ssh_tunnel_limit');
+      if (!row) return deny();
+      const limits = this._explicitLimits ? this.limits : (registration.grant.limits ?? this.limits);
+      if (registration.grant.tunnels.size >= limits.perGrant || this.tunnels.size >= limits.perComputer) return deny('ssh_tunnel_limit');
       const upstream = await upstreamTunnel(this.upstream, registration.grant.secret, id);
       if (!upstream.socket) return deny(upstream.error);
       reply(agentFrame(AGENT.SUCCESS));
-      return this.tunnel(registration.grant, upstream.socket);
+      return this.tunnel(registration.grant, upstream.socket, limits);
     }
     return failure();
   }
-  /**
-   * A password goes only to the askpass helper OpenSSH started: its parent must be the image's ssh binary (same device
-   * and inode) in the same authorized process group, and the prompt must name exactly one password target of this run.
-   */
-  askpassTarget(pid, registration, prompt) {
-    const helper = this.stat(pid), parent = helper && this.stat(helper.ppid);
-    if (!helper || !parent || parent.pgid !== helper.pgid) return null;
-    try {
-      const binary = statSync(`/proc/${helper.ppid}/exe`), expected = statSync(this.sshBinary);
-      if (binary.dev !== expected.dev || binary.ino !== expected.ino) return null;
-    } catch { return null; }
-    const matches = [...registration.grant.allowed].map(id => registration.grant.targets.get(id)).filter(row => {
-      if (row?.auth !== 'password') return false;
-      // sshconnect2.c: "%.30s@%.128s's password: " for password and "(%s@%s) %s" for keyboard-interactive prompts.
-      return prompt === `${row.username.slice(0, 30)}@${row.host.slice(0, 128)}'s password: ` || prompt.startsWith(`(${row.username}@${row.host}) `);
-    });
-    return matches.length === 1 ? matches[0] : null;
-  }
-  tunnel(grant, upstream) {
-    const limits = this.limits, all = this.tunnels;
+  tunnel(grant, upstream, limits = this.limits) {
+    const all = this.tunnels;
     let client = null, idle = null, lifetime = null, closed = false;
     const tunnel = {
       attach(socket, early) {
         client = socket;
-        const touch = () => { clearTimeout(idle); idle = setTimeout(() => tunnel.close(), limits.idleMs); idle.unref?.(); };
-        lifetime = setTimeout(() => tunnel.close(), limits.lifetimeMs); lifetime.unref?.();
+        const touch = () => {
+          clearTimeout(idle);
+          if (limits.idleMs > 0) {
+            idle = setTimeout(() => tunnel.close(), limits.idleMs);
+            idle.unref?.();
+          }
+        };
+        if (limits.lifetimeMs > 0) {
+          lifetime = setTimeout(() => tunnel.close(), limits.lifetimeMs);
+          lifetime.unref?.();
+        }
         touch();
         if (early.length) upstream.write(early);
         socket.on('data', chunk => { touch(); if (!upstream.write(chunk)) { socket.pause(); upstream.once('drain', () => socket.resume()); } });
@@ -375,7 +361,7 @@ export class SshAgentBroker {
   }
 }
 
-/** Connects a helper to the agent socket and exchanges one extension request (runner/ssh-gate.mjs, ssh-askpass.mjs). */
+/** Connects a helper to the agent socket and exchanges one extension request (runner/ssh-gate.mjs). */
 export function agentExtension(socketPath, name, ...args) {
   return new Promise(resolve => {
     const socket = connectSocket(socketPath);

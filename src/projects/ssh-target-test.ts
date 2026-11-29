@@ -1,65 +1,281 @@
-import { createHash } from 'node:crypto';
 import ssh2 from 'ssh2';
+import type { Duplex } from 'node:stream';
 import { fail } from '../core/security.js';
 import type { Store } from '../storage/database.js';
+import { SERVER_HOST_KEY_ALGORITHMS, hostKeyInfo, parsedPrivateKey } from './ssh-access.js';
 
-type TestError = 'ssh_target_changed' | 'ssh_target_denied' | 'ssh_host_key_mismatch' | 'ssh_auth_failed' |
-  'ssh_credential_invalid' | 'ssh_connect_failed' | 'ssh_connect_timeout';
+export type SshTestError =
+  | 'ssh_target_changed'
+  | 'ssh_target_denied'
+  | 'ssh_password_not_supported'
+  | 'ssh_host_key_mismatch'
+  | 'ssh_jump_host_key_mismatch'
+  | 'ssh_auth_failed'
+  | 'ssh_jump_auth_failed'
+  | 'ssh_credential_invalid'
+  | 'ssh_connect_failed'
+  | 'ssh_connect_timeout'
+  | 'ssh_jump_connect_failed'
+  | 'ssh_jump_connect_timeout'
+  | 'ssh_jump_forward_failed';
 
-/** A single authentication attempt from the control plane. Never opens an SSH channel. */
+export interface SshProbeOptions {
+  host: string;
+  port: number;
+  username: string;
+  privateKey: string;
+  expectedHostKeySha256?: string | null;
+  jump?: {
+    host: string;
+    port: number;
+    username: string;
+    privateKey: string;
+    expectedHostKeySha256?: string | null;
+  } | null;
+  checkAuth?: () => SshTestError | null;
+  timeoutMs?: number;
+}
+
+export type SshProbeResult =
+  | {
+    ok: true;
+    host_key_sha256: string;
+    host_key_algorithm: string;
+    jump_host_key_sha256?: string;
+    jump_host_key_algorithm?: string;
+  }
+  | { ok: false; error: SshTestError };
+
+/**
+ * Single public-key authentication probe from the control plane (direct or via jump-host forwardOut).
+ * Captures target (and optional jump) host key SHA-256 fingerprint + algorithm, optionally verifies pinned fingerprints,
+ * authenticates with the private key(s), and disconnects immediately without opening a shell channel.
+ */
+export async function probeSshConnection(options: SshProbeOptions): Promise<SshProbeResult> {
+  const targetKey = parsedPrivateKey(options.privateKey);
+  if (!targetKey) return { ok: false, error: 'ssh_credential_invalid' };
+  const jumpKey = options.jump ? parsedPrivateKey(options.jump.privateKey) : null;
+  if (options.jump && !jumpKey) return { ok: false, error: 'ssh_credential_invalid' };
+
+  const timeoutMs = options.timeoutMs ?? 15_000;
+  const hopTimeoutMs = Math.min(10_000, timeoutMs);
+
+  return new Promise<SshProbeResult>(resolve => {
+    let settled = false;
+    let jumpClient: ssh2.Client | null = null;
+    let targetClient: ssh2.Client | null = null;
+    let forwardStream: Duplex | null = null;
+    let jumpInfo: { fingerprint: string; algorithm: string } | null = null;
+    let targetInfo: { fingerprint: string; algorithm: string } | null = null;
+
+    const cleanup = () => {
+      clearTimeout(overallTimer);
+      try { targetClient?.destroy(); } catch {}
+      targetClient = null;
+      try { forwardStream?.destroy(); } catch {}
+      forwardStream = null;
+      try { jumpClient?.destroy(); } catch {}
+      jumpClient = null;
+    };
+    const finish = (result: SshProbeResult) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(result);
+    };
+    const overallTimer = setTimeout(() => {
+      finish({ ok: false, error: options.jump && !forwardStream ? 'ssh_jump_connect_timeout' : 'ssh_connect_timeout' });
+    }, timeoutMs);
+    overallTimer.unref?.();
+
+    const connectTarget = (sock?: Duplex) => {
+      const client = new ssh2.Client();
+      targetClient = client;
+      let verified = false, attempted = false, stopped: SshTestError | null = null;
+      client.on('error', (reason: Error & { level?: string }) => {
+        const code: SshTestError = reason.level === 'client-authentication' ? 'ssh_auth_failed'
+          : reason.level === 'client-timeout' ? 'ssh_connect_timeout' : 'ssh_connect_failed';
+        finish({ ok: false, error: stopped ?? code });
+      });
+      client.once('close', () => finish({ ok: false, error: stopped ?? 'ssh_connect_failed' }));
+      client.once('ready', () => {
+        if (!verified || !attempted || !targetInfo) { finish({ ok: false, error: stopped ?? 'ssh_auth_failed' }); return; }
+        const authErr = options.checkAuth?.() ?? null;
+        if (authErr) { finish({ ok: false, error: authErr }); return; }
+        finish({
+          ok: true,
+          host_key_sha256: targetInfo.fingerprint,
+          host_key_algorithm: targetInfo.algorithm,
+          ...(jumpInfo ? { jump_host_key_sha256: jumpInfo.fingerprint, jump_host_key_algorithm: jumpInfo.algorithm } : {}),
+        });
+      });
+      try {
+        client.connect({
+          ...(sock ? { sock } : { host: options.host, port: options.port }),
+          username: options.username,
+          readyTimeout: hopTimeoutMs,
+          algorithms: { serverHostKey: [...SERVER_HOST_KEY_ALGORITHMS] },
+          hostVerifier: (key: Buffer) => {
+            targetInfo = hostKeyInfo(key);
+            if (options.expectedHostKeySha256) {
+              verified = targetInfo.fingerprint === options.expectedHostKeySha256;
+              if (!verified) stopped = 'ssh_host_key_mismatch';
+            } else {
+              verified = true;
+            }
+            return verified;
+          },
+          authHandler: () => {
+            if (!verified || attempted) return false;
+            stopped = options.checkAuth?.() ?? null;
+            if (stopped) return false;
+            attempted = true;
+            return { type: 'publickey', username: options.username, key: targetKey };
+          },
+        });
+      } catch {
+        finish({ ok: false, error: 'ssh_connect_failed' });
+      }
+    };
+
+    if (!options.jump) {
+      connectTarget();
+      return;
+    }
+
+    const jump = options.jump;
+    const jClient = new ssh2.Client();
+    jumpClient = jClient;
+    let jumpVerified = false, jumpAttempted = false, jumpStopped: SshTestError | null = null;
+    jClient.on('error', (reason: Error & { level?: string }) => {
+      const code: SshTestError = reason.level === 'client-authentication' ? 'ssh_jump_auth_failed'
+        : reason.level === 'client-timeout' ? 'ssh_jump_connect_timeout' : 'ssh_jump_connect_failed';
+      finish({ ok: false, error: jumpStopped ?? code });
+    });
+    jClient.once('close', () => finish({ ok: false, error: jumpStopped ?? 'ssh_jump_connect_failed' }));
+    jClient.once('ready', () => {
+      if (!jumpVerified || !jumpAttempted || !jumpInfo) { finish({ ok: false, error: jumpStopped ?? 'ssh_jump_auth_failed' }); return; }
+      const authErr = options.checkAuth?.() ?? null;
+      if (authErr) { finish({ ok: false, error: authErr }); return; }
+      jClient.forwardOut('127.0.0.1', 0, options.host, options.port, (err, stream) => {
+        if (settled) { stream?.destroy(); return; }
+        if (err || !stream) { finish({ ok: false, error: 'ssh_jump_forward_failed' }); return; }
+        forwardStream = stream;
+        connectTarget(stream);
+      });
+    });
+    try {
+      jClient.connect({
+        host: jump.host,
+        port: jump.port,
+        username: jump.username,
+        readyTimeout: hopTimeoutMs,
+        algorithms: { serverHostKey: [...SERVER_HOST_KEY_ALGORITHMS] },
+        hostVerifier: (key: Buffer) => {
+          jumpInfo = hostKeyInfo(key);
+          if (jump.expectedHostKeySha256) {
+            jumpVerified = jumpInfo.fingerprint === jump.expectedHostKeySha256;
+            if (!jumpVerified) jumpStopped = 'ssh_jump_host_key_mismatch';
+          } else {
+            jumpVerified = true;
+          }
+          return jumpVerified;
+        },
+        authHandler: () => {
+          if (!jumpVerified || jumpAttempted) return false;
+          jumpStopped = options.checkAuth?.() ?? null;
+          if (jumpStopped) return false;
+          jumpAttempted = true;
+          return { type: 'publickey', username: jump.username, key: jumpKey };
+        },
+      });
+    } catch {
+      finish({ ok: false, error: 'ssh_jump_connect_failed' });
+    }
+  });
+}
+
+/**
+ * Re-tests an already saved SSH target strictly against its pinned fingerprint(s) to detect MITM or broken keys.
+ * Refuses legacy password records; marks verified = 1 on success when the record is unchanged.
+ */
 export async function testSshTarget(store: Store, actorId: string, id: string, project: string | null) {
-  const lookup = () => store.get(`SELECT host,port,host_key_sha256,username,auth,sealed FROM ssh_targets
+  const lookup = () => store.get(`SELECT alias,host,port,host_key_sha256,username,auth,relay_node,public_key,sealed,
+      jump_host,jump_port,jump_username,jump_host_key_sha256,verified
+    FROM ssh_targets
     WHERE id=? AND (owner_project IS ? OR (owner_project IS NULL AND EXISTS
-        (SELECT 1 FROM ssh_target_projects WHERE target_id=? AND repository_id=?)))`,id,project,id,project);
+        (SELECT 1 FROM ssh_target_projects WHERE target_id=? AND repository_id=?)))`, id, project, id, project);
   const target = lookup();
-  if (!target) return fail(404,'ssh_target_not_found');
-  const current = (): TestError | null => {
+  if (!target) return fail(404, 'ssh_target_not_found');
+  if (target.auth !== 'key') {
+    store.audit(actorId, 'ssh_target.test.ssh_password_not_supported', id, project);
+    return { ok: false, error: 'ssh_password_not_supported' as const };
+  }
+  if (target.jump_host && (!target.jump_port || !target.jump_username || !target.jump_host_key_sha256)) {
+    store.audit(actorId, 'ssh_target.test.ssh_credential_invalid', id, project);
+    return { ok: false, error: 'ssh_credential_invalid' as const };
+  }
+  const current = (): SshTestError | null => {
     try { store.checkAuthorization(); } catch { return 'ssh_target_denied'; }
     const row = lookup();
     return row && Object.keys(target).every(key => row[key] === target[key]) ? null : 'ssh_target_changed';
   };
-  const error = await new Promise<TestError | null>(resolve => {
-    const client = new ssh2.Client();
-    let verified = false, attempted = false, stopped: TestError | null = null;
-    const finish = (result: TestError | null) => {
-      resolve(result);
-      client.destroy();
-    };
-    client.on('error', (reason: Error & {level?:string}) => {
-      const code = reason.level === 'client-authentication' ? 'ssh_auth_failed' :
-        reason.level === 'client-timeout' ? 'ssh_connect_timeout' : 'ssh_connect_failed';
-      finish(stopped ?? code);
-    });
-    client.once('close', () => resolve(stopped ?? 'ssh_connect_failed'));
-    client.once('ready', () => finish(verified && attempted ? current() : 'ssh_auth_failed'));
-    try {
-      client.connect({
-        host: target.host, port: target.port, username: target.username, readyTimeout: 10_000,
-        hostVerifier: (key: Buffer) => {
-          verified = 'SHA256:'+createHash('sha256').update(key).digest('base64').replace(/=+$/,'') === target.host_key_sha256;
-          if (!verified) stopped = 'ssh_host_key_mismatch';
-          return verified;
-        },
-        authHandler: () => {
-          if (!verified || attempted) return false;
-          stopped = current();
-          if (stopped) return false;
-          attempted = true;
-          try {
-            const credential = store.secrets.open(target.sealed,'ssh-target:'+id);
-            if (target.auth === 'password' && typeof credential.password === 'string')
-              return {type:'password',username:target.username,password:credential.password};
-            if (target.auth === 'key' && typeof credential.private_key === 'string') {
-              const key = ssh2.utils.parseKey(credential.private_key);
-              if (!(key instanceof Error) && key.isPrivateKey()) return {type:'publickey',username:target.username,key};
-            }
-          } catch { /* Report a stable code without including key parser or decryption diagnostics. */ }
-          stopped = 'ssh_credential_invalid';
-          return false;
-        },
-      });
-    } catch { finish('ssh_connect_failed'); }
+  let privateKey: string;
+  let jumpPrivateKey: string | null = null;
+  try {
+    const credential = store.secrets.open(target.sealed, 'ssh-target:' + id);
+    if (typeof credential?.private_key !== 'string' || !credential.private_key) throw new Error('missing_key');
+    privateKey = credential.private_key;
+    if (typeof credential.jump_private_key === 'string' && credential.jump_private_key) {
+      jumpPrivateKey = credential.jump_private_key;
+    }
+  } catch {
+    store.audit(actorId, 'ssh_target.test.ssh_credential_invalid', id, project);
+    return { ok: false, error: 'ssh_credential_invalid' as const };
+  }
+
+  const result = await probeSshConnection({
+    host: String(target.host),
+    port: Number(target.port),
+    username: String(target.username),
+    privateKey,
+    expectedHostKeySha256: String(target.host_key_sha256),
+    jump: target.jump_host ? {
+      host: String(target.jump_host),
+      port: Number(target.jump_port),
+      username: String(target.jump_username),
+      privateKey: jumpPrivateKey ?? privateKey,
+      expectedHostKeySha256: String(target.jump_host_key_sha256),
+    } : null,
+    checkAuth: current,
   });
-  store.audit(actorId,'ssh_target.test.'+(error ?? 'ok'),id,project);
-  return error ? {ok:false,error} : {ok:true};
+
+  if (!result.ok) {
+    store.audit(actorId, 'ssh_target.test.' + result.error, id, project);
+    return result;
+  }
+
+  const verifiedAt = new Date().toISOString();
+  const commitError = store.transaction((): SshTestError | null => {
+    const err = current();
+    if (err) return err;
+    store.run('UPDATE ssh_targets SET verified=1,verified_at=? WHERE id=?', verifiedAt, id);
+    store.audit(actorId, 'ssh_target.test.ok', id, project);
+    return null;
+  });
+  if (commitError) {
+    store.audit(actorId, 'ssh_target.test.' + commitError, id, project);
+    return { ok: false, error: commitError };
+  }
+  return {
+    ok: true,
+    verified: true,
+    verified_at: verifiedAt,
+    host_key_sha256: result.host_key_sha256,
+    host_key_algorithm: result.host_key_algorithm,
+    ...(result.jump_host_key_sha256 ? {
+      jump_host_key_sha256: result.jump_host_key_sha256,
+      jump_host_key_algorithm: result.jump_host_key_algorithm,
+    } : {}),
+  };
 }

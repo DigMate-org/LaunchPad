@@ -200,7 +200,7 @@ export async function startRunnerDaemon(options = {}) {
     onSpawn: pid => { onSpawn?.(pid); if (sshBroker.register(pid, taken.grant, taken.kind, taken.workspace)) taken.spawned.push(pid); },
     // The pid of a running session comes from a task-writable file: only an agent started for this workspace moves.
     onAttach: pid => { if (taken.kind === 'agent') sshBroker.rearm(pid, taken.grant, taken.workspace); },
-    sshEnv: sshBroker.environment(taken.grant),
+    sshEnv: sshBroker.environment(),
   } : (onSpawn ? { onSpawn } : {});
   // A finished command's group is released; agents and kept background services stay until their leader exits.
   const releaseSsh = taken => {

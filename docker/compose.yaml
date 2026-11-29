@@ -43,6 +43,12 @@ services:
       BOT_MODEL_GATEWAY_SOCKET: /run/model-gateway/gateway.sock
       BOT_HOST_STORAGE_DIR: /run/host-storage
       BOT_COMMAND_TIMEOUT_MAX_SECONDS: "${BOT_COMMAND_TIMEOUT_MAX_SECONDS:-600}"
+      # Unified SSH control-plane tunnel limits (#1434): sized for interactive ssh & -L/-R/-D port forwarding.
+      BOT_SSH_TUNNEL_PER_GRANT: "${BOT_SSH_TUNNEL_PER_GRANT:-32}"
+      BOT_SSH_TUNNEL_PER_COMPUTER: "${BOT_SSH_TUNNEL_PER_COMPUTER:-64}"
+      BOT_SSH_TUNNEL_IDLE_MS: "${BOT_SSH_TUNNEL_IDLE_MS:-3600000}"
+      BOT_SSH_TUNNEL_LIFETIME_MS: "${BOT_SSH_TUNNEL_LIFETIME_MS:-28800000}"
+      BOT_SSH_TUNNEL_CONNECT_MS: "${BOT_SSH_TUNNEL_CONNECT_MS:-15000}"
       BOT_GITHUB_API_URL: "${BOT_GITHUB_API_URL:-https://api.github.com}"
       BOT_MENTION_NAMES: "${BOT_MENTION_NAMES-bot,agent-ci-infra-bot}"
       BOT_OBSOLETE_FAILURE_DAYS: "${BOT_OBSOLETE_FAILURE_DAYS:-7}"

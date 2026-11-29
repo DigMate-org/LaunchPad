@@ -34,11 +34,14 @@ export class WsConnection extends EventEmitter {
   maxMessageBytes: number;
   closed: boolean;
   closeSent: boolean;
+  backpressured: boolean;
   constructor(
     socket: Duplex,
     options?: { isServer?: boolean; maxMessageBytes?: number; initialData?: Buffer | null },
   );
   readonly open: boolean;
+  readonly bufferedAmount: number;
+  onDrain(listener: () => void): () => void;
   sendText(text: string): boolean;
   sendJson(value: unknown): boolean;
   sendBinary(buffer: Buffer | Uint8Array): boolean;

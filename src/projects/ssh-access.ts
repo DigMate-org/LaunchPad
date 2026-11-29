@@ -2,20 +2,33 @@ import { createHash, randomBytes, sign as cryptoSign } from 'node:crypto';
 import { connect as tcpConnect, type Socket } from 'node:net';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { Duplex } from 'node:stream';
-import ssh2 from 'ssh2';
+import ssh2, { type ServerHostKeyAlgorithm } from 'ssh2';
 import type { Row, Store } from '../storage/database.js';
 
 /**
- * Task-side SSH (#1379). A run that starts processes on its project computer gets a grant: a one-time secret the
- * computer's daemon keeps in memory, with the registered targets this run may use, decided once from the run's role and
- * whether its checkout was trusted when it started. The daemon serves the computer's agent socket only to the process
- * groups it registered for the run (runner/ssh-agent.mjs); this side checks the grant, the run and the target again on
- * every signature, password and tunnel, so the end of the run, a cancel or a revoked target refuses the next one. Private
- * keys and passwords stay sealed here; a signature or a password leaves only as the answer to that one request.
+ * Task-side SSH (#1379, #1434). A run that starts processes on its project computer gets a grant: a one-time secret the
+ * computer's daemon keeps in memory, with the verified key-only targets registered for the project. All roles in the
+ * project may use verified targets when the checkout is trusted (or the target enables allow_untrusted_pr). Every
+ * target routes through the control-plane tunnel (direct TCP or jump-host ssh2 forwardOut), so the container never sees
+ * real host addresses, ports, jump topology or private keys. Private keys stay sealed here; a signature leaves only as
+ * the answer to a single verified SIGN_REQUEST.
  */
 
-const keyHashes: Record<string, string | null> = { 'ssh-ed25519': null, 'ssh-rsa': 'rsa',
-  'ecdsa-sha2-nistp256': 'sha256', 'ecdsa-sha2-nistp384': 'sha384', 'ecdsa-sha2-nistp521': 'sha512' };
+// Match OpenSSH's default host-key negotiation order so probe captures the same key type OpenSSH verifies.
+export const SERVER_HOST_KEY_ALGORITHMS: readonly ServerHostKeyAlgorithm[] = [
+  'ssh-ed25519',
+  'ecdsa-sha2-nistp256',
+  'ecdsa-sha2-nistp384',
+  'ecdsa-sha2-nistp521',
+  'rsa-sha2-512',
+  'rsa-sha2-256',
+  'ssh-rsa',
+];
+
+const keyHashes: Record<string, string | null> = {
+  'ssh-ed25519': null, 'ssh-rsa': 'rsa',
+  'ecdsa-sha2-nistp256': 'sha256', 'ecdsa-sha2-nistp384': 'sha384', 'ecdsa-sha2-nistp521': 'sha512',
+};
 const string = (value: Buffer | string) => {
   const data = Buffer.isBuffer(value) ? value : Buffer.from(value), length = Buffer.alloc(4);
   length.writeUInt32BE(data.length);
@@ -27,18 +40,31 @@ const mpint = (value: Buffer) => {
   const digits = value.subarray(start);
   return string(digits[0]! & 0x80 ? Buffer.concat([Buffer.from([0]), digits]) : digits);
 };
-function parsedKey(privateKey: string): any {
+
+/** Parses an unencrypted ed25519, ECDSA or RSA private key for ssh2 / signing, or null. */
+export function parsedPrivateKey(privateKey: string): any {
   const key: any = ssh2.utils.parseKey(privateKey);
   if (!key || key instanceof Error || Array.isArray(key) || !key.isPrivateKey() || !Object.hasOwn(keyHashes, key.type)) return null;
   return key;
 }
+
+/** Extracts SHA-256 fingerprint and wire algorithm name from a server host public key blob. */
+export function hostKeyInfo(key: Buffer): { fingerprint: string; algorithm: string } {
+  const fingerprint = 'SHA256:' + createHash('sha256').update(key).digest('base64').replace(/=+$/, '');
+  const len = key.length >= 4 ? key.readUInt32BE(0) : 0;
+  const rawAlg = len > 0 && len <= 64 && key.length >= 4 + len ? key.subarray(4, 4 + len).toString('latin1') : '';
+  const algorithm = /^[a-z0-9@.-]+$/.test(rawAlg) ? rawAlg : 'unknown';
+  return { fingerprint, algorithm };
+}
+
 /** Base64 public key blob of an unencrypted ed25519, ECDSA or RSA private key, or null. */
 export function sshPublicKey(privateKey: string): string | null {
-  return parsedKey(privateKey)?.getPublicSSH().toString('base64') ?? null;
+  return parsedPrivateKey(privateKey)?.getPublicSSH().toString('base64') ?? null;
 }
+
 /** An agent SIGN_RESPONSE signature blob; flags 2 and 4 ask RSA keys for rsa-sha2-256 and rsa-sha2-512. */
 export function sshSignature(privateKey: string, data: Buffer, flags: number): Buffer {
-  const key = parsedKey(privateKey);
+  const key = parsedPrivateKey(privateKey);
   if (!key) throw new Error('ssh_credential_invalid');
   const pem = key.getPrivatePEM();
   if (key.type === 'ssh-ed25519') return Buffer.concat([string('ssh-ed25519'), string(cryptoSign(null, data, pem))]);
@@ -50,51 +76,131 @@ export function sshSignature(privateKey: string, data: Buffer, flags: number): B
   return Buffer.concat([string(key.type), string(Buffer.concat([mpint(raw.subarray(0, half)), mpint(raw.subarray(half))]))]);
 }
 
-export interface SshTargetView { id: string; alias: string; host: string; port: number; username: string; auth: 'key' | 'password';
-  route: 'direct' | 'proxy_jump' | 'tunnel'; jump_id: string | null; host_key_sha256: string; public_key: string | null }
+export interface SshTunnelLimits {
+  perGrant: number;
+  perComputer: number;
+  idleMs: number;
+  lifetimeMs: number;
+  connectMs: number;
+}
+export interface SshGrantTunnelLimits {
+  perGrant: number;
+  perComputer: number;
+  idleMs: number;
+  lifetimeMs: number;
+}
+
+/**
+ * Default tunnel limits sized for unified interactive SSH, scp/rsync and long-lived -L/-R/-D port forwarding.
+ * `idleMs` and `lifetimeMs` can be set to 0 to disable the respective timer (grant revocation / run end still
+ * tears down every tunnel immediately).
+ */
+export const DEFAULT_SSH_TUNNEL_LIMITS: Readonly<SshTunnelLimits> = Object.freeze({
+  perGrant: 32,
+  perComputer: 64,
+  idleMs: 60 * 60_000,
+  lifetimeMs: 8 * 3600_000,
+  connectMs: 15_000,
+});
+
+function parseTunnelBound(raw: string | undefined, fallback: number, min: number, max: number, allowZero = false): number {
+  if (raw === undefined) return fallback;
+  const trimmed = raw.trim();
+  if (!trimmed || !/^\d+$/.test(trimmed)) return fallback;
+  const value = Number(trimmed);
+  if (!Number.isSafeInteger(value)) return fallback;
+  if (allowZero && value === 0) return 0;
+  return Math.min(max, Math.max(min, value));
+}
+
+export function resolveSshTunnelLimits(env: Record<string, string | undefined> = process.env): SshTunnelLimits {
+  const perGrant = parseTunnelBound(env.BOT_SSH_TUNNEL_PER_GRANT, DEFAULT_SSH_TUNNEL_LIMITS.perGrant, 1, 512);
+  const perComputer = Math.max(
+    perGrant,
+    parseTunnelBound(env.BOT_SSH_TUNNEL_PER_COMPUTER, DEFAULT_SSH_TUNNEL_LIMITS.perComputer, 1, 1024),
+  );
+  const idleMs = parseTunnelBound(env.BOT_SSH_TUNNEL_IDLE_MS, DEFAULT_SSH_TUNNEL_LIMITS.idleMs, 5_000, 24 * 3600_000, true);
+  const lifetimeMs = parseTunnelBound(env.BOT_SSH_TUNNEL_LIFETIME_MS, DEFAULT_SSH_TUNNEL_LIMITS.lifetimeMs, 60_000, 7 * 24 * 3600_000, true);
+  const connectMs = parseTunnelBound(env.BOT_SSH_TUNNEL_CONNECT_MS, DEFAULT_SSH_TUNNEL_LIMITS.connectMs, 1_000, 120_000);
+  return { perGrant, perComputer, idleMs, lifetimeMs, connectMs };
+}
+
+/** Container-facing view of a verified key-only SSH target. Never carries real host, port, jump address or private key. */
+export interface SshTargetView {
+  id: string;
+  alias: string;
+  username: string;
+  host_key_sha256: string;
+  public_key: string;
+}
 /** What the manager and the computer receive with a call that starts processes (runner/ssh-config.mjs validates it). */
-export interface SshGrantPayload { grant: string; targets: SshTargetView[]; allowed: string[]; password: boolean }
-export interface SshGrantOptions { store: Store; repository: string; task: string; role: string; trusted: boolean; live: () => boolean }
+export interface SshGrantPayload { grant: string; targets: SshTargetView[]; allowed: string[]; limits?: SshGrantTunnelLimits }
+export interface SshGrantOptions { store: Store; repository: string; task: string; role?: string; trusted: boolean; live: () => boolean }
 interface Grant extends SshGrantOptions { key: string; allowed: Map<string, string>; tunnels: Set<{ close(): void }>; closed: boolean }
 
-// A target is used under the identity it had when the run started; a change of address, user, pin, route or key refuses it.
-const identity = ['alias', 'host', 'port', 'username', 'host_key_sha256', 'auth', 'route', 'jump_id', 'relay_node', 'public_key'];
+// A target is used under the identity it had when the run started; any change of address, jump, pin, key or verification refuses it.
+const identity = [
+  'alias', 'host', 'port', 'username', 'host_key_sha256', 'auth', 'relay_node', 'public_key',
+  'jump_host', 'jump_port', 'jump_username', 'jump_host_key_sha256', 'verified', 'sealed',
+];
 const revision = (row: Row) => createHash('sha256').update(JSON.stringify(identity.map(key => row[key] ?? null))).digest('hex');
 const projectTargets = (store: Store, project: string) => store.all(`SELECT * FROM ssh_targets WHERE owner_project=? OR (owner_project IS NULL AND
   id IN (SELECT target_id FROM ssh_target_projects WHERE repository_id=?)) ORDER BY alias`, project, project);
 const projectTarget = (store: Store, project: string, id: string) => store.get(`SELECT * FROM ssh_targets WHERE id=? AND (owner_project=? OR
   (owner_project IS NULL AND EXISTS (SELECT 1 FROM ssh_target_projects WHERE target_id=? AND repository_id=?)))`, id, project, id, project);
-const permits = (row: Row, role: string, trusted: boolean) => {
-  let roles: unknown;
-  try { roles = JSON.parse(String(row.allowed_roles)); } catch { roles = []; }
-  return Array.isArray(roles) && roles.includes(role) && (trusted || row.allow_untrusted_pr === 1);
-};
-const view = (row: Row): SshTargetView => ({ id: row.id, alias: row.alias, host: row.host, port: row.port, username: row.username, auth: row.auth,
-  route: row.route, jump_id: row.jump_id ?? null, host_key_sha256: row.host_key_sha256, public_key: row.public_key ?? null });
+
+const isVerifiedKeyTarget = (row: Row): boolean =>
+  row.verified === 1
+  && row.auth === 'key'
+  && typeof row.public_key === 'string' && row.public_key.length > 0
+  && typeof row.host_key_sha256 === 'string' && row.host_key_sha256.length > 0
+  && (!row.jump_host || (
+    typeof row.jump_host === 'string' && row.jump_host.length > 0
+    && Number.isSafeInteger(row.jump_port) && row.jump_port >= 1 && row.jump_port <= 65535
+    && typeof row.jump_username === 'string' && row.jump_username.length > 0
+    && typeof row.jump_host_key_sha256 === 'string' && row.jump_host_key_sha256.length > 0
+  ));
+
+const permits = (row: Row, trusted: boolean): boolean =>
+  isVerifiedKeyTarget(row) && (trusted || row.allow_untrusted_pr === 1);
+
+const view = (row: Row): SshTargetView => ({
+  id: String(row.id),
+  alias: String(row.alias),
+  username: String(row.username),
+  host_key_sha256: String(row.host_key_sha256),
+  public_key: String(row.public_key),
+});
 const digest = (secret: string) => createHash('sha256').update(secret).digest('hex');
 const targetId = /^[a-f0-9]{48}$/;
 
 export class SshAccess {
-  readonly limits = { perGrant: 16, perComputer: 32, idleMs: 10 * 60_000, lifetimeMs: 2 * 3600_000, connectMs: 15_000 };
-  /** Opens the TCP connection of a tunnel; tests replace it. Always called with the registered address. */
+  readonly limits: SshTunnelLimits = resolveSshTunnelLimits();
+  /** Opens the direct TCP connection of a tunnel; tests replace it. Always called with the registered address. */
   connect: (host: string, port: number) => Socket = (host, port) => tcpConnect({ host, port });
   private grants = new Map<string, Grant>();
   private watcher: NodeJS.Timeout | null = null;
 
-  /** A grant for one run, or null when the project registered no SSH host. close() ends it and its tunnels. */
+  /** A grant for one run, or null when the project has no verified key-only SSH host. close() ends it and its tunnels. */
   issue(options: SshGrantOptions): { payload: SshGrantPayload; close: () => void } | null {
-    const rows = projectTargets(options.store, options.repository);
+    const rows = projectTargets(options.store, options.repository).filter(isVerifiedKeyTarget);
     if (!rows.length) return null;
-    const byId = new Map(rows.map(row => [row.id as string, row]));
-    // A jump host must be usable by the same run; chains are acyclic (src/projects/ssh-targets.ts) and short.
-    const usable = (row: Row, depth = 0): boolean => depth < 8 && permits(row, options.role, options.trusted)
-      && (row.route !== 'proxy_jump' || (byId.has(row.jump_id) && usable(byId.get(row.jump_id)!, depth + 1)));
-    const allowed = rows.filter(row => usable(row));
+    const allowed = rows.filter(row => permits(row, options.trusted));
     const secret = 'rsg_' + randomBytes(32).toString('base64url'), key = digest(secret);
-    const grant: Grant = { ...options, key, allowed: new Map(allowed.map(row => [row.id, revision(row)])), tunnels: new Set(), closed: false };
+    const grant: Grant = { ...options, key, allowed: new Map(allowed.map(row => [String(row.id), revision(row)])), tunnels: new Set(), closed: false };
     this.grants.set(key, grant);
     return {
-      payload: { grant: secret, targets: rows.map(view), allowed: allowed.map(row => row.id), password: allowed.some(row => row.auth === 'password') },
+      payload: {
+        grant: secret,
+        targets: rows.map(view),
+        allowed: allowed.map(row => String(row.id)),
+        limits: {
+          perGrant: this.limits.perGrant,
+          perComputer: this.limits.perComputer,
+          idleMs: this.limits.idleMs,
+          lifetimeMs: this.limits.lifetimeMs,
+        },
+      },
       close: () => this.revoke(grant),
     };
   }
@@ -107,24 +213,23 @@ export class SshAccess {
     if (grant.closed) return false;
     try { return grant.live() === true; } catch { return false; }
   }
-  /** The target, if this run may use it now: same identity as at the start, role, trust and the whole jump chain. */
-  private target(grant: Grant, id: string, depth = 0): Row | null {
-    if (depth >= 8 || !this.live(grant) || !targetId.test(id)) return null;
+  /** The target, if this run may use it now: verified key-only host, same identity as at start, and trust satisfied. */
+  private target(grant: Grant, id: string): Row | null {
+    if (!this.live(grant) || !targetId.test(id)) return null;
     const row = projectTarget(grant.store, grant.repository, id);
-    if (!row || grant.allowed.get(id) !== revision(row) || !permits(row, grant.role, grant.trusted)) return null;
-    if (row.route === 'proxy_jump' && !this.target(grant, row.jump_id, depth + 1)) return null;
+    if (!row || grant.allowed.get(id) !== revision(row) || !permits(row, grant.trusted)) return null;
     return row;
   }
   private grantOf(req: IncomingMessage) {
     const match = /^Bearer (rsg_[A-Za-z0-9_-]{43})$/.exec(String(req.headers.authorization ?? ''));
     return match ? this.grants.get(digest(match[1]!)) : undefined;
   }
-  // Every refusal and every use is audited under the task, never with key material or a password.
+  // Every refusal and every use is audited under the task, never with key material.
   private audit(grant: Grant, action: string, target: string) {
     try { grant.store.audit('task:' + grant.task, 'ssh_target.' + action, targetId.test(target) ? target : 'invalid', grant.repository); } catch { /* A closed store. */ }
   }
 
-  /** POST /v1/ssh/{check,sign,password} on the computers' gateway socket. Returns false for other paths. */
+  /** POST /v1/ssh/{check,sign} on the computers' gateway socket. Returns false for other paths. */
   request(req: IncomingMessage, res: ServerResponse): boolean {
     if (!(req.url ?? '').startsWith('/v1/ssh/')) return false;
     const reply = (status: number, value: Record<string, unknown>) => {
@@ -132,7 +237,7 @@ export class SshAccess {
       res.writeHead(status, { 'content-type': 'application/json', 'cache-control': 'no-store' });
       res.end(JSON.stringify(value));
     };
-    const route = /^\/v1\/ssh\/(check|sign|password)$/.exec(req.url ?? '')?.[1];
+    const route = /^\/v1\/ssh\/(check|sign)$/.exec(req.url ?? '')?.[1];
     if (req.method !== 'POST' || !route) { req.resume(); reply(404, { ok: false, error: 'not_found' }); return true; }
     const grant = this.grantOf(req);
     if (!grant) { req.resume(); reply(401, { ok: false, error: 'ssh_grant_invalid' }); return true; }
@@ -150,14 +255,9 @@ export class SshAccess {
       if (route === 'check') return reply(200, { ok: true });
       let credential: any;
       try { credential = grant.store.secrets.open(row.sealed, 'ssh-target:' + row.id); } catch { return deny(); }
-      if (route === 'password') {
-        if (row.auth !== 'password' || typeof credential?.password !== 'string') return deny();
-        this.audit(grant, 'password.released', row.id);
-        return reply(200, { ok: true, password: credential.password });
-      }
       const data = typeof input.data === 'string' ? Buffer.from(input.data, 'base64') : null;
-      if (row.auth !== 'key' || input.key !== row.public_key || !data || data.length > 64 * 1024 || !Number.isSafeInteger(input.flags) || input.flags < 0 ||
-        typeof credential?.private_key !== 'string') return deny();
+      if (row.auth !== 'key' || row.verified !== 1 || input.key !== row.public_key || !data || data.length > 64 * 1024 ||
+        !Number.isSafeInteger(input.flags) || input.flags < 0 || typeof credential?.private_key !== 'string') return deny();
       try {
         const signature = sshSignature(credential.private_key, data, input.flags);
         this.audit(grant, 'sign.ok', row.id);
@@ -167,11 +267,15 @@ export class SshAccess {
     return true;
   }
 
-  /** GET /v1/ssh/tunnel/<target> with Upgrade: bot-ssh-tunnel. Connects only to the target's registered host and port. */
+  /**
+   * GET /v1/ssh/tunnel/<target> with Upgrade: bot-ssh-tunnel.
+   * Connects exclusively to the target's registered host:port — directly or via control-plane jump-host forwardOut.
+   */
   upgrade(req: IncomingMessage, socket: Duplex, head: Buffer): boolean {
     if (!(req.url ?? '').startsWith('/v1/ssh/')) return false;
     socket.on('error', () => {});
     const refuse = (status: number, error: string) => {
+      if (socket.destroyed) return;
       socket.end(`HTTP/1.1 ${status} ${status === 403 ? 'Forbidden' : 'Refused'}\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n${JSON.stringify({ ok: false, error })}`);
     };
     const id = /^\/v1\/ssh\/tunnel\/([a-f0-9]{48})$/.exec(req.url ?? '')?.[1];
@@ -179,19 +283,35 @@ export class SshAccess {
     const grant = this.grantOf(req);
     if (!grant) { refuse(401, 'ssh_grant_invalid'); return true; }
     const row = this.target(grant, id);
-    if (!row || row.route !== 'tunnel') { this.audit(grant, 'tunnel.denied', id); refuse(403, 'ssh_target_denied'); return true; }
+    if (!row) { this.audit(grant, 'tunnel.denied', id); refuse(403, 'ssh_target_denied'); return true; }
     // A tunnel through a compute node (#1380) has no relay yet: refused, never opened from here instead.
     if (row.relay_node) { this.audit(grant, 'tunnel.unavailable', id); refuse(503, 'ssh_relay_unavailable'); return true; }
     const computer = [...this.grants.values()].filter(other => other.repository === grant.repository).reduce((sum, other) => sum + other.tunnels.size, 0);
     if (grant.tunnels.size >= this.limits.perGrant || computer >= this.limits.perComputer) {
       this.audit(grant, 'tunnel.limited', id); refuse(429, 'ssh_tunnel_limit'); return true;
     }
-    const upstream = this.connect(String(row.host), Number(row.port));
-    let idle: NodeJS.Timeout | undefined, lifetime: NodeJS.Timeout | undefined, open = false, closed = false;
-    const end = () => { closed = true; clearTimeout(idle); clearTimeout(lifetime); clearTimeout(connecting); grant.tunnels.delete(tunnel); upstream.destroy(); };
-    // Only an error, a timeout or a revoked grant cuts the connection; a normal end runs each direction to its end.
+
+    let idle: NodeJS.Timeout | undefined, lifetime: NodeJS.Timeout | undefined;
+    let open = false, closed = false, streamClosed = false;
+    let upstream: Duplex | null = null;
+    let jumpClient: ssh2.Client | null = null;
+    const destroyJump = () => {
+      const client = jumpClient;
+      jumpClient = null;
+      if (client) try { client.destroy(); } catch {}
+    };
+    const end = () => {
+      if (closed) return;
+      closed = true;
+      clearTimeout(idle); clearTimeout(lifetime); clearTimeout(connecting);
+      grant.tunnels.delete(tunnel);
+      try { upstream?.destroy(); } catch {}
+      upstream = null;
+      destroyJump();
+    };
+    // Only an error, a timeout, early abort or a revoked grant cuts the connection; a normal end runs each direction to EOF.
     const tunnel = { close: () => { if (closed) return; end(); socket.destroy(); } };
-    // Before the switch the caller still reads an HTTP answer: end with it instead of cutting the connection.
+    // Before the 101 switch the caller still reads an HTTP answer: end with it instead of cutting the connection.
     const fail = (status: number, error: string, action?: string) => {
       if (closed) return;
       end();
@@ -199,31 +319,114 @@ export class SshAccess {
       refuse(status, error);
     };
     grant.tunnels.add(tunnel);
-    const touch = () => { clearTimeout(idle); idle = setTimeout(tunnel.close, this.limits.idleMs); idle.unref?.(); };
+    const touch = () => {
+      clearTimeout(idle);
+      if (this.limits.idleMs > 0) {
+        idle = setTimeout(tunnel.close, this.limits.idleMs);
+        idle.unref?.();
+      }
+    };
     const connecting = setTimeout(() => fail(504, 'ssh_connect_timeout', 'tunnel.failed'), this.limits.connectMs);
     connecting.unref?.();
-    upstream.on('error', () => { if (open) tunnel.close(); else fail(502, 'ssh_connect_failed', 'tunnel.failed'); });
-    upstream.once('connect', () => {
+    socket.once('close', () => { if (!open && !closed) tunnel.close(); });
+    socket.on('error', () => tunnel.close());
+
+    const attach = (stream: Duplex) => {
       clearTimeout(connecting);
-      // The run may have ended while the connection was being made.
-      if (closed) return;
-      if (!this.target(grant, id)) { fail(403, 'ssh_target_denied', 'tunnel.denied'); return; }
+      // The run may have ended or the target may have changed while connecting.
+      if (closed) { stream.destroy(); return; }
+      if (!this.target(grant, id)) { stream.destroy(); fail(403, 'ssh_target_denied', 'tunnel.denied'); return; }
+      upstream = stream;
       open = true;
       this.audit(grant, 'tunnel.opened', id);
       socket.write('HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: bot-ssh-tunnel\r\n\r\n');
-      if (head.length) upstream.write(head);
-      lifetime = setTimeout(tunnel.close, this.limits.lifetimeMs); lifetime.unref?.();
+      if (head.length) stream.write(head);
+      if (this.limits.lifetimeMs > 0) {
+        lifetime = setTimeout(tunnel.close, this.limits.lifetimeMs);
+        lifetime.unref?.();
+      }
       touch();
-      socket.on('data', () => touch()); upstream.on('data', () => touch());
+      socket.on('data', () => touch());
+      stream.on('data', () => touch());
+      stream.on('error', () => tunnel.close());
       // pipe() ends each side when the other ends (half-close), so the last answer still reaches the caller.
-      socket.pipe(upstream); upstream.pipe(socket);
+      socket.pipe(stream);
+      stream.pipe(socket);
       let sides = 2;
-      for (const side of [socket, upstream]) side.on('close', () => { if (--sides === 0) tunnel.close(); });
-      socket.on('error', tunnel.close);
+      socket.on('close', (hadError: boolean) => {
+        if (hadError || !socket.readableEnded) { tunnel.close(); return; }
+        if (--sides === 0) tunnel.close();
+      });
+      stream.on('close', () => {
+        streamClosed = true;
+        // Once the forwarded channel is closed, tear down any underlying jump client immediately.
+        destroyJump();
+        if (--sides === 0) tunnel.close();
+      });
       this.watch();
+    };
+
+    if (!row.jump_host) {
+      const sock = this.connect(String(row.host), Number(row.port));
+      upstream = sock;
+      sock.on('error', () => { if (open) tunnel.close(); else fail(502, 'ssh_connect_failed', 'tunnel.failed'); });
+      sock.once('connect', () => attach(sock));
+      return true;
+    }
+
+    let credential: any;
+    try { credential = grant.store.secrets.open(row.sealed, 'ssh-target:' + row.id); }
+    catch { fail(403, 'ssh_target_denied', 'tunnel.denied'); return true; }
+    const jumpSecret = typeof credential?.jump_private_key === 'string' && credential.jump_private_key.length
+      ? credential.jump_private_key : credential?.private_key;
+    const jumpKey = typeof jumpSecret === 'string' ? parsedPrivateKey(jumpSecret) : null;
+    if (!jumpKey) { fail(403, 'ssh_target_denied', 'tunnel.denied'); return true; }
+
+    const client = new ssh2.Client();
+    jumpClient = client;
+    let jumpVerified = false, jumpAttempted = false, jumpError: string | null = null;
+    client.on('error', (reason: Error & { level?: string }) => {
+      if (open) { if (!streamClosed) tunnel.close(); return; }
+      const code = jumpError ?? (reason.level === 'client-authentication' ? 'ssh_jump_auth_failed'
+        : reason.level === 'client-timeout' ? 'ssh_connect_timeout' : 'ssh_jump_connect_failed');
+      fail(code === 'ssh_connect_timeout' ? 504 : 502, code, 'tunnel.failed');
     });
+    client.once('close', () => {
+      if (open) { if (!streamClosed && !closed) tunnel.close(); return; }
+      fail(502, jumpError ?? 'ssh_jump_connect_failed', 'tunnel.failed');
+    });
+    client.once('ready', () => {
+      if (closed) return;
+      if (!jumpVerified || !jumpAttempted || !this.target(grant, id)) { fail(403, 'ssh_target_denied', 'tunnel.denied'); return; }
+      client.forwardOut('127.0.0.1', 0, String(row.host), Number(row.port), (err, channel) => {
+        if (closed) { channel?.destroy(); return; }
+        if (err || !channel) { fail(502, 'ssh_connect_failed', 'tunnel.failed'); return; }
+        attach(channel);
+      });
+    });
+    try {
+      client.connect({
+        host: String(row.jump_host),
+        port: Number(row.jump_port),
+        username: String(row.jump_username),
+        readyTimeout: this.limits.connectMs,
+        algorithms: { serverHostKey: [...SERVER_HOST_KEY_ALGORITHMS] },
+        hostVerifier: (key: Buffer) => {
+          jumpVerified = hostKeyInfo(key).fingerprint === row.jump_host_key_sha256;
+          if (!jumpVerified) jumpError = 'ssh_jump_host_key_mismatch';
+          return jumpVerified;
+        },
+        authHandler: () => {
+          if (!jumpVerified || jumpAttempted || closed) return false;
+          if (!this.target(grant, id)) { jumpError = 'ssh_target_denied'; return false; }
+          jumpAttempted = true;
+          return { type: 'publickey', username: String(row.jump_username), key: jumpKey };
+        },
+      });
+    } catch { fail(502, 'ssh_jump_connect_failed', 'tunnel.failed'); }
     return true;
   }
+
   // A run can end before its caller closes the grant (a cancel revokes its token): its tunnels close within a minute.
   private watch() {
     if (this.watcher) return;

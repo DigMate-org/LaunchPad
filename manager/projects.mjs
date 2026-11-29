@@ -933,8 +933,8 @@ export class Projects {
       await rename(temporary, path).catch(async error => { await unlink(temporary).catch(() => {}); throw error; });
     };
     await mkdir(keys, { recursive: true, mode: 0o750 });
-    const wanted = new Set(targets.filter(row => row.auth === 'key').map(row => `${row.id}.pub`));
-    for (const row of targets) if (row.auth === 'key') await replace(`${keys}/${row.id}.pub`, publicKeyLine(row));
+    const wanted = new Set(targets.map(row => `${row.id}.pub`));
+    for (const row of targets) await replace(`${keys}/${row.id}.pub`, publicKeyLine(row));
     await replace(`${dir}/${SSH_CONFIG_NAME}`, renderSshConfig(targets));
     for (const name of await readdir(keys).catch(() => [])) if (!wanted.has(name)) await unlink(`${keys}/${name}`).catch(() => {});
   }

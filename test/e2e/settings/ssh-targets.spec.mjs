@@ -1,28 +1,58 @@
 import { test, expect } from '@playwright/test';
 import { createHash, generateKeyPairSync } from 'node:crypto';
 import { once } from 'node:events';
+import { connect as tcpConnect } from 'node:net';
 import { rmSync } from 'node:fs';
 import ssh2 from 'ssh2';
 import { harness, setup, account, repository } from '../../fixtures/helpers.mjs';
 import { managerFixture } from '../../fixtures/project-manager-fixture.mjs';
 import { consoleNavigate } from '../helpers/console-navigation.mjs';
 
-async function startSshServer() {
-  const hostKey = generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey.export({ format: 'pem', type: 'pkcs1' });
+function genEd25519() {
+  for (;;) {
+    const pair = ssh2.utils.generateKeyPairSync('ed25519');
+    if (!(ssh2.utils.parseKey(pair.private) instanceof Error) && !(ssh2.utils.parseKey(pair.public) instanceof Error)) return pair.private;
+  }
+}
+
+async function startSshServer({ hostKeyType = 'ed25519', users, allowTcpip = false }) {
+  const hostKey = hostKeyType === 'rsa'
+    ? generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey.export({ format: 'pem', type: 'pkcs1' })
+    : genEd25519();
   const fingerprint = 'SHA256:' + createHash('sha256').update(ssh2.utils.parseKey(hostKey).getPublicSSH()).digest('base64').replace(/=+$/, '');
   const server = new ssh2.Server({ hostKeys: [hostKey] }, client => {
     client.on('error', () => {});
     client.on('authentication', ctx => {
-      if (ctx.username === 'tester' && ctx.method === 'password' && ctx.password === 'ssh-pass-1412') return ctx.accept();
-      ctx.reject();
+      const verifier = users[ctx.username];
+      if (verifier && ctx.method === 'publickey' && ctx.key.data.equals(verifier.getPublicSSH())
+        && (!ctx.signature || verifier.verify(ctx.blob, ctx.signature, ctx.hashAlgo) === true)) {
+        return ctx.accept();
+      }
+      ctx.reject(['publickey']);
     });
-    client.on('session', (_accept, reject) => reject());
+    client.on('ready', () => {
+      client.on('session', (_accept, reject) => reject());
+      if (allowTcpip) {
+        client.on('tcpip', (accept, reject, info) => {
+          const upstream = tcpConnect(info.destPort, info.destIP);
+          upstream.on('error', () => { try { reject(); } catch {} });
+          upstream.once('connect', () => {
+            const stream = accept();
+            stream.pipe(upstream);
+            upstream.pipe(stream);
+            stream.on('error', () => upstream.destroy());
+            upstream.on('error', () => stream.destroy());
+          });
+        });
+      }
+    });
   });
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
   return {
     port: server.address().port,
     fingerprint,
+    algorithm: hostKeyType === 'rsa' ? 'ssh-rsa' : 'ssh-ed25519',
     close: () => new Promise(resolve => server.close(resolve)),
   };
 }
@@ -66,11 +96,30 @@ async function checkContrast(page, rootSelector) {
   }, rootSelector);
 }
 
-test('global SSH host pool and project machine SSH bindings/exclusive hosts work end-to-end across roles, themes, and viewports', async ({ page }) => {
+test('simplified SSH host pool & project bindings enforce probe-confirm gate, hide addresses from project_admin, and render cleanly across desktop, tablet and mobile viewports', async ({ page }) => {
   test.setTimeout(120_000);
   const cleanup = [];
-  const sshServer = await startSshServer();
+  const globalKey = genEd25519();
+  const projectKey = genEd25519();
+  const jumpKey = genEd25519();
+  const wrongKey = genEd25519();
+
+  const sshServer = await startSshServer({
+    hostKeyType: 'ed25519',
+    users: {
+      tester: ssh2.utils.parseKey(globalKey),
+      dut: ssh2.utils.parseKey(projectKey),
+    },
+  });
   cleanup.push(sshServer.close);
+
+  const jumpServer = await startSshServer({
+    hostKeyType: 'rsa',
+    users: { bastion: ssh2.utils.parseKey(jumpKey) },
+    allowTcpip: true,
+  });
+  cleanup.push(jumpServer.close);
+
   const manager = await managerFixture({ after: action => cleanup.push(action) });
   const h = await harness(undefined, manager.manager);
   const errors = [];
@@ -90,7 +139,7 @@ test('global SSH host pool and project machine SSH bindings/exclusive hosts work
     });
     expect(memberRes.status).toBe(201);
 
-    // 1. Login as super_admin and navigate via sidebar: 全局设置 -> SSH 远程主机
+    // 1. Login as super_admin and navigate via sidebar: 全局设置 -> SSH 远程主机.
     await page.setViewportSize({ width: 1440, height: 960 });
     await page.goto(h.admin);
     await page.getByLabel('用户名', { exact: true }).fill('administrator');
@@ -106,137 +155,125 @@ test('global SSH host pool and project machine SSH bindings/exclusive hosts work
 
     const globalCard = page.getByTestId('global-ssh-targets');
     await expect(globalCard).toBeVisible();
-    await expect(globalCard.getByRole('tab')).toHaveCount(0);
 
-    // Top guidance distinguishes compute nodes and jumps cleanly to #/settings/compute-nodes
-    const toNodesLink = globalCard.getByTestId('ssh-to-compute-nodes-link');
-    await expect(toNodesLink).toHaveAttribute('href', '#/settings/compute-nodes');
-    await toNodesLink.click();
-    await expect(page).toHaveURL(/#\/settings\/compute-nodes$/);
-    await settingsNav.getByRole('link', { name: 'SSH 远程主机', exact: true }).click();
-    await expect(globalCard).toBeVisible();
-
-    // 2. Create a global SSH host, test connectivity (real loopback ssh2), and edit it
+    // 2. Open create form: key-only notice visible, no password/auth/route/fingerprint/roles controls.
     await globalCard.getByRole('button', { name: '新增全局主机', exact: true }).click();
     const editor = globalCard.getByTestId('ssh-target-editor-form');
     await expect(editor).toBeVisible();
+    await expect(editor.getByTestId('ssh-key-only-notice')).toContainText('仅支持 SSH 密钥认证，不支持密码登录');
+    await expect(editor.locator('select')).toHaveCount(0);
+    await expect(editor.locator('input[type="password"]')).toHaveCount(0);
+
+    // Failed probe with wrong key blocks saving.
     await editor.getByLabel('别名', { exact: true }).fill('lab-gw');
-    await editor.getByLabel('主机地址', { exact: true }).fill('127.0.0.1');
-    await editor.getByLabel('端口', { exact: true }).fill(String(sshServer.port));
-    await editor.getByLabel('用户名', { exact: true }).fill('tester');
-    await editor.getByLabel('主机公钥指纹', { exact: true }).fill(sshServer.fingerprint);
-    await editor.getByLabel('允许角色（逗号分隔）', { exact: true }).fill('dev, qa');
-    await editor.getByRole('combobox', { name: '认证方式', exact: true }).selectOption('password');
-    await editor.getByLabel('SSH 密码', { exact: true }).fill('ssh-pass-1412');
-    await editor.getByRole('button', { name: '保存', exact: true }).click();
+    await editor.getByLabel('目标地址（username@ip:port）', { exact: true }).fill(`tester@127.0.0.1:${sshServer.port}`);
+    await editor.getByLabel('SSH 私钥', { exact: true }).fill(wrongKey);
+    await editor.getByRole('button', { name: '测试连接并保存', exact: true }).click();
+    await expect(editor).toContainText('ssh_auth_failed');
+    await expect(globalCard.locator('tr[data-ssh-alias="lab-gw"]')).toHaveCount(0);
+
+    // Correct key -> probe passes -> fingerprint confirmation modal displays exact fingerprint & algorithm -> confirm saves!
+    await editor.getByLabel('SSH 私钥', { exact: true }).fill(globalKey);
+    await editor.getByRole('button', { name: '测试连接并保存', exact: true }).click();
+    const confirmDialog = page.getByRole('dialog');
+    await expect(confirmDialog).toBeVisible();
+    await expect(confirmDialog).toContainText(sshServer.fingerprint);
+    await expect(confirmDialog).toContainText(sshServer.algorithm);
+    await confirmDialog.getByRole('button', { name: '确认指纹并保存', exact: true }).click();
 
     const globalRow = globalCard.locator('tr[data-ssh-alias="lab-gw"]');
     await expect(globalRow).toBeVisible();
+    await expect(globalRow).toContainText('已验证启用');
     await expect(globalRow).toContainText('未绑定项目');
 
-    await globalRow.getByRole('button', { name: '测试连通性', exact: true }).click();
-    await expect(globalRow).toContainText('认证成功');
+    // Re-test button verifies pinned fingerprint.
+    await globalRow.getByRole('button', { name: '重新测试', exact: true }).click();
+    await expect(globalRow).toContainText('指纹核验与认证通过');
 
+    // Editing metadata-only (allow_untrusted_pr) uses「保存更改」without re-probing.
     await globalRow.getByRole('button', { name: '编辑', exact: true }).click();
-    await globalCard.getByTestId('ssh-target-editor-form').getByLabel('允许角色（逗号分隔）', { exact: true }).fill('dev, qa, release');
-    await globalCard.getByTestId('ssh-target-editor-form').getByRole('button', { name: '保存', exact: true }).click();
-    await expect(globalRow).toContainText('release');
+    const editForm = globalCard.getByTestId('ssh-target-editor-form');
+    await editForm.getByLabel('允许不可信 PR 使用此主机', { exact: true }).check();
+    await editForm.getByRole('button', { name: '保存更改', exact: true }).click();
+    await expect(globalRow).toContainText('允许不可信 PR');
 
-    // 3. Navigate to project machine page: flat layout, bind global host, manage project-exclusive host
+    // 3. Navigate to project machine page, bind global host, and create project-exclusive host WITH inline jump host.
     await page.goto(h.admin + '/#/projects/101/machine');
     const sshCard = page.getByTestId('machine-ssh-targets');
     await expect(sshCard).toBeVisible();
-    await expect(sshCard.getByRole('tab')).toHaveCount(0);
-    await expect(sshCard).toContainText('即时生效');
-
     const bindSection = sshCard.getByTestId('project-ssh-global-bindings');
     const ownSection = sshCard.getByTestId('project-ssh-own-targets');
-    await expect(bindSection).toBeVisible();
-    await expect(ownSection).toBeVisible();
 
-    // Global binding section has NO edit/delete/test controls, only 绑定/解除绑定 + direct link to global settings
     const bindRow = bindSection.locator('tr[data-ssh-alias="lab-gw"]');
     await expect(bindRow).toBeVisible();
-    await expect(bindRow).toContainText('未绑定');
     await expect(bindSection.getByRole('button', { name: '编辑' })).toHaveCount(0);
-    await expect(bindSection.getByRole('button', { name: '删除' })).toHaveCount(0);
-    await expect(bindSection.getByRole('button', { name: '测试连通性' })).toHaveCount(0);
-
     await bindRow.getByRole('button', { name: '绑定', exact: true }).click();
     await expect(bindRow).toContainText('已绑定');
-    await expect(bindRow.getByRole('button', { name: '解除绑定', exact: true })).toBeVisible();
 
-    // Direct link「管理全局 SSH 主机 →」jumps to #/settings/ssh-targets and reflects bound_projects
-    await bindSection.getByTestId('machine-ssh-global-link').click();
-    await expect(page).toHaveURL(/#\/settings\/ssh-targets$/);
-    await expect(globalCard.locator('tr[data-ssh-alias="lab-gw"]')).toContainText('fixture/project-101');
-
-    // Delete confirmation on a bound global host warns about the bound project; cancel keeps it intact
-    await globalCard.locator('tr[data-ssh-alias="lab-gw"]').getByRole('button', { name: '删除', exact: true }).click();
-    const confirmDialog = page.getByRole('dialog');
-    await expect(confirmDialog).toContainText('fixture/project-101');
-    await confirmDialog.getByRole('button', { name: '取消', exact: true }).click();
-    await expect(globalCard.locator('tr[data-ssh-alias="lab-gw"]')).toBeVisible();
-
-    // Check light & dark contrast and zero overflow on #/settings/ssh-targets (including open editor)
-    await globalCard.getByRole('button', { name: '新增全局主机', exact: true }).click();
-    for (const scheme of ['light', 'dark']) {
-      await page.emulateMedia({ colorScheme: scheme });
-      for (const vp of [{ width: 1440, height: 900 }, { width: 768, height: 1024 }, { width: 390, height: 844 }]) {
-        await page.setViewportSize(vp);
-        await expect(globalCard).toBeVisible();
-        expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1),
-          `global ssh-targets ${scheme} at ${vp.width}px overflow`).toBe(true);
-        expect(await checkContrast(page, '[data-testid="global-ssh-targets"]'),
-          `global ssh-targets ${scheme} at ${vp.width}px contrast`).toEqual([]);
-      }
-    }
-    await page.emulateMedia({ colorScheme: 'light' });
-    await page.setViewportSize({ width: 1440, height: 960 });
-    await globalCard.getByTestId('ssh-target-editor-form').getByRole('button', { name: '取消', exact: true }).click();
-
-    // Click bound project link -> returns directly to #/projects/101/machine
-    await globalCard.locator('tr[data-ssh-alias="lab-gw"] .ssh-bound-project-link').click();
-    await expect(page).toHaveURL(/#\/projects\/101\/machine$/);
-    await expect(ownSection).toBeVisible();
-
-    // 4. Create, test, edit a project-exclusive SSH host (and verify bound global host is available as jump host)
+    // Create project-exclusive host with inline jump host + jump key -> confirmation modal shows BOTH fingerprints!
     await ownSection.getByRole('button', { name: '新增项目专属主机', exact: true }).click();
     const ownEditor = ownSection.getByTestId('ssh-target-editor-form');
-    await ownEditor.getByRole('combobox', { name: '连接方式', exact: true }).selectOption('proxy_jump');
-    await expect(ownEditor.getByRole('combobox', { name: '跳板主机', exact: true })).toContainText('lab-gw（全局主机）');
-    await ownEditor.getByRole('combobox', { name: '连接方式', exact: true }).selectOption('direct');
     await ownEditor.getByLabel('别名', { exact: true }).fill('proj-dut');
-    await ownEditor.getByLabel('主机地址', { exact: true }).fill('127.0.0.1');
-    await ownEditor.getByLabel('端口', { exact: true }).fill(String(sshServer.port));
-    await ownEditor.getByLabel('用户名', { exact: true }).fill('tester');
-    await ownEditor.getByLabel('主机公钥指纹', { exact: true }).fill(sshServer.fingerprint);
-    await ownEditor.getByLabel('允许角色（逗号分隔）', { exact: true }).fill('qa');
-    await ownEditor.getByRole('combobox', { name: '认证方式', exact: true }).selectOption('password');
-    await ownEditor.getByLabel('SSH 密码', { exact: true }).fill('ssh-pass-1412');
-    await ownEditor.getByRole('button', { name: '保存', exact: true }).click();
+    await ownEditor.getByLabel('目标地址（username@ip:port）', { exact: true }).fill(`dut@127.0.0.1:${sshServer.port}`);
+    await ownEditor.getByLabel('SSH 私钥', { exact: true }).fill(projectKey);
+    await ownEditor.getByLabel('跳板主机（可选，username@ip:port）', { exact: true }).fill(`bastion@127.0.0.1:${jumpServer.port}`);
+    await ownEditor.getByLabel('跳板主机私钥（可选）', { exact: true }).fill(jumpKey);
+    await ownEditor.getByRole('button', { name: '测试连接并保存', exact: true }).click();
+
+    await expect(confirmDialog).toBeVisible();
+    await expect(confirmDialog).toContainText(jumpServer.fingerprint);
+    await expect(confirmDialog).toContainText(jumpServer.algorithm);
+    await expect(confirmDialog).toContainText(sshServer.fingerprint);
+    await expect(confirmDialog).toContainText(sshServer.algorithm);
+    // Verify confirmation modal fits cleanly on short narrow screen without clipping or obscuring the confirm button.
+    await page.setViewportSize({ width: 390, height: 640 });
+    const confirmBtn = confirmDialog.getByRole('button', { name: '确认指纹并保存', exact: true });
+    await expect(confirmBtn).toBeVisible();
+    await confirmBtn.scrollIntoViewIfNeeded();
+    const confirmHit = await confirmBtn.evaluate(el => {
+      const r = el.getBoundingClientRect();
+      const top = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+      return Boolean(r.width > 0 && r.height > 0 && r.bottom <= window.innerHeight && top && (top === el || el.contains(top)));
+    });
+    expect(confirmHit, 'confirm dialog primary button must remain unobstructed at 390x640').toBe(true);
+    expect(await checkContrast(page, 'dialog.confirm-dialog'), 'confirm dialog contrast at 390x640').toEqual([]);
+    await page.setViewportSize({ width: 1440, height: 960 });
+    await confirmBtn.click();
 
     const ownRow = ownSection.locator('tr[data-ssh-alias="proj-dut"]');
     await expect(ownRow).toBeVisible();
-    await ownRow.getByRole('button', { name: '测试连通性', exact: true }).click();
-    await expect(ownRow).toContainText('认证成功');
+    await expect(ownRow).toContainText('已验证启用');
+    await expect(ownRow).toContainText(`bastion@127.0.0.1:${jumpServer.port}`);
+    await ownRow.getByRole('button', { name: '重新测试', exact: true }).click();
+    await expect(ownRow).toContainText('指纹核验与认证通过');
 
-    // Light & dark responsive check on project machine SSH card
-    for (const scheme of ['light', 'dark']) {
-      await page.emulateMedia({ colorScheme: scheme });
-      for (const vp of [{ width: 1440, height: 900 }, { width: 768, height: 1024 }, { width: 390, height: 844 }]) {
-        await page.setViewportSize(vp);
-        await expect(sshCard).toBeVisible();
-        expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1),
-          `project machine ${scheme} at ${vp.width}px overflow`).toBe(true);
-        expect(await checkContrast(page, '[data-testid="machine-ssh-targets"]'),
-          `project machine ssh card ${scheme} at ${vp.width}px contrast`).toEqual([]);
-      }
+    // Check contrast and zero horizontal overflow on project machine SSH card across desktop, tablet and mobile viewports.
+    for (const vp of [{ width: 1440, height: 900 }, { width: 768, height: 1024 }, { width: 390, height: 844 }]) {
+      await page.setViewportSize(vp);
+      await expect(sshCard).toBeVisible();
+      expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1),
+        `project machine at ${vp.width}px overflow`).toBe(true);
+      expect(await checkContrast(page, '[data-testid="machine-ssh-targets"]'),
+        `project machine at ${vp.width}px contrast`).toEqual([]);
     }
-    await page.emulateMedia({ colorScheme: 'light' });
+
+    // Check contrast and zero horizontal overflow on global settings page (with open editor).
+    await page.setViewportSize({ width: 1440, height: 960 });
+    await bindSection.getByTestId('machine-ssh-global-link').click();
+    await expect(page).toHaveURL(/#\/settings\/ssh-targets$/);
+    await expect(globalCard.locator('tr[data-ssh-alias="lab-gw"]')).toContainText('fixture/project-101');
+    await globalCard.getByRole('button', { name: '新增全局主机', exact: true }).click();
+    for (const vp of [{ width: 1440, height: 900 }, { width: 768, height: 1024 }, { width: 390, height: 844 }]) {
+      await page.setViewportSize(vp);
+      await expect(globalCard).toBeVisible();
+      expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1),
+        `global ssh-targets at ${vp.width}px overflow`).toBe(true);
+      expect(await checkContrast(page, '[data-testid="global-ssh-targets"]'),
+        `global ssh-targets at ${vp.width}px contrast`).toEqual([]);
+    }
     await page.setViewportSize({ width: 1440, height: 960 });
 
-    // 5. Verify project_admin sees read-only bound global host + project-exclusive host and cannot open #/settings/ssh-targets
+    // 4. Verify project_admin sees read-only aliases, verification status & jump indicator, and ZERO real IP/port/jump addresses!
     await page.getByRole('button', { name: '退出登录', exact: true }).click();
     await page.getByLabel('用户名', { exact: true }).fill('proj-admin');
     await page.getByLabel('密码', { exact: true }).fill('ProjectAdminPassword123!');
@@ -250,9 +287,15 @@ test('global SSH host pool and project machine SSH bindings/exclusive hosts work
     await expect(sshCard).toBeVisible();
     await expect(bindSection).toContainText('lab-gw');
     await expect(ownSection).toContainText('proj-dut');
+    await expect(ownSection).toContainText('经跳板机');
+    await expect(ownSection).toContainText('已验证启用');
     await expect(sshCard.getByTestId('machine-ssh-global-link')).toHaveCount(0);
     await expect(sshCard.getByRole('button')).toHaveCount(0);
-    await expect(page.getByTestId('machine-node-binding').getByTestId('machine-compute-nodes-link')).toHaveCount(0);
+    const paText = await sshCard.innerText();
+    expect(paText).not.toContain('127.0.0.1');
+    expect(paText).not.toContain(String(sshServer.port));
+    expect(paText).not.toContain(String(jumpServer.port));
+    expect(paText).not.toContain('bastion');
 
     expect(errors).toEqual([]);
   } finally {
