@@ -13,7 +13,7 @@ import { Redactor } from '../../../../dist/agent/common.js';
 import { loadConsole } from '../../../fixtures/console-page.mjs';
 import { ProjectRemoval } from '../../../../dist/projects/removal.js';
 import { TaskEngine, resumeInstallationWaits } from '../../../../dist/agent/engine.js';
-import { enqueue } from '../../../../dist/review/queue.js';
+import { setGrant } from '../../../../dist/tasks/grants.js';
 import { explainFailure } from '../../../../dist/agent/failures.js';
 import { acceptanceFixture } from '../../../fixtures/acceptance-fixture.mjs';
 
@@ -247,8 +247,11 @@ test('tasks stopped while access was revoked or being re-verified resume once th
   const f = await fixture(t); await f.sync().sync(f.a.id); await f.admin('/api/installations/101/activate', 'POST', {});
   // Tasks as an earlier version left them: stopped at a checkpoint or a GitHub request, then never released.
   const parked = (number, code = 'github_installation_access_revoked') => {
-    const id = f.h.store.transaction(() => enqueue(f.h.store, '101', 'review.issue', number, null, { number }));
-    f.h.store.run("UPDATE tasks SET status='waiting_permission',error_code=?,next_run_at=? WHERE id=?", code, Date.now() + 3600_000, id); return id;
+    const id = randomBytes(12).toString('hex');
+    f.h.store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,input,error_code,next_run_at) VALUES(?,'101','task.request','waiting_permission',?,?,?, ?,?)",
+      id, 'Review #' + number, number, JSON.stringify({ generic: true, intent: 'review', target: { type: 'issue', number }, request: 'Review issue #' + number }), code, Date.now() + 3600_000);
+    setGrant(f.h.store, f.h.store.get('SELECT * FROM tasks WHERE id=?', id), ['review'], 'fixture', null);
+    return id;
   };
   const task = id => f.h.store.get('SELECT status,error_code,next_run_at FROM tasks WHERE id=?', id);
   const resumed = id => f.h.store.all("SELECT content FROM task_logs WHERE task_id=? AND json_extract(content,'$.type')='queued' AND json_extract(content,'$.code') IS NOT NULL", id).map(row => JSON.parse(row.content));
@@ -283,8 +286,10 @@ test('tasks stopped while access was revoked or being re-verified resume once th
 
 test('a newly started engine releases installation waits left by an earlier process and runs them through its checkpoints', async t => {
   const f = await fixture(t); await f.sync().sync(f.a.id); await f.admin('/api/installations/101/activate', 'POST', {});
-  const id = f.h.store.transaction(() => enqueue(f.h.store, '101', 'review.issue', 1, null, { number: 1 }));
-  f.h.store.run("UPDATE tasks SET status='waiting_permission',error_code='github_installation_access_revoked' WHERE id=?", id);
+  const id = randomBytes(12).toString('hex');
+  f.h.store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,input,error_code) VALUES(?,'101','task.request','waiting_permission','Review #1',1,?,'github_installation_access_revoked')",
+    id, JSON.stringify({ generic: true, intent: 'review', target: { type: 'issue', number: 1 }, request: 'Review issue #1' }));
+  setGrant(f.h.store, f.h.store.get('SELECT * FROM tasks WHERE id=?', id), ['review'], 'fixture', null);
   const manager = { call: async (_method, path, body) => path.endsWith('/parallel') ? { parallel: body.tasks } : { repository_id: '101', state: 'failed', generation: 1, computer: {} } };
   const engine = new TaskEngine(f.h.store, manager, f.apiUrl, undefined, acceptanceFixture); t.after(() => engine.close());
   engine.tick(); assert.ok(engine.active.has(id), 'the released task is claimed on the same tick'); await engine.active.get(id);

@@ -10,7 +10,8 @@ import { failedStepOutput } from '../../../../dist/actions/classifier.js';
 import { configureDispatch, ruleDecider } from '../../../../dist/dispatch/worker.js';
 import { managerDecision } from '../../../../dist/dispatch/manager.js';
 import { applyDecision, dispatchContext } from '../../../../dist/dispatch/store.js';
-import { grantedWrites } from '../../../../dist/tasks/grants.js';
+import { grantedWrites, setGrant } from '../../../../dist/tasks/grants.js';
+import { recordBasis } from '../../../../dist/dispatch/basis.js';
 import { grantedTaskWrite } from '../../../../dist/tasks/github-write.js';
 import { roleConfiguration, saveConfiguration } from '../../../../dist/roles/definition.js';
 import { Redactor } from '../../../../dist/agent/common.js';
@@ -149,7 +150,8 @@ test('the Manager dispatches a default-branch failure and the task can file or r
   scriptedRoles(f.h.store, '101');
   const context = dispatchContext(f.h.store, event);
   const decision = await managerDecision(f.h.store, context, f.apiUrl);
-  assert.equal(decision.role, 'dev');
+  assert.equal(decision.role, null);
+  assert.equal(decision.suggested_role, 'dev');
   assert.deepEqual(decision.target, { type: 'commit', ref: head });
   applyDecision(f.h.store, event, decision, null);
   const task = f.tasks()[0], input = JSON.parse(task.input);
@@ -365,13 +367,14 @@ test('publication of an Actions code issue rechecks the label it started on, not
       if (path.endsWith('/issues/1')) { send(issue); return true; }
       return false;
     } });
-    f.setBranch('ready'); await f.admin('/api/repositories/101/policy', 'PATCH', { actions_failures_enabled: true, development_enabled: true });
+    f.setBranch('ready'); await f.admin('/api/repositories/101/policy', 'PATCH', { actions_failures_enabled: true, capability_ceiling: 'develop' });
     f.store.run("UPDATE actions_failure_scans SET configured_at='2026-11-04T00:00:00Z'");
     f.store.run("INSERT INTO actions_failure_issues VALUES('101',1,'fixture','code')");
-    f.store.run("UPDATE tasks SET kind='development.issue',phase='publish',input=? WHERE id=?", JSON.stringify({ review: { product_defect: true, request_quote: 'Fix the assertion.' } }), f.taskId);
-    const branch = 'bot/issue-1-' + f.taskId; f.store.run("INSERT INTO bot_branches VALUES('101',?,?)", branch, f.taskId);
-    f.store.run('INSERT INTO development_candidates VALUES(?,?)', f.taskId, JSON.stringify({ branch, owner_task_id: f.taskId, files: [], base_branch: 'main', base_sha: f.commit }));
-    // Without a recorded basis a development started on the label; the fixture's installation lacks the workflow_run subscription.
+    const currentInput = JSON.parse(f.store.get('SELECT input FROM tasks WHERE id=?', f.taskId).input || '{}');
+    f.store.run('UPDATE tasks SET input=? WHERE id=?', JSON.stringify({ ...currentInput, generic: true, intent: 'development', target: { type: 'issue', number: 1 }, review: { product_defect: true, request_quote: 'Fix the assertion.' } }), f.taskId);
+    setGrant(f.store, f.store.get('SELECT * FROM tasks WHERE id=?', f.taskId), ['pull_request'], 'fixture', null);
+    recordBasis(f.store, f.taskId, { kind: 'label', label: 'bot-develop', labeled_by: 'alice' });
+    // A development started on the label rechecks the label first; assignees do not stop it, and the installation's missing workflow_run subscription stops before any write.
     const result = await f.run(); assert.equal(result.error_code, code, JSON.stringify(change));
     assert.deepEqual(writes, []);
   }

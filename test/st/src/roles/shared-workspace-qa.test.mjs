@@ -11,14 +11,88 @@ import { LocalManager } from '../../../../dist/projects/local-manager.js';
 import { Workspace } from '../../../../dist/agent/workspace.js';
 import { Redactor } from '../../../../dist/agent/common.js';
 import { TaskRecords } from '../../../../dist/tasks/service.js';
-import { developmentTeam } from '../../../../dist/roles/development.js';
+import { traceEvent } from '../../../../dist/tasks/trace.js';
+import { taskTools } from '../../../../dist/tasks/record-tools.js';
+import { runTeam } from '../../../../dist/roles/team.js';
+import { roleWorkspaces } from '../../../../dist/roles/workspace.js';
+import { commandTool, resolveCommandTimeout, runCommand } from '../../../../dist/agent/command.js';
 import { evaluateDelivery } from '../../../../dist/tasks/acceptance.js';
-import { RepositoryExplorer } from '../../../../dist/agent/exploration.js';
+import { RepositoryExplorer, workspaceRepositoryTools } from '../../../../dist/agent/exploration.js';
+import { memoryTool, memoryTools } from '../../../../dist/memory/project.js';
+import { taskTraceAccess } from '../../../../dist/memory/access.js';
 import { ReadTokens } from '../../../../dist/agent/read-token.js';
 import { authorizeKnowledgeTask } from '../../../fixtures/knowledge-fixture.mjs';
 import { roleApi } from '../../../../dist/roles/api.js';
 import { server as github } from '../../../fixtures/agent-server.mjs';
 import '../../../fixtures/scripted-driver.mjs';
+
+async function runSharedDevTeam(workspace, system, prompt, publish, explorer) {
+  const { store, task, redactor, guard } = workspace;
+  const spaces = roleWorkspaces(workspace);
+  const execution = randomBytes(12).toString('hex');
+  const tool = (name, description, properties, required = []) => ({
+    type: 'function',
+    function: { name, description, parameters: { type: 'object', properties, required, additionalProperties: false } },
+  });
+  const deliveryTool = tool('submit_delivery', 'Submit development candidate.', {
+    summary: { type: 'string' }, test_command: { type: 'string' }, change_title: { type: 'string' },
+  }, ['summary', 'test_command']);
+  const commonTools = [
+    tool('read_file', 'Read file', { path: { type: 'string' } }, ['path']),
+    tool('write_file', 'Write file', { path: { type: 'string' }, content: { type: 'string' } }, ['path', 'content']),
+    commandTool(180, 'Run verification/implementation commands without publication or credentials.'),
+    ...workspaceRepositoryTools,
+    ...memoryTools,
+    ...taskTools,
+  ];
+  const execute = async (name, args) => {
+    const active = spaces.current, role = spaces.role ?? task.active_role;
+    if (name === 'read_file') {
+      const result = await active.call(`read:${execution}:${randomBytes(6).toString('hex')}`, { type: 'workspace_read', path: String(args.path) });
+      traceEvent(store, task.id, 'execution_evidence', { name, role, arguments: redactor.clean(args), result: redactor.clean(result) }, spaces.runId, 'role:' + role);
+      return result;
+    }
+    if (name === 'write_file') {
+      if (role !== 'dev' && !String(args.path).startsWith('../notes/')) return { error: 'read_only_role' };
+      await active.write(`write:${execution}:${randomBytes(6).toString('hex')}`, String(args.path), Buffer.from(String(args.content ?? '')));
+      const result = { written: true };
+      traceEvent(store, task.id, 'execution_evidence', { name, role, arguments: redactor.clean(args), result }, spaces.runId, 'role:' + role);
+      return result;
+    }
+    if (name === 'run_command') {
+      const result = await runCommand(active, `cmd:${execution}:${randomBytes(6).toString('hex')}`, args, role === 'dev' ? 180 : 120, role);
+      traceEvent(store, task.id, 'execution_evidence', { name, role, arguments: redactor.clean(args), result: redactor.clean(result) }, spaces.runId, 'role:' + role);
+      return result;
+    }
+    if (['github_read', 'github_search', 'read_job_log'].includes(name)) {
+      await explorer.execute('github_read_token', {});
+      return explorer.execute(name, args);
+    }
+    if (memoryTools.some(t => t.function.name === name)) return memoryTool(store, task, name, args, { call: active.call.bind(active), manager: active.manager });
+    if (taskTools.some(t => t.function.name === name)) return new TaskRecords(store).tool(task.id, name, args, taskTraceAccess(store, { ...task, active_role: role }));
+    return { error: 'unknown_tool' };
+  };
+  let feedback;
+  for (;;) {
+    const nominated = await runTeam({
+      store, task, redactor, guard, system,
+      prompt: feedback ? JSON.stringify({ ...JSON.parse(prompt), acceptance_feedback: feedback }) : prompt,
+      tools: [...commonTools, deliveryTool],
+      execute,
+      finish: { name: 'submit_delivery', validate: v => v },
+      finalizationTools: ['submit_delivery'],
+      maxTurns: 20,
+    }, {
+      ...spaces,
+      observerTools: commonTools,
+      workspace,
+      entry: 'development',
+    });
+    const pub = await publish('pub', nominated);
+    if (pub?.error?.startsWith('acceptance_')) { feedback = pub; continue; }
+    return pub;
+  }
+}
 
 const call = (name, args) => ({
   role: 'assistant',
@@ -82,7 +156,7 @@ test('#1121 dev -> test -> reviewer -> qa share one task workspace, read precedi
         message = readTest ? call('submit_acceptance', { pass: true, issues: [] }) : call('read_file', { path: 'test/feature.test.js' });
       }
     } else if (toolNames.includes('submit_role_result')) {
-      const isTest = body.messages[0].content.includes('Independently test');
+      const isTest = body.messages[1].content.includes('Verify build artifact in shared workspace');
       if (isTest) {
         const checked = results.find(r => typeof r.output === 'string' && r.output.includes('CACHED_BUILD_OK'));
         if (!checked) {
@@ -200,7 +274,7 @@ test('#1121 dev -> test -> reviewer -> qa share one task workspace, read precedi
     roles: ['manager', 'dev', 'test', 'reviewer', 'qa'].map(role_id => ({ role_id, harness_ref: { id: 'scripted' } })),
   });
 
-  const task = store.get("SELECT * FROM tasks WHERE id='t1'");
+  const task = { ...store.get("SELECT * FROM tasks WHERE id='t1'"), trace_run_id: 'trace-t1' };
   const redactor = new Redactor();
   const guard = async () => {};
   const workspace = new Workspace(store, manager, task, redactor, guard, () => {});
@@ -217,7 +291,7 @@ test('#1121 dev -> test -> reviewer -> qa share one task workspace, read precedi
   const tokens = new ReadTokens(store, repoRow, redactor, guard, ghUrl + '/github', scopes, () => scopes);
   const explorer = new RepositoryExplorer(tokens, redactor, guard);
 
-  const delivered = await developmentTeam(
+  const delivered = await runSharedDevTeam(
     workspace,
     'Implement the requested feature.',
     '{"goal":"Implement feature"}',
@@ -238,10 +312,6 @@ test('#1121 dev -> test -> reviewer -> qa share one task workspace, read precedi
       }
       return { pr: { number: 42 } };
     },
-    { read: true, write: true, shell: true },
-    undefined,
-    undefined,
-    undefined,
     explorer,
   );
   await tokens.revoke();

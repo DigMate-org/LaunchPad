@@ -1,4 +1,3 @@
-import { pinLegacyTaskConfiguration } from '../../../fixtures/helpers.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
@@ -9,18 +8,22 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Store } from '../../../../dist/storage/database.js';
 import { TaskRecords } from '../../../../dist/tasks/service.js';
+import { runRole } from '../../../../dist/roles/run.js';
 import { runTeam } from '../../../../dist/roles/team.js';
 import { authorizeKnowledgeTask } from '../../../fixtures/knowledge-fixture.mjs';
-import { developmentTeam } from '../../../../dist/roles/development.js';
 import { roleApi } from '../../../../dist/roles/api.js';
-import { controllerWorkspace } from '../../../../dist/roles/workspace.js';
-import { Redactor } from '../../../../dist/agent/common.js';
+import { controllerWorkspace, roleWorkspaces } from '../../../../dist/roles/workspace.js';
+import { Redactor, stop } from '../../../../dist/agent/common.js';
+import { commandTool, resolveCommandTimeout, runCommand } from '../../../../dist/agent/command.js';
+import { runAgent } from '../../../../dist/agent/runtime.js';
+import { piAdapter } from '../../../../dist/agent/pi.js';
+import { memoryTool, memoryTools } from '../../../../dist/memory/project.js';
+import { taskTraceAccess } from '../../../../dist/memory/access.js';
 import { Workspace } from '../../../../dist/agent/workspace.js';
 import { LocalManager } from '../../../../dist/projects/local-manager.js';
-import { agentLoop } from '../../../../dist/agent/loop.js';
-import { continueFinishedReview } from '../../../../dist/review/continuation.js';
 import { persistentCliStateWorkspaceId } from '../../../../dist/harness/container-session.js';
 import { eventWork } from '../../../../dist/tasks/event-adapters.js';
+import { runEventTeam } from '../../../../dist/tasks/event-run.js';
 import { releaseStorage } from '../../../../dist/releases/storage.js';
 import '../../../../dist/releases/notes.js';
 import { replyChatCompletion } from '../../../fixtures/openai-sse.mjs';
@@ -51,22 +54,44 @@ async function entryFixture(t, kind, respond, controlled = false) {
   if (controlled) {
     authorizeKnowledgeTask(store);
     roleApi(store, { id: 'admin', role: 'project_admin', repositories: ['101'] }, 'PUT', new URL('http://local/api/repositories/101/roles'),
-      { expected_revision: 0, enabled: true, controller: { entries: { review: true } }, roles: [{ role_id: 'manager', harness_ref: { id: 'scripted' } }] });
+      { expected_revision: 0, enabled: true, roles: [{ role_id: 'manager', harness_ref: { id: 'scripted' } }, { role_id: 'dev', harness_ref: { id: 'pi' } }] });
+  } else {
+    authorizeKnowledgeTask(store);
+    roleApi(store, { id: 'admin', role: 'project_admin', repositories: ['101'] }, 'PUT', new URL('http://local/api/repositories/101/roles'),
+      { expected_revision: 0, enabled: true, roles: [{ role_id: 'manager', harness_ref: { id: 'pi' } }, { role_id: 'dev', harness_ref: { id: 'pi' } }] });
   }
   // Recording a new contract invalidates the old workspace; the engine allocates its replacement afterwards.
   store.run("UPDATE tasks SET workspace_id=?,generation=? WHERE id='t'", randomBytes(24).toString('hex'), environment.generation);
-  if (!controlled) pinLegacyTaskConfiguration(store, 't');
   const task = store.get("SELECT * FROM tasks WHERE id='t'"), redactor = new Redactor(), guard = async () => {}, workspace = new Workspace(store, manager, task, redactor, guard, value => logs.push(value));
   const initialized = await workspace.call('init', { type: 'workspace_init' });
   assert.equal(initialized.initialized, true);
   return { store, task, workspace, redactor, guard, bodies, logs, root };
 }
 
+const finishReviewTool = {
+  type: 'function',
+  function: {
+    name: 'finish_review',
+    description: 'Submit the validated review.',
+    parameters: {
+      type: 'object',
+      properties: { summary: { type: 'string' }, findings: { type: 'array', items: { type: 'object' } } },
+      required: ['summary', 'findings'],
+      additionalProperties: true,
+    },
+  },
+};
+const validateReviewSubmission = value => {
+  if (!value || typeof value.summary !== 'string' || value.summary.length > 16000) stop('model_review_invalid', 'retry_wait', 'summary exceeds 16000 characters');
+  if (Array.isArray(value.findings) && value.findings.some(f => f?.format === 'inline' && !Number.isSafeInteger(f?.line))) stop('model_review_invalid', 'retry_wait', 'inline finding line must be an integer');
+  return value;
+};
+
 for (const controlled of [false, true]) test(`Pi review entry repairs its own finish tool in one session (controlled=${controlled})`, { skip, timeout: 90000 }, async t => {
   let attempts = 0;
   const valid = { summary: 'Verified report', findings: [] };
-  const f = await entryFixture(t, 'review.issue', body => {
-    if (body.tools.some(tool => tool.function.name === 'nominate_delivery')) {
+  const f = await entryFixture(t, 'task.request', body => {
+    if (controlled && body.tools.some(tool => tool.function.name === 'nominate_delivery')) {
       const ref = results(body.messages).find(result => result.result_ref)?.result_ref;
       return ref ? call('nominate_delivery', { result_ref: ref }) : call('delegate_role', { role: 'dev', purpose: 'Inspect the report', refs: ['task:t'] });
     }
@@ -74,7 +99,15 @@ for (const controlled of [false, true]) test(`Pi review entry repairs its own fi
     if (attempts === 1) return call('finish_review', { ...valid, findings: [{ body: 'Inspect this line', format: 'inline', selection_reason: 'Changed line', actionable: false, within_goal: false, requires_human_decision: false, path: 'a.js', side: 'RIGHT', line: 'invalid-line' }] });
     return call('finish_review', attempts === 2 ? { ...valid, summary: 'x'.repeat(16001) } : valid);
   }, controlled);
-  const result = await agentLoop(f.store, f.task, f.workspace, f.redactor, f.guard, {});
+  const spec = {
+    store: f.store, task: f.task, redactor: f.redactor, guard: f.guard, system: 'Review', prompt: '{}', tools: [finishReviewTool],
+    finish: { name: 'finish_review', validate: validateReviewSubmission },
+    repairInvalid: error => error?.code === 'model_review_invalid' ? `${error.code}: ${error.detail}` : undefined,
+  };
+  const spaces = roleWorkspaces(f.workspace);
+  const result = controlled
+    ? await runTeam(spec, { ...spaces, workspace: f.workspace, entry: 'request' })
+    : (await runRole(spec, 'dev', undefined, undefined, { prepare: controllerWorkspace(f.workspace) })).result;
   assert.equal(result.summary, valid.summary); assert.equal(attempts, 3);
   assert.ok(f.bodies.some(body => results(body.messages).some(result => result.error === 'invalid_submission' && result.message.includes('model_review_invalid'))));
   assert.equal(f.logs.filter(log => log.type === 'pi_session').length, 1, 'correction uses the original Pi process and workspace');
@@ -82,53 +115,48 @@ for (const controlled of [false, true]) test(`Pi review entry repairs its own fi
   assert.equal(f.store.get('SELECT count(*) n FROM tasks').n, 1);
 });
 
-// #1040: a review's next round runs in a new workspace (and worktree), yet reopens the Pi session of its earlier round from
+// #1040: a role instance's next round runs in a new workspace, yet reopens the Pi session of its earlier round from
 // the role instance's own session store. When that file is gone, the round starts a new session from its prompt alone:
 // nothing is restored into it and nothing is compacted, however large the earlier rounds were.
 test('a review round reopens its Pi session in a new workspace; a lost session file rebuilds without compaction', { skip, timeout: 180000 }, async t => {
   let round = 1, compactions = 0;
-  const marker = n => `ROUND-${n}-PROMPT`, devRequests = [], starts = [];
-  const f = await entryFixture(t, 'review.issue', body => {
+  const marker = n => `ROUND-${n}-PROMPT`, devRequests = [];
+  const f = await entryFixture(t, 'task.request', body => {
     if (!body.tools?.length) { compactions++; return { role: 'assistant', content: 'summary' }; }
-    if (body.tools.some(tool => tool.function.name === 'nominate_delivery')) {
-      const ref = results(body.messages).find(result => result.result_ref)?.result_ref;
-      return ref ? call('nominate_delivery', { result_ref: ref }) : call('delegate_role', { role: 'dev', purpose: 'Review the Issue', refs: ['task:t'] });
-    }
     devRequests.push({ round, messages: body.messages });
     return call('finish_review', { summary: `Round ${round} reviewed`, findings: [] });
   }, true);
-  // The engine's conversation of one run (src/agent/engine.ts): its start boundary learns how the session began.
-  const conversation = () => ({ resume: false, boundary: async (stage, recovery) => {
-    if (stage !== 'start') return { messages: [] };
-    starts.push([round, recovery]);
-    return { prompt: marker(round) + (round === 1 ? ' earlier discussion ' + 'x'.repeat(200000) : '') };
-  } });
-  const text = messages => JSON.stringify(messages);
+  const runRound = async () => {
+    const task = f.store.get("SELECT * FROM tasks WHERE id='t'");
+    const workspace = round === 1 ? f.workspace : new Workspace(f.store, f.workspace.manager, task, f.redactor, f.guard, value => f.logs.push(value));
+    if (round > 1) assert.equal((await workspace.call('init-' + round, { type: 'workspace_init' })).initialized, true);
+    const prompt = marker(round) + (round === 1 ? ' earlier discussion ' + 'x'.repeat(200000) : '');
+    const out = await runRole(
+      { store: f.store, task, redactor: f.redactor, guard: f.guard, system: 'Review', prompt, tools: [finishReviewTool], finish: { name: 'finish_review', validate: validateReviewSubmission } },
+      'dev', undefined, undefined, { prepare: controllerWorkspace(workspace) },
+    );
+    return out.result;
+  };
   const nextRound = async () => {
-    // What a published round and the Manager's continuation leave (src/review/continuation.ts): a new attempt in a new workspace.
-    f.store.run("UPDATE tasks SET status='succeeded',phase='done',result=? WHERE id='t'", JSON.stringify({ summary: `Round ${round} reviewed`, findings: [] }));
-    f.store.run("INSERT INTO review_updates(task_id,event_key,data) VALUES('t',?,?)", 'update-' + round, JSON.stringify({ reason: 'commented', actor: 'alice' }));
-    assert.equal(continueFinishedReview(f.store, 't'), true); round++;
-    f.store.run("UPDATE tasks SET status='running',phase='model',workspace_id=?,generation=? WHERE id='t'", randomBytes(24).toString('hex'), f.task.generation);
-    const task = f.store.get("SELECT * FROM tasks WHERE id='t'"), workspace = new Workspace(f.store, f.workspace.manager, task, f.redactor, f.guard, value => f.logs.push(value));
-    assert.equal((await workspace.call('init-' + round, { type: 'workspace_init' })).initialized, true);
-    return agentLoop(f.store, task, workspace, f.redactor, f.guard, {}, undefined, undefined, conversation());
+    round++;
+    f.store.run("UPDATE tasks SET status='running',phase='model',attempt=attempt+1,workspace_id=?,generation=? WHERE id='t'", randomBytes(24).toString('hex'), f.task.generation);
+    return runRound();
   };
   const dev = () => f.store.get("SELECT * FROM role_instances WHERE task_id='t' AND role='dev'");
   const devRun = () => f.store.get("SELECT recovery_mode FROM task_runs WHERE task_id='t' AND role='dev' ORDER BY rowid DESC LIMIT 1").recovery_mode;
 
-  assert.equal((await agentLoop(f.store, f.task, f.workspace, f.redactor, f.guard, {}, undefined, undefined, conversation())).summary, 'Round 1 reviewed');
+  assert.equal((await runRound()).summary, 'Round 1 reviewed');
   const first = JSON.parse(dev().harness_state), store = join(f.root, 'tasks', persistentCliStateWorkspaceId(dev().id));
   // The session file is in the instance's own task directory, not in the round's workspace or checkout.
   assert.ok(first.transcript.startsWith(join(store, 'cli-state/pi', dev().id, 'sessions') + '/'), first.transcript);
-  assert.ok(existsSync(first.transcript)); assert.deepEqual(starts, [[1, 'new_session']]);
+  assert.ok(existsSync(first.transcript));
 
   assert.equal((await nextRound()).summary, 'Round 2 reviewed');
   const second = devRequests.filter(r => r.round === 2);
   assert.ok(second.length >= 1);
   // The same session, opened under the new workspace: round 1's prompt and answer come before round 2's prompt.
-  assert.match(text(second[0].messages), /ROUND-1-PROMPT[\s\S]*Round 1 reviewed[\s\S]*ROUND-2-PROMPT/);
-  assert.deepEqual(starts.at(-1), [2, 'native_resume']); assert.equal(devRun(), 'native_resume');
+  assert.match(JSON.stringify(second[0].messages), /ROUND-1-PROMPT[\s\S]*Round 1 reviewed[\s\S]*ROUND-2-PROMPT/);
+  assert.equal(devRun(), 'native_resume');
   assert.equal(JSON.parse(dev().harness_state).sessionId, first.sessionId);
 
   rmSync(JSON.parse(dev().harness_state).transcript);
@@ -136,8 +164,8 @@ test('a review round reopens its Pi session in a new workspace; a lost session f
   const third = devRequests.filter(r => r.round === 3);
   // A new session from this round's prompt alone; the control plane's prompt is where a summary of the earlier rounds goes.
   assert.deepEqual(third[0].messages.map(m => m.role), ['system', 'user']);
-  assert.doesNotMatch(text(third[0].messages), /ROUND-1-PROMPT/); assert.match(text(third[0].messages), /ROUND-3-PROMPT/);
-  assert.deepEqual(starts.at(-1), [3, 'rebuilt_from_task_records']); assert.equal(devRun(), 'rebuilt_from_task_records');
+  assert.doesNotMatch(JSON.stringify(third[0].messages), /ROUND-1-PROMPT/); assert.match(JSON.stringify(third[0].messages), /ROUND-3-PROMPT/);
+  assert.equal(devRun(), 'rebuilt_from_task_records');
   assert.notEqual(JSON.parse(dev().harness_state).sessionId, first.sessionId);
   assert.equal(compactions, 0, 'no compaction was attempted, on the new session or before it');
   assert.ok(!f.logs.some(log => log.type === 'agent_failure'));
@@ -145,19 +173,29 @@ test('a review round reopens its Pi session in a new workspace; a lost session f
 
 test('Pi entry reports repeated invalid submissions and lets the same session correct them', { skip, timeout: 90000 }, async t => {
   let attempts = 0;
-  const f = await entryFixture(t, 'review.issue', () => { attempts++; return call('finish_review', { summary: attempts<=7?'x'.repeat(16001):'Verified after correction', findings: [] }); });
-  const result=await agentLoop(f.store, f.task, f.workspace, f.redactor, f.guard, {});
-  assert.equal(result.summary,'Verified after correction');assert.equal(attempts,8);
+  const f = await entryFixture(t, 'task.request', () => { attempts++; return call('finish_review', { summary: attempts <= 7 ? 'x'.repeat(16001) : 'Verified after correction', findings: [] }); });
+  const result = (await runRole(
+    {
+      store: f.store, task: f.task, redactor: f.redactor, guard: f.guard, system: 'Review', prompt: '{}', tools: [finishReviewTool],
+      finish: { name: 'finish_review', validate: validateReviewSubmission },
+      repairInvalid: error => error?.code === 'model_review_invalid' ? `${error.code}: ${error.detail}` : undefined,
+    },
+    'dev', undefined, undefined, { prepare: controllerWorkspace(f.workspace) },
+  )).result;
+  assert.equal(result.summary, 'Verified after correction'); assert.equal(attempts, 8);
   assert.equal(f.logs.filter(log => log.type === 'pi_session').length, 1);
-  assert.equal(f.store.get("SELECT count(*) n FROM task_history WHERE type='submission_retry_report'").n,2);
+  assert.equal(f.store.get("SELECT count(*) n FROM task_history WHERE type='submission_retry_report'").n, 2);
 });
 
 test('Pi event finish validates release-note source coverage before ending the session', { skip, timeout: 90000 }, async t => {
   let attempts = 0;
   const f = await entryFixture(t, 'release.notes', () => call('finish_release_notes', { groups: [{ heading: 'Fixes', source_ids: ++attempts === 1 ? [] : ['source-1'] }] }));
   releaseStorage(f.store);
-  const result = await agentLoop(f.store, f.task, f.workspace, f.redactor, f.guard, { headings: ['Fixes'] }, undefined, undefined, undefined, {},
-    { validateSubmission: value => eventWork('release.notes').checkResult(f.store, f.task, { sources: [{ id: 'source-1' }] }, value) });
+  const repo = f.store.get("SELECT * FROM repositories WHERE id='101'");
+  const result = await runEventTeam({
+    store: f.store, task: f.task, repo, workspace: f.workspace, redactor: f.redactor, guard: f.guard, log: value => f.logs.push(value),
+    adapterId: 'release.notes', event: eventWork('release.notes'), input: { headings: ['Fixes'], sources: [{ id: 'source-1' }] }, writes: [], eventState: { sources: [{ id: 'source-1' }] },
+  });
   assert.deepEqual(result.groups, [{ heading: 'Fixes', source_ids: ['source-1'] }]); assert.equal(attempts, 2);
   assert.ok(f.bodies.some(body => results(body.messages).some(result => result.message?.includes('release_notes_invalid'))));
   assert.equal(f.logs.filter(log => log.type === 'pi_session').length, 1);
@@ -206,7 +244,7 @@ test('a real Pi controller session delegates a role, reads its result by referen
   const session = logs.find(l => l.type === 'pi_session');
   assert.ok(logs.filter(l => l.type === 'model').length >= 4 && logs.filter(l => l.type === 'model').every(l => !('reasoning' in l)), 'model events are logged without private reasoning');
   assert.equal(session.version, installed); assert.equal(session.native,true);
-  assert.deepEqual(session.tools.filter(name=>!['read','edit','write','bash','grep','find','ls'].includes(name)).sort(), ['create_task', 'delegate_role', 'delegate_roles', 'finish_coordination', 'grant_writes', 'list_managed_tasks', 'list_project_tasks', 'manage_task', 'nominate_delivery', 'read_child_tasks', 'read_managed_task', 'read_project_task', 'read_task_history', 'read_task_record', 'read_tool_result', 'record_progress', 'record_scope_difference', 'relate_task', 'set_task_priority', 'submit_feedback', 'wait_for_children', 'wait_for_tasks'].filter(name => session.tools.includes('delegate_roles') || name !== 'delegate_roles'));
+  assert.deepEqual(session.tools.filter(name=>!['read','edit','write','bash','grep','find','ls'].includes(name)).sort(), ['create_task', 'delegate_role', 'delegate_roles', 'finish', 'finish_coordination', 'grant_writes', 'list_managed_tasks', 'list_project_tasks', 'manage_task', 'nominate_delivery', 'read_child_tasks', 'read_managed_task', 'read_project_task', 'read_task_history', 'read_task_record', 'read_tool_result', 'record_progress', 'record_scope_difference', 'relate_task', 'set_task_priority', 'submit_feedback', 'wait_for_children', 'wait_for_tasks'].filter(name => session.tools.includes('delegate_roles') || name !== 'delegate_roles'));
   const controllerDir = join(root, 'tasks', JSON.parse(store.get("SELECT runtime FROM role_instances WHERE role='manager'").runtime).workspace_id, 'agent');
   const state = JSON.parse(readFileSync(join(controllerDir, 'state.json'), 'utf8'));
   assert.deepEqual([state.state, state.agent, state.version], ['completed', 'pi', installed]);
@@ -272,7 +310,18 @@ test('configured code flow checks out the collected commit for both observers an
   const task=store.get("SELECT * FROM tasks WHERE id='t'"),redactor=new Redactor(),guard=async()=>{},workspace=new Workspace(store,manager,task,redactor,guard,()=>{});
   await workspace.call('seed-init',{type:'workspace_init'});await workspace.write('seed-write','result.txt',Buffer.from('baseline\n'));
   const seed=await workspace.call('seed-commit',{type:'workspace_command',command:'git init -q && git add result.txt && git -c user.name=Fixture -c user.email=fixture@example.test commit -qm baseline',timeout_ms:10000});assert.equal(seed.exit_code,0);
-  const result=await developmentTeam(workspace,'Implement code','{}',async()=>({pr:{number:1}}),{read:true,write:true,shell:true});
+  const spaces=roleWorkspaces(workspace);
+  const fileTools=[
+    {type:'function',function:{name:'read_file',description:'Read file',parameters:{type:'object',properties:{path:{type:'string'}},required:['path'],additionalProperties:false}}},
+    {type:'function',function:{name:'write_file',description:'Write file',parameters:{type:'object',properties:{path:{type:'string'},content:{type:'string'}},required:['path','content'],additionalProperties:false}}},
+    {type:'function',function:{name:'submit_delivery',description:'Submit delivery',parameters:{type:'object',properties:{summary:{type:'string'},test_command:{type:'string'}},required:['summary','test_command'],additionalProperties:false}}},
+  ];
+  const result=await runTeam({store,task,redactor,guard,system:'Implement code',prompt:'{}',tools:[...fileTools,...memoryTools],execute:async(name,args)=>{
+    if(name==='read_file')return spaces.current.call('r:'+randomBytes(6).toString('hex'),{type:'workspace_read',path:args.path});
+    if(name==='write_file'){await spaces.current.write('w:'+randomBytes(6).toString('hex'),args.path,Buffer.from(args.content));return {written:true};}
+    if(memoryTools.some(t=>t.function.name===name))return memoryTool(store,task,name,args,{call:spaces.current.call.bind(spaces.current),manager});
+    return {error:'unknown_tool'};
+  },finish:{name:'submit_delivery',validate:v=>v},finalizationTools:['submit_delivery']},{...spaces,observerTools:[fileTools[0],...memoryTools],workspace,entry:'request'});
   assert.equal(result.summary,'implemented');assert.equal(readers,2);
   assert.ok(workerBodies.flatMap(b=>results(b.messages)).filter(r=>r.error==='note_not_found').length>=2);
   assert.ok(workerBodies.flatMap(b=>results(b.messages)).filter(r=>r.body==='SHARED_PROJECT_NOTE').length>=2);
@@ -296,11 +345,27 @@ test('Pi local command execution honors the configured cap, reports it, and reta
     { command: `node -e 'const fs=require("node:fs"),s=require("node:http").createServer((q,r)=>r.end("pi-ready"));s.listen(0,"127.0.0.1",()=>fs.writeFileSync("port",String(s.address().port)))' > service.log 2>&1`, keep_background: true, timeout_seconds: 400 },
     { command: `node -e 'fetch("http://127.0.0.1:"+require("node:fs").readFileSync("port","utf8")).then(r=>r.text()).then(console.log)'` }
   ];
-  const f = await entryFixture(t, 'review.issue', body => {
+  const f = await entryFixture(t, 'task.request', body => {
     const count = body.messages.filter(m => m.role === 'assistant').flatMap(m => m.tool_calls ?? []).filter(c => c.function.name === 'run_command').length;
     return count < commands.length ? call('run_command', commands[count]) : call('finish_review', { summary: 'Verified local commands', findings: [] });
   });
-  assert.equal((await agentLoop(f.store, f.task, f.workspace, f.redactor, f.guard, {})).summary, 'Verified local commands');
+  const cmdTool = commandTool(null, 'Run verification commands.', 450);
+  const out = await runAgent({
+    store: f.store, task: f.task, redactor: f.redactor, guard: f.guard, system: 'Verify commands', prompt: '{}',
+    tools: [cmdTool, finishReviewTool],
+    adapter: piAdapter({
+      store: f.store, taskId: f.task.id, task: f.task, guard: f.guard, workspace: f.workspace, redactor: f.redactor,
+      config: {
+        system: 'Verify commands', prompt: '{}', tools: [cmdTool, finishReviewTool], finish_tools: ['finish_review'], control_tools: [],
+        workspace_id: f.task.workspace_id,
+        capabilities: { workspace: { read: true, write: true, notes: false, shell: true }, github: { permissions: {}, publication: 'none' }, agents: false, writes: [] },
+        command_timeout: { default_seconds: null, max_seconds: 450 },
+      },
+      offered: name => ['run_command', 'finish_review'].includes(name),
+      complete: state => state.result,
+    }),
+  });
+  assert.equal(out.summary, 'Verified local commands');
   const done = f.logs.filter(l => l.type === 'tool' && l.name === 'run_command').map(l => l.result);
   assert.equal(done.length, 5);
   assert.deepEqual(done.slice(0, 3).map(r => JSON.parse(r.output).timeout_ms), [null, 400000, 450000]);
@@ -311,14 +376,17 @@ test('Pi local command execution honors the configured cap, reports it, and reta
 // The SDK reads the generated file, so this covers the actual runner contract as well as the provider boundary.
 import {ModelCatalog} from '../../../../dist/models/catalog.js';
 for (const matched of [false,true]) test(`Pi receives selected model capabilities and output budget (catalog=${matched})`, {skip,timeout:90000}, async t=>{
-  const f=await entryFixture(t,'review.issue',()=>call('finish_review',{summary:'Verified report',findings:[]}));
+  const f=await entryFixture(t,'task.request',()=>call('finish_review',{summary:'Verified report',findings:[]}));
   if(matched){
     f.store.run("UPDATE models SET model_name='deepseek-flash' WHERE id='m'");
     const catalog=new ModelCatalog(f.store,async()=>new Response(JSON.stringify({deepseek:{models:{'deepseek-flash':{id:'deepseek-flash',name:'DeepSeek Flash',canonical_model_id:'deepseek/deepseek-flash',attachment:false,reasoning:true,limit:{context:1048576,output:393216},modalities:{input:['text'],output:['text']}}}}})));await catalog.refresh();
   }
-  f.store.run("DELETE FROM task_execution_configs WHERE task_id='t'"); pinLegacyTaskConfiguration(f.store, 't');
-  await agentLoop(f.store,f.task,f.workspace,f.redactor,f.guard,{});
-  const config=JSON.parse(readFileSync(`${f.root}/tasks/${f.task.workspace_id}/agent/models.json`,'utf8')).providers['department-proxy'].models[0];
+  await runRole(
+    {store:f.store,task:f.task,redactor:f.redactor,guard:f.guard,system:'Review',prompt:'{}',tools:[finishReviewTool],finish:{name:'finish_review',validate:v=>v}},
+    'dev',undefined,undefined,{prepare:controllerWorkspace(f.workspace)},
+  );
+  const runtime=JSON.parse(f.store.get("SELECT runtime FROM role_instances WHERE task_id='t' AND role='dev'").runtime);
+  const config=JSON.parse(readFileSync(`${f.root}/tasks/${runtime.workspace_id}/agent/models.json`,'utf8')).providers['department-proxy'].models[0];
   assert.equal(config.contextWindow,matched?1048576:128000);assert.equal(config.maxTokens,matched?393216:8192);assert.equal(config.reasoning,matched);
   assert.equal(f.bodies[0].max_completion_tokens??f.bodies[0].max_tokens,matched?393216:8192);
 });

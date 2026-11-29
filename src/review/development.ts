@@ -65,7 +65,7 @@ export function queueDevelopment(context:DevelopmentContext,github:GitHub,task:R
     const concluded:Record<string,string>={ready_for_development:'可开发',needs_information:'缺信息',human_decision_required:'需要人决定',no_code_change:'不需要改代码'};
     event('issue',approved.label?`Issue 检视已发布，开发标签已加：#${number}`:`Issue 检视已发布${concluded[result.conclusion]?`，结论为${concluded[result.conclusion]}`:''}：#${number}`,{id:'development',work:'development.issue',title:`开发 Issue #${number}`,
       default:!!approved.label&&!approved.assignees.length&&!earlier,
-      spec:{type:'object',kind:'development.issue',number,head:null,input:{review:result,object_hash:input.object_hash},delivery:task.source_delivery_id,source_task:task.id,update_id:task.id}});
+      spec:{type:'generic',number,head:null,input:{review:result,object_hash:input.object_hash},delivery:task.source_delivery_id,source_task:task.id,update_id:task.id}});
   }else{
     if(!filters['review.published.pr'])return;
     let owned:Row;try{owned=context.owned(github,task,input.object);}catch{return;}
@@ -79,9 +79,9 @@ export function queueDevelopment(context:DevelopmentContext,github:GitHub,task:R
     const asked=[input.trigger,...(input.merged_updates||[])].filter((t:any)=>t?.source&&t.reason!=='pushed'&&/^[1-9]\d*$/.test(String(t.source.id)))
       .map((t:any)=>({type:String(t.source.type),id:String(t.source.id),author:String(t.actor||''),author_id:String(t.actor_id||''),author_type:t.actor_type==='Bot'?'Bot':'User',url:String(t.url||''),body:''}));
     Object.assign(facts,{bot_pull_request:true,revisions:revisionFacts(context.store,task.repository_id,number,asked[0]?.author_id)});
-    const reviewMerge={key:`${task.repository_id}:review.published:${task.id}:${published}`,data:{reason:'review.published',review:{...result,implementation_goal:goal},review_findings:findings,...(asked.length?{revision_requests:asked}:{})},trigger:{reason:'review.published',review_task:task.id,actionable_findings:findings.length},head:task.head_sha,kinds:['development.pr']};
+    const reviewMerge={key:`${task.repository_id}:review.published:${task.id}:${published}`,data:{reason:'review.published',review:{...result,implementation_goal:goal},review_findings:findings,...(asked.length?{revision_requests:asked}:{})},trigger:{reason:'review.published',review_task:task.id,actionable_findings:findings.length},head:task.head_sha,kinds:['task.request','development.pr']};
     event('pr',`bot PR 检视已发布，发现可执行问题：#${number}`,{id:'development',work:'development.pr',title:`跟进 bot PR #${number}`,default:true,
-      spec:{type:'object',kind:'development.pr',number,head:task.head_sha,input:{review:{...result,implementation_goal:goal,findings},revision:{source:'review',...(asked.length?{asked_by:asked}:{})}},
+      spec:{type:'generic',number,head:task.head_sha,input:{review:{...result,implementation_goal:goal,findings},revision:{source:'review',...(asked.length?{asked_by:asked}:{})}},
         delivery:task.source_delivery_id,source_task:task.id,...(asked.length?{requests:asked}:{})}},reviewMerge);
   }
 }
@@ -104,15 +104,15 @@ export type DevelopmentOffer = (GoAhead | { label:null; labeled_by:null; assigne
  */
 export function developmentStopped(store:Store,task:Row,detail:string){
   const policy=store.get('SELECT enabled FROM policies WHERE repository_id=?',task.repository_id);if(!policy?.enabled)return;
-  const number=Number(task.object_number),input=JSON.parse(task.input||'{}'),stopped=randomId().slice(0,16);
+  const input=JSON.parse(task.input||'{}'),number=Number(task.object_number??input.target?.number),stopped=randomId().slice(0,16);
   const trigger={reason:'development_stopped',task_id:String(task.id),code:'development_not_approved',detail:detail.slice(0,600)};
   recordEvent(store,{repositoryId:task.repository_id,key:`${task.repository_id}:development.stopped:${task.id}:${stopped}`,type:'development.stopped',source:'control_plane',
     summary:`开发停下：Issue #${number} 不再满足开发条件`,object:{type:'issue',number},delivery:task.source_delivery_id??null,
     facts:{development:{task_id:String(task.id),status:'waiting_permission',detail:detail.slice(0,600),label:developmentLabel(store,task.repository_id)},
       object:{number,title:String(input.object?.title||'').slice(0,300),url:input.object?.html_url??null}},
     options:[{id:'review',work:'review.issue',title:`检视 Issue #${number}（回应开发停下）`,
-      spec:{type:'object',kind:'review.issue',number,head:null,input:{trigger},delivery:task.source_delivery_id??null,update_id:`stopped-${stopped}`}}],
-    merge:{key:`${task.repository_id}:development.stopped:${task.id}:${stopped}`,data:trigger,trigger,head:null,kinds:['review.issue']}});
+      spec:{type:'generic',number,head:null,input:{trigger},delivery:task.source_delivery_id??null,update_id:`stopped-${stopped}`}}],
+    merge:{key:`${task.repository_id}:development.stopped:${task.id}:${stopped}`,data:trigger,trigger,head:null,kinds:['task.request','review.issue']}});
 }
 /**
  * Requests that reached a revision after it prepared (a comment continued into it, #1104) are not in what it carried out. When it
@@ -136,8 +136,8 @@ export function carryRevisionRequests(store:Store,task:Row,covered:any[],head:st
     facts:{bot_pull_request:true,carried_from:String(task.id),requests:open,revisions:revisionFacts(store,task.repository_id,number,open[0]?.author_id),
       reason:'These comments arrived while the previous revision was already working; it did not carry them out.'},
     options:[{id:'development',work:'development.pr',title:`修订 bot PR #${number}`,default:false,
-      spec:{type:'object',kind:'development.pr',number,head,input:{revision:{source:'request',requests:open}},delivery:null,requests:open}}],
-    merge:{key:carryKey,data:{reason:'carried_revision_requests',pr_number:number,head_sha:head,revision_requests:open},trigger:{reason:'carried_revision_requests',pr_number:number,count:open.length},head,kinds:['development.pr']}});
+      spec:{type:'generic',number,head,input:{revision:{source:'request',requests:open}},delivery:null,requests:open}}],
+    merge:{key:carryKey,data:{reason:'carried_revision_requests',pr_number:number,head_sha:head,revision_requests:open},trigger:{reason:'carried_revision_requests',pr_number:number,count:open.length},head,kinds:['task.request','development.pr']}});
 }
 export const developmentGoal=(input:any)=>String(input?.review?.implementation_goal||input?.manager?.brief?.goal||'');
 export const actionableFinding=(finding:any)=>finding.actionable===true&&finding.within_goal===true&&finding.requires_human_decision===false;

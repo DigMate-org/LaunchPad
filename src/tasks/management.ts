@@ -111,8 +111,16 @@ export function taskCallerActor(store: Store, caller: TaskCaller): ActorContext 
   const trust = issued.get(caller); if (!trust || trust.store !== store) return fail(403, 'task_caller_untrusted');
   return trust.actor;
 }
-export function taskExecutor(store: Store, caller: TaskCaller, requested?: string): string | null {
+export function taskExecutor(store: Store, caller: TaskCaller, requested?: string | null): string | null {
   assertTaskCaller(store, caller, true);
+  // Explicit null requests Task Manager team mode (`executor_role = null`), which delegates across project roles.
+  if (requested === null) {
+    if (caller.role && caller.kind !== 'operator') {
+      const source = roleOf(store, caller.project_id, caller.role);
+      if (caller.permissions?.delegation !== 'allow' || source?.permissions.delegation !== 'allow') fail(403, 'task_delegation_forbidden');
+    }
+    return null;
+  }
   const executor = requested ?? caller.role;
   // A human API call has no calling role and retains the existing project-team entry.
   if (!executor) return null;
@@ -143,7 +151,7 @@ export function assertManagedTask(store: Store, caller: TaskCaller, id: string, 
   return task;
 }
 /** Every entry creates/attaches through this boundary; its callback retains the work type's original validation and records. */
-export function createManagedTask(store: Store, caller: TaskCaller, requested: string | undefined, create: (executor: string | null) => string | null): string | null {
+export function createManagedTask(store: Store, caller: TaskCaller, requested: string | null | undefined, create: (executor: string | null) => string | null): string | null {
   return store.transaction(() => {
     const executor = taskExecutor(store, caller, requested), id = create(executor);
     if (!id) return null;
@@ -234,11 +242,16 @@ export function assertTaskExternalEffect(store: Store, task: Row, kind: string):
   if(!taskPermissions(store,task).writes.includes(kind==='issue'?'issue':'pull_request'))fail(403,'task_external_write_forbidden');
 }
 
+const defaultTaskRole = (store: Store, task: Row, origin?: Row): string =>
+  task.kind === 'task.request' || origin?.executor_role === null
+    ? roleConfiguration(store, String(task.repository_id)).controller.role
+    : 'dev';
+
 /** Live source and executor policies also constrain framework effects, not just model-facing tools. */
 export function taskRolePolicies(store:Store,task:Row):RolePermissions[]{
   const context=executingPolicy.getStore(),active=context?.store===store&&context.task===String(task.id)?context:null;
   const origins=taskOriginChain(store,task),result:RolePermissions[]=[...(active?.policies??[])];
-  const role=active?.role??String(task.active_role??origins[0]?.executor_role??'dev');
+  const role=active?.role??String(task.active_role??origins[0]?.executor_role??defaultTaskRole(store,task,origins[0]));
   const executor=roleOf(store,task.repository_id,role);result.push(executor?.permissions??{});
   // Publication happens after the model context ends; keep that executor's last successful resource ceiling too.
   let completed=false;
@@ -270,7 +283,8 @@ export function sourcePolicies(store:Store,task:Row,origins:Row[]=taskOriginChai
 export function taskActingRole(store:Store,task:Row):string{
   const context=executingPolicy.getStore();
   if(context?.store===store&&context.task===String(task.id))return context.role;
-  return String(task.active_role??managedTaskOrigin(store,String(task.id))?.executor_role??'dev');
+  const origin=managedTaskOrigin(store,String(task.id));
+  return String(task.active_role??origin?.executor_role??defaultTaskRole(store,task,origin));
 }
 export function taskReadScopes(store:Store,task:Row):string[]{
   const policies=taskRolePolicies(store,task);
@@ -288,7 +302,7 @@ const tool = (name: string, description: string, properties: any, required: stri
 export const taskManagementTools = [
   tool('list_managed_tasks', 'List tasks owned by this trusted caller. This never reads another conversation or project.', { offset: { type: 'integer' }, limit: { type: 'integer' } }),
   tool('read_managed_task', 'Read an owned, assigned, or explicit parent/child/sibling task as artifact/evidence references; family reads require a live assigned role run. To read an original observation or shared publication/version fact, pass an offered source and a bounded offset/length. The Task Manager can also read all retained records of its own task, including worker run/model records; other tasks retain their existing reference scope.', { task_id: { type: 'string' }, source: { type: 'string' }, offset: { type: 'integer' }, length: { type: 'integer',maximum:32000 } }, ['task_id']),
-  tool('create_task', 'Create a task in the current project. Every task is one generic task: a goal, criteria, an optional repository target to check out (PR, Issue, branch or commit) and the writes you grant it. Its executor delivers by calling a tool when the work needs it: submit_report always; open_pull_request (tested candidate, independent QA unless the project turned that gate off, then the bot PR), post_review (a formal GitHub review with inline comments, summary upsert and fixed-thread resolution), github_write (comments, labels, Issues) and rerun_failed_run (single controlled rerun of a failed Actions run) only while their write is granted. Grant only what the goal needs; you can widen it later with grant_writes. intent=development or endpoint=reviewable_pull_request grants pull_request; intent=review grants review. Always omit executor_role for work that holds pull_request write: the Task Manager coordinates it with the team (dev, an independent reviewer, test when behaviour changes, then QA), since the platform does not review the bot\'s pull request after it opens. Name one executor_role only for work that opens no pull request (such as reviewer, test, or dev for read-only/CI diagnosis). Omitted, a Task Manager\'s task goes to its team and another role\'s task to that role itself; naming another executor requires delegation. Set execute=false to record it without running. Writes stay within the project\'s capability ceiling and within what you (and a source task) hold; a refused creation returns its reason and creates nothing.', {
+  tool('create_task', 'Create a task in the current project. Every task is one generic task (`task.request`) coordinated in unified Task Manager team mode: a goal, criteria, an optional repository target to check out (PR, Issue, branch or commit) and the writes you grant it. The Task Manager completes simple tasks directly without forced delegation and delegates complex work or substantial code changes to dev, reviewer, test or ux. Delivery happens through the granted tools: submit_report always; open_pull_request and push_bot_branch (tested candidate, independent QA unless the project turned that gate off, then the bot PR), post_review (a formal GitHub review with inline comments, summary upsert and fixed-thread resolution), github_write (comments, labels, Issues) and rerun_failed_run (single controlled rerun of a failed Actions run) only while their write is granted. Grant only what the goal needs; you can widen it later with grant_writes. intent=development or endpoint=reviewable_pull_request grants pull_request; intent=review grants review. Omit executor_role (every project task enters the Task Manager team; an optional role hint is advisory only unless the caller lacks delegation). Set execute=false to record it without running. Writes stay within the project\'s capability ceiling and within what you (and a source task) hold; a refused creation returns its reason and creates nothing.', {
     writes: { type: 'array', items: { type: 'string', enum: ['pull_request', 'review', 'github', 'actions_rerun'] }, description: 'Writes granted to the task: pull_request (open_pull_request), review (post_review), github (github_write), actions_rerun (rerun_failed_run). Omit for a report.' },
     target: { type: 'object', properties: { type: { type: 'string', enum: ['issue', 'pr', 'branch', 'commit'] }, number: { type: 'integer', minimum: 1 }, ref: { type: 'string', maxLength: 256, description: 'Branch name, tag, or commit SHA. For type:"issue" with pull_request write, must be an existing remote branch name (used as checkout baseline and PR base branch); bare commit SHAs/tags are accepted only for read-only/diagnostic tasks.' } }, required: ['type'], additionalProperties: false, description: 'Optional repository target to check out and load context for. For type:"issue", pass ref:"<branch>" to check out and target a non-default branch (unless an open bot PR already exists for the Issue).' },
     intent: {type:'string',enum:['report','development','review','test'],description:'Task intent shorthand: development grants pull_request; review grants review; test checks out and runs tests; report grants nothing. Parent association does not grant permissions.'}, request: { type: 'string' }, criteria: { type: 'array', items: { type: 'string' } }, endpoint: { type: 'string', enum: ['report','review','reviewable_pull_request'] }, executor_role: { type: 'string' }, execute: { type: 'boolean' }, as_child: { type: 'boolean', description: 'Task Manager only: associate the new ordinary task with the current parent; execution and permissions are unchanged. Parent may wait for any child result. Use execute=false for work not ready to start.' } }, ['request', 'criteria']),

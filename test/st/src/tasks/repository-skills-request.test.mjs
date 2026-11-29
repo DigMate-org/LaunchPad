@@ -303,7 +303,8 @@ test('#1171 Pi role auto-mounts whole .agents/skills/ directory with companion f
       const calls = messages.filter(m => m.role === 'assistant').flatMap(m => m.tool_calls || []);
       const toolMsgs = messages.filter(m => m.role === 'tool').map(m => msgText(m.content));
 
-      if (tools.includes('finish_coordination')) {
+      const isPr88Task = messages.some(m => msgText(m.content).includes('Verify repository skills on PR #88'));
+      if (tools.includes('finish_coordination') && !isPr88Task) {
         const mgrReply = calls.length === 0
           ? callTool('delegate_role', { role: 'test', purpose: 'Inspect bot PR checkout safely', refs: [] })
           : callTool('finish_coordination', { action: 'wait', reason: 'Verified bot PR head checkout isolation.', resume_condition: 'Maintainer check' });
@@ -423,26 +424,30 @@ test('#1171 Pi role auto-mounts whole .agents/skills/ directory with companion f
   assert.equal(taskCheckoutContext(h.store, legacyBotPrRow).trustedCheckout, false);
 
   const sysCountBeforeBotPr = observed.systemTexts.length;
-  // 1) `development.issue` continuing `bot_pr` (#89) through `TaskEngine` + real `Pi` entry executor:
+  // 1) Unified `task.request` continuing `bot_pr` (#89) for Issue #1 with `pull_request` write grant through `TaskEngine` + real `Pi`:
   const devIssueTaskId = 'task-dev-issue-bot-pr-1171';
   h.store.run(
-    "INSERT INTO tasks(id,repository_id,kind,status,phase,summary,input,object_number,created_at,updated_at) VALUES(?,'101','development.issue','queued','prepare','Continue bot PR 89',?,1,datetime('now'),datetime('now'))",
+    "INSERT INTO tasks(id,repository_id,kind,status,phase,summary,input,object_number,created_at,updated_at) VALUES(?,'101','task.request','queued','prepare','Continue bot PR 89',?,1,datetime('now'),datetime('now'))",
     devIssueTaskId,
     JSON.stringify({
-      review: { implementation_goal: 'Keep calc clean', requires_code_change: true },
-      manager: { event_id: 'evt-dev-1171', reason: '维护者已放行', brief: { goal: 'Keep calc clean', criteria: ['No untrusted skill leak'] } },
+      generic: true,
+      target: { type: 'issue', number: 1 },
+      request: 'Continue revising bot PR #89 for Issue #1 safely',
+      contract: { goal: 'Keep calc clean', scope: ['calc.mjs'], criteria: ['No untrusted skill leak'], endpoint: 'reviewable_pull_request', source: 'dispatch' },
+      manager: { event_id: 'evt-dev-1171', reason: '维护者已放行', brief: { goal: 'Keep calc clean', criteria: ['No untrusted skill leak'] }, writes: ['pull_request'] },
     }),
   );
   authorizeKnowledgeTask(h.store, devIssueTaskId);
+  setGrant(h.store, { id: devIssueTaskId, repository_id: '101' }, ['pull_request'], 'role:manager', null);
   engine.tick();
   await Promise.all(engine.active.values());
   if (observed.serverError) throw observed.serverError;
   const devIssueDone = h.store.get('SELECT status,error_code,input FROM tasks WHERE id=?', devIssueTaskId);
-  assert.deepEqual([devIssueDone.status, devIssueDone.error_code], ['retry_wait', 'manager_deferred'], `unexpected development.issue status: ${JSON.stringify(devIssueDone)}`);
+  assert.deepEqual([devIssueDone.status, devIssueDone.error_code], ['retry_wait', 'manager_deferred'], `unexpected task.request bot PR status: ${JSON.stringify(devIssueDone)}`);
   const devIssueInput = JSON.parse(devIssueDone.input);
-  assert.equal(devIssueInput.snapshot_sha, ghFixture.state.botPrSha, 'development.issue continuing bot_pr must check out bot PR head');
-  assert.equal(devIssueInput.checkout_trusted, false, 'development.issue continuing bot_pr must mark checkout_trusted=false');
-  assert.ok(observed.systemTexts.length >= sysCountBeforeBotPr + 2, 'development.issue must have invoked Pi for both controller and delegated worker on bot PR checkout');
+  assert.equal(devIssueInput.snapshot_sha, ghFixture.state.botPrSha, 'task.request continuing bot_pr must check out bot PR head');
+  assert.equal(devIssueInput.checkout_trusted, false, 'task.request continuing bot_pr must mark checkout_trusted=false');
+  assert.ok(observed.systemTexts.length >= sysCountBeforeBotPr + 2, 'task.request continuing bot_pr must have invoked Pi for both controller and delegated worker on bot PR checkout');
 
   // 2) `task.request` on Issue #1 with `pull_request` write grant continuing `bot_pr` (#89) through `runRequest` + real `Pi`:
   const sysCountBeforeReqBotPr = observed.systemTexts.length;

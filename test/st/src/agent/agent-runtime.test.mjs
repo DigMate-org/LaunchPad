@@ -1,4 +1,3 @@
-import { pinLegacyTaskConfiguration } from '../../../fixtures/helpers.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
@@ -7,7 +6,8 @@ import { Store } from '../../../../dist/storage/database.js';
 import { Redactor } from '../../../../dist/agent/common.js';
 import { HttpError } from '../../../../dist/core/security.js';
 import { runAgent, configureModelRetry, modelRetryDelay } from '../../../../dist/agent/runtime.js';
-import { agentLoop } from '../../../../dist/agent/loop.js';
+import { piAdapter } from '../../../../dist/agent/pi.js';
+import { workspaceProfile } from '../../../../dist/agent/profiles.js';
 import { modelSnapshot, runSnapshot } from '../../../../dist/storage/payloads.js';
 
 // Retry waits are 1, 3, 9, 27 and 60 seconds in production; here the same schedule runs in milliseconds.
@@ -226,8 +226,16 @@ test('workspace review conversations leave history to the Pi session and tell it
       return {};
     }};
     const conversation = {boundary:async (stage, recovery) => {stages.push([stage, recovery]);return {prompt:'Current discussion'};}};
-    pinLegacyTaskConfiguration(f.store,task.id);
-    const running = agentLoop(f.store,task,workspace,f.spec.redactor,f.spec.guard,{},undefined,undefined,conversation);
+    const profile = workspaceProfile('review.pr', {});
+    const running = runAgent({
+      store: f.store, task, redactor: f.spec.redactor, guard: f.spec.guard, system: profile.system, prompt: '{}', tools: profile.tools,
+      adapter: piAdapter({
+        store: f.store, taskId: task.id, task, guard: f.spec.guard, workspace, redactor: f.spec.redactor, conversation,
+        config: { system: profile.system, prompt: '{}', tools: profile.tools, capabilities: profile.capabilities, review_session: true, finish_tools: profile.finishTools },
+        offered: name => profile.tools.some(t => t.function.name === name),
+        complete: state => { conversation.offset = state.offset; return state.result; },
+      }),
+    });
     if (changeModel) await assert.rejects(running,{code:'model_configuration_changed'});
     else {
       assert.equal((await running).summary,'Reviewed');
@@ -248,7 +256,6 @@ test('workspace review conversations leave history to the Pi session and tell it
 test('workspace development keeps publication tools and write capabilities after session integration', async t => {
   const f = await fixture(t), configBytes = []; let config, published = false;
   f.store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,input) VALUES('domain-run','r','development.issue','running','fixture','{}')");
-  pinLegacyTaskConfiguration(f.store, 'domain-run');
   const workspace = {log(){},async call(_key,request){
     if (request.type === 'workspace_agent_config') {
       configBytes.push(Buffer.from(request.base64,'base64'));
@@ -257,7 +264,18 @@ test('workspace development keeps publication tools and write capabilities after
     if (request.type === 'workspace_agent_poll') return published ? {state:'completed'} : {state:'running',tool_requests:[{id:'a'.repeat(48),kind:'pull_request',name:'create_pull_request',arguments:{summary:'Fixed',test_command:'npm test'}}]};
     return {};
   }};
-  const result = await agentLoop(f.store,{...f.spec.task,kind:'development.issue'},workspace,f.spec.redactor,f.spec.guard,{},undefined,async()=>{published=true;return {pr:{number:1}};});
+  const devTask = { ...f.spec.task, kind: 'development.issue' }, profile = workspaceProfile('development.issue', {});
+  const result = await runAgent({
+    store: f.store, task: devTask, redactor: f.spec.redactor, guard: f.spec.guard, system: profile.system, prompt: '{}', tools: profile.tools,
+    adapter: piAdapter({
+      store: f.store, taskId: devTask.id, task: devTask, guard: f.spec.guard, workspace, redactor: f.spec.redactor,
+      config: { system: profile.system, prompt: '{}', tools: profile.tools, capabilities: profile.capabilities, review_session: false, finish_tools: profile.finishTools },
+      offered: name => profile.tools.some(t => t.function.name === name),
+      publication: 'pull_request',
+      createPullRequest: async () => { published = true; return { pr: { number: 1 } }; },
+      complete: (_state, pub) => pub,
+    }),
+  });
   assert.equal(result.pr.number,1); assert.equal(config.review_session,false);
   assert.equal(config.capabilities.workspace.write,true); assert.equal(config.capabilities.github.publication,'pull_request');
   assert.ok(config.tools.some(tool=>tool.function.name==='create_pull_request'));

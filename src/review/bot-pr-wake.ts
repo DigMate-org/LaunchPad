@@ -2592,8 +2592,7 @@ function buildCheckFailedEventInput(
     title: target.isBotPr ? `通用回复 #${target.number}` : `分析并回复 PR #${target.number} 检查失败（${clip(parsed.name, 60)}）`,
     default: false,
     spec: {
-      type: 'reply',
-      kind: 'workflow.pr',
+      type: 'generic',
       number: target.number,
       head: target.headSha,
       input: { pull_request: target.prObject, wake_event: wakeSummary },
@@ -2610,8 +2609,7 @@ function buildCheckFailedEventInput(
           title: `修复 bot PR #${target.number} 检查失败（${clip(parsed.name, 60)}）`,
           default: false,
           spec: {
-            type: 'object',
-            kind: 'development.pr',
+            type: 'generic',
             number: target.number,
             head: target.headSha,
             input: { revision: { source: 'checks_failed' }, wake_event: wakeSummary },
@@ -2740,8 +2738,7 @@ function buildConflictEventInput(
       title: `解决 bot PR #${verified.number} 与 ${targetBranch} 的合并冲突`,
       default: false,
       spec: {
-        type: 'object',
-        kind: 'development.pr',
+        type: 'generic',
         number: verified.number,
         head: verified.headSha,
         input: {
@@ -2759,8 +2756,7 @@ function buildConflictEventInput(
       title: `通用回复 #${verified.number}`,
       default: false,
       spec: {
-        type: 'reply',
-        kind: 'workflow.pr',
+        type: 'generic',
         number: verified.number,
         head: verified.headSha,
         input: { pull_request: verified.prObject, wake_event: wakeSummary },
@@ -3528,8 +3524,7 @@ function buildPatrolEventInput(
       title: `复核并继续推进 bot PR #${verified.number}`,
       default: false,
       spec: {
-        type: 'object',
-        kind: 'development.pr',
+        type: 'generic',
         number: verified.number,
         head: verified.headSha,
         input: {
@@ -3546,8 +3541,7 @@ function buildPatrolEventInput(
       title: `通用回复 #${verified.number}`,
       default: false,
       spec: {
-        type: 'reply',
-        kind: 'workflow.pr',
+        type: 'generic',
         number: verified.number,
         head: verified.headSha,
         input: { pull_request: verified.prObject, wake_event: wakeSummary },
@@ -4450,14 +4444,14 @@ export function carryUnconsumedTaskUpdates(store: Store, taskId: string, current
             work: 'development.pr',
             title: `修复 bot PR #${prNumber} 检查失败`,
             default: false,
-            spec: { type: 'object', kind: 'development.pr', number: prNumber, head: effectiveHead, input: { revision: { source: 'checks_failed' }, wake_event: data }, delivery: null },
+            spec: { type: 'generic', number: prNumber, head: effectiveHead, input: { revision: { source: 'checks_failed' }, wake_event: data }, delivery: null },
           },
           {
             id: 'reply',
             work: 'reply',
             title: `通用回复 #${prNumber}`,
             default: false,
-            spec: { type: 'reply', kind: 'workflow.pr', number: prNumber, head: effectiveHead, input: { pull_request: verified.prObject, wake_event: data }, key: `carried:${taskId}:${row.id}`, delivery: null },
+            spec: { type: 'generic', number: prNumber, head: effectiveHead, input: { pull_request: verified.prObject, wake_event: data }, key: `carried:${taskId}:${row.id}`, delivery: null },
           },
         ],
         merge: {
@@ -4550,7 +4544,7 @@ export function carryUnconsumedTaskUpdates(store: Store, taskId: string, current
                 work: 'development.pr',
                 title: `跟进 bot PR #${objNum} 未消费更新`,
                 default: false,
-                spec: { type: 'object', kind: 'development.pr', number: objNum, head: effectiveHead, input: { revision: { source: 'carried_update' }, trigger: data }, delivery: null },
+                spec: { type: 'generic', number: objNum, head: effectiveHead, input: { revision: { source: 'carried_update' }, trigger: data }, delivery: null },
               },
             ]
           : [],

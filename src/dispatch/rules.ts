@@ -27,9 +27,9 @@ export type RuleAction = typeof ruleActions[number];
 export const allowedRuleWrites = ['review', 'github', 'actions_rerun'] as const;
 
 export const builtinRules: StandingRule[] = [
-  { id: 'issue-opened', event: 'issue.opened', action: 'create', role: 'reviewer', writes: ['review'], reason: '常设规则：新 Issue 直派 reviewer 角色检视。' },
-  { id: 'pull-request-opened', event: 'pull_request.opened', action: 'create', role: 'reviewer', writes: ['review'], reason: '常设规则：新 PR 直派 reviewer 角色检视。' },
-  { id: 'pull-request-push', event: 'pull_request.synchronize', action: 'continue_or_create', role: 'reviewer', writes: ['review'], reason: '常设规则：新提交并入进行中的 PR 检视，否则直派 reviewer 检视当前 head。' },
+  { id: 'issue-opened', event: 'issue.opened', action: 'create', writes: ['review'], reason: '常设规则：新 Issue 交由 Manager 团队检视。' },
+  { id: 'pull-request-opened', event: 'pull_request.opened', action: 'create', writes: ['review'], reason: '常设规则：新 PR 交由 Manager 团队检视。' },
+  { id: 'pull-request-push', event: 'pull_request.synchronize', action: 'continue_or_create', writes: ['review'], reason: '常设规则：新提交并入进行中的 PR 检视，否则交由 Manager 团队检视当前 head。' },
   { id: 'issue-update', event: 'issue.updated', action: 'continue_active', reason: '常设规则：更新并入还在进行的 Issue 任务。' },
   { id: 'pull-request-update', event: 'pull_request.updated', action: 'continue_active', reason: '常设规则：更新并入还在进行的 PR 任务。' },
 ];
@@ -106,8 +106,16 @@ export function checkRules(value: unknown, eventTypes: string[], roleIds: string
     if (!ruleActions.includes(rule.action)) fail(400, 'invalid_standing_rules', field + '.action');
     const creates = rule.action === 'create' || rule.action === 'continue_or_create';
     if (creates && Array.isArray(rule.writes) && rule.writes.includes('pull_request')) fail(400, 'standing_rule_development', field + '.writes');
-    if (creates ? (!string(rule.role, 32) || !roleIds.includes(rule.role) || rule.role === 'qa') : (rule.role !== undefined || rule.writes !== undefined))
+    if (creates) {
+      if (rule.role === undefined && rule.writes === undefined) {
+        fail(400, 'invalid_standing_rules', field + '.writes');
+      }
+      if (rule.role !== undefined && (!string(rule.role, 32) || !roleIds.includes(rule.role) || rule.role === 'qa')) {
+        fail(400, 'invalid_standing_rules', field + '.role');
+      }
+    } else if (rule.role !== undefined || rule.writes !== undefined) {
       fail(400, 'invalid_standing_rules', field + '.role');
+    }
     let writes: string[] | undefined;
     if (creates && rule.writes !== undefined) {
       if (!Array.isArray(rule.writes) || rule.writes.some((w: unknown) => typeof w !== 'string' || !(allowedRuleWrites as readonly string[]).includes(w)))
@@ -126,7 +134,7 @@ export function checkRules(value: unknown, eventTypes: string[], roleIds: string
       id: rule.id,
       event: rule.event,
       action: rule.action,
-      ...(creates ? { role: rule.role, ...(writes !== undefined ? { writes } : {}) } : {}),
+      ...(creates ? { ...(rule.role !== undefined ? { role: rule.role } : {}), ...(writes !== undefined ? { writes } : {}) } : {}),
       reason: rule.reason.trim(),
       ...(rule.enabled !== undefined ? { enabled: rule.enabled } : {}),
       ...(when ? { when } : {}),
@@ -143,7 +151,7 @@ const labelsOf = (facts: any): string[] => (Array.isArray(facts?.object?.labels)
 export function ruleDecision(
   store: Store,
   context: DispatchContext,
-  canCreate: (role: string, writes: string[]) => boolean,
+  canCreate: (role: string | null, writes: string[]) => boolean,
 ): (Decision & { rule: { id: string; revision: number } }) | null {
   const { revision, rules } = standingRules(store, String(context.event.repository_id)), labels = labelsOf(context.facts);
   for (const rule of rules) {
@@ -152,7 +160,7 @@ export function ruleDecision(
     if (rule.when?.labels_none && rule.when.labels_none.some(label => labels.includes(label.toLowerCase()))) continue;
     const decided = (decision: Omit<Decision, 'reason'>) => ({ ...decision, reason: rule.reason, model: null, rule: { id: rule.id, revision } });
     const create = () => {
-      const role = rule.role ?? 'reviewer', writes = rule.writes ?? (role === 'reviewer' ? ['review'] : []);
+      const role = rule.role ?? null, writes = rule.writes ?? (role === 'reviewer' ? ['review'] : []);
       if (!canCreate(role, writes)) return null;
       return decided({ decision: 'create', option_ids: [], role, writes });
     };

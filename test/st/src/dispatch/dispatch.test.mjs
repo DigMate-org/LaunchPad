@@ -52,7 +52,8 @@ test('an event reaches the Manager once; its decision creates the task with the 
   await f.run();
   const [task] = tasks(f.h), [event] = events(f.h);
   assert.equal(task.kind, 'task.request'); assert.equal(task.object_number, 5);
-  assert.equal(JSON.parse(task.input).executor_role, 'reviewer');
+  assert.equal(JSON.parse(task.input).executor_role, undefined);
+  assert.equal(JSON.parse(task.input).suggested_role, 'reviewer');
   assert.deepEqual(JSON.parse(task.input).manager, { event_id: event.id, reason: '新 Issue 需要检视', brief: { goal: '确认 CRLF 文件的问题', criteria: ['回复结论'] }, writes: ['review'] });
   assert.equal(event.state, 'decided'); assert.equal(event.decision, 'create'); assert.equal(event.reason, '新 Issue 需要检视'); assert.equal(event.model, 'Manager fixture');
   assert.deepEqual(f.h.store.all('SELECT relation FROM task_events WHERE task_id=?', task.id).map(r => r.relation), ['created']);
@@ -105,7 +106,10 @@ test('invalid brief criteria are rejected instead of silently dropped and the Ma
 
 test('a later event on the same Issue continues the running review; ignore leaves only the reason', async t => {
   const f = await fixture(t);
-  const review = enqueue(f.h.store, '101', 'review.issue', 5, null, { issue }, 'opened');
+  f.state.decide = input => ({ decision: 'create', option_ids: [input.options.create.find(o => o.work === 'review.issue').id], reason: '初始检视' });
+  assert.equal(queueWebhook(f.h.store, '101', 'issues', { action: 'opened', issue, sender: alice }, 'opened-for-continue'), 1);
+  await f.run();
+  const review = tasks(f.h)[0].id;
   const comment = (id, body, extra = {}) => ({ action: 'created', issue, sender: alice, comment: { id, body, author_association: 'MEMBER', html_url: 'https://github.example/c/' + id }, ...extra });
   f.state.decide = input => input.options.continue.length
     ? { decision: 'continue', option_ids: [input.options.continue[0].id], reason: '检视还没发布，补充进去' }
@@ -116,8 +120,8 @@ test('a later event on the same Issue continues the running review; ignore leave
   assert.equal(tasks(f.h).length, 1);
   assert.equal(input.merged_updates.length, 1); assert.equal(input.merged_updates[0].reason, 'comment');
   assert.equal(f.h.store.get('SELECT count(*) n FROM review_updates WHERE task_id=?', review).n, 1);
-  assert.deepEqual(f.h.store.all('SELECT relation FROM task_events WHERE task_id=?', review).map(r => r.relation), ['continued']);
-  const offered = JSON.parse(f.requests[0].messages[1].content);
+  assert.deepEqual(f.h.store.all('SELECT relation FROM task_events WHERE task_id=? ORDER BY rowid', review).map(r => r.relation), ['created', 'continued']);
+  const offered = JSON.parse(f.requests.at(-1).messages[1].content);
   assert.equal(offered.work.continue[0].task_id, review); assert.equal(offered.related_tasks[0].id, review);
   // Once the review has published, the next comment has nothing to continue: the Manager may decide it needs nothing.
   f.h.store.run("UPDATE tasks SET status='succeeded'");
@@ -126,7 +130,7 @@ test('a later event on the same Issue continues the running review; ignore leave
   await f.run();
   assert.equal(tasks(f.h).length, 1);
   const list = await f.admin('/api/repositories/101/dispatch');
-  assert.deepEqual(list.value.events.map(e => [e.type, e.decision, e.reason]), [['issue.updated', 'ignore', '只是致谢，不需要检视'], ['issue.updated', 'continue', '检视还没发布，补充进去']]);
+  assert.deepEqual(list.value.events.slice(0, 2).map(e => [e.type, e.decision, e.reason]), [['issue.updated', 'ignore', '只是致谢，不需要检视'], ['issue.updated', 'continue', '检视还没发布，补充进去']]);
 });
 
 test('the Manager\'s merge rule follows the project\'s auto-merge policy at each dispatch (#1170)', async t => {

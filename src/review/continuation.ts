@@ -352,7 +352,8 @@ export function continueDevelopmentTask(
 export function continueFinishedReview(store: Store, taskId: string): boolean {
   return store.transaction(() => {
     // Checked on the hot columns first: a task's input can be large, and every finished review run asks.
-    if (!store.get(`SELECT 1 FROM tasks t WHERE t.id=? AND (t.kind LIKE 'review.%' OR (t.kind='task.request' AND EXISTS (SELECT 1 FROM task_write_grants g WHERE g.task_id=t.id AND json_valid(g.writes) AND EXISTS (SELECT 1 FROM json_each(g.writes) WHERE value='review'))))
+    if (!store.get(`SELECT 1 FROM tasks t WHERE t.id=? AND t.kind='task.request'
+      AND EXISTS (SELECT 1 FROM task_write_grants g WHERE g.task_id=t.id AND json_valid(g.writes) AND EXISTS (SELECT 1 FROM json_each(g.writes) WHERE value='review'))
       AND t.status='succeeded' AND NOT EXISTS (SELECT 1 FROM task_claims c WHERE c.task_id=t.id)
       AND EXISTS (SELECT 1 FROM review_updates u WHERE u.task_id=t.id AND u.id>t.review_update_cursor)`, taskId)) return false;
     const task = store.get('SELECT * FROM tasks WHERE id=?', taskId)!, updates = continuationUpdates(store, task);
@@ -360,13 +361,14 @@ export function continueFinishedReview(store: Store, taskId: string): boolean {
     if (!updates.length) { store.run('UPDATE tasks SET review_update_cursor=(SELECT max(id) FROM review_updates WHERE task_id=?) WHERE id=?', taskId, taskId); return false; }
     const input = JSON.parse(task.input || '{}'), done = Number(input.round || 1), round = done + 1, now = new Date().toISOString();
     const configuration = store.get('SELECT revision FROM task_execution_configs WHERE task_id=?', taskId)?.revision ?? input.configuration_revision ?? 1;
+    const roundStartedHistoryId = Number(store.get('SELECT coalesce(max(id),0) AS m FROM task_history WHERE task_id=?', taskId)?.m ?? 0);
     // The round is shaped like a review the updates would have created: the latest update a person made is its trigger (the
     // summary comment answers that person; a push asks nobody's question) and the others are merged into it. What the
     // earlier round answered is in its reopened Pi session, or in previous_result.
     const askedIndex = updates.map(update => update.data?.reason !== 'pushed').lastIndexOf(true), asked = askedIndex < 0 ? null : updates[askedIndex]!.data;
     const latestPushSha = [...updates].reverse().map(update => update.data?.after).find(sha => typeof sha === 'string' && /^[a-f0-9]{40}$/.test(sha)) ?? null;
-    const { comment: _comment, trigger: _trigger, merged_updates: _merged, wait_for_review: _wait, delivery: _delivery, ...kept } = input;
-    const next = { ...kept, ...(kept.generic ? { delivery: null } : {}), ...(kept.target && latestPushSha ? { target: { ...kept.target, ref: latestPushSha }, move_to_sha: latestPushSha } : {}), round, previous_result: previousResult(task, done), ...(asked ? { trigger: triggerOf(asked) } : {}),
+    const { comment: _comment, trigger: _trigger, merged_updates: _merged, wait_for_review: _wait, delivery: _delivery, executor_role: _executorRole, ...kept } = input;
+    const next = { ...kept, ...(kept.generic ? { delivery: null } : {}), ...(kept.target && latestPushSha ? { target: { ...kept.target, ref: latestPushSha }, move_to_sha: latestPushSha } : {}), round, round_started_history_id: roundStartedHistoryId, previous_result: previousResult(task, done), ...(asked ? { trigger: triggerOf(asked) } : {}),
       ...(asked?.comment ? { comment: asked.comment } : {}), merged_updates: updates.filter((_, index) => index !== askedIndex).map(update => triggerOf(update.data)),
       configuration_revision: Number(configuration) + 1, round_update_cursor: Math.max(...updates.map(update => update.id)) };
     // The round has taken these updates (they are its trigger and merged_updates): its turns are given only what joins later,

@@ -442,6 +442,7 @@ export class Store {
     return this.measure('run', sql, () => this.db.prepare(sql).run(...args));
   }
   withAuthorizationGuard<T>(guard: () => void, fn: () => T): T { return this.authorizationGuard.run(guard, fn); }
+  withoutAuthorizationGuard<T>(fn: () => T): T { return this.authorizationGuard.exit(fn); }
   checkAuthorization(): void { this.authorizationGuard.getStore()?.(); }
   /** Runs a side effect (such as unlinking deleted files) immediately, or once the outermost transaction commits. */
   afterCommit(fn: () => void): void {

@@ -6,7 +6,8 @@ import { once } from 'node:events';
 import { generateKeyPairSync, randomBytes } from 'node:crypto';
 import { harness, setup, account, repository, pinLegacyTaskConfiguration } from '../../../fixtures/helpers.mjs';
 import { TaskEngine } from '../../../../dist/agent/engine.js';
-import { enqueue } from '../../../../dist/review/queue.js';
+import { piRuntime } from '../../../../dist/agent/pi.js';
+import { setGrant } from '../../../../dist/tasks/grants.js';
 import { GitHub, revokeInstallationToken } from '../../../../dist/github/client.js';
 import { ReadTokens } from '../../../../dist/agent/read-token.js';
 import { RepositoryExplorer } from '../../../../dist/agent/exploration.js';
@@ -61,8 +62,13 @@ async function controlPlane(t, github, poll = async () => ({ state: 'completed',
   const manager = { call: async (_method, path, body) => {
     if (path.endsWith('/parallel')) return { parallel: body.tasks };
     if (!path.endsWith('/execute')) return { repository_id: '101', state: 'ready', generation: 1, desired: 'ready', revision: 1, computer: {} };
-    if (body.request.type === 'workspace_snapshot') return { ok: true, result: { tree_sha: body.request.tree_sha } };
-    if (body.request.type === 'workspace_agent_poll') return { ok: true, result: await poll() };
+    const type = body.request.type;
+    if (type === 'workspace_agent_runtime') return { ok: true, result: { ...piRuntime } };
+    if (type === 'workspace_snapshot') return { ok: true, result: { tree_sha: body.request.tree_sha } };
+    if (type === 'workspace_finalize') return { ok: true, result: { tree_sha: tree, local_sha: head, files: [] } };
+    if (type === 'workspace_agent_start') return { ok: true, result: { started: true } };
+    if (['workspace_agent_gateway', 'workspace_agent_config', 'workspace_context'].includes(type)) return { ok: true, result: { written: true } };
+    if (type === 'workspace_agent_poll') return { ok: true, result: await poll() };
     return { ok: true, result: {} };
   } };
   let engine;
@@ -90,22 +96,31 @@ const pullRequest = (path, method, raw, send) => {
   if (path === repo + '/issues/7/comments') return method === 'POST' ? send({ id: 2, user: { id: 999 }, html_url: 'https://github.invalid/c/2' }, 201) : send([]);
   return false;
 };
-const review = { summary: 'Reviewed.', findings: [], requires_code_change: false, issue_requests_code: false, clarification_required: false, implementation_goal: '', request_quote: '' };
+const review = { submitted: true, submission_name: 'post_review', submission: { summary: 'Reviewed.', findings: [], recommendation: 'comment' } };
 async function runReview(f) {
-  f.h.store.transaction(() => enqueue(f.h.store, '101', 'review.pr', 7, head, { number: 7 }));
-  const task = f.h.store.get("SELECT * FROM tasks WHERE kind='review.pr' AND object_number=7");
-  pinLegacyTaskConfiguration(f.h.store, task.id);
-  f.engine.tick(); await f.engine.active.get(task.id);
-  return f.h.store.get('SELECT * FROM tasks WHERE id=?', task.id);
+  const id = randomBytes(12).toString('hex');
+  f.h.store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,head_sha,input) VALUES(?,'101','task.request','queued','Review PR #7',7,?,?)",
+    id, head, JSON.stringify({ generic: true, intent: 'review', target: { type: 'pr', number: 7, ref: head }, request: 'Review PR #7' }));
+  setGrant(f.h.store, f.h.store.get('SELECT * FROM tasks WHERE id=?', id), ['review'], 'fixture', null);
+  f.engine.tick(); await f.engine.active.get(id);
+  return f.h.store.get('SELECT * FROM tasks WHERE id=?', id);
 }
 
 test('#711 a review that outlives the token its attempt minted mints a new one instead of waiting for permission', async t => {
-  const github = await fakeGitHub(t, pullRequest);
-  // The agent finishes after the attempt's token stopped working, as it does when a review runs for more than an hour.
-  const f = await controlPlane(t, github, async () => { for (const { token } of github.state.minted) github.state.dead.add(token); return { state: 'completed', result: review }; });
+  let expiredOnce = false;
+  const github = await fakeGitHub(t, (path, method, raw, send) => {
+    // Expire the newly minted review write token right before its first GET /pulls/7 (as if it aged out).
+    if (!expiredOnce && method === 'GET' && path === repo + '/pulls/7' && github.state.minted.length >= 2) {
+      expiredOnce = true;
+      github.state.dead.add(github.state.minted.at(-1).token);
+      return send({ message: 'Bad credentials', documentation_url: 'https://docs.github.com/rest', status: '401' }, 401);
+    }
+    return pullRequest(path, method, raw, send);
+  });
+  const f = await controlPlane(t, github, async () => ({ state: 'completed', result: review }));
   const task = await runReview(f);
   assert.equal(task.status, 'succeeded', task.error_code);
-  // The check after the agent finished was refused once and sent again with a new token, which the comment used too.
+  // The check before publishing was refused once and sent again with a new token, which the comment used too.
   const pulls = github.sent('GET /repos/fixture/project-101/pulls/7'), refused = pulls.findIndex(r => r.endsWith(' 401'));
   assert.ok(refused > 0 && pulls[refused + 1].endsWith(' 200') && pulls[refused + 1].split(' ')[0] !== pulls[refused].split(' ')[0], JSON.stringify(pulls));
   assert.deepEqual(github.sent('POST /repos/fixture/project-101/issues/7/comments'), [pulls[refused + 1].split(' ')[0] + ' 201']);
@@ -117,14 +132,14 @@ test('#711 a second 401 after minting again waits for permission and names both 
   const f = await controlPlane(t, github, async () => { github.state.refuseAll = true; return { state: 'completed', result: review }; });
   const task = await runReview(f);
   assert.deepEqual([task.status, task.error_code], ['waiting_permission', 'github_permission_401']);
-  // Exactly one more token was minted for the refused request, and the request was sent once more.
-  const after = github.state.requests.slice(github.state.requests.findIndex(r => r.status === 401));
+  // Exactly one more token was minted for the refused request, and the request was sent once more (plus cleanup revocations).
+  const after = github.state.requests.slice(github.state.requests.findIndex(r => r.status === 401)).filter(r => r.path !== '/installation/token');
   assert.deepEqual(after.map(r => `${r.method} ${r.path.replace(repo, '')} ${r.credential.startsWith('token') ? 'token' : r.credential} ${r.status}`),
-    ['GET /pulls/7 token 401', 'POST /app/installations/55/access_tokens jwt 201', 'GET /pulls/7 token 401']);
+    ['GET /repositories/101 token 401', 'POST /app/installations/55/access_tokens jwt 201', 'GET /repositories/101 token 401']);
   assert.notEqual(after[0].credential, after[2].credential);
   const fault = JSON.parse(f.h.store.get("SELECT content FROM task_logs WHERE task_id=? AND content LIKE '%\"fault\"%' ORDER BY rowid DESC LIMIT 1", task.id).content);
-  assert.match(fault.detail, /^GitHub 请求 GET \/repos\/fixture\/project-101\/pulls\/7 返回 HTTP 401：Bad credentials。bot 签发的安装令牌被拒绝后已重新签发并重试一次，仍返回 401。/);
-  assert.match(fault.detail, /被拒的令牌：task 客户端 \S+ 签发（connect），\S+ 到期，未被 bot 吊销；重新签发的令牌：task 客户端 \S+ 签发（after_401）/);
+  assert.match(fault.detail, /^GitHub 请求 GET \/repositories\/101 返回 HTTP 401：Bad credentials。bot 签发的安装令牌被拒绝后已重新签发并重试一次，仍返回 401。/);
+  assert.match(fault.detail, /被拒的令牌：\w+ 客户端 \S+ 签发（connect），\S+ 到期，未被 bot 吊销；重新签发的令牌：\w+ 客户端 \S+ 签发（after_401）/);
   for (const { token } of github.state.minted) assert.ok(!JSON.stringify(f.h.store.all('SELECT content FROM task_logs')).includes(token));
 });
 

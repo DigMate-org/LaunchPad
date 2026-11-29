@@ -102,6 +102,7 @@ export const server=createServer(async(req,res)=>{
     // Move a branch: to a given commit, or one empty upstream commit ahead of where it is.
     if(url.pathname==='/fixture/ref'&&method==='POST'){
       const repo=repositories.get(String(body.repository_id)),current=repo.refs[body.branch];
+      if(body.delete){delete repo.refs[body.branch];repo.createdPrs=repo.createdPrs.filter(p=>p.head?.ref!==body.branch);stats.refWrites=stats.refWrites.filter(w=>w.branch!==body.branch);return send({deleted:true,previous:current});}
       repo.refs[body.branch]=body.sha||commit(trees.get(commits.get(current).tree.sha),current,'upstream '+current);return send({sha:repo.refs[body.branch],previous:current});
     }
     if(url.pathname==='/fixture/pr'&&method==='POST'){const pr=repositories.get(String(body.repository_id)).pulls.get(Number(body.number));Object.assign(pr,body.values);return send(pr);}

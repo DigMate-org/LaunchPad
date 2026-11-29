@@ -91,7 +91,7 @@ test('github_write refuses what the ceiling does not allow, for every caller, be
 });
 
 test('lowering the ceiling stops a development task before its next tool call instead of cancelling it; raising it lets it be retried', async t => {
-  const h = await emptyRepositoryFixture(t, { taskKind: 'development.issue' });
+  const h = await emptyRepositoryFixture(t, { taskKind: 'task.development' });
   assert.equal((await h.admin('/api/repositories/101/policy', 'PATCH', { capability_ceiling: 'comment' })).status, 200);
   const task = await h.run();
   assert.equal(task.status, 'waiting_permission'); assert.equal(task.error_code, 'capability_ceiling_lowered');

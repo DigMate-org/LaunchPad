@@ -94,6 +94,7 @@ export const codeActions: Record<string,string> = {
   workflow_disabled:'这条工作流已关闭或删除，任务已结束。',
   workflow_not_found:'这条工作流已删除，任务已结束。',
   work_removed:'这类工作已从 bot 中删除，未完成的任务在升级时结束，无需处理。',
+  legacy_work_retired:'旧版本单 Agent 任务类型已退役并统一为 Manager 团队模式，未完成的旧任务在升级时已自动结束，无需处理；如仍需处理请在新事件或控制台重新发起。',
   github_read_token_not_allowed:'启动这个子 agent 时关掉了 GitHub 读取；主 agent 仍可读取，需要时让它不带 github_read:false 再启动子 agent。',
   pull_request_head_changed:'PR 有了新的提交：检视转到新提交继续，开发保存已有改动后按新提交重新准备，无需处理。',
   branch_head_changed:'发布分支与预期不一致；Manager 可查询 read_publication_context 和原始记录，再决定重试、协调、集成或求助。',

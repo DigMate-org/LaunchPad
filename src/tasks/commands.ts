@@ -17,7 +17,7 @@ import { readEvidence } from './evidence.js';
 import { obsoleteOrigin } from './obsolete.js';
 import { taskTraceAccess,taskControllerReads } from '../memory/access.js';
 import { assertRequestPullRequest, genericTask, isRequestedTask, pullRequestRefusal, softwareRequest } from './pull-request.js';
-import { assertGrantable, grantTaskWrites, projectRefusal, requestedWrites, setGrant } from './grants.js';
+import { assertGrantable, grantedWrites, grantTaskWrites, projectRefusal, requestedWrites, setGrant } from './grants.js';
 import { assertCeiling } from '../projects/ceiling.js';
 import { recordBasis, requestBasis } from '../dispatch/basis.js';
 import { cancelTaskEventSubscription } from './event-subscriptions.js';
@@ -203,21 +203,26 @@ export class TaskCommands {
       if (input.executor_role !== undefined && (typeof input.executor_role !== 'string' || !input.executor_role.trim()) || caller && input.execute !== undefined && typeof input.execute !== 'boolean') fail(400,'invalid_task_executor');
       const roleConfig = roleConfiguration(this.store, String(input.repository_id));
       const controller = roleConfig.controller.role;
-      const defaultRole = input.executor_role !== undefined ? undefined
-        : input.intent === 'review' ? 'reviewer'
-        : input.intent === 'test' ? 'test'
-        : undefined;
-      const autoExecutor = defaultRole && roleConfig.roles.some(r => r.role_id === defaultRole && r.enabled)
-        && (!caller || caller.kind !== 'role' || caller.role === controller || caller.role === defaultRole)
-        ? defaultRole : undefined;
-      // All pull_request development tasks unify onto Task Manager team orchestration (#1331); naming the controller
-      // role explicitly also asks for its team (#1250), as omitting executor_role does.
-      const unifiedPrTeam = writes.includes('pull_request') && (!caller || caller.kind === 'operator' || caller.role === controller);
-      const teamNamed = unifiedPrTeam || (input.executor_role === controller && (!caller || caller.kind === 'operator' || caller.role === controller));
-      const requestedExecutor = teamNamed ? undefined : (input.executor_role as string | undefined) ?? autoExecutor;
-      const team=!!caller&&caller.role===controller&&requestedExecutor===undefined;
-      if(team){const definition=roleConfig.roles.find(r=>r.role_id===caller!.role);
-        if(caller!.permissions?.delegation!=='allow'||definition?.permissions.delegation!=='allow')fail(403,'task_delegation_forbidden');}
+      const explicitRole = typeof input.executor_role === 'string' ? input.executor_role.trim() : undefined;
+      const defaultHint = explicitRole ?? (input.intent === 'review' ? 'reviewer' : input.intent === 'test' ? 'test' : undefined);
+      const suggestedRole = defaultHint && defaultHint !== controller ? defaultHint : undefined;
+      // Validate explicit executor_role if supplied (rejecting evaluator or unknown roles), then unify every regular
+      // project task onto the Task Manager team (`executor_role = null`). Only a non-delegating self-executing role
+      // caller (`source_kind === 'role'` with `delegation !== 'allow'`) keeps its own executor role.
+      const callerNonDelegatingSelf = Boolean(
+        caller &&
+        caller.kind === 'role' &&
+        caller.role !== controller &&
+        caller.permissions?.delegation !== 'allow',
+      );
+      if (explicitRole) {
+        const targetRole = roleConfig.roles.find(r => r.role_id === explicitRole && r.enabled);
+        if (!targetRole || targetRole.kind === 'evaluator') fail(403, 'task_executor_unavailable');
+      }
+      const team = !callerNonDelegatingSelf && (!caller || caller.kind === 'operator' || caller.role === controller || caller.permissions?.delegation === 'allow');
+      const requestedExecutor: string | null | undefined = team ? null : explicitRole;
+      if(caller && caller.role === controller){const definition=roleConfig.roles.find(r=>r.role_id===caller.role);
+        if(caller.permissions?.delegation!=='allow'||definition?.permissions.delegation!=='allow')fail(403,'task_delegation_forbidden');}
       if(writes.includes('pull_request')){
         // A PR is the project's ordinary development authority. Parent linkage adds no authority.
         assertCeiling(this.store,String(input.repository_id),'develop');
@@ -239,15 +244,15 @@ export class TaskCommands {
       }
       // Replays of a call that only passed intent/endpoint keep their earlier keys; explicit writes and target are part of the key.
       const key=caller?'managed:'+digest(JSON.stringify([caller.owner_key,caller.source_message,caller.source_task_id,
-        caller.source_task_id?this.store.get('SELECT revision FROM task_records WHERE task_id=?',caller.source_task_id)?.revision:null,input.request,contract,requestedExecutor??caller.role,...(input.as_child?['child']:[]),...(development?['development']:[]),...(input.writes!==undefined?[{writes}]:[]),...(taskTarget?[{target:taskTarget}]:[])])):null;
+        caller.source_task_id?this.store.get('SELECT revision FROM task_records WHERE task_id=?',caller.source_task_id)?.revision:null,input.request,contract,explicitRole??caller.role,...(input.as_child?['child']:[]),...(development?['development']:[]),...(input.writes!==undefined?[{writes}]:[]),...(taskTarget?[{target:taskTarget}]:[])])):null;
       const legacyKey=development&&caller&&!taskTarget?'managed:'+digest(JSON.stringify([caller.owner_key,caller.source_message,caller.source_task_id,
-        caller.source_task_id?this.store.get('SELECT revision FROM task_records WHERE task_id=?',caller.source_task_id)?.revision:null,input.request,contract,requestedExecutor??caller.role,...(input.as_child?['child']:[])])):null;
+        caller.source_task_id?this.store.get('SELECT revision FROM task_records WHERE task_id=?',caller.source_task_id)?.revision:null,input.request,contract,explicitRole??caller.role,...(input.as_child?['child']:[])])):null;
       const previous=key?this.store.get('SELECT id FROM tasks WHERE unique_key=?',key)??(legacyKey?this.store.get("SELECT id FROM tasks WHERE unique_key=? AND kind='task.request'",legacyKey):undefined):undefined;
       if(previous){assertManagedTask(this.store,caller!,previous.id,true);return {id:previous.id,replayed:true};}
       const objectNumber = taskTarget && (taskTarget.type === 'issue' || taskTarget.type === 'pr') ? taskTarget.number ?? null : null;
       this.store.transaction(()=>{createManagedTask(this.store,caller??operatorTaskCaller(this.store,user,String(input.repository_id)),requestedExecutor,executor=>{
-        // A team task stores no executor, as its origin below: runRequest reads input.executor_role as a single-role run.
-        const saved={generic:true,delivery:null,...(taskTarget?{target:taskTarget}:{}),...(executor&&!team?{executor_role:executor}:{})};
+        // A unified team task stores no executor_role (optional suggested_role is advisory only).
+        const saved={generic:true,delivery:null,...(input.intent?{intent:input.intent}:{}),...(taskTarget?{target:taskTarget}:{}),...(suggestedRole&&team?{suggested_role:suggestedRole}:{}),...(executor&&!team?{executor_role:executor}:{})};
         this.store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,input,unique_key,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)",id,input.repository_id as string,kind,input.execute===false?'paused':'queued',(input.request as string).slice(0,160),objectNumber,JSON.stringify({request:input.request,contract,...saved}),key,now,now);
         try {new TaskRecords(this.store).contract(id,{...contract,source:{type:'request',actor:user.id},completeness:'explicit'});}catch{fail(400,'invalid_task_contract');}
         // Persist the authoritative validated contract for executor recovery.
@@ -262,8 +267,6 @@ export class TaskCommands {
         this.store.audit(user.id,'task.create',id,input.repository_id as string);
         return id;
       });
-      // The Task Manager coordinates the same project team, independently of parent linkage.
-      if(team)this.store.run('UPDATE task_origins SET executor_role=NULL WHERE task_id=?',id);
       const created=this.store.get('SELECT * FROM tasks WHERE id=?',id)!;
       // The source's ceiling, now that the origin exists: a PR also needs an executor that can change code.
       if(writes.includes('pull_request')){const refusal=pullRequestRefusal(this.store,created);if(refusal)fail(403,refusal.code,'writes',{write:'pull_request',...refusal});}
@@ -280,10 +283,12 @@ export class TaskCommands {
     this.store.transaction(()=>{
       // A publish-phase task restarts only when re-planning it cannot strand a branch or PR it already wrote.
       const wrote=!!this.store.get("SELECT 1 FROM github_effects WHERE task_id=? AND state<>'pending'",task.id);
-      if(!isRequestedTask(task)&&(replies(task.kind)&&!wrote || (task.phase!=='publish'||task.status==='needs_replan'&&!wrote)&&['failed','waiting_environment','needs_replan'].includes(task.status))){
+      const isReviewTask=replies(task.kind)||(isRequestedTask(task)&&(grantedWrites(this.store,String(task.id))??[]).includes('review'));
+      const resetRequested=isRequestedTask(task)&&(task.status==='needs_replan'&&!wrote||isReviewTask&&!wrote&&['failed','waiting_environment'].includes(task.status));
+      if(resetRequested||!isRequestedTask(task)&&(replies(task.kind)&&!wrote || (task.phase!=='publish'||task.status==='needs_replan'&&!wrote)&&['failed','waiting_environment','needs_replan'].includes(task.status))){
         // A review's update cursor stays (#1100): what an earlier attempt's result covered is not pending again.
         this.store.run("UPDATE tasks SET phase='prepare',workspace_id=NULL,generation=NULL,messages=NULL,result=NULL,model_started=0,publication_started=0,attempt=attempt+1 WHERE id=?",task.id);
-        if(replies(task.kind))this.store.run("DELETE FROM github_effects WHERE task_id=? AND state='pending'",task.id);
+        if(isReviewTask)this.store.run("DELETE FROM github_effects WHERE task_id=? AND state='pending'",task.id);
         this.store.run('DELETE FROM development_candidates WHERE task_id=?',task.id);
       }
       // Pressing 重试 on 发布待确认 is the confirmation the pause waits for: the write is looked up once more and,

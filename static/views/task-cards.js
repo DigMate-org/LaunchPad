@@ -53,7 +53,7 @@ function taskExecutionCard(task, record, roles, purposes) {
   else if (task.origin?.source_kind === 'role' && task.origin.executor_role) section.append(element('p', `任务执行角色：${task.origin.executor_role_name || task.origin.executor_role}。实际运行与独立 QA 记录将在下方显示。`));
   else if (controller) {
     const definition = roles.snapshot(controller.snapshot_id);
-    section.append(element('p', `角色协调：主控 ${roleLabel(controller.role, definition?.name)}（${harnessName(controller.harness)}${definition?.legacy ? '，旧配置沿用' : ''}）按需委派工作，候选由它提名后交给独立 QA。`));
+    section.append(element('p', `团队协作：主控 ${roleLabel(controller.role, definition?.name)}（${harnessName(controller.harness)}${definition?.legacy ? '，旧配置沿用' : ''}）按需委派工作（简单任务也可直接完成），交付统一经独立 QA 门禁。`));
   } else section.append(element('p', '没有读取到主控记录；实际 Agent 和模型以运行记录为准。'));
   if (roles) section.append(facts([['独立 QA', qaRuns ? `运行过 ${qaRuns} 次，每次都是新的上下文` : record?.candidate ? '等待验收' : '有候选后验收']]));
   // The delegations in the order they were recorded, each with the harness of every run that executed it. A stage

@@ -3,8 +3,9 @@ import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
 import { randomBytes } from 'node:crypto';
-import { harness, setup, account, repository, testPassword, pinLegacyTaskConfiguration } from '../../../fixtures/helpers.mjs';
-import { agentLoop } from '../../../../dist/agent/loop.js';
+import { harness, setup, account, repository, testPassword } from '../../../fixtures/helpers.mjs';
+import { runAgent } from '../../../../dist/agent/runtime.js';
+import { piAdapter } from '../../../../dist/agent/pi.js';
 import { Redactor } from '../../../../dist/agent/common.js';
 import { testPrompt } from '../../../../dist/app/model-probe.js';
 import { openModel } from '../../../../dist/agent/model.js';
@@ -243,8 +244,16 @@ test('task model calls use the shared address rule and keep their single 8192 ou
     await res.text();
     return { state: 'running', events: [], offset: 0 };
   } };
-  pinLegacyTaskConfiguration(h.store, 'probe');
-  await agentLoop(h.store, h.store.get("SELECT * FROM tasks WHERE id='probe'"), workspace, new Redactor(), async () => {}, { mode: 'review' });
+  const task = h.store.get("SELECT * FROM tasks WHERE id='probe'"), redactor = new Redactor(), guard = async () => {};
+  await runAgent({
+    store: h.store,
+    task,
+    redactor,
+    guard,
+    system: 'Review',
+    prompt: '{}',
+    adapter: piAdapter({ store: h.store, taskId: task.id, task, guard, workspace, redactor, config: { system: 'Review', prompt: '{}', tools: [] }, offered: () => true, complete: s => s.result }),
+  });
   const call = fake.requests.find(r => r.method === 'POST');
   assert.equal(call.path, '/v1/chat/completions'); assert.equal(call.body.max_tokens, 8192); assert.ok(!('max_completion_tokens' in call.body));
 });

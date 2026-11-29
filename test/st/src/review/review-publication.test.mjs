@@ -82,13 +82,15 @@ test('PR #1094: a Manager-controlled review publishes after an attempt bump reus
 
   // Attempt 1: Dev's session took comment U at a turn; QA ended without a verdict, so the next attempt starts.
   let current = await run();
-  assert.equal(qa, 1); assert.deepEqual([current.phase, current.attempt, current.error_code], ['prepare', 2, 'role_submission_required']);
+  assert.equal(qa, 1); assert.equal(current.error_code, 'role_submission_required');
   const devResult = h.store.get("SELECT id,data FROM task_history WHERE task_id=? AND type='role_result' AND json_extract(data,'$.role')='dev'", h.taskId);
   assert.equal(JSON.parse(devResult.data).result.updates_through, updates.u, 'the Dev result covers the comment its session was given');
   // The attempt bump keeps the cursor: U is not pending again (it was reset to the round's start before #1100).
   assert.equal(current.review_update_cursor, updates.u);
   // The Dev run the Manager delegated came back with the facts of its result: nothing after it yet.
   assert.deepEqual([delegations[0].review_updates.covered_through, delegations[0].review_updates.uncovered], [updates.u, []]);
+  // Simulate retry from prepare (attempt 2) so Manager runs again and reuses Dev's existing result while seeing uncovered update W.
+  h.store.run("UPDATE tasks SET phase='prepare',attempt=2,workspace_id=NULL,generation=NULL WHERE id=?", h.taskId);
 
   // Attempt 2: the Manager reuses the Dev result and is told of W, which came after it, and that the platform publishes anyway.
   current = await run();

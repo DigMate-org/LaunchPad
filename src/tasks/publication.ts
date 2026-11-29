@@ -12,7 +12,8 @@ export function publicationDecision(s:Store,task:Row,decision:'publish'|'defer'|
  // Reads the same updates a publication would carry. A failure here is unknown coverage, never a real zero: the fields it
  // would fill stay null and `coverage` says unavailable, so a defer never pretends to have answered every update.
  let facts:any=null;
- if(String(task.kind||'').startsWith('review.'))try{facts=reviewUpdateFacts(s,task,1000);}catch{facts=null;}
+ const isReview=String(task.kind||'').startsWith('review.')||(task.kind==='task.request'&&Boolean(s.get("SELECT 1 FROM task_write_grants WHERE task_id=? AND writes LIKE '%review%'",task.id)));
+ if(isReview)try{facts=reviewUpdateFacts(s,task,1000);}catch{facts=null;}
  const coverage=facts&&Number.isSafeInteger(facts.covered_through)?'available':'unavailable';
  const clean=(list:any[])=>list.map(Number).filter((id:number,index:number,all:number[])=>Number.isSafeInteger(id)&&id>0&&all.indexOf(id)===index);
  const explicitPending=Array.isArray(data.pending_update_ids)?data.pending_update_ids:Array.isArray(data.carried)?data.carried:null;

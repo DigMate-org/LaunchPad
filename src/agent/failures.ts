@@ -48,8 +48,8 @@ const causes: Record<FailureCause,{label:string,codes:string[]}> = {
     'actions_jobs_identity_changed','actions_development_disabled','actions_development_not_approved','actions_analysis_not_succeeded','write_not_allowed',
     // A work type switched off while its task waited or ran (workflow_* before #207).
     'work_disabled','workflow_disabled','workflow_not_found','task_software_disabled',
-    // A work type removed from the bot (gate onboarding, #931): its unfinished tasks end at the upgrade.
-    'work_removed',
+    // A work type removed from the bot (gate onboarding, #931) or retired single-agent work type: unfinished tasks end at upgrade.
+    'work_removed','legacy_work_retired',
     // #850: the project's capability ceiling is below what the step needs, or was lowered while the task waited or ran.
     'capability_ceiling','capability_ceiling_lowered',
     // The workflow assistant's run was stopped by the person who started it.

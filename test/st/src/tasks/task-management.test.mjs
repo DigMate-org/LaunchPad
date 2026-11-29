@@ -55,10 +55,14 @@ test('delegation is independent of removed task toggles; explicit targets must e
   const {s,save,caller,create}=fixture(t);
   save('reviewer',{task_management:'none',delegation:'allow'});
   const source=caller(),task=create(source,'Delegate explicitly',{executor_role:'dev'});
-  assert.equal(s.get('SELECT executor_role FROM task_origins WHERE task_id=?',task.id).executor_role,'dev');
+  assert.equal(s.get('SELECT executor_role FROM task_origins WHERE task_id=?',task.id).executor_role,null);
+  assert.equal(JSON.parse(s.get('SELECT input FROM tasks WHERE id=?',task.id).input).suggested_role,'dev');
   assert.throws(()=>create(source,'Missing',{executor_role:'invented'}),{code:'task_executor_unavailable'});
-  save('dev',{}, {enabled:false});
-  assert.throws(()=>assertManagedExecution(s,s.get('SELECT * FROM tasks WHERE id=?',task.id)),{code:'task_executor_unavailable'});
+  save('reviewer',{task_management:'none',delegation:'deny'});
+  const isolated=create(caller(),'Self isolated');
+  assert.equal(s.get('SELECT executor_role FROM task_origins WHERE task_id=?',isolated.id).executor_role,'reviewer');
+  save('reviewer',{}, {enabled:false});
+  assert.throws(()=>assertManagedExecution(s,s.get('SELECT * FROM tasks WHERE id=?',isolated.id)),{code:'task_management_forbidden'});
 });
 
 test('a task caller cannot recover management tools outside its pinned delegation tool ceiling',t=>{
@@ -198,7 +202,7 @@ test('event Manager and role callers use the same task-management boundary and i
   const result = applyDecision(s, event, decision, null);
   assert.equal(result.created.length, 1);
   const origin = s.get('SELECT * FROM task_origins WHERE task_id=?', result.created[0]);
-  assert.equal(origin.source_kind, 'event'); assert.equal(origin.source_role, 'manager'); assert.equal(origin.executor_role, 'reviewer');
+  assert.equal(origin.source_kind, 'event'); assert.equal(origin.source_role, 'manager'); assert.equal(origin.executor_role, null);
 });
 
 test('human project API retains explicit operator authority without synthesizing a role', t => {
@@ -227,7 +231,7 @@ test('an explicitly authorized role creates owned work but recovers from a refus
   await runRole({ store: s, task, redactor: new Redactor(), guard: async () => {}, system: 'Inspect', prompt: '{}', maxTurns: 4,
     tools: [{ type: 'function', function: { name: 'finish', parameters: { type: 'object' } } }], finish: { name: 'finish', validate: v => v } }, 'reviewer', undefined, 'scripted');
   const child = s.get("SELECT * FROM task_origins WHERE source_task_id='parent'");
-  assert.equal(child.source_role, 'reviewer'); assert.equal(child.executor_role, 'reviewer'); assert.ok(child.source_run_id);
+  assert.equal(child.source_role, 'reviewer'); assert.equal(child.executor_role, null); assert.ok(child.source_run_id);
   assert.equal(s.get('SELECT status FROM tasks WHERE id=?', child.task_id).status, 'paused');
   // The last turns offer only the finishing tool (the finalization reserve); delegate_role is never offered.
   assert.ok(offered[0].includes('create_task') && offered.every(names => !names.includes('delegate_role')));
@@ -346,31 +350,33 @@ test('task facts separate recorded acceptance, a changed workspace checkpoint, p
   assert.equal(facts.history.tool,'read_task_history');assert.ok(!JSON.stringify(context).includes('large-body-must-stay-out'));assert.ok(!JSON.stringify(facts).includes('full-observation-not-in-brief'));
 });
 
-test('a Task Manager naming itself as executor gets its team, pull_request tasks always unify onto the team, and non-PR roles stay direct (#1250, #1331)', t => {
+test('all delegating callers unify created tasks onto the Task Manager team with optional suggested_role; non-delegating roles stay self-executing', t => {
   const { s, commands, caller, save, create } = fixture(t);
   const description = taskManagementTools.find(tool => tool.function.name === 'create_task').function.description;
-  assert.match(description, /Always omit executor_role for work that holds pull_request write: the Task Manager coordinates it with the team \(dev, an independent reviewer, test when behaviour changes, then QA\), since the platform does not review the bot's pull request after it opens\./);
-  assert.match(description, /Name one executor_role only for work that opens no pull request \(such as reviewer, test, or dev for read-only\/CI diagnosis\)\./);
+  assert.match(description, /Every task is one generic task \(`task\.request`\) coordinated in unified Task Manager team mode/);
+  assert.match(description, /Omit executor_role \(every project task enters the Task Manager team; an optional role hint is advisory only unless the caller lacks delegation\)/);
   const manager = roleTaskCaller(s, 'r', 'manager', { conversation_id: 'chat-m', source_message: 'message-m', guard() {} });
   const named = create(manager, 'Fix the parser', { executor_role: 'manager' }), omitted = create(manager, 'Fix the formatter');
-  // Both the origin and the saved input leave the executor empty: runRequest runs the team only when neither names one.
   for (const task of [named, omitted]) {
     assert.equal(s.get('SELECT executor_role FROM task_origins WHERE task_id=?', task.id).executor_role, null);
     assert.equal(JSON.parse(s.get('SELECT input FROM tasks WHERE id=?', task.id).input).executor_role, undefined);
   }
-  // Non-PR report task explicitly assigned to dev runs dev directly.
+  // Passing executor_role='dev' from Manager also unifies onto the Manager team with suggested_role='dev'.
   const dev = create(manager, 'Fix a typo', { executor_role: 'dev' });
-  assert.equal(s.get('SELECT executor_role FROM task_origins WHERE task_id=?', dev.id).executor_role, 'dev');
-  assert.equal(JSON.parse(s.get('SELECT input FROM tasks WHERE id=?', dev.id).input).executor_role, 'dev');
-  // PR development task always unifies onto the Task Manager team even if executor_role='dev' is passed (#1331).
+  assert.equal(s.get('SELECT executor_role FROM task_origins WHERE task_id=?', dev.id).executor_role, null);
+  assert.equal(JSON.parse(s.get('SELECT input FROM tasks WHERE id=?', dev.id).input).executor_role, undefined);
+  assert.equal(JSON.parse(s.get('SELECT input FROM tasks WHERE id=?', dev.id).input).suggested_role, 'dev');
+  // PR development task also unifies onto the Task Manager team even if executor_role='dev' is passed.
   s.run("UPDATE policies SET capability_ceiling='develop',development_enabled=1 WHERE repository_id='r'");
   const prDev = create(manager, 'Implement feature PR', { executor_role: 'dev', intent: 'development', endpoint: 'reviewable_pull_request', writes: ['pull_request'] });
   assert.equal(s.get('SELECT executor_role FROM task_origins WHERE task_id=?', prDev.id).executor_role, null);
   assert.equal(JSON.parse(s.get('SELECT input FROM tasks WHERE id=?', prDev.id).input).executor_role, undefined);
-  // Another role that may delegate still gets exactly the executor it names for non-PR tasks.
+  // A delegating worker role creating a task also unifies onto the Manager team; a non-delegating role keeps its own executor_role.
+  const selfOnly = create(caller(), 'Self-isolated check');
+  assert.equal(s.get('SELECT executor_role FROM task_origins WHERE task_id=?', selfOnly.id).executor_role, 'reviewer');
   save('reviewer', { delegation: 'allow' });
   const other = create(caller(), 'Coordinate elsewhere', { executor_role: 'manager' });
-  assert.equal(s.get('SELECT executor_role FROM task_origins WHERE task_id=?', other.id).executor_role, 'manager');
-  assert.equal(JSON.parse(s.get('SELECT input FROM tasks WHERE id=?', other.id).input).executor_role, 'manager');
+  assert.equal(s.get('SELECT executor_role FROM task_origins WHERE task_id=?', other.id).executor_role, null);
+  assert.equal(JSON.parse(s.get('SELECT input FROM tasks WHERE id=?', other.id).input).executor_role, undefined);
   void commands;
 });

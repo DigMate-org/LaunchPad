@@ -72,6 +72,38 @@ interface BuiltFlow {
   blocks: Record<string, any>[];
 }
 
+function developmentRequestIds(store: Store, tasks: Record<string, any>[]): Set<string> {
+  const out = new Set<string>();
+  const unresolved: string[] = [];
+  for (const task of tasks) {
+    if (String(task.kind ?? '') !== 'task.request') continue;
+    const id = String(task.id);
+    const input = typeof task.input === 'string' ? parseJson(task.input) : task.input;
+    if (input?.intent === 'development' || input?.contract?.endpoint === 'reviewable_pull_request') {
+      out.add(id);
+    } else {
+      unresolved.push(id);
+    }
+  }
+  if (!unresolved.length) return out;
+  const marks = unresolved.map(() => '?').join(',');
+  for (const row of store.all(
+    `SELECT id FROM tasks WHERE id IN (${marks}) AND json_valid(input) AND (json_extract(input,'$.intent')='development' OR json_extract(input,'$.contract.endpoint')='reviewable_pull_request')`,
+    ...unresolved,
+  )) {
+    out.add(String(row.id));
+  }
+  if (store.hasTable('task_write_grants')) {
+    for (const row of store.all(
+      `SELECT task_id FROM task_write_grants WHERE task_id IN (${marks}) AND writes LIKE '%"pull_request"%'`,
+      ...unresolved,
+    )) {
+      out.add(String(row.task_id));
+    }
+  }
+  return out;
+}
+
 function buildTaskFlow(
   store: Store,
   task: Record<string, any>,
@@ -81,6 +113,7 @@ function buildTaskFlow(
   historyRows: Row[],
   origin: Row | null,
   logCounts: Map<string, number>,
+  isDevRequest = false,
 ): BuiltFlow {
   const roleDefs = new Map(config.roles.map(r => [r.role_id, r]));
   const controllerRole = config.controller.role;
@@ -109,7 +142,7 @@ function buildTaskFlow(
         list.push(data);
         handoffsByRun.set(runId, list);
       }
-    } else if (row.type === 'delivery_nominated' && runId) {
+    } else if ((row.type === 'delivery_nominated' || row.type === 'manager_direct_delivery') && runId) {
       nominatedRuns.add(runId);
     } else if (row.type === 'manager_disposition' && runId) {
       dispositionByRun.set(runId, data);
@@ -320,7 +353,7 @@ function buildTaskFlow(
   // Append mandatory independent QA gate for development tasks when still ahead
   const terminalCancel = ['cancelled', 'superseded', 'obsolete'].includes(status);
   if (!terminalCancel) {
-    const isDevTask = ['development.issue', 'development.pr', 'task.development'].includes(String(task.kind ?? '')) || task.phase === 'acceptance';
+    const isDevTask = ['development.issue', 'development.pr', 'task.development'].includes(String(task.kind ?? '')) || isDevRequest || task.phase === 'acceptance';
     const qaRanPass = runs.some(r => String(r.role) === 'qa' && r.status === 'succeeded') && (!latestAcceptance || ['pass', 'pass_with_issues'].includes(String(latestAcceptance.outcome)));
     const alreadyQueuedQa = stages.some(s => s.nodes.some(n => n.role === 'qa'));
     if (isDevTask && !qaRanPass && !alreadyQueuedQa && !['succeeded', 'pr_opened', 'completed'].includes(status)) {
@@ -417,7 +450,7 @@ export function attachTaskRoleFlows<T extends Record<string, any>>(store: Store,
   if (store.hasTable('task_history')) {
     for (const row of store.all(`SELECT id,task_id,type,run_id,created_at,CASE WHEN length(data)<=32768 THEN data END AS data
       FROM task_history WHERE task_id IN (${placeholders})
-      AND type IN ('role_result','role_handoff','delivery_nominated','manager_disposition','acceptance','acceptance_evaluated')
+      AND type IN ('role_result','role_handoff','delivery_nominated','manager_direct_delivery','manager_disposition','acceptance','acceptance_evaluated')
       ORDER BY id ASC`, ...ids)) {
       const list = historyByTask.get(String(row.task_id)) ?? [];
       list.push(row);
@@ -433,6 +466,7 @@ export function attachTaskRoleFlows<T extends Record<string, any>>(store: Store,
   }
 
   const emptyLogCounts = new Map<string, number>();
+  const devRequests = developmentRequestIds(store, tasks);
   return tasks.map(task => {
     const id = String(task.id);
     const config = configsByRepo.get(String(task.repository_id ?? ''))!;
@@ -445,6 +479,7 @@ export function attachTaskRoleFlows<T extends Record<string, any>>(store: Store,
       historyByTask.get(id) ?? [],
       originsByTask.get(id) ?? null,
       emptyLogCounts,
+      devRequests.has(id),
     );
     return { ...task, role_flow: flow };
   });
@@ -637,11 +672,11 @@ function buildHistoryStepsForRun(
         output: safe(data.result ?? data),
         body_omitted: false,
       });
-    } else if (row.type === 'delivery_nominated') {
+    } else if (row.type === 'delivery_nominated' || row.type === 'manager_direct_delivery') {
       steps.push({
         id: `hist:${row.id}`,
         kind: 'nomination',
-        tool: 'nominate_delivery',
+        tool: row.type === 'manager_direct_delivery' ? String(data.tool || 'submit_report') : 'nominate_delivery',
         created_at: row.created_at,
         status: 'ok',
         source_ref: `task_history:${row.id}`,
@@ -691,7 +726,7 @@ export function taskRoleTrace(store: Store, task: Record<string, any>, access?: 
         const structural = store.all(
           `SELECT id,task_id,type,run_id,created_at,CASE WHEN length(data)<=65536 THEN data END AS data
            FROM task_history WHERE task_id=?
-           AND type IN ('role_result','role_handoff','delivery_nominated','manager_disposition','acceptance','acceptance_evaluated')
+           AND type IN ('role_result','role_handoff','delivery_nominated','manager_direct_delivery','manager_disposition','acceptance','acceptance_evaluated')
            ORDER BY id ASC`,
           taskId,
         );
@@ -723,7 +758,7 @@ export function taskRoleTrace(store: Store, task: Record<string, any>, access?: 
     }
   }
 
-  const { flow, blocks } = buildTaskFlow(store, task, config, runs, snapshots, historyRows, origin, logCounts);
+  const { flow, blocks } = buildTaskFlow(store, task, config, runs, snapshots, historyRows, origin, logCounts, developmentRequestIds(store, [task]).has(taskId));
   const allowPrivate = canReadPrivateRunEvents(access, repoId);
 
   const eventsByRun = new Map<string, Row[]>();

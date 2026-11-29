@@ -54,13 +54,13 @@ test('all pull_request development tasks unify onto the Task Manager team, even 
   let role = 'manager';
   f.state.message = () => toolCall('create_task', { role, writes: ['pull_request'], basis: { kind: 'label' }, reason: '维护者加了开发标签', brief }, 'c1');
   assert.equal(label('team-1'), 1); await f.run();
-  // The guidance the Manager decided with: its role prompt and the create_task tool both send pull_request tasks to the team.
+  // The guidance the Manager decided with: its role prompt and the create_task tool both send tasks to the unified Manager team.
   const [request] = f.requests, system = request.messages[0].content.replace(/\s+/g, ' ');
-  assert.ok(system.includes("Every verified pull_request development task goes to the Task Manager's team: omit the role so the Task Manager coordinates dev with independent reviewer/test before QA."));
+  assert.ok(system.includes("every project task runs in the Task Manager's team (`role` omitted: the Task Manager runs the team, mandatory for every `pull_request` development task), where simple tasks finish directly without forced delegation and substantial or code-changing work delegates to `dev`, `reviewer`, `test`, or `ux`;"));
   assert.ok(system.includes("Every `pull_request` development task goes to the Task Manager's team: `create_task` without `role`"));
   const create = request.tools.find(tool => tool.function.name === 'create_task').function;
-  assert.match(create.description, /Always omit role for pull_request development tasks: the Task Manager coordinates the team/);
-  assert.match(create.parameters.properties.role.description, /Always omit for pull_request development so the Task Manager coordinates the team\./);
+  assert.match(create.description, /Create a unified generic task \(task\.request\) handled in Task Manager team mode for this event/);
+  assert.match(create.parameters.properties.role.description, /every task runs in Task Manager team mode and may be omitted/);
   // role: "manager" is the team, as omitting it is, never the Manager developing alone.
   const [team] = tasks(f.h);
   assert.equal(JSON.parse(team.input).executor_role, undefined);
@@ -269,13 +269,13 @@ test('a member\'s comment on the bot\'s pull request reaches the Manager as a re
 test('an Issue comment can continue the Issue\'s running development, which takes the comment as an update (#1104)', async t => {
   const f = await fixture(t);
   f.h.store.run("UPDATE policies SET development_enabled=1,capability_ceiling='develop' WHERE repository_id='101'");
-  f.h.store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,input,object_number) VALUES('dev','101','development.issue','running','dev','{}',5)");
+  f.h.store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,input,object_number) VALUES('dev','101','task.request','running','dev',?,5)", JSON.stringify({ generic: true, target: { type: 'issue', number: 5 }, manager: { writes: ['pull_request'] } }));
   let seen = null;
-  f.state.decide = input => { seen = input; return { decision: 'continue', option_ids: [input.options.continue.find(c => c.kind === 'development.issue').id], reason: '评论补充了要求，交给正在跑的开发' }; };
+  f.state.decide = input => { seen = input; return { decision: 'continue', option_ids: [input.options.continue.find(c => c.task_id === 'dev').id], reason: '评论补充了要求，交给正在跑的开发' }; };
   const comment = { action: 'created', sender: alice, issue: { ...issue, number: 5 }, comment: { id: 401, body: 'Please also keep a trailing CR.', author_association: 'MEMBER', html_url: 'https://github.invalid/issues/5#issuecomment-401' } };
   assert.equal(queueWebhook(f.h.store, '101', 'issue_comment', comment, 'issue-comment-401'), 1);
   await f.run();
-  assert.ok(seen.work.continue.some(c => c.kind === 'development.issue'), JSON.stringify(seen.work.continue));
+  assert.ok(seen.work.continue.some(c => c.task_id === 'dev'), JSON.stringify(seen.work.continue));
   assert.equal(events(f.h).at(-1).decision, 'continue');
   assert.equal(f.h.store.get("SELECT count(*) n FROM review_updates WHERE task_id='dev'").n, 1);
 });

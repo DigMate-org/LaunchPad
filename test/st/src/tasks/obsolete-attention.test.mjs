@@ -141,9 +141,63 @@ test('#713 a task moved out of 待处理 can still be retried by hand as the sta
 test('#713 when a task of the same work starts, the older one waiting for a person leaves 待处理 at once', async t => {
   const h = await emptyRepositoryFixture(t);
   h.setBranch('ready');
-  h.store.run("INSERT INTO tasks(id,repository_id,object_number,kind,status,error_code,summary,created_at,updated_at) VALUES('older','101',1,'review.issue','waiting_permission','github_permission_401','older','2026-11-01T00:00:00.000Z','2026-11-01T00:00:00.000Z')");
+  h.store.run(
+    "INSERT INTO tasks(id,repository_id,object_number,kind,status,error_code,summary,input,created_at,updated_at) VALUES('older','101',1,'task.request','waiting_permission','github_permission_401','older',?,'2026-11-01T00:00:00.000Z','2026-11-01T00:00:00.000Z')",
+    JSON.stringify({ target: { type: 'issue', number: 1 }, contract: { endpoint: 'review' } }),
+  );
   const started = await h.run();
   assert.equal(started.status, 'succeeded');
   assert.deepEqual(state(h, 'older'), ['cancelled', 'obsolete_superseded']);
   assert.equal(record(h, 'older').newer_task_id, h.taskId);
+});
+
+test('unified task.request obsolete sweep distinguishes contract.endpoint so review and development on the same object never supersede each other', async t => {
+  const { h } = await fixture(t);
+  // Waiting development task on PR #5 + newer review task on PR #5 (without intent field, matching dispatched rows)
+  boardTask(h.store, 'dev-wait-pr5', 5, 'task.request', 'waiting_permission', {
+    time: daysAgo(3), errorCode: 'github_permission_401',
+    input: { target: { type: 'pr', number: 5 }, contract: { endpoint: 'reviewable_pull_request' } },
+  });
+  boardTask(h.store, 'review-new-pr5', 5, 'task.request', 'queued', {
+    time: daysAgo(1),
+    input: { target: { type: 'pr', number: 5 }, contract: { endpoint: 'review' } },
+  });
+  // Reverse direction on Issue #10: waiting review task + newer development task
+  boardTask(h.store, 'review-wait-i10', 10, 'task.request', 'waiting_permission', {
+    time: daysAgo(3), errorCode: 'github_permission_401',
+    input: { target: { type: 'issue', number: 10 }, contract: { endpoint: 'review' } },
+  });
+  boardTask(h.store, 'dev-new-i10', 10, 'task.request', 'queued', {
+    time: daysAgo(1),
+    input: { target: { type: 'issue', number: 10 }, contract: { endpoint: 'reviewable_pull_request' } },
+  });
+  // Same work type DOES supersede (both review on Issue #12, and both development on PR #13)
+  boardTask(h.store, 'review-wait-i12', 12, 'task.request', 'waiting_permission', {
+    time: daysAgo(3), errorCode: 'github_permission_401',
+    input: { target: { type: 'issue', number: 12 }, contract: { endpoint: 'review' } },
+  });
+  boardTask(h.store, 'review-new-i12', 12, 'task.request', 'queued', {
+    time: daysAgo(1),
+    input: { target: { type: 'issue', number: 12 }, contract: { endpoint: 'review' } },
+  });
+  boardTask(h.store, 'dev-wait-pr13', 13, 'task.request', 'needs_help', {
+    time: daysAgo(3), errorCode: 'manager_needs_help',
+    input: { target: { type: 'pr', number: 13 }, contract: { endpoint: 'reviewable_pull_request' } },
+  });
+  boardTask(h.store, 'dev-new-pr13', 13, 'task.request', 'queued', {
+    time: daysAgo(1),
+    input: { target: { type: 'pr', number: 13 }, contract: { endpoint: 'reviewable_pull_request' } },
+  });
+
+  const moved = new ObsoleteSweep(h.store, { log: () => {} }).sweep({ now });
+  assert.deepEqual(moved.map(d => [d.task.id, d.rule]).sort(), [
+    ['dev-wait-pr13', 'superseded'],
+    ['review-wait-i12', 'superseded'],
+  ]);
+  assert.deepEqual(state(h, 'dev-wait-pr5'), ['waiting_permission', 'github_permission_401']);
+  assert.equal(record(h, 'dev-wait-pr5'), null);
+  assert.deepEqual(state(h, 'review-wait-i10'), ['waiting_permission', 'github_permission_401']);
+  assert.equal(record(h, 'review-wait-i10'), null);
+  assert.deepEqual(state(h, 'review-wait-i12'), ['cancelled', 'obsolete_superseded']);
+  assert.deepEqual(state(h, 'dev-wait-pr13'), ['cancelled', 'obsolete_superseded']);
 });

@@ -3,7 +3,6 @@ import { randomId, HttpError, type Json } from '../core/security.js';
 import { TaskError } from '../agent/common.js';
 import { captureTaskConfiguration, taskPermissions } from '../tasks/configuration.js';
 import { TaskRecords } from '../tasks/service.js';
-import { enqueue, enqueueRefusal } from '../review/queue.js';
 import { recordBotPrDispatchOutcome, refreshBotPrWakeFacts } from '../review/bot-pr-wake.js';
 import { continueDevelopmentTask, continueFinishedReview } from '../review/continuation.js';
 import { enqueueEventTask } from '../tasks/event-adapters.js';
@@ -20,7 +19,6 @@ import {
 import { assertManagedTask, assertTaskCaller, createManagedTask, eventTaskCaller } from '../tasks/management.js';
 import { ownIssue, recordBasis, type Basis } from './basis.js';
 import { scheduledCheckCriteria } from '../tasks/schedule-write.js';
-import { legacyKindName } from '../projects/legacy-kinds.js';
 import { actionsDevelopmentAllowed } from '../actions/safety.js';
 
 /**
@@ -268,9 +266,7 @@ export function dispatchRecovery(store: Store, repositoryId: string, eventId: st
 }
 
 export type CreateSpec =
-  | { type: 'generic' }
-  | { type: 'object'; kind: string; number: number; head: string | null; input: Json; delivery: string | null; source_task?: string | null; comment_id?: string | null; update_id?: string | null; requests?: Json[] }
-  | { type: 'reply'; kind: 'workflow.issue' | 'workflow.pr'; number: number; head: string | null; input: Json; key: string; delivery: string | null }
+  | { type: 'generic'; input?: Json; delivery?: string | null; key?: string; number?: number; head?: string | null; source_task?: string | null; comment_id?: string | null; update_id?: string | null; requests?: Json[] }
   | { type: 'event'; kind: string; key: string; sha: string; input: Json; summary: string }
   | { type: 'request'; key: string; request: string; principal: { principal_id: string; tenant_id: string } | null; file_issues?: boolean };
 
@@ -317,6 +313,7 @@ export interface Decision {
   decision: 'create' | 'continue' | 'ignore';
   option_ids: string[];
   role?: string | null;
+  suggested_role?: string | null;
   writes?: string[] | null;
   target?: NormalizedTaskTarget | null;
   reason: string;
@@ -325,8 +322,6 @@ export interface Decision {
   basis?: Basis | null;
   rule?: { id: string; revision: number } | null;
   seen?: string[];
-  /** Internal test-only flag set by `ruleDecider` for legacy fixture compatibility. */
-  legacyKinds?: boolean;
 }
 
 export interface UnavailableWork { id: string; work: string; title: string; code: string; reason: string }
@@ -587,20 +582,18 @@ export function continuations(store: Store, event: Record<string, any>): Continu
     return subscribedTasks.map(task => toContinueOption(task, 'subscription'));
   }
   const mergeKinds: string[] = Array.isArray(merge?.kinds) && merge.kinds.length ? merge.kinds : ['development.pr'];
-  const allKinds = [...new Set([...mergeKinds, 'task.request'])];
-  const marks = allKinds.map(() => '?').join(',');
   const preferDev = String(mergeKinds[0] || '').startsWith('development.') || openBotPr;
   const allowReviews = mergeKinds.some((k: unknown) => String(k).startsWith('review.'));
   const allowDev = mergeKinds.some((k: unknown) => String(k).startsWith('development.')) || openBotPr;
   const onlyDev = mergeKinds.every((k: unknown) => String(k).startsWith('development.'));
   const rawActive = store.all(
     `SELECT t.id,t.repository_id,t.kind,t.status,t.summary,t.created_at,t.object_number,t.input FROM tasks t
-     WHERE t.repository_id=? AND t.object_number=? AND t.kind IN (${marks})
+     WHERE t.repository_id=? AND t.object_number=? AND t.kind IN ('task.request','task.development')
      AND (t.kind<>'task.request' OR json_extract(t.input,'$.target.type') IS NULL OR json_extract(t.input,'$.target.type')=?)
      AND t.status IN (${activeStates.map(() => '?').join(',')})
      ORDER BY CASE WHEN t.status IN ('running','preparing','implementing','validating','publishing','result_ready') THEN 0 ELSE 1 END,
        (SELECT claimed_at FROM task_claims WHERE task_id=t.id) DESC,t.created_at DESC,t.rowid DESC`,
-    repo, objectNumber, ...allKinds, objectType, ...activeStates,
+    repo, objectNumber, objectType, ...activeStates,
   );
   const active = onlyDev
     ? rawActive.filter(t => t.kind !== 'task.request' || taskPermissions(store, t).writes.some((w: string) => w === 'pull_request' || w === 'actions_rerun'))
@@ -677,11 +670,10 @@ export function continuations(store: Store, event: Record<string, any>): Continu
     const finished = store.get(
       `SELECT t.id,t.kind,t.status,t.summary,t.created_at,t.object_number,t.input FROM tasks t
        WHERE t.repository_id=? AND t.object_number=? AND t.status='succeeded'
-       AND ((t.kind IN (${marks}) AND t.kind LIKE 'review.%')
-         OR (t.kind='task.request' AND (json_extract(t.input,'$.target.type') IS NULL OR json_extract(t.input,'$.target.type')=?)
-           AND EXISTS (SELECT 1 FROM task_write_grants g WHERE g.task_id=t.id AND json_valid(g.writes) AND EXISTS (SELECT 1 FROM json_each(g.writes) WHERE value='review'))))
+       AND t.kind='task.request' AND (json_extract(t.input,'$.target.type') IS NULL OR json_extract(t.input,'$.target.type')=?)
+       AND EXISTS (SELECT 1 FROM task_write_grants g WHERE g.task_id=t.id AND json_valid(g.writes) AND EXISTS (SELECT 1 FROM json_each(g.writes) WHERE value='review'))
        ORDER BY t.updated_at DESC,t.rowid DESC LIMIT 1`,
-      repo, objectNumber, ...allKinds, objectType,
+      repo, objectNumber, objectType,
     );
     if (finished) joinable.push(finished);
   }
@@ -759,11 +751,7 @@ export function optionRefusal(store: Store, context: DispatchContext, id: string
   if (!option) return null;
   const spec = option.spec, repo = String(context.event.repository_id);
   const refusal = (code: string, reason: string, task?: Row) => ({ work: option.work, code, reason, ...(task ? { task_id: String(task.id) } : {}) });
-  if (spec.type === 'object') {
-    const refused = enqueueRefusal(store, repo, spec.kind, spec.number, spec.head, spec.input, spec.comment_id ?? null, spec.update_id ?? null);
-    return refused ? { work: option.work, ...refused } : null;
-  }
-  const key = spec.type === 'reply' ? `${repo}:reply:${spec.number}:${spec.key}` : spec.type === 'request' ? `${repo}:task.request:${spec.key}` : null;
+  const key = spec.type === 'request' ? `${repo}:task.request:${spec.key}` : null;
   const existing = key ? store.get('SELECT id FROM tasks WHERE unique_key=?', key) : null;
   return existing ? refusal('task_already_created', '这个事件要建的任务已经建过了。', existing) : null;
 }
@@ -1019,21 +1007,7 @@ export function checkDecision(store: Store, context: DispatchContext, value: any
     brief = { goal, criteria: criteria.map((c: string) => c.trim()) };
   }
 
-  // Test-only legacy `ruleDecider` path
   const actionsEvent = context.event.type === 'actions.run_failed';
-  if (value.legacyKinds === true && !actionsEvent) {
-    if (!ids.length) failDecision('dispatch_decision_invalid', 'create needs at least one option id.');
-    return {
-      decision: 'create',
-      option_ids: ids,
-      reason: reason.slice(0, 1000),
-      brief,
-      writes: Array.isArray(value.writes) ? value.writes.map(String) : null,
-      model: typeof value.model === 'string' ? value.model : null,
-      basis: value.basis ?? null,
-      legacyKinds: true,
-    };
-  }
 
   // Domain event adapter options (`observe`, `notes`, `check`) keep their module hook binding
   const allEventOptions: (CreateOption | UnavailableWork)[] = [...context.options, ...context.unavailable];
@@ -1128,18 +1102,19 @@ export function checkDecision(store: Store, context: DispatchContext, value: any
     writes ??= role === 'reviewer' ? ['review'] : [];
   }
 
-  // All pull_request development tasks unify onto Task Manager team orchestration (`role = null`, #1331), and naming
-  // the controller role explicitly also means its team (#1250). Non-PR roles (reviewer, test, dev for read-only/CI
-  // diagnosis) retain direct single-role execution.
-  if (writes.includes('pull_request')) role = null;
-  if (role !== null && role === roleConfiguration(store, String(context.event.repository_id)).controller.role) role = null;
-  if (role !== null) {
+  // Every generic project task unifies onto Task Manager team mode (`role = null`). An optional worker role named by
+  // a caller or legacy standing rule is validated and preserved solely as an advisory `suggested_role` hint.
+  const controllerRole = roleConfiguration(store, String(context.event.repository_id)).controller.role;
+  let suggestedRole: string | null = null;
+  if (role !== null && role !== controllerRole) {
     const configRoles = roleConfiguration(store, String(context.event.repository_id)).roles;
     const found = configRoles.find(r => r.role_id === role);
     if (!found || found.kind === 'evaluator') {
       failDecision('dispatch_role_invalid', `Role "${role}" is not an available worker role in this project.`);
     }
+    suggestedRole = role;
   }
+  role = null;
 
   let target: NormalizedTaskTarget | null = null;
   if (value.target !== undefined && value.target !== null) {
@@ -1159,6 +1134,7 @@ export function checkDecision(store: Store, context: DispatchContext, value: any
     decision: 'create',
     option_ids: actionsEvent ? [] : ids,
     role,
+    ...(suggestedRole ? { suggested_role: suggestedRole } : {}),
     writes,
     target,
     reason: reason.slice(0, 1000),
@@ -1190,11 +1166,12 @@ function createGenericDispatchedTask(store: Store, event: Row, checked: Decision
   const isPrDev = writes.includes('pull_request');
   const facts = (() => { try { return JSON.parse(String(event.facts || '{}')); } catch { return {}; } })();
   const rawOptions = (() => { try { return JSON.parse(String(event.options || '[]')) as CreateOption[]; } catch { return []; } })();
-  const objectOption = rawOptions.find(o => (o.spec.type === 'object' || o.spec.type === 'reply') && (checked.option_ids.includes(o.id) || checked.option_ids.includes(o.work)))
-    ?? rawOptions.find(o => o.spec.type === 'object' && (isReview ? o.spec.kind.startsWith('review.') : isPrDev ? o.spec.kind.startsWith('development.') : true))
-    ?? rawOptions.find(o => o.spec.type === 'object' || o.spec.type === 'reply');
-  const webhookPayload = objectOption && 'input' in objectOption.spec && typeof objectOption.spec.input === 'object' && objectOption.spec.input
-    ? (objectOption.spec.input as Record<string, unknown>)
+  const hasPayload = (o: CreateOption) => o.spec && typeof o.spec === 'object' && 'input' in o.spec && typeof (o.spec as any).input === 'object' && !!(o.spec as any).input;
+  const objectOption = rawOptions.find(o => hasPayload(o) && (checked.option_ids.includes(o.id) || checked.option_ids.includes(o.work)))
+    ?? rawOptions.find(o => hasPayload(o) && (isReview ? o.id === 'review' || o.work.startsWith('review.') : isPrDev ? o.id === 'development' || o.work.startsWith('development.') : true))
+    ?? rawOptions.find(hasPayload);
+  const webhookPayload = objectOption && 'input' in objectOption.spec && typeof (objectOption.spec as any).input === 'object' && (objectOption.spec as any).input
+    ? ((objectOption.spec as any).input as Record<string, unknown>)
     : {};
 
   const objectNumber = target && (target.type === 'issue' || target.type === 'pr') ? target.number ?? null : (event.object_number != null ? Number(event.object_number) : null);
@@ -1233,9 +1210,9 @@ function createGenericDispatchedTask(store: Store, event: Row, checked: Decision
   };
 
   // Capture any bot PR revision requests from the event options so `bot_pr_requests` stays accurate (#1104)
-  const devPrOption = rawOptions.find(o => o.spec.type === 'object' && o.spec.kind === 'development.pr');
-  const revisionRequests = isPrDev && target?.type === 'pr' && devPrOption?.spec.type === 'object' && Array.isArray(devPrOption.spec.requests)
-    ? devPrOption.spec.requests
+  const devPrOption = rawOptions.find(o => o.id === 'development' || o.work === 'development.pr');
+  const revisionRequests = isPrDev && target?.type === 'pr' && devPrOption?.spec && 'requests' in devPrOption.spec && Array.isArray((devPrOption.spec as any).requests)
+    ? (devPrOption.spec as any).requests
     : undefined;
 
   const id = randomId(), now = new Date().toISOString();
@@ -1247,13 +1224,22 @@ function createGenericDispatchedTask(store: Store, event: Row, checked: Decision
       context_files: { 'run.json': JSON.stringify({ run: facts.run, failed_jobs: facts.failed_jobs }, null, 2) },
     } : {}),
     generic: true,
+    intent: isPrDev ? 'development' : isReview ? 'review' : 'report',
     delivery: null,
     request: goal,
     contract,
     manager,
     ...(target ? { target } : {}),
+    ...(checked.suggested_role ? { suggested_role: checked.suggested_role } : {}),
     ...(executor ? { executor_role: executor } : {}),
-    ...(revisionRequests?.length ? { revision: { source: 'request', requests: revisionRequests }, revision_requests: revisionRequests } : {}),
+    ...(revisionRequests?.length
+      ? {
+          revision: (webhookPayload as any)?.revision?.source === 'review'
+            ? { ...(webhookPayload as any).revision, asked_by: (webhookPayload as any).revision.asked_by ?? revisionRequests }
+            : { ...(webhookPayload as any)?.revision, source: (webhookPayload as any)?.revision?.source || 'request', requests: revisionRequests },
+          revision_requests: revisionRequests,
+        }
+      : {}),
   };
 
   store.run(
@@ -1278,7 +1264,7 @@ function createGenericDispatchedTask(store: Store, event: Row, checked: Decision
   return id;
 }
 
-/** Creates one domain-adapter or legacy-fixture option's task. */
+/** Creates one domain-adapter option's task (`release.observe`, `release.notes`, or scheduled `manager.check`). */
 function createOptionTask(store: Store, event: Row, option: CreateOption, decision: Decision): string | null {
   const manager = {
     event_id: event.id,
@@ -1287,37 +1273,11 @@ function createOptionTask(store: Store, event: Row, option: CreateOption, decisi
     ...(decision.writes ? { writes: decision.writes } : {}),
   };
   const spec = option.spec, repo = String(event.repository_id);
-  if (spec.type === 'object') {
-    let input: any = { ...(spec.input as any), manager };
-    if (spec.kind.startsWith('review.')) {
-      const publishing = store.get(`SELECT id FROM tasks WHERE repository_id=? AND kind=? AND object_number=? AND publication_started=1 AND status IN (${activeStates.map(() => '?').join(',')}) LIMIT 1`,
-        repo, spec.kind, spec.number, ...activeStates);
-      if (publishing && (spec.comment_id || spec.update_id)) input = { ...input, wait_for_review: publishing.id };
-    }
-    const id = enqueue(store, repo, spec.kind, spec.number, spec.head, input, spec.delivery, spec.source_task ?? null, spec.comment_id ?? null, spec.update_id ?? null);
-    if (id && spec.kind === 'development.pr' && spec.requests?.length) {
-      const now = new Date().toISOString();
-      for (const r of spec.requests as any[]) {
-        store.run(`INSERT INTO bot_pr_requests VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(repository_id,number,source_type,source_id)
-          DO UPDATE SET state='done',task_id=excluded.task_id`, repo, spec.number, r.type, r.id, r.author, r.author_id, r.author_type, r.url, 'done', id, now);
-      }
-    }
-    return id;
-  }
-  if (spec.type === 'reply') {
-    const key = `${repo}:reply:${spec.number}:${spec.key}`;
-    if (store.get('SELECT 1 FROM tasks WHERE unique_key=?', key)) return null;
-    const id = randomId(), now = new Date().toISOString();
-    store.run(`INSERT INTO tasks(id,repository_id,kind,status,summary,unique_key,input,object_number,head_sha,source_delivery_id,created_at,updated_at)
-      VALUES(?,?,?,'queued',?,?,?,?,?,?,?,?)`, id, repo, spec.kind, `${legacyKindName('reply') ?? '通用回复'} #${spec.number}`, key, JSON.stringify({ ...(spec.input as any), manager }), spec.number, spec.head, spec.delivery, now, now);
-    captureTaskConfiguration(store, id);
-    log(store, id, { type: 'queued', repository_id: repo, detail: `排队中，等待仓库 ${repo} 的虚拟电脑空闲…` });
-    return id;
-  }
   if (spec.type === 'generic') return null;
   if (spec.type === 'event') {
     return String(enqueueEventTask(store, repo, spec.kind, spec.key, spec.sha, { ...(spec.input as any), manager }, spec.summary).id);
   }
+  if (spec.type !== 'request') return null;
   const key = `${repo}:task.request:${spec.key}`;
   if (store.get('SELECT 1 FROM tasks WHERE unique_key=?', key)) return null;
   const file_issues = spec.file_issues === true ? true : spec.file_issues === false ? false : undefined;
@@ -1443,24 +1403,15 @@ export function applyDecision(store: Store, event: Row, decision: Decision, leas
 
       if (checked.decision === 'create') {
         const domainOptions = checked.option_ids
-          .map(id => options.find(entry => entry.id === id && (checked.legacyKinds || entry.spec.type === 'event' || entry.spec.type === 'request')))
+          .map(id => options.find(entry => entry.id === id && (entry.spec.type === 'event' || entry.spec.type === 'request')))
           .filter((entry): entry is CreateOption => !!entry);
 
         if (domainOptions.length > 0 && domainOptions.length === checked.option_ids.length) {
           for (const option of domainOptions) {
             const refused = managerRefusal(store, context, option.id);
             if (refused) { recordRefusal(store, String(current.id), refused); declined.push(option.id); continue; }
-            const development = option.spec.type === 'object' && option.spec.kind === 'development.issue';
-            const basis = development ? decision.basis ?? ownIssue(store, String(current.repository_id), Number((option.spec as any).number)) : null;
-            if (development && !basis) {
-              recordRefusal(store, String(current.id), { work: option.work, code: 'development_basis_required', reason: '开发这个 Issue 需要依据（开发标签、维护者的要求或 Manager 提示词里的规则），这次决定没有给出。' });
-              declined.push(option.id);
-              continue;
-            }
-            const requestedExecutor = option.spec.type === 'request' ? undefined : (checked.role ?? 'dev');
-            const task = createManagedTask(store, caller!, requestedExecutor, () => createOptionTask(store, current, option, checked));
+            const task = createManagedTask(store, caller!, null, () => createOptionTask(store, current, option, checked));
             if (!task) { declined.push(option.id); continue; }
-            if (basis) recordBasis(store, task, basis);
             created.push(task);
             store.run('INSERT OR IGNORE INTO task_events VALUES(?,?,?,?)', task, current.id, 'created', now);
             log(store, task, { type: 'dispatch', relation: 'created', event_id: current.id, event_type: current.type, reason: checked.reason, detail: `Manager 因事件「${current.summary}」新建这个任务：${checked.reason}` });
@@ -1480,13 +1431,10 @@ export function applyDecision(store: Store, event: Row, decision: Decision, leas
               recordRefusal(store, String(current.id), { work: 'pull_request', code: 'development_basis_required', reason: '开发这个 Issue 需要依据（开发标签、维护者的要求或 Manager 提示词里的规则），这次决定没有给出。' });
               declined.push('pull_request');
             } else {
-              const requestedExecutor = checked.role === null ? undefined : checked.role;
-              const task = createManagedTask(store, caller!, requestedExecutor, executor => {
-                const effectiveExecutor = checked.role === null ? null : executor;
-                return createGenericDispatchedTask(store, current, checked, effectiveExecutor);
-              });
+              const task = createManagedTask(store, caller!, checked.role ?? null, executor =>
+                createGenericDispatchedTask(store, current, checked, executor)
+              );
               if (task) {
-                if (checked.role === null) store.run('UPDATE task_origins SET executor_role=NULL WHERE task_id=?', task);
                 if (basis) recordBasis(store, task, basis);
                 created.push(task);
                 store.run('INSERT OR IGNORE INTO task_events VALUES(?,?,?,?)', task, current.id, 'created', now);

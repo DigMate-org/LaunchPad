@@ -209,7 +209,7 @@ test('a needs_replan retry starts over only while nothing was written to GitHub'
   const h=await emptyRepositoryFixture(t);
   const retry=async()=>{
     // Hold the repository's only slot so the retried task stays queued and its reset can be read.
-    h.store.run("INSERT OR REPLACE INTO tasks(id,repository_id,kind,status,summary) VALUES('busy','101','review.issue','queued','busy')");
+    h.store.run("INSERT OR REPLACE INTO tasks(id,repository_id,kind,status,summary) VALUES('busy','101','task.request','queued','busy')");
     const run=h.engine.run.bind(h.engine);let release;h.engine.run=async(id,token)=>id==='busy'?new Promise(resolve=>{release=resolve;}):run(id,token);
     h.engine.tick();
     try{assert.equal((await h.admin('/api/tasks/'+h.taskId+'/retry','POST',{})).status,201);return h.store.get('SELECT phase,attempt,status FROM tasks WHERE id=?',h.taskId);}

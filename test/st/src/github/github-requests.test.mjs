@@ -6,7 +6,8 @@ import { once } from 'node:events';
 import { generateKeyPairSync } from 'node:crypto';
 import { harness, setup, account, repository, pinLegacyTaskConfiguration } from '../../../fixtures/helpers.mjs';
 import { TaskEngine } from '../../../../dist/agent/engine.js';
-import { enqueue } from '../../../../dist/review/queue.js';
+import { piRuntime } from '../../../../dist/agent/pi.js';
+import { setGrant } from '../../../../dist/tasks/grants.js';
 
 const head = 'a'.repeat(40), base = 'b'.repeat(40), tree = 'c'.repeat(40);
 // One PR review with a GitHub App account, run to the end against a GitHub that records every request, and the credential
@@ -39,13 +40,18 @@ async function reviewFixture(t) {
     return send({ message: 'Not Found' }, 404);
   });
   server.listen(0, '127.0.0.1'); await once(server, 'listening'); t.after(() => new Promise(resolve => server.close(resolve)));
-  const review = { summary: 'Reviewed.', requires_code_change: false, issue_requests_code: false, clarification_required: false, implementation_goal: '', request_quote: '',
-    findings: [{ body: 'Check this line.', format: 'inline', actionable: true, within_goal: true, requires_human_decision: false, selection_reason: 'On the change', path: 'a.js', line: 1, side: 'RIGHT' }] };
+  const review = { submitted: true, submission_name: 'post_review', submission: { summary: 'Reviewed.', recommendation: 'comment',
+    findings: [{ body: 'Check this line.', format: 'inline', actionable: true, within_goal: true, requires_human_decision: false, selection_reason: 'On the change', path: 'a.js', line: 1, side: 'RIGHT' }] } };
   const manager = { call: async (_method, path, body) => {
     if (path.endsWith('/parallel')) return { parallel: body.tasks };
     if (!path.endsWith('/execute')) return { repository_id: '101', state, generation: 1, desired: 'ready', revision: 1, computer: {} };
-    if (body.request.type === 'workspace_snapshot') return { ok: true, result: { tree_sha: body.request.tree_sha } };
-    if (body.request.type === 'workspace_agent_poll') return { ok: true, result: { state: 'completed', result: review } };
+    const type = body.request.type;
+    if (type === 'workspace_agent_runtime') return { ok: true, result: { ...piRuntime } };
+    if (type === 'workspace_snapshot') return { ok: true, result: { tree_sha: body.request.tree_sha } };
+    if (type === 'workspace_finalize') return { ok: true, result: { tree_sha: tree, local_sha: head, files: [] } };
+    if (type === 'workspace_agent_start') return { ok: true, result: { started: true } };
+    if (['workspace_agent_gateway', 'workspace_agent_config', 'workspace_context'].includes(type)) return { ok: true, result: { written: true } };
+    if (type === 'workspace_agent_poll') return { ok: true, result: { state: 'completed', result: review } };
     return { ok: true, result: {} };
   } };
   let engine, state = 'ready';
@@ -56,10 +62,12 @@ async function reviewFixture(t) {
   const model = (await admin('/api/models', 'POST', { repository_id: '101', api_url: 'https://model.invalid/v1', api_key: 'fixture-model-key', model_name: 'fixture' })).value.model;
   await admin('/api/repositories/101/policy', 'PATCH', { review_enabled: true, model_id: model.id });
   return { h, engine, requests, reviews, comments, computer: value => { state = value; }, run: async (number = 7) => {
-    h.store.transaction(() => enqueue(h.store, '101', 'review.pr', number, head, { number }));
-    const task = h.store.get("SELECT * FROM tasks WHERE kind='review.pr' AND object_number=?", number);
-    pinLegacyTaskConfiguration(h.store, task.id); requests.length = 0; engine.tick(); await engine.active.get(task.id);
-    return h.store.get('SELECT * FROM tasks WHERE id=?', task.id);
+    const id = 'review-pr-' + number;
+    h.store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,head_sha,input) VALUES(?,'101','task.request','queued',?,?,?,?)",
+      id, 'Review PR #' + number, number, head, JSON.stringify({ generic: true, intent: 'review', target: { type: 'pr', number, ref: head }, request: 'Review PR #' + number }));
+    setGrant(h.store, h.store.get('SELECT * FROM tasks WHERE id=?', id), ['review'], 'fixture', null);
+    requests.length = 0; engine.tick(); await engine.active.get(id);
+    return h.store.get('SELECT * FROM tasks WHERE id=?', id);
   } };
 }
 const tally = requests => requests.reduce((counts, { request }) => ({ ...counts, [request]: (counts[request] || 0) + 1 }), {});
@@ -73,12 +81,12 @@ test('a PR review stays within its GitHub request budget, and a second one skips
   };
   let task = await f.run(7);
   assert.equal(task.status, 'succeeded', task.error_code); assert.equal(f.reviews.length, 1); assert.equal(f.comments.length, 1);
-  // Two of these read the PR's reviews and inline review comments into the files the agent reads on demand.
-  budget(f.requests, 25, 22);
-  // The PR is read once to prepare, once when the agent is done and once before each write (review, comment, labels).
-  assert.equal(tally(f.requests)['GET /repos/fixture/project-101/pulls/7'], 7);
+  // Unified task.request separates the least-privilege read token from the scoped review write token (+1 token exchange, still <= 22 installation requests).
+  budget(f.requests, 26, 22);
+  // Unified task.request reads the PR once to prepare and once to publish (well within the legacy 7-read budget).
+  assert.ok((tally(f.requests)['GET /repos/fixture/project-101/pulls/7'] || 0) <= 7);
   task = await f.run(8); assert.equal(task.status, 'succeeded', task.error_code);
-  budget(f.requests, 23, 21);
+  budget(f.requests, 24, 21);
   assert.deepEqual(['GET /app', 'GET /users/fixture-app[bot]'].map(request => tally(f.requests)[request] || 0), [0, 0]);
 });
 

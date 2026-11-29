@@ -9,6 +9,7 @@ import { developmentReady, enqueue, queueWebhook } from '../../../../dist/review
 import { emptyRepositoryFixture } from '../../../fixtures/empty-repository-helpers.mjs';
 import { classificationLabels, repositoryLabels } from '../../../../dist/review/labels.js';
 import { TaskRecords } from '../../../../dist/tasks/service.js';
+import { setGrant } from '../../../../dist/tasks/grants.js';
 import { ReadTokens } from '../../../../dist/agent/read-token.js';
 import { GitHub } from '../../../../dist/github/client.js';
 import { Publisher } from '../../../../dist/github/publisher.js';
@@ -34,8 +35,8 @@ test('Issue comment mentions join pending reviews, continue it after success and
   const payload={repository:{id:101},action:'created',sender:{type:'User'},issue,comment};
   const send=(delivery,value=payload,event='issue_comment')=>h.hook(a.path,a.secret,delivery,value,{'X-GitHub-Event':event});
   assert.equal((await send('comment')).value.tasks_created,0);
-  const task=h.store.get("SELECT * FROM tasks WHERE unique_key='101:review.issue:1:opened'");
-  assert.equal(task.kind,'review.issue');assert.equal(task.head_sha,null);assert.deepEqual(JSON.parse(h.store.get('SELECT data FROM review_updates WHERE task_id=?',task.id).data).comment,comment);
+  const task=h.store.get("SELECT * FROM tasks WHERE kind='task.request' AND object_number=1");
+  assert.equal(task.kind,'task.request');assert.equal(task.head_sha,null);assert.deepEqual(JSON.parse(h.store.get('SELECT data FROM review_updates WHERE task_id=?',task.id).data).comment,comment);
   const replay=(await send('comment')).value;assert.equal(replay.duplicate,true);assert.equal(replay.tasks_created,0);
   assert.equal((await send('same-comment-new-delivery')).value.tasks_created,0);
   assert.equal(h.store.get('SELECT count(*) n FROM review_updates').n,1);
@@ -147,21 +148,21 @@ test('a comment continues the published Issue review as its next round, with tri
   // The Issue's review has published; the comment continues it as its next round (#770) instead of starting another review.
   assert.equal(queueWebhook(h.store,'101','issue_comment',{repository:{id:101},action:'created',sender:{type:'User'},issue,comment},h.store.get('SELECT source_delivery_id FROM tasks WHERE id=?',h.taskId).source_delivery_id),0);
   const task={id:h.taskId};assert.equal(h.store.get('SELECT count(*) n FROM tasks').n,1);
-  assert.equal(h.store.get("SELECT count(*) n FROM tasks WHERE kind='development.issue'").n,0);
+  assert.equal(h.store.get("SELECT count(*) n FROM tasks t JOIN task_write_grants g ON g.task_id=t.id WHERE t.kind='task.request' AND g.writes LIKE '%pull_request%'").n,0);
   pinLegacyTaskConfiguration(h.store);h.engine.tick();await Promise.all(h.engine.active.values());
   assert.equal(h.store.get('SELECT status FROM tasks WHERE id=?',task.id).status,'waiting_permission');
-  assert.equal(h.store.get("SELECT count(*) n FROM tasks WHERE kind='development.issue'").n,0);assert.equal(h.comments.length,0);
+  assert.equal(h.store.get("SELECT count(*) n FROM tasks t JOIN task_write_grants g ON g.task_id=t.id WHERE t.kind='task.request' AND g.writes LIKE '%pull_request%'").n,0);assert.equal(h.comments.length,0);
   const prompt=JSON.parse(JSON.parse(Buffer.concat(config).toString()).prompt);
   // The whole discussion is a file the agent reads on demand, no longer the latest 50 comments in the prompt.
   assert.deepEqual(prompt.trigger_comment,comment);assert.equal(prompt.comments,undefined);
-  assert.equal(prompt.context_files.find(file=>file.path==='../context/comments.json').content,'All 55 conversation comments, oldest first');
+  assert.ok(prompt.context_files.includes('../context/comments.json'));
   // The first round left no conversation here, so the round is told about the result it published instead.
   assert.equal(prompt.continuation.round,2);assert.equal(prompt.continuation.previous_result.round,1);assert.match(prompt.continuation.instruction,/previous_result/);
   failPublication=false;assert.equal((await h.admin('/api/tasks/'+task.id+'/retry','POST',{})).status,201);
   await Promise.all(h.engine.active.values());
   assert.equal(h.store.get('SELECT status FROM tasks WHERE id=?',task.id).status,'succeeded');assert.equal(h.comments.length,1);
-  const development=h.store.get("SELECT * FROM tasks WHERE kind='development.issue'");
-  assert.equal(development.source_task_id,task.id);assert.equal(development.status,'queued');assert.equal(development.unique_key,'101:development.issue:1:update:'+task.id);
+  const development=h.store.get("SELECT t.* FROM tasks t JOIN task_write_grants g ON g.task_id=t.id WHERE t.kind='task.request' AND g.writes LIKE '%pull_request%'");
+  assert.equal(development.object_number,1);assert.equal(development.status,'queued');assert.match(development.unique_key,/^101:dispatch:/);
 });
 
 test('every published Issue review offers development without a label at the develop ceiling, whatever it concluded (#1026, #1104)',async t=>{
@@ -213,13 +214,15 @@ test('an Issue review reads the claim facts, and its publication hands them to t
 test('an Issue development the Manager started on a label works to its brief and is not held back by the review asking for a person',async t=>{
   const issue={id:1,number:1,state:'open',title:'Fix the bug.',body:'Please fix.',labels:[{name:'bot-develop'}],assignees:[{login:'someone'}]};
   const config=[];
-  const h=await emptyRepositoryFixture(t,{taskKind:'development.issue',
+  const h=await emptyRepositoryFixture(t,{taskKind:'task.request',
     github:(path,send)=>{if(path.endsWith('/issues/1')){send(issue);return true;}},
     execute:request=>{if(request.type==='workspace_agent_config')config.push(Buffer.from(request.base64,'base64'));}});
   h.setBranch('ready');
+  h.store.run("UPDATE policies SET capability_ceiling='develop',development_enabled=1 WHERE repository_id='101'");
   const review={summary:'The Issue reserves the work; a maintainer must decide.',findings:[],requires_code_change:true,issue_requests_code:false,clarification_required:true,implementation_goal:'',request_quote:''};
-  h.store.run('UPDATE tasks SET input=? WHERE id=?',JSON.stringify({review,object_hash:sha(JSON.stringify([issue.title,issue.body])),
+  h.store.run('UPDATE tasks SET input=? WHERE id=?',JSON.stringify({generic:true,target:{type:'issue',number:1},request:'Keep the last line of CRLF files.',review,object_hash:sha(JSON.stringify([issue.title,issue.body])),
     manager:{event_id:'e',reason:'维护者已放行',brief:{goal:'Keep the last line of CRLF files.',criteria:['A regression test']}}}),h.taskId);
+  setGrant(h.store,h.store.get('SELECT * FROM tasks WHERE id=?',h.taskId),['pull_request'],'role:manager','Allow PR');
   await h.run();
   assert.ok(config.length,JSON.stringify(h.store.all('SELECT content FROM task_logs')));
   const prompt=JSON.parse(JSON.parse(Buffer.concat(config).toString()).prompt);
@@ -230,7 +233,7 @@ test('an Issue development the Manager started on a label works to its brief and
 test('a later attempt gets the candidate of an earlier one as references, not the logs of every command it ran',async t=>{
   const issue={id:1,number:1,state:'open',title:'Fix the bug.',body:'Please fix.',labels:[{name:'bot-develop'}]};
   const config=[];
-  const h=await emptyRepositoryFixture(t,{taskKind:'development.issue',
+  const h=await emptyRepositoryFixture(t,{taskKind:'task.request',
     github:(path,send)=>{if(path.endsWith('/issues/1')){send(issue);return true;}},
     execute:request=>{
       if(request.type==='workspace_agent_config')config.push(Buffer.from(request.base64,'base64'));
@@ -238,22 +241,24 @@ test('a later attempt gets the candidate of an earlier one as references, not th
       if(request.type==='workspace_agent_poll')return {ok:true,result:{state:'failed',error:'pi_execution_failed',detail:'fixture stop'}};
     }});
   h.setBranch('ready');
-  h.store.run('UPDATE tasks SET input=? WHERE id=?',JSON.stringify({object_hash:sha(JSON.stringify([issue.title,issue.body])),
+  h.store.run("UPDATE policies SET capability_ceiling='develop',development_enabled=1 WHERE repository_id='101'");
+  h.store.run('UPDATE tasks SET input=? WHERE id=?',JSON.stringify({generic:true,target:{type:'issue',number:1},request:'Fix the bug.',object_hash:sha(JSON.stringify([issue.title,issue.body])),
     manager:{event_id:'e',reason:'维护者已放行',brief:{goal:'Fix the bug.',criteria:['A regression test']}}}),h.taskId);
+  setGrant(h.store,h.store.get('SELECT * FROM tasks WHERE id=?',h.taskId),['pull_request'],'role:manager','Allow PR');
   // An earlier attempt submitted a candidate with the full log of each of its 109 commands as evidence.
   const records=new TaskRecords(h.store);
-  records.contract(h.taskId,{goal:'Fix the bug.',scope:['Fix the bug.'],criteria:['A regression test'],endpoint:'reviewable_pull_request',source:{kind:'development.issue'},completeness:'explicit'});
+  records.contract(h.taskId,{goal:'Fix the bug.',scope:['Fix the bug.'],criteria:['A regression test'],endpoint:'reviewable_pull_request',source:{kind:'task.request'},completeness:'explicit'});
   const evidence=Array.from({length:109},(_,i)=>({source:'task_log:'+i,version:'v'+i,verified:true,result:{type:'tool',name:'run_command',output:'command output '.repeat(300)}}));
   records.submit(h.taskId,[{kind:'report',reference:'report',version:'r1',content:'artifact body '.repeat(300)}],evidence,{summary:'Earlier attempt.'});
   await h.run();
   assert.ok(config.length,JSON.stringify(h.store.all('SELECT content FROM task_logs')));
-  const raw=Buffer.concat(config).toString(),candidate=JSON.parse(JSON.parse(raw).prompt).structured_task.candidate;
+  const raw=Buffer.concat(config).toString(),candidate=JSON.parse(JSON.parse(raw).prompt).current_state.candidate;
   assert.deepEqual(candidate.evidence[108],{source:'task_log:108',version:'v108',verified:true});
   assert.deepEqual(candidate.artifacts,[{kind:'report',reference:'report',version:'r1'}]);assert.deepEqual(candidate.claims,{summary:'Earlier attempt.'});
   assert.ok(!raw.includes('command output')&&!raw.includes('artifact body'),'bodies stay out of the prompt');
   // The bound is about the earlier attempt's bodies (~490 KB if leaked); the built-in rule sections (in the system
-  // prompt and again in project_instructions) and repository tool schemas account for most of the rest (#1026, #1413).
-  assert.ok(raw.length<130000,'the prompt does not grow with the earlier attempt: '+raw.length);
+  // prompt) and the unified Manager's coordination + repository tool schemas account for most of the rest (#1026, #1413).
+  assert.ok(raw.length<150000,'the prompt does not grow with the earlier attempt: '+raw.length);
 });
 
 test('active Issue development blocks another task, and a review someone asked for on the bot PR offers one revision at a time',async t=>{
@@ -265,14 +270,15 @@ test('active Issue development blocks another task, and a review someone asked f
     h.store.run('DELETE FROM tasks WHERE id=?',status);
   }
   const engine=new TaskEngine(h.store,{}, undefined, undefined, acceptanceFixture),result={requires_code_change:true,clarification_required:false,findings:[{actionable:true,within_goal:true,requires_human_decision:false}]};
-  h.store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,input) VALUES('source','101','development.issue','succeeded','source',?)",JSON.stringify({review:{implementation_goal:'Fix the bug'}}));
+  h.store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,input) VALUES('source','101','task.request','succeeded','source',?)",JSON.stringify({target:{type:'issue',number:9},review:{implementation_goal:'Fix the bug'}}));
   engine.owned=()=>({source_task_id:'source',revisions:0});
-  const task={id:'review',repository_id:'101',kind:'review.pr',object_number:7,head_sha:'c'.repeat(40),source_delivery_id:null};
+  const task={id:'review',repository_id:'101',kind:'task.request',object_number:7,head_sha:'c'.repeat(40),source_delivery_id:null};
   // A review a mention asked for offers what it found as a revision (#1104); a second one waits for that revision to end.
-  engine.queueDevelopment({},task,{object:{},comment:{id:501,body:'@bot'}},result,true);
-  assert.equal(h.store.get("SELECT count(*) n FROM tasks WHERE kind='development.pr'").n,1);
-  engine.queueDevelopment({},task,{object:{}},result,true);
-  assert.equal(h.store.get("SELECT count(*) n FROM tasks WHERE kind='development.pr'").n,1);
+  engine.queueDevelopment({},task,{target:{type:'pr',number:7},object:{},comment:{id:501,body:'@bot'}},result,true);
+  const prDevs=()=>h.store.get("SELECT count(*) n FROM tasks t JOIN task_write_grants g ON g.task_id=t.id WHERE t.kind='task.request' AND json_extract(t.input,'$.target.type')='pr' AND g.writes LIKE '%pull_request%'").n;
+  assert.equal(prDevs(),1);
+  engine.queueDevelopment({},task,{target:{type:'pr',number:7},object:{}},result,true);
+  assert.equal(prDevs(),1);
 });
 
 test('a queued PR comment review takes the new head before it starts, and creates no other task',async t=>{
@@ -282,7 +288,8 @@ test('a queued PR comment review takes the new head before it starts, and create
     if(path.endsWith('/pulls/1')){send(current);return true;}
     if(/\/pulls\/1\/(files|reviews|comments)$/.test(path)){send([]);return true;}
   }});
-  h.setBranch('ready');h.store.run("UPDATE tasks SET kind='review.pr',head_sha=?,unique_key='101:review.pr:1:comment:502',input=? WHERE id=?",'c'.repeat(40),JSON.stringify({comment:{id:502,body:'@bot review this PR'}}),h.taskId);
+  h.setBranch('ready');h.store.run("UPDATE tasks SET kind='task.request',head_sha=?,unique_key='101:review.pr:1:comment:502',input=? WHERE id=?",'c'.repeat(40),JSON.stringify({generic:true,target:{type:'pr',number:1,ref:'c'.repeat(40)},request:'Review PR #1',comment:{id:502,body:'@bot review this PR'}}),h.taskId);
+  setGrant(h.store,h.store.get('SELECT * FROM tasks WHERE id=?',h.taskId),['review'],'role:manager','Allow review');
   const task=await h.run();assert.equal(task.status,'succeeded');assert.equal(task.head_sha,current.head.sha);
   assert.equal(JSON.parse(task.result).reviewed_sha,current.head.sha);assert.deepEqual(JSON.parse(task.input).heads,[current.head.sha]);
   assert.equal(h.store.get('SELECT count(*) n FROM tasks').n,1);assert.equal(h.store.get("SELECT count(*) n FROM dispatch_events WHERE type='pull_request.synchronize'").n,0);
@@ -307,11 +314,11 @@ test('review queue is atomic with archive and deduplicates logical events across
   assert.equal((await h.hook(a.path,a.secret,'same-head',{...opened,action:'synchronize'},{'X-GitHub-Event':'pull_request'})).value.tasks_created,0);
   // A new head joins the review that waits (#770); it reviews a head of its own once no review can take it.
   const push=head=>h.hook(a.path,a.secret,'push-'+head[0],{...opened,action:'synchronize',pull_request:{...pull,draft:false,head:{sha:head}}},{'X-GitHub-Event':'pull_request'});
-  assert.equal((await push('b'.repeat(40))).value.tasks_created,0);assert.equal(h.store.get("SELECT count(*) n FROM tasks WHERE kind='review.pr'").n,1);
+  assert.equal((await push('b'.repeat(40))).value.tasks_created,0);assert.equal(h.store.get("SELECT count(*) n FROM tasks WHERE kind='task.request' AND json_extract(input,'$.target.type')='pr'").n,1);
   // Once that review has published, the next push is its next round.
-  h.store.run("UPDATE tasks SET status='succeeded',review_update_cursor=(SELECT max(id) FROM review_updates) WHERE kind='review.pr'");
+  h.store.run("UPDATE tasks SET status='succeeded',review_update_cursor=(SELECT max(id) FROM review_updates) WHERE kind='task.request' AND json_extract(input,'$.target.type')='pr'");
   assert.equal((await push('c'.repeat(40))).value.tasks_created,0);
-  const review=h.store.get("SELECT status,input FROM tasks WHERE kind='review.pr'");
+  const review=h.store.get("SELECT status,input FROM tasks WHERE kind='task.request' AND json_extract(input,'$.target.type')='pr'");
   assert.equal(review.status,'queued');assert.deepEqual(JSON.parse(review.input).merged_updates.map(update=>update.after),['c'.repeat(40)]);
 });
 test('inline positions use real hunk lines and models cannot choose approval events',()=>{
@@ -324,7 +331,7 @@ test('inline positions use real hunk lines and models cannot choose approval eve
 });
 test('recovery preserves terminal tasks and never treats a running container as a finished task',async t=>{
   const h=await harness(t),{admin}=await setup(h),a=await account(admin);await repository(admin,a.id,'101');
-  for(const [id,status,phase]of [['done','pr_opened','done'],['cancelled','cancelled','model'],['running','running','model']])h.store.run('INSERT INTO tasks(id,repository_id,kind,status,summary,phase,next_run_at) VALUES(?,?,?,?,?,?,?)',id,'101','development.issue',status,id,phase,Date.now()+100000);
+  for(const [id,status,phase]of [['done','pr_opened','done'],['cancelled','cancelled','model'],['running','running','model']])h.store.run('INSERT INTO tasks(id,repository_id,kind,status,summary,phase,next_run_at) VALUES(?,?,?,?,?,?,?)',id,'101','task.request',status,id,phase,Date.now()+100000);
   const engine=new TaskEngine(h.store,{call:async()=>({state:'ready',generation:1})}, undefined, undefined, acceptanceFixture);engine.start();await engine.close();
   assert.equal(h.store.get("SELECT status FROM tasks WHERE id='done'").status,'pr_opened');assert.equal(h.store.get("SELECT status FROM tasks WHERE id='cancelled'").status,'cancelled');assert.equal(h.store.get("SELECT status FROM tasks WHERE id='running'").status,'queued');
 });
@@ -401,7 +408,7 @@ test('a person\'s development label reaches the Manager with the facts it judges
   h.store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,unique_key,input,result,object_number,created_at,updated_at) VALUES('rv','101','review.issue','succeeded','r','101:review.issue:5:opened','{}',?,5,?,?)",JSON.stringify(review),now,now);
   const issue=(labels,assignees=[])=>({number:5,title:'Fix add.',body:'Please fix.',state:'open',labels:labels.map(name=>({name})),assignees});
   const labeled=async(delivery,name,type,labels,assignees)=>(await h.hook(a.path,a.secret,delivery,{repository:{id:101},action:'labeled',label:{name},sender:{id:5,login:'maintainer',type},issue:issue(labels,assignees)})).value.tasks_created;
-  const count=()=>h.store.get("SELECT count(*) n FROM tasks WHERE kind='development.issue'").n;
+  const count=()=>h.store.get("SELECT count(*) n FROM tasks t JOIN task_write_grants g ON g.task_id=t.id WHERE t.kind='task.request' AND g.writes LIKE '%pull_request%'").n;
   const events=()=>h.store.all("SELECT * FROM dispatch_events WHERE type='issue.labeled' AND state<>'filtered' ORDER BY created_at,rowid");
   // Another label, or a label added by an app, never reaches the Manager.
   assert.equal(await labeled('l1','bug','User',['bug']),0);
@@ -433,12 +440,13 @@ test('a person\'s development label reaches the Manager with the facts it judges
   await admin('/api/repositories/101/policy','PATCH',{development_enabled:true});assert.equal(count(),0);assert.equal(events().length,2);
   // A person's label after the review starts development, keyed by that labeling; another one meanwhile is refused.
   assert.equal(await labeled('l6','BOT-develop','User',['bot-develop']),1);assert.equal(await labeled('l7','bot-develop','User',['bot-develop']),0);
-  assert.equal(h.store.get("SELECT count(*) n FROM task_logs l JOIN tasks t ON t.id=l.task_id WHERE t.kind='development.issue' AND json_extract(l.content,'$.type')='queued'").n,1);
-  const created=h.store.get("SELECT input,unique_key FROM tasks WHERE kind='development.issue'"),input=JSON.parse(created.input);
-  assert.equal(created.unique_key,'101:development.issue:5:update:'+events().find(e=>JSON.parse(e.result||'{}').created?.length).delivery_id);
+  const devId=h.store.get("SELECT t.id FROM tasks t JOIN task_write_grants g ON g.task_id=t.id WHERE t.kind='task.request' AND g.writes LIKE '%pull_request%'").id;
+  assert.equal(h.store.get("SELECT count(*) n FROM task_logs WHERE task_id=? AND json_extract(content,'$.type')='queued'",devId).n,1);
+  const created=h.store.get('SELECT input,unique_key FROM tasks WHERE id=?',devId),input=JSON.parse(created.input);
+  assert.match(created.unique_key,/^101:dispatch:/);
   assert.equal(input.object_hash,sha(JSON.stringify(['Fix add.','Please fix.'])));
   // The development keeps its basis: the person's label (#815).
-  assert.deepEqual(JSON.parse(h.store.get("SELECT detail FROM task_development_basis WHERE task_id=(SELECT id FROM tasks WHERE kind='development.issue')").detail),{kind:'label',label:'bot-develop',labeled_by:'maintainer'});
+  assert.deepEqual(JSON.parse(h.store.get('SELECT detail FROM task_development_basis WHERE task_id=?',devId).detail),{kind:'label',label:'bot-develop',labeled_by:'maintainer'});
   // A label already on the Issue when the review is published is a go-ahead only if a user account added it last.
   const engine=new TaskEngine(h.store,{}, undefined, undefined, acceptanceFixture),task=h.store.get("SELECT * FROM tasks WHERE id='rv'"),user={event:'labeled',label:{name:'bot-develop'},actor:{type:'User',login:'maintainer'}};
   const github=(object,events)=>({object:async()=>object,pages:async()=>events,path:p=>p});
@@ -448,10 +456,11 @@ test('a person\'s development label reaches the Manager with the facts it judges
   assert.deepEqual((await engine.developmentApproved(github(issue(['bot-develop'],[{login:'x'}]),[user]),task)).assignees,['x']);
   assert.equal(await engine.developmentApproved(github(issue([]),[user]),task),null);
   // The second labeling joined the running development as an update (#815: a labeling can resume a stopped one).
-  assert.equal(h.store.get("SELECT count(*) n FROM review_updates WHERE task_id=(SELECT id FROM tasks WHERE kind='development.issue')").n,1);
-  h.store.run("DELETE FROM task_logs WHERE task_id IN (SELECT id FROM tasks WHERE kind='development.issue')");
-  h.store.run("DELETE FROM review_updates WHERE task_id IN (SELECT id FROM tasks WHERE kind='development.issue')");
-  h.store.run("DELETE FROM tasks WHERE kind='development.issue'");
+  assert.equal(h.store.get('SELECT count(*) n FROM review_updates WHERE task_id=?',devId).n,1);
+  h.store.run('DELETE FROM task_logs WHERE task_id=?',devId);
+  h.store.run('DELETE FROM review_updates WHERE task_id=?',devId);
+  h.store.run('DELETE FROM task_write_grants WHERE task_id=?',devId);
+  h.store.run('DELETE FROM tasks WHERE id=?',devId);
   engine.queueDevelopment({},task,{object:issue(['bot-develop']),object_hash:'h'},review,null);assert.equal(count(),0);
   engine.queueDevelopment({},task,{object:issue(['bot-develop']),object_hash:'h'},review,goAhead);assert.equal(count(),1);
   // Only the label is rechecked until publication.

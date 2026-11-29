@@ -11,7 +11,7 @@ import {emptyRepositoryFixture} from '../../../fixtures/empty-repository-helpers
 async function withBusyComputer(h,check){
   const run=h.engine.run.bind(h.engine);let release;
   const held=new Promise(resolve=>{release=resolve;});
-  h.store.run("INSERT INTO tasks(id,repository_id,kind,status,summary) VALUES('other-task','101','review.issue','queued','other task')");
+  h.store.run("INSERT INTO tasks(id,repository_id,kind,status,summary) VALUES('other-task','101','task.request','queued','other task')");
   h.engine.run=async(id,token)=>{
     if(id!=='other-task')return run(id,token);
     await held;h.store.run("UPDATE tasks SET status='succeeded' WHERE id=?",id);

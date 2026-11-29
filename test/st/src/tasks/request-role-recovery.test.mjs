@@ -117,8 +117,8 @@ test('#1261 single-role reviewer records role_candidate and recovers after QA re
   await h.tick();
   const afterFirst = h.store.get('SELECT status,phase,error_code,input FROM tasks WHERE id=?', id);
   assert.notEqual(afterFirst.status, 'waiting_configuration', JSON.stringify(h.store.all('SELECT content FROM task_logs WHERE task_id=?', id)));
-  const candidates = h.store.all("SELECT data FROM task_history WHERE task_id=? AND type='role_candidate' ORDER BY id", id).map(row => JSON.parse(row.data));
-  assert.ok(candidates.some(candidate => candidate.role === 'reviewer' && /^[a-f0-9]{40}$/.test(String(candidate.sha)) && /^[a-f0-9]{40}$/.test(String(candidate.version))), 'the single-role reviewer run must record its source candidate with a 40-hex sha and version');
+  const directDeliveries = h.store.all("SELECT data FROM task_history WHERE task_id=? AND type='manager_direct_delivery' ORDER BY id", id).map(row => JSON.parse(row.data));
+  assert.equal(directDeliveries.length, 1, 'Manager team direct review must record manager_direct_delivery before QA');
   assert.equal(reviewerRuns, 1);
   assert.equal(qaRuns, 1);
 

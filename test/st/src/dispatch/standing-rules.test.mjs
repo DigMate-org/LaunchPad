@@ -62,7 +62,7 @@ test('with the built-in rules routine Issue and PR events are dispatched without
   assert.deepEqual([event.decision, event.model, JSON.parse(event.rule)], ['create', null, { id: 'issue-opened', revision: 0 }]);
   assert.equal(f.requests.length, 0, 'no model call');
   const review = f.h.store.get("SELECT * FROM tasks WHERE kind='task.request'"); assert.ok(review);
-  assert.equal(JSON.parse(review.input).executor_role, 'reviewer');
+  assert.equal(JSON.parse(review.input).executor_role, undefined);
   // An update joins the review while it still works on the Issue.
   const comment = (id, body) => queueWebhook(f.h.store, '101', 'issue_comment', { action: 'created', issue, sender: { ...alice, login: 'maria', id: 9 }, comment: { id, body, author_association: 'MEMBER' } }, 'comment-' + id);
   comment(31, 'The file was saved on Windows.'); await f.run();

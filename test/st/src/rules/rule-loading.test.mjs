@@ -1,6 +1,6 @@
 import { acceptanceFixture } from '../../../fixtures/acceptance-fixture.mjs';
 import test from 'node:test';import assert from 'node:assert/strict';import{createServer}from'node:http';import{once}from'node:events';import{createHash}from'node:crypto';import{rmSync}from'node:fs';
-import{harness,setup,account,repository,pinLegacyTaskConfiguration}from'../../../fixtures/helpers.mjs';import{TaskEngine}from'../../../../dist/agent/engine.js';import{blobSha}from'../../../../dist/agent/common.js';
+import{harness,setup,account,repository,pinLegacyTaskConfiguration}from'../../../fixtures/helpers.mjs';import{TaskEngine}from'../../../../dist/agent/engine.js';import{piRuntime}from'../../../../dist/agent/pi.js';import{blobSha}from'../../../../dist/agent/common.js';import{setGrant}from'../../../../dist/tasks/grants.js';
 import{RuleService,resolveRules,developmentLabel,developingLabel,ownLabels,skillIndex,behaviorPath,projectLabels}from'../../../../dist/rules/service.js';import{explainFailure}from'../../../../dist/agent/failures.js';
 import{managerPrompt,saveManager}from'../../../../dist/dispatch/settings.js';
 
@@ -34,20 +34,26 @@ async function repositoryFixture(t,{stopModel=false}={}){
       if(req.method==='POST'){const value={id:comments.length+1,body:body.body,user:{id:999},html_url:'https://github.invalid/comment/1'};comments.push(value);return send(value,201);}
       return send(comments);
     }
-    if(rest==='/issues/1/labels'){labels.push(...body.labels);return send(body.labels.map(name=>({name})));}
-    if(rest==='/labels'||rest==='/issues/1/events')return send([]);
+    if(rest==='/issues/1/labels'){if(req.method==='POST'){labels.push(...body.labels);return send(body.labels.map(name=>({name})));}return send([]);}
+    if(rest.startsWith('/issues/1/labels/')&&req.method==='DELETE')return send({},404);
+    if(rest==='/labels'){if(req.method==='POST')return send(body,201);return send([]);}
+    if(rest==='/issues/1/events')return send([]);
     return send({message:'Not Found'},404);
   });server.listen(0,'127.0.0.1');await once(server,'listening');
   const githubUrl='http://127.0.0.1:'+server.address().port;
   const manager={call:async(method,path,body)=>{
     if(!path.endsWith('/execute'))return{repository_id:'101',state:'ready',generation:1,desired:'ready',revision:1};
     const type=body.request.type;
+    if(type==='workspace_agent_runtime')return{ok:true,result:{...piRuntime}};
     if(type==='workspace_snapshot')return{ok:true,result:{tree_sha:body.request.tree_sha}};
+    if(type==='workspace_finalize')return{ok:true,result:{tree_sha:'0'.repeat(40),local_sha:heads.main||'1'.repeat(40),files:[]}};
+    if(type==='workspace_agent_start')return{ok:true,result:{started:true}};
+    if(type==='workspace_agent_gateway')return{ok:true,result:{written:true}};
     // The agent configuration arrives in chunks; the last one completes it. Task context files are kept by path.
     if(type==='workspace_agent_config'){chunks.push(Buffer.from(body.request.base64,'base64'));if(body.request.final){fixture.config=JSON.parse(Buffer.concat(chunks).toString());chunks.length=0;}}
-    if(type==='workspace_context'){fixture.context[body.request.path]=(body.request.offset?fixture.context[body.request.path]:'')+Buffer.from(body.request.base64,'base64').toString();}
+    if(type==='workspace_context'){fixture.context[body.request.path]=(body.request.offset?fixture.context[body.request.path]:'')+Buffer.from(body.request.base64,'base64').toString();return{ok:true,result:{written:true}};}
     if(type==='workspace_agent_config'&&stopModel)return{ok:false,error:'fixture_stop'};
-    if(type==='workspace_agent_poll')return{ok:true,result:{state:'completed',result:{summary:'Reviewed.',findings:[],requires_code_change:false,issue_requests_code:false,clarification_required:false,implementation_goal:'',request_quote:''}}};
+    if(type==='workspace_agent_poll')return{ok:true,result:{state:'completed',result:{submitted:true,submission_name:'post_review',submission:{summary:'Reviewed.',findings:[],recommendation:'comment'}}}};
     return{ok:true,result:{}};
   }};
   const h=await harness(undefined,manager,store=>({engine:engine=new TaskEngine(store,manager,githubUrl, undefined, acceptanceFixture)})),{admin}=await setup(h),a=await account(admin);await repository(admin,a.id,'101');
@@ -141,7 +147,7 @@ test('a bad skill stops the task before publishing with its own code; bad .bot/ 
   const f=await repositoryFixture(t);
   f.heads.main=f.commit({'src/app.js':'export {};\n','.agents/skills/a/SKILL.md':'skill\0'});
   await f.hook(f.account.path,f.account.secret,'opened',{repository:{id:101},action:'opened',issue:f.issue});
-  const taskId=f.store.get("SELECT id FROM tasks WHERE kind='review.issue'").id;
+  const taskId=f.store.get("SELECT id FROM tasks WHERE kind='task.request'").id;
   const bad={
     invalid_rule_content:{'.agents/skills/a/SKILL.md':'skill\0'},
     invalid_skill_file:{'.agents/skills/a/SKILL.md':{data:'../../etc/passwd',mode:'120000'}}};
@@ -171,14 +177,15 @@ test('an Issue development that continues the bot PR checks out its head and rea
   f.heads.release=f.commit({'src/app.js':'export {};\n','.agents/skills/ci/SKILL.md':'Release skill'});
   const head=f.commit({'src/app.js':'export const fixed = true;\n','.agents/skills/ci/SKILL.md':'Skill written by the PR'});
   f.pr={id:55,number:7,state:'open',draft:false,user:{id:999},head:{sha:head,ref:'bot/issue-1-original',repo:{id:101}},base:{ref:'release'}};
-  f.store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,input,object_number,phase) VALUES('original','101','development.issue','pr_opened','original','{}',1,'done')");
+  f.store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,input,object_number,phase) VALUES('original','101','task.request','pr_opened','original',?,1,'done')",JSON.stringify({target:{type:'issue',number:1}}));
   f.store.run("INSERT INTO bot_pull_requests VALUES('101',7,'55','999','101','bot/issue-1-original',?,'original',0)",head);
-  f.store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,input,object_number,created_at) VALUES('next','101','development.issue','queued','next',?,1,'2026-10-27T00:00:00Z')",JSON.stringify({review:{implementation_goal:'Fix the parser',requires_code_change:true}}));
+  f.store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,input,object_number,created_at) VALUES('next','101','task.request','queued','next',?,1,'2026-10-27T00:00:00Z')",JSON.stringify({target:{type:'issue',number:1},request:'Fix the parser',review:{implementation_goal:'Fix the parser',requires_code_change:true}}));
+  setGrant(f.store,f.store.get("SELECT * FROM tasks WHERE id='next'"),['pull_request'],'user:operator','Allow PR delivery');
   await f.run('next');
   const input=JSON.parse(f.store.get("SELECT input FROM tasks WHERE id='next'").input);
   assert.equal(input.snapshot_sha,head);assert.equal(f.logs('next').find(log=>log.type==='prepared').sha,head);
   assert.equal(f.store.get("SELECT sha FROM repository_rule_sources WHERE repository_id='101'").sha,f.heads.release);
-  assert.equal(input.context.effective_rules.files.find(row=>row.path==='.agents/skills/ci/SKILL.md').effective,'Release skill');
+  assert.equal(f.context['skills/ci/SKILL.md'],'Release skill');
 
   // External PR review and rules/refresh also follow policies.base_branch when configured (#1171).
   await f.admin('/api/repositories/101/policy','PATCH',{base_branch:'release'});
@@ -186,28 +193,33 @@ test('an Issue development that continues the bot PR checks out its head and rea
   assert.equal(refreshed.status,201);
   assert.equal(refreshed.value.rules.sha,f.heads.release);
   f.pr={id:56,number:7,state:'open',draft:false,user:{id:1234},head:{sha:head,ref:'ext/pr-7',repo:{id:999}},base:{ref:'release',sha:f.heads.release}};
-  f.store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,input,object_number,head_sha,created_at) VALUES('ext-pr','101','review.pr','queued','ext','{}',7,?,'2026-10-27T00:00:00Z')",head);
+  f.context={};
+  f.store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,input,object_number,head_sha,created_at) VALUES('ext-pr','101','task.request','queued','ext',?,7,?,'2026-10-27T00:00:00Z')",JSON.stringify({target:{type:'pr',number:7,ref:head},request:'Review PR #7'}),head);
+  setGrant(f.store,f.store.get("SELECT * FROM tasks WHERE id='ext-pr'"),['review'],'user:operator','Allow review');
   await f.run('ext-pr');
-  const prInput=JSON.parse(f.store.get("SELECT input FROM tasks WHERE id='ext-pr'").input);
-  assert.equal(prInput.context.effective_rules.files.find(row=>row.path==='.agents/skills/ci/SKILL.md').effective,'Release skill');
+  assert.equal(f.context['skills/ci/SKILL.md'],'Release skill');
 
   // If the configured base_branch is missing, event PR review falls back only to defaultBranch (`main`), NEVER to the untrusted PR head;
   // and if defaultBranch is also unreadable, it stops at `waiting_configuration` (`repository_has_no_commit`) instead of loading PR head skills.
   await f.admin('/api/repositories/101/policy','PATCH',{base_branch:'missing-base'});
-  f.store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,input,object_number,head_sha,created_at) VALUES('ext-pr-fallback','101','review.pr','queued','ext-fb','{}',7,?,'2026-10-27T00:00:00Z')",head);
+  f.context={};
+  f.store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,input,object_number,head_sha,created_at) VALUES('ext-pr-fallback','101','task.request','queued','ext-fb',?,7,?,'2026-10-27T00:00:00Z')",JSON.stringify({target:{type:'pr',number:7,ref:head},request:'Review PR #7'}),head);
+  setGrant(f.store,f.store.get("SELECT * FROM tasks WHERE id='ext-pr-fallback'"),['review'],'user:operator','Allow review');
   await f.run('ext-pr-fallback');
-  const fbInput=JSON.parse(f.store.get("SELECT input FROM tasks WHERE id='ext-pr-fallback'").input);
-  assert.equal(fbInput.context.effective_rules.files.find(row=>row.path==='.agents/skills/ci/SKILL.md').effective,'Main skill');
+  assert.equal(f.context['skills/ci/SKILL.md'],'Main skill');
 
-  // Non-event Issue review (`review.issue`) also falls back to `defaultBranch` (`main`) when `base_branch` is missing.
-  f.store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,input,object_number,created_at) VALUES('issue-fallback','101','review.issue','queued','issue-fb','{}',1,'2026-10-27T00:00:00Z')");
+  // Non-event Issue review also falls back to `defaultBranch` (`main`) when `base_branch` is missing.
+  f.context={};
+  f.store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,input,object_number,created_at) VALUES('issue-fallback','101','task.request','queued','issue-fb',?,1,'2026-10-27T00:00:00Z')",JSON.stringify({target:{type:'issue',number:1},request:'Review Issue #1'}));
+  setGrant(f.store,f.store.get("SELECT * FROM tasks WHERE id='issue-fallback'"),['review'],'user:operator','Allow review');
   await f.run('issue-fallback');
   const issueFbInput=JSON.parse(f.store.get("SELECT input FROM tasks WHERE id='issue-fallback'").input);
   assert.equal(issueFbInput.checkout_trusted,true);
-  assert.equal(issueFbInput.context.effective_rules.files.find(row=>row.path==='.agents/skills/ci/SKILL.md').effective,'Main skill');
+  assert.equal(f.context['skills/ci/SKILL.md'],'Main skill');
 
   delete f.heads.main;
-  f.store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,input,object_number,head_sha,created_at) VALUES('ext-pr-no-trusted','101','review.pr','queued','ext-none','{}',7,?,'2026-10-27T00:00:00Z')",head);
+  f.store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,input,object_number,head_sha,created_at) VALUES('ext-pr-no-trusted','101','task.request','queued','ext-none',?,7,?,'2026-10-27T00:00:00Z')",JSON.stringify({target:{type:'pr',number:7,ref:head},request:'Review PR #7'}),head);
+  setGrant(f.store,f.store.get("SELECT * FROM tasks WHERE id='ext-pr-no-trusted'"),['review'],'user:operator','Allow review');
   const blockedPr=await f.run('ext-pr-no-trusted');
   assert.deepEqual([blockedPr.status,blockedPr.phase,blockedPr.error_code],['waiting_configuration','prepare','repository_has_no_commit']);
 });
@@ -219,7 +231,7 @@ test('a project waiting for its .bot/ import imports at its first task, which al
   f.store.run("INSERT INTO rule_imports VALUES('101',NULL,NULL,1,'{}',NULL) ON CONFLICT(repository_id) DO UPDATE SET sha=NULL,pending=1");
   f.heads.main=f.commit({'src/app.js':'export {};\n','.bot/guide.md':'Imported guide.\n','.bot/rules/labels.md':'review_label: team-reviewed\n\n# Our labels\n'});
   await f.hook(f.account.path,f.account.secret,'opened',{repository:{id:101},action:'opened',issue:f.issue});
-  const taskId=f.store.get("SELECT id FROM tasks WHERE kind='review.issue'").id,task=await f.run(taskId);
+  const taskId=f.store.get("SELECT id FROM tasks WHERE kind='task.request'").id,task=await f.run(taskId);
   assert.equal(task.status,'succeeded',task.error_code);
   assert.ok(f.config.system.includes('## Behavior guide (Manager section `guide`, console)\nImported guide.'));
   assert.ok(f.config.system.includes('## Labeling (Manager section `labels`, console)\nreview_label: team-reviewed\n\n# Our labels'));
@@ -242,7 +254,7 @@ test('long rule sections and skills are sent whole',async t=>{
   writeSection(f.store,'101','guide','g'.repeat(40000));
   f.heads.main=f.commit({'src/app.js':'export {};\n',...Object.fromEntries([skill('a',37204),skill('b',70000),skill('c',200000)])});
   await f.hook(f.account.path,f.account.secret,'opened',{repository:{id:101},action:'opened',issue:f.issue});
-  const taskId=f.store.get("SELECT id FROM tasks WHERE kind='review.issue'").id,task=await f.run(taskId);
+  const taskId=f.store.get("SELECT id FROM tasks WHERE kind='task.request'").id,task=await f.run(taskId);
   assert.equal(task.status,'succeeded',task.error_code);
   assert.ok(f.config.system.includes('## Behavior guide (Manager section `guide`, console)\n'+'g'.repeat(40000)));
   for(const [name,bytes] of [['a',37204],['b',70000],['c',200000]])assert.equal(Buffer.byteLength(f.context[`skills/${name}/SKILL.md`]),bytes,name);
@@ -255,7 +267,7 @@ test('the agent gets the rules and an index of the skills; the skills, the Issue
   writeSection(f.store,'101','guide','Be brief.');
   f.heads.main=f.commit({'src/app.js':'export {};\n','.bot/guide.md':'Repository guide, no longer read.\n','.agents/skills/ci/SKILL.md':ci,'.agents/skills/deploy/SKILL.md':'# Deploy the stack\nSteps.\n'});
   await f.hook(f.account.path,f.account.secret,'opened',{repository:{id:101},action:'opened',issue:f.issue});
-  const taskId=f.store.get("SELECT id FROM tasks WHERE kind='review.issue'").id,task=await f.run(taskId);
+  const taskId=f.store.get("SELECT id FROM tasks WHERE kind='task.request'").id,task=await f.run(taskId);
   assert.equal(task.status,'succeeded',task.error_code);
   // The behavior guide is in the system prompt; a skill only by name, with what it is for and where to read it.
   assert.ok(f.config.system.includes('## Behavior guide (Manager section `guide`, console)\nBe brief.'));assert.ok(!f.config.system.includes('Run the checks.'));
@@ -264,8 +276,9 @@ test('the agent gets the rules and an index of the skills; the skills, the Issue
   assert.ok(f.config.system.includes('## Labeling (Manager section `labels`, builtin)\nreview_label: bot-reviewed\n\n# Labeling'));
   const prompt=JSON.parse(f.config.prompt);
   assert.deepEqual(prompt.skills,[{name:'ci',description:'Read, diagnose and change the CI pipeline.',path:'../context/skills/ci/SKILL.md'},{name:'deploy',description:'Deploy the stack',path:'../context/skills/deploy/SKILL.md'}]);
-  assert.deepEqual(prompt.context_files.map(file=>file.path),['../context/object.json','../context/comments.json']);
-  assert.deepEqual([prompt.object.title,prompt.object.body_excerpt,prompt.comments,prompt.files,prompt.materials,prompt.pull_request],['Fix the parser','Please fix the parser.',undefined,undefined,undefined,undefined]);
+  assert.ok(prompt.context_files.includes('../context/object.json'));
+  assert.ok(prompt.context_files.includes('../context/comments.json'));
+  assert.deepEqual([prompt.target.title,prompt.comments,prompt.files,prompt.materials,prompt.pull_request],['Fix the parser',undefined,undefined,undefined,undefined]);
   // The files hold everything, the skills in full.
   assert.equal(f.context['skills/ci/SKILL.md'],ci);assert.equal(JSON.parse(f.context['object.json']).body,'Please fix the parser.');assert.deepEqual(JSON.parse(f.context['comments.json']),[]);
 });
@@ -294,7 +307,7 @@ test('#1171 whole .agents/skills/<name>/ companion files are loaded and staged, 
     'src/skills/SKILL.md':'# Internal module\n',
   });
   await f.hook(f.account.path,f.account.secret,'opened',{repository:{id:101},action:'opened',issue:f.issue});
-  const taskId=f.store.get("SELECT id FROM tasks WHERE kind='review.issue'").id,task=await f.run(taskId);
+  const taskId=f.store.get("SELECT id FROM tasks WHERE kind='task.request'").id,task=await f.run(taskId);
   assert.equal(task.status,'succeeded',task.error_code);
   assert.equal(f.context['skills/release/SKILL.md'].includes('Ship verified releases.'),true);
   assert.equal(f.context['skills/release/config.json'],'{"channel":"stable"}\n');
@@ -339,7 +352,7 @@ test('#532: a repository with 33 SKILL.md files runs its task instead of waiting
   const f=await repositoryFixture(t);
   f.heads.main=f.commit({'src/app.js':'export {};\n',...files});
   await f.hook(f.account.path,f.account.secret,'opened',{repository:{id:101},action:'opened',issue:f.issue});
-  const taskId=f.store.get("SELECT id FROM tasks WHERE kind='review.issue'").id,task=await f.run(taskId);
+  const taskId=f.store.get("SELECT id FROM tasks WHERE kind='task.request'").id,task=await f.run(taskId);
   assert.equal(task.status,'succeeded',task.error_code);
   assert.match(f.context['skills/s0/SKILL.md'],/Body 0\./);
   assert.match(f.context['skills/s32/SKILL.md'],/Body 32\./);

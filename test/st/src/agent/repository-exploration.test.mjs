@@ -1,5 +1,4 @@
 import { ResultSession, resultScope, projectResultOwner } from '../../../../dist/agent/tool-results.js';
-import { pinLegacyTaskConfiguration } from '../../../fixtures/helpers.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdirSync, writeFileSync, readFileSync } from 'node:fs';
@@ -9,13 +8,39 @@ import { RepositoryExplorer, repositoryTools } from '../../../../dist/agent/expl
 import { ReadTokens } from '../../../../dist/agent/read-token.js';
 import { ServiceRepositories } from '../../../../dist/service-roles/resources.js';
 import { Redactor } from '../../../../dist/agent/common.js';
-import { agentLoop } from '../../../../dist/agent/loop.js';
-const legacyAgentLoop = (store, task, ...args) => { pinLegacyTaskConfiguration(store, task.id); return agentLoop(store, task, ...args); };
+import { runAgent } from '../../../../dist/agent/runtime.js';
+import { piAdapter } from '../../../../dist/agent/pi.js';
 import { Workspace } from '../../../../dist/agent/workspace.js';
 import { workspaceProfile } from '../../../../dist/agent/profiles.js';
 import { deliverMailboxToolReply } from '../../../../dist/roles/task-tools.js';
 import { RUNNER_TRANSFER_CHUNK_BYTES } from '../../../../runner/command-policy.mjs';
 import { agentOperation } from '../../../../runner/agent.mjs';
+
+async function runPiExplorer(store, task, workspace, redactor, guard, tokens) {
+  const explorer = new RepositoryExplorer(tokens, redactor, guard);
+  const profile = workspaceProfile('review.issue', {});
+  try {
+    return await runAgent({
+      store, task, redactor, guard, system: profile.system, prompt: '{}', tools: profile.tools,
+      adapter: piAdapter({
+        store, taskId: task.id, task, guard, workspace, redactor,
+        config: { system: profile.system, prompt: '{}', tools: profile.tools, capabilities: profile.capabilities, finish_tools: profile.finishTools },
+        offered: name => profile.tools.some(t => t.function.name === name),
+        repository: async (name, args) => {
+          await explorer.execute('github_read_token', {});
+          return explorer.execute(name, args);
+        },
+        token: async () => {
+          const issued = await tokens.issueRepository();
+          return { token: issued.token, expires_at: issued.expiresAt, permissions: issued.permissions, repository: issued.fullName };
+        },
+        complete: state => state.result,
+      }),
+    });
+  } finally {
+    await tokens.revoke();
+  }
+}
 
 async function explorerFixture(t) {
   const f = await releaseFixture(t), redactor = new Redactor(), repo = f.h.store.get("SELECT * FROM repositories WHERE id='101'");
@@ -156,13 +181,13 @@ test('review and development Pi adapters execute the same repository tools throu
     if (input.type === 'workspace_agent_tool') { reply.push(Buffer.from(input.base64, 'base64')); if (input.final) { replies.push(JSON.parse(Buffer.concat(reply))); reply = []; index++; } }
     return { written: true };
   } };
-  const result = await legacyAgentLoop(f.h.store, task, workspace, f.redactor, async () => {}, {}, f.tokens);
+  const result = await runPiExplorer(f.h.store, task, workspace, f.redactor, async () => {}, f.tokens);
   assert.match(result.summary, /related/); assert.match(replies[0].content, /compiler/); assert.match(replies[1][0].body, /Related/); assert.equal(replies[2][0].filename, 'src/build.ts');
   assert.ok(!JSON.stringify(replies).includes('fixture-installation-'));
   assert.ok(f.state.requests.some(r => r.method === 'DELETE' && r.path === '/installation/token'));
   // The runner can survive a control-plane restart and go straight to a read with its cached grant.
   const issued = f.state.tokens.length; index = 0; replies.length = 0;
-  await legacyAgentLoop(f.h.store, task, workspace, f.redactor, async () => {}, {}, f.tokens);
+  await runPiExplorer(f.h.store, task, workspace, f.redactor, async () => {}, f.tokens);
   assert.match(replies[0].content, /compiler/); assert.equal(f.state.tokens.length, issued + 1);
 });
 
@@ -207,7 +232,7 @@ test('real Workspace delivery ignores only abandoned repository replies, includi
         : { state: 'running', tool_requests: [{ id: 'a'.repeat(48), kind: 'repository', name: 'github_read', arguments: { path: '/issues/42/comments' } }] } };
     } };
     const workspace = new Workspace(f.h.store, manager, task, f.redactor, async () => {}, () => {});
-    const running = legacyAgentLoop(f.h.store, task, workspace, f.redactor, async () => {}, {}, f.tokens);
+    const running = runPiExplorer(f.h.store, task, workspace, f.redactor, async () => {}, f.tokens);
     if (continues) assert.match((await running).summary, /Continued/);
     else await assert.rejects(running, { code: 'execution_interrupted' });
     assert.equal(deliveries.length, 1, 'stop sending chunks after the first rejected delivery');

@@ -106,7 +106,7 @@ const taskOriginKinds = { event: 'GitHub 事件', operator: '有人手动创建'
 function taskOriginCaption(origin) {
   const source = origin.conversation_id ? '连续会话' : Object.hasOwn(taskOriginKinds, origin.source_kind) ? taskOriginKinds[origin.source_kind] : '其他来源';
   const from = origin.source_role_name || origin.source_role || '', to = origin.executor_role_name || origin.executor_role || '';
-  const handoff = !to ? '按原执行流程处理' : from && origin.source_role === origin.executor_role ? `${to}自己执行` : `${from}交给${to}`;
+  const handoff = !to ? '由 Manager 团队处理' : from && origin.source_role === origin.executor_role ? `${to}自己执行` : `${from}交给${to}`;
   return '来源：' + source + ' · ' + handoff;
 }
 // Personal pages: the ones 个人设置 lists. For a project administrator that includes 存储, their one settings page (#1369).

@@ -47,7 +47,8 @@ async function build952Fixture() {
 
   // 1. Active multi-role task `t-952`: Manager -> Dev(v1) -> [Reviewer(1 finding) + Tester(pass)] -> Dev(v2 running)
   h.store.run(
-    "INSERT INTO tasks(id,repository_id,kind,status,priority,summary,object_number,phase,result,created_at,updated_at) VALUES('t-952','101','development.issue','running','P1','重构项目角色视图与任务流转详情页',952,'model',?,'2026-11-16T08:00:00Z','2026-11-16T08:12:00Z')",
+    "INSERT INTO tasks(id,repository_id,kind,status,priority,summary,object_number,phase,input,result,created_at,updated_at) VALUES('t-952','101','task.request','running','P1','重构项目角色视图与任务流转详情页',952,'model',?,?,'2026-11-16T08:00:00Z','2026-11-16T08:12:00Z')",
+    JSON.stringify({ target: { type: 'issue', number: 952 }, intent: 'development' }),
     JSON.stringify({ pr_number: 958, branch: 'feat/task-view-952', sha }),
   );
   records.contract('t-952', {
@@ -89,11 +90,11 @@ async function build952Fixture() {
   });
 
   // 2. #283 `role_capacity` waiting task for Dev
-  h.store.run("INSERT INTO tasks(id,repository_id,kind,status,error_code,priority,summary,object_number,phase,created_at,updated_at) VALUES('t-cap','101','development.issue','retry_wait','role_capacity','P1','收敛模型探活超时提示',944,'model','2026-11-16T08:05:00Z','2026-11-16T08:09:00Z')");
+  h.store.run("INSERT INTO tasks(id,repository_id,kind,status,error_code,priority,summary,object_number,phase,input,created_at,updated_at) VALUES('t-cap','101','task.request','retry_wait','role_capacity','P1','收敛模型探活超时提示',944,'model',?,'2026-11-16T08:05:00Z','2026-11-16T08:09:00Z')", JSON.stringify({ target: { type: 'issue', number: 944 }, intent: 'development' }));
   h.store.run("INSERT INTO task_history(task_id,type,data,created_at) VALUES('t-cap','role_run_admission',?,'2026-11-16T08:09:00Z')", JSON.stringify({ role: 'dev', kind: 'writer' }));
 
   // 3. Default Manager queued task
-  h.store.run("INSERT INTO tasks(id,repository_id,kind,status,priority,summary,object_number,phase,created_at,updated_at) VALUES('t-queue','101','development.issue','queued','P2','补充飞书绑定向导说明',940,'queued','2026-11-16T08:10:00Z','2026-11-16T08:10:00Z')");
+  h.store.run("INSERT INTO tasks(id,repository_id,kind,status,priority,summary,object_number,phase,input,created_at,updated_at) VALUES('t-queue','101','task.request','queued','P2','补充飞书绑定向导说明',940,'queued',?,'2026-11-16T08:10:00Z','2026-11-16T08:10:00Z')", JSON.stringify({ target: { type: 'issue', number: 940 }, intent: 'development' }));
 
   // 4. Completed task with merged PR
   h.store.run("INSERT INTO tasks(id,repository_id,kind,status,priority,summary,object_number,phase,result,created_at,updated_at) VALUES('t-merged','101','development.issue','completed','P2','修复暗色徽标对比度',912,'done',?,'2026-11-15T08:00:00Z','2026-11-15T09:00:00Z')", JSON.stringify({ pr_number: 915, merged: true }));

@@ -1,7 +1,7 @@
 // The Manager role page: its prompt, standing rules, model, decisions and the repository's skills. Project listeners live in triggers.js.
 
 const managerErrors = {
-  invalid_standing_rules: '常设规则格式不对：每条要有唯一的 id、已知的 event 和 action，新建类规则需要 role（或兼容的 work），还要写 reason。', standing_rule_development: '常设规则不能启动开发：开发要 Manager 针对具体 Issue 写明依据。',
+  invalid_standing_rules: '常设规则格式不对：每条要有唯一的 id、已知的 event 和 action，还要写 reason（新建类规则可按需填写 writes 与可选的 role 提示）。', standing_rule_development: '常设规则不能启动开发：开发要 Manager 针对具体 Issue 写明依据。',
   invalid_dispatch_filter: '分派筛选无效，请检查时间范围、状态或事件类型。', invalid_dispatch_cursor: '当前分页位置已失效，请重新读取分派。', dispatch_event_not_found: '未找到本项目中的这条分派记录。',
   manager_revision_conflict: 'Manager 配置已被别人修改，请刷新页面后再保存。', invalid_event_filters: '事件开关或标签不合法（标签最长 50 个字符，最多 30 个）。'
 };
@@ -28,7 +28,7 @@ function managerSection(roles) {
 }
 function managerCards(manager, roles, refresh, notice) {
   const behavior = card('项目 Manager 设置');
-  behavior.append(note('每个 Issue 或独立 PR 维持单一持久 Manager 线程，按事件需要直接执行授权操作、新建通用任务（指派 reviewer / test / dev 等角色并授予写入权限）或续接已有任务。Manager 的模型与 Agent 后端在下方「Manager 设置」表单中配置。'), consoleLink(`#/projects/${current.id}/triggers`, '监听与触发设置', '项目整体的事件来源与自动处理范围'));
+  behavior.append(note('每个 Issue 或独立 PR 维持单一持久 Manager 线程，按事件需要直接执行授权操作、新建任务（统一进入 Manager 团队协作：简单任务可由 Manager 直接完成，复杂/改代码任务按需委派 dev / reviewer / test / ux）或续接已有任务。Manager 的模型与 Agent 后端在下方「Manager 设置」表单中配置。'), consoleLink(`#/projects/${current.id}/triggers`, '监听与触发设置', '项目整体的事件来源与自动处理范围'));
   return [...(notice ? [Object.assign(element('p', notice, 'view-success flash'), { role: 'status' })] : []), behavior, managerPromptCard(manager, refresh), standingRulesCard(manager, refresh),
     dispatchCard(), repositorySkillsCard(), ...(manager.migration ? [migrationCard(manager.migration)] : []), ...(current.rules?.imported?.imported_at ? [ruleImportCard(current.rules.imported)] : [])];
 }
@@ -73,14 +73,14 @@ function standingRulesCard(manager, refresh) {
     : `项目规则，随 Manager 配置第 ${standing.revision} 版保存。规则没覆盖的事件交给 Manager；规则从不启动开发，新建的工作和 Manager 新建的一样受控制面检查。`));
   const list = element('ul', '', 'history');
   for (const rule of standing.rules) {
-    const targetDesc = rule.role ? `角色 ${rule.role}${rule.writes?.length ? `（写入：${rule.writes.join('、')}）` : ''}` : rule.work ? rule.work : '';
+    const targetDesc = rule.role ? `Manager 团队（提示角色 ${rule.role}${rule.writes?.length ? `，写入：${rule.writes.join('、')}` : ''}）` : rule.writes?.length ? `Manager 团队（写入：${rule.writes.join('、')}）` : rule.work ? rule.work : '';
     list.append(element('li', `${rule.enabled === false ? '（停用）' : ''}${dispatchEventNames[rule.event] || rule.event} → ${ruleActionNames[rule.action] || rule.action}${targetDesc ? ' · ' + targetDesc : ''}${rule.when?.labels_any ? ' · 带标签 ' + rule.when.labels_any.join('、') : ''}${rule.when?.labels_none ? ' · 不带标签 ' + rule.when.labels_none.join('、') : ''} · ${rule.reason}`));
   }
   if (!standing.rules.length) list.append(element('li', '没有规则：所有事件都交给 Manager。'));
   const form = document.createElement('form'), editor = textarea('standing_rules', JSON.stringify(standing.rules, null, 2), { rows: 12, spellcheck: false });
   form.className = 'project-form'; editor.setAttribute('aria-label', '常设规则（JSON）');
   const submit = element('button', '保存常设规则'); submit.type = 'submit';
-  form.append(field('规则（JSON 数组：id、event、action、role、writes、reason，可选 when.labels_any／labels_none、enabled）', editor), message, submit);
+  form.append(field('规则（JSON 数组：id、event、action、writes、reason，可选 role 提示、when.labels_any／labels_none、enabled）', editor), message, submit);
   form.addEventListener('submit', async event => {
     event.preventDefault(); message.textContent = '';
     let rules; try { rules = JSON.parse(editor.value); } catch { message.textContent = '规则不是有效的 JSON。'; return; }

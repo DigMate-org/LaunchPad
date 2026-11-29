@@ -199,8 +199,8 @@ test('rule preflight and preparation both use the complete directory fallback in
   const logs=h.store.all('SELECT content FROM task_logs WHERE task_id=?',h.taskId).map(row=>JSON.parse(row.content));
   const snapshot=logs.find(log=>log.type==='snapshot');assert.equal(snapshot.files,1);assert.equal(snapshot.directory_fallback,true);
   assert.equal(logs[0].type,'queued');
-  const phases=logs.filter(log=>log.type==='phase');assert.deepEqual(phases.map(log=>log.phase),['prepare','model','publish']);
-  assert.equal(phases[1].mode,'review');assert.equal(phases[2].target,'review');
+  const phases=logs.filter(log=>log.type==='phase');assert.deepEqual(phases.map(log=>log.phase),['prepare']);
+  assert.ok(logs.some(log=>log.type==='published'));
   assert.ok(!logs.some(log=>log.code==='repository_tree_truncated'));
 });
 

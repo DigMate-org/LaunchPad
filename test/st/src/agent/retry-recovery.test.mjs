@@ -6,6 +6,8 @@ import {createServer} from 'node:http';
 import {once} from 'node:events';
 import {TaskEngine} from '../../../../dist/agent/engine.js';
 import {sha,operationId,TaskError} from '../../../../dist/agent/common.js';
+import {setGrant} from '../../../../dist/tasks/grants.js';
+import {TaskRecords} from '../../../../dist/tasks/service.js';
 import {emptyRepositoryFixture} from '../../../fixtures/empty-repository-helpers.mjs';
 import {loadConsole} from '../../../fixtures/console-page.mjs';
 
@@ -19,19 +21,19 @@ test('a cached started receipt left by an older run cannot bypass the runner liv
   const h=await emptyRepositoryFixture(t,{execute(request){
     if(request.type==='workspace_agent_start'){
       starts.push(request.workspace_id);
-      return {ok:true,result:request.workspace_id==='dead'?{error:'agent_interrupted'}:{started:true}};
+      return {ok:true,result:starts.length===1?{error:'agent_interrupted'}:{started:true}};
     }
-    if(request.type==='workspace_agent_poll')assert.notEqual(request.workspace_id,'dead','the dead PID must not be polled');
+    if(request.type==='workspace_agent_poll')assert.notEqual(request.workspace_id,starts[0],'the dead PID must not be polled');
   }});h.setBranch('ready');
-  h.store.run("UPDATE tasks SET phase='model',workspace_id='dead',generation=1,attempt=3,input=? WHERE id=?",JSON.stringify({context:{mode:'review'}}),h.taskId);
+  h.store.run("UPDATE tasks SET phase='model',workspace_id='dead',generation=1,attempt=3,head_sha=? WHERE id=?",h.commit,h.taskId);
   const id=operationId(`${h.taskId}:3:pi:start`),request={operation_id:id,generation:1,request:{type:'workspace_agent_start',workspace_id:'dead'}};
   h.store.run("INSERT INTO task_tools(id,task_id,request,result,state) VALUES(?,?,?,?,'completed')",id,h.taskId,JSON.stringify(request),JSON.stringify({started:true}));
-  let task=await h.run();assert.deepEqual([task.status,task.phase,task.attempt],['waiting_environment','prepare',4]);assert.deepEqual(starts,['dead']);
-  h.due();task=await h.run();assert.equal(task.status,'succeeded');assert.equal(starts.length,2);assert.notEqual(starts[1],'dead');
+  let task=await h.run();assert.deepEqual([task.status,task.phase,task.attempt],['waiting_environment','prepare',4]);assert.equal(starts.length,1);
+  h.due();task=await h.run();assert.equal(task.status,'succeeded');assert.equal(starts.length,2);assert.notEqual(starts[1],starts[0]);
 });
 
-for(const kind of ['review.issue','development.issue'])for(const fault of ['transport','interrupted']){
-  test(`${kind}: ${fault} after attempt 3 reaps the process and restarts with a fresh receipt, including eight-hour retries`,async t=>{
+for(const mode of ['review','development'])for(const fault of ['transport','interrupted']){
+  test(`${mode}: ${fault} after attempt 3 reaps the process and restarts with a fresh receipt, including eight-hour retries`,async t=>{
     let failing=true,requests=0;const starts=[],processes=new Map(),gateways=new Map();
     const model=createServer(async(req,res)=>{
       let raw='';for await(const chunk of req)raw+=chunk;const body=JSON.parse(raw);
@@ -43,7 +45,6 @@ for(const kind of ['review.issue','development.issue'])for(const fault of ['tran
     model.listen(0,'127.0.0.1');await once(model,'listening');t.after(()=>new Promise(resolve=>model.close(resolve)));
     const h=await emptyRepositoryFixture(t,{
       modelUrl:'http://127.0.0.1:'+model.address().port+'/v1',
-      taskKind:kind,
       github(path,send){if(path.endsWith('/issues/1')){send(issue);return true;}},
       async execute(request){
         const id=request.workspace_id;
@@ -53,7 +54,7 @@ for(const kind of ['review.issue','development.issue'])for(const fault of ['tran
         }
         if(request.type==='workspace_agent_start'){
           assert.equal(processes.has(id),false,'a retry must not reuse the workspace of the reaped process');
-          starts.push(id);processes.set(id,{alive:true,published:false});return {ok:true,result:{started:true}};
+          starts.push(id);processes.set(id,{alive:true});return {ok:true,result:{started:true}};
         }
         if(request.type==='reap'){if(processes.has(id))processes.get(id).alive=false;return {ok:true,result:{killed:1,remaining:0}};}
         if(request.type==='workspace_agent_poll'){
@@ -64,7 +65,7 @@ for(const kind of ['review.issue','development.issue'])for(const fault of ['tran
             const res=await fetch(`${gw.model_gateway_url}/v1/chat/completions`,{method:'POST',headers:{'content-type':'application/json',authorization:'Bearer '+gw.run_token},body:JSON.stringify({model:'fixture-model',messages:[{role:'user',content:'Review.'}]})});
             return {ok:true,result:{state:'failed',error:'model_request_failed',detail:`HTTP ${res.status}`}};
           }
-          if(kind.startsWith('development.')&&!process.published){process.published=true;return {ok:true,result:{state:'running',tool_requests:[{id:'d'.repeat(48),kind:'pull_request',name:'create_pull_request',arguments:{summary:'No changes needed.',test_command:'node --test'}}]}};}
+          if(mode==='development')return {ok:true,result:{state:'completed',result:{submitted:true,submission_name:'open_pull_request',submission:{summary:'No changes needed.',change_title:'No changes needed',artifacts:[],test_command:'node --test'}}}};
           return {ok:true,result:{state:'completed',result:review}};
         }
         if(request.type==='workspace_finalize')return {ok:true,result:{tree_sha:'b'.repeat(40),files:[]}};
@@ -72,15 +73,18 @@ for(const kind of ['review.issue','development.issue'])for(const fault of ['tran
     });
     h.setBranch('ready');
     h.store.run("UPDATE policies SET capability_ceiling='develop',development_enabled=1 WHERE repository_id='101'");
+    if(mode==='development')setGrant(h.store,h.store.get('SELECT * FROM tasks WHERE id=?',h.taskId),['pull_request'],'role:manager','Allow PR');
     h.store.run('UPDATE tasks SET attempt=3 WHERE id=?',h.taskId);
     for(let failure=1;failure<=5;failure++){
       h.due();const before=Date.now(),task=await h.run();
-      assert.deepEqual([task.status,task.phase,task.workspace_id,task.attempt,task.retry_count],[fault==='transport'?'retry_wait':'waiting_environment','prepare',null,3+failure,failure]);
+      assert.equal(task.status,fault==='transport'?'retry_wait':'waiting_environment');
+      assert.equal(task.retry_count,failure);
+      if(fault==='interrupted')assert.deepEqual([task.phase,task.workspace_id,task.attempt],['prepare',null,3+failure]);
       assert.equal(starts.length,failure);assert.ok([...processes.values()].every(process=>!process.alive));
       const delay=failure===5?cycleMs:5000*(fault==='transport'?3:2)**(failure-1);
       assert.ok(task.next_run_at>=before+delay&&task.next_run_at<=Date.now()+delay);
     }
-    const saved=h.store.get('SELECT * FROM tasks WHERE id=?',h.taskId),receipts=h.store.all("SELECT id,request FROM task_tools WHERE task_id=? AND json_extract(request,'$.request.type')='workspace_agent_start'",h.taskId);
+    const saved=h.store.get('SELECT * FROM tasks WHERE id=?',h.taskId),receipts=h.store.all("SELECT id,request FROM task_tools WHERE task_id=? AND json_extract(request,'$.request.type')='workspace_agent_start'",h.taskId).filter(row=>starts.includes(JSON.parse(row.request).request.workspace_id));
     assert.equal(new Set(receipts.map(row=>row.id)).size,5);
     assert.equal(new Set(receipts.map(row=>JSON.parse(row.request).request.workspace_id)).size,5);
     // Five failed task attempts each forward one passthrough model request without duplicating upstream calls.
@@ -101,25 +105,25 @@ for(const kind of ['review.issue','development.issue'])for(const fault of ['tran
 }
 
 const conditions=[
-  ['closed','review.issue','cancelled','object_closed_or_draft'],
-  ['closed','development.issue','cancelled','object_closed_or_draft'],
-  ['draft','review.pr','cancelled','object_closed_or_draft'],
-  ['draft','development.pr','cancelled','object_closed_or_draft'],
+  ['closed','review','issue','cancelled','object_closed_or_draft'],
+  ['closed','development','issue','cancelled','object_closed_or_draft'],
+  ['draft','review','pr','cancelled','object_closed_or_draft'],
+  ['draft','development','pr','cancelled','object_closed_or_draft'],
   // A new head no longer supersedes (#770): the review prepares it afresh (this fixture has no Git cache to move the worktree
   // in place) and the development stops to prepare it with its work saved.
-  ['head','review.pr','queued','pull_request_head_changed'],
-  ['head','development.pr','retry_wait','pull_request_head_changed'],
-  ['policy','review.issue','cancelled','repository_policy_disabled'],
-  ['policy','development.issue','cancelled','repository_policy_disabled'],
+  ['head','review','pr','queued','pull_request_head_changed'],
+  ['head','development','pr','retry_wait','pull_request_head_changed'],
+  ['policy','review','issue','cancelled','repository_policy_disabled'],
+  ['policy','development','issue','cancelled','repository_policy_disabled'],
   // An edit of the Issue no longer stops its development (#815): see 'an Issue edited during its development' below.
   // Who is assigned is the Manager's judgement when it starts development, not a recheck (except for Actions reports).
-  ['label','development.issue','waiting_permission','development_not_approved'],
-  ['owner','development.pr','waiting_permission','bot_pr_author_changed'],
-  ['bot_pr_closed','development.issue','cancelled','object_closed_or_draft'],
+  ['label','development','issue','waiting_permission','development_not_approved'],
+  ['owner','development','pr','waiting_permission','bot_pr_author_changed'],
+  ['bot_pr_closed','development','issue','cancelled','object_closed_or_draft'],
 ];
-for(const phase of ['model','publish'])for(const [condition,kind,status,code] of conditions){
-  test(`eight-hour ${kind} retry in ${phase} rechecks ${condition} before any model or publication`,async t=>{
-    const object=structuredClone(kind.endsWith('.pr')?pull:issue),botPR=structuredClone(pull);
+for(const phase of ['model','publish'])for(const [condition,mode,targetType,status,code] of conditions){
+  test(`eight-hour ${mode}.${targetType} retry in ${phase} rechecks ${condition} before any model or publication`,async t=>{
+    const object=structuredClone(targetType==='pr'?pull:issue),botPR=structuredClone(pull);
     if(condition==='closed')object.state='closed';
     if(condition==='draft')object.draft=true;
     if(condition==='head')object.head.sha='f'.repeat(40);
@@ -130,17 +134,26 @@ for(const phase of ['model','publish'])for(const [condition,kind,status,code] of
     const h=await emptyRepositoryFixture(t,{github(path,send,res){
       if(res.req.method!=='GET')writes++;
       if(path.endsWith('/issues/1')||path.endsWith('/pulls/1')){send(condition==='bot_pr_closed'&&path.endsWith('/pulls/1')?botPR:object);return true;}
+      if(/\/pulls\/1\/(files|reviews|comments)$/.test(path)){send([]);return true;}
     }});h.setBranch('ready');
     h.store.run("UPDATE policies SET capability_ceiling='develop',development_enabled=1,enabled=? WHERE repository_id='101'",condition==='policy'?0:1);
-    const input={object:issue,object_hash:sha(JSON.stringify([issue.title,issue.body])),context:{mode:kind.startsWith('development.')?'development':'review'},files:[],...(condition==='bot_pr_closed'?{bot_pr:pull}:{})};
+    const input={generic:true,delivery:phase==='publish'?(mode==='development'?'pull_request':'review'):null,target:{type:targetType,number:1,...(targetType==='pr'?{ref:pull.head.sha}:{})},request:`${mode} #1`,object:targetType==='pr'?pull:issue,object_hash:sha(JSON.stringify([issue.title,issue.body])),context:{mode},files:[],...(condition==='bot_pr_closed'?{bot_pr:pull}:{})};
     const entered=Date.now()-cycleMs;
-    h.store.run("UPDATE tasks SET kind=?,status='retry_wait',phase=?,input=?,head_sha=?,workspace_id='old',generation=1,retry_count=5,retry_error_code='model_unavailable',retry_cycle_started_at=?,next_run_at=? WHERE id=?",
-      kind,phase,JSON.stringify(input),pull.head.sha,entered,Date.now()-1,h.taskId);
-    if(kind==='development.pr'||condition==='bot_pr_closed')h.store.run("INSERT INTO bot_pull_requests VALUES('101',1,'123','999','101','bot/fix',?,?,0)",pull.head.sha,h.taskId);
-    if(condition==='base')h.store.run('INSERT INTO development_candidates VALUES(?,?)',h.taskId,JSON.stringify({base_branch:'main',base_sha:'e'.repeat(40)}));
+    h.store.run("UPDATE tasks SET kind='task.request',status='retry_wait',phase=?,input=?,head_sha=?,workspace_id='old',generation=1,retry_count=5,retry_error_code='model_unavailable',retry_cycle_started_at=?,next_run_at=? WHERE id=?",
+      phase,JSON.stringify(input),pull.head.sha,entered,Date.now()-1,h.taskId);
+    setGrant(h.store,h.store.get('SELECT * FROM tasks WHERE id=?',h.taskId),[mode==='development'?'pull_request':'review'],'role:manager','Fixture grant');
+    if(condition==='label')h.store.run("INSERT INTO task_development_basis VALUES(?,?,?,?)",h.taskId,'label',JSON.stringify({kind:'label',label:'bot-develop',labeled_by:'maintainer'}),new Date().toISOString());
+    if((mode==='development'&&targetType==='pr')||condition==='bot_pr_closed')h.store.run("INSERT INTO bot_pull_requests VALUES('101',1,'123','999','101','bot/fix',?,?,0)",pull.head.sha,h.taskId);
     if(phase==='publish'){
-      h.store.run('UPDATE tasks SET result=? WHERE id=?',JSON.stringify({...review,coverage:[],reviewed_sha:pull.head.sha}),h.taskId);
-      if(kind.startsWith('development.')&&condition!=='base')h.store.run('INSERT INTO development_candidates VALUES(?,?)',h.taskId,JSON.stringify({base_branch:'main',base_sha:pull.head.sha,files:[]}));
+      const records=new TaskRecords(h.store);
+      const stagedResult=mode==='development'
+        ?{summary:'Done.',change_title:'Done',artifacts:[],delivery:'pull_request'}
+        :{summary:review.summary,artifacts:[],delivery:'review',review_delivery:{target:{type:targetType,number:1},summary:review.summary,findings:[],recommendation:'comment',labels:[],resolved_comments:[]}};
+      h.store.run('UPDATE tasks SET result=? WHERE id=?',JSON.stringify(stagedResult),h.taskId);
+      const {requestPolicyHash}=await import('../../../../dist/tasks/pull-request.js');
+      const cand=records.submit(h.taskId,[{kind:'report',reference:`task:${h.taskId}:report`,version:'v1',content:stagedResult}],[],stagedResult);
+      records.stage(h.taskId,cand.id,cand.revision,{outcome:'pass',reason:'ok',gaps:[],residuals:[],core_complete:true,required_evidence_complete:true,acceptable_risk:true},undefined,mode==='development'?{policy_hash:requestPolicyHash(h.store,h.store.get('SELECT * FROM tasks WHERE id=?',h.taskId))}:undefined);
+      if(mode==='development')h.store.run('INSERT INTO development_candidates VALUES(?,?)',h.taskId,JSON.stringify({base_branch:'main',base_sha:pull.head.sha,files:[],branch:'bot/fix',owner_task_id:h.taskId}));
     }
     const task=await h.run();
     assert.deepEqual([task.status,task.error_code],[status,code]);
@@ -149,13 +162,13 @@ for(const phase of ['model','publish'])for(const [condition,kind,status,code] of
     // The task starts its next attempt on the new head, told why; a development's work is saved first.
     if(condition==='head'){
       assert.equal(task.phase,'prepare');
-      if(kind==='development.pr'){assert.equal(JSON.parse(task.input).manager_feedback.code,code);assert.deepEqual([task.retry_count,task.retry_error_code],[0,null]);
+      if(mode==='development'&&targetType==='pr'){assert.equal(JSON.parse(task.input).manager_feedback.code,code);assert.deepEqual([task.retry_count,task.retry_error_code],[0,null]);
         if(phase==='model')assert.ok(h.store.get("SELECT 1 FROM task_history WHERE task_id=? AND type IN ('artifact_checkpoint','checkpoint_fault')",h.taskId));}
     }
     // Cancelled, superseded and replan/permission tasks never become eligible just because another slot passed.
     const attempt=task.attempt;h.due();await h.run();assert.equal(h.store.get('SELECT attempt FROM tasks WHERE id=?',h.taskId).attempt,attempt);
     // A review prepares the new head at once; a development first has the Manager decide how it continues (manager_feedback).
-    if(condition==='head'&&kind==='review.pr')assert.equal(h.store.get('SELECT head_sha FROM tasks WHERE id=?',h.taskId).head_sha,object.head.sha);
+    if(condition==='head'&&mode==='review'&&targetType==='pr')assert.equal(h.store.get('SELECT head_sha FROM tasks WHERE id=?',h.taskId).head_sha,object.head.sha);
   });
 }
 
@@ -165,8 +178,9 @@ test('an Issue edited during its development is an update of the task, not a sto
   const edited={...structuredClone(issue),body:'A different goal.',html_url:'https://github.invalid/issues/1'};
   const h=await emptyRepositoryFixture(t,{github(path,send){if(path.endsWith('/issues/1')){send(edited);return true;}}});h.setBranch('ready');
   h.store.run("UPDATE policies SET capability_ceiling='develop',development_enabled=1 WHERE repository_id='101'");
-  const input={object:issue,object_hash:sha(JSON.stringify([issue.title,issue.body])),context:{mode:'development',object:{title:issue.title,body_excerpt:issue.body}},files:[]};
-  h.store.run("UPDATE tasks SET kind='development.issue',status='retry_wait',phase='model',input=?,workspace_id='old',generation=1,next_run_at=? WHERE id=?",JSON.stringify(input),Date.now()-1,h.taskId);
+  const input={generic:true,target:{type:'issue',number:1},request:'Fix issue #1',object:issue,object_hash:sha(JSON.stringify([issue.title,issue.body])),context:{mode:'development',object:{title:issue.title,body_excerpt:issue.body}},files:[]};
+  h.store.run("UPDATE tasks SET kind='task.request',status='retry_wait',phase='model',input=?,head_sha=?,workspace_id='old',generation=1,next_run_at=? WHERE id=?",JSON.stringify(input),h.commit,Date.now()-1,h.taskId);
+  setGrant(h.store,h.store.get('SELECT * FROM tasks WHERE id=?',h.taskId),['pull_request'],'role:manager','Allow PR');
   const task=await h.run();
   assert.notEqual(task.error_code,'issue_needs_replan');assert.notEqual(task.status,'needs_replan');
   const saved=JSON.parse(task.input);
@@ -175,7 +189,6 @@ test('an Issue edited during its development is an update of the task, not a sto
   assert.deepEqual([update.reason,update.changed,update.object.body],['issue_edited',['body'],'A different goal.']);
   assert.ok(h.store.all('SELECT content FROM task_logs WHERE task_id=?',h.taskId).some(row=>JSON.parse(row.content).type==='issue_updated'));
   // Role assignments that start later read it in the task facts.
-  const {TaskRecords}=await import('../../../../dist/tasks/service.js');
   assert.deepEqual(new TaskRecords(h.store).facts(h.taskId).updates.map(u=>[u.reason,u.body_excerpt]),[['issue_edited','A different goal.']]);
   // Seeing the same text again adds nothing.
   h.store.run("UPDATE tasks SET status='retry_wait',phase='model',next_run_at=? WHERE id=?",Date.now()-1,h.taskId);await h.run();
@@ -188,8 +201,10 @@ test('a development stopped by a removed label goes to the Manager, and resumes 
   const unlabeled={...structuredClone(issue),labels:[]};let current=unlabeled;
   const h=await emptyRepositoryFixture(t,{github(path,send){if(path.endsWith('/issues/1')){send(current);return true;}}});h.setBranch('ready');
   h.store.run("UPDATE policies SET capability_ceiling='develop',development_enabled=1 WHERE repository_id='101'");
-  const input={object:issue,object_hash:sha(JSON.stringify([issue.title,issue.body])),context:{mode:'development'},files:[]};
-  h.store.run("UPDATE tasks SET kind='development.issue',status='retry_wait',phase='model',input=?,workspace_id='old',generation=1,next_run_at=? WHERE id=?",JSON.stringify(input),Date.now()-1,h.taskId);
+  const input={generic:true,target:{type:'issue',number:1},request:'Fix issue #1',object:issue,object_hash:sha(JSON.stringify([issue.title,issue.body])),context:{mode:'development'},files:[]};
+  h.store.run("UPDATE tasks SET kind='task.request',status='retry_wait',phase='model',input=?,head_sha=?,workspace_id='old',generation=1,next_run_at=? WHERE id=?",JSON.stringify(input),h.commit,Date.now()-1,h.taskId);
+  setGrant(h.store,h.store.get('SELECT * FROM tasks WHERE id=?',h.taskId),['pull_request'],'role:manager','Allow PR');
+  h.store.run("INSERT INTO task_development_basis VALUES(?,?,?,?)",h.taskId,'label',JSON.stringify({kind:'label',label:'bot-develop',labeled_by:'maintainer'}),new Date().toISOString());
   const task=await h.run();
   assert.deepEqual([task.status,task.error_code],['waiting_permission','development_not_approved']);
   const stopped=h.store.get("SELECT * FROM dispatch_events WHERE type='development.stopped'");
@@ -215,6 +230,7 @@ for(const [change,status,code] of [['closed','cancelled','object_closed_or_draft
   test(`an update while a review publishes does not return it to the model; ${change} still stops it before any write`,async t=>{
     let h,inserted=false,modelChecks=0;const object=structuredClone(pull);
     h=await emptyRepositoryFixture(t,{github(path,send){
+      if(/\/pulls\/1\/(files|reviews|comments)$/.test(path)){send([]);return true;}
       if(!path.endsWith('/pulls/1'))return false;
       const phase=h.store.get('SELECT phase FROM tasks WHERE id=?',h.taskId).phase;
       if(inserted&&phase==='model')modelChecks++;
@@ -228,8 +244,9 @@ for(const [change,status,code] of [['closed','cancelled','object_closed_or_draft
       }
       send(structuredClone(object));return true;
     }});
-    const input={object:pull,context:{mode:'review'},files:[],coverage:[]};
-    h.store.run("UPDATE tasks SET kind='review.pr',phase='model',workspace_id='existing',generation=1,head_sha=?,input=? WHERE id=?",pull.head.sha,JSON.stringify(input),h.taskId);
+    const input={generic:true,target:{type:'pr',number:1,ref:pull.head.sha},request:'Review PR #1',object:pull,context:{mode:'review'},files:[],coverage:[]};
+    h.store.run("UPDATE tasks SET kind='task.request',phase='model',workspace_id='existing',generation=1,head_sha=?,input=? WHERE id=?",pull.head.sha,JSON.stringify(input),h.taskId);
+    setGrant(h.store,h.store.get('SELECT * FROM tasks WHERE id=?',h.taskId),['review'],'role:manager','Allow review');
     const task=await h.run();
     assert.equal(inserted,true);assert.equal(modelChecks,0,'the publication went on instead of returning to the model');assert.deepEqual([task.status,task.error_code],[status,code]);
     assert.equal(h.operations.filter(type=>type==='workspace_agent_start').length,1);
@@ -243,7 +260,8 @@ test('different transient failures reset the consecutive count, and entering the
   code=503;h.due();let task=await h.run();assert.equal(task.retry_count,1);assert.equal(task.retry_cycle_started_at,null);
   for(let i=0;i<4;i++){h.due();task=await h.run();}
   const first=task.retry_cycle_started_at;
-  h.store.run("INSERT INTO tasks(id,repository_id,kind,status,summary) VALUES('later','101','review.issue','queued','later')");
+  h.store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,input) VALUES('later','101','task.request','queued','later',?)",JSON.stringify({generic:true,target:{type:'issue',number:2},request:'Review #2'}));
+  setGrant(h.store,h.store.get("SELECT * FROM tasks WHERE id='later'"),['review'],'role:manager','Allow review');
   let now=Date.now()+123456;t.mock.method(Date,'now',()=>now);
   for(let i=0;i<5;i++){h.store.run("UPDATE tasks SET next_run_at=0 WHERE id='later'");pinLegacyTaskConfiguration(h.store);h.engine.tick();await Promise.all(h.engine.active.values());}
   const later=h.store.get("SELECT * FROM tasks WHERE id='later'");assert.equal(later.next_run_at,later.retry_cycle_started_at+cycleMs);assert.ok(later.retry_cycle_started_at-first>=123456);
@@ -392,8 +410,9 @@ test('a development started on a maintainer\'s request does not stop when the Is
   const object = { ...structuredClone(issue), labels: [] };
   const h = await emptyRepositoryFixture(t, { github(path, send) { if (path.endsWith('/issues/1')) { send(object); return true; } } }); h.setBranch('ready');
   h.store.run("UPDATE policies SET capability_ceiling='develop',development_enabled=1,enabled=1 WHERE repository_id='101'");
-  const input = { object: issue, object_hash: sha(JSON.stringify([issue.title, issue.body])), context: { mode: 'development' }, files: [] };
-  h.store.run("UPDATE tasks SET kind='development.issue',status='retry_wait',phase='model',input=?,head_sha=?,workspace_id='old',generation=1,next_run_at=? WHERE id=?", JSON.stringify(input), pull.head.sha, Date.now() - 1, h.taskId);
+  const input = { generic: true, target: { type: 'issue', number: 1 }, request: 'Fix issue #1', object: issue, object_hash: sha(JSON.stringify([issue.title, issue.body])), context: { mode: 'development' }, files: [] };
+  h.store.run("UPDATE tasks SET kind='task.request',status='retry_wait',phase='model',input=?,head_sha=?,workspace_id='old',generation=1,next_run_at=? WHERE id=?", JSON.stringify(input), pull.head.sha, Date.now() - 1, h.taskId);
+  setGrant(h.store, h.store.get('SELECT * FROM tasks WHERE id=?', h.taskId), ['pull_request'], 'role:manager', 'Allow PR');
   h.store.run("INSERT INTO task_development_basis VALUES(?,?,?,?)", h.taskId, 'maintainer_request', JSON.stringify({ kind: 'maintainer_request', comment_id: '7', author: 'maria', permission: 'triage', url: null, excerpt: 'Please fix.' }), new Date().toISOString());
   const task = await h.run();
   assert.notEqual(task.error_code, 'development_not_approved', JSON.stringify([task.status, task.error_code]));

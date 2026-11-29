@@ -21,7 +21,6 @@ import { Redactor, TaskError } from '../../../../dist/agent/common.js';
 import { openModel } from '../../../../dist/agent/model.js';
 import { roleHarness, harnesses } from '../../../../dist/roles/harness.js';
 import { Workspace } from '../../../../dist/agent/workspace.js';
-import { agentLoop } from '../../../../dist/agent/loop.js';
 import { fakeRunner } from '../../../fixtures/pi-mailbox.mjs';
 import { captureTaskConfiguration } from '../../../../dist/tasks/configuration.js';
 import { roleConfig } from '../../../../dist/roles/run.js';
@@ -424,7 +423,7 @@ test('the project controller runs on the Pi harness, delegates by references and
   // The controller session is its own restricted workspace with only control-plane tools.
   const [session] = [...runner.spaces.values()].filter(sp => sp.parsed);
   assert.notEqual(session.id, workspace.task.workspace_id);
-  assert.deepEqual(session.parsed.tools.map(t => t.function.name).sort(), ['create_task', 'delegate_role', 'delegate_roles', 'finish_coordination', 'grant_writes', 'list_managed_tasks', 'list_project_tasks', 'manage_task', 'nominate_delivery', 'read_child_tasks', 'read_managed_task', 'read_project_task', 'read_task_history', 'read_task_record', 'read_tool_result', 'record_progress', 'record_scope_difference', 'relate_task', 'set_task_priority', 'submit_feedback', 'wait_for_children', 'wait_for_tasks'].filter(name => session.parsed.tools.some(t => t.function.name === 'delegate_roles') || name !== 'delegate_roles'));
+  assert.deepEqual(session.parsed.tools.map(t => t.function.name).sort(), ['create_task', 'delegate_role', 'delegate_roles', 'finish', 'finish_coordination', 'grant_writes', 'list_managed_tasks', 'list_project_tasks', 'manage_task', 'nominate_delivery', 'read_child_tasks', 'read_managed_task', 'read_project_task', 'read_task_history', 'read_task_record', 'read_tool_result', 'record_progress', 'record_scope_difference', 'relate_task', 'set_task_priority', 'submit_feedback', 'wait_for_children', 'wait_for_tasks'].filter(name => session.parsed.tools.some(t => t.function.name === 'delegate_roles') || name !== 'delegate_roles'));
   assert.match(String(session.parsed.skill_set?.skills_dir ?? ''), /^\/opt\/bot-skills\/sets\/[a-f0-9]{64}\/bot\/skills$/);
   assert.deepEqual(session.parsed.control_tools.sort(), session.parsed.tools.map(t => t.function.name).sort());
   assert.deepEqual(session.parsed.capabilities.workspace, { read: false, write: false, notes: false, shell: false });
@@ -488,9 +487,8 @@ async function computer(t) {
 }
 
 test('#769 the Manager chooses the task\'s worktree before delegating; its roles cannot choose, and a bound task offers nothing to choose', async t => {
-  const finish = { summary: 'Reviewed.', requires_code_change: false, issue_requests_code: false, clarification_required: false, implementation_goal: '', request_quote: '', findings: [] };
+  const finish = { summary: 'Reviewed.', findings: [] };
   let first = null;
-  // The Manager lists the computer's worktrees, takes the free one of its commit for reading, then delegates as usual.
   const choosing = body => {
     const done = results(body.messages), task = JSON.parse(body.messages[1].content).task_ref;
     if (!done.length) return call('list_workspaces', {});
@@ -501,17 +499,19 @@ test('#769 the Manager chooses the task\'s worktree before delegating; its roles
   };
   let script = choosing;
   const f = await fixture(t, body => isController(body) ? (first ??= body, script(body)) : call('finish_review', finish)), c = await computer(t);
-  f.put({ roles: [{ role_id: 'dev', harness_ref: { id: 'pi' } }] });
+  f.put({ roles: [{ role_id: 'manager', harness_ref: { id: 'scripted' } }, { role_id: 'dev', harness_ref: { id: 'pi' } }] });
   const task = (id, status = 'running') => {
-    f.s.run("INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,input,attempt,generation,workspace_id) VALUES(?,'r','review.pr',?,'pr',4,'{}',1,1,?)", id, status, randomBytes(24).toString('hex'));
+    f.s.run("INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,input,attempt,generation,workspace_id) VALUES(?,'r','task.request',?,'pr',4,'{}',1,1,?)", id, status, randomBytes(24).toString('hex'));
     const row = f.s.get('SELECT * FROM tasks WHERE id=?', id); planWorktree(f.s, row, c.head, c.tree, 'read', null);
     return { row, workspace: new Workspace(f.s, c.manager, row, f.spec.redactor, async () => {}, () => {}) };
   };
-  // An earlier review of the commit left a free worktree made for reading.
-  const earlier = task('earlier'); const free = (await earlier.workspace.ensure()).worktree.id; f.s.run("UPDATE tasks SET status='succeeded' WHERE id='earlier'");
-  const review = task('rv'), result = await agentLoop(f.s, review.row, review.workspace, f.spec.redactor, async () => {}, { mode: 'review', materials: [{ path: 'a.js', content: 'code' }] });
+  const runWorktreeTeam = item => runTeam(
+    { ...f.spec, task: item.row, tools: [tool('finish_review')], finish: { name: 'finish_review', validate: v => v } },
+    { prepare: async () => {}, workspace: item.workspace, controller: controllerWorkspace(item.workspace), worker: controllerWorkspace(item.workspace), entry: 'request' },
+  );
+  const earlier = task('earlier'); const free = (await earlier.workspace.ensure()).worktree.id; f.s.run("UPDATE tasks SET status='completed' WHERE id='earlier'");
+  const review = task('rv'), result = await runWorktreeTeam(review);
   assert.equal(result.summary, 'Reviewed.');
-  // The Manager was offered the three tools with its rule and the task's planned commit.
   assert.deepEqual(first.tools.map(tool => tool.function.name).filter(name => /workspace/.test(name)), ['list_workspaces', 'use_workspace', 'create_workspace']);
   const offered = JSON.parse(first.messages[1].content).workspace;
   assert.deepEqual({ ...offered, instruction: undefined }, { commit: c.head, mode: 'read', worktree: 'not_bound', instruction: undefined,
@@ -523,13 +523,10 @@ test('#769 the Manager chooses the task\'s worktree before delegating; its roles
   const bound = f.s.all("SELECT data FROM task_history WHERE task_id='rv' AND type='workspace_bound'").map(row => JSON.parse(row.data));
   assert.deepEqual(bound.map(entry => [entry.worktree_id, entry.mode, entry.reused, entry.decided_by]), [[free, 'read', true, 'manager']]);
   assert.deepEqual({ ...f.s.get("SELECT state,decided_by FROM worktree_plans WHERE task_id='rv'") }, { state: 'bound', decided_by: 'manager' });
-  // The executor it delegated to works in that worktree and has no tools to choose another.
-  const executor = c.runner.spaces.get(review.row.workspace_id).parsed;
+  const devRuntime = JSON.parse(f.s.get("SELECT runtime FROM role_instances WHERE task_id='rv' AND role='dev'").runtime);
+  const executor = c.runner.spaces.get(devRuntime.workspace_id).parsed;
   assert.ok(executor.tools.some(tool => tool.function.name === 'finish_review'));
   assert.ok(!executor.tools.some(tool => tool.function.name === 'list_workspaces') && !executor.control_tools.includes('use_workspace'));
-  // A Manager that delegated before choosing cannot choose in the same attempt: the entry executor already ran as the task
-  // workspace's one session, so delegating again would only return its result. It is told to continue in a new attempt
-  // instead. The executor never needed the files, so nothing is bound.
   first = null; script = body => {
     const done = results(body.messages), task = JSON.parse(body.messages[1].content).task_ref;
     if (!done.length) return call('delegate_role', { role: 'dev', purpose: 'Answer the comment', refs: [task] });
@@ -537,94 +534,31 @@ test('#769 the Manager chooses the task\'s worktree before delegating; its roles
     return call('nominate_delivery', { result_ref: done[0].result_ref });
   };
   const late = task('rv-late');
-  assert.equal((await agentLoop(f.s, late.row, late.workspace, f.spec.redactor, async () => {}, { mode: 'review', materials: [] })).summary, 'Reviewed.');
+  assert.equal((await runWorktreeTeam(late)).summary, 'Reviewed.');
   const switched = results(f.requests.filter(isController).at(-1).messages)[1];
   assert.equal(switched.error, 'workspace_choice_final'); assert.match(switched.message, /finish_coordination \(action continue\): the next attempt prepares the task again/);
   assert.deepEqual({ ...f.s.get("SELECT state,decided_by FROM worktree_plans WHERE task_id='rv-late'") }, { state: 'planned', decided_by: null });
   assert.deepEqual([f.s.get("SELECT count(*) n FROM worktree_bindings WHERE task_id='rv-late'").n, f.s.get("SELECT count(*) n FROM task_runs WHERE task_id='rv-late' AND role='dev'").n], [0, 1]);
-  // A task that already holds its worktree gives its Manager nothing to choose.
   first = null; script = controllerScript();
   const held = task('rv2'); await held.workspace.ensure();
-  assert.equal((await agentLoop(f.s, held.row, held.workspace, f.spec.redactor, async () => {}, { mode: 'review', materials: [] })).summary, 'Reviewed.');
+  assert.equal((await runWorktreeTeam(held)).summary, 'Reviewed.');
   assert.ok(!first.tools.some(tool => tool.function.name === 'list_workspaces')); assert.equal(JSON.parse(first.messages[1].content).workspace, undefined);
 });
 
-test('review under the controller keeps its task, executor, tools and completion; retired switches keep Manager execution', async t => {
-  const finish = { summary: 'Short summary.', requires_code_change: false, issue_requests_code: false, clarification_required: false, implementation_goal: '', request_quote: '', findings: [] };
-  const script = controllerScript();
-  const f = await fixture(t, body => isController(body) ? script(body) : call('finish_review', finish));
-  f.s.run("INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,claim_token,input,attempt,generation) VALUES('rv','r','review.pr','running','pr',4,'claim','{}',1,1)");
-  const review = () => f.s.get("SELECT * FROM tasks WHERE id='rv'");
-  const run = async () => { const runner = fakeRunner(), task = { ...review(), workspace_id: 'b'.repeat(48) }; const workspace = new Workspace(f.s, runner.manager, task, f.spec.redactor, async () => {}, () => {});
-    return { runner, result: await agentLoop(f.s, task, workspace, f.spec.redactor, async () => {}, { mode: 'review', materials: [{ path: 'a.js', content: 'code' }] }) }; };
-  f.put({ controller: { entries: { development: true, request: true, review: true, actions: false } }, roles: [{ role_id: 'dev', harness_ref: { id: 'pi' } }] });
-  const controlled = await run();
-  assert.equal(controlled.result.summary, 'Short summary.');
-  const executor = controlled.runner.spaces.get('b'.repeat(48)).parsed;
-  assert.ok(executor.tools.some(t => t.function.name === 'finish_review'));
-  assert.deepEqual(executor.finish_tools, ['finish_review']);
-  assert.ok(executor.control_tools.includes('read_task_record') && executor.control_tools.includes('finish_review'));
-  const dev = f.s.get("SELECT * FROM task_runs WHERE task_id='rv' AND role='dev'"), devSnapshot = JSON.parse(f.s.get('SELECT snapshot FROM role_snapshots WHERE id=?', dev.role_snapshot).snapshot);
-  assert.deepEqual([dev.harness, devSnapshot.harness.source], ['pi', 'role']);
-  assert.equal(JSON.parse(f.s.get("SELECT data FROM task_history WHERE task_id='rv' AND type='controller_entry'").data).entry, 'review');
-  // Retired entry switches cannot return newly resolved work to the direct executor.
-  f.put({ controller: { entries: { development: true, request: true, review: false, actions: false } } });
-  const again = await run();
-  assert.equal(again.result.summary, 'Short summary.');
-  assert.equal(f.s.get("SELECT harness FROM role_instances WHERE task_id='rv' AND role='dev'").harness, 'scripted');
-  assert.equal(f.s.get("SELECT count(*) n FROM task_runs WHERE task_id='rv' AND role='manager'").n, 2);
-});
-
-for (const saved of [false, true]) for (const kind of ['review.pr', 'actions.failures']) test(`${kind} enters Manager execution with ${saved ? 'saved disabled switches' : 'no role settings'}`, async t => {
-  const finish = kind === 'review.pr' ? { summary: 'Default review.', requires_code_change: false, issue_requests_code: false, clarification_required: false, implementation_goal: '', request_quote: '', findings: [] } : { summary: 'Default Actions analysis.' };
-  const script = controllerScript(), f = await fixture(t, body => isController(body) ? script(body) : call(kind === 'review.pr' ? 'finish_review' : 'finish_analysis', finish));
-  f.s.run("UPDATE tasks SET kind=?,object_number=4 WHERE id='t'", kind);
-  if (saved) {
-    const config = roleApi(f.s, admin, 'GET', rolesUrl, {}).configuration;
-    config.enabled = false; config.controller.entries = { development: false, request: false, review: false, actions: false };
-    f.s.run("INSERT INTO settings VALUES('roles:r',?)", JSON.stringify(config));
-  }
-  const before = f.s.get("SELECT value FROM settings WHERE key='roles:r'")?.value;
-  const task = { ...f.s.get("SELECT * FROM tasks WHERE id='t'"), workspace_id: 'b'.repeat(48) }, runner = fakeRunner();
-  const workspace = new Workspace(f.s, runner.manager, task, f.spec.redactor, async () => {}, () => {});
-  const result = await agentLoop(f.s, task, workspace, f.spec.redactor, async () => {}, {});
-  assert.equal(result.summary, finish.summary);
-  assert.deepEqual(f.s.all("SELECT DISTINCT role FROM task_runs WHERE task_id='t' ORDER BY role").map(row => row.role), ['dev', 'manager']);
-  assert.equal(JSON.parse(f.s.get("SELECT data FROM task_history WHERE task_id='t' AND type='controller_entry'").data).entry, kind === 'review.pr' ? 'review' : 'actions');
-  assert.equal(f.s.get("SELECT value FROM settings WHERE key='roles:r'")?.value, before);
-});
-
-test('a review entry honors the chosen worker and Manager backends instead of forcing Pi', async t => {
-  const finish = { summary: 'Chosen review.', requires_code_change: false, issue_requests_code: false, clarification_required: false, implementation_goal: '', request_quote: '', findings: [] };
-  const script = controllerScript();
-  const f = await fixture(t, body => isController(body) ? script(body)
-    : body.messages.some(m => m.tool_calls?.some(c => c.function.name === 'write_file')) ? call('finish_review', finish)
-    : call('write_file', { path: 'source.ts', content: 'unapproved edit' }));
-  f.put({ controller: { entries: { review: true } }, roles: [{ role_id: 'manager', harness_ref: { id: 'scripted' } }, { role_id: 'dev', harness_ref: { id: 'scripted' } }] });
-  f.s.run("INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,input,attempt,generation) VALUES('chosen-review','r','review.pr','running','review',4,'{}',1,1)");
-  const task = { ...f.s.get("SELECT * FROM tasks WHERE id='chosen-review'"), workspace_id: 'b'.repeat(48) };
-  const workspace = new Workspace(f.s, { call: async () => { throw new Error('a review on the chosen backend must not start a Pi session'); } }, task, f.spec.redactor, async () => {}, () => {});
-  assert.equal((await agentLoop(f.s, task, workspace, f.spec.redactor, async () => {}, { mode: 'review', materials: [] })).summary, 'Chosen review.');
-  assert.deepEqual(f.s.all("SELECT role,harness FROM task_runs WHERE task_id='chosen-review' ORDER BY rowid").map(r => [r.role, r.harness]), [['manager', 'scripted'], ['dev', 'scripted']]);
-  assert.ok(f.requests.some(body => JSON.stringify(body.messages).includes('review_repository_write_forbidden')));
-});
-
-for (const kind of ['review.pr', 'actions.failures']) test(`${kind} on the chosen backend writes notes through the runner and returns tool errors without faulting`, async t => {
-  const finish = { summary: 'Notes saved safely.', requires_code_change: false, issue_requests_code: false, clarification_required: false, implementation_goal: '', request_quote: '', findings: [] };
+test('unified team task keeps its controller entry, worker backend choice, and notes isolation without legacy single-agent bypass', async t => {
+  const finish = { summary: 'Notes saved safely.', findings: [] };
   const steps = [
     ['write_file', { path: '../notes/review-notes.md', content: 'Review notes.' }],
     ['write_file', { path: '../notes/../src/x', content: 'escape' }],
     ['write_file', { path: 'source.ts', content: 'unapproved edit' }],
-    // Missing token service throws TaskError inside the entry callback, rather than returning a runner error.
-    ['github_read_token', {}]
   ], script = controllerScript();
   const f = await fixture(t, body => {
     if (isController(body)) return script(body);
     const step = steps[results(body.messages).length];
-    return step ? call(...step) : call(kind === 'review.pr' ? 'finish_review' : 'finish_analysis', finish);
+    return step ? call(...step) : call('finish_review', finish);
   });
-  f.put({ controller: { entries: { review: true, actions: true } }, roles: [{ role_id: 'manager', harness_ref: { id: 'scripted' } }] });
-  f.s.run("INSERT INTO tasks(id,repository_id,kind,status,summary,input,attempt,generation) VALUES('notes','r',?,'running','notes','{}',1,1)", kind);
+  f.put({ roles: [{ role_id: 'manager', harness_ref: { id: 'scripted' } }, { role_id: 'dev', harness_ref: { id: 'scripted' } }] });
+  f.s.run("INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,input,attempt,generation) VALUES('notes','r','task.request','running','notes',4,'{}',1,1)");
   const root = await mkdtemp(join(tmpdir(), 'entry-notes-')), requests = [];
   t.after(() => rm(root, { recursive: true, force: true }));
   const manager = { async call(_method, _path, input) {
@@ -635,86 +569,53 @@ for (const kind of ['review.pr', 'actions.failures']) test(`${kind} on the chose
   const task = { ...f.s.get("SELECT * FROM tasks WHERE id='notes'"), workspace_id: 'b'.repeat(48) };
   await runnerWorkspace({ type: 'workspace_init', workspace_id: task.workspace_id }, join(root, 'tasks'), join(root, 'git'), join(root, 'notes'));
   const workspace = new Workspace(f.s, manager, task, f.spec.redactor, async () => {}, () => {});
-  assert.equal((await agentLoop(f.s, task, workspace, f.spec.redactor, async () => {}, { mode: 'review', materials: [] })).summary, finish.summary);
+  const out = await runTeam({
+    ...f.spec, task, tools: [tool('write_file'), tool('finish_review')],
+    execute: async (name, args) => {
+      if (name !== 'write_file') return { error: 'unknown_tool' };
+      if (!String(args.path).startsWith('../notes/')) return { error: 'review_repository_write_forbidden' };
+      try {
+        await workspace.write('w:' + randomBytes(6).toString('hex'), args.path, Buffer.from(args.content));
+        return { written: true };
+      } catch (error) {
+        return { error: error?.detail?.includes('invalid_note_path') ? 'invalid_note_path' : (error?.code ?? error?.message ?? 'write_failed') };
+      }
+    },
+    finish: { name: 'finish_review', validate: v => v },
+  }, { prepare: async () => {}, workspace, controller: controllerWorkspace(workspace), worker: controllerWorkspace(workspace), entry: 'request' });
+  assert.equal(out.summary, finish.summary);
   const observed = results(f.requests.filter(body => !isController(body)).at(-1).messages);
-  assert.deepEqual(observed, [{ written: true }, { error: 'invalid_note_path' }, { error: 'review_repository_write_forbidden' }, { error: 'github_read_token_unavailable' }]);
+  assert.deepEqual(observed, [{ written: true }, { error: 'invalid_note_path' }, { error: 'review_repository_write_forbidden' }]);
   assert.equal(await readFile(join(root, 'notes/review-notes.md'), 'utf8'), 'Review notes.');
-  assert.deepEqual(requests.map(({ type, path, offset, final, mode }) => ({ type, path, offset, final, mode })), [
-    { type: 'workspace_write', path: '../notes/review-notes.md', offset: 0, final: true, mode: '100644' },
-    { type: 'workspace_write', path: '../notes/../src/x', offset: 0, final: true, mode: '100644' }
-  ]);
   assert.deepEqual(f.s.all("SELECT role,harness,status FROM task_runs WHERE task_id='notes' ORDER BY rowid").map(r => [r.role, r.harness, r.status]), [['manager', 'scripted', 'succeeded'], ['dev', 'scripted', 'succeeded']]);
   await assert.rejects(readFile(join(root, 'src/x')), { code: 'ENOENT' });
 });
 
-/** Install the pre-#199 V2 shape directly, without saving it through the new normalizer. */
-function installOldV2(f) {
-  const config = roleApi(f.s, admin, 'GET', rolesUrl, {}).configuration;
-  delete config.legacy;
-  config.revision = 1; config.enabled = true;
-  config.controller.entries = { development: true, request: true, review: true, actions: true };
-  // Saved before the dev role's backend applied to the review and Actions entries (no entry_harness_source).
-  delete config.follows_default;
-  for (const role of config.roles) {
-    role.revision = 1; delete role.entry_harness_source;
-    const harness = harnesses.find(h => h.id === (role.role_id === 'manager' ? 'pi' : 'scripted'));
-    role.harness_ref = { id: harness.id, version: harness.version };
-  }
-  const raw = JSON.stringify(config);
-  f.s.run('INSERT INTO settings VALUES(?,?)', 'roles:r', raw);
-  f.s.run('INSERT INTO role_config_revisions VALUES(?,?,?,?,?,?)', 'r', 1, raw, 'old-v2-fixture', 'admin', 'now');
-  return raw;
-}
-function createEntryTask(f, id, kind = 'review.pr') {
-  f.s.run("INSERT INTO tasks(id,repository_id,kind,status,summary,input,attempt,generation) VALUES(?,'r',?,'running','entry','{}',1,1)", id, kind);
-  return { ...f.s.get('SELECT * FROM tasks WHERE id=?', id), workspace_id: randomBytes(24).toString('hex') };
-}
-async function runEntry(f, task) {
-  const runner = fakeRunner(), workspace = new Workspace(f.s, runner.manager, task, f.spec.redactor, async () => {}, () => {});
-  await agentLoop(f.s, task, workspace, f.spec.redactor, async () => {}, { mode: 'review', materials: [] });
-  const run = f.s.get("SELECT * FROM task_runs WHERE task_id=? AND role='dev' ORDER BY rowid DESC LIMIT 1", task.id);
-  return JSON.parse(f.s.get('SELECT snapshot FROM role_snapshots WHERE id=?', run.role_snapshot).snapshot);
-}
-
-test('old V2 review/Actions entries keep Pi through reads and identical saves; only a changed backend opts in permanently', async t => {
-  const finish = { summary: 'Compatible entry.', requires_code_change: false, issue_requests_code: false, clarification_required: false, implementation_goal: '', request_quote: '', findings: [] };
-  const script = controllerScript(), f = await fixture(t, body => isController(body) ? script(body) : call(body.tools.some(t => t.function.name === 'finish_review') ? 'finish_review' : 'finish_analysis', finish));
-  const raw = installOldV2(f), harness = snapshot => [snapshot.harness.id, snapshot.harness.source];
-  // Neither a configuration read nor running either entry writes back a migration.
-  assert.equal(roleApi(f.s, admin, 'GET', rolesUrl, {}).configuration.roles.find(r => r.role_id === 'dev').harness_ref.id, 'scripted');
-  for (const kind of ['review.pr', 'actions.failures']) assert.deepEqual(harness(await runEntry(f, createEntryTask(f, 'old-' + kind, kind))), ['pi', 'entry_executor']);
-  assert.equal(f.s.get("SELECT value FROM settings WHERE key='roles:r'").value, raw);
-  assert.equal(f.s.get('SELECT count(*) n FROM role_config_revisions').n, 1);
-  // Development, ordinary RoleRun and QA resolution still use their own saved backend.
-  for (const role of ['dev', 'qa']) assert.deepEqual(harness(resolveRole(f.s, 'r', role, 'development.issue').snapshot), ['scripted', 'role']);
-  f.put({ roles: [{ role_id: 'dev', harness_ref: { id: 'scripted' } }] });
-  assert.equal(roleApi(f.s, admin, 'GET', rolesUrl, {}).configuration.roles.find(r => r.role_id === 'dev').entry_harness_source, undefined);
-  assert.deepEqual(harness(await runEntry(f, createEntryTask(f, 'echoed'))), ['pi', 'entry_executor']);
-  // Omitting harness_ref is also an unchanged choice.
-  roleApi(f.s, admin, 'PUT', rolesUrl, { expected_revision: 2, enabled: true, roles: [{ role_id: 'dev' }] });
-  assert.deepEqual(harness(await runEntry(f, createEntryTask(f, 'omitted'))), ['pi', 'entry_executor']);
-  f.put({ roles: [{ role_id: 'dev', harness_ref: { id: 'pi' } }] });
-  for (const kind of ['review.pr', 'actions.failures']) assert.deepEqual(harness(await runEntry(f, createEntryTask(f, 'chosen-' + kind, kind))), ['pi', 'role']);
-  f.put({ roles: [{ role_id: 'dev', harness_ref: { id: 'pi' } }] });
-  assert.deepEqual(harness(await runEntry(f, createEntryTask(f, 'repeated'))), ['pi', 'role']);
-  f.put({ roles: [{ role_id: 'dev', harness_ref: { id: 'scripted' } }] });
-  assert.deepEqual(harness(await runEntry(f, createEntryTask(f, 'chosen-scripted'))), ['scripted', 'role']);
-});
-
-test('a running old V2 review keeps its Pi binding on the next delegation; explicit role apply can adopt a changed backend', async t => {
-  const finish = { summary: 'Continued review.', requires_code_change: false, issue_requests_code: false, clarification_required: false, implementation_goal: '', request_quote: '', findings: [] };
+test('a running task keeps its pinned backend on the next delegation; explicit role apply adopts a changed backend', async t => {
+  const finish = { summary: 'Continued review.', findings: [] };
   const script = controllerScript(), f = await fixture(t, body => isController(body) ? script(body) : call('finish_review', finish));
-  installOldV2(f);
-  const task = createEntryTask(f, 'running-review'); captureTaskConfiguration(f.s, task.id);
-  // The instance and snapshot the old entry created before this release.
-  const before = roleInstance(f.s, task, 'dev', 'pi');
-  assert.equal((await runEntry(f, task)).harness.id, 'pi');
+  f.put({ roles: [{ role_id: 'manager', harness_ref: { id: 'scripted' } }, { role_id: 'dev', harness_ref: { id: 'pi' } }] });
+  f.s.run("INSERT INTO tasks(id,repository_id,kind,status,summary,input,attempt,generation) VALUES('running-review','r','task.request','running','entry','{}',1,1)");
+  const task = { ...f.s.get("SELECT * FROM tasks WHERE id='running-review'"), workspace_id: randomBytes(24).toString('hex') };
+  captureTaskConfiguration(f.s, task.id);
+  let attempt = 1;
+  const runTeamOnce = async () => {
+    const current = { ...task, attempt: attempt++ };
+    f.s.run("UPDATE role_instances SET session='[]' WHERE task_id=? AND role='manager'", task.id);
+    const runner = fakeRunner(), workspace = new Workspace(f.s, runner.manager, current, f.spec.redactor, async () => {}, () => {});
+    await runTeam({ ...f.spec, task: current, tools: [tool('finish_review')], finish: { name: 'finish_review', validate: v => v } },
+      { prepare: async () => {}, controller: controllerWorkspace(workspace), worker: controllerWorkspace(workspace), entry: 'request' });
+    const run = f.s.get("SELECT * FROM task_runs WHERE task_id=? AND role='dev' ORDER BY rowid DESC LIMIT 1", task.id);
+    return JSON.parse(f.s.get('SELECT snapshot FROM role_snapshots WHERE id=?', run.role_snapshot).snapshot);
+  };
+  const before = roleInstance(f.s, task, 'dev');
+  assert.equal((await runTeamOnce()).harness.id, 'pi');
   assert.equal(f.s.get('SELECT snapshot_id FROM role_instances WHERE id=?', before.id).snapshot_id, before.snapshot_id);
-  const selected = f.put({ roles: [{ role_id: 'dev', harness_ref: { id: 'pi' } }] });
-  assert.equal((await runEntry(f, task)).harness.id, 'pi', 'fixed task configuration is unchanged by a project save');
+  const selected = f.put({ roles: [{ role_id: 'manager', harness_ref: { id: 'scripted' } }, { role_id: 'dev', harness_ref: { id: 'scripted' } }] });
+  assert.equal((await runTeamOnce()).harness.id, 'pi', 'fixed task configuration is unchanged by a project save');
   roleApi(f.s, admin, 'POST', new URL('http://local/api/tasks/running-review/roles/apply'), { role: 'dev', expected_revision: selected.revision });
-  const adopted = await runEntry(f, task);
-  assert.deepEqual([adopted.harness.id, adopted.harness.source, adopted.config_revision], ['pi', 'role', selected.revision]);
+  const adopted = await runTeamOnce();
+  assert.deepEqual([adopted.harness.id, adopted.harness.source, adopted.config_revision], ['scripted', 'role', selected.revision]);
 });
 
 test('worker roles choose their backend, Manager and QA only Pi; container CLIs use gateway relay, reserve subscription mode, and new roles default to Pi', async t => {

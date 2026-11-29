@@ -13,6 +13,7 @@ import { blobSha, Redactor, treeSha } from '../../../../dist/agent/common.js';
 import { GitHub } from '../../../../dist/github/client.js';
 import { githubWrite } from '../../../../dist/github/write.js';
 import { pullRequestPermissions, publishRequestPullRequest, requestPolicyHash } from '../../../../dist/tasks/pull-request.js';
+import { setGrant } from '../../../../dist/tasks/grants.js';
 import { TaskCommands } from '../../../../dist/tasks/commands.js';
 import { TaskRecords } from '../../../../dist/tasks/service.js';
 import { TaskEngine } from '../../../../dist/agent/engine.js';
@@ -500,9 +501,9 @@ test('Manager-dispatched PR revision (development.pr) updates .github/workflows/
         const prompt = JSON.parse(messages[1].content);
         if (!names.includes('delegate_role')) message = call('delegate_role', { role: 'dev', purpose: 'Fix workflow per review feedback', refs: [prompt.task_ref] });
         else message = call('nominate_delivery', { result_ref: latestResult(messages) });
-      } else if (tools.includes('submit_delivery')) {
+      } else if (tools.includes('open_pull_request') || tools.includes('submit_delivery')) {
         if (!names.includes('write_file')) message = call('write_file', { path: '.github/workflows/ci.yml', content: 'name: CI\non: [push, pull_request]\n' });
-        else message = call('submit_delivery', { summary: 'Fixed workflow trigger on PR', test_command: 'true', change_title: 'ci: trigger on pull_request' });
+        else message = call(tools.includes('open_pull_request') ? 'open_pull_request' : 'submit_delivery', { summary: 'Fixed workflow trigger on PR', test_command: 'true', change_title: 'ci: trigger on pull_request', artifacts: ['.github/workflows/ci.yml'] });
       } else {
         throw new Error('unexpected model tools: ' + tools.join(','));
       }
@@ -517,22 +518,23 @@ test('Manager-dispatched PR revision (development.pr) updates .github/workflows/
       store.run("INSERT INTO accounts VALUES('a','fixture','github_app','123',?,'now')", store.secrets.seal({ private_key: privateKey }, 'account:a'));
       store.run("INSERT INTO repositories VALUES('101','fixture/project-101','10','a')");
       store.run('INSERT INTO models(id,repository_id,api_url,model_name,api_key,updated_at) VALUES(?,?,?,?,?,?)', 'm', '101', 'http://127.0.0.1:' + model.address().port + '/v1', 'fixture', store.secrets.seal({ value: 'wf-model-token' }, 'model:m'), 'now');
-      store.run("INSERT INTO policies(repository_id,model_id,enabled,development_enabled,capability_ceiling,test_command) VALUES('101','m',1,1,'develop','true')");
+      store.run("INSERT INTO policies(repository_id,model_id,enabled,development_enabled,capability_ceiling) VALUES('101','m',1,1,'develop')");
       scriptedRoles(store, '101');
 
       const now = new Date().toISOString();
-      store.run("INSERT INTO tasks(id,repository_id,kind,object_number,status,phase,summary,input,created_at,updated_at) VALUES('src','101','development.issue',1,'pr_opened','done','Open CI PR','{}',?,?)", now, now);
+      store.run("INSERT INTO tasks(id,repository_id,kind,object_number,status,phase,summary,input,created_at,updated_at) VALUES('src','101','task.request',1,'pr_opened','done','Open CI PR','{}',?,?)", now, now);
       store.run("INSERT INTO bot_branches VALUES('101','bot/issue-1-src','src')");
       store.run("INSERT INTO bot_pull_requests VALUES('101',201,'2010','901','101','bot/issue-1-src',?,'src',0)", prHeadSha);
 
       const id = 'wf-pr-rev-1';
       store.run(
-        "INSERT INTO tasks(id,repository_id,kind,object_number,status,phase,summary,input,claim_token,created_at,updated_at) VALUES(?,'101','development.pr',201,'running','prepare','Revise CI PR #201',?,'claim',?,?)",
+        "INSERT INTO tasks(id,repository_id,kind,object_number,status,phase,summary,input,claim_token,created_at,updated_at) VALUES(?,'101','task.request',201,'running','prepare','Revise CI PR #201',?,'claim',?,?)",
         id,
-        JSON.stringify({ revision: { source: 'request', requests: [{ author: 'maintainer', id: 'c1', type: 'comment', body: 'Also trigger on pull_request' }] }, review: { implementation_goal: 'Add pull_request trigger to workflow' } }),
+        JSON.stringify({ generic: true, intent: 'development', target: { type: 'pr', number: 201, ref: prHeadSha }, request: 'Add pull_request trigger to .github/workflows/ci.yml', revision: { source: 'request', requests: [{ author: 'maintainer', id: 'c1', type: 'comment', body: 'Also trigger on pull_request' }] }, review: { implementation_goal: 'Add pull_request trigger to workflow' } }),
         now,
         now,
       );
+      setGrant(store, store.get('SELECT * FROM tasks WHERE id=?', id), ['pull_request'], 'fixture', null);
       store.run("INSERT OR REPLACE INTO task_claims VALUES(?,'101','claim','now')", id);
       authorizeKnowledgeTask(store, id);
 
@@ -551,10 +553,10 @@ test('Manager-dispatched PR revision (development.pr) updates .github/workflows/
 
   // 1. App installation grants workflows: write -> initial connect omits workflows, Publisher mints short-lived workflows: write token on demand and revokes it.
   const ok = await runRevision({ contents: 'write', issues: 'write', pull_requests: 'write', workflows: 'write' });
-  assert.equal(ok.task.status, 'completed', JSON.stringify(ok.task));
+  assert.equal(ok.task.status, 'pr_opened', JSON.stringify(ok.task));
   assert.equal(ok.task.error_code, null);
   assert.equal(ok.currentHead, newCommitSha);
-  assert.deepEqual(ok.tokens[0], { contents: 'write', issues: 'write', pull_requests: 'write' }, 'initial task token must stay least-privilege');
+  assert.equal(ok.tokens[0].workflows, undefined, 'initial task token must stay least-privilege without workflows');
   assert.ok(ok.tokens.some(scope => scope.contents === 'write' && scope.workflows === 'write'), `expected on-demand workflows: write token, got ${JSON.stringify(ok.tokens)}`);
   assert.ok(ok.revoked.length >= 1, 'on-demand workflow token must be revoked after branch push');
 

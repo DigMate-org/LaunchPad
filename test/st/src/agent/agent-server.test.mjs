@@ -29,7 +29,7 @@ test('the Docker model fixture serves checked Manager decisions and preserves ta
   assert.equal(h.store.get('SELECT count(*) n FROM tasks').n, 0);
   await run();
   const review = h.store.get('SELECT * FROM tasks'); assert.equal(review.kind, 'task.request');
-  assert.equal(JSON.parse(review.input).executor_role, 'reviewer');
+  assert.equal(JSON.parse(review.input).executor_role, undefined);
   const comment = (id, body) => queueWebhook(h.store, '101', 'issue_comment', { action: 'created', issue, sender, comment: { id, body, author_association: 'MEMBER' } }, 'fixture-comment-' + id);
   comment(31, 'Also explain numeric inputs.'); await run();
   assert.equal(h.store.get('SELECT count(*) n FROM tasks').n, 1);

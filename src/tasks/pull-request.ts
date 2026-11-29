@@ -14,6 +14,10 @@ import { grantedWrites, projectRefusal, pullRequestQaRequired, sourceRefusal } f
 import { taskPermissions } from './configuration.js';
 import { TaskRecords } from './service.js';
 import { stopAboveCeiling } from '../projects/ceiling.js';
+import { actionsConfigurationError, actionsSourceIssue } from '../actions/safety.js';
+import { taskBasis } from '../dispatch/basis.js';
+import { developmentReady } from '../review/queue.js';
+import { developmentLabel } from '../rules/service.js';
 
 export const isRequestedTask = (task: { kind?: unknown }) => ['task.request', 'task.development'].includes(String(task.kind ?? ''));
 
@@ -176,6 +180,23 @@ export async function publishRequestPullRequest(store: Store, task: Row, redacto
   try {
     const candidate = loadDevelopmentCandidate(store, String(task.id))!;
     await github.connect(true, undefined, pullRequestPermissions(candidate));
+    const input = (() => { try { return JSON.parse(String(task.input || '{}')); } catch { return {}; } })();
+    const basis = taskBasis(store, String(task.id));
+    if (basis?.kind === 'label' && input?.target?.type === 'issue' && Number.isSafeInteger(Number(input.target.number))) {
+      const issueNumber = Number(input.target.number);
+      const currentIssue = await github.object('review.issue', issueNumber);
+      if (!developmentReady(currentIssue, developmentLabel(store, String(task.repository_id)))) {
+        stop('development_not_approved', 'waiting_permission', `Issue #${issueNumber} 不再满足开发条件：开发标签已被移除。`);
+      }
+    }
+    const actionsIssue = actionsSourceIssue(store, task as { repository_id: string; kind: string; object_number: number; input?: string });
+    if (actionsIssue !== null) {
+      const configuration = actionsConfigurationError(github);
+      if (configuration) {
+        store.run('UPDATE actions_failure_scans SET error=?,configured_at=NULL WHERE repository_id=?', configuration, task.repository_id);
+        stop(configuration, 'waiting_configuration');
+      }
+    }
     const publisher = new Publisher(store, github, task, validate, undefined, log, undefined, undefined, gitCache);
     const commit = await publisher.branch(candidate);
     const pr = await publisher.pullRequest(candidate, commit);

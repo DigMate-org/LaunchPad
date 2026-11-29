@@ -181,7 +181,7 @@ function summarizeLogStep(log, index) {
   } else if (value.type === 'fault') {
     defaultOpen = true;
     const cause = log.cause;
-    caption = cause ? `暂停或异常 · ${cause.label}` : `异常 · ${taskErrorText(value.code)}`;
+    caption = cause ? `暂停或失败 · ${cause.label}` : `暂停或失败 · ${taskErrorText(value.code)}`;
     badgeNode = state(value.state);
     if (value.detail) bodyNodes.push(element('p', value.detail, 'say'));
     if (cause) bodyNodes.push(element('p', '处理：' + cause.action, 'fault-action'));
@@ -542,7 +542,11 @@ function renderRoleRunTimeline(task, logs, roleRuns, container) {
     const blockSig = JSON.stringify([block.state, block.verdict_badge, block.summary, modelMeta, totalSteps, durText, stepSpecs.map(s => [s.key, s.caption])]);
 
     let outer = existingNodes.get(runId);
-    const wantedOpen = foldState.outer.has(runId) ? foldState.outer.get(runId) : !!block.default_open;
+    const hasFault = stepSpecs.some(s => s.defaultOpen);
+    const taskUnhealthy = !['succeeded', 'completed', 'pr_opened', 'running'].includes(String(task.status || ''));
+    const wantedOpen = foldState.outer.has(runId)
+      ? foldState.outer.get(runId)
+      : Boolean(block.default_open || (hasFault && taskUnhealthy));
 
     if (!outer) {
       outer = element('details', '', `role-run-fold role-run-${block.state}`);

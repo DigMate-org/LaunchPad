@@ -301,8 +301,8 @@ function objectFacts(object: any) {
 const commentFacts = (comment: any) => comment ? { id: String(comment.id ?? ''), author: comment.user?.login ?? null, association: comment.author_association ?? null, body: clip(comment.body, 2000), url: comment.html_url ?? null } : undefined;
 // The reply work type (former custom workflows): offered beside the review on Issue and pull request events. The Manager
 // prompt says when it applies; it was never what the control plane did by default.
-function replyOption(object: 'issue' | 'pr', number: number, head: string | null, input: Json, key: string, delivery: string): CreateOption {
-  return { id: 'reply', work: 'reply', title: `通用回复 #${number}`, spec: { type: 'reply', kind: object === 'pr' ? 'workflow.pr' : 'workflow.issue', number, head, input, key, delivery } };
+function replyOption(_object: 'issue' | 'pr', number: number, head: string | null, input: Json, key: string, delivery: string): CreateOption {
+  return { id: 'reply', work: 'reply', title: `通用回复 #${number}`, spec: { type: 'generic', number, head, input, key, delivery } };
 }
 /**
  * The Manager event of one webhook delivery, after the control plane's filters: drafts, closed objects, the bot's own
@@ -334,11 +334,11 @@ function webhookEvent(store: Store, repositoryId: string, event: string, payload
     const asks = (trigger as any)?.actor_type === 'Bot' || ['OWNER', 'MEMBER', 'COLLABORATOR'].includes(association);
     const own = object === 'pr' ? botPullRequest(store, repositoryId, target) : null, request = own && asks ? revisionRequest(p, trigger) : null;
     const revision: CreateOption | null = request ? { id: 'development', work: 'development.pr', title: `修订 bot PR #${number}`, default: false,
-      spec: { type: 'object', kind: 'development.pr', number, head, input: { revision: { source: 'request', requests: [request] } }, delivery, requests: [request] } } : null;
+      spec: { type: 'generic', number, head, input: { revision: { source: 'request', requests: [request] } }, delivery, requests: [request] } } : null;
     return { ...base(type, `${type}:${number}:${discriminator}`, object, number, `${type === `${object === 'pr' ? 'pull_request' : 'issue'}.mention` ? '提到 bot' : '更新'}：${clip(target?.title, 120)} #${number}`,
       { object: objectFacts(target), trigger, ...(development ? { development: developmentFacts(development) } : {}), ...(object === 'pr' ? { bot_pull_request: Boolean(own), ...(own ? { revisions: revisionFacts(store, repositoryId, number, (trigger as any)?.actor_id) } : {}) } : {}), ...extra }),
       options: [{ id: 'review', work: kind, title: `${object === 'pr' ? '检视 PR' : '检视 Issue'} #${number}`, default: true,
-        spec: { type: 'object', kind, number, head, input, delivery, comment_id: review.commentId ?? null, update_id: review.commentId ? null : delivery } },
+        spec: { type: 'generic', number, head, input, delivery, comment_id: review.commentId ?? null, update_id: review.commentId ? null : delivery } },
         replyOption(object, number, head, input, discriminator, delivery), ...(development ? [development.option] : []), ...(revision ? [revision] : [])],
       merge: { key: merge, data: { ...trigger, object: p.issue || p.pull_request, comment: p.comment, review: p.review, ...(request ? { revision_request: request } : {}) }, trigger, head,
         kinds: own ? ['development.pr', kind] : updateKinds(object, kind, trigger) } };
@@ -357,7 +357,7 @@ function webhookEvent(store: Store, repositoryId: string, event: string, payload
       const development = developmentOffer(store, repositoryId, issue, number, delivery);
       return { ...base('issue.opened', `issue.opened:${number}`, 'issue', number, `Issue 打开：${clip(issue.title, 120)} #${number}`,
         { object: objectFacts(issue), ...(development ? { development: developmentFacts(development) } : {}) }),
-        options: [{ id: 'review', work: 'review.issue', title: `检视 Issue #${number}`, default: true, spec: { type: 'object', kind: 'review.issue', number, head: null, input: payload, delivery } },
+        options: [{ id: 'review', work: 'review.issue', title: `检视 Issue #${number}`, default: true, spec: { type: 'generic', number, head: null, input: payload, delivery } },
           replyOption('issue', number, null, payload, 'opened', delivery), ...(development ? [development.option] : [])] };
     }
     if (action === 'labeled') {
@@ -411,7 +411,7 @@ function webhookEvent(store: Store, repositoryId: string, event: string, payload
         ...(activeWork && hasRepositoryActiveWork(activeWork) ? { repository_active_work: activeWork } : {}),
       }),
         options: [{ id: 'review', work: 'review.pr', title: `检视 PR #${number}（${head.slice(0, 7)}）`, default: true, ...(pushed ? { unless_continued: true } : {}),
-          spec: { type: 'object', kind: 'review.pr', number, head, input: payload, delivery } },
+          spec: { type: 'generic', number, head, input: payload, delivery } },
           replyOption('pr', number, head, { ...payload, pull_request: pr }, head, delivery)],
         ...(pushed ? { merge: { key: `${repositoryId}:review.pr:${number}:head:${head}`, data: trigger, trigger, head, kinds: ['review.pr'] } } : {}) };
     }
@@ -484,7 +484,7 @@ function developmentOffer(store: Store, repositoryId: string, issue: any, number
   const result = review?.result ? JSON.parse(review.result) : null, assignees = assigneesOf(issue);
   if (!actionsDevelopmentAllowed(store, repositoryId, number)) return null;
   const option: CreateOption = { id: 'development', work: 'development.issue', title: `开发 Issue #${number}`,
-    spec: { type: 'object', kind: 'development.issue', number, head: null, delivery, source_task: review?.id ?? null, update_id: delivery,
+    spec: { type: 'generic', number, head: null, delivery, source_task: review?.id ?? null, update_id: delivery,
       input: { review: result, object_hash: digest(JSON.stringify([issue.title, issue.body])) } } };
   return { option, assignees, review: result ? { task_id: String(review!.id), summary: clip(result.summary, 1500), ...(result.recommendation ? { recommendation: clip(result.recommendation, 1500) } : {}), ...(result.conclusion ? { conclusion: result.conclusion } : {}) } : null };
 }

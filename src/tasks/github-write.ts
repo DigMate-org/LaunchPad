@@ -5,7 +5,7 @@ import { GitHub } from '../github/client.js';
 import { hostedMediaUrl } from '../github/hosted-pr-media.js';
 import { collectPullRequestMedia, commentMediaSchema, planMarkdownMedia, publishHostedMedia, type StoredMedia } from '../github/pull-request-media.js';
 import { githubWrite, type WriteResource, type WriteOperation } from '../github/write.js';
-import { githubWriteAllowed } from '../roles/permissions.js';
+import { githubWriteAllowed, githubWrites } from '../roles/permissions.js';
 import { taskActingRole, taskRolePolicies, sourcePolicies } from './management.js';
 import { effectiveWrites } from './grants.js';
 import { pullRequestRefusal } from './pull-request.js';
@@ -411,6 +411,7 @@ export async function publishReviewDelivery(
   guard: () => Promise<void>,
   log: (value: any) => void = () => {},
   apiUrl?: string,
+  options?: { validate?: (fetched?: any) => Promise<void>; onFirstWrite?: () => void; files?: any[] },
 ): Promise<Record<string, any>> {
   const repo = store.get('SELECT * FROM repositories WHERE id=?', task.repository_id)!;
   const github = new GitHub(store, repo, redactor, guard, apiUrl);
@@ -418,7 +419,12 @@ export async function publishReviewDelivery(
   try {
     await github.connect(true, undefined, { issues: 'write', pull_requests: 'write' });
     const targetObj = await github.object(normalized.target.type === 'pr' ? 'review.pr' : 'review.issue', normalized.target.number);
-    const files = normalized.target.type === 'pr' ? await github.pages(github.path(`/pulls/${normalized.target.number}/files`)) : [];
+    await options?.validate?.(targetObj);
+    const files = normalized.target.type === 'pr'
+      ? (Array.isArray(options?.files) && (!task.head_sha || targetObj.head?.sha === task.head_sha)
+          ? options!.files
+          : await github.pages(github.path(`/pulls/${normalized.target.number}/files`)))
+      : [];
 
     // Verify inline diff positions against live PR files before sending ANY GitHub write.
     if (normalized.target.type === 'pr') {
@@ -445,7 +451,7 @@ export async function publishReviewDelivery(
     const setting = store.get('SELECT review_language FROM policies WHERE repository_id=?', task.repository_id)?.review_language;
     const language = reviewLanguage(setting, `${targetObj?.title ?? ''}\n${targetObj?.body ?? ''}\n${normalized.summary}`);
     const scope = normalized.key ? `${publicationScope(task)}:review:${normalized.key}` : publicationScope(task);
-    const publisher = new Publisher(store, github, task, guard, undefined, log, undefined, scope);
+    const publisher = new Publisher(store, github, task, guard, undefined, log, options?.onFirstWrite, scope);
 
     const behaviorChanges =
       normalized.target.type === 'pr'
@@ -479,12 +485,17 @@ export async function publishReviewDelivery(
       renderedSummary = rendered[0]!;
       renderedFindings = normalized.findings.map((f, index) => ({ ...f, body: rendered[index + 1]! }));
     }
+    const reviewedHeads = Array.isArray(taskInput.heads) && taskInput.heads.length
+      ? taskInput.heads
+      : Array.isArray(taskInput.reviewed_heads)
+        ? taskInput.reviewed_heads
+        : [];
     const reviewPayload = {
       summary: renderedSummary,
       findings: renderedFindings,
       resolved_comments: normalized.resolved_comments,
       reviewed_sha: reviewedSha,
-      reviewed_heads: Array.isArray(taskInput.reviewed_heads) ? taskInput.reviewed_heads : [],
+      reviewed_heads: reviewedHeads,
       coverage: normalized.target.type === 'pr'
         ? [`PR #${normalized.target.number}`, `${files.length} changed file(s)`]
         : [`Issue #${normalized.target.number}`],
@@ -522,6 +533,7 @@ export async function publishReviewDelivery(
       ok: true,
       target: normalized.target,
       reviewed_sha: reviewedSha,
+      reviewed_heads: reviewedHeads,
       review_id: outputs.length > 1 ? outputs[0]?.id ?? null : null,
       summary_comment_id: summaryCommentOut?.id ?? null,
       summary_url: summaryCommentOut?.html_url ?? null,
@@ -658,6 +670,10 @@ export function grantedTaskWrite(
           return { error: 'github_write_scope_forbidden', tool: 'github_write', detail: scopedCheck.detail };
         }
       }
+      const roleHasGithubWrite = taskRolePolicies(store, task).every(p => githubWrites(p));
+      if (!roleHasGithubWrite && !(hasScopedPrWrite && scopedCheck.allowed && !pullRequestRefusal(store, task))) {
+        return { error: 'write_not_allowed', tool: 'github_write', detail: 'The active role does not have GitHub write permission for this route.' };
+      }
       const context = {
         store,
         repository,
@@ -668,7 +684,7 @@ export function grantedTaskWrite(
         actor: { kind: 'task' as const, role: taskActingRole(store, task), task_id: String(task.id) },
         allowed: (resource: string, operation?: 'create' | 'reply' | 'labels') => {
           const liveEffective = effectiveWrites(store, task, sourcePolicies(store, task));
-          if (liveEffective.includes('github') && sourcePolicies(store, task).every(policy => githubWriteAllowed(policy, resource, operation))) {
+          if (liveEffective.includes('github') && taskWriteAllowed(store, task, resource as WriteResource, operation)) {
             return true;
           }
           if (liveEffective.includes('pull_request') && resource === 'pull_requests' && !pullRequestRefusal(store, task) && scopedCheck.allowed) {

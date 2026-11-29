@@ -8,6 +8,7 @@ import {traceEvent} from '../tasks/trace.js';
 import { roleHarness, runsInTaskCheckout } from './harness.js';
 import {stop} from '../agent/common.js';
 import type {Row} from '../storage/database.js';
+import type {PiConversation} from '../agent/pi.js';
 import type {RoleRunOptions} from './run.js';
 
 async function observerSnapshot(workspace:Workspace) {
@@ -32,7 +33,7 @@ export async function candidateCheckout(source:Pick<Workspace,'store'|'manager'|
  * Roles within the same task share `workspace` directly in place so dependencies (`node_modules`), build caches and test
  * artifacts produced by `dev` remain available to `test`, `reviewer`, `ux` and `qa` without re-cloning.
  */
-export function roleWorkspaces(workspace:Workspace){
+export function roleWorkspaces(workspace:Workspace,conversation?:PiConversation|(()=>PiConversation|undefined)){
  const context=new AsyncLocalStorage<{space:Workspace;role:string;run_id?:string;observer?:{local_sha:string;tree_sha:string}}>();
  let fallback=workspace;
  const setActive=(space:Workspace)=>{const current=context.getStore();if(current)current.space=space;else fallback=space;};
@@ -52,8 +53,8 @@ export function roleWorkspaces(workspace:Workspace){
    traceEvent(workspace.store,workspace.task.id,'role_candidate',{role,version:snapshot.tree_sha,sha:snapshot.local_sha,workspace_id:workspace.task.workspace_id,...(worktreeId?{worktree_id:worktreeId}:{})},workspace.task.trace_run_id);
    return undefined;
   },
-  controller:roleBackendWorkspace(workspace),
-  worker:roleBackendWorkspace(()=>context.getStore()?.space??fallback),
+  controller:roleBackendWorkspace(workspace,conversation),
+  worker:roleBackendWorkspace(()=>context.getStore()?.space??fallback,conversation),
  };
 }
 
@@ -64,7 +65,7 @@ const computerEgress=(environment:any)=>typeof environment?.computer?.egress==='
 /**
  * A Pi session lives in a separate empty workspace. Backends with native task tools start in the active checkout.
  */
-export function roleBackendWorkspace(workspaceOrGetter:Workspace|(()=>Workspace)):NonNullable<RoleRunOptions['prepare']>{
+export function roleBackendWorkspace(workspaceOrGetter:Workspace|(()=>Workspace),conversation?:PiConversation|(()=>PiConversation|undefined)):NonNullable<RoleRunOptions['prepare']>{
  return async(instance,resolved)=>{
   const workspace=typeof workspaceOrGetter==='function'?workspaceOrGetter():workspaceOrGetter;
   if(runsInTaskCheckout(roleHarness(resolved.snapshot.harness.id))){
@@ -97,21 +98,10 @@ export function roleBackendWorkspace(workspaceOrGetter:Workspace|(()=>Workspace)
    store.run('UPDATE role_instances SET runtime=? WHERE id=?',JSON.stringify({workspace_id:space.task.workspace_id,generation:task.generation,created_at:new Date().toISOString()}),instance.id);
   }
   const live=space;
+  const liveConversation=typeof conversation==='function'?conversation():conversation;
   let egress=false;try{egress=computerEgress(await workspace.manager.call('GET','/v1/projects/'+task.repository_id));}catch{}
-  return {roleWorkspace:workspace,containerOptions:{manager:workspace.manager,egress},pi:{workspace:live,resume,key:'pi:'+live.task.workspace_id,runtime:{version:resolved.snapshot.harness.version,report:report(live,instance,resolved.snapshot.harness.version,resume?'native_resume':'new_session')}},release:()=>live.release(false)};
+  return {roleWorkspace:workspace,containerOptions:{manager:workspace.manager,egress},pi:{workspace:live,...(liveConversation?{conversation:liveConversation}:{}),resume,key:'pi:'+live.task.workspace_id,runtime:{version:resolved.snapshot.harness.version,report:report(live,instance,resolved.snapshot.harness.version,resume?'native_resume':'new_session')}},release:()=>live.release(false)};
  };
 }
 /** Compatibility name: controllers use the same backend preparation as every other role. */
 export const controllerWorkspace = roleBackendWorkspace;
-/**
- * The entry executor: the workflow's own Pi session in the task workspace, now run as the dev role assignment. Its tools,
- * permissions and finish come from the workflow profile exactly as before. A session that survived an interruption in
- * this workspace is reattached (the runner never starts a second process for one workspace).
- */
-export function executorWorkspace(workspace:Workspace,session:NonNullable<import('../agent/pi.js').PiRoleEnvironment['session']>,round:string):NonNullable<RoleRunOptions['prepare']>{
- return async(instance,resolved)=>{
-  const state=await piState(workspace),resume=!!state&&['running','completed','review_ready','review_resuming'].includes(state.state);
-  // Operation keys of this call only: a later call in the same attempt sends its own configuration.
-  return {pi:{workspace,session,resume,key:'pi:'+round,runtime:{version:resolved.snapshot.harness.version,report:report(workspace,instance,resolved.snapshot.harness.version,resume?'native_resume':'new_session')}}};
- };
-}

@@ -38,7 +38,7 @@ test('任务详情和待处理列表的来源用白话写明从哪来、交给�
       ['source-review', '来源：角色委派 · 调度组交给retired-role'],
       ['reviewing', '来源：有人手动创建 · 交给Reviewer'],
       ['developed', '来源：连续会话 · Dev自己执行'],
-      ['failed-review', '来源：角色委派 · 按原执行流程处理'],
+      ['failed-review', '来源：角色委派 · 由 Manager 团队处理'],
       ['reviewed', '来源：其他来源 · 调度组交给Independent QA'],
       ['developed-review', '来源：角色委派 · 调度组交给复核小组']
     ];

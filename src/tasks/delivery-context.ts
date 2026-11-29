@@ -1,5 +1,6 @@
 import type { Store, Row } from '../storage/database.js';
 import { blobValue } from '../storage/payloads.js';
+import { isBotPullRequest, resolveBotIdentity } from '../github/identity.js';
 import { changedWorkflowPaths, type CandidateFileEntry } from '../github/workflow-changes.js';
 import { effectiveWrites, grantedWrites } from './grants.js';
 import { sourcePolicies } from './management.js';
@@ -24,6 +25,9 @@ export interface ChangeSummary {
 
 export interface DeliveryContext {
   target: Record<string, unknown> | null;
+  bot_login: string | null;
+  bot_actor_id: string | null;
+  bot_pull_request?: boolean;
   base_branch: string | null;
   base_sha: string | null;
   base_ref_sha?: string;
@@ -37,6 +41,9 @@ export interface DeliveryContext {
 
 export interface DeliveryHandoff {
   target: Record<string, unknown> | null;
+  bot_login: string | null;
+  bot_actor_id: string | null;
+  bot_pull_request?: boolean;
   goal: string | null;
   intended_delivery: DeliveryKind;
   actual_delivery: DeliveryKind;
@@ -194,6 +201,18 @@ export function buildDeliveryContext(store: Store, task: Row): DeliveryContext {
     (isSha40(task?.head_sha) ? String(task.head_sha).toLowerCase() : null);
   const baseRefSha = isSha40(input?.base_ref_sha) ? input.base_ref_sha.toLowerCase() : undefined;
   const botPr = input?.bot_pr && typeof input.bot_pr === 'object' ? input.bot_pr : null;
+  const repoId = String(task?.repository_id ?? '');
+  const botIdentity = resolveBotIdentity(store, repoId, {
+    login: typeof input?.target_meta?.bot_login === 'string' ? input.target_meta.bot_login : null,
+    actorId: input?.target_meta?.bot_actor_id ?? null,
+  });
+  const isPrTarget = target?.type === 'pr' || Boolean(botPr?.number);
+  const prTargetNumber = Number(target?.type === 'pr' ? (target as any).number : (botPr?.number ?? task?.object_number));
+  const botPullRequest = isPrTarget
+    ? (typeof input?.target_meta?.bot_pull_request === 'boolean'
+        ? input.target_meta.bot_pull_request
+        : Boolean(botPr?.number) || isBotPullRequest(store, repoId, prTargetNumber, { prAuthorId: input?.object?.user?.id, botActorId: botIdentity.bot_actor_id }))
+    : undefined;
   const shaLabel = baseSha ? baseSha.slice(0, 12) : 'unknown';
   const branchLabel = baseBranch ? `'${baseBranch}'` : 'the repository default branch';
 
@@ -212,6 +231,9 @@ export function buildDeliveryContext(store: Store, task: Row): DeliveryContext {
 
   return {
     target,
+    bot_login: botIdentity.bot_login,
+    bot_actor_id: botIdentity.bot_actor_id,
+    ...(isPrTarget ? { bot_pull_request: botPullRequest } : {}),
     base_branch: baseBranch,
     base_sha: baseSha,
     ...(baseRefSha && baseRefSha !== baseSha ? { base_ref_sha: baseRefSha } : {}),
@@ -297,9 +319,9 @@ export function buildDeliveryHandoff(
   const snapshotFiles: CandidateFileEntry[] | null = Array.isArray(snapshotFilesRaw) ? snapshotFilesRaw : null;
   const changes: ChangeSummary | null = currentFiles && snapshotFiles ? summarizeFileChanges(currentFiles, snapshotFiles) : null;
 
-  // Read latest delivery_nominated event if it corresponds to this candidate (newer than or matching latest worker result).
+  // Read latest delivery_nominated or manager_direct_delivery event if it corresponds to this candidate.
   const nomRow = store.get(
-    "SELECT id,data FROM task_history WHERE task_id=? AND type='delivery_nominated' ORDER BY id DESC LIMIT 1",
+    "SELECT id,type,data FROM task_history WHERE task_id=? AND type IN ('delivery_nominated','manager_direct_delivery') ORDER BY id DESC LIMIT 1",
     task.id,
   );
   const latestWorkerId = store.get(
@@ -327,8 +349,25 @@ export function buildDeliveryHandoff(
     (typeof claims?.change_title === 'string' && claims.change_title) ||
     null;
 
+  const repoId = String(task?.repository_id ?? '');
+  const botIdentity = resolveBotIdentity(store, repoId, {
+    login: typeof input?.target_meta?.bot_login === 'string' ? input.target_meta.bot_login : null,
+    actorId: input?.target_meta?.bot_actor_id ?? null,
+  });
+  const botPr = input?.bot_pr && typeof input.bot_pr === 'object' ? input.bot_pr : null;
+  const isPrTarget = target?.type === 'pr' || Boolean(botPr?.number);
+  const prTargetNumber = Number(target?.type === 'pr' ? (target as any).number : (botPr?.number ?? task?.object_number));
+  const botPullRequest = isPrTarget
+    ? (typeof input?.target_meta?.bot_pull_request === 'boolean'
+        ? input.target_meta.bot_pull_request
+        : Boolean(botPr?.number) || isBotPullRequest(store, repoId, prTargetNumber, { prAuthorId: input?.object?.user?.id, botActorId: botIdentity.bot_actor_id }))
+    : undefined;
+
   return {
     target,
+    bot_login: botIdentity.bot_login,
+    bot_actor_id: botIdentity.bot_actor_id,
+    ...(isPrTarget ? { bot_pull_request: botPullRequest } : {}),
     goal: typeof contract?.goal === 'string' ? contract.goal : typeof input?.request === 'string' ? input.request : null,
     intended_delivery: intended,
     actual_delivery: actualDelivery,

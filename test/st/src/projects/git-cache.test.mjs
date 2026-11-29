@@ -19,6 +19,7 @@ import { once } from 'node:events';
 import { harness, setup, account, repository, pinLegacyTaskConfiguration } from '../../../fixtures/helpers.mjs';
 import { Workspace as ControlWorkspace } from '../../../../dist/agent/workspace.js';
 import { TaskEngine } from '../../../../dist/agent/engine.js';
+import { piRuntime } from '../../../../dist/agent/pi.js';
 import { queueWebhook } from '../../../../dist/review/queue.js';
 import { dispatchContext } from '../../../../dist/dispatch/store.js';
 import { Store } from '../../../../dist/storage/database.js';
@@ -155,9 +156,12 @@ test('review tasks on one commit share the mirror and the computer store: the se
     const request = body.request, read = reads(request); if (read) return read;
     // The real runner operations, with the computer's task and store directories under the test root.
     const answer = run => run.then(result => ({ ok: true, result }), error => ({ ok: false, error: 'runner_operation_failed', detail: error.message }));
-    if (['workspace_init', 'workspace_write', 'workspace_snapshot', 'workspace_worktree_create', 'workspace_worktree_bind', 'workspace_context', 'workspace_read'].includes(request.type)) return answer(runnerWorkspace(request, join(u.root, 'tasks'), join(u.root, 'store'), undefined, join(u.root, 'worktrees')));
+    if (request.type === 'workspace_agent_runtime') return { ok: true, result: { ...piRuntime } };
+    if (request.type === 'workspace_agent_start') return { ok: true, result: { started: true } };
+    if (['workspace_agent_gateway', 'workspace_agent_config'].includes(request.type)) return { ok: true, result: { written: true } };
+    if (['workspace_init', 'workspace_write', 'workspace_snapshot', 'workspace_finalize', 'workspace_worktree_create', 'workspace_worktree_bind', 'workspace_context', 'workspace_read'].includes(request.type)) return answer(runnerWorkspace(request, join(u.root, 'tasks'), join(u.root, 'store'), undefined, join(u.root, 'worktrees')));
     if (request.type.startsWith('git_')) return answer(storeOperation(request, join(u.root, 'store')));
-    if (request.type === 'workspace_agent_poll') return { ok: true, result: { state: 'completed', result: { summary: 'Reviewed.', findings: [], requires_code_change: false, issue_requests_code: false, clarification_required: false, implementation_goal: '', request_quote: '' } } };
+    if (request.type === 'workspace_agent_poll') return { ok: true, result: { state: 'completed', result: { submitted: true, submission_name: 'post_review', submission: { summary: 'Reviewed.', findings: [], recommendation: 'comment' } } } };
     return { ok: true, result: {} };
   } };
   let engine; const u = await upstream(t);
@@ -207,18 +211,22 @@ test('review tasks on one commit share the mirror and the computer store: the se
   assert.ok(!JSON.stringify(h.store.all('SELECT content FROM task_logs')).includes(token));
 });
 
-test('#769 without a role team the review agent is offered the workspace choice; a review that never needs the files makes no worktree', async t => {
+test('#769 the unified Manager review is offered the workspace choice; a review that never needs the files makes no worktree', async t => {
   const u = await upstream(t), configs = {}, published = [];
   const manager = { call: async (_method, path, body) => {
     if (!path.endsWith('/execute')) return { repository_id: '101', state: 'ready', generation: 1, desired: 'ready', revision: 1 };
     const request = body.request, answer = run => run.then(result => ({ ok: true, result }), error => ({ ok: false, error: 'runner_operation_failed', detail: error.message }));
     if (request.type.startsWith('git_')) return answer(storeOperation(request, join(u.root, 'store')));
+    if (request.type === 'workspace_agent_runtime') return { ok: true, result: { ...piRuntime } };
+    if (request.type === 'workspace_agent_start') return { ok: true, result: { started: true } };
+    if (request.type === 'workspace_agent_gateway') return { ok: true, result: { written: true } };
+    if (request.type === 'workspace_finalize') return { ok: true, result: { tree_sha: '0'.repeat(40), local_sha: u.second, files: [] } };
     if (['workspace_context', 'workspace_read', 'workspace_worktree_create', 'workspace_worktree_bind', 'workspace_worktree_inspect'].includes(request.type))
       return answer(runnerWorkspace(request, join(u.root, 'tasks'), join(u.root, 'store'), undefined, join(u.root, 'worktrees')));
     if (request.type === 'workspace_agent_config') { configs[request.workspace_id] = (configs[request.workspace_id] || '') + Buffer.from(request.base64, 'base64').toString('utf8'); return { ok: true, result: { written: true } }; }
     if (request.type !== 'workspace_agent_poll') return { ok: true, result: {} };
-    // The agent answers from the Issue alone: it never reads a repository file or runs a command.
-    return { ok: true, result: { state: 'completed', result: { summary: 'Answered.', findings: [], requires_code_change: false, issue_requests_code: false, clarification_required: false, implementation_goal: '', request_quote: '' } } };
+    // The Manager answers directly from the Issue alone: it never reads a repository file or runs a command.
+    return { ok: true, result: { state: 'completed', result: { submitted: true, submission_name: 'post_review', submission: { summary: 'Answered.', findings: [], recommendation: 'comment' } } } };
   } };
   const github = createServer(async (req, res) => {
     let raw = ''; for await (const chunk of req) raw += chunk;
@@ -239,15 +247,15 @@ test('#769 without a role team the review agent is offered the workspace choice;
   const model = (await admin('/api/models', 'POST', { repository_id: '101', api_url: 'https://model.invalid/v1', api_key: 'fixture-model-key', model_name: 'fixture' })).value.model;
   await admin('/api/repositories/101/policy', 'PATCH', { review_enabled: true, model_id: model.id });
   await h.hook(a.path, a.secret, 'issue-1', { repository: { id: 101 }, action: 'opened', issue: { number: 1, title: 'Release', body: 'How do releases work?' } });
-  // This fixture exercises the historical route without a role team; current projects use Manager by default.
   pinLegacyTaskConfiguration(h.store); engine.tick(); await Promise.all(engine.active.values());
   const task = h.store.get('SELECT * FROM tasks');
   assert.equal(task.status, 'succeeded', task.error_code);
-  // The agent was offered the three tools, as control-plane tools, with the rule in its system prompt and its commit in context.
-  const config = JSON.parse(configs[task.workspace_id]);
+  // The Manager was offered the three workspace tools as control-plane tools, with its commit in prompt.workspace.
+  const config = JSON.parse(Object.values(configs).at(-1));
   assert.deepEqual(['list_workspaces', 'use_workspace', 'create_workspace'].map(name => [config.tools.some(tool => tool.function.name === name), config.control_tools.includes(name)]), Array(3).fill([true, true]));
-  assert.match(config.system, /Repository workspace: this task holds no worktree until it first needs repository files/);
-  assert.deepEqual(JSON.parse(task.input).context.workspace, { commit: u.second, mode: 'read', worktree: 'not_bound', binding: 'The first repository read or command binds an unchanged worktree of this commit that no task holds, or a new one.' });
+  const promptWorkspace = JSON.parse(config.prompt).workspace;
+  assert.deepEqual([promptWorkspace.commit, promptWorkspace.mode, promptWorkspace.worktree], [u.second, 'read', 'not_bound']);
+  assert.match(promptWorkspace.instruction, /list_workspaces|use_workspace|create_workspace/);
   // The task worked in its task directory alone: no worktree was made or taken, and the plan was never carried out.
   assert.deepEqual([exists(join(u.root, 'worktrees')), exists(join(u.root, 'tasks', task.workspace_id, 'repo')), h.store.get('SELECT count(*) n FROM worktree_bindings').n], [false, false, 0]);
   assert.deepEqual({ ...h.store.get('SELECT state,decided_by FROM worktree_plans WHERE task_id=?', task.id) }, { state: 'planned', decided_by: null });
@@ -605,7 +613,10 @@ test('a push while a review runs joins it: the worktree moves to the new head an
     if (!path.endsWith('/execute')) return { repository_id: '101', state: 'ready', generation: 1, desired: 'ready', revision: 1 };
     const request = body.request, read = reads(request); if (read) return read;
     const answer = run => run.then(result => ({ ok: true, result }), error => ({ ok: false, error: 'runner_operation_failed', detail: error.message }));
-    if (['workspace_init', 'workspace_write', 'workspace_snapshot', 'workspace_worktree_create', 'workspace_worktree_bind', 'workspace_advance', 'workspace_context', 'workspace_read'].includes(request.type))
+    if (request.type === 'workspace_agent_runtime') return { ok: true, result: { ...piRuntime } };
+    if (request.type === 'workspace_agent_start') return { ok: true, result: { started: true } };
+    if (['workspace_agent_gateway', 'workspace_agent_config'].includes(request.type)) return { ok: true, result: { written: true } };
+    if (['workspace_init', 'workspace_write', 'workspace_snapshot', 'workspace_finalize', 'workspace_worktree_create', 'workspace_worktree_bind', 'workspace_advance', 'workspace_context', 'workspace_read'].includes(request.type))
       return answer(runnerWorkspace(request, join(u.root, 'tasks'), join(u.root, 'store'), undefined, join(u.root, 'worktrees')));
     if (request.type.startsWith('git_')) return answer(storeOperation(request, join(u.root, 'store')));
     if (request.type === 'workspace_agent_boundary') {
@@ -620,7 +631,7 @@ test('a push while a review runs joins it: the worktree moves to the new head an
       context = dispatchContext(h.store, h.store.get("SELECT * FROM dispatch_events WHERE type='pull_request.synchronize'"));
       return { ok: true, result: { state: 'running', boundary: { id: '2'.repeat(48), stage: 'turn' } } };
     }
-    return { ok: true, result: { state: 'completed', result: { summary: 'Reviewed.', findings: [], requires_code_change: false, issue_requests_code: false, clarification_required: false, implementation_goal: '', request_quote: '' } } };
+    return { ok: true, result: { state: 'completed', result: { submitted: true, submission_name: 'post_review', submission: { summary: 'Reviewed.', findings: [], recommendation: 'comment' } } } };
   } };
   const github = createServer(async (req, res) => {
     let raw = ''; for await (const chunk of req) raw += chunk;

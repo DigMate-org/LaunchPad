@@ -82,10 +82,11 @@ export function reviewUpdateFacts(store: Store, task: Row, limit = 20) {
   const current = store.get('SELECT id,input,head_sha FROM tasks WHERE id=?', task.id) ?? task;
   // The same updates a publication would carry to the next round, so the Manager is never told of one that would be skipped.
   const through = resultCoverage(current, latest ? JSON.parse(latest.data).result : null), updates = roundUpdatesAfter(store, current, through);
+  const isPrTask = task.kind === 'review.pr' || (() => { try { return JSON.parse(String(current.input || '{}'))?.target?.type === 'pr'; } catch { return false; } })();
   return { result_ref: latest ? 'task_history:' + latest.id : null, covered_through: through, uncovered_count: updates.length,
     uncovered: updates.slice(-limit).map(updateFact),
     instruction: updates.length
-      ? `${updates.length} update(s) of this ${task.kind === 'review.pr' ? 'pull request' : 'Issue'} came after what ${latest ? 'the latest Dev result' : 'any Dev result so far'} covers (oldest first; at most the newest ${limit} are listed). `
+      ? `${updates.length} update(s) of this ${isPrTask ? 'pull request' : 'Issue'} came after what ${latest ? 'the latest Dev result' : 'any Dev result so far'} covers (oldest first; at most the newest ${limit} are listed). `
         + 'Unless you act, the platform publishes a QA-approved result as it is, and these updates start the next round of this review after publication, which revises the same summary comment. '
         + 'To answer them before publishing, delegate dev to revise the review and name the updates in the purpose; to publish now, nominate the result as usual. Either way they are answered.'
       : 'No update came after what the latest Dev result covers.' };

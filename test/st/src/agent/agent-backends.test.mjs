@@ -130,8 +130,8 @@ test('real Pi workers and fresh QA use controlled tools and a fixed candidate un
   let devRef;
   const f = await fixture(t, body => {
     const system = text(body.messages[0].content), names = (body.tools ?? []).map(t => t.function.name), done = observations(body);
-    if (system.includes('Coordinate only.')) {
-      if (!called(body, 'write_file')) return call('write_file', { path: 'forbidden.md', content: 'denied' });
+    if (names.includes('delegate_role')) {
+      if (!called(body, 'submit_acceptance')) return call('submit_acceptance', { outcome: 'pass', reason: 'denied' });
       const refs = done.filter(o => o.result_ref).map(o => o.result_ref);
       if (refs.length < 3) return call('delegate_role', { role: ['dev', 'reviewer', 'test'][refs.length], purpose: 'Inspect the actual report', refs: ['task:t'] });
       devRef = refs[0]; return call('nominate_delivery', { result_ref: devRef });
@@ -173,7 +173,7 @@ test('real Pi workers and fresh QA use controlled tools and a fixed candidate un
   assert.equal(qaRuns.length, 2); assert.ok(qaRuns.every(r => r.harness === 'pi' && r.recovery_mode === 'fresh_evaluation'));
   const qaRequests = f.requests.filter(b => text(b.messages[0].content).includes('independent delivery acceptance evaluator'));
   assert.ok(qaRequests.length >= 4); assert.ok(qaRequests.every(b => !JSON.stringify(b.messages).includes('WRITER_PRIVATE_CONTEXT')));
-  assert.ok(f.s.get("SELECT 1 FROM task_history WHERE type='capability_denied' AND json_extract(data,'$.role')='manager' AND json_extract(data,'$.tool')='write_file'"));
+  assert.ok(f.s.get("SELECT 1 FROM task_history WHERE type='capability_denied' AND json_extract(data,'$.role')='manager' AND json_extract(data,'$.tool')='submit_acceptance'"));
   const qaSessions = f.s.all("SELECT data FROM task_history WHERE type='harness_started' AND json_extract(data,'$.role')='qa'").map(r => JSON.parse(r.data).workspace_id);
   assert.equal(new Set(qaSessions).size, 2);
 });

@@ -12,12 +12,14 @@ const promptFile = (name: string) => readFileSync(resolve(import.meta.dirname, '
 const stripHeading = (text: string) => text.trim().replace(/^#[ \t]+[^\n]+\n+/, '').trim();
 const hash16 = (text: string) => createHash('sha256').update(text.trim()).digest('hex').slice(0, 16);
 
-// Pre-#1122 built-in manager-dispatch.md hashes (full and H1-stripped) so unmodified legacy revisions are recognized cleanly.
+// Pre-#1122 and prior built-in manager-dispatch.md hashes (full and H1-stripped) so unmodified legacy revisions are recognized cleanly.
 const earlierDispatchHashes = new Set([
   '57b06db8f2d9276d',
   '94f14da27cf23355',
   'c21b41c681765459',
   '00e8a509bb03f722',
+  '10b1bf2a7811f8e7',
+  'e3136e327b4575be',
 ]);
 
 // Former built-in Actions analysis text (with and without its heading).
@@ -112,6 +114,11 @@ export function migrateRetireWorkTypes(store: Store): void {
     const now = new Date().toISOString();
     store.run(
       "UPDATE tasks SET status='cancelled',error_code='work_removed',claim_token=NULL,next_run_at=0,updated_at=? WHERE kind='gate.onboarding' AND status NOT IN ('succeeded','pr_opened','completed','cancelled','superseded','failed')",
+      now,
+    );
+    // Retire any lingering non-terminal legacy single-agent tasks on upgrade while preserving historical rows for read-only display.
+    store.run(
+      "UPDATE tasks SET status='cancelled',error_code='legacy_work_retired',claim_token=NULL,next_run_at=0,updated_at=? WHERE kind IN ('review.issue','review.pr','development.issue','development.pr','workflow.issue','workflow.pr','actions.failures') AND status NOT IN ('succeeded','pr_opened','completed','cancelled','superseded','failed')",
       now,
     );
   });

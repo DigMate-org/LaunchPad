@@ -4,9 +4,9 @@ import {once} from 'node:events';
 import {rmSync} from 'node:fs';
 import {harness,setup,account,repository,pinLegacyTaskConfiguration} from './helpers.mjs';
 import {TaskEngine} from '../../dist/agent/engine.js';
+import {piRuntime} from '../../dist/agent/pi.js';
 import {treeSha} from '../../dist/agent/common.js';
 import {captureTaskConfiguration} from '../../dist/tasks/configuration.js';
-import { scriptedRoles } from './scripted-roles.mjs';
 
 export async function emptyRepositoryFixture(t,options={}){
   let branch='empty',generation=1,engine;const comments=[],operations=[],repoLabels=new Map(),commit='a'.repeat(40),tree=options.files?treeSha(options.files):'b'.repeat(40);
@@ -41,18 +41,56 @@ export async function emptyRepositoryFixture(t,options={}){
     return send({},404);
   });server.listen(0,'127.0.0.1');await once(server,'listening');
   const githubUrl='http://127.0.0.1:'+server.address().port;
+  const configChunks=new Map(),configs=new Map();
+  const isRetryWs=ws=>Boolean(configs.get(ws)?.tools?.some(t=>t.function.name==='submit_retry_decision'));
+  const normalizePollResult=(ws,res)=>{
+    const r=res?.result;
+    if(!r||r.state!=='completed'||!r.result||r.result.submitted!==undefined||typeof r.result.summary!=='string')return res;
+    const tools=(configs.get(ws)?.tools??[]).map(t=>t.function.name);
+    if(tools.includes('post_review')){
+      const raw=r.result;
+      return {...res,result:{...r,result:{submitted:true,submission_name:'post_review',submission:{
+        summary:raw.summary,
+        findings:Array.isArray(raw.findings)?raw.findings:[],
+        recommendation:raw.recommendation??(raw.requires_code_change?'request_changes':'comment'),
+        ...(raw.conclusion?{conclusion:raw.conclusion}:{}),
+        ...(Array.isArray(raw.labels)?{labels:raw.labels}:{}),
+        ...(Array.isArray(raw.resolved_comments)?{resolved_comments:raw.resolved_comments}:{}),
+        ...(Array.isArray(raw.overlapping_work)?{overlapping_work:raw.overlapping_work}:{}),
+      }}}};
+    }
+    if(tools.includes('submit_report')){
+      return {...res,result:{...r,result:{submitted:true,submission_name:'submit_report',submission:{summary:r.result.summary,artifacts:Array.isArray(r.result.artifacts)?r.result.artifacts:[]}}}};
+    }
+    return res;
+  };
   const manager={call:async(method,path,body)=>{
     if(path.endsWith('/execute')){
-      operations.push(body.request.type);
-      if(options.execute){const result=await options.execute(body.request);if(result)return result;}
-      const result=body.request.type==='workspace_snapshot'?{tree_sha:body.request.tree_sha}:body.request.type==='workspace_agent_poll'?{state:'completed',result:{summary:'Reviewed the initial commit.',findings:[],requires_code_change:false,issue_requests_code:false,clarification_required:false,implementation_goal:'',request_quote:''}}:{};
-      return {ok:true,result};
+      const req=body.request,ws=req.workspace_id;
+      if(req.type==='workspace_agent_config'){
+        const list=configChunks.get(ws)??[];
+        if(req.offset===0)list.length=0;
+        list.push(Buffer.from(req.base64,'base64'));
+        configChunks.set(ws,list);
+        if(req.final){try{configs.set(ws,JSON.parse(Buffer.concat(list).toString('utf8')));}catch{}}
+      }
+      if(isRetryWs(ws)&&['workspace_agent_start','workspace_agent_poll'].includes(req.type)){
+        return {ok:true,result:req.type==='workspace_agent_start'?{started:true}:{state:'completed',result:{submitted:true,submission_name:'submit_retry_decision',submission:{action:'continue_retry',reason:'Fixture keeps the existing retry scenario running'}}}};
+      }
+      operations.push(req.type);
+      if(options.execute){const result=await options.execute(req);if(result)return req.type==='workspace_agent_poll'?normalizePollResult(ws,result):result;}
+      if(req.type==='workspace_agent_runtime')return {ok:true,result:{...piRuntime}};
+      const result=req.type==='workspace_snapshot'?{tree_sha:req.tree_sha}
+        :req.type==='workspace_finalize'?{tree_sha:tree,local_sha:commit,files:options.files||[]}
+        :req.type==='workspace_agent_start'?{started:true}
+        :['workspace_agent_gateway','workspace_agent_config','workspace_context'].includes(req.type)?{written:true}
+        :req.type==='workspace_agent_poll'?{state:'completed',result:{summary:'Reviewed the initial commit.',findings:[],requires_code_change:false,issue_requests_code:false,clarification_required:false,implementation_goal:'',request_quote:''}}:{};
+      const out={ok:true,result};
+      return req.type==='workspace_agent_poll'?normalizePollResult(ws,out):out;
     }
     return {repository_id:'101',state:'ready',generation,desired:'ready',revision:1};
   }};
   const h=await harness(undefined,manager,store=>({engine:engine=new TaskEngine(store,manager,githubUrl, undefined, options.evaluate??acceptanceFixture)})),{admin,password}=await setup(h),a=await account(admin);await repository(admin,a.id,'101');
-  // Pre-Manager protocol snapshots: the roles of such a task (the Manager's retry decision included) run in process.
-  scriptedRoles(h.store,'101');
   const model=(await admin('/api/models','POST',{repository_id:'101',api_url:options.modelUrl??githubUrl+'/v1',api_key:'fixture-key',model_name:'fixture-model'})).value.model;
   await admin('/api/repositories/101/policy','PATCH',{review_enabled:true,model_id:options.modelConfigured===false?null:model.id});
   await h.hook(a.path,a.secret,'first-issue',{repository:{id:101},action:'opened',issue:{number:1,title:'First issue',body:'Please review this project.'}});
@@ -60,7 +98,7 @@ export async function emptyRepositoryFixture(t,options={}){
   if(options.taskKind){
     // Set up the requested task family before execution, rather than revising an already fixed review configuration.
     h.store.run('UPDATE tasks SET kind=? WHERE id=?',options.taskKind,taskId);
-    if(options.taskKind.startsWith('development.'))h.store.run("UPDATE policies SET capability_ceiling='develop',development_enabled=1 WHERE repository_id='101'");
+    if(options.taskKind.startsWith('development.')||options.taskKind==='task.development')h.store.run("UPDATE policies SET capability_ceiling='develop',development_enabled=1 WHERE repository_id='101'");
     h.store.run('DELETE FROM task_execution_configs WHERE task_id=?',taskId);captureTaskConfiguration(h.store,taskId);
   }
   pinLegacyTaskConfiguration(h.store, taskId);

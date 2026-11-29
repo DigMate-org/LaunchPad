@@ -63,6 +63,8 @@ export interface AgentSpec<T> {
   harnessTurnLimit?:number;
   /** Content-addressed read-only skill set materialized on the control plane (`skill-store` volume). */
   harnessSkillSet?: import('../roles/skill-store.js').MaterializedSkillSet | null;
+  /** Console-configured project instruction rule blocks appended to the role system prompt without duplicating them in prompt JSON. */
+  projectRuleBlocks?: string[];
   /** Pinned skill revision identifiers for audit / RunContext (`skill_revisions`). */
   harnessSkillRevisions?: string[];
   /** A native turn may end without proposing a business delivery. The caller records/coordinates that observation. */

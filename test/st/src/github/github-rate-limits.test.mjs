@@ -6,7 +6,7 @@ import { once } from 'node:events';
 import { generateKeyPairSync } from 'node:crypto';
 import { harness, setup, account, repository, testPassword } from '../../../fixtures/helpers.mjs';
 import { TaskEngine } from '../../../../dist/agent/engine.js';
-import { enqueue } from '../../../../dist/review/queue.js';
+import { setGrant } from '../../../../dist/tasks/grants.js';
 import { InstallationSync } from '../../../../dist/app/installations.js';
 import { appBucket, installationBucket, userBucket, bucketName, observe, record, refused, blockedUntil, rateLimitView } from '../../../../dist/github/rate-limits.js';
 import { Store } from '../../../../dist/storage/database.js';
@@ -58,8 +58,10 @@ async function fixture(t, { computer = 'ready' } = {}) {
   const a = await account(admin, { type: 'github_app', app_id: '123', private_key: privateKey, token: undefined }); await repository(admin, a.id, '101');
   const model = (await admin('/api/models', 'POST', { repository_id: '101', api_url: 'https://model.invalid/v1', api_key: 'fixture-model-key', model_name: 'fixture' })).value.model;
   await admin('/api/repositories/101/policy', 'PATCH', { review_enabled: true, model_id: model.id });
-  h.store.transaction(() => enqueue(h.store, '101', 'review.pr', 7, head, { number: 7 }));
-  const id = h.store.get("SELECT id FROM tasks WHERE kind='review.pr' AND object_number=7").id;
+  const id = 'rate-limit-pr-7';
+  h.store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,head_sha,input) VALUES(?,'101','task.request','queued','Review PR #7',7,?,?)",
+    id, head, JSON.stringify({ generic: true, intent: 'review', target: { type: 'pr', number: 7, ref: head }, request: 'Review PR #7' }));
+  setGrant(h.store, h.store.get('SELECT * FROM tasks WHERE id=?', id), ['review'], 'fixture', null);
   const run = async () => { h.store.run('UPDATE tasks SET next_run_at=0 WHERE id=?', id); requests.length = 0; engine.tick(); await engine.active.get(id); return h.store.get('SELECT * FROM tasks WHERE id=?', id); };
   return { h, admin, account: a, state, reset, requests, run, sync };
 }

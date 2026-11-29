@@ -569,6 +569,7 @@ export function piAdapter<T>(session: PiSession<T>) {
 export interface PiRoleEnvironment {
   workspace: Workspace;
   session?: Pick<PiSession<any>, 'config' | 'conversation' | 'platform' | 'repository' | 'token' | 'createPullRequest' | 'publication' | 'complete'>;
+  conversation?: PiConversation;
   resume?: boolean;
   key?: string;
   runtime?: PiSession<any>['runtime'];

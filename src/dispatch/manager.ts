@@ -38,6 +38,7 @@ import {
 } from './store.js';
 import { isRefusal, promptRevision, verifyBasis } from './basis.js';
 import { GitHub } from '../github/client.js';
+import { resolveBotIdentity } from '../github/identity.js';
 import { scheduledCheckDecision } from './schedule.js';
 import { listRepositorySubscriptionsForManager, managerEventSubscriptionTool } from '../tasks/event-subscriptions.js';
 import { executeSubmitFeedback, feedbackGuidance, isFeedbackEnabled, SUBMIT_FEEDBACK_TOOL_NAME, submitFeedbackTool } from '../feedback/tool.js';
@@ -51,9 +52,9 @@ const reason = { type: 'string', description: 'Why, in one or two sentences of S
 const decisionTools = [
   fn(
     'create_task',
-    'Create a generic task (task.request) for this event. Pick role from the project\'s enabled worker roles for non-PR work (for example "reviewer" for PR/Issue review or discussion reply, "test" to check out and run tests/diagnosis, "dev" to investigate an Actions failure). Always omit role for pull_request development tasks: the Task Manager coordinates the team (dev, plus independent reviewer and test when appropriate before QA, skipping observers only for trivial wording/comment/docs edits with checks_note), because the platform does not review the bot\'s pull request after it opens. On an open bot PR, prefer continue_task on its resumable task in work.continue instead of creating a duplicate task. Grant only the writes needed ("review" for post_review, "pull_request" for push_bot_branch + scoped bot-PR github_write + open_pull_request fallback, "github" for full github_write, "actions_rerun" for rerun_failed_run, or [] for a read-only/test report), and optionally pass target ({type:"issue"|"pr"|"branch"|"commit", number?, ref?}; defaults to this event\'s object). For domain events (release observation/notes and scheduled checks), pass work with the domain option id. When the control plane refuses a creation (capability ceiling, active or resumable PR task, or missing basis), nothing is created and the refusal comes back so you can reply or continue_task instead.',
+    'Create a unified generic task (task.request) handled in Task Manager team mode for this event. Every task runs under the Task Manager team, which completes simple tasks (Q&A, routine reviews, triage replies, simple diagnostics, transient CI reruns, tiny docs/copy edits) directly without forced delegation and delegates complex or substantial code-changing work to dev, reviewer, test, or ux before independent QA. On an open bot PR, prefer continue_task on its resumable task in work.continue instead of creating a duplicate task. Grant only the writes needed ("review" for post_review, "pull_request" for push_bot_branch + scoped bot-PR github_write + open_pull_request fallback, "github" for full github_write, "actions_rerun" for rerun_failed_run, or [] for a read-only/test report), and optionally pass target ({type:"issue"|"pr"|"branch"|"commit", number?, ref?}; defaults to this event\'s object). For domain events (release observation/notes and scheduled checks), pass work with the domain option id. When the control plane refuses a creation (capability ceiling, active or resumable PR task, or missing basis), nothing is created and the refusal comes back so you can reply or continue_task instead.',
     {
-      role: { type: 'string', description: 'Executor role id for non-PR tasks (e.g. reviewer, test, dev). Always omit for pull_request development so the Task Manager coordinates the team.' },
+      role: { type: 'string', description: 'Optional advisory role hint (e.g. reviewer, test, dev); every task runs in Task Manager team mode and may be omitted.' },
       writes: {
         type: 'array',
         items: { type: 'string' },
@@ -157,12 +158,12 @@ const TERMINAL_TASK_STATUSES = new Set(['succeeded', 'pr_opened', 'completed', '
 
 const registerRule = fn(
   'register_rule',
-  'Register a standing rule so that later routine events like this one are handled directly without calling you: event type, optional label conditions, and action (create, continue, continue_active, continue_or_create, or ignore). For create and continue_or_create, specify role (e.g. "reviewer" or "test") and optional writes (["review"], ["github"], ["actions_rerun"]; never ["pull_request"]). Rules are kept with the Manager\'s revisions and editable in 角色 → Manager.',
+  'Register a standing rule so that later routine events like this one are handled directly without calling you: event type, optional label conditions, and action (create, continue, continue_active, continue_or_create, or ignore). For create and continue_or_create, specify writes (["review"], ["github"], ["actions_rerun"]; never ["pull_request"]) and an optional advisory role hint; created tasks always run in Task Manager team mode. Rules are kept with the Manager\'s revisions and editable in 角色 → Manager.',
   {
     id: { type: 'string', description: 'A short stable id, lower case, for example docs-label-ignore' },
     event: { type: 'string', description: 'The event type, for example issue.labeled' },
     action: { type: 'string', enum: [...ruleActions] },
-    role: { type: 'string', description: 'For create and continue_or_create: target role id, for example reviewer' },
+    role: { type: 'string', description: 'Optional advisory role hint for create and continue_or_create (every task runs in Task Manager team mode)' },
     writes: { type: 'array', items: { type: 'string', enum: ['review', 'github', 'actions_rerun'] } },
     work: { type: 'string', description: 'Legacy shorthand if omitted role' },
     reason,
@@ -243,10 +244,7 @@ export async function managerDecision(store: Store, context: DispatchContext, gi
     if (event.lease && !renewDispatchLease(store, event)) throw new InvalidDecision('dispatch_lease_lost', 'The event was claimed again.');
   };
   const repository = store.get('SELECT * FROM repositories WHERE id=?', repositoryId)!;
-  const botActor = store.hasTable('github_actors')
-    ? store.get('SELECT login FROM github_actors WHERE account_id=?', repository.account_id)
-    : undefined;
-  const botLogin = typeof botActor?.login === 'string' && botActor.login.trim() ? botActor.login.trim() : null;
+  const botIdentity = resolveBotIdentity(store, repositoryId);
   const scopes = () => githubReadScopes(live());
   const tokens = new ReadTokens(store, repository, redactor, guard, githubUrl, scopes(), scopes), explorer = new RepositoryExplorer(tokens, redactor, guard);
   const writeScope = 'dispatch:' + event.id;
@@ -806,7 +804,7 @@ export async function managerDecision(store: Store, context: DispatchContext, gi
           unavailable: context.unavailable.map(({ id, work, code, reason }) => ({ id, work, code, reason })),
           continue: context.continuations.map(({ id, ...task }) => task),
         },
-        github: { repository: repository.full_name, bot_login: botLogin, writes_made: earlierWrites(store, writeScope) },
+        github: { repository: repository.full_name, bot_login: botIdentity.bot_login, bot_actor_id: botIdentity.bot_actor_id, writes_made: earlierWrites(store, writeScope) },
       }),
     },
   ];

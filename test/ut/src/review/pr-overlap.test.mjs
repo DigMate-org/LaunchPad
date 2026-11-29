@@ -106,7 +106,7 @@ test('idle repository keeps pull_request.opened fast path with zero linked-Issue
   const ctx = dispatchContext(store, events[0]);
   const ruled = ruleDecision(store, ctx, () => true);
   assert.equal(ruled?.decision, 'create');
-  assert.equal(ruled?.role, 'reviewer');
+  assert.equal(ruled?.role, null);
   assert.deepEqual(ruled?.writes, ['review']);
 });
 

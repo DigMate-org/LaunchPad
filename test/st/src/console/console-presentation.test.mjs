@@ -59,7 +59,7 @@ test('under the controller the next step names the role at work, its executor an
   const view = taskPage(t, task, roles, handoffs); await view.open();
   assert.equal(view.next(), 'Release reviewer（Codex）正在做主控交给它的工作：Check the redirect against the criteria');
   const side = view.side();
-  assert.match(side, /角色协调：主控 Delivery lead（Pi）按需委派工作/); assert.match(side, /独立 QA\n运行过 1 次，每次都是新的上下文/);
+  assert.match(side, /团队协作：主控 Delivery lead（Pi）按需委派工作（简单任务也可直接完成）/); assert.match(side, /独立 QA\n运行过 1 次，每次都是新的上下文/);
   assert.match(side, /委派记录\ndev\nNative\n已交回\nImplement the redirect fix/); assert.match(side, /Release reviewer\nCodex\n进行中\nCheck the redirect against the criteria\n看的是候选版本 tree98765432/);
   // The delegation list is a record, not a plan or a grant.
   assert.match(side, /这不是预设流程，也不授予权限/);

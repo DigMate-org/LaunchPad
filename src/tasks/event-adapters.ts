@@ -4,8 +4,10 @@ import { TaskRecords } from './service.js';
 import type { Store, Row } from '../storage/database.js';
 import type { GitHub } from '../github/client.js';
 import type { Redactor } from '../agent/common.js';
-import type { PlatformTools } from '../agent/loop.js';
 import { randomId } from '../core/security.js';
+
+/** The platform's write tools for an event task, by tool name: the control plane performs the write and answers the agent. */
+export type PlatformTools = Record<string, (id: string, args: any) => Promise<any>>;
 
 export interface EventTarget {
   sha: string;

@@ -25,7 +25,10 @@ test('rejections distinguish record type, role, stale results and inaccessible r
  const f=fixture(t);const record=(task,type,data)=>traceEvent(f.s,task,type,data);
  const version=record('child','version_reference',{purpose:'workspace_head'});
  assert.throws(()=>nominationSource(f.s,f.task,version),e=>e.clues.reason==='record_type_mismatch'&&e.clues.observed.record_type==='version_reference');
- const review=record('parent','role_result',{role:'reviewer'});assert.throws(()=>nominationSource(f.s,f.task,review),e=>e.clues.reason==='role_mismatch');
+ const review=record('parent','role_result',{role:'reviewer',contract_revision:f.records.get('parent').revision,result:{summary:'review findings'}});
+ assert.equal(nominationSource(f.s,f.task,review).role,'reviewer');
+ const qaRes=record('parent','role_result',{role:'qa'});assert.throws(()=>nominationSource(f.s,f.task,qaRes),e=>e.clues.reason==='role_mismatch');
+ const mgrRes=record('parent','role_result',{role:'manager'});assert.throws(()=>nominationSource(f.s,f.task,mgrRes),e=>e.clues.reason==='role_mismatch');
  const secret=record('stranger','role_result',{role:'dev',secret:'not accessible'});assert.throws(()=>nominationSource(f.s,f.task,secret),e=>e.clues.reason==='reference_not_found_or_inaccessible'&&!JSON.stringify(e.clues).includes('stranger'));
  const revision=f.records.get('parent').revision;const a=record('parent','role_result',{role:'dev',contract_revision:revision,result:{summary:'older'}}),b=record('parent','role_result',{role:'dev',contract_revision:revision,result:{summary:'latest'}});
  assert.throws(()=>nominationSource(f.s,f.task,a),e=>e.code==='role_nomination_stale'&&e.clues.available_result_refs.includes(b));assert.equal(nominationSource(f.s,f.task,b).result.summary,'latest');

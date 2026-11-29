@@ -71,7 +71,14 @@ export function shouldRunQa(store: Store, task: Row, candidate?: any): boolean {
   if (genericTask(task) && !softwareRequest(task)) {
     const report = candidate?.artifacts?.find((a: any) => a?.kind === 'report')?.content as any;
     if (report?.delivery === 'review') return true;
-    const isTestDiagnosis = (() => { try { return JSON.parse(String(task.input || '{}')).executor_role === 'test'; } catch { return false; } })();
+    const isTestDiagnosis = (() => {
+      try {
+        const parsed = JSON.parse(String(task.input || '{}'));
+        return parsed.executor_role === 'test' || parsed.suggested_role === 'test' || parsed.intent === 'test';
+      } catch {
+        return false;
+      }
+    })();
     if (isTestDiagnosis) return hasExternalTaskWrite(store, String(task.id));
     const hasFileDeliverable = Array.isArray(report?.artifacts) && report.artifacts.length > 0;
     return hasFileDeliverable || hasExternalTaskWrite(store, String(task.id));

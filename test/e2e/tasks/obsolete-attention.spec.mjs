@@ -7,7 +7,7 @@ test('自动移出待处理的任务写明原因，详情里仍可点「重试�
   const h=await emptyRepositoryFixture(undefined);
   try{
     h.setBranch('ready');
-    h.store.run("INSERT INTO tasks(id,repository_id,object_number,kind,status,error_code,summary,input,created_at,updated_at) VALUES('older-401','101',1,'review.issue','waiting_permission','github_permission_401','First issue',?,'2026-11-01T00:00:00.000Z','2026-11-01T00:00:00.000Z')",JSON.stringify({title:'First issue'}));
+    h.store.run("INSERT INTO tasks(id,repository_id,object_number,kind,status,error_code,summary,input,created_at,updated_at) VALUES('older-401','101',1,'task.request','waiting_permission','github_permission_401','First issue',?,'2026-11-01T00:00:00.000Z','2026-11-01T00:00:00.000Z')",JSON.stringify({generic:true,intent:'review',target:{type:'issue',number:1},title:'First issue'}));
     h.store.run("INSERT INTO task_logs(id,task_id,content,created_at) VALUES('older-fault','older-401',?,'2026-11-01T00:00:00.000Z')",JSON.stringify({type:'fault',state:'waiting_permission',code:'github_permission_401',detail:'GitHub 请求 GET /repos/fixture/project-101/issues/1 返回 HTTP 401：Bad credentials'}));
     // The newer review of the same Issue starts and takes the older wait out of 待处理.
     await h.run();

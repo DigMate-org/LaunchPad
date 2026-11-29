@@ -9,8 +9,13 @@ export function deliveryResult(store:Store,row:any){
     const issue=row.event==='issues'&&payload.action==='opened'&&payload.issue&&!payload.issue.pull_request;
     const pr=row.event==='pull_request'&&['opened','ready_for_review','synchronize'].includes(payload.action)&&payload.pull_request?.draft!==true;
     const object=issue?payload.issue:pr?payload.pull_request:null;
-    if(object){const key=`${row.repository_id}:review.${issue?'issue':'pr'}:${object.number||payload.number}:${issue?'opened':object.head?.sha}`;
-      tasks=store.all('SELECT id,kind,object_number,status FROM tasks WHERE unique_key=?',key);if(tasks.length)reason='duplicate';}
+    if(object){const number=object.number||payload.number,head=object.head?.sha;
+      const legacyKey=`${row.repository_id}:review.${issue?'issue':'pr'}:${number}:${issue?'opened':head}`;
+      const dispatchPrefix=issue
+        ?`${row.repository_id}:dispatch:${row.repository_id}:issue.opened:${number}:%`
+        :`${row.repository_id}:dispatch:${row.repository_id}:pull_request.${payload.action==='synchronize'?'synchronize':'opened'}:${number}:${head}:%`;
+      tasks=store.all('SELECT id,kind,object_number,status FROM tasks WHERE unique_key=? OR unique_key LIKE ? ORDER BY created_at,id',legacyKey,dispatchPrefix);
+      if(tasks.length)reason='duplicate';}
   }else if(tasks.length)reason='tasks_created';
   if(row.duplicate)reason='duplicate';
   else if(row.status!=='accepted')reason=row.status;

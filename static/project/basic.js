@@ -2,12 +2,10 @@
 const modelSources = { role: '角色', project: '项目默认', local_config: '项目电脑内自行配置' };
 
 /**
- * The roles the controller may delegate in one entry (src/roles/team.ts, src/agent/loop.ts). Development and ordinary
- * requests offer every enabled writer and observer role; review and Actions analysis offer only Dev, whose work stays
- * on the entry's own Pi executor. QA is never delegated: it accepts the candidate the controller nominates.
+ * The roles the controller may delegate in one entry (src/roles/team.ts). Unified project requests offer every
+ * enabled writer and observer role; QA is never delegated and accepts candidates nominated or submitted for delivery.
  */
-const entryWorkers = (config, entry) => ['review', 'actions'].includes(entry) ? config.roles.filter(role => role.role_id === 'dev')
-  : config.roles.filter(role => role.enabled && ['writer', 'observer'].includes(role.kind));
+const entryWorkers = (config, _entry) => config.roles.filter(role => role.enabled && ['writer', 'observer'].includes(role.kind));
 const workerNames = roles => roles.map(role => roleLabel(role.role_id, role.name)).join('、') || '无';
 const entryDevText = config => { const dev = entryDevBackend(config); return `只委派 ${dev.name}，使用这个入口的工具和工作区，后端 ${harnessName(dev.id)}${dev.kept ? '（旧 V2 配置沿用 Pi，该角色的后端选择改变后才换）' : ''}`; };
 /**

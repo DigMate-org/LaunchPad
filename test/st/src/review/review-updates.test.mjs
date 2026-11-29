@@ -7,6 +7,7 @@ import { recordRevision } from '../../../../dist/github/publisher.js';
 import { enqueueRefusal, pullRequestNeeded, queueWebhook, updateTrigger } from '../../../../dist/review/queue.js';
 import { botPrWakeEvents } from '../../../../dist/review/bot-pr-wake.js';
 import { applyDecision, continuations, decideImmediately } from '../../../../dist/dispatch/store.js';
+import { setGrant } from '../../../../dist/tasks/grants.js';
 import { ruleDecider } from '../../../../dist/dispatch/worker.js';
 import { emptyRepositoryFixture } from '../../../fixtures/empty-repository-helpers.mjs';
 
@@ -21,14 +22,14 @@ test('Issue edits and comments continue the finished review as its next round, m
   await admin('/api/repositories/101/policy', 'PATCH', { review_enabled: true });
   const issue = { number: 1, state: 'open', title: 'Fix the parser', body: 'The parser drops the last line.', user: { id: 5 } };
   const send = (delivery, payload, event = 'issues') => h.hook(a.path, a.secret, delivery, { repository: { id: 101 }, sender: user, ...payload }, { 'X-GitHub-Event': event });
-  const review = () => h.store.get("SELECT * FROM tasks WHERE kind='review.issue'"), round = () => JSON.parse(review().input).round ?? 1;
+  const review = () => h.store.get("SELECT * FROM tasks WHERE kind='task.request'"), round = () => JSON.parse(review().input).round ?? 1;
   assert.equal((await send('opened', { action: 'opened', issue })).value.tasks_created, 1); finish(h);
 
   // An edited body: the Issue's review continues as its next round (#770) and sees what was there before.
   const edited = { action: 'edited', issue: { ...issue, body: 'The parser drops the last line of CRLF files.' }, changes: { body: { from: issue.body } } };
   assert.equal((await send('edited', edited)).value.tasks_created, 0);
   const first = review(), input = JSON.parse(first.input);
-  assert.equal(first.status, 'queued'); assert.equal(input.round, 2); assert.equal(first.head_sha, null); assert.equal(first.unique_key, '101:review.issue:1:opened');
+  assert.equal(first.status, 'queued'); assert.equal(input.round, 2); assert.equal(first.head_sha, null); assert.match(first.unique_key, /^101:dispatch:101:issue\.opened:1:/);
   assert.deepEqual(input.trigger, { event: 'issues', action: 'edited', reason: 'issue_edited', actor: 'alice', changed: ['body'], previous: { body: issue.body } });
   assert.equal((await send('edited', edited)).value.duplicate, true);
   // While that round waits, another edit and a comment join it instead of starting more.
@@ -81,13 +82,13 @@ test('PR comments, reviews, replies to review comments and description edits rev
   const head = 'c'.repeat(40), pr = { number: 7, state: 'open', draft: false, head: { sha: head }, user: { id: 5 }, body: 'Adds CRLF support.' };
   let delivery = 0; const queue = (event, payload, current) => queueWebhook(h.store, '101', event, { repository: { id: 101 }, sender: user, ...payload }, 'delivery-' + (++delivery), current);
   // The PR's one review: each later update continues it as its next round (#770). `reviewed` counts the rounds that wait.
-  const review = () => h.store.get("SELECT * FROM tasks WHERE kind='review.pr'"), reviewed = () => h.store.get("SELECT count(*) n FROM tasks WHERE status='queued'").n;
+  const review = () => h.store.get("SELECT * FROM tasks WHERE kind='task.request'"), reviewed = () => h.store.get("SELECT count(*) n FROM tasks WHERE status='queued'").n;
 
   // A reply to a review comment: reviewed at the PR head, with the reply as the trigger comment.
   const replyComment = { id: 21, body: 'Fixed in the latest push.', in_reply_to_id: 20, path: 'src/parse.js', line: 12, html_url: 'https://github.invalid/pull/7#discussion_r21' };
   assert.equal(queue('pull_request_review_comment', { action: 'created', pull_request: pr, comment: replyComment }), 1);
   let task = review(), input = JSON.parse(task.input);
-  assert.equal(task.kind, 'review.pr'); assert.equal(task.head_sha, head); assert.deepEqual(input.comment, replyComment);
+  assert.equal(task.kind, 'task.request'); assert.equal(task.head_sha, head); assert.deepEqual(input.comment, replyComment);
   assert.deepEqual(input.trigger, { event: 'pull_request_review_comment', action: 'created', reason: 'review_reply', actor: 'alice', url: replyComment.html_url, path: 'src/parse.js', line: 12, source: { type: 'review_comment', id: 21 }, actor_id: '5' });
   // The review GitHub wraps around that reply has no body and joins the same review; so does anything else while it waits.
   assert.equal(queue('pull_request_review', { action: 'submitted', pull_request: pr, review: { state: 'commented', body: null } }), 0);
@@ -149,7 +150,7 @@ async function botPullRequest(t) {
   const task = { id: 'review', repository_id: '101', kind: 'review.pr', object_number: 7, head_sha: 'c'.repeat(40), source_delivery_id: null };
   h.store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,object_number) VALUES('review','101','review.pr','succeeded','review',7)");
   const finding = (body, actionable = true) => ({ body, format: 'discussion', selection_reason: 'x', actionable, within_goal: true, requires_human_decision: false });
-  const revisions = () => h.store.all("SELECT * FROM tasks WHERE kind='development.pr' ORDER BY created_at,rowid");
+  const revisions = () => h.store.all("SELECT t.* FROM tasks t JOIN task_write_grants g ON g.task_id=t.id WHERE t.kind='task.request' AND json_extract(t.input,'$.target.type')='pr' AND g.writes LIKE '%pull_request%' ORDER BY t.created_at,t.rowid");
   return { h, engine, task, finding, revisions };
 }
 
@@ -165,8 +166,12 @@ test('a review of the bot\'s own pull request offers what it found as a revision
   assert.deepEqual([input.revision.source, input.review.implementation_goal, input.review.findings.map(f => f.body)], ['review', 'Reject shipments larger than the stock.', ['F1']]);
   // A second review while that revision is queued: still one revision of the pull request.
   engine.queueDevelopment({}, task, { object: {} }, { findings: [finding('F2')] }, true); assert.equal(revisions().length, 1);
-  h.store.run("UPDATE tasks SET status='completed' WHERE kind='development.pr'");
-  engine.queueDevelopment({}, { ...task, head_sha: 'd'.repeat(40) }, { object: {} }, { findings: [finding('F3')] }, true); assert.equal(revisions().length, 2);
+  h.store.run("UPDATE tasks SET status='completed' WHERE id IN (SELECT task_id FROM task_write_grants WHERE writes LIKE '%pull_request%')");
+  engine.queueDevelopment({}, { ...task, head_sha: 'd'.repeat(40) }, { object: {} }, { findings: [finding('F3')] }, true);
+  // Single continuous bot PR task (#1331): completing a revision and finding new actionable issues wakes the same task for round 2.
+  assert.equal(revisions().length, 1);
+  assert.equal(revisions()[0].status, 'queued');
+  assert.equal(JSON.parse(revisions()[0].input).round, 2);
 });
 
 test('a revision from a review that comments started counts for their authors, and the next review event carries the counts (#1104)', async t => {
@@ -176,7 +181,7 @@ test('a revision from a review that comments started counts for their authors, a
   assert.equal(revisions().length, 1);
   assert.deepEqual(JSON.parse(revisions()[0].input).revision.asked_by.map(r => [r.id, r.author_type]), [['101', 'Bot']]);
   assert.equal(h.store.get("SELECT task_id FROM bot_pr_requests WHERE source_id='101'").task_id, revisions()[0].id);
-  h.store.run("UPDATE tasks SET status='completed' WHERE kind='development.pr'");
+  h.store.run("UPDATE tasks SET status='completed' WHERE id IN (SELECT task_id FROM task_write_grants WHERE writes LIKE '%pull_request%')");
   // The bot asks again through another review: the event tells the Manager the pull request was already revised for it.
   engine.queueDevelopment({}, { ...task, head_sha: 'd'.repeat(40) }, byBot(102), { findings: [finding('F2')] }, true);
   const last = h.store.get("SELECT facts FROM dispatch_events WHERE type='review.published' ORDER BY rowid DESC");
@@ -224,7 +229,7 @@ test('another review bot\'s comments on the bot\'s own PR are reviewed; on other
   assert.deepEqual(JSON.parse(updates(h).at(-1).input).trigger, { event: 'pull_request_review_comment', action: 'created', reason: 'review_comment', actor: 'copilot[bot]', actor_type: 'Bot', url: comment.html_url, path: 'a.js', line: 3, source: { type: 'review_comment', id: 90 }, actor_id: '77' });
   finish(h);
   // Later ones continue the PR's review as its next round (#770), with the other bot as the trigger.
-  const round = () => h.store.get("SELECT status,input FROM tasks WHERE kind='review.pr' AND object_number=7");
+  const round = () => h.store.get("SELECT status,input FROM tasks WHERE kind='task.request' AND object_number=7");
   assert.equal(queue('pull_request_review', { action: 'submitted', sender: other, pull_request: pr, review: { id: 91, state: 'commented', body: 'Two findings.', author_association: 'NONE' } }), 0);
   assert.equal(round().status, 'queued'); assert.equal(JSON.parse(round().input).trigger.actor_type, 'Bot'); finish(h);
   const conversation = { action: 'created', sender: other, issue: { number: 7, state: 'open', user: { id: 999 }, pull_request: {} }, comment: { id: 92, body: 'Summary of changes.', author_association: 'NONE' } };
@@ -259,8 +264,8 @@ test('a queued PR update review prepares the current head instead of being super
     if (path.endsWith('/pulls/1')) { send(current); return true; }
     if (/\/pulls\/1\/(files|reviews|comments)$/.test(path)) { send([]); return true; }
   } });
-  h.setBranch('ready'); h.store.run("UPDATE tasks SET kind='review.pr',head_sha=?,unique_key='101:review.pr:1:update:x',input=? WHERE id=?", 'c'.repeat(40), JSON.stringify({ trigger: { reason: 'pull_request_edited' } }), h.taskId);
-  const task = await h.run(); assert.equal(task.status, 'succeeded'); assert.equal(task.head_sha, current.head.sha);
+  h.setBranch('ready'); h.store.run("UPDATE tasks SET kind='task.request',head_sha=?,unique_key='101:dispatch:101:pull_request.updated:1:update:x',input=? WHERE id=?", 'c'.repeat(40), JSON.stringify({ generic: true, intent: 'review', target: { type: 'pr', number: 1 }, request: 'Review PR #1', trigger: { reason: 'pull_request_edited' } }), h.taskId);
+  const task = await h.run(); assert.equal(task.status, 'succeeded', task.error_code); assert.equal(task.head_sha, current.head.sha);
   assert.equal(h.store.get('SELECT count(*) n FROM tasks').n, 1);
 });
 
@@ -299,7 +304,7 @@ test('edited comments, reviews, and review comments trigger only on real body ch
   assert.equal(fIcEdit.trigger.reason, 'comment_edited');
   assert.equal(fIcEdit.trigger.edited, true);
   assert.equal(fIcEdit.trigger.previous.body, 'Initial note.');
-  assert.equal(h.store.get("SELECT status FROM tasks WHERE kind='review.issue' AND object_number=1").status, 'queued');
+  assert.equal(h.store.get("SELECT status FROM tasks WHERE kind='task.request' AND object_number=1").status, 'queued');
   finish(h);
 
   // 2. No-op edits (unchanged body or missing changes.body.from) produce ZERO events and ZERO filtered rows.
@@ -480,13 +485,14 @@ test('edited human comments clear bot PR conflict suppression and update merged 
   const taskId = 'rev-task-edit-merge';
   const reqV1 = { type: 'review_comment', id: '801', author: 'alice', author_id: '5', author_type: 'User', url: 'https://github.invalid/pull/7#discussion_r801', body: 'Original request' };
   h.store.run(
-    "INSERT INTO tasks(id,repository_id,kind,status,summary,input,object_number,head_sha,created_at,updated_at) VALUES(?,'101','development.pr','queued','Revise PR #7',?,7,?,?,?)",
+    "INSERT INTO tasks(id,repository_id,kind,status,summary,input,object_number,head_sha,created_at,updated_at) VALUES(?,'101','task.request','queued','Revise PR #7',?,7,?,?,?)",
     taskId,
-    JSON.stringify({ revision: { source: 'request', requests: [reqV1] } }),
+    JSON.stringify({ generic: true, intent: 'development', target: { type: 'pr', number: 7, ref: head }, request: 'Revise PR #7', revision: { source: 'request', requests: [reqV1] } }),
     head,
     new Date().toISOString(),
     new Date().toISOString(),
   );
+  setGrant(h.store, h.store.get('SELECT * FROM tasks WHERE id=?', taskId), ['pull_request'], 'fixture', null);
   // Queue edited review_comment with the same id=801, then continue into the queued development.pr task.
   decideImmediately(null);
   t.after(() => decideImmediately(ruleDecider));

@@ -38,10 +38,18 @@ export function candidateParticipation(s: Store, taskId: string) {
 export function acceptanceParticipation(s: Store, taskId: string) {
   const floor = roundHistoryFloor(s, taskId);
   const current = candidateParticipation(s, taskId);
-  const row = s.get("SELECT id,data FROM task_history WHERE task_id=? AND id>? AND type='delivery_nominated' ORDER BY id DESC LIMIT 1", taskId, floor);
+  const row = s.get("SELECT id,type,data FROM task_history WHERE task_id=? AND id>? AND type IN ('delivery_nominated','manager_direct_delivery') ORDER BY id DESC LIMIT 1", taskId, floor);
   const latest = s.get("SELECT max(id) id FROM task_history WHERE task_id=? AND id>? AND type='role_result' AND json_extract(data,'$.role') NOT IN ('manager','qa')", taskId, floor)?.id;
   if (!row || (latest != null && Number(row.id) < Number(latest))) return current;
-  const nominated = JSON.parse(String(row.data));
-  const facts = nominated.candidate_participation ?? current;
-  return facts || nominated.checks_note ? { ...(facts ?? {}), ...(nominated.checks_note ? { checks_note: nominated.checks_note } : {}) } : undefined;
+  const data = JSON.parse(String(row.data));
+  if (row.type === 'manager_direct_delivery') {
+    const facts = data.candidate_participation ?? current;
+    return {
+      ...(facts ?? {}),
+      direct_manager_delivery: true,
+      ...(typeof data.tool === 'string' ? { delivery_tool: data.tool } : {}),
+    };
+  }
+  const facts = data.candidate_participation ?? current;
+  return facts || data.checks_note ? { ...(facts ?? {}), ...(data.checks_note ? { checks_note: data.checks_note } : {}) } : undefined;
 }

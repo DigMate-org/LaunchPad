@@ -1,10 +1,23 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {harness,setup,account,repository} from '../../../fixtures/helpers.mjs';
-import {enqueue,queueWebhook} from '../../../../dist/review/queue.js';
+import {queueWebhook} from '../../../../dist/review/queue.js';
+import {setGrant} from '../../../../dist/tasks/grants.js';
+import {randomBytes} from 'node:crypto';
 import {reviewObjectState,pendingReviewUpdates,resultCoverage,reviewUpdateFacts} from '../../../../dist/review/sessions.js';
 import {deleteProjectRecords} from '../../../../dist/projects/removal.js';
 import {continueFinishedReview,continuationUpdates,resumeFinishedReviews} from '../../../../dist/review/continuation.js';
+
+function enqueueUnified(store,repositoryId,kind,number,head,input={},_delivery=null,_sourceTask=null,_commentId=null,updateId=null){
+  const id=randomBytes(16).toString('hex'),now=new Date().toISOString();
+  const isDev=kind.startsWith('development.'),targetType=kind.endsWith('.pr')?'pr':'issue';
+  const payload={generic:true,intent:isDev?'development':'review',target:{type:targetType,number,...(head?{ref:head}:{})},request:`${kind} #${number}`,...input};
+  const key=`${repositoryId}:test:${kind}:${number}:${updateId||head||'opened'}:${id}`;
+  store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,unique_key,input,object_number,head_sha,created_at,updated_at) VALUES(?,?,'task.request','queued',?,?,?,?,?,?,?)",
+    id,repositoryId,`${kind} #${number}`,key,JSON.stringify(payload),number,head,now,now);
+  setGrant(store,store.get('SELECT * FROM tasks WHERE id=?',id),[isDev?'pull_request':'review'],'fixture',null);
+  return id;
+}
 
 const user={id:5,login:'alice',type:'User'},issue={number:1,state:'open',user};
 async function fixture(t){
@@ -12,21 +25,21 @@ async function fixture(t){
   await admin('/api/repositories/101/policy','PATCH',{review_enabled:true,development_enabled:true});return {...h,admin};
 }
 for(const status of ['queued','retry_wait','waiting_configuration','waiting_environment','running'])test(`26 updates including mentions stay on one ${status} review without truncation`,async t=>{
-  const h=await fixture(t),id=enqueue(h.store,'101','review.issue',1,null,{issue});
+  const h=await fixture(t),id=enqueueUnified(h.store,'101','review.issue',1,null,{issue});
   h.store.run('UPDATE tasks SET status=?,phase=? WHERE id=?',status,status==='running'?'prepare':'model',id);
   for(let n=0;n<26;n++)assert.equal(queueWebhook(h.store,'101','issue_comment',{action:'created',issue,sender:user,comment:{id:n+1,body:n%2?'plain '+n:'@bot update '+n}},'update-'+n),0);
   const task=h.store.get('SELECT * FROM tasks WHERE id=?',id);
   assert.equal(task.status,status);assert.equal(JSON.parse(task.input).merged_updates.length,26);
   assert.equal(pendingReviewUpdates(h.store,task).length,26);
   assert.match(JSON.parse(pendingReviewUpdates(h.store,task).at(-1).data).comment.body,/25/);
-  assert.equal(h.store.all("SELECT * FROM tasks WHERE kind LIKE 'review.%'").length,1);
+  assert.equal(h.store.all("SELECT * FROM tasks WHERE kind='task.request'").length,1);
   const count=h.store.get('SELECT count(*) n FROM review_updates').n;
   queueWebhook(h.store,'101','issue_comment',{action:'created',issue,sender:user,comment:{id:27,body:'@bot done <!-- dept-bot:marker -->'}},'own-comment');
   assert.equal(h.store.get('SELECT count(*) n FROM review_updates').n,count);
 });
 
 test('Issue updates join the Issue\'s active development before its review, all of them (#1104)',async t=>{
-  const h=await fixture(t),review=enqueue(h.store,'101','review.issue',1,null,{issue}),development=enqueue(h.store,'101','development.issue',1,null,{review:{}});
+  const h=await fixture(t),review=enqueueUnified(h.store,'101','review.issue',1,null,{issue}),development=enqueueUnified(h.store,'101','development.issue',1,null,{review:{}});
   h.store.run("UPDATE tasks SET status='running',phase='model' WHERE id=?",development);
   for(let n=0;n<26;n++)assert.equal(queueWebhook(h.store,'101','issue_comment',{action:'created',issue,sender:user,comment:{id:n+1,body:n%2?'plain '+n:'@bot update '+n}},'update-'+n),0);
   assert.equal(h.store.get('SELECT count(*) n FROM review_updates WHERE task_id=?',development).n,26);
@@ -36,7 +49,7 @@ test('Issue updates join the Issue\'s active development before its review, all 
 });
 
 test('parallel reviews receive updates on the most recently claimed task, which answers those after its publication in its next round',async t=>{
-  const h=await fixture(t),old=enqueue(h.store,'101','review.issue',1,null,{},null,null,null,'older'),recent=enqueue(h.store,'101','review.issue',1,null,{},null,null,null,'recent');
+  const h=await fixture(t),old=enqueueUnified(h.store,'101','review.issue',1,null,{},null,null,null,'older'),recent=enqueueUnified(h.store,'101','review.issue',1,null,{},null,null,null,'recent');
   h.store.run("UPDATE tasks SET status='running'");h.store.run("INSERT INTO task_claims VALUES(?,'101','old','2026-11-01T00:00:00Z')",old);
   h.store.run("INSERT INTO task_claims VALUES(?,'101','recent','2026-11-01T01:00:00Z')",recent);
   const send=n=>queueWebhook(h.store,'101','issue_comment',{action:'created',issue,sender:user,comment:{id:n,body:'@bot update '+n}},'update-'+n);
@@ -61,7 +74,7 @@ test('parallel reviews receive updates on the most recently claimed task, which 
 
 test('a finished review takes the next update as its next round, once; a push of a head it read needs none',async t=>{
   const h=await fixture(t),head='a'.repeat(40),pr={...issue,draft:false,head:{sha:head}};
-  const id=enqueue(h.store,'101','review.pr',1,head,{pull_request:pr});
+  const id=enqueueUnified(h.store,'101','review.pr',1,head,{pull_request:pr});
   h.store.run("UPDATE tasks SET status='succeeded',phase='done',result=?,input=json_set(input,'$.heads',json_array(?)) WHERE id=?",
     JSON.stringify({summary:'One finding.',reviewed_sha:head,findings:[{body:'Off by one.',format:'inline',path:'a.js',line:3}],outputs:[{html_url:'https://github.invalid/c/1'}]}),head,id);
   // A push of the head the review already published on (the webhook came late): answered, no round, and not asked again.
@@ -90,7 +103,7 @@ test('a finished review takes the next update as its next round, once; a push of
 });
 
 test('a next round keeps each role instance\'s Pi session binding, clears other backends and keeps no conversation copy',async t=>{
-  const h=await fixture(t),id=enqueue(h.store,'101','review.issue',1,null,{issue});
+  const h=await fixture(t),id=enqueueUnified(h.store,'101','review.issue',1,null,{issue});
   h.store.run("UPDATE tasks SET status='succeeded',phase='done',result=? WHERE id=?",JSON.stringify({summary:'Reviewed.',findings:[]}),id);
   // Bindings as the harnesses save them: Pi's session and file (src/roles/harness.ts), and a Codex thread.
   const pi={harness:'pi',sessionId:'s1',transcript:'/workspace/tasks/'+'c'.repeat(48)+'/cli-state/pi/dev-instance/sessions/a_s1.jsonl'};
@@ -108,7 +121,7 @@ test('a next round keeps each role instance\'s Pi session binding, clears other 
 
 test('a new PR head joins the running review as an update, like discussion of any head; close and draft cancellation remain',async t=>{
   const h=await fixture(t),oldHead='a'.repeat(40),head='b'.repeat(40),pr={...issue,draft:false,head:{sha:head}};
-  const old=enqueue(h.store,'101','review.pr',1,oldHead,{pull_request:{...pr,head:{sha:oldHead}}});h.store.run("UPDATE tasks SET status='running' WHERE id=?",old);
+  const old=enqueueUnified(h.store,'101','review.pr',1,oldHead,{pull_request:{...pr,head:{sha:oldHead}}});h.store.run("UPDATE tasks SET status='running' WHERE id=?",old);
   assert.equal(queueWebhook(h.store,'101','pull_request',{action:'synchronize',before:oldHead,pull_request:pr,sender:user},'push'),0);
   assert.equal(queueWebhook(h.store,'101','pull_request_review',{action:'submitted',pull_request:pr,sender:user,review:{body:'New head discussion',author_association:'MEMBER'}},'discussion'),0);
   assert.equal(h.store.get('SELECT count(*) n FROM tasks').n,1);
@@ -121,14 +134,14 @@ test('a new PR head joins the running review as an update, like discussion of an
   assert.equal(JSON.parse(pendingReviewUpdates(h.store,{id:old}).at(-1).data).after,'c'.repeat(40));
   queueWebhook(h.store,'101','pull_request',{action:'converted_to_draft',pull_request:{...pr,draft:true},sender:user},'draft');
   assert.deepEqual(h.store.all('SELECT status,error_code FROM tasks').map(t=>[t.status,t.error_code]),[['cancelled','object_closed_or_draft']]);
-  const dev=enqueue(h.store,'101','development.issue',1,null,{});queueWebhook(h.store,'101','issues',{action:'closed',issue:{...issue,state:'closed'},sender:user},'close');
+  const dev=enqueueUnified(h.store,'101','development.issue',1,null,{});queueWebhook(h.store,'101','issues',{action:'closed',issue:{...issue,state:'closed'},sender:user},'close');
   assert.equal(h.store.get('SELECT status FROM tasks WHERE id=?',dev).status,'cancelled');
 });
 
 
 // #1100: what a review result covers is stamped on it; the Manager reads every update after the result it would nominate.
 test('a review result covers what its session was given and at least its round\'s start; the Manager reads each update after it',async t=>{
-  const h=await fixture(t),head='a'.repeat(40),id=enqueue(h.store,'101','review.pr',1,head,{pull_request:{...issue,draft:false,head:{sha:head}}});
+  const h=await fixture(t),head='a'.repeat(40),id=enqueueUnified(h.store,'101','review.pr',1,head,{pull_request:{...issue,draft:false,head:{sha:head}}});
   const add=(key,data)=>Number(h.store.run('INSERT INTO review_updates(task_id,event_key,data) VALUES(?,?,?)',id,key,JSON.stringify(data)).lastInsertRowid);
   const comment=add('comment',{reason:'comment',actor:'alice',url:'https://github.invalid/c/1',source:{type:'comment',id:1},at:'2026-11-19T03:11:00Z',comment:{body:'Please check the error path. '+'x'.repeat(700)}});
   const push=add('push',{reason:'pushed',actor:'alice',before:head,after:'b'.repeat(40),at:'2026-11-19T03:20:00Z'});
@@ -164,7 +177,7 @@ test('a review result covers what its session was given and at least its round\'
 
 // #1100: a retry, automatic or a person's, keeps the update cursor: a result an earlier attempt made keeps what it covered.
 test('a person\'s retry of a review keeps its update cursor',async t=>{
-  const h=await fixture(t),id=enqueue(h.store,'101','review.issue',1,null,{issue,round_update_cursor:1});
+  const h=await fixture(t),id=enqueueUnified(h.store,'101','review.issue',1,null,{issue,round_update_cursor:1});
   for(const key of ['a','b','c'])h.store.run('INSERT INTO review_updates(task_id,event_key,data) VALUES(?,?,?)',id,key,JSON.stringify({reason:'comment'}));
   h.store.run("UPDATE tasks SET status='failed',phase='model',error_code='model_unavailable',review_update_cursor=3,attempt=2 WHERE id=?",id);
   assert.equal((await h.admin(`/api/tasks/${id}/retry`,'POST',{})).status,201);

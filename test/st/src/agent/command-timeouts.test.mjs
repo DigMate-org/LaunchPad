@@ -6,20 +6,44 @@ import { randomBytes } from 'node:crypto';
 import { mkdtempSync, rmSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { commandTimeoutLimit, commandTool, retimeCommandTool, runCommand } from '../../../../dist/agent/command.js';
+import { commandTimeoutLimit, commandTool, resolveCommandTimeout, retimeCommandTool, runCommand } from '../../../../dist/agent/command.js';
 import { Store } from '../../../../dist/storage/database.js';
 import { Redactor } from '../../../../dist/agent/common.js';
 import { Workspace } from '../../../../dist/agent/workspace.js';
 import { LocalManager } from '../../../../dist/projects/local-manager.js';
 import { TaskRecords } from '../../../../dist/tasks/service.js';
 import { evaluateDelivery } from '../../../../dist/tasks/acceptance.js';
-import { developmentTeam } from '../../../../dist/roles/development.js';
-import { agentLoop } from '../../../../dist/agent/loop.js';
+import { runTeam } from '../../../../dist/roles/team.js';
+import { roleWorkspaces } from '../../../../dist/roles/workspace.js';
 import { roleApi } from '../../../../dist/roles/api.js';
 import { runRequest } from '../../../../dist/tasks/request.js';
 import { server as github } from '../../../fixtures/agent-server.mjs';
 import { replyChatCompletion } from '../../../fixtures/openai-sse.mjs';
 import '../../../fixtures/scripted-driver.mjs';
+
+async function runCommandTeam(workspace, { finishName = 'submit_delivery', devDefault = 180, observerDefault = 120, milestone } = {}) {
+  const { store, task, redactor, guard } = workspace;
+  const spaces = roleWorkspaces(workspace);
+  const devCmd = commandTool(devDefault, 'Run verification/implementation commands without publication or credentials.');
+  const obsCmd = commandTool(observerDefault, 'Run spot-check verification in the shared task workspace; do not modify source.');
+  const finishTool = { type: 'function', function: { name: finishName, description: 'Submit result.', parameters: { type: 'object', properties: { summary: { type: 'string' }, test_command: { type: 'string' }, findings: { type: 'array', items: { type: 'object' } }, labels: { type: 'array', items: { type: 'string' } } }, required: ['summary'], additionalProperties: true } } };
+  const milestoneTool = milestone ? [{ type: 'function', function: { name: 'report_development_milestone', description: 'Report milestone.', parameters: { type: 'object', properties: { milestone: { type: 'string' }, conclusion: { type: 'string' }, changes: { type: 'array', items: { type: 'string' } } }, required: ['milestone'], additionalProperties: true } } }] : [];
+  const execution = randomBytes(12).toString('hex');
+  return runTeam({
+    store, task, redactor, guard, system: 'Run commands', prompt: '{}',
+    tools: [devCmd, ...milestoneTool, finishTool],
+    execute: async (name, args) => {
+      if (name === 'run_command') {
+        const role = spaces.role ?? task.active_role;
+        return runCommand(spaces.current, `cmd:${execution}:${randomBytes(6).toString('hex')}`, args, role === 'dev' ? devDefault : observerDefault, role);
+      }
+      if (name === 'report_development_milestone' && milestone) return milestone(args);
+      return { error: 'unknown_tool' };
+    },
+    finish: { name: finishName, validate: v => v },
+    finalizationTools: [finishName],
+  }, { ...spaces, observerTools: [obsCmd], workspace, entry: 'request' });
+}
 
 const sdk = existsSync('runner/node_modules/@earendil-works/pi-coding-agent/package.json');
 const skipPi = !sdk && process.env.BOT_REQUIRE_PI !== '1' ? 'Pi SDK not installed' : false;
@@ -109,14 +133,14 @@ for (const backend of ['scripted', 'pi']) {
 }
 for (const backend of ['scripted', 'pi']) {
   test(`role development forwards timeout and background options (${backend})`, { skip: backend === 'pi' && skipPi, timeout: 90000 }, async t => {
-    const f = await fixture(t, backend, 'development.issue', body => {
+    const f = await fixture(t, backend, 'task.request', body => {
       if (body.tools.some(t => t.function.name === 'nominate_delivery')) {
         const ref = receipts(body).find(r => r.result_ref)?.result_ref;
         return ref ? call('nominate_delivery', { result_ref: ref }) : call('delegate_role', { role: 'dev', purpose: 'Observe commands', refs: [] });
       }
       return nextCommand(body) ?? call('submit_delivery', { summary: 'Observed commands', test_command: 'printf verified' });
     });
-    assert.equal((await developmentTeam(f.workspace, 'Implement', '{}', async () => ({ pr: { number: 1 } }), { read: true, write: true, shell: true })).pr.number, 1);
+    assert.equal((await runCommandTeam(f.workspace)).summary, 'Observed commands');
     assertCommands(f, 180);
   });
 }
@@ -146,7 +170,7 @@ test('request execution forwards timeout and background options (scripted driver
   assertCommands(f, 180);
 });
 test('observer delegation forwards timeout and background options (scripted driver)', { timeout: 90000 }, async t => {
-  const f = await fixture(t, 'scripted', 'review.issue', body => {
+  const f = await fixture(t, 'scripted', 'task.request', body => {
     if (body.tools.some(t => t.function.name === 'nominate_delivery')) {
       const refs = receipts(body).filter(r => r.result_ref).map(r => r.result_ref);
       return refs.length === 0 ? call('delegate_role', { role: 'dev', purpose: 'Inspect', refs: [] }) : refs.length === 1 ? call('delegate_role', { role: 'reviewer', purpose: 'Observe', refs }) : call('nominate_delivery', { result_ref: refs[0] });
@@ -154,7 +178,7 @@ test('observer delegation forwards timeout and background options (scripted driv
     if (body.tools.some(t => t.function.name === 'submit_role_result')) return nextCommand(body) ?? call('submit_role_result', findings);
     return call('finish_review', review);
   });
-  assert.equal((await agentLoop(f.store, f.task, f.workspace, f.redactor, f.guard, {})).summary, review.summary);
+  assert.equal((await runCommandTeam(f.workspace, { finishName: 'finish_review', devDefault: 120, observerDefault: 120 })).summary, review.summary);
   assertCommands(f, 120);
 });
 
@@ -190,7 +214,7 @@ for(const backend of ['scripted','pi'])test(`QA consumes a complete large comman
 // tool, and each report goes to the control plane's handler (which writes the Issue's status comment).
 for (const backend of ['scripted', 'pi']) test(`role development offers the dev role the milestone tool and hands each report to the control plane (${backend})`, { skip: backend === 'pi' && skipPi, timeout: 90000 }, async t => {
   const reported = [];
-  const f = await fixture(t, backend, 'development.issue', body => {
+  const f = await fixture(t, backend, 'task.request', body => {
     if (body.tools.some(t => t.function.name === 'nominate_delivery')) {
       const ref = receipts(body).find(r => r.result_ref)?.result_ref;
       return ref ? call('nominate_delivery', { result_ref: ref }) : call('delegate_role', { role: 'dev', purpose: 'Fix it', refs: [] });
@@ -198,9 +222,8 @@ for (const backend of ['scripted', 'pi']) test(`role development offers the dev 
     return JSON.stringify(body.messages).includes('milestone_recorded') ? call('submit_delivery', { summary: 'Fixed', test_command: 'printf ok' })
       : call('report_development_milestone', { milestone: 'plan', conclusion: 'The value is cut at its second "=".', changes: ['Split at the first "="'] });
   });
-  const result = await developmentTeam(f.workspace, 'Implement', '{}', async () => ({ pr: { number: 1 } }), { read: true, write: true, shell: true }, undefined,
-    async args => { reported.push(args); return { recorded: true, milestone: args.milestone, note: 'milestone_recorded' }; });
-  assert.equal(result.pr.number, 1);
+  const result = await runCommandTeam(f.workspace, { milestone: async args => { reported.push(args); return { recorded: true, milestone: args.milestone, note: 'milestone_recorded' }; } });
+  assert.equal(result.summary, 'Fixed');
   assert.deepEqual(reported, [{ milestone: 'plan', conclusion: 'The value is cut at its second "=".', changes: ['Split at the first "="'] }]);
   assert.ok(f.bodies.some(body => body.tools.some(tool => tool.function.name === 'report_development_milestone')));
 });
@@ -208,7 +231,7 @@ for (const backend of ['scripted', 'pi']) test(`role development offers the dev 
 test('#1121 configurable project and role command_timeout_seconds budgets override default 180s/120s and raise the timeout ceiling', async t => {
   const { management } = await import('../../../../dist/app/management.js');
   const bodies = [];
-  const f = await fixture(t, 'scripted', 'development.issue', body => {
+  const f = await fixture(t, 'scripted', 'task.request', body => {
     bodies.push(body);
     if (body.tools.some(t => t.function.name === 'nominate_delivery')) {
       const done = receipts(body).filter(r => r.result_ref || r.findings_ref || r.observation_ref);
@@ -232,8 +255,8 @@ test('#1121 configurable project and role command_timeout_seconds budgets overri
     expected_revision: currentRoles.revision,
     roles: [{ role_id: 'reviewer', harness_ref: { id: 'scripted' }, budget_policy_ref: { id: 'bounded', command_timeout_seconds: 1200 } }],
   });
-  const result = await developmentTeam(f.workspace, 'Implement', '{}', async () => ({ pr: { number: 1 } }), { read: true, write: true, shell: true });
-  assert.equal(result.pr.number, 1);
+  const result = await runCommandTeam(f.workspace);
+  assert.equal(result.summary, 'Heavy build verified');
   const heavy = f.commands.filter(c => c.command === 'printf heavy');
   assert.deepEqual(heavy.map(c => c.timeout_ms), [900_000, 1_200_000]);
   // The configured budget replaces only the timeout sentences: each entry keeps its own run_command text (#1121 review).

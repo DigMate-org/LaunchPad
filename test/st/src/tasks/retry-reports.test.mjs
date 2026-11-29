@@ -19,7 +19,7 @@ import '../../../fixtures/scripted-driver.mjs';
 function setup(t,path=':memory:'){
  const s=new Store(path,Buffer.alloc(32,4));t.after(()=>s.close());
  s.run("INSERT INTO accounts VALUES('a','fixture','bot_account',NULL,'{}','now')");s.run("INSERT INTO repositories VALUES('r','fixture/project','o','a')");
- s.run("INSERT INTO tasks(id,repository_id,kind,status,phase,summary,input) VALUES('t','r','development.issue','waiting_environment','prepare','Repair the actual failure','{}')");
+ s.run("INSERT INTO tasks(id,repository_id,kind,status,phase,summary,input) VALUES('t','r','task.request','waiting_environment','prepare','Repair the actual failure','{}')");
  const records=new TaskRecords(s);records.contract('t',{goal:'Deliver the feature',scope:['src'],criteria:['Correct behavior'],endpoint:'artifact',source:{}});
  return {s,records,task:s.get("SELECT * FROM tasks WHERE id='t'")};
 }

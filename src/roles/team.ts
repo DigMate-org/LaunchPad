@@ -20,6 +20,7 @@ import { TaskRecords } from '../tasks/service.js';
 import { taskTools,taskRecordInstructions } from '../tasks/record-tools.js';
 import { publicationDecision } from '../tasks/publication.js';
 import { buildDeliveryContext,summarizeFileChanges,type ChangeSummary } from '../tasks/delivery-context.js';
+import { resolveBotIdentity } from '../github/identity.js';
 import { blobValue } from '../storage/payloads.js';
 import { runRole,roleConfig,roleInstance,type RoleRunOptions } from './run.js';
 import { findingsSchema,nominationSchema } from './catalog.js';
@@ -28,6 +29,20 @@ import type { Workspace } from '../agent/workspace.js';
 import { controllerWorkspaceInstructions,workspaceContext,workspaceTool,workspaceToolNames,workspaceTools } from '../agent/workspace-tools.js';
 const tool=(name:string,description:string,properties:any,required:string[]=[])=>({type:'function',function:{name,description,parameters:{type:'object',properties,required,additionalProperties:false}}});
 const readRecord=tool('read_task_record','Read a durable record from THIS task by offered reference; use offset to page its JSON.',{ref:{type:'string'},offset:{type:'integer'}},['ref']);
+const reviewPayloadKeys=new Set(['target','pull_number','issue_number','body','summary','comments','findings','resolved_comments','labels','media','recommendation','conclusion','overlapping_work','key']);
+function toReviewDeliveryPayload(nominated:any):Record<string,any>{
+ const out:Record<string,any>={};
+ for(const key of reviewPayloadKeys)if(nominated&&nominated[key]!==undefined)out[key]=nominated[key];
+ if(Array.isArray(out.findings)){
+  out.findings=out.findings.map((f:any)=>{
+   if(f&&typeof f==='object'&&typeof f.body==='string'&&typeof f.format==='string')return f;
+   const desc=typeof f?.description==='string'?f.description.trim():typeof f?.body==='string'?f.body.trim():'';
+   const ev=Array.isArray(f?.evidence)&&f.evidence.length?`\nEvidence: ${f.evidence.map(String).join('; ')}`:'';
+   return {body:(desc+ev).trim()||JSON.stringify(f),format:'discussion',actionable:true,requires_human_decision:false};
+  });
+ }
+ return out;
+}
 export interface TeamEnvironment {
  /** Entry-specific observer tool descriptions and defaults; execution still uses the entry callback. */
  observerTools?:AgentSpec<any>['tools'];
@@ -54,7 +69,7 @@ export interface TeamEnvironment {
  /** Entry-specific checks for a Dev result after the controller has applied its description overrides. */
  validateOwnNomination?:(result:any)=>Promise<void>;
 }
-/** The controller has no executor callback, publication tool or completion authority. */
+/** The Task Manager coordinates the project team and may also complete simple tasks directly within effective permissions and QA gates. */
 export async function runTeam<T>(spec:AgentSpec<T>,environment:TeamEnvironment):Promise<T>{
  const records=new TaskRecords(spec.store),s=spec.store,task=spec.task,config=roleConfig(s,task),controller=config.controller.role;
  const pool=config.roles.filter(r=>r.enabled),workers=environment.workers??pool.filter(r=>r.kind==='writer'||r.kind==='observer').map(r=>r.role_id),devDefinition=pool.find(r=>r.role_id==='dev');
@@ -93,6 +108,7 @@ export async function runTeam<T>(spec:AgentSpec<T>,environment:TeamEnvironment):
  };
  const historyFloor=()=>roundHistoryFloor(s,task);
  const parsedSpecPrompt=(()=>{try{return JSON.parse(spec.prompt);}catch{return {};}})();
+ const botIdentity=parsedSpecPrompt.bot_identity??resolveBotIdentity(s,String(task.repository_id),{login:deliveryContext?.bot_login,actorId:deliveryContext?.bot_actor_id});
  // What a Dev result would publish (#1106). The Manager sees the developer's text where it decides on nomination, in its
  // input and in delegate_role's answer, so it can keep it unchanged instead of writing its own. Scoped to the current
  // round so a round 2+ PR revision never confuses an earlier round's Dev submission for the current round's candidate.
@@ -119,7 +135,7 @@ export async function runTeam<T>(spec:AgentSpec<T>,environment:TeamEnvironment):
  const findings={type:'function',function:{name:'submit_role_result',description:'Persist findings for the fixed inspected candidate. This cannot approve or finish the task.',parameters:findingsSchema}};
  const validateFindings=(v:any)=>{if(Array.isArray(v?.findings)&&v.findings.some((f:any)=>typeof f?.evidence==='string')){v={...v,findings:v.findings.map((f:any)=>typeof f?.evidence==='string'?{...f,evidence:[f.evidence]}:f)};traceEvent(s,task.id,'role_result_normalized',{role:task.active_role,field:'findings.evidence',from:'string',to:'string_array'},task.trace_run_id,'framework');}if(!v||typeof v.summary!=='string'||!v.summary.trim()||!Array.isArray(v.findings)||v.findings.some((f:any)=>!f||typeof f.description!=='string'||!f.description.trim()||!Array.isArray(f.evidence)||f.evidence.some((e:any)=>typeof e!=='string'))||!Array.isArray(v.inspected_scope)||v.inspected_scope.some((x:any)=>typeof x!=='string')||!Array.isArray(v.unknowns)||v.unknowns.some((x:any)=>typeof x!=='string'))return stop('role_result_invalid','retry_wait','Expected summary, findings with string-array evidence, inspected_scope string[] and unknowns string[].');return spec.redactor.clean(v);};
  const delegate=tool('delegate_role','Ask dev/test/reviewer/ux to work. Handoff uses persistent references, not copied conversations. Reuse dev for fixes. Success returns a result reference to read. A missing admission capability returns started:false, missing/available capabilities and evidence; decide how to continue in this session.',{role:{type:'string',enum:workers},purpose:{type:'string',description:'Short purpose, at most 2000 characters. The worker already receives the contract; use refs for detailed requirements/evidence instead of copying them.'},refs:{type:'array',description:'At most 20 persistent references, each at most 200 characters.',items:{type:'string'}}},['role','purpose','refs']);
- const nominate={type:'function',function:{name:'nominate_delivery',description:'Nominate the latest own Dev result OR an accepted child task:<id> result, with optional supporting_refs. Child references reuse evidence only: they do not import files. Inspect/integrate the current parent workspace as needed before nominating; independent QA evaluates the entire parent contract on that workspace. No new Dev run is mandatory. This does not approve, publish or merge.',parameters:nominationSchema}};
+ const nominate={type:'function',function:{name:'nominate_delivery',description:'Nominate the latest delegated worker role result (e.g. dev, reviewer, test, ux) OR an accepted child task:<id> result, with optional supporting_refs. Child references reuse evidence only: they do not import files. For simple tasks you may instead finish directly with an offered delivery tool (such as submit_report, post_review, or open_pull_request) without delegating. Independent QA still evaluates the delivery when required. This does not approve, publish or merge.',parameters:nominationSchema}};
  const parallel=tool('delegate_roles','Run independent read-only observer roles on the same fixed candidate concurrently. Never include a writer. Returns one result reference per assignment.',{assignments:{type:'array',items:delegate.function.parameters}},['assignments']);
  const priority=tool('set_task_priority','Task Manager ranks same-project tasks from evidence using P0-P3. Changed priority joins its new level tail; never preempts running work.',{task_id:{type:'string'},priority:{type:'string',enum:['P0','P1','P2','P3']},reason:{type:'string'}},['priority','reason']);
  const relation=tool('relate_task','Record your judgment: same_problem, related, or recurrence. Cite evidence. Records the link without pausing tasks.',{task_id:{type:'string'},key:{type:'string'},relationship:{type:'string',enum:['same_problem','related','recurrence']},reason:{type:'string'},evidence:{type:'string'}},['task_id','key','relationship','reason','evidence']);
@@ -135,15 +151,11 @@ export async function runTeam<T>(spec:AgentSpec<T>,environment:TeamEnvironment):
  // Once a delegated role has run in this attempt, the choice holds for the attempt: the entry executor is the one session of
  // the task workspace, and running it again in the same attempt returns that session's result. A new attempt prepares the
  // task again, and the controller chooses before it delegates.
- const roleRan=()=>!!s.get('SELECT 1 FROM task_runs WHERE task_id=? AND attempt=? AND role IS NOT NULL AND role<>? LIMIT 1',task.id,task.attempt,controller);
+ let managerWorkspaceTouched=false;
+ const roleRan=()=>managerWorkspaceTouched||!!s.get('SELECT 1 FROM task_runs WHERE task_id=? AND attempt=? AND role IS NOT NULL AND role<>? LIMIT 1',task.id,task.attempt,controller);
  const choose=async(name:string,args:any)=>name!=='list_workspaces'&&roleRan()?{error:'workspace_choice_final',
-   message:'A delegated role already ran in this attempt, so the workspace choice holds for the rest of it. For a run with a different workspace, end this turn with finish_coordination (action continue): the next attempt prepares the task again and you choose before delegating.'}
+   message:'A delegated role or direct workspace operation already ran in this attempt, so the workspace choice holds for the rest of it. For a run with a different workspace, end this turn with finish_coordination (action continue): the next attempt prepares the task again and you choose before working or delegating.'}
   :spec.redactor.clean(await workspaceTool(environment.workspace!,name,spec.redactor.clean(args),controller));
- // A report request runs as the Manager (#851), so the Manager keeps the github_write its own role allows there: a project
- // scheduled task can start a workflow or file an Issue itself (#1072). Each call still checks the acting role and the
- // project ceiling; workers keep it only where their own role writes, and generic tasks follow their grants instead. The
- // Manager's prompt carries the entry's late_scheduled_runs too, since it is the one that can file that recommendation.
- const managerWrite=!generic&&task.kind==='task.request'&&records.get(task.id).contract?.endpoint==='report'?(spec.tools??[]).filter(t=>t.function.name==='github_write'):[];
  // A review's Manager reads at every run which updates the result it would nominate does not cover, and that the platform
  // publishes regardless (#1100); a Dev run it delegates reports the same facts again for the result it made.
  const reviewUpdates=environment.entry==='review'?()=>reviewUpdateFacts(s,task):undefined;
@@ -151,46 +163,93 @@ export async function runTeam<T>(spec:AgentSpec<T>,environment:TeamEnvironment):
  // Every Manager disposition (a turn ending without a nomination, or finish_coordination) defers a review's
  // publication; the defer decision records the disposition it came from once, after runRole returns.
  let dispositionTrace:string[]=[];
- const managerTools=[...children,disposition,...(spec.tools??[]).filter(t=>eventSubscriptionTools.some(e=>e.function.name===t.function.name)),...(spec.tools??[]).filter(t=>versionTools.some(v=>v.function.name===t.function.name)),...managerWrite,priority,relation,delegate,...(environment.withRole?[parallel]:[]),nominate,readRecord,...taskTools.filter(t=>!coordinationTools.some(c=>c.function.name===t.function.name)),...coordinationTools,...(choosing?workspaceTools:[])];
- const managerSpec:AgentSpec<T>={...spec,guard:async()=>{await spec.guard();},candidateSnapshot:undefined,adapter:undefined,session:undefined,pi:undefined,onTurnEnd:turn=>{dispositionTrace=[traceEvent(s,task.id,'manager_observation',turn,task.trace_run_id,'role:'+controller)];return {manager_disposition:{action:'continue',reason:turn.text||'Harness turn ended without a delivery nomination; retained for the next coordination turn.',delay_seconds:30}} as T;},system:'Task Manager. '+priorityInstructions+' '+taskRecordInstructions,prompt:JSON.stringify({...(choosing?{workspace:{...workspaceContext(worktreePlan!),instruction:controllerWorkspaceInstructions}}:{}),...(subscriptionCtx?{event_subscriptions:subscriptionCtx}:{}),delivery_context:deliveryContext,version_context:parsedSpecPrompt.version_context,integration:parsedSpecPrompt.integration,late_scheduled_runs:parsedSpecPrompt.late_scheduled_runs,...(parsedSpecPrompt.target?{target:parsedSpecPrompt.target}:{}),...(parsedSpecPrompt.continuation?{continuation:parsedSpecPrompt.continuation}:{}),...(parsedSpecPrompt.trigger?{trigger:parsedSpecPrompt.trigger}:{}),...(parsedSpecPrompt.trigger_comment?{trigger_comment:parsedSpecPrompt.trigger_comment}:{}),...(parsedSpecPrompt.merged_updates?{merged_updates:parsedSpecPrompt.merged_updates}:{}),...(parsedSpecPrompt.wake_event?{wake_event:parsedSpecPrompt.wake_event}:{}),...(parsedSpecPrompt.wake_events?{wake_events:parsedSpecPrompt.wake_events}:{}),...(parsedSpecPrompt.revision_requests?{revision_requests:parsedSpecPrompt.revision_requests}:{}),...(parsedSpecPrompt.conflict_resolution?{conflict_resolution:parsedSpecPrompt.conflict_resolution}:{}),...(parsedSpecPrompt.pending_updates?{pending_updates:parsedSpecPrompt.pending_updates}:{}),...(reviewUpdates?{review_updates:reviewUpdates()}:{}),task_id:task.id,task_ref:'task:'+task.id,contract_ref:'contract:revision:'+records.get(task.id).revision,contract:records.get(task.id).contract,...(generic?{writes:grantView(s,task,sourcePolicies(s,task),[config.roles.find(r=>r.role_id===controller)?.permissions].filter(Boolean) as any[])}:{}),current_state:records.context(task.id),roles:pool.filter(r=>workers.includes(r.role_id)||r.kind==='evaluator').map(r=>({id:r.role_id,name:r.name,responsibility:r.responsibility,kind:r.kind,revision:r.revision,harness:r.harness_ref.id,delegable:workers.includes(r.role_id)})),recent_results:s.all("SELECT id,type FROM task_history WHERE task_id=? AND id>? AND type IN ('role_result','acceptance') ORDER BY id DESC LIMIT 12",task.id,historyFloor()).map(r=>({ref:'task_history:'+r.id,type:r.type})),latest_dev_result:devText(),candidate_participation:candidateParticipation(s,task.id)}),tools:managerTools,maxTurns:32,finish:{name:'nominate_delivery',names:['nominate_delivery','finish_coordination'],validate:async(args,name)=>{
+ const coordTools=[...children,disposition,priority,relation,delegate,...(environment.withRole?[parallel]:[]),nominate,readRecord,...taskTools.filter(t=>!coordinationTools.some(c=>c.function.name===t.function.name)),...coordinationTools,...(choosing?workspaceTools:[])];
+ const seenManagerTools=new Set(coordTools.map(t=>t.function.name));
+ const inheritedEntryTools=(spec.tools??[]).filter(t=>{
+  const name=t.function.name;
+  if(seenManagerTools.has(name))return false;
+  seenManagerTools.add(name);
+  return true;
+ });
+ const managerTools=[...coordTools,...inheritedEntryTools];
+ const entryFinishNames=spec.finish?(spec.finish.names??[spec.finish.name]):[];
+ const managerFinishNames=[...new Set(['nominate_delivery','finish_coordination',...entryFinishNames])];
+ const workspaceTouchingTools=new Set(['read_file','write_file','run_command','download_artifact','fetch_github_media','push_bot_branch']);
+ const latestRoleResults=()=>{
+  const floor=historyFloor();
+  return s.all(
+   `SELECT max(id) AS id, json_extract(data,'$.role') AS role
+    FROM task_history
+    WHERE task_id=? AND id>? AND type='role_result'
+      AND json_extract(data,'$.role') IS NOT NULL
+      AND json_extract(data,'$.role') NOT IN (?,'qa')
+    GROUP BY json_extract(data,'$.role')
+    ORDER BY id DESC`,
+   task.id,
+   floor,
+   controller,
+  ).map(r=>({role:String(r.role),ref:'task_history:'+r.id}));
+ };
+ const managerSpec:AgentSpec<T>={...spec,guard:async()=>{await spec.guard();},onRun:id=>{environment.bindRun?.(id);spec.onRun?.(id);},candidateSnapshot:undefined,adapter:undefined,session:undefined,pi:undefined,onTurnEnd:turn=>{dispositionTrace=[traceEvent(s,task.id,'manager_observation',turn,task.trace_run_id,'role:'+controller)];return {manager_disposition:{action:'continue',reason:turn.text||'Harness turn ended without a delivery nomination or direct finish; retained for the next coordination turn.',delay_seconds:30}} as T;},system:'Task Manager. '+priorityInstructions+' '+taskRecordInstructions,prompt:JSON.stringify({...(choosing?{workspace:{...workspaceContext(worktreePlan!),instruction:controllerWorkspaceInstructions}}:{}),...(subscriptionCtx?{event_subscriptions:subscriptionCtx}:{}),bot_identity:botIdentity,delivery_context:deliveryContext,version_context:parsedSpecPrompt.version_context,integration:parsedSpecPrompt.integration,late_scheduled_runs:parsedSpecPrompt.late_scheduled_runs,...(parsedSpecPrompt.event_work?{event_work:parsedSpecPrompt.event_work}:{}),...(parsedSpecPrompt.project_instructions?{project_instructions:parsedSpecPrompt.project_instructions}:{}),...(parsedSpecPrompt.request!==undefined?{request:parsedSpecPrompt.request}:{}),...(parsedSpecPrompt.suggested_role?{suggested_role:parsedSpecPrompt.suggested_role}:{}),...(parsedSpecPrompt.ci_changes?{ci_changes:parsedSpecPrompt.ci_changes}:{}),...(parsedSpecPrompt.target?{target:parsedSpecPrompt.target}:{}),...(parsedSpecPrompt.repository_active_work?{repository_active_work:parsedSpecPrompt.repository_active_work}:{}),...(parsedSpecPrompt.behavior_changes?{behavior_changes:parsedSpecPrompt.behavior_changes}:{}),...(parsedSpecPrompt.skills?{skills:parsedSpecPrompt.skills}:{}),...(parsedSpecPrompt.manager?{manager:parsedSpecPrompt.manager}:{}),...(parsedSpecPrompt.actions_failure_guidance?{actions_failure_guidance:parsedSpecPrompt.actions_failure_guidance}:{}),...(parsedSpecPrompt.source_sha?{source_sha:parsedSpecPrompt.source_sha}:{}),...(parsedSpecPrompt.context_files?{context_files:parsedSpecPrompt.context_files}:{}),...(parsedSpecPrompt.continuation?{continuation:parsedSpecPrompt.continuation}:{}),...(parsedSpecPrompt.trigger?{trigger:parsedSpecPrompt.trigger}:{}),...(parsedSpecPrompt.trigger_comment?{trigger_comment:parsedSpecPrompt.trigger_comment}:{}),...(parsedSpecPrompt.merged_updates?{merged_updates:parsedSpecPrompt.merged_updates}:{}),...(parsedSpecPrompt.wake_event?{wake_event:parsedSpecPrompt.wake_event}:{}),...(parsedSpecPrompt.wake_events?{wake_events:parsedSpecPrompt.wake_events}:{}),...(parsedSpecPrompt.revision_requests?{revision_requests:parsedSpecPrompt.revision_requests}:{}),...(parsedSpecPrompt.implementation_goal?{implementation_goal:parsedSpecPrompt.implementation_goal}:{}),...(parsedSpecPrompt.actionable_findings!==undefined?{actionable_findings:parsedSpecPrompt.actionable_findings}:{}),...(parsedSpecPrompt.claims?{claims:parsedSpecPrompt.claims}:{}),...(parsedSpecPrompt.conflict_resolution?{conflict_resolution:parsedSpecPrompt.conflict_resolution}:{}),...(parsedSpecPrompt.pending_updates?{pending_updates:parsedSpecPrompt.pending_updates}:{}),...(reviewUpdates?{review_updates:reviewUpdates()}:{}),task_id:task.id,task_ref:'task:'+task.id,contract_ref:'contract:revision:'+records.get(task.id).revision,contract:records.get(task.id).contract,...(generic?{writes:grantView(s,task,sourcePolicies(s,task),[config.roles.find(r=>r.role_id===controller)?.permissions].filter(Boolean) as any[])}:{}),current_state:records.context(task.id),roles:pool.filter(r=>workers.includes(r.role_id)||r.kind==='evaluator').map(r=>({id:r.role_id,name:r.name,responsibility:r.responsibility,kind:r.kind,revision:r.revision,harness:r.harness_ref.id,delegable:workers.includes(r.role_id)})),recent_results:s.all("SELECT id,type FROM task_history WHERE task_id=? AND id>? AND type IN ('role_result','acceptance') ORDER BY id DESC LIMIT 12",task.id,historyFloor()).map(r=>({ref:'task_history:'+r.id,type:r.type})),latest_dev_result:devText(),latest_role_results:latestRoleResults(),candidate_participation:candidateParticipation(s,task.id)}),tools:managerTools,maxTurns:32,finish:{name:'nominate_delivery',names:managerFinishNames,validate:async(args,name)=>{
   if(name==='finish_coordination'){if(!['continue','wait','needs_help'].includes(args?.action)||typeof args.reason!=='string'||!args.reason.trim()||args.action==='needs_help'&&(!args.help_from?.trim()||!args.resume_condition?.trim())||args.action==='wait'&&!args.resume_condition?.trim())return stop('role_result_invalid','retry_wait','Provide action/reason; wait needs resume_condition, needs_help also needs help_from.');const value={action:args.action,reason:args.reason,help_from:args.help_from,resume_condition:args.resume_condition,delay_seconds:Math.max(5,Math.min(86400,Number(args.delay_seconds)||30))};dispositionTrace=[traceEvent(s,task.id,'manager_disposition',value,task.trace_run_id,'role:manager')];return {manager_disposition:value} as T;}
+  if(name&&name!=='nominate_delivery'&&name!=='finish_coordination'){
+   if(!spec.finish)return stop('role_submission_forbidden','retry_wait',`Direct finish tool "${name}" is not supported on this task.`);
+   const directResult=await spec.finish.validate(args,name);
+   await environment.validateOwnNomination?.(directResult);
+   const directSummary=typeof (directResult as any)?.summary==='string'&&(directResult as any).summary.trim()?spec.redactor.text((directResult as any).summary.trim()).slice(0,2000):undefined;
+   const directTitle=typeof (directResult as any)?.change_title==='string'&&(directResult as any).change_title.trim()?spec.redactor.text((directResult as any).change_title.trim()).slice(0,300):undefined;
+   traceEvent(s,task.id,'manager_direct_delivery',{tool:name,...(typeof (directResult as any)?.delivery==='string'?{delivery:(directResult as any).delivery}:{}),...(directTitle?{change_title:directTitle}:{}),...(directSummary?{summary:directSummary}:{}),candidate_participation:candidateParticipation(s,task.id)??null},task.trace_run_id,'role:'+controller);
+   return directResult as T;
+  }
 
-  const source=nominationSource(s,task,args?.result_ref);
+  const source=nominationSource(s,task,args?.result_ref,controller);
   if(args.supporting_refs!==undefined&&(!Array.isArray(args.supporting_refs)||args.supporting_refs.length>20))throw new SubmissionError('role_nomination_invalid',{reason:'invalid_supporting_refs',expected:'An array of at most 20 references',submitted_ref:args.result_ref});
-  const supporting=(args?.supporting_refs??[]).map((ref:unknown)=>nominationSource(s,task,ref));
+  const supporting=(args?.supporting_refs??[]).map((ref:unknown)=>nominationSource(s,task,ref,controller));
   if(JSON.parse(task.input||'{}').integration&&source.own){const run=s.get("SELECT r.attempt FROM task_history h JOIN task_runs r ON r.id=h.run_id WHERE h.task_id=? AND 'task_history:'||h.id=?",task.id,args.result_ref);if(run?.attempt!==task.attempt)throw new SubmissionError('role_nomination_stale',{reason:'integration_attempt_mismatch',submitted_ref:args.result_ref,expected_attempt:task.attempt,observed_attempt:run?.attempt??null,discovery:{tool:'read_version_context',arguments:{}}});}
   const requestedDelivery=args?.delivery;
+  const effective=generic?effectiveWrites(s,task,sourcePolicies(s,task)):[];
+  const taskContract=records.get(task.id).contract;
+  const requireReview=generic&&taskContract?.endpoint==='review'&&effective.includes('review')&&!effective.includes('pull_request');
   if(requestedDelivery!==undefined){
    if(!generic)throw new SubmissionError('role_nomination_invalid',{reason:'delivery_not_applicable',submitted_ref:args.result_ref,hint:'The delivery parameter is only supported on generic tasks.'});
    if(!['pull_request','review','report'].includes(requestedDelivery))throw new SubmissionError('role_nomination_invalid',{reason:'invalid_delivery_mode',submitted_ref:args.result_ref,expected:['pull_request','review','report']});
-   const effective=effectiveWrites(s,task,sourcePolicies(s,task));
    if(requestedDelivery==='pull_request'&&!effective.includes('pull_request'))throw new SubmissionError('role_nomination_invalid',{reason:'delivery_not_granted',requested_delivery:'pull_request',effective_writes:effective,submitted_ref:args.result_ref,hint:'Parent task does not hold the pull_request write grant. Nominate with delivery:"report" or grant pull_request first.'});
    if(requestedDelivery==='review'&&!effective.includes('review'))throw new SubmissionError('role_nomination_invalid',{reason:'delivery_not_granted',requested_delivery:'review',effective_writes:effective,submitted_ref:args.result_ref,hint:'Parent task does not hold the review write grant.'});
+   if(requireReview&&requestedDelivery!=='review')throw new SubmissionError('role_nomination_invalid',{reason:'contract_endpoint_mismatch',expected_delivery:'review',requested_delivery:requestedDelivery,submitted_ref:args.result_ref,hint:'This task has contract endpoint "review" and holds the review write grant. Nominate with delivery:"review" (or omit delivery) or publish directly via post_review.'});
   }
   const deliveryTool=(d:'pull_request'|'review'|'report')=>d==='pull_request'?'open_pull_request':d==='review'?'post_review':'submit_report';
   let nominated:any={...source.result,...(args.summary?{summary:args.summary}:{}),...(args.change_title?{change_title:args.change_title}:{})};
   let result:any;
   if(source.own){
-   if(generic&&requestedDelivery&&requestedDelivery!==source.result?.delivery){
-    result=await validateNominationResult(spec,nominated,deliveryTool(requestedDelivery));
+   if(source.role!=='dev'){
+    const targetDelivery:'pull_request'|'review'|'report'=requestedDelivery??(requireReview?'review':'report');
+    const payload=targetDelivery==='review'?toReviewDeliveryPayload(nominated):{...nominated,artifacts:Array.isArray(nominated.artifacts)?nominated.artifacts:[]};
+    const targetTool=generic?deliveryTool(targetDelivery):undefined;
+    result=await validateNominationResult(spec,payload,targetTool);
+   }else if(generic&&(requestedDelivery?requestedDelivery!==source.result?.delivery:(requireReview&&source.result?.delivery!=='review'))){
+    const targetDelivery:'pull_request'|'review'|'report'=requestedDelivery??'review';
+    const payload=targetDelivery==='review'?toReviewDeliveryPayload(nominated):nominated;
+    result=await validateNominationResult(spec,payload,deliveryTool(targetDelivery));
    }else{
     await environment.validateOwnNomination?.(nominated);
     result=nominated;
    }
   }else{
    let targetTool:string|undefined;
+   let childTargetDelivery:'pull_request'|'review'|'report'|undefined;
    if(generic){
     const childPrUrl=typeof source.result?.pr_url==='string'&&source.result.pr_url.trim()?source.result.pr_url.trim():null;
     const childPrNumber=Number.isSafeInteger(Number(source.result?.pr_number))&&Number(source.result.pr_number)>0?Number(source.result.pr_number):null;
-    const parentContract=records.get(task.id).contract;
     let targetDelivery:'pull_request'|'review'|'report';
     if(requestedDelivery){
      targetDelivery=requestedDelivery;
+    }else if(requireReview){
+     targetDelivery='review';
     }else if(childPrUrl){
      targetDelivery='report';
-    }else if(parentContract?.endpoint==='reviewable_pull_request'){
+    }else if(taskContract?.endpoint==='reviewable_pull_request'){
      throw new SubmissionError('role_nomination_invalid',{reason:'child_nomination_requires_explicit_delivery',submitted_ref:args.result_ref,parent_endpoint:'reviewable_pull_request',child_task_id:source.source_task_id,child_has_pr:false,hint:'Child results do not auto-import code files into the parent workspace. Implement or integrate code in this parent workspace via dev and nominate that Dev result, or pass delivery:"pull_request" if the parent workspace already holds the tested candidate, or pass delivery:"report" explicitly to conclude without opening a pull request.'});
-    }else if(parentContract?.endpoint==='review'){
+    }else if(taskContract?.endpoint==='review'){
      targetDelivery='review';
     }else{
      targetDelivery='report';
@@ -200,22 +259,22 @@ export async function runTeam<T>(spec:AgentSpec<T>,environment:TeamEnvironment):
      const prevList=Array.isArray(nominated.child_pull_requests)?nominated.child_pull_requests:[];
      nominated={...nominated,child_pull_requests:prevList.some((p:any)=>p?.pr_url===childPrUrl)?prevList:[...prevList,childEntry]};
     }
+    childTargetDelivery=targetDelivery;
     targetTool=deliveryTool(targetDelivery);
    }
    // Another task's result never saw this review's updates: without the stamp the entry's validation adds, it covers what
    // the round started with (src/review/sessions.ts).
-   const validated=await validateNominationResult(spec,nominated,targetTool);
+   const validated=await validateNominationResult(spec,childTargetDelivery==='review'?toReviewDeliveryPayload(nominated):nominated,targetTool);
    result=reviewUpdates?{...validated,updates_through:undefined}:validated;
   }
   // What the Manager nominated with (#1250): who produced results for the candidate, and its own note on the checks.
   const checksNote=typeof args.checks_note==='string'&&args.checks_note.trim()?spec.redactor.text(args.checks_note.trim()).slice(0,2000):undefined;
   const nomSummary=typeof result?.summary==='string'&&result.summary.trim()?spec.redactor.text(result.summary.trim()).slice(0,2000):undefined;
   const nomTitle=typeof result?.change_title==='string'&&result.change_title.trim()?spec.redactor.text(result.change_title.trim()).slice(0,300):undefined;
-  traceEvent(s,task.id,'delivery_nominated',{result_ref:args.result_ref,is_child_task:!source.own,...(typeof result?.delivery==='string'?{delivery:result.delivery}:{}),...(nomTitle?{change_title:nomTitle}:{}),...(nomSummary?{summary:nomSummary}:{}),sources:[source,...supporting].map(({source_task_id,source_ref,provenance})=>({task_id:source_task_id,ref:source_ref,...provenance})),candidate_scope:'current_parent_workspace',qa_required:true,candidate_participation:candidateParticipation(s,source.source_task_id)??null,...(checksNote?{checks_note:checksNote}:{})},task.trace_run_id,'role:manager',[source.source_ref,...supporting.map((r:any)=>r.source_ref)]);return result as T;
- }},finalizationTools:['nominate_delivery','finish_coordination'],validate:()=>stop('role_nomination_required','retry_wait'),
+  traceEvent(s,task.id,'delivery_nominated',{result_ref:args.result_ref,is_child_task:!source.own,...(source.role?{nominated_role:source.role}:{}),...(typeof result?.delivery==='string'?{delivery:result.delivery}:{}),...(nomTitle?{change_title:nomTitle}:{}),...(nomSummary?{summary:nomSummary}:{}),sources:[source,...supporting].map(({source_task_id,source_ref,provenance})=>({task_id:source_task_id,ref:source_ref,...provenance})),candidate_scope:'current_parent_workspace',qa_required:true,candidate_participation:candidateParticipation(s,source.source_task_id)??null,...(checksNote?{checks_note:checksNote}:{})},task.trace_run_id,'role:manager',[source.source_ref,...supporting.map((r:any)=>r.source_ref)]);return result as T;
+ }},finalizationTools:managerFinishNames,validate:()=>stop('role_nomination_required','retry_wait'),
   screen:(name,args)=>{const problem=name==='delegate_role'?delegationProblem(args):null;if(problem)denied(problem[0],problem[1],args);},
   execute:async(name,args)=>{
-  if(name==='github_write'&&managerWrite.length)return spec.execute!(name,args);
   if(choosing&&workspaceToolNames.includes(name))return choose(name,args);
   if(['read_child_tasks','wait_for_children',...eventSubscriptionToolNames].includes(name))return commonExecute(name,args);
   if(name==='delegate_roles'){if(!environment.withRole||!Array.isArray(args?.assignments)||args.assignments.length<1||args.assignments.length>8||new Set(args.assignments.map((a:any)=>a?.role)).size!==args.assignments.length||args.assignments.some((a:any)=>delegationProblem(a)||pool.find(r=>r.role_id===a.role)?.kind!=='observer'))return {error:'parallel_observers_required'};const run=()=>Promise.allSettled(args.assignments.map((a:any)=>environment.withRole!(a.role,()=>managerSpec.execute!('delegate_role',a))));const settled=await (environment.withObservers?environment.withObservers(run):run());const stopped=settled.find(r=>r.status==='rejected'&&r.reason instanceof TaskError&&r.reason.state!=='retry_wait');if(stopped?.status==='rejected')throw stopped.reason;return {results:settled.map(r=>r.status==='fulfilled'?r.value:{error:(r.reason as any)?.code??String(r.reason)})};}
@@ -226,7 +285,13 @@ export async function runTeam<T>(spec:AgentSpec<T>,environment:TeamEnvironment):
   if(versionTools.some(t=>t.function.name===name))return commonExecute(name,args);
   if(name==='read_task_record')return read(args);
   if(taskTools.some(t=>t.function.name===name))return records.tool(task.id,name,spec.redactor.clean(args),taskTraceAccess(s,task));
-  if(name!=='delegate_role')return {error:'tool_not_allowed'};
+  if(name!=='delegate_role'){
+   if(inheritedEntryTools.some(t=>t.function.name===name)){
+    if(workspaceTouchingTools.has(name))managerWorkspaceTouched=true;
+    return commonExecute(name,args);
+   }
+   return {error:'tool_not_allowed'};
+  }
   const problem=delegationProblem(args);
   if(problem){denied(problem[0],problem[1],args);return problem[0]==='delegation_scope_invalid'?{error:'delegation_not_allowed',instruction:'Delegation carries only role, purpose and refs; tools, models, harnesses and permissions come from the role configuration.'}
    :{error:'delegation_not_allowed',roles:workers,instruction:'Only the offered worker roles can be delegated to. Independent QA runs after nomination; it is never delegated.'};}
@@ -247,7 +312,7 @@ export async function runTeam<T>(spec:AgentSpec<T>,environment:TeamEnvironment):
    // runRole filters offered tools again against the role's own permissionSnapshot (#381, #1121).
    const devExclusive=new Set(['submit_delivery','submit_report','push_bot_branch','open_pull_request','post_review','create_pull_request','report_development_milestone','rerun_failed_run','subscribe_event','cancel_event_subscription',...(generic?['github_write']:[])]);
    const narrow=dev?spec.tools??[]:(environment.observerTools??spec.tools??[]).filter(t=>!devExclusive.has(t.function.name)&&!t.function.name.startsWith('finish_'));
-   const roleSpec:AgentSpec<any>={...spec,candidateSnapshot:dev?(environment.writerSnapshot??environment.snapshot??spec.candidateSnapshot):undefined,onRun:id=>{environment.bindRun?.(id);spec.onRun?.(id);},adapter:undefined,pi:undefined,tools:[...narrow,readRecord,...(dev?[]:[findings])],system:dev?spec.system:'Inspect the candidate in the shared task workspace (reusing existing dependencies, build caches and test artifacts when present). Do not modify tracked source files or claim unexecuted checks.',prompt:JSON.stringify({task_id:task.id,contract:records.get(task.id).contract,delivery_context:deliveryContext,...(observerChanges?{candidate_changes:observerChanges}:{}),purpose:args.purpose,refs:args.refs,handoff_ref:handoff,previous_acceptance:records.get(task.id).acceptance,source_context:dev?spec.prompt:undefined}),execute:commonExecute,finish:dev?spec.finish:{name:'submit_role_result',validate:validateFindings},finalizationTools:dev?spec.finalizationTools:['submit_role_result'],validate:dev?spec.validate:content=>validateFindings(JSON.parse(content))};
+   const roleSpec:AgentSpec<any>={...spec,candidateSnapshot:dev?(environment.writerSnapshot??environment.snapshot??spec.candidateSnapshot):undefined,onRun:id=>{environment.bindRun?.(id);spec.onRun?.(id);},adapter:undefined,pi:undefined,tools:[...narrow,readRecord,...(dev?[]:[findings])],system:dev?spec.system:'Inspect the candidate in the shared task workspace (reusing existing dependencies, build caches and test artifacts when present). Do not modify tracked source files or claim unexecuted checks.',prompt:JSON.stringify({task_id:task.id,contract:records.get(task.id).contract,bot_identity:botIdentity,delivery_context:deliveryContext,...(parsedSpecPrompt.event_work?{event_work:parsedSpecPrompt.event_work}:{}),...(observerChanges?{candidate_changes:observerChanges}:{}),purpose:args.purpose,refs:args.refs,handoff_ref:handoff,previous_acceptance:records.get(task.id).acceptance,source_context:dev?spec.prompt:undefined}),execute:commonExecute,finish:dev?spec.finish:{name:'submit_role_result',validate:validateFindings},finalizationTools:dev?spec.finalizationTools:['submit_role_result'],validate:dev?spec.validate:content=>validateFindings(JSON.parse(content))};
    // Create the persistent instance before linking the assignment. runRole reuses it.
    const executor=dev?environment.executor:undefined,instance=roleInstance(s,task,role,executor?.harness,!!executor);
    if(!existing)s.run('INSERT INTO role_assignments VALUES(?,?,?,?,?,?,?,?)',assignment,task.id,instance.id,revision,sourceVersion,'pending',inputKey,null);
@@ -267,7 +332,7 @@ export async function runTeam<T>(spec:AgentSpec<T>,environment:TeamEnvironment):
  const dispositionResult=(result as any)?.manager_disposition;
  // A review's Manager decider either nominates (publish/next round) or defers; both finish_coordination and a Harness turn
  // ending without a nomination arrive here, so the defer decision is recorded exactly once for either path.
- if(dispositionResult&&String(task.kind).startsWith('review.')&&['continue','wait'].includes(dispositionResult.action))
+ if(dispositionResult&&(String(task.kind).startsWith('review.')||environment.entry==='review')&&['continue','wait'].includes(dispositionResult.action))
   publicationDecision(s,task,'defer',{reason:dispositionResult.reason,manager_action:dispositionResult.action,caused_by:dispositionTrace.filter(Boolean)});
  if(dispositionResult)return stop(dispositionResult.action==='needs_help'?'manager_needs_help':'manager_deferred',dispositionResult.action==='needs_help'?'needs_help':'retry_wait',JSON.stringify(dispositionResult),dispositionResult.delay_seconds*1000);
  return result;

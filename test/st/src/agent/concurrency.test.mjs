@@ -6,6 +6,7 @@ import { once } from 'node:events';
 import { generateKeyPairSync, randomBytes } from 'node:crypto';
 import { harness, setup, account, repository, testPassword, pinLegacyTaskConfiguration } from '../../../fixtures/helpers.mjs';
 import { TaskEngine } from '../../../../dist/agent/engine.js';
+import { piRuntime } from '../../../../dist/agent/pi.js';
 import { treeSha } from '../../../../dist/agent/common.js';
 import { Onboarding } from '../../../../dist/onboarding/service.js';
 import { loadConsole } from '../../../fixtures/console-page.mjs';
@@ -46,13 +47,19 @@ async function fixture(t, { holdReaps = 0, beforeQueue = null } = {}) {
     if (path.endsWith('/parallel')) return { parallel: body.tasks };
     if (!path.endsWith('/execute')) return { repository_id: '101', state: 'ready', generation: 1, desired: 'ready', revision: 1 };
     const request = body.request;
+    if (request.type === 'workspace_agent_runtime') return { ok: true, result: { ...piRuntime } };
     if (request.type === 'workspace_snapshot') return { ok: true, result: { tree_sha: request.tree_sha } };
+    if (request.type === 'workspace_finalize') return { ok: true, result: { tree_sha: tree, local_sha: commit, files: [] } };
+    if (request.type === 'workspace_agent_start') return { ok: true, result: { started: true } };
+    if (['workspace_agent_gateway', 'workspace_agent_config', 'workspace_context'].includes(request.type)) return { ok: true, result: { written: true } };
     if (request.type === 'workspace_agent_poll') {
-      const number = h.store.get('SELECT object_number FROM tasks WHERE workspace_id=?', request.workspace_id).object_number, g = gate(number);
+      const taskRow = h.store.get('SELECT object_number FROM tasks WHERE workspace_id=?', request.workspace_id)
+        ?? h.store.get("SELECT t.object_number FROM role_instances r JOIN tasks t ON t.id=r.task_id WHERE json_extract(r.runtime,'$.workspace_id')=?", request.workspace_id);
+      const number = taskRow.object_number, g = gate(number);
       g.reach(); await g.released;
-      return { ok: true, result: { state: 'completed', result: { summary: 'Reviewed.', findings: [], requires_code_change: false, issue_requests_code: false, clarification_required: false, implementation_goal: '', request_quote: '' } } };
+      return { ok: true, result: { state: 'completed', result: { submitted: true, submission_name: 'post_review', submission: { summary: 'Reviewed.', findings: [], recommendation: 'comment' } } } };
     }
-    if (request.type === 'reap' && holdReaps) {
+    if (request.type === 'reap' && holdReaps && h.store.get('SELECT 1 FROM tasks WHERE workspace_id=?', request.workspace_id)) {
       await new Promise(resolve => { heldReaps.push(resolve); if (heldReaps.length >= holdReaps) heldReaps.forEach(release => release()); setTimeout(resolve, 3000); });
     }
     return { ok: true, result: {} };
@@ -86,7 +93,7 @@ test('with nothing configured a repository runs one task at a time and the next 
   assert.deepEqual(activity.running_tasks.map(task => task.id), [f.task(2).id]);
   assert.deepEqual(activity.queued_tasks.map(task => task.id), [f.task(3).id]);
   // A task alone on its computer clears it when it ends.
-  const reaps = f.calls.filter(c => c.body?.request?.type === 'reap');
+  const reaps = f.calls.filter(c => c.body?.request?.type === 'reap' && c.body.request.workspace_id === f.task(1).workspace_id);
   assert.deepEqual(reaps.map(c => [c.body.request.workspace_id, c.body.request.idle]), [[f.task(1).workspace_id, true]]);
   await f.finish(2); f.engine.tick(); await f.reached(3); await f.finish(3);
   assert.deepEqual(f.statuses(), ['succeeded', 'succeeded', 'succeeded']);
@@ -116,11 +123,12 @@ test('a project concurrency of 2 runs two tasks at once in their own workspaces 
   assert.ok(parallel >= 0 && parallel < secondTask);
   // The first to end leaves the other running and ends only its own processes; the third then starts.
   await f.finish(1);
-  assert.deepEqual(f.calls.filter(c => c.body?.request?.type === 'reap').map(c => [c.body.request.workspace_id, c.body.request.idle]), [[f.task(1).workspace_id, undefined]]);
+  const taskWorkspaces = () => new Set([1, 2, 3].map(n => f.task(n).workspace_id).filter(Boolean));
+  assert.deepEqual(f.calls.filter(c => c.body?.request?.type === 'reap' && taskWorkspaces().has(c.body.request.workspace_id)).map(c => [c.body.request.workspace_id, c.body.request.idle]), [[f.task(1).workspace_id, undefined]]);
   f.engine.tick(); await f.reached(3);
   assert.deepEqual(f.statuses(), ['succeeded', 'running', 'running']);
   await f.finish(2); await f.finish(3);
-  assert.deepEqual(f.calls.filter(c => c.body?.request?.type === 'reap').map(c => c.body.request.idle), [undefined, undefined, true]);
+  assert.deepEqual(f.calls.filter(c => c.body?.request?.type === 'reap' && taskWorkspaces().has(c.body.request.workspace_id)).map(c => c.body.request.idle), [undefined, undefined, true]);
   assert.equal(f.h.store.get('SELECT count(*) AS n FROM task_claims').n, 0);
 });
 
@@ -130,7 +138,8 @@ test('of two tasks that finish together, exactly one clears the computer', async
   f.engine.tick(); await Promise.all([f.reached(1), f.reached(2)]);
   // Both releases are in flight at the same time: each task still sees the other as running.
   await Promise.all([f.finish(1), f.finish(2)]);
-  const reaps = f.calls.filter(c => c.body?.request?.type === 'reap').map(c => c.body.request);
+  const taskWs = new Set([f.task(1).workspace_id, f.task(2).workspace_id]);
+  const reaps = f.calls.filter(c => c.body?.request?.type === 'reap' && taskWs.has(c.body.request.workspace_id)).map(c => c.body.request);
   assert.equal(reaps.length, 2); assert.deepEqual(reaps.map(r => r.idle).sort(), [true, undefined]);
   assert.deepEqual(reaps.map(r => r.workspace_id).sort(), [f.task(1).workspace_id, f.task(2).workspace_id].sort());
   assert.deepEqual(f.statuses(), ['succeeded', 'succeeded', 'queued']);

@@ -86,13 +86,62 @@ export class ObsoleteSweep {
     }
     return out;
   }
-  // 1. A newer task of the same kind on the same Issue or PR exists that the bot did not stop by itself (#655's cancelled).
+  // 1. A newer task of the same work on the same Issue or PR exists that the bot did not stop by itself (#655's cancelled).
   private superseded(task: Row): ObsoleteDecision | null {
-    if (task.object_number == null || !objectKind.test(String(task.kind))) return null;
-    const newer = this.store.get(`SELECT id,status,created_at FROM tasks INDEXED BY board_task_cover WHERE kind=? AND repository_id=? AND object_number=?
-      AND (created_at>? OR created_at=? AND id>?) AND status<>'cancelled' ORDER BY created_at DESC,id DESC LIMIT 1`,
-      task.kind, task.repository_id, task.object_number, task.created_at, task.created_at, task.id);
-    return newer ? { task, rule: 'superseded', evidence: { newer_task_id: newer.id, newer_status: newer.status, newer_created_at: newer.created_at } } : null;
+    if (task.object_number == null) return null;
+    const kind = String(task.kind);
+    if (objectKind.test(kind)) {
+      const newer = this.store.get(`SELECT id,status,created_at FROM tasks INDEXED BY board_task_cover WHERE kind=? AND repository_id=? AND object_number=?
+        AND (created_at>? OR created_at=? AND id>?) AND status<>'cancelled' ORDER BY created_at DESC,id DESC LIMIT 1`,
+        task.kind, task.repository_id, task.object_number, task.created_at, task.created_at, task.id);
+      return newer ? { task, rule: 'superseded', evidence: { newer_task_id: newer.id, newer_status: newer.status, newer_created_at: newer.created_at } } : null;
+    }
+    if (kind !== 'task.request') return null;
+    const meta = this.requestMeta(task.id);
+    const newerRows = this.store.all(`SELECT id,status,created_at FROM tasks INDEXED BY board_task_cover WHERE kind='task.request' AND repository_id=? AND object_number=?
+      AND (created_at>? OR created_at=? AND id>?) AND status<>'cancelled' ORDER BY created_at DESC,id DESC LIMIT 20`,
+      task.repository_id, task.object_number, task.created_at, task.created_at, task.id);
+    for (const newer of newerRows) {
+      const newerMeta = this.requestMeta(newer.id);
+      if (meta.type && newerMeta.type && meta.type !== newerMeta.type) continue;
+      if (meta.work !== newerMeta.work) continue;
+      return { task, rule: 'superseded', evidence: { newer_task_id: newer.id, newer_status: newer.status, newer_created_at: newer.created_at } };
+    }
+    return null;
+  }
+  private requestMeta(taskId: unknown): { type: 'issue' | 'pr' | null; work: string | null } {
+    const id = String(taskId);
+    const row = this.store.get(
+      `SELECT
+        CASE WHEN json_valid(input) THEN json_extract(input,'$.target.type') END AS target_type,
+        CASE WHEN json_valid(input) THEN json_extract(input,'$.intent') END AS intent,
+        CASE WHEN json_valid(input) THEN json_extract(input,'$.contract.endpoint') END AS endpoint
+      FROM tasks WHERE id=?`,
+      id,
+    );
+    const type = row?.target_type === 'pr' || row?.target_type === 'issue' ? row.target_type : null;
+    const normalizeWork = (endpoint: unknown, intent: unknown): string | null => {
+      const ep = typeof endpoint === 'string' && endpoint ? endpoint : null;
+      const it = typeof intent === 'string' && intent ? intent : null;
+      if (ep === 'reviewable_pull_request' || it === 'development') return 'development';
+      if (ep === 'review' || it === 'review') return 'review';
+      if (it) return it;
+      if (ep) return ep;
+      return null;
+    };
+    let work = normalizeWork(row?.endpoint, row?.intent);
+    if (!work && this.store.hasTable('task_records')) {
+      const rec = this.store.get("SELECT CASE WHEN json_valid(contract) THEN json_extract(contract,'$.endpoint') END AS endpoint FROM task_records WHERE task_id=?", id);
+      work = normalizeWork(rec?.endpoint, null);
+    }
+    if (!work && this.store.hasTable('task_write_grants')) {
+      const grant = this.store.get('SELECT writes FROM task_write_grants WHERE task_id=?', id);
+      if (typeof grant?.writes === 'string') {
+        if (grant.writes.includes('"pull_request"')) work = 'development';
+        else if (grant.writes.includes('"review"')) work = 'review';
+      }
+    }
+    return { type, work };
   }
   // 2. The Issue or PR is closed or merged, as the webhook events recorded it; for a follow-up without an object of its own,
   // the one the task it came from works on. An object never seen closed stays.
@@ -104,14 +153,25 @@ export class ObsoleteSweep {
       ...(object.via ? { via_task_id: object.via } : {}) } };
   }
   private objectOf(task: Row) {
-    if (task.object_number != null) return objectKind.test(String(task.kind)) ? { repository_id: String(task.repository_id), type: String(task.kind).endsWith('.pr') ? 'pr' : 'issue', number: Number(task.object_number), via: '' } : null;
+    if (task.object_number != null) {
+      if (objectKind.test(String(task.kind))) return { repository_id: String(task.repository_id), type: String(task.kind).endsWith('.pr') ? 'pr' : 'issue', number: Number(task.object_number), via: '' };
+      if (String(task.kind) === 'task.request') {
+        const type = this.requestMeta(task.id).type;
+        if (type) return { repository_id: String(task.repository_id), type, number: Number(task.object_number), via: '' };
+      }
+      return null;
+    }
     if (!this.sources.has(task.id)) {
       // A follow-up's source may itself be a follow-up: follow a short chain to the first task with an Issue or PR.
       let found = null, current = this.store.get('SELECT source_task_id FROM tasks WHERE id=?', task.id)?.source_task_id;
       for (let depth = 0; current && depth < 5 && !found; depth++) {
         const source = this.store.get('SELECT id,repository_id,kind,object_number,source_task_id FROM tasks WHERE id=?', current);
-        if (source?.object_number != null && objectKind.test(String(source.kind)))
+        if (source?.object_number != null && objectKind.test(String(source.kind))) {
           found = { repository_id: String(source.repository_id), type: String(source.kind).endsWith('.pr') ? 'pr' : 'issue', number: Number(source.object_number), via: String(source.id) };
+        } else if (source?.object_number != null && String(source.kind) === 'task.request') {
+          const type = this.requestMeta(source.id).type;
+          if (type) found = { repository_id: String(source.repository_id), type, number: Number(source.object_number), via: String(source.id) };
+        }
         current = source?.source_task_id;
       }
       this.sources.set(task.id, found);

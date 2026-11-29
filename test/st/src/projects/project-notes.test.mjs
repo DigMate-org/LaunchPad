@@ -13,8 +13,10 @@ import { Notes } from '../../../../runner/notes.mjs';
 import { createManagerServer } from '../../../../manager/server.mjs';
 import { ManagerClient } from '../../../../dist/projects/service.js';
 import { Docker } from '../../../../manager/docker.mjs';
-import { harness, setup, account, repository, testPassword, pinLegacyTaskConfiguration } from '../../../fixtures/helpers.mjs';
-import { agentLoop } from '../../../../dist/agent/loop.js';
+import { harness, setup, account, repository, testPassword } from '../../../fixtures/helpers.mjs';
+import { runAgent } from '../../../../dist/agent/runtime.js';
+import { piAdapter } from '../../../../dist/agent/pi.js';
+import { workspaceProfile } from '../../../../dist/agent/profiles.js';
 import { Workspace } from '../../../../dist/agent/workspace.js';
 import { Redactor, treeSha } from '../../../../dist/agent/common.js';
 
@@ -226,25 +228,13 @@ test('project removal deletes notes after the rows commit, and a notes volume it
 });
 
 test('review and development system prompts require useful maintained notes even when the project rules replace built-ins', async t => {
-  const h = await harness(t), { admin } = await setup(h), a = await account(admin); await repository(admin,a.id,'101');
-  const model=(await admin('/api/models','POST',{repository_id:'101',api_url:'https://model.invalid/v1',api_key:'prompt-fixture-key',model_name:'fixture'})).value.model;
-  await admin('/api/repositories/101/policy','PATCH',{model_id:model.id,capability_ceiling:'develop'});
   for (const kind of ['review.issue','review.pr','development.issue']) {
-    const chunks=[]; let config, published=false;
-    const work={log:()=>{},call:async(_key,request)=>{
-      if(request.type==='workspace_agent_config'){chunks.push(Buffer.from(request.base64,'base64'));if(request.final)config=JSON.parse(Buffer.concat(chunks));}
-      if(request.type==='workspace_agent_tool')published=true;
-      if(request.type==='workspace_agent_poll')return kind.startsWith('development')&&!published?{state:'running',tool_requests:[{id:id(),kind:'pull_request',name:'create_pull_request',arguments:{summary:'ready',test_command:'true'}}]}:{state:'completed',result:{summary:'Reviewed',requires_code_change:false,issue_requests_code:false,clarification_required:false,implementation_goal:'',request_quote:'',findings:[]}};
-      return {};
-    }};
-    h.store.run("INSERT INTO tasks(id,repository_id,kind,status,summary) VALUES(?,'101',?,'running','fixture')", kind, kind);
-    pinLegacyTaskConfiguration(h.store, kind);
-    await agentLoop(h.store,{id:kind,repository_id:'101',workspace_id:id(),kind},work,new Redactor(),async()=>{},{effective_rules:{files:[{path:'.bot/rules/pr-review.md',source:'console',effective:'Replacement rules'}]}},undefined,async()=>({status:'no_changes'}));
-    for(const text of ['At task start','../notes/','repository.md','preferences.md','corrections.md','correct or remove','Do not create empty','Issue or PR language','existing language','not rules','change review events','override the project rules','Notes are never committed','Replacement rules'])assert.ok(config.system.includes(text),kind+': '+text);
+    const profile = workspaceProfile(kind, { effective_rules: { files: [{ path: '.bot/rules/pr-review.md', source: 'console', effective: 'Replacement rules' }] } });
+    for(const text of ['At task start','../notes/','repository.md','preferences.md','corrections.md','correct or remove','Do not create empty','Issue or PR language','existing language','not rules','change review events','override the project rules','Notes are never committed','Replacement rules'])assert.ok(profile.system.includes(text),kind+': '+text);
     // Only a workflow without the code write is told to leave the checkout alone.
-    assert.equal(config.system.includes('must not modify files in the repository checkout'),!kind.startsWith('development'),kind);
-    for(const removed of ['32 files','64 KiB','512 KiB','Never store keys','known credentials are rejected','Note names must match'])assert.ok(!config.system.includes(removed),kind+': '+removed);
-    const writeTool=config.tools.find(tool=>tool.function.name==='write_file');assert.ok(writeTool);
+    assert.equal(profile.system.includes('must not modify files in the repository checkout'),!kind.startsWith('development'),kind);
+    for(const removed of ['32 files','64 KiB','512 KiB','Never store keys','known credentials are rejected','Note names must match'])assert.ok(!profile.system.includes(removed),kind+': '+removed);
+    const writeTool=profile.tools.find(tool=>tool.function.name==='write_file');assert.ok(writeTool);
     assert.doesNotMatch(writeTool.function.description, /<name>\.md/);
   }
 });
@@ -256,7 +246,7 @@ test('model responses redact known credentials in note writes as well as other o
   const h=await harness(t),{admin}=await setup(h),a=await account(admin);await repository(admin,a.id,'101');
   const model=(await admin('/api/models','POST',{repository_id:'101',api_url:`http://127.0.0.1:${server.address().port}/v1`,api_key:key,model_name:'fixture'})).value.model;
   await admin('/api/repositories/101/policy','PATCH',{model_id:model.id});
-  h.store.run("INSERT INTO tasks(id,repository_id,kind,status,summary) VALUES('model-secret','101','review.pr','running','fixture')");
+  h.store.run("INSERT INTO tasks(id,repository_id,kind,status,summary) VALUES('model-secret','101','task.request','running','fixture')");
   const logs=[];let configBytes=[],config,gateway={},replyJson=null;
   const finish={summary:'Done',requires_code_change:false,issue_requests_code:false,clarification_required:false,implementation_goal:'',request_quote:'',findings:[]};
   const work={log:entry=>logs.push(entry),call:async(_key,input)=>{
@@ -272,8 +262,11 @@ test('model responses redact known credentials in note writes as well as other o
     }
     return {};
   }};
-  pinLegacyTaskConfiguration(h.store, 'model-secret');
-  await agentLoop(h.store,{id:'model-secret',repository_id:'101',kind:'review.pr',workspace_id:id()},work,new Redactor(),async()=>{},{});
+  const task={id:'model-secret',repository_id:'101',kind:'task.request',workspace_id:id()},redactor=new Redactor(),guard=async()=>{};
+  await runAgent({
+    store:h.store,task,redactor,guard,system:'Review',prompt:'{}',
+    adapter:piAdapter({store:h.store,taskId:task.id,task,guard,workspace:work,redactor,config:{system:'Review',prompt:'{}',tools:[]},offered:()=>true,complete:s=>s.result}),
+  });
   assert.equal(JSON.parse(replyJson.choices[0].message.tool_calls[0].function.arguments).content,'[REDACTED]');
   assert.ok(!JSON.stringify(logs).includes(key));
 });
