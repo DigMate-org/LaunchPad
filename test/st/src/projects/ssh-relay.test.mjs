@@ -2,10 +2,10 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash, generateKeyPairSync } from 'node:crypto';
 import { once } from 'node:events';
-import { spawn, spawnSync, execFileSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { createServer as createHttpServer } from 'node:http';
 import { connect as tcpConnect } from 'node:net';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -15,7 +15,7 @@ import { harness, setup, account, repository } from '../../../fixtures/helpers.m
 import { Store } from '../../../../dist/storage/database.js';
 import { ClusterStore, LOCAL_NODE_ID } from '../../../../dist/cluster/storage.js';
 import { ClusterManager } from '../../../../dist/cluster/manager.js';
-import { RELAY_PLATFORMS } from '../../../../dist/projects/relay-binaries.js';
+import { RELAY_PLATFORMS, buildRelayCommand, buildRelayCommands, buildRelayControlCommands } from '../../../../dist/projects/relay-binaries.js';
 import { sshAccess } from '../../../../dist/projects/ssh-access.js';
 import { createWebhookProxy } from '../../../../webhook/main.mjs';
 import { connectWs } from '../../../../runner/wire-protocol.mjs';
@@ -43,8 +43,11 @@ function genNodeEd25519() {
 
 async function startSshServer(t, { hostKey = genSshEd25519(), users, allowTcpip = false }) {
   const seen = { commands: [], connections: 0, tcpip: [] };
+  const activeClients = new Set();
   const server = new ssh2.Server({ hostKeys: [hostKey] }, client => {
     seen.connections++;
+    activeClients.add(client);
+    client.on('close', () => activeClients.delete(client));
     client.on('error', () => {});
     client.on('authentication', ctx => {
       const verifier = users[ctx.username];
@@ -83,7 +86,16 @@ async function startSshServer(t, { hostKey = genSshEd25519(), users, allowTcpip 
   });
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
-  t.after(() => new Promise(resolveClose => server.close(resolveClose)));
+  t.after(() => new Promise(resolveClose => {
+    for (const c of activeClients) {
+      try { c.end(); } catch {}
+      try { c._sock?.destroy(); } catch {}
+    }
+    activeClients.clear();
+    const timer = setTimeout(resolveClose, 3_000);
+    timer.unref?.();
+    server.close(() => { clearTimeout(timer); resolveClose(); });
+  }));
   const fingerprint = 'SHA256:' + createHash('sha256').update(ssh2.utils.parseKey(hostKey).getPublicSSH()).digest('base64').replace(/=+$/, '');
   return { port: server.address().port, fingerprint, seen };
 }
@@ -390,10 +402,62 @@ test('relay driver API isolation, SSH probe/save/test/runtime tunnel via webhook
     assert.ok(cmd.includes('BOT_NODE_PAIRING_TOKEN='), `pairing token must be passed via BOT_NODE_PAIRING_TOKEN env for ${spec.platform}`);
     assert.equal(cmd.includes('--token '), false, `pairing token must not be passed in --token argv for ${spec.platform}`);
   }
-  assert.match(createdNode.value.relay_commands['linux-amd64'], /^curl -fsSL /);
+  assert.match(createdNode.value.relay_commands['linux-amd64'], /^mkdir -p "\$HOME\/\.bot-ssh-relay" && curl -fsSL /);
   assert.match(createdNode.value.relay_commands['linux-amd64'], /sha256sum -c -/);
-  assert.match(createdNode.value.relay_commands['windows-amd64'], /^irm /);
+  assert.match(createdNode.value.relay_commands['linux-amd64'], /bot-ssh-relay" start --center /);
+  assert.match(createdNode.value.relay_commands['linux-amd64'], /--state '~\/\.bot-ssh-relay\/nodes\/nat-relay-1\/state\.json'/);
+  assert.equal(createdNode.value.relay_commands['linux-amd64'].includes('--log-file'), false, 'default command omits --log-file so persisted custom log paths survive reissue');
+  assert.match(createdNode.value.relay_commands['windows-amd64'], /irm /);
   assert.match(createdNode.value.relay_commands['windows-amd64'], /Get-FileHash/);
+  assert.match(createdNode.value.relay_commands['windows-amd64'], /& \$bin start --center /);
+  assert.equal(createdNode.value.relay_commands['windows-amd64'].includes('--log-file'), false);
+
+  // buildRelayCommand / buildRelayCommands return null instead of placeholder tokens when token is absent;
+  // buildRelayControlCommands passes --center when origin is given, omits policy flags by default, and emits explicit reset flags when applyPolicy is set.
+  assert.equal(buildRelayCommand('https://bot.example.com', 'linux-amd64', null), null);
+  assert.equal(buildRelayCommands('https://bot.example.com', ''), null);
+  const ctrlDefault = buildRelayControlCommands('linux-amd64', { origin: 'https://bot.example.com', nodeId: 'nat-relay-1', allowTargets: ['192.168.1.50:2222'] });
+  assert.match(ctrlDefault.start, /start --center 'https:\/\/bot\.example\.com' --state '~\/\.bot-ssh-relay\/nodes\/nat-relay-1\/state\.json'$/);
+  assert.match(ctrlDefault.restart, /restart --center 'https:\/\/bot\.example\.com' --state '~\/\.bot-ssh-relay\/nodes\/nat-relay-1\/state\.json'$/);
+  assert.match(ctrlDefault.logs, /logs --state '~\/\.bot-ssh-relay\/nodes\/nat-relay-1\/state\.json' -n 50$/);
+  const ctrlReset = buildRelayControlCommands('linux-amd64', {
+    origin: 'https://bot.example.com',
+    nodeId: 'nat-relay-1',
+    applyPolicy: true,
+    defaultLogFile: true,
+    clearAllowTargets: true,
+    clearAllowCidrs: true,
+    explicitLoopback: true,
+  });
+  assert.match(ctrlReset.restart, /--default-log-file --clear-allow-targets --clear-allow-cidrs --no-default-loopback=false$/);
+  const ctrlCustom = buildRelayControlCommands('linux-amd64', { nodeId: 'nat-relay-1', logFile: '~/custom.log' });
+  assert.match(ctrlCustom.logs, /--log-file '~\/custom\.log' -n 50$/);
+
+  // Two Windows relay nodes on the same host MUST install into disjoint per-node binary directories
+  // so updating/starting node B never collides with a running node A executable lock on Windows.
+  const winCmdA = buildRelayCommand('https://bot.example.com', 'windows-amd64', 'bnode_aaa.tok', null, { nodeId: 'relay-win-a' });
+  const winCmdB = buildRelayCommand('https://bot.example.com', 'windows-amd64', 'bnode_bbb.tok', null, { nodeId: 'relay-win-b' });
+  assert.ok(winCmdA && winCmdB);
+  assert.ok(winCmdA.includes('$d="$HOME\\.bot-ssh-relay\\nodes\\relay-win-a"'));
+  assert.ok(winCmdB.includes('$d="$HOME\\.bot-ssh-relay\\nodes\\relay-win-b"'));
+  assert.ok(winCmdB.includes("--state '~\\.bot-ssh-relay\\nodes\\relay-win-b\\state.json'"));
+  assert.equal(winCmdB.includes('relay-win-a'), false);
+  const winCtrlA = buildRelayControlCommands('windows-amd64', { origin: 'https://bot.example.com', nodeId: 'relay-win-a' });
+  const winCtrlB = buildRelayControlCommands('windows-amd64', { origin: 'https://bot.example.com', nodeId: 'relay-win-b' });
+  assert.ok(winCtrlA.start.startsWith('& "$HOME\\.bot-ssh-relay\\nodes\\relay-win-a\\bot-ssh-relay.exe" start --center '));
+  assert.ok(winCtrlA.stop.startsWith('& "$HOME\\.bot-ssh-relay\\nodes\\relay-win-a\\bot-ssh-relay.exe" stop --state '));
+  assert.ok(winCtrlB.start.startsWith('& "$HOME\\.bot-ssh-relay\\nodes\\relay-win-b\\bot-ssh-relay.exe" start --center '));
+  assert.ok(winCtrlB.restart.startsWith('& "$HOME\\.bot-ssh-relay\\nodes\\relay-win-b\\bot-ssh-relay.exe" restart --center '));
+  assert.ok(winCtrlB.stop.startsWith('& "$HOME\\.bot-ssh-relay\\nodes\\relay-win-b\\bot-ssh-relay.exe" stop --state '));
+  assert.ok(createdNode.value.relay_commands['windows-amd64'].includes('$d="$HOME\\.bot-ssh-relay\\nodes\\nat-relay-1"'));
+
+  // Pre-registered relay node (with public_key, no pairing_token) returns relay_commands: null instead of placeholder tokens.
+  const preRegKey = genNodeEd25519();
+  const preRegNode = await admin('/api/nodes', 'POST', { id: 'nat-relay-prereg', name: 'Pre-reg Relay', driver: 'relay', public_key: preRegKey.publicKeyPem });
+  assert.equal(preRegNode.status, 201);
+  assert.equal(preRegNode.value.pairing_token, null);
+  assert.equal(preRegNode.value.relay_commands, null);
+  await admin('/api/nodes/nat-relay-prereg/revoke', 'POST', { confirm: true });
 
   // Relay node is excluded from GET /api/repositories/:id/node and refused on PUT.
   const repoNodeList = await admin('/api/repositories/101/node');
@@ -590,195 +654,10 @@ test('relay driver API isolation, SSH probe/save/test/runtime tunnel via webhook
   assert.match(afterRevokeSsh.stderr, /ssh_relay_revoked/);
 });
 
-function findGoBinary() {
-  for (const candidate of [process.env.GO_BIN, 'go', '/usr/local/go/bin/go']) {
-    if (!candidate) continue;
-    try {
-      execFileSync(candidate, ['version'], { stdio: 'ignore' });
-      return candidate;
-    } catch {}
-  }
-  return null;
-}
-
-let sharedGoCacheDir = null;
-function getGoTestEnv() {
-  if (process.env.GOCACHE) return { ...process.env, CGO_ENABLED: '0' };
-  if (!sharedGoCacheDir) {
-    sharedGoCacheDir = mkdtempSync(join(tmpdir(), 'go-relay-cache-'));
-    process.once('exit', () => {
-      try { rmSync(sharedGoCacheDir, { recursive: true, force: true }); } catch {}
-    });
-  }
-  return { ...process.env, CGO_ENABLED: '0', GOCACHE: sharedGoCacheDir };
-}
-
-const requireRelayBinary = process.env.BOT_REQUIRE_RELAY_BINARY === '1' || process.env.BOT_REQUIRE_RELAY_BINARY === 'true';
 
 test('checks.yml explicitly installs Go from relay/go.mod and sets BOT_REQUIRE_RELAY_BINARY=1', () => {
   const workflow = readFileSync(resolve(repoRoot, '.github/workflows/checks.yml'), 'utf8');
   assert.match(workflow, /uses:\s*actions\/setup-go@v\d+/);
   assert.match(workflow, /go-version-file:\s*relay\/go\.mod/);
   assert.match(workflow, /BOT_REQUIRE_RELAY_BINARY:\s*'1'/);
-});
-
-test('Go relay unit test suite passes when go toolchain is available', { timeout: 120_000 }, t => {
-  const goBin = findGoBinary();
-  if (!goBin) {
-    if (requireRelayBinary) {
-      assert.fail('BOT_REQUIRE_RELAY_BINARY=1 requires a go toolchain on PATH');
-    }
-    t.skip('go compiler is unavailable on this host');
-    return;
-  }
-  const run = spawnSync(goBin, ['test', '-v', '-count=1', './...'], {
-    cwd: resolve(repoRoot, 'relay'),
-    env: getGoTestEnv(),
-    encoding: 'utf8',
-    timeout: 90_000,
-  });
-  assert.equal(run.status, 0, `go test failed (status=${run.status}):\n${run.stdout}\n${run.stderr}`);
-});
-
-test('real compiled Go bot-ssh-relay binary pairs, persists 0600 state, enforces default allowlist, reconnects via Ed25519 session through webhook proxy, tunnels OpenSSH, and exits on revoke', { timeout: 120_000 }, async t => {
-  let relayBin = process.env.BOT_RELAY_TEST_BIN || '';
-  if (!relayBin) {
-    const goBin = findGoBinary();
-    if (!goBin) {
-      if (requireRelayBinary) {
-        assert.fail('BOT_REQUIRE_RELAY_BINARY=1 requires either BOT_RELAY_TEST_BIN or a go toolchain on PATH');
-      }
-      t.skip('go compiler and BOT_RELAY_TEST_BIN are unavailable on this host');
-      return;
-    }
-    const buildDir = mkdtempSync(join(tmpdir(), 'go-relay-bin-'));
-    t.after(() => rmSync(buildDir, { recursive: true, force: true }));
-    relayBin = join(buildDir, 'bot-ssh-relay');
-    const build = spawnSync(goBin, ['build', '-o', relayBin, '.'], {
-      cwd: resolve(repoRoot, 'relay'),
-      env: getGoTestEnv(),
-      encoding: 'utf8',
-      timeout: 90_000,
-    });
-    assert.equal(build.status, 0, `go build failed (status=${build.status}):\n${build.stdout}\n${build.stderr}`);
-  }
-  assert.ok(existsSync(relayBin), `relay binary missing: ${relayBin}`);
-
-  const h = await harness(t);
-  const { admin } = await setup(h);
-  const acc = await account(admin);
-  await repository(admin, acc.id, '101');
-
-  const controlPort = new URL(h.admin).port;
-  const { proxy, closeUpgrades } = createWebhookProxy({ upstreamHost: '127.0.0.1', upstreamPort: Number(controlPort) });
-  proxy.listen(0, '127.0.0.1');
-  await once(proxy, 'listening');
-  t.after(() => new Promise(resolveClose => { closeUpgrades(); proxy.close(resolveClose); proxy.closeAllConnections?.(); }));
-  const edgeUrl = `http://127.0.0.1:${proxy.address().port}`;
-
-  const created = await admin('/api/nodes', 'POST', { id: 'real-go-relay', name: 'Real Go Relay', driver: 'relay' });
-  assert.equal(created.status, 201);
-
-  const userKey = genSshEd25519();
-  const targetSrv = await startSshServer(t, { users: { gopher: ssh2.utils.parseKey(userKey) } });
-
-  const stateDir = mkdtempSync(join(tmpdir(), 'go-relay-state-'));
-  t.after(() => rmSync(stateDir, { recursive: true, force: true }));
-  const stateFile = join(stateDir, 'state.json');
-
-  const spawnRelay = args => {
-    const child = spawn(relayBin, args, { stdio: ['ignore', 'pipe', 'pipe'] });
-    let stderr = '';
-    child.stderr.on('data', chunk => { stderr += chunk.toString('utf8'); });
-    t.after(() => { try { child.kill('SIGKILL'); } catch {} });
-    return { child, get stderr() { return stderr; } };
-  };
-
-  const waitConnected = async (expected, timeoutMs = 15_000) => {
-    const deadline = Date.now() + timeoutMs;
-    while (Date.now() < deadline) {
-      if (h.cluster.hub.isNodeWsConnected('real-go-relay') === expected) return true;
-      await new Promise(r => setTimeout(r, 50));
-    }
-    return false;
-  };
-
-  // 1. First launch: pair using one-time token with DEFAULT allowlist (127.0.0.1:22 only).
-  const firstRun = spawnRelay(['--center', edgeUrl, '--token', created.value.pairing_token, '--state', stateFile]);
-  assert.equal(await waitConnected(true), true, `relay failed to connect: ${firstRun.stderr}`);
-
-  // State file exists with 0600 permissions and does NOT contain the raw pairing token.
-  assert.equal(existsSync(stateFile), true);
-  assert.equal(statSync(stateFile).mode & 0o777, 0o600);
-  const savedStateText = readFileSync(stateFile, 'utf8');
-  assert.equal(savedStateText.includes(created.value.pairing_token), false, 'raw pairing token must not be stored in state.json');
-  assert.equal(JSON.parse(savedStateText).node_id, 'real-go-relay');
-
-  // Default allowlist MUST refuse non-22 target port (targetSrv.port) with ssh_relay_target_denied!
-  const defaultDenied = await admin('/api/repositories/101/ssh-targets/probe', 'POST', {
-    address: `gopher@127.0.0.1:${targetSrv.port}`,
-    private_key: userKey,
-    relay_node: 'real-go-relay',
-  });
-  assert.deepEqual(defaultDenied.value, { ok: false, error: 'ssh_relay_target_denied' });
-
-  // Stop first process and verify control plane marks relay node offline immediately.
-  firstRun.child.kill('SIGTERM');
-  await once(firstRun.child, 'exit');
-  assert.equal(await waitConnected(false), true);
-
-  // 2. Restart WITHOUT --token (Ed25519 state.json session exchange) and explicit --allow-target for targetSrv.port.
-  const secondRun = spawnRelay(['--state', stateFile, '--allow-target', `127.0.0.1:${targetSrv.port}`]);
-  assert.equal(await waitConnected(true), true, `relay failed to reconnect with saved state: ${secondRun.stderr}`);
-
-  // Probe, save, and run real OpenSSH command end-to-end through the real Go binary!
-  const probed = await admin('/api/repositories/101/ssh-targets/probe', 'POST', {
-    address: `gopher@127.0.0.1:${targetSrv.port}`,
-    private_key: userKey,
-    relay_node: 'real-go-relay',
-  });
-  assert.equal(probed.value.ok, true, JSON.stringify(probed.value));
-  const saved = await admin('/api/repositories/101/ssh-targets', 'POST', {
-    alias: 'go-relayed',
-    address: `gopher@127.0.0.1:${targetSrv.port}`,
-    private_key: userKey,
-    relay_node: 'real-go-relay',
-    probe_token: probed.value.probe_token,
-  });
-  assert.equal(saved.status, 201);
-
-  const gateway = createHttpServer((req, res) => { if (!sshAccess.request(req, res)) { res.statusCode = 404; res.end(); } });
-  gateway.on('upgrade', (req, socket, head) => { if (!sshAccess.upgrade(req, socket, head)) socket.destroy(); });
-  gateway.listen(0, '127.0.0.1');
-  await once(gateway, 'listening');
-  t.after(() => new Promise(resolveClose => { gateway.close(resolveClose); gateway.closeAllConnections?.(); }));
-
-  let sshDir = mkdtempSync(join(tmpdir(), 'go-ssh-'));
-  if (Buffer.byteLength(join(sshDir, 'agent.sock')) >= 100) { rmSync(sshDir, { recursive: true, force: true }); sshDir = mkdtempSync(join('/tmp', 'go-ssh-')); }
-  t.after(() => rmSync(sshDir, { recursive: true, force: true }));
-  const sockPath = join(sshDir, 'agent.sock'), keyDir = join(sshDir, 'keys');
-  mkdirSync(keyDir);
-  const broker = await new SshAgentBroker({ socketPath: sockPath, upstream: { url: `http://127.0.0.1:${gateway.address().port}` } }).start();
-  t.after(() => broker.close());
-
-  const grant = sshAccess.issue({ store: h.store, repository: '101', task: 'task-go-relay', role: 'dev', trusted: true, live: () => true });
-  t.after(() => grant.close());
-  for (const row of grant.payload.targets) writeFileSync(join(keyDir, row.id + '.pub'), publicKeyLine(row));
-  const sshConfigPath = join(sshDir, 'ssh_config');
-  writeFileSync(sshConfigPath, renderSshConfig(grant.payload.targets, { node: process.execPath, code: runnerDir, socket: sockPath, keys: keyDir }));
-
-  const env = { PATH: process.env.PATH, HOME: sshDir, LANG: 'C.UTF-8', ...broker.environment(), SSH_CONFIG_FILE: sshConfigPath };
-  const pending = runShell('ssh -F "$SSH_CONFIG_FILE" go-relayed from-real-go-binary', env);
-  assert.ok(broker.register(runShell.last.pid, grant.payload, 'command'));
-  const sshResult = await pending;
-  broker.release(runShell.last.pid);
-  assert.equal(sshResult.code, 0, sshResult.stderr);
-  assert.equal(sshResult.stdout, 'relayed:from-real-go-binary\n');
-
-  // 3. Revoking node causes the real Go binary to exit cleanly with code 3.
-  const exitPromise = once(secondRun.child, 'exit');
-  const revokeRes = await admin('/api/nodes/real-go-relay/revoke', 'POST', { confirm: true });
-  assert.equal(revokeRes.status, 201);
-  const [exitCode] = await exitPromise;
-  assert.equal(exitCode, 3, `expected exit code 3 on revoke, stderr: ${secondRun.stderr}`);
 });

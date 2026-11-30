@@ -33,13 +33,17 @@ var (
 )
 
 type Config struct {
-	CenterURL    string
-	PairingToken string
-	StatePath    string
-	Allowlist    *Allowlist
-	MaxTunnels   int
-	Logger       *log.Logger
-	HTTPClient   *http.Client
+	CenterURL         string
+	PairingToken      string
+	StatePath         string
+	Allowlist         *Allowlist
+	AllowTargets      []string
+	AllowCIDRs        []string
+	NoDefaultLoopback bool
+	LogFile           string
+	MaxTunnels        int
+	Logger            *log.Logger
+	HTTPClient        *http.Client
 }
 
 type authResponse struct {
@@ -249,6 +253,11 @@ func (c *Client) ensureSession(ctx context.Context, forceRefresh bool) (string, 
 			PublicKeyPEM:       pubPEM,
 			PrivateKeyPEM:      privPEM,
 			PairingTokenSHA256: tokenHash,
+			AllowTargets:       append([]string(nil), c.cfg.AllowTargets...),
+			AllowCIDRs:         append([]string(nil), c.cfg.AllowCIDRs...),
+			NoDefaultLoopback:  c.cfg.NoDefaultLoopback,
+			MaxTunnels:         c.cfg.MaxTunnels,
+			LogFile:            c.cfg.LogFile,
 		}
 		if c.cfg.StatePath != "" {
 			if err := SaveState(c.cfg.StatePath, st); err != nil {
@@ -283,6 +292,67 @@ func (c *Client) ensureSession(ctx context.Context, forceRefresh bool) (string, 
 	}
 	c.applySession(c.state, resp)
 	return c.state.NodeID, resp.SessionToken, c.heartbeatInterval, nil
+}
+
+// Prepare ensures the node is paired (performing initial pairing synchronously when a pairing token
+// is needed so invalid/expired tokens fail immediately) and persists updated runtime options into
+// statePath before spawning a detached background daemon.
+func (c *Client) Prepare(ctx context.Context) (*RelayState, error) {
+	if c.state == nil && c.cfg.StatePath != "" {
+		loaded, err := LoadState(c.cfg.StatePath)
+		if err != nil {
+			return nil, err
+		}
+		c.state = loaded
+	}
+
+	centerURL, err := normalizeCenterURL(c.cfg.CenterURL)
+	if err != nil {
+		return nil, err
+	}
+	if centerURL == "" && c.state != nil {
+		centerURL = c.state.CenterURL
+	}
+	if centerURL == "" {
+		return nil, errors.New("--center (or BOT_CENTER_URL) is required when no saved state exists")
+	}
+
+	token := strings.TrimSpace(c.cfg.PairingToken)
+	tokenHash := ""
+	if token != "" {
+		tokenHash = HashToken(token)
+	}
+	needPair := c.state == nil ||
+		c.state.NodeID == "" ||
+		c.state.PrivateKeyPEM == "" ||
+		c.state.CenterURL != centerURL ||
+		(tokenHash != "" && c.state.PairingTokenSHA256 != tokenHash)
+
+	if needPair {
+		if _, _, _, err := c.ensureSession(ctx, false); err != nil {
+			return nil, err
+		}
+	}
+
+	c.mu.Lock()
+	st := *c.state
+	c.mu.Unlock()
+
+	st.CenterURL = centerURL
+	st.AllowTargets = append([]string(nil), c.cfg.AllowTargets...)
+	st.AllowCIDRs = append([]string(nil), c.cfg.AllowCIDRs...)
+	st.NoDefaultLoopback = c.cfg.NoDefaultLoopback
+	st.MaxTunnels = c.cfg.MaxTunnels
+	st.LogFile = c.cfg.LogFile
+	if c.cfg.StatePath != "" {
+		if err := SaveState(c.cfg.StatePath, &st); err != nil {
+			return nil, fmt.Errorf("persist relay state: %w", err)
+		}
+	}
+	c.mu.Lock()
+	c.state = &st
+	c.mu.Unlock()
+	return &st, nil
 }
 
 func (c *Client) applySession(st *RelayState, resp *authResponse) {
@@ -339,7 +409,24 @@ func (c *Client) runSingleConnection(ctx context.Context, nodeID, centerURL, ses
 	tunnels := NewTunnelManager(c.cfg.Allowlist, ws.WriteJSON, c.cfg.MaxTunnels)
 	defer tunnels.CloseAll()
 
-	// Announce hello + initial heartbeat.
+	relayMetrics := func() map[string]any {
+		targets := c.cfg.AllowTargets
+		if targets == nil {
+			targets = []string{}
+		}
+		cidrs := c.cfg.AllowCIDRs
+		if cidrs == nil {
+			cidrs = []string{}
+		}
+		return map[string]any{
+			"relay_allow_targets":       targets,
+			"relay_allow_cidrs":         cidrs,
+			"relay_no_default_loopback": c.cfg.NoDefaultLoopback,
+			"relay_log_file":            c.cfg.LogFile,
+		}
+	}
+
+	// Announce hello + initial heartbeat (including active relay policy metrics so the console can hydrate & edit them).
 	if err := ws.WriteJSON(map[string]any{
 		"type":             "hello",
 		"node_id":          nodeID,
@@ -348,6 +435,7 @@ func (c *Client) runSingleConnection(ctx context.Context, nodeID, centerURL, ses
 		"arch":             runtime.GOARCH,
 		"agent_version":    c.agentVersionString(),
 		"protocol_version": protocolVersion,
+		"metrics":          relayMetrics(),
 	}); err != nil {
 		return err
 	}
@@ -360,6 +448,7 @@ func (c *Client) runSingleConnection(ctx context.Context, nodeID, centerURL, ses
 			"arch":          runtime.GOARCH,
 			"agent_version": c.agentVersionString(),
 			"transport":     "websocket",
+			"metrics":       relayMetrics(),
 		})
 	}
 	if err := sendHeartbeat(); err != nil {

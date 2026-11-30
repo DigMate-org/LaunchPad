@@ -27,10 +27,13 @@ async function startSshServer({ hostKeyType = 'ed25519', users, allowTcpip = fal
   const server = new ssh2.Server({ hostKeys: [hostKey] }, client => {
     client.on('error', () => {});
     client.on('authentication', ctx => {
-      const verifier = users[ctx.username];
-      if (verifier && ctx.method === 'publickey' && ctx.key.data.equals(verifier.getPublicSSH())
-        && (!ctx.signature || verifier.verify(ctx.blob, ctx.signature, ctx.hashAlgo) === true)) {
-        return ctx.accept();
+      const raw = users[ctx.username];
+      const verifiers = Array.isArray(raw) ? raw : (raw ? [raw] : []);
+      for (const verifier of verifiers) {
+        if (verifier && ctx.method === 'publickey' && ctx.key.data.equals(verifier.getPublicSSH())
+          && (!ctx.signature || verifier.verify(ctx.blob, ctx.signature, ctx.hashAlgo) === true)) {
+          return ctx.accept();
+        }
       }
       ctx.reject(['publickey']);
     });
@@ -100,28 +103,16 @@ async function checkContrast(page, rootSelector) {
   }, rootSelector);
 }
 
-test('simplified SSH host pool & project bindings enforce probe-confirm gate, hide addresses from project_admin, and render cleanly across desktop, tablet and mobile viewports', async ({ page }) => {
+test('SSH host pool auto-generates keys, decouples save from test, guides public-key setup, hides addresses/keys from project_admin, and renders cleanly across viewports', async ({ page }) => {
   test.setTimeout(120_000);
   const cleanup = [];
-  const globalKey = genEd25519();
-  const projectKey = genEd25519();
-  const jumpKey = genEd25519();
-  const wrongKey = genEd25519();
+  const targetUsers = { tester: [], dut: [] };
+  const jumpUsers = { bastion: [] };
 
-  const sshServer = await startSshServer({
-    hostKeyType: 'ed25519',
-    users: {
-      tester: ssh2.utils.parseKey(globalKey),
-      dut: ssh2.utils.parseKey(projectKey),
-    },
-  });
+  const sshServer = await startSshServer({ hostKeyType: 'ed25519', users: targetUsers });
   cleanup.push(sshServer.close);
 
-  const jumpServer = await startSshServer({
-    hostKeyType: 'rsa',
-    users: { bastion: ssh2.utils.parseKey(jumpKey) },
-    allowTcpip: true,
-  });
+  const jumpServer = await startSshServer({ hostKeyType: 'rsa', users: jumpUsers, allowTcpip: true });
   cleanup.push(jumpServer.close);
 
   const manager = await managerFixture({ after: action => cleanup.push(action) });
@@ -160,34 +151,43 @@ test('simplified SSH host pool & project bindings enforce probe-confirm gate, hi
     const globalCard = page.getByTestId('global-ssh-targets');
     await expect(globalCard).toBeVisible();
 
-    // 2. Open create form: key-only notice visible, relay panel hidden in direct mode, no legacy auth/route/password controls.
+    // 2. Open create form: NO private key textarea, NO password input, save decoupled from test!
     await globalCard.getByRole('button', { name: '新增全局主机', exact: true }).click();
     const editor = globalCard.getByTestId('ssh-target-editor-form');
     await expect(editor).toBeVisible();
-    await expect(editor.getByTestId('ssh-key-only-notice')).toContainText('仅支持 SSH 密钥认证，不支持密码登录');
-    await expect(editor.getByTestId('ssh-relay-panel')).toBeHidden();
-    await expect(editor.locator('select[name="auth"], select[name="route"], select[name="jump_id"]')).toHaveCount(0);
+    await expect(editor.getByTestId('ssh-key-only-notice')).toContainText('无需填写私钥');
+    await expect(editor.locator('textarea')).toHaveCount(0);
     await expect(editor.locator('input[type="password"]')).toHaveCount(0);
+    await expect(editor.getByTestId('ssh-relay-panel')).toBeHidden();
 
-    // Failed probe with wrong key blocks saving.
-    await editor.getByLabel('别名', { exact: true }).fill('lab-gw');
+    // Save immediately WITHOUT testing -> saved as 待测试（未启用）and setup guide opens with generated public key!
+    await editor.getByLabel('主机别名', { exact: true }).fill('lab-gw');
     await editor.getByLabel('目标地址（username@ip:port）', { exact: true }).fill(`tester@127.0.0.1:${sshServer.port}`);
-    await editor.getByLabel('SSH 私钥', { exact: true }).fill(wrongKey);
-    await editor.getByRole('button', { name: '测试连接并保存', exact: true }).click();
-    await expect(editor).toContainText('ssh_auth_failed');
-    await expect(globalCard.locator('tr[data-ssh-alias="lab-gw"]')).toHaveCount(0);
+    await editor.getByTestId('ssh-target-save-btn').click();
 
-    // Correct key -> probe passes -> fingerprint confirmation modal displays exact fingerprint & algorithm -> confirm saves!
-    await editor.getByLabel('SSH 私钥', { exact: true }).fill(globalKey);
-    await editor.getByRole('button', { name: '测试连接并保存', exact: true }).click();
+    const globalRow = globalCard.locator('tr[data-ssh-alias="lab-gw"]');
+    await expect(globalRow).toBeVisible();
+    await expect(globalRow).toContainText('待测试（未启用）');
+
+    const guide = globalCard.getByTestId('ssh-setup-guide');
+    await expect(guide).toBeVisible();
+    const generatedPubKey = (await guide.getByTestId('ssh-public-key-text').innerText()).trim();
+    expect(generatedPubKey).toMatch(/^ssh-ed25519 [A-Za-z0-9+/]+=* launchpad-lab-gw$/);
+    await expect(guide.getByTestId('ssh-authorized-keys-cmd')).toContainText('authorized_keys');
+
+    // Test BEFORE installing public key -> fails with ssh_auth_failed, host stays saved as 待测试.
+    await guide.getByTestId('ssh-guide-test-btn').click();
+    await expect(guide).toContainText('ssh_auth_failed');
+
+    // Authorize the system-generated public key on the live mock SSH server -> test passes -> fingerprint confirm modal -> enabled!
+    targetUsers.tester.push(ssh2.utils.parseKey(generatedPubKey));
+    await guide.getByTestId('ssh-guide-test-btn').click();
     const confirmDialog = page.getByRole('dialog');
     await expect(confirmDialog).toBeVisible();
     await expect(confirmDialog).toContainText(sshServer.fingerprint);
     await expect(confirmDialog).toContainText(sshServer.algorithm);
-    await confirmDialog.getByRole('button', { name: '确认指纹并保存', exact: true }).click();
+    await confirmDialog.getByRole('button', { name: '确认指纹并启用', exact: true }).click();
 
-    const globalRow = globalCard.locator('tr[data-ssh-alias="lab-gw"]');
-    await expect(globalRow).toBeVisible();
     await expect(globalRow).toContainText('已验证启用');
     await expect(globalRow).toContainText('未绑定项目');
 
@@ -195,14 +195,16 @@ test('simplified SSH host pool & project bindings enforce probe-confirm gate, hi
     await globalRow.getByRole('button', { name: '重新测试', exact: true }).click();
     await expect(globalRow).toContainText('指纹核验与认证通过');
 
-    // Editing metadata-only (allow_untrusted_pr) uses「保存更改」without re-probing.
+    // Editing metadata-only (allow_untrusted_pr) keeps verified=true!
     await globalRow.getByRole('button', { name: '编辑', exact: true }).click();
     const editForm = globalCard.getByTestId('ssh-target-editor-form');
+    await expect(editForm.getByTestId('ssh-edit-public-key')).toContainText(generatedPubKey);
     await editForm.getByLabel('允许不可信 PR 使用此主机', { exact: true }).check();
-    await editForm.getByRole('button', { name: '保存更改', exact: true }).click();
+    await editForm.getByTestId('ssh-target-save-btn').click();
     await expect(globalRow).toContainText('允许不可信 PR');
+    await expect(globalRow).toContainText('已验证启用');
 
-    // 3. Navigate to project machine page, bind global host, and create project-exclusive host WITH inline jump host.
+    // 3. Navigate to project machine page, bind global host, and create project-exclusive host WITH jump host!
     await page.goto(h.admin + '/#/projects/101/machine');
     const sshCard = page.getByTestId('machine-ssh-targets');
     await expect(sshCard).toBeVisible();
@@ -211,28 +213,37 @@ test('simplified SSH host pool & project bindings enforce probe-confirm gate, hi
 
     const bindRow = bindSection.locator('tr[data-ssh-alias="lab-gw"]');
     await expect(bindRow).toBeVisible();
-    await expect(bindSection.getByRole('button', { name: '编辑' })).toHaveCount(0);
     await bindRow.getByRole('button', { name: '绑定', exact: true }).click();
     await expect(bindRow).toContainText('已绑定');
 
-    // Create project-exclusive host with inline jump host + jump key -> confirmation modal shows BOTH fingerprints!
     await ownSection.getByRole('button', { name: '新增项目专属主机', exact: true }).click();
     const ownEditor = ownSection.getByTestId('ssh-target-editor-form');
-    await ownEditor.getByLabel('别名', { exact: true }).fill('proj-dut');
+    await ownEditor.getByLabel('主机别名', { exact: true }).fill('proj-dut');
     await ownEditor.getByLabel('目标地址（username@ip:port）', { exact: true }).fill(`dut@127.0.0.1:${sshServer.port}`);
-    await ownEditor.getByLabel('SSH 私钥', { exact: true }).fill(projectKey);
-    await ownEditor.getByLabel('跳板主机（可选，username@ip:port）', { exact: true }).fill(`bastion@127.0.0.1:${jumpServer.port}`);
-    await ownEditor.getByLabel('跳板主机私钥（可选）', { exact: true }).fill(jumpKey);
-    await ownEditor.getByRole('button', { name: '测试连接并保存', exact: true }).click();
+    await ownEditor.getByLabel('需要经过跳板机连接', { exact: true }).check();
+    await ownEditor.getByLabel('跳板主机地址（username@ip:port）', { exact: true }).fill(`bastion@127.0.0.1:${jumpServer.port}`);
+    await ownEditor.getByTestId('ssh-target-save-btn').click();
+
+    const ownGuide = ownSection.getByTestId('ssh-setup-guide');
+    await expect(ownGuide).toBeVisible();
+    const ownPubKey = (await ownGuide.getByTestId('ssh-public-key-text').innerText()).trim();
+    expect(ownPubKey).toMatch(/^ssh-ed25519 .* launchpad-proj-dut$/);
+    // Close guide to prove user can test later directly from the table row!
+    await ownGuide.getByTestId('ssh-guide-close').click();
+    const ownRow = ownSection.locator('tr[data-ssh-alias="proj-dut"]');
+    await expect(ownRow).toContainText('待测试（未启用）');
+
+    // Install system-generated public key on BOTH jump & target servers, then test directly from the list row!
+    const parsedOwnPub = ssh2.utils.parseKey(ownPubKey);
+    targetUsers.dut.push(parsedOwnPub);
+    jumpUsers.bastion.push(parsedOwnPub);
+    await ownRow.getByRole('button', { name: '测试连接', exact: true }).click();
 
     await expect(confirmDialog).toBeVisible();
     await expect(confirmDialog).toContainText(jumpServer.fingerprint);
-    await expect(confirmDialog).toContainText(jumpServer.algorithm);
     await expect(confirmDialog).toContainText(sshServer.fingerprint);
-    await expect(confirmDialog).toContainText(sshServer.algorithm);
-    // Verify confirmation modal fits cleanly on short narrow screen without clipping or obscuring the confirm button.
     await page.setViewportSize({ width: 390, height: 640 });
-    const confirmBtn = confirmDialog.getByRole('button', { name: '确认指纹并保存', exact: true });
+    const confirmBtn = confirmDialog.getByRole('button', { name: '确认指纹并启用', exact: true });
     await expect(confirmBtn).toBeVisible();
     await confirmBtn.scrollIntoViewIfNeeded();
     const confirmHit = await confirmBtn.evaluate(el => {
@@ -245,14 +256,10 @@ test('simplified SSH host pool & project bindings enforce probe-confirm gate, hi
     await page.setViewportSize({ width: 1440, height: 960 });
     await confirmBtn.click();
 
-    const ownRow = ownSection.locator('tr[data-ssh-alias="proj-dut"]');
-    await expect(ownRow).toBeVisible();
     await expect(ownRow).toContainText('已验证启用');
     await expect(ownRow).toContainText(`bastion@127.0.0.1:${jumpServer.port}`);
-    await ownRow.getByRole('button', { name: '重新测试', exact: true }).click();
-    await expect(ownRow).toContainText('指纹核验与认证通过');
 
-    // Check contrast and zero horizontal overflow on project machine SSH card across desktop, tablet and mobile viewports.
+    // Check contrast and zero horizontal overflow on project machine SSH card across viewports.
     for (const vp of [{ width: 1440, height: 900 }, { width: 768, height: 1024 }, { width: 390, height: 844 }]) {
       await page.setViewportSize(vp);
       await expect(sshCard).toBeVisible();
@@ -262,23 +269,8 @@ test('simplified SSH host pool & project bindings enforce probe-confirm gate, hi
         `project machine at ${vp.width}px contrast`).toEqual([]);
     }
 
-    // Check contrast and zero horizontal overflow on global settings page (with open editor).
+    // 4. Verify project_admin sees read-only aliases & status, and ZERO real addresses or public keys!
     await page.setViewportSize({ width: 1440, height: 960 });
-    await bindSection.getByTestId('machine-ssh-global-link').click();
-    await expect(page).toHaveURL(/#\/settings\/ssh-targets$/);
-    await expect(globalCard.locator('tr[data-ssh-alias="lab-gw"]')).toContainText('fixture/project-101');
-    await globalCard.getByRole('button', { name: '新增全局主机', exact: true }).click();
-    for (const vp of [{ width: 1440, height: 900 }, { width: 768, height: 1024 }, { width: 390, height: 844 }]) {
-      await page.setViewportSize(vp);
-      await expect(globalCard).toBeVisible();
-      expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1),
-        `global ssh-targets at ${vp.width}px overflow`).toBe(true);
-      expect(await checkContrast(page, '[data-testid="global-ssh-targets"]'),
-        `global ssh-targets at ${vp.width}px contrast`).toEqual([]);
-    }
-    await page.setViewportSize({ width: 1440, height: 960 });
-
-    // 4. Verify project_admin sees read-only aliases, verification status & jump indicator, and ZERO real IP/port/jump addresses!
     await page.getByRole('button', { name: '退出登录', exact: true }).click();
     await page.getByLabel('用户名', { exact: true }).fill('proj-admin');
     await page.getByLabel('密码', { exact: true }).fill('ProjectAdminPassword123!');
@@ -294,13 +286,12 @@ test('simplified SSH host pool & project bindings enforce probe-confirm gate, hi
     await expect(ownSection).toContainText('proj-dut');
     await expect(ownSection).toContainText('经跳板机');
     await expect(ownSection).toContainText('已验证启用');
-    await expect(sshCard.getByTestId('machine-ssh-global-link')).toHaveCount(0);
     await expect(sshCard.getByRole('button')).toHaveCount(0);
     const paText = await sshCard.innerText();
     expect(paText).not.toContain('127.0.0.1');
     expect(paText).not.toContain(String(sshServer.port));
-    expect(paText).not.toContain(String(jumpServer.port));
     expect(paText).not.toContain('bastion');
+    expect(paText).not.toContain('ssh-ed25519');
 
     expect(errors).toEqual([]);
   } finally {
@@ -310,14 +301,11 @@ test('simplified SSH host pool & project bindings enforce probe-confirm gate, hi
   }
 });
 
-test('SSH reverse relay UI supports inline creation, binary download & platform commands, live WS tunnel probe-save, and compute-nodes relay management across light/dark modes', async ({ page }) => {
+test('reverse relay onboarding collects target/runtime info first, generates complete background/log/stop/restart commands, saves before testing, guides public key setup, and verifies live WS tunnel across light/dark modes', async ({ page }) => {
   test.setTimeout(120_000);
   const cleanup = [];
-  const relaySshKey = genEd25519();
-  const sshServer = await startSshServer({
-    hostKeyType: 'ed25519',
-    users: { natops: ssh2.utils.parseKey(relaySshKey) },
-  });
+  const relayUsers = { natops: [] };
+  const sshServer = await startSshServer({ hostKeyType: 'ed25519', users: relayUsers });
   cleanup.push(sshServer.close);
 
   const binDir = mkdtempSync(join(tmpdir(), 'e2e-relay-bins-'));
@@ -361,37 +349,84 @@ test('SSH reverse relay UI supports inline creation, binary download & platform 
 
     const relayPanel = editor.getByTestId('ssh-relay-panel');
     await expect(relayPanel).toBeVisible();
-    await expect(relayPanel.getByTestId('ssh-relay-download-panel')).toBeVisible();
+    await expect(relayPanel.getByTestId('ssh-relay-command')).toBeHidden();
+    await expect(editor).not.toContainText('<配对令牌>');
 
-    // Create a relay node inline and inspect generated one-line commands + direct download links.
-    await relayPanel.getByTestId('ssh-relay-new-toggle').click();
-    await relayPanel.getByLabel('新反向中转名称', { exact: true }).fill('办公室中转机');
-    await relayPanel.getByTestId('ssh-relay-create-submit').click();
+    // Step 1: Fill ALL info first (alias, relay name, LAN vs local toggle, username, port, custom log file).
+    await editor.getByLabel('主机别名', { exact: true }).fill('office-nat-box');
+    await relayPanel.getByLabel('中转名称', { exact: true }).fill('办公室中转机');
+    // Test switching to LAN target & back to local target with custom SSH port.
+    await relayPanel.locator('[data-relay-scope="lan"]').click();
+    await expect(relayPanel.getByLabel('目标机器地址（局域网 IP / 主机名）', { exact: true })).toBeVisible();
+    await relayPanel.locator('[data-relay-scope="local"]').click();
+    await relayPanel.getByLabel('SSH 登录用户名', { exact: true }).fill('natops');
+    await relayPanel.getByLabel('SSH 端口', { exact: true }).fill(String(sshServer.port));
+    await relayPanel.getByLabel('日志文件路径（可选，留空自动按中转隔离）', { exact: true }).fill('~/logs/office-nat.log');
 
+    // Step 2: Click「生成完整运行命令」ONCE -> generates complete background command + management commands!
+    await relayPanel.getByTestId('ssh-relay-generate-cmd').click();
     const cmdEl = relayPanel.getByTestId('ssh-relay-command');
-    await expect(cmdEl).toContainText('curl -fsSL');
-    await expect(cmdEl).toContainText('/relay/download/linux-amd64');
-    await expect(cmdEl).toContainText('sha256sum -c -');
+    await expect(cmdEl).toBeVisible();
+    await expect(cmdEl).toContainText('bot-ssh-relay" start --center');
     await expect(cmdEl).toContainText('BOT_NODE_PAIRING_TOKEN=');
-    await expect(cmdEl).not.toContainText('--token ');
-    await expect(cmdEl).toContainText('bnode_');
-    const dlLink = relayPanel.getByTestId('ssh-relay-download-link');
-    await expect(dlLink).toHaveAttribute('href', '/relay/download/linux-amd64');
-    await expect(relayPanel.getByTestId('ssh-relay-checksums-link')).toHaveAttribute('href', '/relay/checksums.txt');
+    await expect(cmdEl).toContainText(`--allow-target '127.0.0.1:${sshServer.port}'`);
+    await expect(cmdEl).toContainText("--log-file '~/logs/office-nat.log'");
+    await expect(cmdEl).not.toContainText('<配对令牌>');
+    await expect(relayPanel.getByTestId('ssh-relay-cmd-status')).toContainText(' status --state ');
+    await expect(relayPanel.getByTestId('ssh-relay-cmd-logs')).toContainText(' logs --state ');
+    await expect(relayPanel.getByTestId('ssh-relay-cmd-restart')).toContainText(' restart --center ');
+    await expect(relayPanel.getByTestId('ssh-relay-cmd-stop')).toContainText(' stop --state ');
 
-    // Switch platform to Windows x86_64 -> PowerShell irm command + .exe link.
+    // Switch platform to Windows -> PowerShell background start & management commands update in place!
     await relayPanel.locator('[data-relay-platform="windows-amd64"]').click();
-    await expect(cmdEl).toContainText('irm ');
-    await expect(cmdEl).toContainText('Get-FileHash');
-    await expect(cmdEl).toContainText('$env:BOT_NODE_PAIRING_TOKEN=');
-    await expect(cmdEl).toContainText('/relay/download/windows-amd64');
-    await expect(dlLink).toHaveAttribute('href', '/relay/download/windows-amd64');
+    await expect(cmdEl).toContainText('& $bin start --center');
+    await expect(cmdEl).toContainText(`--allow-target '127.0.0.1:${sshServer.port}'`);
+    await expect(relayPanel.getByTestId('ssh-relay-cmd-stop')).toContainText('bot-ssh-relay.exe" stop --state');
     await relayPanel.locator('[data-relay-platform="linux-amd64"]').click();
 
-    // Extract pairing token from displayed command and connect a live WS relay client.
+    // Verify light & dark contrast + zero overflow across desktop & mobile while editor + generated command are open!
+    for (const scheme of ['light', 'dark']) {
+      await page.emulateMedia({ colorScheme: scheme });
+      for (const vp of [{ width: 1440, height: 960 }, { width: 390, height: 844 }]) {
+        await page.setViewportSize(vp);
+        expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1),
+          `relay editor overflow (${scheme} ${vp.width}px)`).toBe(true);
+        expect(await checkContrast(page, '[data-testid="global-ssh-targets"]'),
+          `relay editor contrast (${scheme} ${vp.width}px)`).toEqual([]);
+      }
+    }
+    await page.emulateMedia({ colorScheme: 'light' });
+    await page.setViewportSize({ width: 1440, height: 960 });
+
+    // Extract pairing token from command before saving.
     const cmdText = await cmdEl.innerText();
     const tokMatch = /(bnode_[a-f0-9]{12}\.[a-f0-9]{48})/.exec(cmdText);
     expect(tokMatch).not.toBeNull();
+
+    // Save BEFORE relay is even online! -> saves as 待测试 and opens setup guide with generated public key + relay commands!
+    await editor.getByTestId('ssh-target-save-btn').click();
+    const guide = globalCard.getByTestId('ssh-setup-guide');
+    await expect(guide).toBeVisible();
+    const generatedPubKey = (await guide.getByTestId('ssh-public-key-text').innerText()).trim();
+    expect(generatedPubKey).toMatch(/^ssh-ed25519 .* launchpad-office-nat-box$/);
+    await expect(guide.getByTestId('ssh-guide-relay-start-cmd')).toBeVisible();
+
+    // Verify light & dark contrast on the setup guide too!
+    for (const scheme of ['light', 'dark']) {
+      await page.emulateMedia({ colorScheme: scheme });
+      for (const vp of [{ width: 1440, height: 960 }, { width: 390, height: 844 }]) {
+        await page.setViewportSize(vp);
+        expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1),
+          `setup guide overflow (${scheme} ${vp.width}px)`).toBe(true);
+        expect(await checkContrast(page, '[data-testid="global-ssh-targets"]'),
+          `setup guide contrast (${scheme} ${vp.width}px)`).toEqual([]);
+      }
+    }
+    await page.emulateMedia({ colorScheme: 'light' });
+    await page.setViewportSize({ width: 1440, height: 960 });
+
+    // Authorize generated public key on SSH server AND bring live WS relay online.
+    relayUsers.natops.push(ssh2.utils.parseKey(generatedPubKey));
     const { publicKey } = generateKeyPairSync('ed25519');
     const pairResp = await fetch(`${h.admin}/cluster/nodes/pair`, {
       method: 'POST',
@@ -429,35 +464,12 @@ test('SSH reverse relay UI supports inline creation, binary download & platform 
     });
     ws.sendJson({ type: 'hello', node_id: paired.node_id, driver: 'relay', os: 'linux', arch: 'amd64', agent_version: 'bot-ssh-relay/e2e' });
 
-    // Refresh relay status in form -> flips to 中转在线!
-    await relayPanel.getByTestId('ssh-relay-refresh').click();
-    await expect(relayPanel.getByTestId('ssh-relay-node-status')).toContainText('中转在线');
-
-    // Verify light/dark contrast & zero horizontal overflow at desktop and mobile while relay panel is open.
-    for (const scheme of ['light', 'dark']) {
-      await page.emulateMedia({ colorScheme: scheme });
-      for (const vp of [{ width: 1440, height: 960 }, { width: 390, height: 844 }]) {
-        await page.setViewportSize(vp);
-        expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1),
-          `relay editor overflow (${scheme} ${vp.width}px)`).toBe(true);
-        expect(await checkContrast(page, '[data-testid="global-ssh-targets"]'),
-          `relay editor contrast (${scheme} ${vp.width}px)`).toEqual([]);
-      }
-    }
-    await page.emulateMedia({ colorScheme: 'light' });
-    await page.setViewportSize({ width: 1440, height: 960 });
-
-    // Complete probe -> fingerprint confirm -> save through the reverse relay!
-    await editor.getByLabel('别名', { exact: true }).fill('office-nat-box');
-    await editor.getByLabel('目标地址（username@ip:port）', { exact: true }).fill(`natops@127.0.0.1:${sshServer.port}`);
-    await editor.getByLabel('SSH 私钥', { exact: true }).fill(relaySshKey);
-    await editor.getByRole('button', { name: '测试连接并保存', exact: true }).click();
-
+    // Now click「测试连接」from the setup guide -> confirms fingerprint -> host becomes 已验证启用!
+    await guide.getByTestId('ssh-guide-test-btn').click();
     const confirmDialog = page.getByRole('dialog');
     await expect(confirmDialog).toBeVisible();
-    await expect(confirmDialog).toContainText('办公室中转机');
     await expect(confirmDialog).toContainText(sshServer.fingerprint);
-    await confirmDialog.getByRole('button', { name: '确认指纹并保存', exact: true }).click();
+    await confirmDialog.getByRole('button', { name: '确认指纹并启用', exact: true }).click();
 
     const relayRow = globalCard.locator('tr[data-ssh-alias="office-nat-box"]');
     await expect(relayRow).toBeVisible();
@@ -465,7 +477,7 @@ test('SSH reverse relay UI supports inline creation, binary download & platform 
     await expect(relayRow).toContainText('反向中转：办公室中转机');
     await expect(relayRow).toContainText('中转在线');
 
-    // Verify compute-nodes page displays relay node properly (SSH 反向中转 badge, no drain button, reissue shows download panel).
+    // Verify compute-nodes page displays relay node & reissuing token uses updated background start + management commands.
     await settingsNav.getByRole('link', { name: '计算节点', exact: true }).click();
     await expect(page).toHaveURL(/#\/settings\/compute-nodes$/);
     const relayCard = page.locator(`[data-node-id="${paired.node_id}"]`);
@@ -474,7 +486,159 @@ test('SSH reverse relay UI supports inline creation, binary download & platform 
     await expect(relayCard.getByRole('button', { name: '开始排水' })).toHaveCount(0);
     await relayCard.getByRole('button', { name: '重签接入令牌', exact: true }).click();
     await page.getByRole('dialog').getByRole('button', { name: '重签令牌', exact: true }).click();
-    await expect(page.getByTestId('compute-node-pairing-result')).toContainText('/relay/download/linux-amd64');
+    const pairingRes = page.getByTestId('compute-node-pairing-result');
+    await expect(pairingRes).toContainText('bot-ssh-relay" start --center');
+    await expect(pairingRes).toContainText(' stop --state ');
+    const pairingCmdText = await pairingRes.getByTestId('ssh-relay-command').innerText();
+    expect(pairingCmdText).not.toContain('--log-file');
+    expect(pairingCmdText).not.toContain('--allow-target');
+
+    expect(errors).toEqual([]);
+  } finally {
+    await h.stop();
+    for (const action of cleanup) await action();
+    rmSync(h.directory, { recursive: true, force: true });
+  }
+});
+
+test('relay 4s auto-poll transitions offline relay to online without manual refresh, stops polling when online/direct, preserves offline reconnect state flags, and supports key rotation', async ({ page }) => {
+  test.setTimeout(90_000);
+  const cleanup = [];
+  const manager = await managerFixture({ after: action => cleanup.push(action) });
+  const h = await harness(undefined, manager.manager);
+  const errors = [];
+  page.on('pageerror', err => errors.push(err.message));
+
+  try {
+    const { admin, password } = await setup(h);
+    const acc = await account(admin);
+    await repository(admin, acc.id, '101');
+    await h.projects.reconcile();
+
+    // Seed an existing paired-but-offline relay node and a saved SSH target pointing to it.
+    const createdNode = await admin('/api/nodes', 'POST', { id: 'poll-relay-1', name: '轮询测试中转', driver: 'relay' });
+    expect(createdNode.status).toBe(201);
+    const { publicKey } = generateKeyPairSync('ed25519');
+    const pairResp = await fetch(`${h.admin}/cluster/nodes/pair`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${createdNode.value.pairing_token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        public_key: publicKey.export({ type: 'spki', format: 'pem' }).toString(),
+        protocol_version: 1,
+        min_protocol_version: 1,
+        agent_version: 'bot-ssh-relay/e2e',
+        driver: 'relay',
+        os: 'linux',
+        arch: 'amd64',
+        transport: 'websocket',
+      }),
+    });
+    expect(pairResp.status).toBe(200);
+    const paired = await pairResp.json();
+    // Mark offline so the editor opens in offline reconnect state and starts 4s auto-polling.
+    h.store.run("UPDATE compute_nodes SET status = 'offline' WHERE id = 'poll-relay-1'");
+
+    const createdTarget = await admin('/api/ssh-targets', 'POST', {
+      alias: 'poll-target',
+      address: 'ubuntu@192.168.1.50:2222',
+      relay_node: 'poll-relay-1',
+    });
+    expect(createdTarget.status).toBe(201);
+    const originalPubKey = createdTarget.value.authorized_key;
+
+    await page.setViewportSize({ width: 1440, height: 960 });
+    await page.goto(h.admin);
+    await page.getByLabel('用户名', { exact: true }).fill('administrator');
+    await page.getByLabel('密码', { exact: true }).fill(password);
+    await page.getByRole('button', { name: '登录', exact: true }).click();
+    await expect(page.getByRole('button', { name: '退出登录', exact: true })).toBeVisible();
+
+    await page.goto(h.admin + '/#/settings/ssh-targets');
+    const globalCard = page.getByTestId('global-ssh-targets');
+    const row = globalCard.locator('tr[data-ssh-alias="poll-target"]');
+    await expect(row).toBeVisible();
+
+    // Install deterministic Playwright clock before opening edit form so 4s setInterval is driven deterministically.
+    await page.clock.install();
+    let nodePollRequests = 0;
+    page.on('request', req => {
+      if (req.method() === 'GET' && new URL(req.url()).pathname === '/api/nodes') nodePollRequests++;
+    });
+
+    await row.getByRole('button', { name: '编辑', exact: true }).click();
+    const editor = globalCard.getByTestId('ssh-target-editor-form');
+    const relayPanel = editor.getByTestId('ssh-relay-panel');
+    await expect(relayPanel).toBeVisible();
+    await expect(relayPanel.getByTestId('ssh-relay-node-status')).toContainText('中转离线');
+
+    // Offline reconnect command & logs command MUST pass --center and --state while omitting allowlist flags & default --log-file so saved state.json survives!
+    const reconnectCmd = await relayPanel.getByTestId('ssh-relay-command').innerText();
+    expect(reconnectCmd).toContain('bot-ssh-relay" start --center');
+    expect(reconnectCmd).toContain('--state');
+    expect(reconnectCmd).not.toContain('--allow-target');
+    expect(reconnectCmd).not.toContain('--log-file');
+    const logsCmd = await relayPanel.getByTestId('ssh-relay-cmd-logs').innerText();
+    expect(logsCmd).toContain('bot-ssh-relay" logs --state');
+    expect(logsCmd).not.toContain('--log-file');
+
+    // Bring relay WS online in backend WITH non-default policy metrics WITHOUT clicking「刷新中转状态」, then advance fake clock by 4500ms!
+    const ws = await connectWs({ baseUrl: h.admin, path: '/cluster/nodes/ws', token: paired.session_token });
+    cleanup.push(() => ws.close());
+    ws.sendJson({
+      type: 'hello',
+      node_id: paired.node_id,
+      driver: 'relay',
+      os: 'linux',
+      arch: 'amd64',
+      agent_version: 'bot-ssh-relay/e2e',
+      metrics: {
+        relay_allow_targets: ['192.168.1.50:2222'],
+        relay_allow_cidrs: ['192.168.1.0/24:22'],
+        relay_no_default_loopback: true,
+        relay_log_file: '~/logs/custom.log',
+      },
+    });
+    await expect.poll(() => h.cluster.hub.isNodeWsConnected('poll-relay-1')).toBe(true);
+
+    const pollsBeforeTick = nodePollRequests;
+    await page.clock.runFor(4500);
+    await expect(relayPanel.getByTestId('ssh-relay-node-status')).toContainText('中转在线');
+    expect(nodePollRequests).toBeGreaterThan(pollsBeforeTick);
+
+    // Once online, polling MUST stop: advancing 12s triggers zero extra /api/nodes requests!
+    const pollsAfterOnline = nodePollRequests;
+    await page.clock.runFor(12_000);
+    expect(nodePollRequests).toBe(pollsAfterOnline);
+
+    // Clicking「恢复默认运行策略」on an ONLINE relay immediately reveals the restart command with explicit reset flags!
+    await relayPanel.locator('[data-testid="ssh-relay-extra-policy"] > summary').click();
+    await relayPanel.getByTestId('ssh-relay-reset-policy').click();
+    const onlineResetCmd = await relayPanel.getByTestId('ssh-relay-command').innerText();
+    expect(onlineResetCmd).toContain('bot-ssh-relay" restart --center');
+    expect(onlineResetCmd).toContain('--default-log-file');
+    expect(onlineResetCmd).toContain('--clear-allow-targets');
+    expect(onlineResetCmd).toContain('--clear-allow-cidrs');
+    expect(onlineResetCmd).toContain('--no-default-loopback=false');
+
+    // Disconnect relay so it goes offline again, switch to direct mode -> polling stops cleanly too!
+    ws.close();
+    await expect.poll(() => h.cluster.hub.isNodeWsConnected('poll-relay-1')).toBe(false);
+    await editor.locator('[data-ssh-mode="direct"]').click();
+    const pollsAfterDirect = nodePollRequests;
+    await page.clock.runFor(12_000);
+    expect(nodePollRequests).toBe(pollsAfterDirect);
+
+    // Switch back to relay mode and test key rotation (`重新生成密钥对`) -> opens guide with a brand-new Ed25519 key!
+    await editor.locator('[data-ssh-mode="relay"]').click();
+    await editor.getByTestId('ssh-rotate-key-btn').click();
+    const rotateDialog = page.getByRole('dialog');
+    await expect(rotateDialog).toBeVisible();
+    await rotateDialog.getByRole('button', { name: '重新生成密钥', exact: true }).click();
+    const guide = globalCard.getByTestId('ssh-setup-guide');
+    await expect(guide).toBeVisible();
+    const rotatedPubKey = (await guide.getByTestId('ssh-public-key-text').innerText()).trim();
+    expect(rotatedPubKey).toMatch(/^ssh-ed25519 .* launchpad-poll-target$/);
+    expect(rotatedPubKey).not.toBe(originalPubKey);
 
     expect(errors).toEqual([]);
   } finally {

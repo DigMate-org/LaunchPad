@@ -45,6 +45,10 @@ export interface NodeMetrics {
     memory_mb?: number | null;
     cpus?: number | null;
   }>;
+  relay_allow_targets?: string[];
+  relay_allow_cidrs?: string[];
+  relay_no_default_loopback?: boolean;
+  relay_log_file?: string;
 }
 
 export interface ComputeNodeRecord {

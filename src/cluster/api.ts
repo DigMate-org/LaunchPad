@@ -195,13 +195,19 @@ export async function clusterApi(
       });
       const origin = options.origin || 'https://<your-control-plane>';
       const isRelay = created.node.driver === 'relay';
-      const relayChecksums = isRelay ? await relayChecksumsMap(options.relayBinaries) : undefined;
+      const relayChecksums = isRelay && created.pairing_token ? await relayChecksumsMap(options.relayBinaries) : undefined;
       return {
         node: nodeView(cluster, created.node),
         pairing_token: created.pairing_token,
         pairing_expires_at: created.pairing_expires_at,
         join_command: isRelay ? null : buildJoinCommand(origin, created.node.id, created.pairing_token, options.imageTag),
-        ...(isRelay ? { relay_commands: buildRelayCommands(origin, created.pairing_token, relayChecksums) } : {}),
+        ...(isRelay
+          ? {
+            relay_commands: created.pairing_token
+              ? buildRelayCommands(origin, created.pairing_token, relayChecksums, { nodeId: created.node.id })
+              : null,
+          }
+          : {}),
       };
     }
     return fail(405, 'method_not_allowed');
@@ -261,7 +267,9 @@ export async function clusterApi(
       pairing_token: reissued.pairing_token,
       pairing_expires_at: reissued.pairing_expires_at,
       join_command: isRelay ? null : buildJoinCommand(origin, reissued.node.id, reissued.pairing_token, options.imageTag),
-      ...(isRelay ? { relay_commands: buildRelayCommands(origin, reissued.pairing_token, relayChecksums) } : {}),
+      ...(isRelay
+        ? { relay_commands: buildRelayCommands(origin, reissued.pairing_token, relayChecksums, { nodeId: reissued.node.id }) }
+        : {}),
     };
   }
 

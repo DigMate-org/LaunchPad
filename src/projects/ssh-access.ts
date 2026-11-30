@@ -130,6 +130,34 @@ export function sshPublicKey(privateKey: string): string | null {
   return parsedPrivateKey(privateKey)?.getPublicSSH().toString('base64') ?? null;
 }
 
+/** Formats a base64 SSH wire public key blob into an OpenSSH authorized_keys line (e.g. `ssh-ed25519 AAAA... comment`). */
+export function formatAuthorizedKeyLine(publicKeyBase64: string, comment?: string): string | null {
+  if (typeof publicKeyBase64 !== 'string' || !publicKeyBase64.trim()) return null;
+  const blob = Buffer.from(publicKeyBase64.trim(), 'base64');
+  if (blob.length < 8) return null;
+  const algLen = blob.readUInt32BE(0);
+  if (algLen <= 0 || algLen > 64 || blob.length < 4 + algLen) return null;
+  const alg = blob.subarray(4, 4 + algLen).toString('latin1');
+  if (!/^[a-z0-9@.-]+$/.test(alg)) return null;
+  const safeComment = typeof comment === 'string'
+    ? comment.trim().replace(/[^A-Za-z0-9._@-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 120)
+    : '';
+  return safeComment ? `${alg} ${publicKeyBase64.trim()} ${safeComment}` : `${alg} ${publicKeyBase64.trim()}`;
+}
+
+/** Generates a fresh unencrypted Ed25519 SSH keypair on the control plane; private key never leaves the control plane. */
+export function generateSshEd25519KeyPair(): { privateKey: string; publicKey: string } {
+  for (let attempt = 0; attempt < 8; attempt++) {
+    const pair = ssh2.utils.generateKeyPairSync('ed25519');
+    const privateKey = typeof pair?.private === 'string' ? pair.private.trim() : '';
+    const publicKey = privateKey ? sshPublicKey(privateKey) : null;
+    if (privateKey && publicKey) {
+      return { privateKey, publicKey };
+    }
+  }
+  throw new Error('ssh_key_generation_failed');
+}
+
 /** An agent SIGN_RESPONSE signature blob; flags 2 and 4 ask RSA keys for rsa-sha2-256 and rsa-sha2-512. */
 export function sshSignature(privateKey: string, data: Buffer, flags: number): Buffer {
   const key = parsedPrivateKey(privateKey);

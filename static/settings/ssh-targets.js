@@ -1,5 +1,5 @@
-// Global SSH remote host pool (#1412, #1434): super-administrator settings page (#/settings/ssh-targets).
-// Reuses shared SSH form, address summary and connectivity test helpers from static/project/ssh-targets.js.
+// Global SSH remote host pool (#1412, #1434, #1443): super-administrator settings page (#/settings/ssh-targets).
+// Reuses shared SSH form, public-key setup guide, address summary and connectivity test helpers from static/project/ssh-targets.js.
 
 async function sshTargetsSettingsPage(request) {
   const poolPath = '/api/ssh-targets';
@@ -13,7 +13,7 @@ async function sshTargetsSettingsPage(request) {
   computeNodesLink.dataset.testid = 'ssh-to-compute-nodes-link';
   guidance.append(computeNodesLink, '；任务内通过 ssh / scp / rsync 与端口转发访问异构主机、测试机或嵌入式设备，请在此登记全局 SSH 主机。');
 
-  const intro = note('全局主机由超级管理员统一登记、验证、编辑与删除，变更即时生效。仅支持 SSH 密钥认证，支持直连、跳板主机与轻量单二进制反向中转（私网/NAT 穿透，可在表单内直接下载二进制并一键拷贝运行命令）；保存前必须完成连接测试并由管理员确认主机公钥指纹，测试通过后才正式启用。任务容器内隐藏真实地址、跳板机与私钥，全角色可用。');
+  const intro = note('全局主机由超级管理员统一登记、验证、编辑与删除，变更即时生效。仅支持 SSH 密钥认证，系统自动为每台主机生成专用 Ed25519 私钥并加密保存在控制面，您只需将系统生成的公钥配置到目标机器。支持直连、跳板机与轻量单二进制反向中转（后台守护、日志文件及停止/重启命令），支持先保存配置、随时再测试连接并确认主机指纹启用。');
 
   const toolbar = element('div', '', 'actions ssh-targets-toolbar');
   const status = element('p', '', 'ssh-target-status muted');
@@ -24,13 +24,34 @@ async function sshTargetsSettingsPage(request) {
   const live = () => request === renderVersion && section.isConnected !== false;
   let listRevision = 0;
 
-  const refresh = async (successText = '') => {
+  const openGuide = (row, justSaved = false, relayContext = null) => {
+    const { root: guideRoot, focusEl } = sshTargetSetupGuide({
+      target: row,
+      basePath: poolPath,
+      headingLevel: 'h3',
+      justSaved,
+      relayContext,
+      isLive: live,
+      onVerified: async () => {
+        await refresh(`已验证并启用全局主机「${row.alias}」。`);
+      },
+      onClose: () => editorHost.replaceChildren(),
+    });
+    editorHost.replaceChildren(guideRoot);
+    if (focusEl && typeof focusEl.focus === 'function') focusEl.focus();
+  };
+
+  const refresh = async (successText = '', reopenGuide = null) => {
     const version = ++listRevision;
     const fresh = await api(poolPath);
     if (version !== listRevision || !live()) return;
     rows = Array.isArray(fresh?.targets) ? fresh.targets : [];
     editorHost.replaceChildren();
     renderList();
+    if (reopenGuide) {
+      const matched = rows.find(r => r.id === reopenGuide.targetId);
+      if (matched) openGuide(matched, reopenGuide.justSaved, reopenGuide.relayContext);
+    }
     if (successText) sshTargetAnnounce(status, successText, false);
   };
 
@@ -38,15 +59,21 @@ async function sshTargetsSettingsPage(request) {
     sshTargetAnnounce(status, '', false);
     const { form, focusField } = sshTargetEditorForm({
       target,
-      probePath: `${poolPath}/probe`,
       scopeLabel: '全局主机',
       headingLevel: 'h3',
       isLive: live,
       onCancel: () => editorHost.replaceChildren(),
-      onSave: async body => {
-        await api(poolPath + (target ? '/' + target.id : ''), target ? 'PUT' : 'POST', body);
+      onSave: async (body, meta = {}) => {
+        const saved = await api(poolPath + (target ? '/' + target.id : ''), target ? 'PUT' : 'POST', body);
         if (!live()) return;
-        await refresh(target ? `已更新全局主机「${body.alias}」。` : `已新增并验证全局主机「${body.alias}」。`);
+        const label = body.alias || target?.alias || '';
+        const shouldGuide = !saved?.verified || Boolean(meta.rotatedKey);
+        const msg = meta.rotatedKey
+          ? `已为全局主机「${label}」重新生成密钥，请将新公钥配置到目标机器后点击「测试连接」。`
+          : (saved?.verified
+            ? `已更新全局主机「${label}」。`
+            : `已保存全局主机「${label}」（待测试），请按下方指引配置公钥后随时测试启用。`);
+        await refresh(msg, shouldGuide ? { targetId: saved.id, justSaved: true, relayContext: meta.relayContext || null } : null);
       },
     });
     editorHost.replaceChildren(form);
@@ -98,6 +125,7 @@ async function sshTargetsSettingsPage(request) {
       const actions = element('div', '', 'ssh-target-actions');
       actions.append(
         sshTargetTestButton(poolPath, row, actions, live, () => refresh(`已验证并启用全局主机「${row.alias}」。`)),
+        button('公钥与指引', () => openGuide(row, false), 'quiet'),
         button('编辑', () => openEditor(row), 'quiet'),
       );
       const remove = button('删除', async () => {

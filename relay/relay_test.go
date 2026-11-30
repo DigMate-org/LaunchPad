@@ -17,6 +17,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -560,5 +561,787 @@ func TestClientPairTunnelAllowlistRPCDenyAndRevoke(t *testing.T) {
 	}
 	if sessionCount != 1 {
 		t.Fatalf("expected sessionCount=1 after 401 reconnect, got %d", sessionCount)
+	}
+}
+
+func TestRotatingLogFileAndPaths(t *testing.T) {
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, "logs", "relay.log")
+
+	rl, err := OpenRotatingLogFile(logPath, 64)
+	if err != nil {
+		t.Fatalf("OpenRotatingLogFile: %v", err)
+	}
+	if _, err := rl.Write([]byte("line-1-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n")); err != nil {
+		t.Fatalf("write 1: %v", err)
+	}
+	if _, err := rl.Write([]byte("line-2-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n")); err != nil {
+		t.Fatalf("write 2: %v", err)
+	}
+	if _, err := rl.Write([]byte("line-3-cccc\n")); err != nil {
+		t.Fatalf("write 3: %v", err)
+	}
+	if err := rl.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	if _, err := os.Stat(logPath + ".1"); err != nil {
+		t.Fatalf("expected rotated backup file %s.1: %v", logPath, err)
+	}
+	tail, err := ReadLogTail(logPath, 1)
+	if err != nil {
+		t.Fatalf("ReadLogTail: %v", err)
+	}
+	if tail != "line-3-cccc\n" {
+		t.Fatalf("unexpected tail: %q", tail)
+	}
+
+	// PID ownership removal check: removing with non-matching PID must leave the PID file intact.
+	pidPath := DefaultPidPath(filepath.Join(dir, "state.json"))
+	if filepath.Base(pidPath) != "relay.pid" {
+		t.Fatalf("unexpected default pid path: %s", pidPath)
+	}
+	if filepath.Base(DefaultLogPath(filepath.Join(dir, "state.json"))) != "relay.log" {
+		t.Fatalf("unexpected default log path")
+	}
+	if err := WritePIDFile(pidPath, &PIDRecord{PID: 999991, StatePath: filepath.Join(dir, "state.json")}); err != nil {
+		t.Fatalf("WritePIDFile: %v", err)
+	}
+	RemovePIDFileIfOwned(pidPath, 111111)
+	if _, err := os.Stat(pidPath); err != nil {
+		t.Fatalf("RemovePIDFileIfOwned wrongly removed another PID's file: %v", err)
+	}
+	RemovePIDFileIfOwned(pidPath, 999991)
+	if _, err := os.Stat(pidPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected owned PID file to be removed, err=%v", err)
+	}
+
+	expanded, err := ExpandHomePath("~/.bot-ssh-relay/nodes/n1/relay.log")
+	if err != nil {
+		t.Fatalf("ExpandHomePath: %v", err)
+	}
+	if strings.HasPrefix(expanded, "~") || !strings.HasSuffix(filepath.ToSlash(expanded), "/.bot-ssh-relay/nodes/n1/relay.log") {
+		t.Fatalf("unexpected expanded home path: %q", expanded)
+	}
+}
+
+func TestRotatingLogFileFailureRecovery(t *testing.T) {
+	// 1. Read-only log directory during rotation: rotation fails, handle stays open,
+	//    and logging continues appending to the current log file without nil-deref.
+	if runtime.GOOS != "windows" && os.Geteuid() != 0 {
+		dir := t.TempDir()
+		logDir := filepath.Join(dir, "ro-logs")
+		logPath := filepath.Join(logDir, "relay.log")
+		rl, err := OpenRotatingLogFile(logPath, 32)
+		if err != nil {
+			t.Fatalf("OpenRotatingLogFile: %v", err)
+		}
+		defer func() {
+			_ = os.Chmod(logDir, 0o700)
+			_ = rl.Close()
+		}()
+		if _, err := rl.Write([]byte("initial-line-12345678901234567890\n")); err != nil {
+			t.Fatalf("initial write: %v", err)
+		}
+		if err := os.Chmod(logDir, 0o500); err != nil {
+			t.Fatalf("chmod 0500: %v", err)
+		}
+		if _, err := rl.Write([]byte("after-ro-1\n")); err != nil {
+			t.Fatalf("write during read-only rotation failed: %v", err)
+		}
+		if _, err := rl.Write([]byte("after-ro-2\n")); err != nil {
+			t.Fatalf("second write after failed rotation failed: %v", err)
+		}
+		_ = os.Chmod(logDir, 0o700)
+		tail, err := ReadLogTail(logPath, 10)
+		if err != nil {
+			t.Fatalf("ReadLogTail: %v", err)
+		}
+		if !strings.Contains(tail, "after-ro-1\n") || !strings.Contains(tail, "after-ro-2\n") {
+			t.Fatalf("expected post-failure log lines to remain in %s, got: %q", logPath, tail)
+		}
+	}
+
+	// 2. Deleted log directory (writable parent) during rotation: recreates directory and heals logPath on disk.
+	{
+		dir := t.TempDir()
+		logDir := filepath.Join(dir, "deleted-logs")
+		logPath := filepath.Join(logDir, "relay.log")
+		rl, err := OpenRotatingLogFile(logPath, 32)
+		if err != nil {
+			t.Fatalf("OpenRotatingLogFile: %v", err)
+		}
+		defer rl.Close()
+		if _, err := rl.Write([]byte("before-delete-12345678901234567890\n")); err != nil {
+			t.Fatalf("write before delete: %v", err)
+		}
+		if err := os.RemoveAll(logDir); err != nil {
+			t.Fatalf("RemoveAll: %v", err)
+		}
+		if _, err := rl.Write([]byte("healed-after-delete\n")); err != nil {
+			t.Fatalf("write after dir delete failed: %v", err)
+		}
+		tail, err := ReadLogTail(logPath, 10)
+		if err != nil {
+			t.Fatalf("ReadLogTail healed: %v", err)
+		}
+		if !strings.Contains(tail, "healed-after-delete\n") {
+			t.Fatalf("expected recreated log file to contain healed line, got: %q", tail)
+		}
+	}
+
+	// 3. Unrecoverable rotation failure (Windows-style pre-close while path is blocked by a regular file):
+	//    must return an error instead of panicking on nil r.file, and automatically recover once unblocked.
+	{
+		dir := t.TempDir()
+		logDir := filepath.Join(dir, "blocked-logs")
+		logPath := filepath.Join(logDir, "relay.log")
+		rl, err := OpenRotatingLogFile(logPath, 32)
+		if err != nil {
+			t.Fatalf("OpenRotatingLogFile: %v", err)
+		}
+		defer rl.Close()
+		if _, err := rl.Write([]byte("line-before-block-12345678901234567890\n")); err != nil {
+			t.Fatalf("initial write: %v", err)
+		}
+		if err := os.RemoveAll(logDir); err != nil {
+			t.Fatalf("RemoveAll: %v", err)
+		}
+		// Block logDir path with a regular file so neither MkdirAll nor OpenFile can succeed.
+		if err := os.WriteFile(logDir, []byte("blocker"), 0o600); err != nil {
+			t.Fatalf("write blocker file: %v", err)
+		}
+		rl.mu.Lock()
+		rotErr := rl.rotateWithPreCloseLocked()
+		rl.mu.Unlock()
+		if rotErr == nil {
+			t.Fatal("expected rotateWithPreCloseLocked to fail when log dir is blocked by a file")
+		}
+		// Subsequent Write must surface a clean error rather than panicking on nil r.file.
+		if _, err := rl.Write([]byte("while-blocked\n")); err == nil {
+			t.Fatal("expected Write to surface error while log path is blocked")
+		}
+		// Remove blocker file -> next Write must self-heal by reopening logPath!
+		if err := os.Remove(logDir); err != nil {
+			t.Fatalf("remove blocker: %v", err)
+		}
+		if _, err := rl.Write([]byte("recovered-after-unblock\n")); err != nil {
+			t.Fatalf("expected Write to recover after unblocking log path, got: %v", err)
+		}
+		tail, err := ReadLogTail(logPath, 10)
+		if err != nil {
+			t.Fatalf("ReadLogTail recovered: %v", err)
+		}
+		if !strings.Contains(tail, "recovered-after-unblock\n") {
+			t.Fatalf("expected recovered log line, got: %q", tail)
+		}
+	}
+}
+
+var (
+	sharedRelayBinOnce sync.Once
+	sharedRelayBinDir  string
+	sharedRelayBinPath string
+	sharedRelayBinErr  error
+)
+
+func TestMain(m *testing.M) {
+	code := m.Run()
+	if sharedRelayBinDir != "" {
+		_ = os.RemoveAll(sharedRelayBinDir)
+	}
+	os.Exit(code)
+}
+
+func getCompiledRelayBinary(t *testing.T) string {
+	t.Helper()
+	goBin, err := exec.LookPath("go")
+	if err != nil {
+		t.Skip("go binary not in PATH")
+	}
+	sharedRelayBinOnce.Do(func() {
+		dir, err := os.MkdirTemp("", "relay-test-bin-*")
+		if err != nil {
+			sharedRelayBinErr = err
+			return
+		}
+		sharedRelayBinDir = dir
+		binPath := filepath.Join(dir, "bot-ssh-relay")
+		if runtime.GOOS == "windows" {
+			binPath += ".exe"
+		}
+		out, err := exec.Command(goBin, "build", "-o", binPath, ".").CombinedOutput()
+		if err != nil {
+			sharedRelayBinErr = fmt.Errorf("go build failed: %w\n%s", err, string(out))
+			return
+		}
+		sharedRelayBinPath = binPath
+	})
+	if sharedRelayBinErr != nil {
+		t.Fatalf("%v", sharedRelayBinErr)
+	}
+	return sharedRelayBinPath
+}
+
+func TestDaemonStartStatusLogsRestartStop(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix signal daemon lifecycle test")
+	}
+	binPath := getCompiledRelayBinary(t)
+
+	var (
+		mu             sync.Mutex
+		storedPubKey   ed25519.PublicKey
+		connectedCount atomic.Int32
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/cluster/nodes/pair":
+			if r.Header.Get("Authorization") != "Bearer bnode_001122334455.daemonsecret" {
+				http.Error(w, `{"error":"node_unauthorized"}`, http.StatusUnauthorized)
+				return
+			}
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			pubPEM, _ := body["public_key"].(string)
+			block, _ := pem.Decode([]byte(pubPEM))
+			pubAny, _ := x509.ParsePKIXPublicKey(block.Bytes)
+			mu.Lock()
+			storedPubKey = pubAny.(ed25519.PublicKey)
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"node_id":               "relay-daemon-1",
+				"session_id":            "sess-pair",
+				"session_token":         "bnsess_pair.token",
+				"session_expires_at":    time.Now().Add(time.Hour).Format(time.RFC3339),
+				"heartbeat_interval_ms": 2000,
+			})
+		case "/cluster/nodes/session":
+			var body struct {
+				NodeID    string            `json:"node_id"`
+				Assertion NodeAuthAssertion `json:"assertion"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			mu.Lock()
+			pub := storedPubKey
+			mu.Unlock()
+			sigBytes, _ := base64.RawURLEncoding.DecodeString(body.Assertion.Signature)
+			payload := fmt.Sprintf("bot.node-auth/1\n%s\n%d\n%s", body.NodeID, body.Assertion.TimestampMs, body.Assertion.Nonce)
+			if pub == nil || !ed25519.Verify(pub, []byte(payload), sigBytes) {
+				http.Error(w, `{"error":"node_unauthorized"}`, http.StatusUnauthorized)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"node_id":               "relay-daemon-1",
+				"session_id":            "sess-run",
+				"session_token":         "bnsess_run.token",
+				"session_expires_at":    time.Now().Add(time.Hour).Format(time.RFC3339),
+				"heartbeat_interval_ms": 2000,
+			})
+		case "/cluster/nodes/ws":
+			conn, br, err := serverUpgradeWS(w, r)
+			if err != nil {
+				return
+			}
+			defer conn.Close()
+			connectedCount.Add(1)
+			for {
+				op, data, err := serverReadFrame(br)
+				if err != nil {
+					return
+				}
+				if op == wsOpPing {
+					_ = serverWriteFrame(conn, wsOpPong, data)
+				}
+			}
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	workDir := t.TempDir()
+	stateFile := filepath.Join(workDir, "state.json")
+	logFile := filepath.Join(workDir, "custom.log")
+	pidFile := DefaultPidPath(stateFile)
+
+	t.Cleanup(func() {
+		_, _, _ = StopDaemon(pidFile, 3*time.Second)
+	})
+
+	// 1. Start in background with pairing token via env var, custom log file, and custom allow-target.
+	startCmd := exec.Command(binPath, "start",
+		"--center", srv.URL,
+		"--state", stateFile,
+		"--log-file", logFile,
+		"--allow-target", "192.168.10.20:2222",
+	)
+	startCmd.Env = append(os.Environ(), "BOT_NODE_PAIRING_TOKEN=bnode_001122334455.daemonsecret")
+	startOut, err := startCmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("start failed: %v\n%s", err, string(startOut))
+	}
+	if !strings.Contains(string(startOut), "started in background") {
+		t.Fatalf("unexpected start output: %s", string(startOut))
+	}
+
+	// Wait for background daemon to establish WS connection.
+	deadline := time.Now().Add(8 * time.Second)
+	for connectedCount.Load() < 1 && time.Now().Before(deadline) {
+		time.Sleep(50 * time.Millisecond)
+	}
+	if connectedCount.Load() < 1 {
+		logText, _ := os.ReadFile(logFile)
+		t.Fatalf("background daemon never connected; log:\n%s", string(logText))
+	}
+
+	// Verify state.json persisted allow_targets & log_file and never stored raw token.
+	st, err := LoadState(stateFile)
+	if err != nil || st == nil {
+		t.Fatalf("LoadState: %v", err)
+	}
+	if len(st.AllowTargets) != 1 || st.AllowTargets[0] != "192.168.10.20:2222" || st.LogFile != logFile {
+		t.Fatalf("unexpected persisted runtime options: %+v", st)
+	}
+	rawState, _ := os.ReadFile(stateFile)
+	if strings.Contains(string(rawState), "daemonsecret") {
+		t.Fatal("raw pairing token leaked into state.json")
+	}
+
+	rec1, err := ReadPIDFile(pidFile)
+	if err != nil || rec1 == nil || rec1.PID <= 0 {
+		t.Fatalf("expected valid PID file after start, got rec=%+v err=%v", rec1, err)
+	}
+
+	// 2. status exits 0 and reports running + log path.
+	statusOut, err := exec.Command(binPath, "status", "--state", stateFile).CombinedOutput()
+	if err != nil {
+		t.Fatalf("status failed while running: %v\n%s", err, string(statusOut))
+	}
+	if !strings.Contains(string(statusOut), "running") || !strings.Contains(string(statusOut), logFile) {
+		t.Fatalf("unexpected status output: %s", string(statusOut))
+	}
+
+	// 3. logs subcommand prints connection log entries from custom log file.
+	logsOut, err := exec.Command(binPath, "logs", "--state", stateFile, "-n", "20").CombinedOutput()
+	if err != nil {
+		t.Fatalf("logs failed: %v\n%s", err, string(logsOut))
+	}
+	if !strings.Contains(string(logsOut), "connected as relay-daemon-1") {
+		t.Fatalf("expected connected log line, got:\n%s", string(logsOut))
+	}
+
+	// 4. restart without repeating flags replaces PID and reconnects while preserving allow_targets + log_file.
+	restartOut, err := exec.Command(binPath, "restart", "--state", stateFile).CombinedOutput()
+	if err != nil {
+		t.Fatalf("restart failed: %v\n%s", err, string(restartOut))
+	}
+	deadline = time.Now().Add(8 * time.Second)
+	for connectedCount.Load() < 2 && time.Now().Before(deadline) {
+		time.Sleep(50 * time.Millisecond)
+	}
+	if connectedCount.Load() < 2 {
+		logText, _ := os.ReadFile(logFile)
+		t.Fatalf("restarted daemon never reconnected; log:\n%s", string(logText))
+	}
+	rec2, err := ReadPIDFile(pidFile)
+	if err != nil || rec2 == nil || rec2.PID == rec1.PID {
+		t.Fatalf("expected new PID after restart (old=%d, new=%+v)", rec1.PID, rec2)
+	}
+	stAfterRestart, _ := LoadState(stateFile)
+	if len(stAfterRestart.AllowTargets) != 1 || stAfterRestart.AllowTargets[0] != "192.168.10.20:2222" {
+		t.Fatalf("restart lost persisted allow_targets: %+v", stAfterRestart)
+	}
+
+	// 5. stop terminates daemon cleanly and status then exits 1 (stopped).
+	stopOut, err := exec.Command(binPath, "stop", "--state", stateFile).CombinedOutput()
+	if err != nil {
+		t.Fatalf("stop failed: %v\n%s", err, string(stopOut))
+	}
+	if !strings.Contains(string(stopOut), "stopped") {
+		t.Fatalf("unexpected stop output: %s", string(stopOut))
+	}
+	if _, err := os.Stat(pidFile); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected PID file removed after stop, err=%v", err)
+	}
+	if err := exec.Command(binPath, "status", "--state", stateFile).Run(); err == nil {
+		t.Fatal("expected status to exit non-zero when stopped")
+	}
+}
+
+func TestReissuePreservesPersistedPolicyAndSanitizesDaemonEnv(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix signal daemon lifecycle test")
+	}
+	binPath := getCompiledRelayBinary(t)
+
+	// Local TCP echo server on non-22 port to verify live allowlist enforcement across token reissue.
+	echoLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen echo: %v", err)
+	}
+	defer echoLn.Close()
+	echoPort := echoLn.Addr().(*net.TCPAddr).Port
+	go func() {
+		for {
+			c, err := echoLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				buf := make([]byte, 256)
+				n, _ := conn.Read(buf)
+				if n > 0 {
+					_, _ = conn.Write(buf[:n])
+				}
+			}(c)
+		}
+	}()
+
+	var (
+		mu              sync.Mutex
+		activeToken     = "bnode_111111111111.tok1"
+		storedPubKey    ed25519.PublicKey
+		expectResetMode bool
+		lastHelloMetric map[string]any
+		connectedCount  atomic.Int32
+		tunnelCheckCh   = make(chan error, 8)
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/cluster/nodes/pair":
+			mu.Lock()
+			expectedAuth := "Bearer " + activeToken
+			mu.Unlock()
+			if r.Header.Get("Authorization") != expectedAuth {
+				http.Error(w, `{"error":"node_unauthorized"}`, http.StatusUnauthorized)
+				return
+			}
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			pubPEM, _ := body["public_key"].(string)
+			block, _ := pem.Decode([]byte(pubPEM))
+			pubAny, _ := x509.ParsePKIXPublicKey(block.Bytes)
+			mu.Lock()
+			storedPubKey = pubAny.(ed25519.PublicKey)
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"node_id":               "relay-reissue-1",
+				"session_id":            "sess-pair",
+				"session_token":         "bnsess_reissue.pair",
+				"session_expires_at":    time.Now().Add(time.Hour).Format(time.RFC3339),
+				"heartbeat_interval_ms": 2000,
+			})
+		case "/cluster/nodes/session":
+			var body struct {
+				NodeID    string            `json:"node_id"`
+				Assertion NodeAuthAssertion `json:"assertion"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			mu.Lock()
+			pub := storedPubKey
+			mu.Unlock()
+			sigBytes, _ := base64.RawURLEncoding.DecodeString(body.Assertion.Signature)
+			payload := fmt.Sprintf("bot.node-auth/1\n%s\n%d\n%s", body.NodeID, body.Assertion.TimestampMs, body.Assertion.Nonce)
+			if pub == nil || !ed25519.Verify(pub, []byte(payload), sigBytes) {
+				http.Error(w, `{"error":"node_unauthorized"}`, http.StatusUnauthorized)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"node_id":               "relay-reissue-1",
+				"session_id":            "sess-run",
+				"session_token":         "bnsess_reissue.run",
+				"session_expires_at":    time.Now().Add(time.Hour).Format(time.RFC3339),
+				"heartbeat_interval_ms": 2000,
+			})
+		case "/cluster/nodes/ws":
+			conn, br, err := serverUpgradeWS(w, r)
+			if err != nil {
+				return
+			}
+			defer conn.Close()
+			connNum := connectedCount.Add(1)
+
+			readTunnelMsg := func() (map[string]any, error) {
+				for {
+					op, data, err := serverReadFrame(br)
+					if err != nil {
+						return nil, err
+					}
+					if op == wsOpPing {
+						_ = serverWriteFrame(conn, wsOpPong, data)
+						continue
+					}
+					if op == wsOpPong {
+						continue
+					}
+					var m map[string]any
+					if err := json.Unmarshal(data, &m); err != nil {
+						return nil, err
+					}
+					if m["type"] == "hello" {
+						if metrics, ok := m["metrics"].(map[string]any); ok {
+							mu.Lock()
+							lastHelloMetric = metrics
+							mu.Unlock()
+						}
+						continue
+					}
+					if m["type"] == "heartbeat" {
+						continue
+					}
+					return m, nil
+				}
+			}
+
+			mu.Lock()
+			inResetMode := expectResetMode
+			mu.Unlock()
+
+			if !inResetMode {
+				// Before reset: echoPort allowed, default loopback 127.0.0.1:22 denied.
+				_ = serverWriteJSON(conn, map[string]any{"type": "tunnel.open", "tunnel_id": fmt.Sprintf("deny-%d", connNum), "host": "127.0.0.1", "port": 22})
+				msg, err := readTunnelMsg()
+				if err != nil || msg["type"] != "tunnel.error" || msg["error"] != "tunnel_target_denied" {
+					tunnelCheckCh <- fmt.Errorf("conn %d: expected 127.0.0.1:22 denied, got %v err=%v", connNum, msg, err)
+					return
+				}
+				_ = serverWriteJSON(conn, map[string]any{"type": "tunnel.open", "tunnel_id": fmt.Sprintf("ok-%d", connNum), "host": "127.0.0.1", "port": echoPort})
+				msg, err = readTunnelMsg()
+				if err != nil || msg["type"] != "tunnel.opened" {
+					tunnelCheckCh <- fmt.Errorf("conn %d: expected echoPort opened, got %v err=%v", connNum, msg, err)
+					return
+				}
+				_ = serverWriteJSON(conn, map[string]any{"type": "tunnel.close", "tunnel_id": fmt.Sprintf("ok-%d", connNum)})
+				tunnelCheckCh <- nil
+			} else {
+				// After reset: echoPort denied, while 127.0.0.1:22 is NO LONGER denied by allowlist!
+				_ = serverWriteJSON(conn, map[string]any{"type": "tunnel.open", "tunnel_id": fmt.Sprintf("deny-echo-%d", connNum), "host": "127.0.0.1", "port": echoPort})
+				msg, err := readTunnelMsg()
+				if err != nil || msg["type"] != "tunnel.error" || msg["error"] != "tunnel_target_denied" {
+					tunnelCheckCh <- fmt.Errorf("conn %d (reset): expected echoPort denied, got %v err=%v", connNum, msg, err)
+					return
+				}
+				_ = serverWriteJSON(conn, map[string]any{"type": "tunnel.open", "tunnel_id": fmt.Sprintf("allow-22-%d", connNum), "host": "127.0.0.1", "port": 22})
+				msg, err = readTunnelMsg()
+				if err != nil {
+					tunnelCheckCh <- fmt.Errorf("conn %d (reset): reading 127.0.0.1:22 response failed: %v", connNum, err)
+					return
+				}
+				if msg["type"] == "tunnel.error" && msg["error"] == "tunnel_target_denied" {
+					tunnelCheckCh <- fmt.Errorf("conn %d (reset): expected 127.0.0.1:22 allowed after --no-default-loopback=false, got tunnel_target_denied", connNum)
+					return
+				}
+				if msg["type"] == "tunnel.opened" {
+					_ = serverWriteJSON(conn, map[string]any{"type": "tunnel.close", "tunnel_id": fmt.Sprintf("allow-22-%d", connNum)})
+				}
+				tunnelCheckCh <- nil
+			}
+
+			for {
+				op, data, err := serverReadFrame(br)
+				if err != nil {
+					return
+				}
+				if op == wsOpPing {
+					_ = serverWriteFrame(conn, wsOpPong, data)
+				}
+			}
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	workDir := t.TempDir()
+	stateFile := filepath.Join(workDir, "state.json")
+	customLog := filepath.Join(workDir, "custom-reissue.log")
+	pidFile := DefaultPidPath(stateFile)
+	t.Cleanup(func() {
+		_, _, _ = StopDaemon(pidFile, 3*time.Second)
+	})
+
+	targetSpec := fmt.Sprintf("127.0.0.1:%d", echoPort)
+
+	// 1. Initial start with custom allow-target, allow-cidr, --no-default-loopback, custom --log-file,
+	// AND a conflicting BOT_CENTER_URL in the environment (SpawnDaemon must pass resolved --center and strip env).
+	cmd1 := exec.Command(binPath, "start",
+		"--center", srv.URL,
+		"--state", stateFile,
+		"--log-file", customLog,
+		"--allow-target", targetSpec,
+		"--allow-cidr", "192.168.99.0/24:22",
+		"--no-default-loopback",
+	)
+	cmd1.Env = append(os.Environ(),
+		"BOT_NODE_PAIRING_TOKEN=bnode_111111111111.tok1",
+		"BOT_CENTER_URL=http://127.0.0.1:1",
+	)
+	if out, err := cmd1.CombinedOutput(); err != nil {
+		t.Fatalf("initial start failed: %v\n%s", err, string(out))
+	}
+	select {
+	case err := <-tunnelCheckCh:
+		if err != nil {
+			t.Fatalf("initial tunnel check failed: %v", err)
+		}
+	case <-time.After(8 * time.Second):
+		t.Fatal("timed out waiting for initial daemon connection")
+	}
+
+	// 2. Compute-nodes style token reissue: NEW BOT_NODE_PAIRING_TOKEN with NO allowlist flags and NO --log-file.
+	mu.Lock()
+	activeToken = "bnode_222222222222.tok2"
+	mu.Unlock()
+	cmd2 := exec.Command(binPath, "start", "--center", srv.URL, "--state", stateFile)
+	cmd2.Env = append(os.Environ(),
+		"BOT_NODE_PAIRING_TOKEN=bnode_222222222222.tok2",
+		"BOT_CENTER_URL=http://127.0.0.1:1",
+	)
+	if out, err := cmd2.CombinedOutput(); err != nil {
+		t.Fatalf("reissue start failed: %v\n%s", err, string(out))
+	}
+	select {
+	case err := <-tunnelCheckCh:
+		if err != nil {
+			t.Fatalf("post-reissue tunnel check failed: %v", err)
+		}
+	case <-time.After(8 * time.Second):
+		t.Fatal("timed out waiting for reissued daemon connection")
+	}
+
+	st2, err := LoadState(stateFile)
+	if err != nil || st2 == nil {
+		t.Fatalf("LoadState after reissue: %v", err)
+	}
+	if len(st2.AllowTargets) != 1 || st2.AllowTargets[0] != targetSpec ||
+		len(st2.AllowCIDRs) != 1 || st2.AllowCIDRs[0] != "192.168.99.0/24:22" ||
+		!st2.NoDefaultLoopback || st2.LogFile != customLog {
+		t.Fatalf("reissue dropped persisted policy/logFile: %+v", st2)
+	}
+
+	// 3. Form-style reissue: NEW token with ONLY --allow-target (omitting --allow-cidr, --no-default-loopback, --log-file).
+	mu.Lock()
+	activeToken = "bnode_333333333333.tok3"
+	mu.Unlock()
+	cmd3 := exec.Command(binPath, "start", "--center", srv.URL, "--state", stateFile, "--allow-target", targetSpec)
+	cmd3.Env = append(os.Environ(), "BOT_NODE_PAIRING_TOKEN=bnode_333333333333.tok3")
+	if out, err := cmd3.CombinedOutput(); err != nil {
+		t.Fatalf("form reissue start failed: %v\n%s", err, string(out))
+	}
+	select {
+	case err := <-tunnelCheckCh:
+		if err != nil {
+			t.Fatalf("post-form-reissue tunnel check failed: %v", err)
+		}
+	case <-time.After(8 * time.Second):
+		t.Fatal("timed out waiting for form-reissued daemon connection")
+	}
+	st3, _ := LoadState(stateFile)
+	if len(st3.AllowCIDRs) != 1 || st3.AllowCIDRs[0] != "192.168.99.0/24:22" || !st3.NoDefaultLoopback || st3.LogFile != customLog {
+		t.Fatalf("form reissue dropped persisted CIDRs/noDefaultLoopback/logFile: %+v", st3)
+	}
+
+	// 4. `logs --state <state>` without `--log-file` reads the custom persisted log file cleanly.
+	logsOut, err := exec.Command(binPath, "logs", "--state", stateFile, "-n", "20").CombinedOutput()
+	if err != nil {
+		t.Fatalf("logs without --log-file failed: %v\n%s", err, string(logsOut))
+	}
+	if !strings.Contains(string(logsOut), "connected as relay-reissue-1") {
+		t.Fatalf("expected logs to read persisted custom log file %s, got:\n%s", customLog, string(logsOut))
+	}
+
+	// 5. Offline stop + reconnect `start --state <state>` (WITHOUT `--center`) under stale conflicting env vars
+	// MUST still prefer state.json over inherited BOT_CENTER_URL / BOT_RELAY_*!
+	if out, err := exec.Command(binPath, "stop", "--state", stateFile).CombinedOutput(); err != nil {
+		t.Fatalf("stop failed: %v\n%s", err, string(out))
+	}
+	cmd5 := exec.Command(binPath, "start", "--state", stateFile)
+	cmd5.Env = append(os.Environ(),
+		"BOT_CENTER_URL=http://127.0.0.1:1",
+		"BOT_RELAY_ALLOW_TARGETS=10.255.255.1:1",
+		"BOT_RELAY_ALLOW_CIDRS=10.255.0.0/16:22",
+		"BOT_RELAY_LOG_FILE="+filepath.Join(workDir, "wrong-env.log"),
+	)
+	if out, err := cmd5.CombinedOutput(); err != nil {
+		t.Fatalf("offline reconnect start under stale env failed: %v\n%s", err, string(out))
+	}
+	select {
+	case err := <-tunnelCheckCh:
+		if err != nil {
+			t.Fatalf("post-offline-reconnect tunnel check failed: %v", err)
+		}
+	case <-time.After(8 * time.Second):
+		t.Fatal("timed out waiting for offline-reconnected daemon")
+	}
+	st5, _ := LoadState(stateFile)
+	if st5.CenterURL != srv.URL || len(st5.AllowTargets) != 1 || st5.AllowTargets[0] != targetSpec ||
+		len(st5.AllowCIDRs) != 1 || st5.AllowCIDRs[0] != "192.168.99.0/24:22" ||
+		!st5.NoDefaultLoopback || st5.LogFile != customLog {
+		t.Fatalf("stale env vars clobbered persisted state on offline reconnect: %+v", st5)
+	}
+
+	// 6. Online `--add-allow-target` adds a second target WITHOUT dropping the first saved target,
+	// and reports updated policy metrics in hello.
+	cmd6 := exec.Command(binPath, "restart", "--center", srv.URL, "--state", stateFile, "--add-allow-target", "127.0.0.1:2299")
+	if out, err := cmd6.CombinedOutput(); err != nil {
+		t.Fatalf("online --add-allow-target restart failed: %v\n%s", err, string(out))
+	}
+	select {
+	case err := <-tunnelCheckCh:
+		if err != nil {
+			t.Fatalf("post-add-target tunnel check failed: %v", err)
+		}
+	case <-time.After(8 * time.Second):
+		t.Fatal("timed out waiting for add-target restarted daemon")
+	}
+	st6, _ := LoadState(stateFile)
+	if len(st6.AllowTargets) != 2 || st6.AllowTargets[0] != targetSpec || st6.AllowTargets[1] != "127.0.0.1:2299" {
+		t.Fatalf("expected --add-allow-target to preserve existing targets and append new one, got %+v", st6.AllowTargets)
+	}
+	mu.Lock()
+	helloMetrics := lastHelloMetric
+	mu.Unlock()
+	if helloMetrics == nil || helloMetrics["relay_no_default_loopback"] != true {
+		t.Fatalf("expected hello metrics to report relay_no_default_loopback=true, got %+v", helloMetrics)
+	}
+
+	// 7. Explicit reset round-trip: `--no-default-loopback=false --clear-allow-cidrs --clear-allow-targets --default-log-file`
+	// resets all policy to defaults, re-enables 127.0.0.1:22, denies echoPort, and switches logs back to DefaultLogPath!
+	mu.Lock()
+	expectResetMode = true
+	mu.Unlock()
+	cmd7 := exec.Command(binPath, "restart",
+		"--center", srv.URL,
+		"--state", stateFile,
+		"--no-default-loopback=false",
+		"--clear-allow-cidrs",
+		"--clear-allow-targets",
+		"--default-log-file",
+	)
+	if out, err := cmd7.CombinedOutput(); err != nil {
+		t.Fatalf("online reset restart failed: %v\n%s", err, string(out))
+	}
+	select {
+	case err := <-tunnelCheckCh:
+		if err != nil {
+			t.Fatalf("post-reset tunnel check failed: %v", err)
+		}
+	case <-time.After(8 * time.Second):
+		t.Fatal("timed out waiting for reset daemon")
+	}
+	st7, _ := LoadState(stateFile)
+	expectedDefaultLog, _ := filepath.Abs(DefaultLogPath(stateFile))
+	if st7.NoDefaultLoopback || len(st7.AllowTargets) != 0 || len(st7.AllowCIDRs) != 0 || st7.LogFile != expectedDefaultLog {
+		t.Fatalf("explicit reset did not clear persisted policy/logFile: got %+v (want log=%s)", st7, expectedDefaultLog)
+	}
+	resetLogsOut, err := exec.Command(binPath, "logs", "--state", stateFile, "-n", "20").CombinedOutput()
+	if err != nil || !strings.Contains(string(resetLogsOut), "connected as relay-reissue-1") {
+		t.Fatalf("expected logs after --default-log-file reset to read %s, err=%v out=%s", expectedDefaultLog, err, string(resetLogsOut))
 	}
 }

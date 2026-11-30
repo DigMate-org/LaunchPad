@@ -127,8 +127,9 @@ function renderPairingTokenBox(target, issued, relayBinariesCatalog = null) {
     const relaySection = sshRelayDownloadSection({
       catalog: relayBinariesCatalog,
       pairingToken: issued.pairing_token,
-      relayCommands: issued.relay_commands || null,
       hasNode: true,
+      nodeId: issued.node?.id || null,
+      background: true,
     });
     actions.append(button('收起令牌提示', () => {
       target.replaceChildren();

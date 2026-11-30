@@ -6,11 +6,18 @@ import { fail, fields, randomId, type Json } from '../core/security.js';
 import { requireProjectConfigWrite } from './service.js';
 import type { Row, Store } from '../storage/database.js';
 import { probeSshConnection, testSshTarget } from './ssh-target-test.js';
-import { checkRelayNodeAvailability, getStoreClusterHub, sshAccess, sshPublicKey } from './ssh-access.js';
+import {
+  checkRelayNodeAvailability,
+  formatAuthorizedKeyLine,
+  generateSshEd25519KeyPair,
+  getStoreClusterHub,
+  sshAccess,
+  sshPublicKey,
+} from './ssh-access.js';
 
-const columns = 'id,owner_project,alias,host,port,username,host_key_sha256,auth,route,jump_id,relay_node,allowed_roles,allow_untrusted_pr,jump_host,jump_port,jump_username,jump_host_key_sha256,verified,verified_at';
+const columns = 'id,owner_project,alias,host,port,username,host_key_sha256,auth,route,jump_id,relay_node,allowed_roles,allow_untrusted_pr,public_key,jump_host,jump_port,jump_username,jump_host_key_sha256,verified,verified_at';
 const probeParameters = ['target_id', 'address', 'private_key', 'jump_address', 'jump_private_key', 'reuse_target_key_for_jump', 'relay_node'];
-const saveParameters = ['alias', 'address', 'private_key', 'jump_address', 'jump_private_key', 'reuse_target_key_for_jump', 'allow_untrusted_pr', 'probe_token', 'relay_node'];
+const saveParameters = ['alias', 'address', 'private_key', 'jump_address', 'jump_private_key', 'reuse_target_key_for_jump', 'allow_untrusted_pr', 'probe_token', 'relay_node', 'regenerate_key'];
 
 const aliasPattern = /^[a-z0-9][a-z0-9.-]*$/;
 const hostnamePattern = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)*[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i;
@@ -253,6 +260,12 @@ function projectTargetRow(store: Store, row: Row, isSuper: boolean): Record<stri
       relayNodeStatus = 'missing';
     }
   }
+  const authorizedKey = row.auth === 'key' && typeof row.public_key === 'string' && row.public_key
+    ? formatAuthorizedKeyLine(String(row.public_key), 'launchpad-' + String(row.alias))
+    : null;
+  const hostKeySha256 = typeof row.host_key_sha256 === 'string' && row.host_key_sha256.trim()
+    ? String(row.host_key_sha256)
+    : null;
   return {
     id: row.id,
     owner_project: row.owner_project ?? null,
@@ -261,7 +274,8 @@ function projectTargetRow(store: Store, row: Row, isSuper: boolean): Record<stri
     host: row.host,
     port: row.port,
     username: row.username,
-    host_key_sha256: row.host_key_sha256,
+    host_key_sha256: hostKeySha256,
+    authorized_key: authorizedKey,
     jump_address: hasJump ? formatSshAddress(String(row.jump_username), String(row.jump_host), Number(row.jump_port)) : null,
     jump_host: row.jump_host ?? null,
     jump_port: row.jump_port ?? null,
@@ -308,11 +322,15 @@ function rejectPasswordInput(input: Json) {
   }
 }
 
-function resolveKeys(store: Store, input: Json, previous: Row | null, hasJump: boolean) {
+function resolveKeys(store: Store, input: Json, previous: Row | null, hasJump: boolean, allowAutoGenerate = false) {
   if ('reuse_target_key_for_jump' in input && typeof input.reuse_target_key_for_jump !== 'boolean') {
     return fail(400, 'invalid_ssh_target', 'reuse_target_key_for_jump');
   }
-  const reuseTargetForJump = input.reuse_target_key_for_jump === true;
+  if ('regenerate_key' in input && typeof input.regenerate_key !== 'boolean') {
+    return fail(400, 'invalid_ssh_target', 'regenerate_key');
+  }
+  const regenerateKey = input.regenerate_key === true;
+  const reuseTargetForJump = input.reuse_target_key_for_jump === true || regenerateKey;
   const prevCred = previous && previous.auth === 'key' ? openSealedSafely(store, previous) : null;
   const prevHadSeparateJumpKey = Boolean(typeof prevCred?.jump_private_key === 'string' && prevCred.jump_private_key.length > 0);
 
@@ -320,24 +338,37 @@ function resolveKeys(store: Store, input: Json, previous: Row | null, hasJump: b
   if ('private_key' in input && input.private_key !== undefined && input.private_key !== '' && typeof input.private_key !== 'string') {
     return fail(400, 'invalid_ssh_credential');
   }
-  let targetKey: { privateKey: string; publicKey: string };
-  if (hasNewTargetKey) {
-    targetKey = validatePrivateKey(input.private_key);
-  } else if (previous && previous.auth === 'key' && typeof prevCred?.private_key === 'string' && prevCred.private_key.length > 0) {
-    targetKey = validatePrivateKey(prevCred.private_key);
-  } else {
-    return fail(400, 'ssh_credential_required');
-  }
-
   const hasNewJumpKey = typeof input.jump_private_key === 'string' && input.jump_private_key.length > 0;
   if ('jump_private_key' in input && input.jump_private_key !== undefined && input.jump_private_key !== null && input.jump_private_key !== '' && typeof input.jump_private_key !== 'string') {
     return fail(400, 'invalid_ssh_credential', 'jump_private_key');
   }
+  if (regenerateKey && (hasNewTargetKey || hasNewJumpKey)) {
+    return fail(400, 'invalid_ssh_credential');
+  }
+
+  let targetKey: { privateKey: string; publicKey: string };
+  let generatedKey = false;
+  if (hasNewTargetKey) {
+    targetKey = validatePrivateKey(input.private_key);
+  } else if (regenerateKey) {
+    targetKey = generateSshEd25519KeyPair();
+    generatedKey = true;
+  } else if (previous && previous.auth === 'key' && typeof prevCred?.private_key === 'string' && prevCred.private_key.length > 0) {
+    targetKey = validatePrivateKey(prevCred.private_key);
+  } else if (allowAutoGenerate) {
+    targetKey = generateSshEd25519KeyPair();
+    generatedKey = true;
+  } else {
+    return fail(400, 'ssh_credential_required');
+  }
+
+  const targetKeyReplaced = hasNewTargetKey || generatedKey;
   if (!hasJump) {
     if (hasNewJumpKey) return fail(400, 'invalid_ssh_target', 'jump_private_key');
     return {
       targetKey,
-      newTargetKey: hasNewTargetKey,
+      newTargetKey: targetKeyReplaced,
+      generatedKey,
       jumpKey: null as { privateKey: string; publicKey: string } | null,
       separateJumpKey: null as string | null,
       jumpKeyChanged: prevHadSeparateJumpKey,
@@ -351,7 +382,8 @@ function resolveKeys(store: Store, input: Json, previous: Row | null, hasJump: b
     const validated = validatePrivateKey(input.jump_private_key, 'jump_private_key');
     return {
       targetKey,
-      newTargetKey: hasNewTargetKey,
+      newTargetKey: targetKeyReplaced,
+      generatedKey,
       jumpKey: validated,
       separateJumpKey: validated.privateKey,
       jumpKeyChanged: true,
@@ -361,7 +393,8 @@ function resolveKeys(store: Store, input: Json, previous: Row | null, hasJump: b
   if (reuseTargetForJump) {
     return {
       targetKey,
-      newTargetKey: hasNewTargetKey,
+      newTargetKey: targetKeyReplaced,
+      generatedKey,
       jumpKey: targetKey,
       separateJumpKey: null,
       jumpKeyChanged: prevHadSeparateJumpKey,
@@ -372,7 +405,8 @@ function resolveKeys(store: Store, input: Json, previous: Row | null, hasJump: b
     const validated = validatePrivateKey(prevCred!.jump_private_key, 'jump_private_key');
     return {
       targetKey,
-      newTargetKey: hasNewTargetKey,
+      newTargetKey: targetKeyReplaced,
+      generatedKey,
       jumpKey: validated,
       separateJumpKey: validated.privateKey,
       jumpKeyChanged: false,
@@ -381,7 +415,8 @@ function resolveKeys(store: Store, input: Json, previous: Row | null, hasJump: b
   }
   return {
     targetKey,
-    newTargetKey: hasNewTargetKey,
+    newTargetKey: targetKeyReplaced,
+    generatedKey,
     jumpKey: targetKey,
     separateJumpKey: null,
     jumpKeyChanged: false,
@@ -420,7 +455,7 @@ export function sshTargetsApi(store: Store, user: Actor, method: string, url: UR
         return fail(400, 'invalid_ssh_target', 'target_id');
       }
       targetId = input.target_id;
-      previous = store.get(`SELECT ${columns},public_key,sealed FROM ssh_targets WHERE id=? AND owner_project IS ?`, targetId, project) ?? null;
+      previous = store.get(`SELECT ${columns},sealed FROM ssh_targets WHERE id=? AND owner_project IS ?`, targetId, project) ?? null;
       if (!previous) return fail(404, 'ssh_target_not_found');
     }
     const targetAddr = parseSshAddress(input.address, 'address');
@@ -511,8 +546,82 @@ export function sshTargetsApi(store: Store, user: Actor, method: string, url: UR
   }
 
   if (action === 'test' && id && method === 'POST') {
-    fields(input, []);
-    return testSshTarget(store, user.id, id, project);
+    fields(input, ['probe_token']);
+    const hasConfirmToken = input.probe_token !== undefined && input.probe_token !== null && input.probe_token !== '';
+    if (hasConfirmToken) {
+      return store.transaction(() => {
+        const row = store.get(`SELECT ${columns},sealed FROM ssh_targets WHERE id=? AND owner_project IS ?`, id, project);
+        if (!row) return fail(404, 'ssh_target_not_found');
+        if (row.auth !== 'key' || typeof row.public_key !== 'string' || !row.public_key) {
+          return fail(400, 'ssh_password_not_supported');
+        }
+        const cred = openSealedSafely(store, row);
+        const jumpPub = row.jump_host
+          ? (typeof cred?.jump_private_key === 'string' && cred.jump_private_key
+            ? sshPublicKey(cred.jump_private_key) ?? String(row.public_key)
+            : String(row.public_key))
+          : null;
+        const binding: ProbeBinding = {
+          actorId: user.id,
+          scope: project ?? '',
+          targetId: id,
+          host: String(row.host),
+          port: Number(row.port),
+          username: String(row.username),
+          publicKeyHash: digest(String(row.public_key)),
+          jumpHost: row.jump_host ? String(row.jump_host) : null,
+          jumpPort: row.jump_host ? Number(row.jump_port) : null,
+          jumpUsername: row.jump_host ? String(row.jump_username) : null,
+          jumpPublicKeyHash: jumpPub ? digest(jumpPub) : null,
+          relayNode: typeof row.relay_node === 'string' && row.relay_node.trim() ? row.relay_node.trim() : null,
+        };
+        const consumed = sshProbeTokens.verify(input.probe_token, binding, true);
+        if (!consumed.ok) return fail(400, consumed.error);
+        const verifiedAt = new Date().toISOString();
+        store.run(
+          'UPDATE ssh_targets SET host_key_sha256=?,jump_host_key_sha256=?,verified=1,verified_at=? WHERE id=?',
+          consumed.ticket.hostKeySha256,
+          consumed.ticket.jumpHostKeySha256,
+          verifiedAt,
+          id,
+        );
+        store.audit(user.id, 'ssh_target.test.verified', id, project);
+        return {
+          ok: true,
+          verified: true,
+          verified_at: verifiedAt,
+          host_key_sha256: consumed.ticket.hostKeySha256,
+          host_key_algorithm: consumed.ticket.hostKeyAlgorithm,
+          ...(consumed.ticket.jumpHostKeySha256 ? {
+            jump_host_key_sha256: consumed.ticket.jumpHostKeySha256,
+            jump_host_key_algorithm: consumed.ticket.jumpHostKeyAlgorithm,
+          } : {}),
+        };
+      });
+    }
+    return testSshTarget(store, user.id, id, project, {
+      issueProbeToken: info => ({
+        token: sshProbeTokens.issue({
+          actorId: user.id,
+          scope: project ?? '',
+          targetId: info.targetId,
+          host: info.host,
+          port: info.port,
+          username: info.username,
+          publicKeyHash: digest(info.publicKey),
+          jumpHost: info.jumpHost,
+          jumpPort: info.jumpPort,
+          jumpUsername: info.jumpUsername,
+          jumpPublicKeyHash: info.jumpPublicKey ? digest(info.jumpPublicKey) : null,
+          relayNode: info.relayNode,
+          hostKeySha256: info.hostKeySha256,
+          hostKeyAlgorithm: info.hostKeyAlgorithm,
+          jumpHostKeySha256: info.jumpHostKeySha256,
+          jumpHostKeyAlgorithm: info.jumpHostKeyAlgorithm,
+        }),
+        expiresInSeconds: Math.round(sshProbeTokens.ttlMs / 1000),
+      }),
+    });
   }
 
   if (action === 'binding' && id && project && (method === 'PUT' || method === 'DELETE')) {
@@ -537,7 +646,7 @@ export function sshTargetsApi(store: Store, user: Actor, method: string, url: UR
   }
 
   if (action || (id ? !['PUT', 'DELETE'].includes(method) : method !== 'POST')) return fail(405, 'method_not_allowed');
-  const previous = id ? store.get(`SELECT ${columns},public_key,sealed FROM ssh_targets WHERE id=? AND owner_project IS ?`, id, project) ?? null : null;
+  const previous = id ? store.get(`SELECT ${columns},sealed FROM ssh_targets WHERE id=? AND owner_project IS ?`, id, project) ?? null : null;
   if (id && !previous) return fail(404, 'ssh_target_not_found');
 
   if (id && method === 'DELETE') {
@@ -578,17 +687,18 @@ export function sshTargetsApi(store: Store, user: Actor, method: string, url: UR
     ? validateRelayNode(store, input.relay_node)
     : (previous?.relay_node ? validateRelayNode(store, previous.relay_node) : null);
 
-  const resolved = resolveKeys(store, input, previous, Boolean(jumpAddr));
-  const connectionChanged = !previous
+  const resolved = resolveKeys(store, input, previous, Boolean(jumpAddr), true);
+  const endpointChanged = !previous
     || previous.auth !== 'key'
-    || previous.verified !== 1
     || previous.host !== targetAddr.host
     || previous.port !== targetAddr.port
     || previous.username !== targetAddr.username
     || (previous.jump_host ?? null) !== (jumpAddr?.host ?? null)
     || (previous.jump_port ?? null) !== (jumpAddr?.port ?? null)
     || (previous.jump_username ?? null) !== (jumpAddr?.username ?? null)
-    || (previous.relay_node ?? null) !== relay
+    || (previous.relay_node ?? null) !== relay;
+  const connectionChanged = endpointChanged
+    || previous.verified !== 1
     || resolved.newTargetKey
     || resolved.jumpKeyChanged
     || Boolean(jumpAddr && !previous.jump_host_key_sha256);
@@ -609,8 +719,6 @@ export function sshTargetsApi(store: Store, user: Actor, method: string, url: UR
   };
 
   const hasProbeToken = input.probe_token !== undefined && input.probe_token !== null && input.probe_token !== '';
-  if (connectionChanged && !hasProbeToken) return fail(400, 'ssh_probe_required');
-
   let previewTicket: ProbeTicket | null = null;
   if (hasProbeToken) {
     const check = sshProbeTokens.verify(input.probe_token, probeBinding, false);
@@ -618,11 +726,27 @@ export function sshTargetsApi(store: Store, user: Actor, method: string, url: UR
     previewTicket = check.ticket;
   }
 
-  const hostKeySha256 = previewTicket ? previewTicket.hostKeySha256 : String(previous!.host_key_sha256);
-  const jumpHostKeySha256 = previewTicket
-    ? previewTicket.jumpHostKeySha256
-    : (jumpAddr ? String(previous!.jump_host_key_sha256) : null);
-  const verifiedAt = previewTicket ? new Date().toISOString() : String(previous!.verified_at ?? new Date().toISOString());
+  let nextVerified: 0 | 1;
+  let nextVerifiedAt: string | null;
+  let hostKeySha256: string;
+  let jumpHostKeySha256: string | null;
+  if (previewTicket) {
+    nextVerified = 1;
+    nextVerifiedAt = new Date().toISOString();
+    hostKeySha256 = previewTicket.hostKeySha256;
+    jumpHostKeySha256 = previewTicket.jumpHostKeySha256;
+  } else if (!connectionChanged && previous) {
+    nextVerified = 1;
+    nextVerifiedAt = previous.verified_at ? String(previous.verified_at) : new Date().toISOString();
+    hostKeySha256 = String(previous.host_key_sha256 ?? '');
+    jumpHostKeySha256 = jumpAddr ? (previous.jump_host_key_sha256 ? String(previous.jump_host_key_sha256) : null) : null;
+  } else {
+    // Save decoupled from testing: store immediately as unverified (verified=0) until live test + fingerprint confirmation.
+    nextVerified = 0;
+    nextVerifiedAt = null;
+    hostKeySha256 = endpointChanged ? '' : String(previous?.host_key_sha256 ?? '');
+    jumpHostKeySha256 = !jumpAddr ? null : (endpointChanged ? null : (previous?.jump_host_key_sha256 ? String(previous.jump_host_key_sha256) : null));
+  }
 
   const needsReseal = !previous
     || previous.auth !== 'key'
@@ -636,6 +760,7 @@ export function sshTargetsApi(store: Store, user: Actor, method: string, url: UR
     }, 'ssh-target:' + targetId)
     : null;
 
+  const authorizedKey = formatAuthorizedKeyLine(resolved.targetKey.publicKey, 'launchpad-' + alias);
   const saved = store.transaction(() => {
     if (rawTargets(store, project).some(target => target.id !== targetId && target.alias === alias)) fail(409, 'ssh_alias_in_use');
     if (!project && id && store.get(`SELECT 1 FROM ssh_target_projects b JOIN ssh_targets t ON t.owner_project=b.repository_id
@@ -651,7 +776,7 @@ export function sshTargetsApi(store: Store, user: Actor, method: string, url: UR
       alias, targetAddr.host, targetAddr.port, targetAddr.username, hostKeySha256,
       'key', 'tunnel', null, relay, '[]', allowUntrusted ? 1 : 0, resolved.targetKey.publicKey,
       jumpAddr?.host ?? null, jumpAddr?.port ?? null, jumpAddr?.username ?? null, jumpHostKeySha256,
-      1, verifiedAt,
+      nextVerified, nextVerifiedAt,
     ];
     if (id) {
       store.run(`UPDATE ssh_targets SET alias=?,host=?,port=?,username=?,host_key_sha256=?,auth=?,route=?,jump_id=?,relay_node=?,
@@ -662,13 +787,18 @@ export function sshTargetsApi(store: Store, user: Actor, method: string, url: UR
         allow_untrusted_pr,public_key,jump_host,jump_port,jump_username,jump_host_key_sha256,verified,verified_at,
         sealed,id,owner_project) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, ...values, sealed, targetId, project);
     }
-    store.audit(user.id, id ? 'ssh_target.updated' : 'ssh_target.created', targetId, project);
+    const auditAction = id ? (input.regenerate_key === true ? 'ssh_target.key_rotated' : 'ssh_target.updated') : 'ssh_target.created';
+    store.audit(user.id, auditAction, targetId, project);
     return {
       id: targetId,
-      verified: true,
-      verified_at: verifiedAt,
-      host_key_sha256: hostKeySha256,
+      alias,
+      address: formatSshAddress(targetAddr.username, targetAddr.host, targetAddr.port),
+      authorized_key: authorizedKey,
+      verified: nextVerified === 1,
+      verified_at: nextVerifiedAt,
+      host_key_sha256: hostKeySha256 || null,
       jump_host_key_sha256: jumpHostKeySha256,
+      relay_node: relay,
     };
   });
   if (id) sshAccess.reconcile();

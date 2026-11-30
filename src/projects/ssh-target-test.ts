@@ -234,11 +234,42 @@ export async function probeSshConnection(options: SshProbeOptions): Promise<SshP
   });
 }
 
+export interface TestSshTargetOptions {
+  /**
+   * Called when testing an unpinned saved target succeeds and requires admin TOFU fingerprint confirmation
+   * before persisting `host_key_sha256` and enabling `verified = 1`.
+   */
+  issueProbeToken?: (info: {
+    targetId: string;
+    host: string;
+    port: number;
+    username: string;
+    publicKey: string;
+    jumpHost: string | null;
+    jumpPort: number | null;
+    jumpUsername: string | null;
+    jumpPublicKey: string | null;
+    relayNode: string | null;
+    hostKeySha256: string;
+    hostKeyAlgorithm: string;
+    jumpHostKeySha256: string | null;
+    jumpHostKeyAlgorithm: string | null;
+  }) => { token: string; expiresInSeconds: number };
+}
+
 /**
- * Re-tests an already saved SSH target strictly against its pinned fingerprint(s) to detect MITM or broken keys.
- * Refuses legacy password records; marks verified = 1 on success when the record is unchanged.
+ * Tests an already saved SSH target from the control plane.
+ * - If host key fingerprint(s) are already pinned, strictly verifies them (detecting MITM) and marks `verified = 1`.
+ * - If host key fingerprint(s) are not yet pinned (saved before first test), authenticates with the sealed key,
+ *   captures fingerprint(s) and returns `needs_fingerprint_confirmation: true` with a single-use `probe_token`.
  */
-export async function testSshTarget(store: Store, actorId: string, id: string, project: string | null) {
+export async function testSshTarget(
+  store: Store,
+  actorId: string,
+  id: string,
+  project: string | null,
+  options: TestSshTargetOptions = {},
+) {
   const lookup = () => store.get(`SELECT alias,host,port,host_key_sha256,username,auth,relay_node,public_key,sealed,
       jump_host,jump_port,jump_username,jump_host_key_sha256,verified
     FROM ssh_targets
@@ -250,7 +281,7 @@ export async function testSshTarget(store: Store, actorId: string, id: string, p
     store.audit(actorId, 'ssh_target.test.ssh_password_not_supported', id, project);
     return { ok: false, error: 'ssh_password_not_supported' as const };
   }
-  if (target.jump_host && (!target.jump_port || !target.jump_username || !target.jump_host_key_sha256)) {
+  if (target.jump_host && (!target.jump_port || !target.jump_username)) {
     store.audit(actorId, 'ssh_target.test.ssh_credential_invalid', id, project);
     return { ok: false, error: 'ssh_credential_invalid' as const };
   }
@@ -288,18 +319,24 @@ export async function testSshTarget(store: Store, actorId: string, id: string, p
     };
   }
 
+  const pinnedTargetFp = typeof target.host_key_sha256 === 'string' && target.host_key_sha256.trim() ? target.host_key_sha256.trim() : null;
+  const pinnedJumpFp = target.jump_host
+    ? (typeof target.jump_host_key_sha256 === 'string' && target.jump_host_key_sha256.trim() ? target.jump_host_key_sha256.trim() : null)
+    : null;
+  const needsFingerprintPin = !pinnedTargetFp || (Boolean(target.jump_host) && !pinnedJumpFp);
+
   const result = await probeSshConnection({
     host: String(target.host),
     port: Number(target.port),
     username: String(target.username),
     privateKey,
-    expectedHostKeySha256: String(target.host_key_sha256),
+    expectedHostKeySha256: pinnedTargetFp,
     jump: target.jump_host ? {
       host: String(target.jump_host),
       port: Number(target.jump_port),
       username: String(target.jump_username),
       privateKey: jumpPrivateKey ?? privateKey,
-      expectedHostKeySha256: String(target.jump_host_key_sha256),
+      expectedHostKeySha256: pinnedJumpFp,
     } : null,
     relay: relayOption,
     checkAuth: current,
@@ -308,6 +345,64 @@ export async function testSshTarget(store: Store, actorId: string, id: string, p
   if (!result.ok) {
     store.audit(actorId, 'ssh_target.test.' + result.error, id, project);
     return result;
+  }
+
+  if (needsFingerprintPin) {
+    const changedErr = current();
+    if (changedErr) {
+      store.audit(actorId, 'ssh_target.test.' + changedErr, id, project);
+      return { ok: false, error: changedErr };
+    }
+    if (!options.issueProbeToken) {
+      store.audit(actorId, 'ssh_target.test.ssh_credential_invalid', id, project);
+      return { ok: false, error: 'ssh_credential_invalid' as const };
+    }
+    const targetPublicKey = typeof target.public_key === 'string' ? target.public_key : '';
+    const jumpPublicKey = target.jump_host
+      ? (jumpPrivateKey ? (parsedPrivateKey(jumpPrivateKey)?.getPublicSSH().toString('base64') ?? targetPublicKey) : targetPublicKey)
+      : null;
+    const issued = options.issueProbeToken({
+      targetId: id,
+      host: String(target.host),
+      port: Number(target.port),
+      username: String(target.username),
+      publicKey: targetPublicKey,
+      jumpHost: target.jump_host ? String(target.jump_host) : null,
+      jumpPort: target.jump_host ? Number(target.jump_port) : null,
+      jumpUsername: target.jump_host ? String(target.jump_username) : null,
+      jumpPublicKey,
+      relayNode: relayNodeId,
+      hostKeySha256: result.host_key_sha256,
+      hostKeyAlgorithm: result.host_key_algorithm,
+      jumpHostKeySha256: result.jump_host_key_sha256 ?? null,
+      jumpHostKeyAlgorithm: result.jump_host_key_algorithm ?? null,
+    });
+    store.audit(actorId, 'ssh_target.test.probed', id, project);
+    const fmtAddr = (u: string, h: string, p: number) => `${u}@${h.includes(':') ? `[${h}]` : h}:${p}`;
+    return {
+      ok: true,
+      verified: false,
+      needs_fingerprint_confirmation: true,
+      probe_token: issued.token,
+      expires_in_seconds: issued.expiresInSeconds,
+      relay_node: relayNodeId,
+      target: {
+        address: fmtAddr(String(target.username), String(target.host), Number(target.port)),
+        host: String(target.host),
+        port: Number(target.port),
+        username: String(target.username),
+        host_key_sha256: result.host_key_sha256,
+        host_key_algorithm: result.host_key_algorithm,
+      },
+      jump: target.jump_host ? {
+        address: fmtAddr(String(target.jump_username), String(target.jump_host), Number(target.jump_port)),
+        host: String(target.jump_host),
+        port: Number(target.jump_port),
+        username: String(target.jump_username),
+        host_key_sha256: result.jump_host_key_sha256!,
+        host_key_algorithm: result.jump_host_key_algorithm!,
+      } : null,
+    };
   }
 
   const verifiedAt = new Date().toISOString();

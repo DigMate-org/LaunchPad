@@ -18,14 +18,20 @@ import (
 	"time"
 )
 
-// RelayState stores the persistent Ed25519 node identity so restarts do not need a one-time pairing token.
+// RelayState stores the persistent Ed25519 node identity and runtime relay options so restarts
+// do not need a one-time pairing token or repeated CLI allowlist/log flags.
 // Raw pairing tokens and short-lived session tokens are never written to disk.
 type RelayState struct {
-	CenterURL          string `json:"center_url"`
-	NodeID             string `json:"node_id"`
-	PublicKeyPEM       string `json:"public_key_pem"`
-	PrivateKeyPEM      string `json:"private_key_pem"`
-	PairingTokenSHA256 string `json:"pairing_token_sha256,omitempty"`
+	CenterURL          string   `json:"center_url"`
+	NodeID             string   `json:"node_id"`
+	PublicKeyPEM       string   `json:"public_key_pem"`
+	PrivateKeyPEM      string   `json:"private_key_pem"`
+	PairingTokenSHA256 string   `json:"pairing_token_sha256,omitempty"`
+	AllowTargets       []string `json:"allow_targets,omitempty"`
+	AllowCIDRs         []string `json:"allow_cidrs,omitempty"`
+	NoDefaultLoopback  bool     `json:"no_default_loopback,omitempty"`
+	MaxTunnels         int      `json:"max_tunnels,omitempty"`
+	LogFile            string   `json:"log_file,omitempty"`
 }
 
 // NodeAuthAssertion matches runner/node-protocol.mjs `bot.node-auth/1`.
@@ -36,12 +42,58 @@ type NodeAuthAssertion struct {
 	Signature   string `json:"signature"`
 }
 
+// ExpandHomePath expands a leading "~", "~/" or "~\" using os.UserHomeDir().
+func ExpandHomePath(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", nil
+	}
+	if trimmed == "~" || strings.HasPrefix(trimmed, "~/") || strings.HasPrefix(trimmed, `~\`) {
+		home, err := os.UserHomeDir()
+		if err != nil || strings.TrimSpace(home) == "" {
+			return "", fmt.Errorf("cannot determine home directory for path %q: %w", raw, err)
+		}
+		if trimmed == "~" {
+			return home, nil
+		}
+		rest := strings.ReplaceAll(trimmed[2:], `\`, "/")
+		return filepath.Join(home, filepath.FromSlash(rest)), nil
+	}
+	return filepath.Clean(trimmed), nil
+}
+
 func DefaultStatePath() (string, error) {
 	home, err := os.UserHomeDir()
 	if err != nil || strings.TrimSpace(home) == "" {
 		return "", fmt.Errorf("cannot determine home directory for default state path: %w", err)
 	}
 	return filepath.Join(home, ".bot-ssh-relay", "state.json"), nil
+}
+
+func DefaultPidPath(statePath string) string {
+	dir := filepath.Dir(statePath)
+	base := filepath.Base(statePath)
+	if base == "state.json" {
+		return filepath.Join(dir, "relay.pid")
+	}
+	stem := strings.TrimSuffix(base, filepath.Ext(base))
+	if stem == "" {
+		stem = "relay"
+	}
+	return filepath.Join(dir, stem+".pid")
+}
+
+func DefaultLogPath(statePath string) string {
+	dir := filepath.Dir(statePath)
+	base := filepath.Base(statePath)
+	if base == "state.json" {
+		return filepath.Join(dir, "relay.log")
+	}
+	stem := strings.TrimSuffix(base, filepath.Ext(base))
+	if stem == "" {
+		stem = "relay"
+	}
+	return filepath.Join(dir, stem+".log")
 }
 
 func HashToken(token string) string {

@@ -4,29 +4,29 @@
 const sshErrorHints = {
   ssh_alias_in_use: '别名已被占用（ssh_alias_in_use），请更换其他别名。',
   ssh_target_in_use: '该主机正被其他主机依赖（ssh_target_in_use），请先修改或删除依赖它的主机。',
-  ssh_key_reused: '每台主机须使用专用私钥，该私钥已登记到其他主机（ssh_key_reused）。',
-  ssh_credential_required: '请填写 SSH 私钥（ssh_credential_required）。',
-  invalid_ssh_credential: '私钥格式无效：须为未加密的 OpenSSH / PEM 私钥（ed25519 / RSA / ECDSA）（invalid_ssh_credential）。',
+  ssh_key_reused: '每台主机须使用专用密钥，该密钥已登记到其他主机（ssh_key_reused）。',
+  ssh_credential_required: '缺少 SSH 密钥凭据（ssh_credential_required）。',
+  invalid_ssh_credential: '密钥配置无效（invalid_ssh_credential）。',
   invalid_ssh_target: '配置格式无效：地址请使用 username@host:port（省略 :port 默认 22，IPv6 请用 [::1] 包裹）（invalid_ssh_target）。',
   ssh_password_not_supported: '为确保安全，仅支持 SSH 密钥认证，不支持密码登录（ssh_password_not_supported）。',
-  ssh_probe_required: '保存前必须先通过连接测试并确认主机公钥指纹（ssh_probe_required）。',
-  ssh_probe_invalid: '连接测试确认票据已过期或已使用，请重新测试连接并确认指纹（ssh_probe_invalid）。',
-  ssh_probe_mismatch: '当前配置与最近一次连接测试不一致，请重新测试连接并确认指纹（ssh_probe_mismatch）。',
-  ssh_target_unverified: '该主机尚未通过密钥连接测试（或为已停用的旧密码记录），请先前往全局设置完成测试确认（ssh_target_unverified）。',
+  ssh_probe_required: '请先通过连接测试并确认主机公钥指纹（ssh_probe_required）。',
+  ssh_probe_invalid: '连接测试确认票据已过期或已使用，请重新点击「测试连接」并确认指纹（ssh_probe_invalid）。',
+  ssh_probe_mismatch: '主机配置在测试后发生了变更，请重新点击「测试连接」并确认指纹（ssh_probe_mismatch）。',
+  ssh_target_unverified: '该主机尚未通过连接测试与指纹确认，请先在全局设置点击「测试连接」完成启用（ssh_target_unverified）。',
   ssh_target_not_found: '目标 SSH 主机不存在或已删除（ssh_target_not_found）。',
   ssh_host_key_mismatch: '目标主机公钥指纹与已固化指纹不一致，疑似主机密钥变更或中间人攻击（ssh_host_key_mismatch）。',
   ssh_jump_host_key_mismatch: '跳板主机公钥指纹与已固化指纹不一致，疑似跳板机密钥变更或中间人攻击（ssh_jump_host_key_mismatch）。',
-  ssh_auth_failed: '目标主机公钥认证失败，请核对目标用户名与私钥（ssh_auth_failed）。',
-  ssh_jump_auth_failed: '跳板主机公钥认证失败，请核对跳板机用户名与私钥（ssh_jump_auth_failed）。',
-  ssh_connect_failed: '无法连接到目标主机，请检查目标地址、端口与控制面网络可达性（ssh_connect_failed）。',
+  ssh_auth_failed: '目标主机公钥认证失败：请确认已将系统生成的公钥写入目标用户的 ~/.ssh/authorized_keys（目录权限 700、文件权限 600；Windows 管理员账号须写入 %ProgramData%\\ssh\\administrators_authorized_keys）并核对 SSH 用户名（ssh_auth_failed）。',
+  ssh_jump_auth_failed: '跳板主机公钥认证失败：请确认已将系统生成的同一公钥添加到跳板机的 ~/.ssh/authorized_keys 并核对跳板用户名（ssh_jump_auth_failed）。',
+  ssh_connect_failed: '无法连接到目标主机，请检查目标地址、端口与网络可达性（ssh_connect_failed）。',
   ssh_connect_timeout: '连接目标主机超时（ssh_connect_timeout）。',
-  ssh_jump_connect_failed: '无法连接到跳板主机，请检查跳板地址、端口与控制面网络可达性（ssh_jump_connect_failed）。',
+  ssh_jump_connect_failed: '无法连接到跳板主机，请检查跳板地址、端口与网络可达性（ssh_jump_connect_failed）。',
   ssh_jump_connect_timeout: '连接跳板主机超时（ssh_jump_connect_timeout）。',
   ssh_jump_forward_failed: '跳板机转发至目标主机失败，请确认跳板机允许 TCP 转发且目标可达（ssh_jump_forward_failed）。',
-  ssh_relay_offline: '所选反向中转节点当前不在线，请先在目标主机运行 bot-ssh-relay 并确认上线（ssh_relay_offline）。',
+  ssh_relay_offline: '所选反向中转节点当前不在线，请先在目标主机执行完整运行命令启动 bot-ssh-relay 并确认上线（ssh_relay_offline）。',
   ssh_relay_not_found: '所选反向中转节点不存在或已被删除（ssh_relay_not_found）。',
   ssh_relay_revoked: '所选反向中转节点已被撤销，请重新创建中转节点（ssh_relay_revoked）。',
-  ssh_relay_target_denied: '目标地址不在 bot-ssh-relay 允许转发的白名单内（默认仅允许 127.0.0.1:22 / [::1]:22 / localhost:22；访问其他地址或端口请启动时追加 --allow-target 或 --allow-cidr）（ssh_relay_target_denied）。',
+  ssh_relay_target_denied: '目标地址不在 bot-ssh-relay 允许转发的白名单内：请核对目标机器配置并重新生成运行命令启动中转（ssh_relay_target_denied）。',
   ssh_relay_connect_failed: '反向中转节点无法连接到目标主机端口，请确认目标 SSH 服务监听正常及内网可达（ssh_relay_connect_failed）。',
   ssh_relay_connect_timeout: '经反向中转连接目标主机超时（ssh_relay_connect_timeout）。',
   ssh_target_changed: '测试期间主机配置已变更，请刷新列表后重试（ssh_target_changed）。',
@@ -71,27 +71,244 @@ function sshRelayQuotePowerShell(val) {
   return "'" + String(val).replace(/'/g, "''") + "'";
 }
 
-function sshRelayBuildCommand(origin, platform, pairingToken, relayCommands = null, sha256 = null) {
-  if (relayCommands && typeof relayCommands[platform] === 'string' && relayCommands[platform]) {
-    return relayCommands[platform];
+function sshRelaySafeNodeSlug(nodeId) {
+  const raw = typeof nodeId === 'string' ? nodeId.trim() : '';
+  return raw && /^[a-z0-9][a-z0-9._-]{0,63}$/.test(raw) ? raw : null;
+}
+
+function sshRelayDefaultStatePath(platform, nodeId = null) {
+  const slug = sshRelaySafeNodeSlug(nodeId);
+  if (platform === 'windows-amd64') {
+    return slug ? `~\\.bot-ssh-relay\\nodes\\${slug}\\state.json` : '~\\.bot-ssh-relay\\state.json';
   }
+  return slug ? `~/.bot-ssh-relay/nodes/${slug}/state.json` : '~/.bot-ssh-relay/state.json';
+}
+
+function sshRelayDefaultWindowsDir(nodeId = null) {
+  const slug = sshRelaySafeNodeSlug(nodeId);
+  return slug ? `$HOME\\.bot-ssh-relay\\nodes\\${slug}` : '$HOME\\.bot-ssh-relay';
+}
+
+function sshRelayDefaultWindowsBinaryPath(nodeId = null) {
+  return `${sshRelayDefaultWindowsDir(nodeId)}\\bot-ssh-relay.exe`;
+}
+
+function sshRelayDefaultLogPath(platform, nodeId = null) {
+  const slug = sshRelaySafeNodeSlug(nodeId);
+  if (platform === 'windows-amd64') {
+    return slug ? `~\\.bot-ssh-relay\\nodes\\${slug}\\relay.log` : '~\\.bot-ssh-relay\\relay.log';
+  }
+  return slug ? `~/.bot-ssh-relay/nodes/${slug}/relay.log` : '~/.bot-ssh-relay/relay.log';
+}
+
+function sshRelayFormatHostPort(host, port) {
+  const raw = String(host || '').trim();
+  const bare = raw.startsWith('[') && raw.endsWith(']') ? raw.slice(1, -1) : raw;
+  const formattedHost = bare.includes(':') ? `[${bare}]` : bare;
+  return `${formattedHost}:${Number(port)}`;
+}
+
+function sshRelayIsLoopbackHost(host) {
+  const raw = String(host || '').trim().toLowerCase();
+  const bare = raw.startsWith('[') && raw.endsWith(']') ? raw.slice(1, -1) : raw;
+  return bare === '127.0.0.1' || bare === '::1' || bare === 'localhost';
+}
+
+function sshRelayIsDefaultLoopback(host, port) {
+  return Number(port) === 22 && sshRelayIsLoopbackHost(host);
+}
+
+function sshRelayParseAddressParts(raw) {
+  const trimmed = String(raw || '').trim();
+  if (!trimmed || /[\s\0]/.test(trimmed)) return null;
+  const at = trimmed.lastIndexOf('@');
+  if (at <= 0 || at >= trimmed.length - 1) return null;
+  const username = trimmed.slice(0, at);
+  const hostPort = trimmed.slice(at + 1);
+  let host = '';
+  let port = 22;
+  if (hostPort.startsWith('[')) {
+    const close = hostPort.indexOf(']');
+    if (close < 2) return null;
+    host = hostPort.slice(1, close);
+    const rest = hostPort.slice(close + 1);
+    if (rest) {
+      if (!rest.startsWith(':')) return null;
+      const p = Number(rest.slice(1));
+      if (!Number.isSafeInteger(p) || p < 1 || p > 65535) return null;
+      port = p;
+    }
+  } else {
+    const colon = hostPort.indexOf(':');
+    if (colon >= 0) {
+      if (hostPort.indexOf(':', colon + 1) >= 0) return null;
+      host = hostPort.slice(0, colon);
+      const p = Number(hostPort.slice(colon + 1));
+      if (!Number.isSafeInteger(p) || p < 1 || p > 65535) return null;
+      port = p;
+    } else {
+      host = hostPort;
+    }
+  }
+  if (!host) return null;
+  return { username, host, port };
+}
+
+function sshRelayParseCidrsInput(raw) {
+  const text = String(raw || '').trim();
+  if (!text) return [];
+  const out = [];
+  for (const part of text.split(/[\n,]+/)) {
+    const trimmed = part.trim();
+    if (trimmed) out.push(trimmed);
+  }
+  return out;
+}
+
+function sshRelayRequiredAllowTarget(relayHost, relayPort, jumpAddress, noDefaultLoopback = false) {
+  let host = String(relayHost || '').trim() || '127.0.0.1';
+  let port = Number(String(relayPort || '').trim() || '22');
+  const jumpVal = String(jumpAddress || '').trim();
+  if (jumpVal) {
+    const parsedJump = sshRelayParseAddressParts(jumpVal);
+    if (parsedJump) {
+      host = parsedJump.host;
+      port = parsedJump.port;
+    }
+  }
+  if (!host || /[\s\0]/.test(host) || !Number.isSafeInteger(port) || port < 1 || port > 65535) {
+    return null;
+  }
+  if (!noDefaultLoopback && sshRelayIsDefaultLoopback(host, port)) return null;
+  return sshRelayFormatHostPort(host, port);
+}
+
+function sshRelayBuildPolicyFlags(platform, options = {}) {
+  const quote = platform === 'windows-amd64' ? sshRelayQuotePowerShell : sshRelayQuotePosix;
+  const parts = [];
+
+  if (options.defaultLogFile) {
+    parts.push('--default-log-file');
+  } else {
+    // Only emit --log-file when explicitly customized; otherwise bot-ssh-relay preserves any saved
+    // LogFile in state.json or automatically resolves DefaultLogPath(statePath).
+    const rawLog = typeof options.logFile === 'string' ? options.logFile.trim() : '';
+    if (rawLog) {
+      parts.push(`--log-file ${quote(rawLog)}`);
+    }
+  }
+
+  if (options.clearAllowTargets) {
+    parts.push('--clear-allow-targets');
+  }
+  const allowTargets = Array.isArray(options.allowTargets)
+    ? options.allowTargets
+    : (options.allowTarget ? [options.allowTarget] : []);
+  for (const target of allowTargets) {
+    const trimmed = String(target || '').trim();
+    if (trimmed) parts.push(`--allow-target ${quote(trimmed)}`);
+  }
+
+  const addAllowTargets = Array.isArray(options.addAllowTargets) ? options.addAllowTargets : [];
+  for (const target of addAllowTargets) {
+    const trimmed = String(target || '').trim();
+    if (trimmed) parts.push(`--add-allow-target ${quote(trimmed)}`);
+  }
+
+  if (options.clearAllowCidrs) {
+    parts.push('--clear-allow-cidrs');
+  }
+  const allowCidrs = Array.isArray(options.allowCidrs) ? options.allowCidrs : [];
+  for (const cidr of allowCidrs) {
+    const trimmed = String(cidr || '').trim();
+    if (trimmed) parts.push(`--allow-cidr ${quote(trimmed)}`);
+  }
+
+  if (options.noDefaultLoopback) {
+    parts.push('--no-default-loopback');
+  } else if (options.explicitLoopback) {
+    parts.push('--no-default-loopback=false');
+  }
+  return parts;
+}
+
+function sshRelayBuildExtraFlags(platform, options = {}) {
+  const quote = platform === 'windows-amd64' ? sshRelayQuotePowerShell : sshRelayQuotePosix;
+  const statePath = sshRelayDefaultStatePath(platform, options.nodeId);
+  return [`--state ${quote(statePath)}`, ...sshRelayBuildPolicyFlags(platform, options)].join(' ');
+}
+
+function sshRelayBuildControlCommands(platform, options = {}) {
+  const quote = platform === 'windows-amd64' ? sshRelayQuotePowerShell : sshRelayQuotePosix;
+  const statePath = sshRelayDefaultStatePath(platform, options.nodeId);
+  const cleanOrigin = sshRelayStripTrailingSlashes(String(options.origin || sshRelayCurrentOrigin() || '').trim());
+  const centerPart = cleanOrigin ? ` --center ${quote(cleanOrigin)}` : '';
+  const customLog = !options.defaultLogFile && typeof options.logFile === 'string' ? options.logFile.trim() : '';
+  const background = options.background !== false;
+  const subcmd = background ? 'start' : 'run';
+  const policyParts = options.applyPolicy ? sshRelayBuildPolicyFlags(platform, options) : [];
+  const policySuffix = policyParts.length ? ` ${policyParts.join(' ')}` : '';
+  const logSuffix = customLog ? ` --log-file ${quote(customLog)}` : '';
+
+  // Always pass `--center` on start/restart so stale exported BOT_CENTER_URL cannot reset state;
+  // omit policy/log flags unless `applyPolicy` is explicitly set so reconnects preserve state.json.
+  const bin = platform === 'windows-amd64'
+    ? `& "${sshRelayDefaultWindowsBinaryPath(options.nodeId)}"`
+    : '"$HOME/.bot-ssh-relay/bot-ssh-relay"';
+  const stateArg = `--state ${quote(statePath)}`;
+  return {
+    start: `${bin} ${subcmd}${centerPart} ${stateArg}${policySuffix}`,
+    status: `${bin} status ${stateArg}`,
+    logs: `${bin} logs ${stateArg}${logSuffix} -n 50`,
+    restart: `${bin} restart${centerPart} ${stateArg}${policySuffix}`,
+    stop: `${bin} stop ${stateArg}`,
+  };
+}
+
+function sshRelayBuildCommand(origin, platform, pairingToken, options = {}) {
+  const tok = pairingToken && String(pairingToken).trim() ? String(pairingToken).trim() : null;
+  if (!tok) return null;
+
   const cleanOrigin = sshRelayStripTrailingSlashes(String(origin || sshRelayCurrentOrigin()).trim());
   const downloadUrl = `${cleanOrigin}/relay/download/${platform}`;
   const checksumsUrl = `${cleanOrigin}/relay/checksums.txt`;
   const spec = SSH_RELAY_PLATFORMS.find(p => p.platform === platform);
   const filename = spec?.filename || `bot-ssh-relay-${platform}`;
-  const tok = pairingToken && String(pairingToken).trim() ? String(pairingToken).trim() : '<配对令牌>';
-  const pinnedSha = typeof sha256 === 'string' && /^[a-f0-9]{64}$/i.test(sha256.trim()) ? sha256.trim().toLowerCase() : null;
+  const pinnedSha = typeof options.sha256 === 'string' && /^[a-f0-9]{64}$/i.test(options.sha256.trim())
+    ? options.sha256.trim().toLowerCase()
+    : null;
+  const subcmd = options.background === false ? 'run' : 'start';
+  const extraFlags = sshRelayBuildExtraFlags(platform, options);
+  const statePath = sshRelayDefaultStatePath(platform, options.nodeId);
+
   if (platform === 'windows-amd64') {
+    const winDir = sshRelayDefaultWindowsDir(options.nodeId);
+    const hasNodeDir = Boolean(sshRelaySafeNodeSlug(options.nodeId));
+    const stopLegacy = hasNodeDir
+      ? ` elseif (Test-Path "$HOME\\.bot-ssh-relay\\bot-ssh-relay.exe") { try { & "$HOME\\.bot-ssh-relay\\bot-ssh-relay.exe" stop --state ${sshRelayQuotePowerShell(statePath)} | Out-Null } catch {} }`
+      : '';
     const verifyExpr = pinnedSha
-      ? `if ((Get-FileHash bot-ssh-relay.exe -Algorithm SHA256).Hash -ine ${sshRelayQuotePowerShell(pinnedSha)}) { Remove-Item bot-ssh-relay.exe -ErrorAction SilentlyContinue; throw 'SHA-256 mismatch' }`
-      : `$h=((irm ${sshRelayQuotePowerShell(checksumsUrl)}) -split "\`n" | Where-Object { $_ -match 'bot-ssh-relay-windows-amd64\\.exe$' } | Select-Object -First 1) -replace '\\s+.*',''; if (-not $h -or (Get-FileHash bot-ssh-relay.exe -Algorithm SHA256).Hash -ine $h) { Remove-Item bot-ssh-relay.exe -ErrorAction SilentlyContinue; throw 'SHA-256 mismatch' }`;
-    return `irm ${sshRelayQuotePowerShell(downloadUrl)} -OutFile bot-ssh-relay.exe; ${verifyExpr}; $env:BOT_NODE_PAIRING_TOKEN=${sshRelayQuotePowerShell(tok)}; try { .\\bot-ssh-relay.exe --center ${sshRelayQuotePowerShell(cleanOrigin)} } finally { Remove-Item Env:BOT_NODE_PAIRING_TOKEN -ErrorAction SilentlyContinue }`;
+      ? `if ((Get-FileHash $tmp -Algorithm SHA256).Hash -ine ${sshRelayQuotePowerShell(pinnedSha)}) { Remove-Item $tmp -ErrorAction SilentlyContinue; throw 'SHA-256 mismatch' }`
+      : `$h=((irm ${sshRelayQuotePowerShell(checksumsUrl)}) -split "\`n" | Where-Object { $_ -match 'bot-ssh-relay-windows-amd64\\.exe$' } | Select-Object -First 1) -replace '\\s+.*',''; if (-not $h -or (Get-FileHash $tmp -Algorithm SHA256).Hash -ine $h) { Remove-Item $tmp -ErrorAction SilentlyContinue; throw 'SHA-256 mismatch' }`;
+    return `$d="${winDir}"; New-Item -ItemType Directory -Force -Path $d | Out-Null; $tmp="$d\\bot-ssh-relay.exe.tmp"; $bin="$d\\bot-ssh-relay.exe"; irm ${sshRelayQuotePowerShell(downloadUrl)} -OutFile $tmp; ${verifyExpr}; if (Test-Path $bin) { try { & $bin stop --state ${sshRelayQuotePowerShell(statePath)} | Out-Null } catch {} }${stopLegacy}; Move-Item -Force $tmp $bin; $env:BOT_NODE_PAIRING_TOKEN=${sshRelayQuotePowerShell(tok)}; try { & $bin ${subcmd} --center ${sshRelayQuotePowerShell(cleanOrigin)} ${extraFlags} } finally { Remove-Item Env:BOT_NODE_PAIRING_TOKEN -ErrorAction SilentlyContinue }`;
   }
   const verifyCmd = pinnedSha
-    ? `printf '%s  bot-ssh-relay\\n' ${sshRelayQuotePosix(pinnedSha)} | (command -v sha256sum >/dev/null 2>&1 && sha256sum -c - || shasum -a 256 -c -)`
-    : `SHA="$(curl -fsSL ${sshRelayQuotePosix(checksumsUrl)} | awk -v f=${sshRelayQuotePosix(filename)} '$2==f{print $1; exit}')" && [ -n "$SHA" ] && printf '%s  bot-ssh-relay\\n' "$SHA" | (command -v sha256sum >/dev/null 2>&1 && sha256sum -c - || shasum -a 256 -c -)` ;
-  return `curl -fsSL ${sshRelayQuotePosix(downloadUrl)} -o bot-ssh-relay && ${verifyCmd} && chmod +x bot-ssh-relay && BOT_NODE_PAIRING_TOKEN=${sshRelayQuotePosix(tok)} ./bot-ssh-relay --center ${sshRelayQuotePosix(cleanOrigin)}`;
+    ? `printf '%s  %s\\n' ${sshRelayQuotePosix(pinnedSha)} "$HOME/.bot-ssh-relay/bot-ssh-relay.tmp" | (command -v sha256sum >/dev/null 2>&1 && sha256sum -c - || shasum -a 256 -c -)`
+    : `SHA="$(curl -fsSL ${sshRelayQuotePosix(checksumsUrl)} | awk -v f=${sshRelayQuotePosix(filename)} '$2==f{print $1; exit}')" && [ -n "$SHA" ] && printf '%s  %s\\n' "$SHA" "$HOME/.bot-ssh-relay/bot-ssh-relay.tmp" | (command -v sha256sum >/dev/null 2>&1 && sha256sum -c - || shasum -a 256 -c -)` ;
+  return `mkdir -p "$HOME/.bot-ssh-relay" && curl -fsSL ${sshRelayQuotePosix(downloadUrl)} -o "$HOME/.bot-ssh-relay/bot-ssh-relay.tmp" && ${verifyCmd} && chmod +x "$HOME/.bot-ssh-relay/bot-ssh-relay.tmp" && mv -f "$HOME/.bot-ssh-relay/bot-ssh-relay.tmp" "$HOME/.bot-ssh-relay/bot-ssh-relay" && BOT_NODE_PAIRING_TOKEN=${sshRelayQuotePosix(tok)} "$HOME/.bot-ssh-relay/bot-ssh-relay" ${subcmd} --center ${sshRelayQuotePosix(cleanOrigin)} ${extraFlags}`;
+}
+
+function sshBuildAuthorizedKeyInstallCommand(authorizedKey, targetOs = 'posix') {
+  const key = String(authorizedKey || '').trim();
+  if (!key) return '';
+  if (targetOs === 'windows') {
+    const q = sshRelayQuotePowerShell(key);
+    // Check Builtin Administrators group SID (S-1-5-32-544) via `whoami /groups` so even non-elevated
+    // admin shells detect Administrators membership and refuse to silently write ignored ~/.ssh/authorized_keys.
+    return `$k=${q}; $inAdmin=(whoami /groups) -match 'S-1-5-32-544'; if ($inAdmin) { $isElev=([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator); if (-not $isElev) { throw '当前账号属于 Windows Administrators 组，OpenSSH 会忽略 ~/.ssh/authorized_keys；请右键「以管理员身份运行」PowerShell 后重试以写入 %ProgramData%\\ssh\\administrators_authorized_keys' }; $f="$env:ProgramData\\ssh\\administrators_authorized_keys" } else { $f="$HOME\\.ssh\\authorized_keys" }; New-Item -ItemType Directory -Force -Path (Split-Path $f) | Out-Null; if (-not (Test-Path $f) -or -not ((Get-Content $f -ErrorAction SilentlyContinue) -contains $k)) { Add-Content -Path $f -Value $k }; if ($inAdmin) { icacls $f /inheritance:r /grant "Administrators:F" /grant "SYSTEM:F" | Out-Null }`;
+  }
+  const q = sshRelayQuotePosix(key);
+  return `mkdir -p ~/.ssh && chmod 700 ~/.ssh && (grep -qxF ${q} ~/.ssh/authorized_keys 2>/dev/null || printf '%s\\n' ${q} >> ~/.ssh/authorized_keys) && chmod 600 ~/.ssh/authorized_keys`;
 }
 
 function sshRelayStatusBadgeInfo(status, connected) {
@@ -102,6 +319,57 @@ function sshRelayStatusBadgeInfo(status, connected) {
   return ['中转离线', 'danger'];
 }
 
+async function sshCopyText(text, statusEl, successMessage) {
+  if (!text) return;
+  try {
+    await navigator.clipboard.writeText(text);
+    sshTargetAnnounce(statusEl, successMessage, false);
+  } catch {
+    sshTargetAnnounce(statusEl, '浏览器未授予剪贴板权限，请手动全选下方内容复制。', true);
+  }
+}
+
+function sshRelayManagementCommandsBlock(platform, options = {}) {
+  const wrap = element('div', '', 'ssh-relay-manage-box');
+  wrap.dataset.testid = 'ssh-relay-manage-commands';
+  const statusEl = element('p', '', 'ssh-target-status muted');
+  statusEl.setAttribute('role', 'status');
+  const title = element('p', '常用后台管理命令（支持随时查看状态、日志、重启或停止）：', 'muted ssh-relay-command-label');
+  const list = element('div', '', 'ssh-relay-manage-grid');
+
+  const items = [
+    { key: 'status', label: '查看状态', testid: 'ssh-relay-cmd-status' },
+    { key: 'logs', label: '查看日志', testid: 'ssh-relay-cmd-logs' },
+    { key: 'restart', label: '重启中转', testid: 'ssh-relay-cmd-restart' },
+    { key: 'stop', label: '停止中转', testid: 'ssh-relay-cmd-stop' },
+  ];
+
+  const rows = items.map(item => {
+    const row = element('div', '', 'ssh-relay-manage-row');
+    const head = element('div', '', 'ssh-relay-manage-row-head');
+    const labelEl = element('strong', item.label);
+    const codeEl = element('code', '', 'ssh-relay-manage-code');
+    codeEl.dataset.testid = item.testid;
+    const copyBtn = button(`复制${item.label}`, () => sshCopyText(codeEl.textContent || '', statusEl, `已复制「${item.label}」命令。`), 'quiet ssh-mini-btn');
+    copyBtn.dataset.testid = `${item.testid}-copy`;
+    head.append(labelEl, copyBtn);
+    row.append(head, codeEl);
+    list.append(row);
+    return { key: item.key, codeEl };
+  });
+
+  const update = (nextPlatform, nextOpts = {}) => {
+    const cmds = sshRelayBuildControlCommands(nextPlatform, nextOpts);
+    for (const r of rows) {
+      r.codeEl.textContent = cmds[r.key] || '';
+    }
+  };
+  update(platform, options);
+
+  wrap.append(title, list, statusEl);
+  return { root: wrap, update };
+}
+
 function sshRelayDownloadSection(initialOptions = {}) {
   const root = element('div', '', 'ssh-relay-download-box');
   root.dataset.testid = 'ssh-relay-download-panel';
@@ -110,13 +378,30 @@ function sshRelayDownloadSection(initialOptions = {}) {
     catalog: initialOptions.catalog || null,
     origin: initialOptions.origin || sshRelayCurrentOrigin(),
     pairingToken: initialOptions.pairingToken || null,
-    relayCommands: initialOptions.relayCommands || null,
     selectedPlatform: initialOptions.defaultPlatform || 'linux-amd64',
     hasNode: Boolean(initialOptions.hasNode),
+    nodeId: initialOptions.nodeId || null,
+    nodeOnline: Boolean(initialOptions.nodeOnline),
+    nodeStatus: initialOptions.nodeStatus || null,
+    background: initialOptions.background !== false,
+    logFile: initialOptions.logFile || '',
+    defaultLogFile: Boolean(initialOptions.defaultLogFile),
+    allowTarget: initialOptions.allowTarget || null,
+    allowTargets: Array.isArray(initialOptions.allowTargets) ? initialOptions.allowTargets : null,
+    addAllowTargets: Array.isArray(initialOptions.addAllowTargets) ? initialOptions.addAllowTargets : [],
+    clearAllowTargets: Boolean(initialOptions.clearAllowTargets),
+    allowCidrs: Array.isArray(initialOptions.allowCidrs) ? initialOptions.allowCidrs : [],
+    clearAllowCidrs: Boolean(initialOptions.clearAllowCidrs),
+    noDefaultLoopback: Boolean(initialOptions.noDefaultLoopback),
+    explicitLoopback: Boolean(initialOptions.explicitLoopback),
+    applyPolicy: Boolean(initialOptions.applyPolicy),
+    showPlatformBar: initialOptions.showPlatformBar !== false,
+    onPlatformChange: typeof initialOptions.onPlatformChange === 'function' ? initialOptions.onPlatformChange : null,
+    onIssueToken: typeof initialOptions.onIssueToken === 'function' ? initialOptions.onIssueToken : null,
   };
 
   const head = element('div', '', 'ssh-relay-download-head');
-  const titleEl = element('strong', '客户端二进制下载与一键启动命令');
+  const titleEl = element('strong', '完整运行命令与客户端二进制');
   const checksumLink = element('a', '下载 checksums.txt', 'ssh-inline-link');
   checksumLink.href = '/relay/checksums.txt';
   checksumLink.download = 'checksums.txt';
@@ -127,7 +412,24 @@ function sshRelayDownloadSection(initialOptions = {}) {
   platformBar.setAttribute('role', 'group');
   platformBar.setAttribute('aria-label', '选择目标主机平台');
 
+  const platformButtons = SSH_RELAY_PLATFORMS.map(spec => {
+    const btn = button(spec.shortLabel, () => {
+      if (state.selectedPlatform === spec.platform) return;
+      state.selectedPlatform = spec.platform;
+      sshTargetAnnounce(copyStatus, '', false);
+      render();
+      if (state.onPlatformChange) state.onPlatformChange(spec.platform);
+    }, 'quiet ssh-platform-btn');
+    btn.dataset.relayPlatform = spec.platform;
+    platformBar.append(btn);
+    return { spec, btn };
+  });
+
   const metaBox = element('div', '', 'ssh-relay-binary-meta');
+  let lastMetaKey = null;
+  let lastGateKey = null;
+
+  const cmdWrap = element('div', '', 'ssh-relay-command-wrap');
   const cmdLabel = element('p', '', 'muted ssh-relay-command-label');
   const cmdPre = element('pre', '', 'code compute-node-command');
   cmdPre.dataset.testid = 'ssh-relay-command';
@@ -136,34 +438,29 @@ function sshRelayDownloadSection(initialOptions = {}) {
   copyStatus.setAttribute('role', 'status');
 
   const cmdActions = element('div', '', 'actions ssh-relay-command-actions');
-  const copyCmdBtn = button('复制一键运行命令', async () => {
-    const text = cmdPre.textContent || '';
-    if (!text) return;
-    try {
-      await navigator.clipboard.writeText(text);
-      sshTargetAnnounce(copyStatus, '已复制一键运行命令到剪贴板，粘贴到目标主机终端即可启动。', false);
-    } catch {
-      sshTargetAnnounce(copyStatus, '浏览器未授予剪贴板权限，请手动全选下方命令复制。', true);
-    }
-  }, 'btn-secondary');
+  const copyCmdBtn = button('复制完整运行命令', () => sshCopyText(
+    cmdPre.textContent || '',
+    copyStatus,
+    state.pairingToken ? '已复制完整运行命令到剪贴板，粘贴到目标主机终端执行即可。' : '已复制启动命令到剪贴板。',
+  ), 'btn-secondary');
   copyCmdBtn.dataset.testid = 'ssh-relay-copy-command';
   cmdActions.append(copyCmdBtn);
 
   const tokenHint = note('');
   tokenHint.className = 'muted ssh-relay-token-hint';
+  cmdWrap.append(cmdLabel, cmdPre, cmdActions, copyStatus, tokenHint);
 
-  const advanced = element('details', '', 'fold ssh-relay-advanced');
-  advanced.append(element('summary', '高级选项：转发局域网其他主机或非 22 端口'));
-  const advList = element('ul', '', 'ssh-relay-adv-list');
-  for (const item of [
-    '安全默认最小权限：bot-ssh-relay 默认仅允许转发到本机环回 SSH（127.0.0.1:22 / [::1]:22 / localhost:22），因此目标地址通常填写 <用户名>@127.0.0.1:22。',
-    '转发同局域网其他设备或自定义端口：在启动命令末尾追加 --allow-target <ip:port>（可重复）或 --allow-cidr <网段>:<port>，例如 --allow-target 192.168.1.50:22 --allow-cidr 10.0.0.0/24:2222。',
-    '首次配对成功后，Ed25519 私钥保存在 ~/.bot-ssh-relay/state.json（0600 权限），后续重启直接运行 ./bot-ssh-relay（Windows 运行 .\\bot-ssh-relay.exe）即可自动重连，无需一次性令牌。',
-    '中转端仅转发加密 SSH 密文字节流，不接触 SSH 私钥与模型/GitHub 凭据，且拒绝所有容器与远程管理 RPC。',
-  ]) {
-    advList.append(element('li', item));
-  }
-  advanced.append(advList);
+  const manageBlock = sshRelayManagementCommandsBlock(state.selectedPlatform, {
+    nodeId: state.nodeId,
+    background: state.background,
+    logFile: state.logFile,
+    allowTarget: state.allowTarget,
+    allowCidrs: state.allowCidrs,
+    noDefaultLoopback: state.noDefaultLoopback,
+  });
+
+  const cmdGate = element('div', '', 'ssh-relay-command-gate');
+  cmdGate.dataset.testid = 'ssh-relay-command-gate';
 
   const render = () => {
     const binaries = Array.isArray(state.catalog?.binaries) ? state.catalog.binaries : [];
@@ -171,73 +468,224 @@ function sshRelayDownloadSection(initialOptions = {}) {
     const selectedSpec = SSH_RELAY_PLATFORMS.find(p => p.platform === state.selectedPlatform) || SSH_RELAY_PLATFORMS[0];
     const info = byPlatform.get(selectedSpec.platform) || null;
     checksumLink.hidden = !state.catalog?.available;
+    platformBar.hidden = !state.showPlatformBar;
 
-    platformBar.replaceChildren();
-    for (const spec of SSH_RELAY_PLATFORMS) {
+    for (const { spec, btn } of platformButtons) {
       const active = spec.platform === selectedSpec.platform;
-      const btn = button(spec.shortLabel, () => {
-        state.selectedPlatform = spec.platform;
-        sshTargetAnnounce(copyStatus, '', false);
-        render();
-      }, active ? 'btn-secondary ssh-platform-btn is-active' : 'quiet ssh-platform-btn');
+      btn.className = active ? 'btn-secondary ssh-platform-btn is-active' : 'quiet ssh-platform-btn';
       btn.setAttribute('aria-pressed', active ? 'true' : 'false');
-      btn.dataset.relayPlatform = spec.platform;
-      platformBar.append(btn);
     }
 
-    metaBox.replaceChildren();
-    const downloadRow = element('div', '', 'ssh-relay-download-row');
-    const fileTitle = element('div', '', 'ssh-relay-file-info');
-    fileTitle.append(element('code', info?.filename || selectedSpec.filename));
-    if (info?.available) {
-      fileTitle.append(
-        badge(sshRelayFormatBytes(info.size), 'info'),
-        element('span', selectedSpec.label, 'muted'),
-      );
-      const dlLink = element('a', `下载 ${info.filename}`, 'button-link btn-secondary ssh-relay-download-btn');
-      dlLink.href = info.download_url || `/relay/download/${selectedSpec.platform}`;
-      dlLink.download = info.filename;
-      dlLink.dataset.testid = 'ssh-relay-download-link';
-      downloadRow.append(fileTitle, dlLink);
-      metaBox.append(downloadRow);
-      if (info.sha256) {
-        const shaLine = element('p', '', 'muted ssh-relay-sha');
-        shaLine.append('SHA-256：', element('code', info.sha256));
-        metaBox.append(shaLine);
-      }
-    } else {
-      fileTitle.append(
-        badge(state.catalog ? '当前未内置' : '正在检查', state.catalog ? 'warning' : ''),
-        element('span', selectedSpec.label, 'muted'),
-      );
-      downloadRow.append(fileTitle);
-      metaBox.append(downloadRow);
-      if (state.catalog) {
-        metaBox.append(note('当前实例目录未检测到该平台的预编译二进制文件（正式控制面镜像会自动内置 5 平台静态二进制；本地源码运行可执行 scripts/build-relay-binaries.sh 构建，或通过 BOT_RELAY_BINARIES_DIR 指定目录）。'));
+    const metaKey = JSON.stringify([
+      selectedSpec.platform,
+      Boolean(state.catalog),
+      Boolean(info?.available),
+      info?.filename || null,
+      info?.size ?? null,
+      info?.sha256 || null,
+      info?.download_url || null,
+    ]);
+    if (metaKey !== lastMetaKey) {
+      lastMetaKey = metaKey;
+      metaBox.replaceChildren();
+      const downloadRow = element('div', '', 'ssh-relay-download-row');
+      const fileTitle = element('div', '', 'ssh-relay-file-info');
+      fileTitle.append(element('code', info?.filename || selectedSpec.filename));
+      if (info?.available) {
+        fileTitle.append(
+          badge(sshRelayFormatBytes(info.size), 'info'),
+          element('span', selectedSpec.label, 'muted'),
+        );
+        const dlLink = element('a', `下载 ${info.filename}`, 'button-link btn-secondary ssh-relay-download-btn');
+        dlLink.href = info.download_url || `/relay/download/${selectedSpec.platform}`;
+        dlLink.download = info.filename;
+        dlLink.dataset.testid = 'ssh-relay-download-link';
+        downloadRow.append(fileTitle, dlLink);
+        metaBox.append(downloadRow);
+        if (info.sha256) {
+          const shaLine = element('p', '', 'muted ssh-relay-sha');
+          shaLine.append('SHA-256：', element('code', info.sha256));
+          metaBox.append(shaLine);
+        }
+      } else {
+        fileTitle.append(
+          badge(state.catalog ? '当前未内置' : '正在检查', state.catalog ? 'warning' : ''),
+          element('span', selectedSpec.label, 'muted'),
+        );
+        downloadRow.append(fileTitle);
+        metaBox.append(downloadRow);
+        if (state.catalog) {
+          metaBox.append(note('当前实例目录未检测到该平台的预编译二进制文件（正式控制面镜像会自动内置 5 平台静态二进制；本地源码运行可执行 scripts/build-relay-binaries.sh 构建，或通过 BOT_RELAY_BINARIES_DIR 指定目录）。'));
+        }
       }
     }
 
+    const cmdOpts = {
+      origin: state.origin,
+      sha256: info?.sha256 || null,
+      nodeId: state.nodeId,
+      background: state.background,
+      logFile: state.logFile,
+      defaultLogFile: state.defaultLogFile,
+      allowTarget: state.allowTargets ? null : state.allowTarget,
+      allowTargets: state.allowTargets || undefined,
+      addAllowTargets: state.addAllowTargets,
+      clearAllowTargets: state.clearAllowTargets,
+      allowCidrs: state.allowCidrs,
+      clearAllowCidrs: state.clearAllowCidrs,
+      noDefaultLoopback: state.noDefaultLoopback,
+      explicitLoopback: state.explicitLoopback,
+      applyPolicy: state.applyPolicy,
+    };
     const isWin = selectedSpec.platform === 'windows-amd64';
-    cmdLabel.textContent = isWin
-      ? '在 Windows PowerShell 拷贝并运行（自动下载、校验 SHA-256 并通过环境变量连回控制面）：'
-      : '在目标主机终端拷贝并运行（自动下载、校验 SHA-256、赋权并通过环境变量连回控制面）：';
-    cmdPre.textContent = sshRelayBuildCommand(state.origin, selectedSpec.platform, state.pairingToken, state.relayCommands, info?.sha256 || null);
+    const fullCmd = sshRelayBuildCommand(state.origin, selectedSpec.platform, state.pairingToken, cmdOpts);
+    const controlCmds = sshRelayBuildControlCommands(selectedSpec.platform, cmdOpts);
+    manageBlock.update(selectedSpec.platform, cmdOpts);
 
-    if (state.pairingToken) {
-      tokenHint.textContent = '上方命令通过环境变量 BOT_NODE_PAIRING_TOKEN 传入一次性配对令牌（不进入进程命令行参数），首次连回控制面后立即失效并持久化 Ed25519 密钥。';
+    const gateKey = JSON.stringify([Boolean(fullCmd), state.hasNode, state.nodeOnline, state.nodeStatus, state.applyPolicy, Boolean(state.onIssueToken)]);
+    if (fullCmd) {
+      cmdWrap.hidden = false;
+      manageBlock.root.hidden = false;
+      cmdGate.hidden = true;
+      if (gateKey !== lastGateKey) {
+        lastGateKey = gateKey;
+        cmdGate.replaceChildren();
+      }
+      cmdLabel.textContent = isWin
+        ? (state.background
+          ? '在 Windows PowerShell 拷贝并执行（自动下载校验并后台守护运行，写入日志文件）：'
+          : '在 Windows PowerShell 拷贝并执行（自动下载校验并前台调试运行）：')
+        : (state.background
+          ? '在目标主机终端拷贝并执行（自动下载校验并后台守护运行，写入日志文件）：'
+          : '在目标主机终端拷贝并执行（自动下载校验并前台调试运行）：');
+      cmdPre.textContent = fullCmd;
+      copyCmdBtn.textContent = '复制完整运行命令';
+      const summaryParts = [];
+      if (state.background) summaryParts.push('后台常驻守护并自动轮转日志');
+      else summaryParts.push('前台调试运行');
+      if (state.clearAllowTargets) summaryParts.push('重置历史目标白名单');
+      const targetSummary = state.addAllowTargets.length ? state.addAllowTargets.join('、') : (state.allowTargets?.length ? state.allowTargets.join('、') : (state.allowTarget || ''));
+      if (targetSummary) summaryParts.push(`已放行 ${targetSummary}`);
+      if (state.clearAllowCidrs) summaryParts.push('已清空网段白名单');
+      else if (state.allowCidrs.length) summaryParts.push(`已放行网段 ${state.allowCidrs.join('、')}`);
+      if (state.noDefaultLoopback) summaryParts.push('已关闭默认本机 22 端口放行');
+      else if (state.explicitLoopback) summaryParts.push('已恢复默认本机 22 端口放行');
+      if (state.defaultLogFile) summaryParts.push('已恢复默认日志路径');
+      tokenHint.textContent = `已按上方配置自动编入全部参数（${summaryParts.join(' · ')}），无需手动修改命令。一次性配对令牌通过环境变量 BOT_NODE_PAIRING_TOKEN 传入，首次连回控制面后立即失效并持久化 Ed25519 密钥。`;
+    } else if (state.hasNode && state.nodeOnline && state.applyPolicy) {
+      cmdWrap.hidden = false;
+      manageBlock.root.hidden = false;
+      cmdLabel.textContent = isWin
+        ? '上方转发目标或运行策略已调整，在 Windows PowerShell 执行下方重启命令即可更新生效（无需重签令牌）：'
+        : '上方转发目标或运行策略已调整，在目标主机终端执行下方重启命令即可更新生效（无需重签令牌）：';
+      cmdPre.textContent = controlCmds.restart;
+      copyCmdBtn.textContent = '复制更新策略并重启命令';
+      tokenHint.textContent = '该命令会平滑停止旧进程、按上方配置更新持久化策略并重启中转，无需重新配对。';
+      cmdGate.hidden = !state.onIssueToken;
+      if (gateKey !== lastGateKey) {
+        lastGateKey = gateKey;
+        cmdGate.replaceChildren();
+        if (state.onIssueToken) {
+          const gateNote = element('p', '如需更换中转主机或重新下载安装客户端，可点击下方按钮重签一次性配对令牌：', 'muted');
+          const issueBtn = button('重签令牌并生成完整命令', () => state.onIssueToken(), 'quiet');
+          issueBtn.dataset.testid = 'ssh-relay-issue-inline';
+          const gateActions = element('div', '', 'actions');
+          gateActions.append(issueBtn);
+          cmdGate.append(gateNote, gateActions);
+        }
+      }
+    } else if (state.hasNode && state.nodeStatus === 'offline' && !state.nodeOnline) {
+      cmdWrap.hidden = false;
+      manageBlock.root.hidden = false;
+      cmdLabel.textContent = state.applyPolicy
+        ? (isWin
+          ? '上方转发目标或运行策略已调整，在 Windows PowerShell 执行下方命令即可应用新策略并启动重连：'
+          : '上方转发目标或运行策略已调整，在目标主机终端执行下方命令即可应用新策略并启动重连：')
+        : (isWin
+          ? '该中转已完成过配对，在 Windows PowerShell 执行下方命令即可直接启动重连：'
+          : '该中转已完成过配对，在目标主机终端执行下方命令即可直接启动重连：');
+      cmdPre.textContent = controlCmds.start;
+      copyCmdBtn.textContent = state.applyPolicy ? '复制应用策略并启动命令' : '复制启动命令';
+      tokenHint.textContent = state.applyPolicy
+        ? '已配对主机直接复用本地 Ed25519 密钥，同时按上方设置更新 state.json 中的转发白名单与日志路径。'
+        : '已配对主机直接复用本地持久化 Ed25519 状态文件（含已保存的转发白名单与日志路径），无需重新提供一次性配对令牌。';
+      cmdGate.hidden = !state.onIssueToken;
+      if (gateKey !== lastGateKey) {
+        lastGateKey = gateKey;
+        cmdGate.replaceChildren();
+        if (state.onIssueToken) {
+          const gateNote = element('p', '如果更换了机器、清理过本地状态文件或需要首次下载安装，点击下方按钮签发新令牌并生成完整一键命令：', 'muted');
+          const issueBtn = button('重签令牌并生成完整命令', () => state.onIssueToken(), 'btn-secondary');
+          issueBtn.dataset.testid = 'ssh-relay-issue-inline';
+          const gateActions = element('div', '', 'actions');
+          gateActions.append(issueBtn);
+          cmdGate.append(gateNote, gateActions);
+        }
+      }
     } else if (state.hasNode) {
-      tokenHint.textContent = '如果目标主机已完成首次配对，直接运行 ./bot-ssh-relay（Windows 运行 .\\bot-ssh-relay.exe）即可重连；若需重新配对，请点击上方「重签配对令牌」生成含新令牌的一键命令。';
+      cmdWrap.hidden = true;
+      cmdPre.textContent = '';
+      manageBlock.root.hidden = false;
+      cmdGate.hidden = false;
+      if (gateKey !== lastGateKey) {
+        lastGateKey = gateKey;
+        cmdGate.replaceChildren();
+        const gateText = state.nodeOnline
+          ? '该反向中转当前已在线，无需重复运行配对命令；可使用下方命令查看日志、重启或停止，如需更换设备可重签一次性配对令牌。'
+          : '一次性配对令牌仅在签发时展示一次。请确认上方目标机器与运行设置无误后，点击下方按钮生成完整运行命令：';
+        cmdGate.append(element('p', gateText, 'muted'));
+        if (state.onIssueToken) {
+          const issueBtn = button(
+            state.nodeOnline ? '重签令牌并生成完整命令' : '生成完整运行命令',
+            () => state.onIssueToken(),
+            state.nodeOnline ? 'quiet' : 'btn-secondary',
+          );
+          issueBtn.dataset.testid = 'ssh-relay-issue-inline';
+          const gateActions = element('div', '', 'actions');
+          gateActions.append(issueBtn);
+          cmdGate.append(gateActions);
+        }
+      }
     } else {
-      tokenHint.textContent = '请先在上方选择已有中转节点，或点击「新建反向中转」自动填入一次性配对令牌。';
+      cmdWrap.hidden = true;
+      cmdPre.textContent = '';
+      manageBlock.root.hidden = true;
+      cmdGate.hidden = false;
+      if (gateKey !== lastGateKey) {
+        lastGateKey = gateKey;
+        cmdGate.replaceChildren();
+        const placeholderNote = element(
+          'p',
+          '请先在上方填写中转名称、要连接的机器和运行设置，然后点击「生成完整运行命令」，系统将自动创建中转、填入真实配对令牌并生成可直接复制执行的完整命令（含后台守护、日志文件与停止/重启管理命令）。',
+          'muted',
+        );
+        placeholderNote.dataset.testid = 'ssh-relay-command-placeholder';
+        cmdGate.append(placeholderNote);
+      }
     }
   };
 
   render();
-  root.append(head, platformBar, metaBox, cmdLabel, cmdPre, cmdActions, copyStatus, tokenHint, advanced);
+  if (state.showPlatformBar) root.append(head, platformBar, cmdWrap, cmdGate, manageBlock.root, metaBox);
+  else root.append(head, cmdWrap, cmdGate, manageBlock.root, metaBox);
 
   return {
     root,
     update(patch = {}) {
+      let changed = false;
+      for (const [key, val] of Object.entries(patch)) {
+        const cur = state[key];
+        if (Array.isArray(cur) && Array.isArray(val)) {
+          if (cur.length !== val.length || cur.some((item, i) => item !== val[i])) {
+            changed = true;
+            break;
+          }
+        } else if (cur !== val) {
+          changed = true;
+          break;
+        }
+      }
+      if (!changed) return;
       state = { ...state, ...patch };
       render();
     },
@@ -250,8 +698,13 @@ function sshTargetErrorText(err) {
 }
 
 function sshTargetAnnounce(target, text, failed = false) {
-  target.className = 'ssh-target-status ' + (failed ? 'view-error' : text ? 'view-success' : 'muted');
-  target.setAttribute('role', failed ? 'alert' : 'status');
+  const nextClass = 'ssh-target-status ' + (failed ? 'view-error' : text ? 'view-success' : 'muted');
+  const nextRole = failed ? 'alert' : 'status';
+  if (target.textContent === text && target.className === nextClass && target.getAttribute('role') === nextRole) {
+    return;
+  }
+  target.className = nextClass;
+  target.setAttribute('role', nextRole);
   target.textContent = text;
 }
 
@@ -275,10 +728,10 @@ function sshTargetStatusCell(row) {
     }
   } else if (row.legacy_password) {
     wrap.append(badge('已停用（旧密码）', 'danger'));
-    wrap.append(element('p', '需编辑改用私钥并测试确认', 'muted ssh-target-meta'));
+    wrap.append(element('p', '请点编辑改用系统生成密钥并测试', 'muted ssh-target-meta'));
   } else {
-    wrap.append(badge('未验证（已停用）', 'warning'));
-    wrap.append(element('p', '需通过测试确认后启用', 'muted ssh-target-meta'));
+    wrap.append(badge('待测试（未启用）', 'warning'));
+    wrap.append(element('p', '请配置公钥后点击「测试连接」启用', 'muted ssh-target-meta'));
   }
   return wrap;
 }
@@ -297,7 +750,7 @@ function sshTargetAddressCell(row) {
   }
   const parts = [];
   if (row.has_jump && row.jump_address) {
-    parts.push(`跳板：${row.jump_address}${row.has_jump_private_key ? '（独立私钥）' : '（复用目标私钥）'}`);
+    parts.push(`跳板：${row.jump_address}`);
   } else if (row.has_jump) {
     parts.push('经跳板机');
   } else if (!row.relay_node) {
@@ -305,7 +758,7 @@ function sshTargetAddressCell(row) {
   }
   if (row.verified) parts.push('全角色可用');
   else if (row.legacy_password) parts.push('旧密码认证已停用');
-  else parts.push('未通过验证已停用');
+  else parts.push('待测试启用');
   if (row.allow_untrusted_pr) parts.push('允许不可信 PR');
   wrap.append(element('p', parts.join(' · '), 'muted ssh-target-meta'));
   return wrap;
@@ -320,66 +773,380 @@ function sshTargetChannelCell(row) {
   const parts = ['已隐藏真实地址与私钥'];
   if (row.verified) parts.push('全角色可用');
   else if (row.legacy_password) parts.push('旧密码认证已停用');
-  else parts.push('未通过验证已停用');
+  else parts.push('待测试启用');
   if (row.allow_untrusted_pr) parts.push('允许不可信 PR');
   wrap.append(element('p', parts.join(' · '), 'muted ssh-target-meta'));
   return wrap;
 }
 
+/**
+ * Shared live connection test + TOFU host-key fingerprint confirmation flow for any saved SSH target.
+ */
+async function runSshTargetTest({ basePath, row, statusEl, isLive = () => true, onVerified = null }) {
+  sshTargetAnnounce(statusEl, row.relay_node ? '正在经反向中转测试 SSH 连接并核验密钥…' : '正在从控制面测试 SSH 连接并核验密钥…', false);
+  const reply = await api(`${basePath}/${row.id}/test`, 'POST', {});
+  if (!isLive()) return { ok: false, cancelled: true };
+  if (!reply?.ok) {
+    sshTargetAnnounce(statusEl, '测试失败：' + sshTargetErrorText({ code: reply?.error || 'ssh_connect_failed' }), true);
+    return { ok: false, error: reply?.error };
+  }
+
+  if (reply.needs_fingerprint_confirmation && reply.probe_token) {
+    const details = [];
+    if (row.relay_node) {
+      details.push(`反向中转节点：${row.relay_node_name ? `${row.relay_node_name}（${row.relay_node}）` : row.relay_node}`);
+    }
+    if (reply.jump) {
+      details.push(`跳板主机：${reply.jump.address}`);
+      details.push(`跳板公钥算法：${reply.jump.host_key_algorithm}`);
+      details.push(`跳板公钥指纹：${reply.jump.host_key_sha256}`);
+    }
+    if (reply.target) {
+      details.push(`目标主机：${reply.target.address}`);
+      details.push(`目标公钥算法：${reply.target.host_key_algorithm}`);
+      details.push(`目标公钥指纹：${reply.target.host_key_sha256}`);
+    }
+
+    const confirmed = await askConfirm({
+      title: '确认 SSH 主机公钥指纹并启用',
+      body: [
+        '控制面连接测试与公钥认证已通过。请核对以下主机公钥指纹，确认无误后正式启用：',
+        details,
+        '确认后将固化上述指纹并正式启用；容器内仅可见别名，统一经控制面隧道连接，不暴露真实地址与私钥。',
+      ],
+      action: '确认指纹并启用',
+    });
+    if (!isLive()) return { ok: false, cancelled: true };
+    if (!confirmed) {
+      sshTargetAnnounce(statusEl, '已取消指纹确认，主机仍保持「待测试」状态，可随时重新测试。', false);
+      return { ok: false, cancelled: true };
+    }
+
+    const verified = await api(`${basePath}/${row.id}/test`, 'POST', { probe_token: reply.probe_token });
+    if (!isLive()) return { ok: false, cancelled: true };
+    if (!verified?.ok) {
+      sshTargetAnnounce(statusEl, '确认指纹失败：' + sshTargetErrorText({ code: verified?.error || 'ssh_probe_invalid' }), true);
+      return { ok: false, error: verified?.error };
+    }
+    sshTargetAnnounce(statusEl, '指纹核验与公钥认证通过，主机已正式启用。', false);
+    if (onVerified) await onVerified(verified);
+    return { ok: true, verified };
+  }
+
+  sshTargetAnnounce(statusEl, '指纹核验与认证通过', false);
+  if (!row.verified && onVerified) await onVerified(reply);
+  return { ok: true, verified: reply };
+}
+
 function sshTargetTestButton(basePath, row, actions, isLive = () => true, onVerified = null) {
   const rowLive = () => isLive() && actions.isConnected !== false;
-  const label = row.verified ? '重新测试' : '测试并启用';
+  const label = row.verified ? '重新测试' : '测试连接';
   const test = button(label, async () => {
     test.disabled = true;
     actions.querySelector('[data-ssh-test-status]')?.remove();
-    const result = element('p', '正在从控制面核验指纹与私钥…', 'muted');
+    const result = element('p', '', 'ssh-target-status muted');
     result.dataset.sshTestStatus = '1';
     result.setAttribute('role', 'status');
     actions.append(result);
     try {
-      const reply = await api(`${basePath}/${row.id}/test`, 'POST', {});
-      if (!rowLive()) return;
-      if (reply.ok) {
-        sshTargetAnnounce(result, '指纹核验与认证通过', false);
-        if (!row.verified && onVerified) await onVerified();
-      } else {
-        sshTargetAnnounce(result, '测试失败：' + sshTargetErrorText({ code: reply.error }), true);
-      }
+      await runSshTargetTest({ basePath, row, statusEl: result, isLive: rowLive, onVerified });
     } catch (err) {
-      if (!rowLive()) return;
-      sshTargetAnnounce(result, sshTargetErrorText(err), true);
+      if (rowLive()) sshTargetAnnounce(result, sshTargetErrorText(err), true);
     } finally {
       if (rowLive()) test.disabled = false;
     }
-  });
+  }, row.verified ? 'quiet' : 'btn-secondary');
   if (row.legacy_password) {
     test.disabled = true;
-    test.title = '旧密码配置已停用，请先点击「编辑」改用 SSH 私钥并测试保存';
+    test.title = '旧密码配置已停用，请先点击「编辑」保存以切换为系统自动生成密钥';
   }
   return test;
 }
 
-function sshTargetEditorForm({ target = null, probePath, scopeLabel, headingLevel = 'h4', onSave, onCancel, isLive = () => true }) {
+/**
+ * Post-save / on-demand setup guide showing the control-plane generated SSH public key,
+ * one-click authorized_keys install commands, optional relay management commands, and a live「测试连接」CTA.
+ */
+function sshTargetSetupGuide({
+  target,
+  basePath,
+  headingLevel = 'h3',
+  justSaved = false,
+  relayContext = null,
+  isLive = () => true,
+  onVerified = null,
+  onClose = null,
+}) {
+  const box = element('section', '', 'ssh-setup-guide');
+  box.dataset.testid = 'ssh-setup-guide';
+
+  let currentTarget = { ...target };
+  let targetOs = 'posix';
+  let relayPlatform = relayContext?.platform || 'linux-amd64';
+
+  const head = element('div', '', 'ssh-setup-guide-head');
+  const titleWrap = element('div', '', 'ssh-alias-cell');
+  const heading = element(headingLevel, `配置目标机公钥并测试：${currentTarget.alias}`, headingLevel === 'h3' ? 'card-sub' : '');
+  const stateBadge = badge(currentTarget.verified ? '已验证启用' : '待测试（未启用）', currentTarget.verified ? 'success' : 'warning');
+  titleWrap.append(heading, stateBadge);
+  head.append(titleWrap);
+
+  const closeBtn = button(currentTarget.verified ? '关闭' : '稍后测试（关闭）', () => {
+    if (onClose) onClose();
+  }, 'quiet');
+  closeBtn.dataset.testid = 'ssh-guide-close';
+
+  const summaryNote = element(
+    'p',
+    justSaved
+      ? `主机「${currentTarget.alias}」已保存！系统已自动生成专用 Ed25519 私钥并加密保存在控制面。请按下方步骤将公钥添加到目标机器，完成后点击「测试连接」验证并启用；也可先关闭，稍后随时在列表中测试。`
+      : `该主机的 SSH 私钥由系统自动生成并加密保存在控制面（绝不进入容器或浏览器）。将下方公钥添加到目标机器的 authorized_keys 后即可通过「测试连接」核验启用。`,
+    'ssh-key-only-notice',
+  );
+
+  const copyStatus = element('p', '', 'ssh-target-status muted');
+  copyStatus.setAttribute('role', 'status');
+
+  // Public key card
+  const pubBlock = element('div', '', 'ssh-pubkey-card');
+  pubBlock.dataset.testid = 'ssh-pubkey-card';
+  const pubKeyText = currentTarget.authorized_key || '';
+  const pubPre = element('pre', pubKeyText || '（旧密码记录尚未生成密钥，请先编辑保存升级为系统生成密钥）', 'code ssh-pubkey-pre');
+  pubPre.dataset.testid = 'ssh-public-key-text';
+
+  const copyPubBtn = button('复制公钥', () => sshCopyText(pubKeyText, copyStatus, '已复制系统生成的 SSH 公钥。'), 'btn-secondary');
+  copyPubBtn.dataset.testid = 'ssh-copy-public-key';
+  copyPubBtn.disabled = !pubKeyText;
+
+  // Target OS switch for one-click authorized_keys setup command
+  const osSwitch = element('div', '', 'ssh-mode-switch');
+  osSwitch.setAttribute('role', 'group');
+  osSwitch.setAttribute('aria-label', '选择目标主机系统以生成公钥配置命令');
+  const posixBtn = button('Linux / macOS 一键配置命令', () => setTargetOs('posix'), 'btn-secondary ssh-mode-btn is-active');
+  posixBtn.dataset.sshPubOs = 'posix';
+  const winBtn = button('Windows OpenSSH 一键配置命令', () => setTargetOs('windows'), 'quiet ssh-mode-btn');
+  winBtn.dataset.sshPubOs = 'windows';
+  osSwitch.append(posixBtn, winBtn);
+
+  const installCmdPre = element('pre', '', 'code compute-node-command');
+  installCmdPre.dataset.testid = 'ssh-authorized-keys-cmd';
+  const copyInstallBtn = button('复制公钥配置命令', () => sshCopyText(installCmdPre.textContent || '', copyStatus, '已复制目标机公钥配置命令，使用目标用户登录机器粘贴执行即可。'), 'btn-secondary');
+  copyInstallBtn.dataset.testid = 'ssh-copy-auth-cmd';
+  copyInstallBtn.disabled = !pubKeyText;
+  const osNote = element('p', '', 'muted ssh-target-meta');
+
+  const setTargetOs = nextOs => {
+    targetOs = nextOs;
+    posixBtn.setAttribute('aria-pressed', nextOs === 'posix' ? 'true' : 'false');
+    winBtn.setAttribute('aria-pressed', nextOs === 'windows' ? 'true' : 'false');
+    posixBtn.className = nextOs === 'posix' ? 'btn-secondary ssh-mode-btn is-active' : 'quiet ssh-mode-btn';
+    winBtn.className = nextOs === 'windows' ? 'btn-secondary ssh-mode-btn is-active' : 'quiet ssh-mode-btn';
+    installCmdPre.textContent = pubKeyText ? sshBuildAuthorizedKeyInstallCommand(pubKeyText, nextOs) : '';
+    osNote.textContent = nextOs === 'windows'
+      ? `请以目标用户（${currentTarget.username || '对应账号'}）在 PowerShell 执行；命令会通过 whoami /groups 检查 Windows Administrators 组成员身份（即使非提权终端也能识别并提示「以管理员身份运行」写入 %ProgramData%\\ssh\\administrators_authorized_keys 及修正 ACL），普通用户直接写入 ~/.ssh/authorized_keys。`
+      : `请以目标用户（${currentTarget.username || '对应账号'}）在目标主机终端执行，命令会自动创建 ~/.ssh、去重写入公钥并设置 700/600 权限。`;
+  };
+  setTargetOs('posix');
+
+  const guideSteps = element('ol', '', 'ssh-guide-steps');
+  const stepItems = [
+    `目标连接地址：${sshTargetAddressText(currentTarget)}${currentTarget.relay_node ? `（经反向中转：${currentTarget.relay_node_name || currentTarget.relay_node}）` : ''}。`,
+    '使用上方目标登录用户登录到被连接的机器，执行「一键配置命令」（或手动将上方公钥追加到 ~/.ssh/authorized_keys 新行）。',
+  ];
+  if (currentTarget.has_jump && currentTarget.jump_address) {
+    stepItems.push(`当前配置了跳板机（${currentTarget.jump_address}），请将同一份系统公钥一并添加到跳板机的 ~/.ssh/authorized_keys。`);
+  }
+  stepItems.push('确保目标机 sshd 已启用公钥认证（PubkeyAuthentication yes），完成后点击下方「测试连接」核验主机指纹并启用。');
+  for (const text of stepItems) guideSteps.append(element('li', text));
+
+  const pubActions = element('div', '', 'actions');
+  pubActions.append(copyPubBtn, copyInstallBtn);
+  pubBlock.append(
+    element('strong', '系统生成的 SSH 公钥（无需手动提供私钥）'),
+    pubPre,
+    osSwitch,
+    installCmdPre,
+    osNote,
+    pubActions,
+    copyStatus,
+    guideSteps,
+  );
+
+  // Optional reverse relay command & management reminder block
+  let relayExtra = null;
+  if (currentTarget.relay_node) {
+    relayExtra = element('details', '', 'fold ssh-guide-relay-fold');
+    relayExtra.dataset.testid = 'ssh-guide-relay-fold';
+    relayExtra.open = Boolean(relayContext?.pairingToken && !currentTarget.relay_node_connected);
+    relayExtra.append(element('summary', `反向中转运行与管理命令（${currentTarget.relay_node_name || currentTarget.relay_node}）`));
+    const relayBody = element('div', '', 'ssh-relay-target-advanced-body');
+    const platBar = element('div', '', 'ssh-relay-platforms');
+    const manageBlock = sshRelayManagementCommandsBlock(relayPlatform, {
+      origin: sshRelayCurrentOrigin(),
+      nodeId: currentTarget.relay_node,
+      background: relayContext?.background !== false,
+      logFile: relayContext?.logFile || '',
+      defaultLogFile: Boolean(relayContext?.defaultLogFile),
+      allowTarget: relayContext?.allowTargets ? null : (relayContext?.allowTarget || null),
+      allowTargets: relayContext?.allowTargets || undefined,
+      addAllowTargets: relayContext?.addAllowTargets || [],
+      clearAllowTargets: Boolean(relayContext?.clearAllowTargets),
+      allowCidrs: relayContext?.allowCidrs || [],
+      clearAllowCidrs: Boolean(relayContext?.clearAllowCidrs),
+      noDefaultLoopback: Boolean(relayContext?.noDefaultLoopback),
+      explicitLoopback: Boolean(relayContext?.explicitLoopback),
+      applyPolicy: Boolean(relayContext?.applyPolicy),
+    });
+    let startPre = null;
+    let startCopyStatus = null;
+    if (relayContext?.pairingToken) {
+      startCopyStatus = element('p', '', 'ssh-target-status muted');
+      startCopyStatus.setAttribute('role', 'status');
+      startPre = element('pre', '', 'code compute-node-command');
+      startPre.dataset.testid = 'ssh-guide-relay-start-cmd';
+      const copyStartBtn = button('复制完整中转运行命令', () => sshCopyText(startPre.textContent || '', startCopyStatus, '已复制完整中转运行命令。'), 'btn-secondary');
+      relayBody.append(
+        element('p', '若尚未在目标主机启动反向中转，先执行下方完整命令（已填入本次签发的真实令牌与运行配置）：', 'muted ssh-relay-command-label'),
+        startPre,
+        copyStartBtn,
+        startCopyStatus,
+      );
+    }
+    const updateRelayPlat = nextPlat => {
+      relayPlatform = nextPlat;
+      for (const btn of platBar.querySelectorAll('button')) {
+        const active = btn.dataset.relayPlatform === nextPlat;
+        btn.className = active ? 'btn-secondary ssh-platform-btn is-active' : 'quiet ssh-platform-btn';
+        btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+      }
+      const opts = {
+        origin: sshRelayCurrentOrigin(),
+        nodeId: currentTarget.relay_node,
+        background: relayContext?.background !== false,
+        logFile: relayContext?.logFile || '',
+        defaultLogFile: Boolean(relayContext?.defaultLogFile),
+        allowTarget: relayContext?.allowTargets ? null : (relayContext?.allowTarget || null),
+        allowTargets: relayContext?.allowTargets || undefined,
+        addAllowTargets: relayContext?.addAllowTargets || [],
+        clearAllowTargets: Boolean(relayContext?.clearAllowTargets),
+        allowCidrs: relayContext?.allowCidrs || [],
+        clearAllowCidrs: Boolean(relayContext?.clearAllowCidrs),
+        noDefaultLoopback: Boolean(relayContext?.noDefaultLoopback),
+        explicitLoopback: Boolean(relayContext?.explicitLoopback),
+        applyPolicy: Boolean(relayContext?.applyPolicy),
+        sha256: relayContext?.shaByPlatform?.get(nextPlat) || null,
+      };
+      manageBlock.update(nextPlat, opts);
+      if (startPre && relayContext?.pairingToken) {
+        startPre.textContent = sshRelayBuildCommand(sshRelayCurrentOrigin(), nextPlat, relayContext.pairingToken, opts) || '';
+      }
+    };
+    for (const spec of SSH_RELAY_PLATFORMS) {
+      const b = button(spec.shortLabel, () => updateRelayPlat(spec.platform), 'quiet ssh-platform-btn');
+      b.dataset.relayPlatform = spec.platform;
+      platBar.append(b);
+    }
+    relayBody.prepend(platBar);
+    relayBody.append(manageBlock.root);
+    updateRelayPlat(relayPlatform);
+    relayExtra.append(relayBody);
+  }
+
+  const testStatus = element('p', '', 'ssh-target-status muted');
+  testStatus.setAttribute('role', 'status');
+
+  const testBtn = button(currentTarget.verified ? '重新测试连接' : '测试连接', async () => {
+    testBtn.disabled = true;
+    try {
+      const outcome = await runSshTargetTest({
+        basePath,
+        row: currentTarget,
+        statusEl: testStatus,
+        isLive: () => isLive() && box.isConnected !== false,
+        onVerified: async verified => {
+          currentTarget = {
+            ...currentTarget,
+            verified: true,
+            host_key_sha256: verified?.host_key_sha256 || currentTarget.host_key_sha256,
+          };
+          stateBadge.textContent = '已验证启用';
+          stateBadge.className = 'status success';
+          testBtn.textContent = '重新测试连接';
+          closeBtn.textContent = '完成并关闭';
+          if (onVerified) await onVerified(currentTarget);
+        },
+      });
+      if (outcome.ok && onVerified && currentTarget.verified) {
+        // Already refreshed in onVerified above when transitioning from unverified.
+      }
+    } catch (err) {
+      if (isLive()) sshTargetAnnounce(testStatus, sshTargetErrorText(err), true);
+    } finally {
+      if (isLive() && box.isConnected !== false) testBtn.disabled = false;
+    }
+  }, 'btn-primary');
+  testBtn.dataset.testid = 'ssh-guide-test-btn';
+  if (currentTarget.legacy_password) testBtn.disabled = true;
+
+  const footerActions = element('div', '', 'actions form-actions');
+  footerActions.append(testBtn, closeBtn);
+
+  box.append(head, summaryNote, pubBlock);
+  if (relayExtra) box.append(relayExtra);
+  box.append(testStatus, footerActions);
+  return { root: box, focusEl: copyPubBtn };
+}
+
+function sshTargetEditorForm({ target = null, scopeLabel, headingLevel = 'h4', onSave, onCancel, isLive = () => true }) {
   const form = element('form', '', 'project-form ssh-target-editor');
   form.dataset.testid = 'ssh-target-editor-form';
 
   const initialAddress = sshTargetAddressText(target);
+  const initialParsed = sshRelayParseAddressParts(initialAddress);
   const initialJumpAddress = target?.jump_address ?? '';
+  const initialJumpParsed = sshRelayParseAddressParts(initialJumpAddress);
   const initialRelayNode = target?.relay_node ?? null;
+  const initialRelayHost = target?.host || initialParsed?.host || '127.0.0.1';
+  const initialRelayPort = String(target?.port ?? initialParsed?.port ?? 22);
+  const initialRelayUsername = target?.username || initialParsed?.username || '';
+  const initialIsLanTarget = Boolean(
+    initialRelayNode && (!sshRelayIsLoopbackHost(initialRelayHost) || Boolean(initialJumpAddress)),
+  );
 
   let mode = initialRelayNode ? 'relay' : 'direct';
+  let relayTargetScope = initialIsLanTarget ? 'lan' : 'local';
+  let relaySource = initialRelayNode ? 'existing' : 'new';
+  let relayRunMode = 'background';
+  let selectedPlatform = 'linux-amd64';
   let relayNodes = [];
   let relayLoaded = false;
   let relayLoading = false;
   let selectedRelayId = initialRelayNode || '';
   let binariesCatalog = null;
   let issuedRelayToken = null;
-  let issuedRelayCommands = null;
   let issuedRelayNodeId = null;
+  let generatingRelay = false;
+  let relayPollTimer = null;
+  let lastOnlineNodeId = null;
+
+  const stopRelayPolling = () => {
+    if (relayPollTimer !== null) {
+      clearInterval(relayPollTimer);
+      relayPollTimer = null;
+    }
+  };
+
+  const makeStepHead = (num, title) => {
+    const head = element('div', '', 'ssh-step-head');
+    const badgeNum = element('span', String(num), 'ssh-step-num');
+    badgeNum.setAttribute('aria-hidden', 'true');
+    head.append(badgeNum, element('span', title, 'ssh-step-title'));
+    return head;
+  };
 
   const securityNotice = element(
     'p',
-    '为确保安全，仅支持 SSH 密钥认证，不支持密码登录；私钥仅加密保存在控制面，绝不进入项目电脑容器。',
+    '仅支持 SSH 密钥认证，不支持密码登录。系统会自动为每台主机生成专用 Ed25519 私钥并加密保存在控制面，您无需填写私钥——保存后按指引将系统给出的公钥配置到目标机器即可，且支持先保存、稍后再测试连接。',
     'ssh-key-only-notice',
   );
   securityNotice.dataset.testid = 'ssh-key-only-notice';
@@ -399,24 +1166,68 @@ function sshTargetEditorForm({ target = null, probePath, scopeLabel, headingLeve
   modeSwitch.append(directModeBtn, relayModeBtn);
   modeWrap.append(modeLabel, modeSwitch);
 
-  // Reverse relay configuration + binary download + one-click command panel (lazy-loaded on relay mode).
+  // Shared host alias
+  const alias = input('alias', target?.alias ?? '', { required: true, placeholder: '如 board-01 或 office-mac' });
+  const aliasField = field('主机别名', alias);
+
+  // Direct mode controls
+  const address = input('address', initialAddress, {
+    required: mode === 'direct',
+    spellcheck: false,
+    autocomplete: 'off',
+    placeholder: '如 tester@10.0.1.25:22 或 deploy@[::1]:2222',
+  });
+  const addressField = field('目标地址（username@ip:port）', address);
+  const directAddressHint = note('省略 :port 时默认端口 22，兼容 IPv4、域名与 [IPv6]。容器内仅暴露别名，统一经控制面隧道连接，不暴露真实地址。');
+
+  const directUseJumpWrap = checkbox('direct_use_jump', Boolean(initialJumpAddress && !initialRelayNode), '需要经过跳板机连接');
+  const directUseJump = directUseJumpWrap.querySelector('input');
+  const jumpAddress = input('jump_address', initialJumpAddress, {
+    spellcheck: false,
+    autocomplete: 'off',
+    placeholder: '如 ops@bastion.internal:22',
+  });
+  const directJumpBox = element('div', '', 'ssh-jump-group');
+  directJumpBox.append(
+    field('跳板主机地址（username@ip:port）', jumpAddress),
+    note('无需先单独登记跳板机；请将系统生成的同一份 SSH 公钥同时添加到跳板机与目标机的 authorized_keys。'),
+  );
+
+  const directBasicGrid = element('div', '', 'field-grid');
+  directBasicGrid.append(aliasField, addressField);
+  const directSection = element('div', '', 'ssh-direct-section');
+  directSection.dataset.testid = 'ssh-direct-section';
+  directSection.append(directBasicGrid, directAddressHint, directUseJumpWrap, directJumpBox);
+
+  // Reverse relay mode — Step 1: fill ALL human-understandable info BEFORE generating the command!
   const relayPanel = element('div', '', 'ssh-relay-panel');
   relayPanel.dataset.testid = 'ssh-relay-panel';
   relayPanel.hidden = mode !== 'relay';
 
+  // Relay source switcher (New relay vs Reuse existing relay)
+  const relaySourceWrap = element('div', '', 'ssh-mode-block');
+  relaySourceWrap.dataset.testid = 'ssh-relay-source-block';
+  const relaySourceSwitch = element('div', '', 'ssh-mode-switch');
+  relaySourceSwitch.setAttribute('role', 'group');
+  relaySourceSwitch.setAttribute('aria-label', '反向中转节点来源');
+  const relaySourceNewBtn = button('新建反向中转', () => setRelaySource('new'), 'quiet ssh-mode-btn');
+  relaySourceNewBtn.dataset.relaySource = 'new';
+  const relaySourceExistingBtn = button('使用已有中转', () => setRelaySource('existing'), 'quiet ssh-mode-btn');
+  relaySourceExistingBtn.dataset.relaySource = 'existing';
+  relaySourceSwitch.append(relaySourceNewBtn, relaySourceExistingBtn);
+  relaySourceWrap.append(element('p', '反向中转节点', 'ssh-mode-label'), relaySourceSwitch);
+
+  const newRelayName = input('new_relay_name', '', { placeholder: '如 办公室 Mac、测试机中转（留空默认使用主机别名）' });
+  const newRelayNameField = field('中转名称', newRelayName);
+
   const relaySelect = document.createElement('select');
   relaySelect.name = 'relay_node';
   relaySelect.dataset.testid = 'ssh-relay-select';
-  const relayNodeStatusHost = element('div', '', 'ssh-relay-node-status');
-  relayNodeStatusHost.dataset.testid = 'ssh-relay-node-status';
-  const relayPanelStatus = element('p', '', 'ssh-target-status muted');
-  relayPanelStatus.setAttribute('role', 'status');
-
   const relayRefreshBtn = button('刷新中转状态', async () => {
     relayRefreshBtn.disabled = true;
     sshTargetAnnounce(relayPanelStatus, '', false);
     try {
-      await loadRelayResources(true);
+      await loadRelayResources(true, false);
     } catch (err) {
       if (isLive()) sshTargetAnnounce(relayPanelStatus, '刷新中转状态失败：' + sshTargetErrorText(err), true);
     } finally {
@@ -425,139 +1236,668 @@ function sshTargetEditorForm({ target = null, probePath, scopeLabel, headingLeve
   }, 'quiet');
   relayRefreshBtn.dataset.testid = 'ssh-relay-refresh';
 
-  const relayReissueBtn = button('重签配对令牌', async () => {
-    const id = selectedRelayId;
-    if (!id) return;
-    relayReissueBtn.disabled = true;
-    sshTargetAnnounce(relayPanelStatus, '', false);
-    try {
-      const reissued = await api(`/api/nodes/${encodeURIComponent(id)}/token`, 'POST', { ttl_minutes: 60 });
-      if (!isLive()) return;
-      issuedRelayNodeId = id;
-      issuedRelayToken = reissued?.pairing_token || null;
-      issuedRelayCommands = reissued?.relay_commands || null;
-      sshTargetAnnounce(relayPanelStatus, '已签发新的一次性配对令牌，请复制下方一键命令在目标主机运行。', false);
-      renderRelaySelection();
-    } catch (err) {
-      if (isLive()) sshTargetAnnounce(relayPanelStatus, '重签配对令牌失败：' + sshTargetErrorText(err), true);
-    } finally {
-      if (isLive()) relayReissueBtn.disabled = false;
-    }
-  }, 'quiet');
-  relayReissueBtn.dataset.testid = 'ssh-relay-reissue';
+  const relayPickerRow = element('div', '', 'ssh-relay-picker-row');
+  const relayPickerActions = element('div', '', 'actions ssh-relay-picker-actions');
+  relayPickerActions.append(relayRefreshBtn);
+  relayPickerRow.append(field('选择已有反向中转', relaySelect), relayPickerActions);
 
-  // Inline create relay node sub-form (button-driven, never nested <form>).
-  const newRelayBox = element('div', '', 'ssh-relay-create-box');
-  newRelayBox.dataset.testid = 'ssh-relay-create-box';
-  newRelayBox.hidden = true;
-  const newRelayName = input('new_relay_name', '', { placeholder: '例如：office-mac-relay' });
-  const newRelaySubmit = button('创建并生成命令', async () => {
-    const name = newRelayName.value.trim();
-    if (!name) {
-      sshTargetAnnounce(relayPanelStatus, '请填写新反向中转节点名称。', true);
-      newRelayName.focus();
+  // Target machine choice: Local (the machine running relay) vs Other LAN machine
+  const scopeBlock = element('div', '', 'ssh-mode-block');
+  const scopeSwitch = element('div', '', 'ssh-mode-switch');
+  scopeSwitch.setAttribute('role', 'group');
+  scopeSwitch.setAttribute('aria-label', '要连接的机器位置');
+  scopeSwitch.dataset.testid = 'ssh-relay-scope-switch';
+  const localScopeBtn = button('中转机本机（运行中转的这台机器）', () => setRelayScope('local'), 'quiet ssh-mode-btn');
+  localScopeBtn.dataset.relayScope = 'local';
+  const lanScopeBtn = button('同局域网其他机器 / 设备', () => setRelayScope('lan'), 'quiet ssh-mode-btn');
+  lanScopeBtn.dataset.relayScope = 'lan';
+  scopeSwitch.append(localScopeBtn, lanScopeBtn);
+  scopeBlock.append(element('p', '要连接的机器', 'ssh-mode-label'), scopeSwitch);
+
+  const relayHost = input('relay_host', initialIsLanTarget ? initialRelayHost : '', {
+    spellcheck: false,
+    autocomplete: 'off',
+    placeholder: '如 192.168.1.50 或 board-01.local',
+  });
+  const relayHostField = field('目标机器地址（局域网 IP / 主机名）', relayHost);
+
+  const relayPort = input('relay_port', initialRelayPort, {
+    type: 'number',
+    min: 1,
+    max: 65535,
+    step: 1,
+    placeholder: '22',
+  });
+  const relayPortField = field('SSH 端口', relayPort);
+
+  const relayUsername = input('relay_username', initialRelayUsername, {
+    required: mode === 'relay',
+    spellcheck: false,
+    autocomplete: 'off',
+    placeholder: '如 ubuntu、root 或 macOS 用户名',
+  });
+  const relayUsernameField = field('SSH 登录用户名', relayUsername);
+
+  const relayTargetGrid = element('div', '', 'field-grid');
+  const relayScopeHint = note('');
+
+  // LAN jump host (visible clearly when LAN target selected!)
+  const relayUseJumpWrap = checkbox('relay_use_jump', Boolean(initialRelayNode && initialJumpAddress), '经由局域网内的跳板机再转发到目标机器');
+  const relayUseJump = relayUseJumpWrap.querySelector('input');
+  const relayJumpHost = input('relay_jump_host', initialJumpParsed?.host || '', {
+    spellcheck: false,
+    autocomplete: 'off',
+    placeholder: '如 192.168.1.10',
+  });
+  const relayJumpPort = input('relay_jump_port', String(initialJumpParsed?.port ?? 22), {
+    type: 'number',
+    min: 1,
+    max: 65535,
+    step: 1,
+    placeholder: '22',
+  });
+  const relayJumpUser = input('relay_jump_username', initialJumpParsed?.username || '', {
+    spellcheck: false,
+    autocomplete: 'off',
+    placeholder: '如 ops',
+  });
+  const relayJumpBox = element('div', '', 'ssh-jump-group');
+  const relayJumpGrid = element('div', '', 'field-grid');
+  relayJumpGrid.append(
+    field('跳板机地址（IP / 主机名）', relayJumpHost),
+    field('跳板机端口', relayJumpPort),
+    field('跳板机用户名', relayJumpUser),
+  );
+  relayJumpBox.append(
+    relayJumpGrid,
+    note('勾选后，生成的运行命令会自动放行该跳板机地址，请将系统生成的 SSH 公钥同时添加到跳板机与目标机。'),
+  );
+
+  // Client runtime settings (platform, background daemon vs foreground, log file, extra CIDR/loopback policy)
+  const runtimeBox = element('div', '', 'ssh-relay-runtime-box');
+  runtimeBox.dataset.testid = 'ssh-relay-runtime-box';
+
+  const platformBar = element('div', '', 'ssh-relay-platforms');
+  platformBar.setAttribute('role', 'group');
+  platformBar.setAttribute('aria-label', '选择运行中转程序的机器系统');
+  const platformButtons = SSH_RELAY_PLATFORMS.map(spec => {
+    const btn = button(spec.shortLabel, () => {
+      if (selectedPlatform === spec.platform) return;
+      selectedPlatform = spec.platform;
+      syncFormState();
+    }, 'quiet ssh-platform-btn');
+    btn.dataset.relayPlatform = spec.platform;
+    platformBar.append(btn);
+    return { spec, btn };
+  });
+
+  const runModeSwitch = element('div', '', 'ssh-mode-switch');
+  runModeSwitch.setAttribute('role', 'group');
+  runModeSwitch.setAttribute('aria-label', '中转程序运行方式');
+  runModeSwitch.dataset.testid = 'ssh-relay-run-mode';
+  const bgRunBtn = button('后台持续运行（推荐，守护并支持停止/重启）', () => setRunMode('background'), 'quiet ssh-mode-btn');
+  bgRunBtn.dataset.relayRunMode = 'background';
+  const fgRunBtn = button('前台运行（调试排障用）', () => setRunMode('foreground'), 'quiet ssh-mode-btn');
+  fgRunBtn.dataset.relayRunMode = 'foreground';
+  runModeSwitch.append(bgRunBtn, fgRunBtn);
+
+  const relayLogFile = input('relay_log_file', '', {
+    spellcheck: false,
+    autocomplete: 'off',
+    placeholder: '留空使用默认路径 ~/.bot-ssh-relay/nodes/<节点>/relay.log',
+  });
+  const relayLogField = field('日志文件路径（可选，留空自动按中转隔离）', relayLogFile);
+
+  const extraCidrs = input('relay_allow_cidrs', '', {
+    spellcheck: false,
+    autocomplete: 'off',
+    placeholder: '留空仅放行上方指定目标；可填如 192.168.1.0/24:22（多个用逗号分隔）',
+  });
+  const noDefaultLoopbackWrap = checkbox('relay_no_default_loopback', false, '关闭默认的本机 22 端口放行（仅允许转发到上方明确指定的局域网目标/网段）');
+  const noDefaultLoopbackCheckbox = noDefaultLoopbackWrap.querySelector('input');
+  const clearAllowTargetsWrap = checkbox('relay_clear_allow_targets', false, '重置历史目标白名单（清空旧的 --allow-target，仅保留本次配置）');
+  const clearAllowTargetsCheckbox = clearAllowTargetsWrap.querySelector('input');
+  clearAllowTargetsWrap.hidden = true;
+
+  const savedPolicySummary = element('p', '', 'muted ssh-target-meta');
+  savedPolicySummary.dataset.testid = 'ssh-relay-saved-policy';
+  savedPolicySummary.hidden = true;
+
+  const resetPolicyBtn = button('恢复默认运行策略', () => {
+    relayLogFile.value = '';
+    extraCidrs.value = '';
+    noDefaultLoopbackCheckbox.checked = false;
+    clearAllowTargetsCheckbox.checked = true;
+    relayPolicyDirty = true;
+    syncFormState();
+    renderRelaySelection();
+  }, 'quiet');
+  resetPolicyBtn.dataset.testid = 'ssh-relay-reset-policy';
+  const resetPolicyActions = element('div', '', 'actions');
+  resetPolicyActions.append(resetPolicyBtn);
+  resetPolicyActions.hidden = true;
+
+  const extraPolicyDetails = element('details', '', 'fold ssh-relay-extra-policy');
+  extraPolicyDetails.dataset.testid = 'ssh-relay-extra-policy';
+  extraPolicyDetails.append(element('summary', '更多转发白名单选项（如同时放行整个局域网网段）'));
+  const extraPolicyBody = element('div', '', 'ssh-relay-target-advanced-body');
+  extraPolicyBody.append(
+    savedPolicySummary,
+    field('额外放行局域网网段（格式：CIDR:端口）', extraCidrs),
+    noDefaultLoopbackWrap,
+    clearAllowTargetsWrap,
+    resetPolicyActions,
+    note('所有选项都会自动编入下方完整命令；调整已有中转的策略时会自动生成带显式更新/重置参数的重启命令，无需手动修改命令行。'),
+  );
+  extraPolicyDetails.append(extraPolicyBody);
+
+  runtimeBox.append(
+    element('p', '中转客户端运行设置（自动编入命令，无需手动修改）', 'ssh-mode-label'),
+    element('p', '中转机操作系统', 'muted ssh-target-meta'),
+    platformBar,
+    element('p', '运行方式', 'muted ssh-target-meta'),
+    runModeSwitch,
+    relayLogField,
+    extraPolicyDetails,
+  );
+
+  // Step 2 inside relay mode: Generate complete command CTA + output panel
+  const relayPanelStatus = element('p', '', 'ssh-target-status muted');
+  relayPanelStatus.setAttribute('role', 'status');
+  const relayNodeStatusHost = element('div', '', 'ssh-relay-node-status');
+  relayNodeStatusHost.dataset.testid = 'ssh-relay-node-status';
+
+  const generateRelayCommand = async () => {
+    if (generatingRelay) return;
+    sshTargetAnnounce(relayPanelStatus, '', false);
+
+    // Validate LAN target / jump inputs before generating command so the command is immediately complete & accurate.
+    if (relayTargetScope === 'lan') {
+      const hVal = relayHost.value.trim();
+      if (!hVal || /[\s\0]/.test(hVal)) {
+        sshTargetAnnounce(relayPanelStatus, '请先填写要连接的局域网目标机器 IP 或主机名，再生成完整命令。', true);
+        relayHost.focus();
+        return;
+      }
+      if (relayUseJump.checked) {
+        const jh = relayJumpHost.value.trim();
+        const ju = relayJumpUser.value.trim();
+        const jp = Number(relayJumpPort.value.trim() || '22');
+        if (!jh || !ju || !Number.isSafeInteger(jp) || jp < 1 || jp > 65535) {
+          sshTargetAnnounce(relayPanelStatus, '请完整填写局域网跳板机的地址、端口与用户名，再生成完整命令。', true);
+          (!jh ? relayJumpHost : !ju ? relayJumpUser : relayJumpPort).focus();
+          return;
+        }
+      }
+    }
+    const pNum = Number(relayPort.value.trim() || '22');
+    if (!Number.isSafeInteger(pNum) || pNum < 1 || pNum > 65535) {
+      sshTargetAnnounce(relayPanelStatus, 'SSH 端口须为 1–65535 之间的整数。', true);
+      relayPort.focus();
       return;
     }
-    newRelaySubmit.disabled = true;
-    sshTargetAnnounce(relayPanelStatus, '', false);
+
+    generatingRelay = true;
+    generateCmdBtn.disabled = true;
     try {
-      const created = await api('/api/nodes', 'POST', { name, driver: 'relay', ttl_minutes: 60 });
-      if (!isLive()) return;
-      const node = created?.node;
-      if (node) {
-        relayNodes = [node, ...relayNodes.filter(n => n.id !== node.id)];
-        selectedRelayId = node.id;
-        issuedRelayNodeId = node.id;
-        issuedRelayToken = created?.pairing_token || null;
-        issuedRelayCommands = created?.relay_commands || null;
+      if (relaySource === 'new') {
+        const name = newRelayName.value.trim() || alias.value.trim() || `ssh-relay-${relayNodes.length + 1}`;
+        const created = await api('/api/nodes', 'POST', { name, driver: 'relay', ttl_minutes: 60 });
+        if (!isLive()) return;
+        const node = created?.node;
+        if (node) {
+          relayNodes = [node, ...relayNodes.filter(n => n.id !== node.id)];
+          selectedRelayId = node.id;
+          justCreatedRelayNodeId = node.id;
+          relaySource = 'existing';
+          issuedRelayNodeId = node.id;
+          issuedRelayToken = created?.pairing_token || null;
+        }
+        sshTargetAnnounce(relayPanelStatus, `已创建反向中转「${node?.name || name}」并生成完整运行命令，复制到目标机终端执行即可。`, false);
+      } else {
+        if (!selectedRelayId) {
+          sshTargetAnnounce(relayPanelStatus, '请先选择一个已有反向中转节点，或切换为「新建反向中转」。', true);
+          relaySelect.focus();
+          return;
+        }
+        const reissued = await api(`/api/nodes/${encodeURIComponent(selectedRelayId)}/token`, 'POST', { ttl_minutes: 60 });
+        if (!isLive()) return;
+        issuedRelayNodeId = selectedRelayId;
+        issuedRelayToken = reissued?.pairing_token || null;
+        sshTargetAnnounce(relayPanelStatus, '已签发新的一次性配对令牌并生成完整运行命令，复制到目标机终端执行即可。', false);
       }
-      newRelayName.value = '';
-      newRelayBox.hidden = true;
-      sshTargetAnnounce(relayPanelStatus, `已创建反向中转「${node?.name || name}」，请复制下方命令到目标主机运行；上线后点击「刷新中转状态」。`, false);
       renderRelaySelection();
       syncFormState();
     } catch (err) {
-      if (isLive()) sshTargetAnnounce(relayPanelStatus, '新建反向中转失败：' + sshTargetErrorText(err), true);
+      if (isLive()) sshTargetAnnounce(relayPanelStatus, '生成完整命令失败：' + sshTargetErrorText(err), true);
     } finally {
-      if (isLive()) newRelaySubmit.disabled = false;
+      generatingRelay = false;
+      if (isLive()) generateCmdBtn.disabled = false;
     }
-  }, 'btn-secondary');
-  newRelaySubmit.dataset.testid = 'ssh-relay-create-submit';
-  const newRelayCancel = button('收起', () => { newRelayBox.hidden = true; }, 'quiet');
-  const newRelayActions = element('div', '', 'actions');
-  newRelayActions.append(newRelaySubmit, newRelayCancel);
-  newRelayBox.append(field('新反向中转名称', newRelayName), newRelayActions);
+  };
 
-  const newRelayToggle = button('新建反向中转', () => {
-    newRelayBox.hidden = !newRelayBox.hidden;
-    if (!newRelayBox.hidden) newRelayName.focus();
-  }, 'btn-secondary');
-  newRelayToggle.dataset.testid = 'ssh-relay-new-toggle';
-
-  const relayPickerRow = element('div', '', 'ssh-relay-picker-row');
-  const relayPickerActions = element('div', '', 'actions ssh-relay-picker-actions');
-  relayPickerActions.append(newRelayToggle, relayRefreshBtn, relayReissueBtn);
-  relayPickerRow.append(field('选择反向中转节点', relaySelect), relayPickerActions);
+  const generateCmdBtn = button('生成完整运行命令', () => generateRelayCommand(), 'btn-secondary');
+  generateCmdBtn.dataset.testid = 'ssh-relay-generate-cmd';
+  const generateRow = element('div', '', 'actions ssh-relay-generate-row');
+  generateRow.append(generateCmdBtn);
 
   const downloadSection = sshRelayDownloadSection({
     origin: sshRelayCurrentOrigin(),
+    defaultPlatform: selectedPlatform,
     hasNode: Boolean(selectedRelayId),
+    nodeId: selectedRelayId || null,
+    showPlatformBar: false,
+    onIssueToken: () => generateRelayCommand(),
   });
 
+  const relayDownloadSlot = element('div', '');
+  const relayInstallFold = element('details', '', 'fold ssh-relay-install-fold');
+  relayInstallFold.dataset.testid = 'ssh-relay-install-fold';
+  relayInstallFold.hidden = true;
+  relayInstallFold.append(
+    element('summary', '查看中转管理命令（状态/日志/重启/停止）或重签配对令牌'),
+    element('div', '', 'ssh-relay-target-advanced-body'),
+  );
+  const relayInstallFoldBody = relayInstallFold.lastElementChild;
+
+  const relayStep1Head = makeStepHead(1, '填写中转与目标机器信息');
+  const relayStep2Head = makeStepHead(2, '生成完整运行命令并执行');
+  const relayAliasSlot = element('div', '', 'field-grid');
+
   relayPanel.append(
-    note('适用于目标主机位于办公室局域网、家庭宽带或 NAT 后无公网 IP 的场景。在目标主机下载并运行零依赖单二进制 bot-ssh-relay 主动连回控制面后，即可完成测试与连接。'),
+    relayStep1Head,
+    note('适用于目标主机位于办公室局域网、家庭宽带或 NAT 后无公网 IP 的场景。先填写下方信息，最后点一次按钮即可生成完整运行命令（含后台守护、日志与停止/重启命令），无需手工改参数。'),
+    relaySourceWrap,
+    relayAliasSlot,
     relayPickerRow,
+    scopeBlock,
+    relayTargetGrid,
+    relayScopeHint,
+    relayUseJumpWrap,
+    relayJumpBox,
+    runtimeBox,
+    relayStep2Head,
+    generateRow,
     relayNodeStatusHost,
-    newRelayBox,
     relayPanelStatus,
-    downloadSection.root,
+    relayDownloadSlot,
+    relayInstallFold,
   );
 
-  const renderRelaySelection = () => {
-    relaySelect.replaceChildren();
-    if (!relayNodes.length) {
-      relaySelect.add(new Option(relayLoading ? '正在加载中转节点…' : '暂无反向中转节点，请点击右侧「新建反向中转」', ''));
+  // Existing target's system-generated SSH public key preview + optional rotation inside Edit mode
+  let editKeySection = null;
+  if (target && !target.legacy_password && target.authorized_key) {
+    editKeySection = element('div', '', 'ssh-pubkey-card ssh-edit-key-box');
+    editKeySection.dataset.testid = 'ssh-edit-pubkey-box';
+    const keyStatus = element('p', '', 'ssh-target-status muted');
+    keyStatus.setAttribute('role', 'status');
+    const pubPre = element('pre', target.authorized_key, 'code ssh-pubkey-pre');
+    pubPre.dataset.testid = 'ssh-edit-public-key';
+    const keyActions = element('div', '', 'actions');
+    const copyPub = button('复制当前公钥', () => sshCopyText(target.authorized_key, keyStatus, '已复制当前主机公钥。'), 'quiet');
+    const copyCmd = button('复制公钥配置命令', () => sshCopyText(sshBuildAuthorizedKeyInstallCommand(target.authorized_key, 'posix'), keyStatus, '已复制 Linux/macOS 公钥配置命令。'), 'quiet');
+    const rotateBtn = button('重新生成密钥对', async () => {
+      const ok = await askConfirm({
+        title: `为主机「${target.alias}」重新生成 SSH 密钥对？`,
+        body: [
+          '控制面将生成一对新的 Ed25519 密钥并立即替换旧私钥，当前活跃 SSH 隧道将断开。',
+          '主机状态将变为「待测试」，您需要将新公钥重新配置到目标机器后再测试启用。',
+        ],
+        action: '重新生成密钥',
+        danger: true,
+      });
+      if (!ok || !isLive()) return;
+      rotateBtn.disabled = true;
+      try {
+        stopRelayPolling();
+        await onSave({ regenerate_key: true }, { rotatedKey: true });
+      } catch (err) {
+        if (isLive()) sshTargetAnnounce(keyStatus, sshTargetErrorText(err), true);
+      } finally {
+        if (isLive()) rotateBtn.disabled = false;
+      }
+    }, 'quiet destructive');
+    rotateBtn.dataset.testid = 'ssh-rotate-key-btn';
+    keyActions.append(copyPub, copyCmd, rotateBtn);
+    editKeySection.append(
+      element('strong', '系统已生成的 SSH 公钥'),
+      pubPre,
+      keyActions,
+      keyStatus,
+    );
+  }
+
+  const untrusted = checkbox('allow_untrusted_pr', Boolean(target?.allow_untrusted_pr), '允许不可信 PR 使用此主机');
+  const scopeHint = note('保存配置后系统将自动生成专用 Ed25519 私钥并展示公钥配置指引；测试连接与保存已拆开，您可以先保存下来，随时再测试并启用。');
+  const formStatus = element('p', '', 'ssh-target-status muted');
+  formStatus.setAttribute('role', 'status');
+
+  const save = element('button', target ? '保存更改' : '保存配置', 'btn-primary');
+  save.type = 'submit';
+  save.dataset.testid = 'ssh-target-save-btn';
+  const cancel = button('取消', () => {
+    stopRelayPolling();
+    onCancel();
+  }, 'quiet');
+  const formActions = element('div', '', 'actions form-actions');
+  formActions.append(save, cancel);
+
+  const currentRelayValue = () => (mode === 'relay' && relaySource === 'existing' ? (selectedRelayId || null) : null);
+
+  const effectiveRelayHost = () => (relayTargetScope === 'local' ? '127.0.0.1' : relayHost.value.trim());
+
+  const effectiveRelayJumpAddress = () => {
+    if (relayTargetScope !== 'lan' || !relayUseJump.checked) return '';
+    const u = relayJumpUser.value.trim();
+    const h = relayJumpHost.value.trim();
+    const p = Number(relayJumpPort.value.trim() || '22');
+    if (!u || !h || !Number.isSafeInteger(p) || p < 1 || p > 65535) return '';
+    const fh = h.includes(':') && !h.startsWith('[') ? `[${h}]` : h;
+    return `${u}@${fh}:${p}`;
+  };
+
+  const currentNoDefaultLoopback = () => (
+    mode === 'relay'
+    && Boolean(noDefaultLoopbackCheckbox.checked)
+    && !(relayTargetScope === 'local' && Number(relayPort.value.trim() || '22') === 22)
+  );
+
+  const currentAllowTarget = () => (mode === 'relay'
+    ? sshRelayRequiredAllowTarget(
+      effectiveRelayHost(),
+      relayPort.value,
+      effectiveRelayJumpAddress(),
+      currentNoDefaultLoopback(),
+    )
+    : null);
+
+  const composeRelayAddress = () => {
+    const u = relayUsername.value.trim();
+    const rawHost = effectiveRelayHost();
+    const bareHost = rawHost.startsWith('[') && rawHost.endsWith(']') ? rawHost.slice(1, -1) : rawHost;
+    const rawPort = relayPort.value.trim() || '22';
+    const portNum = Number(rawPort);
+    if (!u) return { ok: false, field: 'username', message: '请填写 SSH 登录用户名。' };
+    if (!bareHost || /[\s\0]/.test(bareHost)) {
+      return { ok: false, field: 'host', message: '请填写有效的局域网目标机器 IP 或主机名。' };
+    }
+    if (!Number.isSafeInteger(portNum) || portNum < 1 || portNum > 65535) {
+      return { ok: false, field: 'port', message: 'SSH 端口须为 1–65535 之间的整数（默认 22）。' };
+    }
+    const formattedHost = bareHost.includes(':') ? `[${bareHost}]` : bareHost;
+    return { ok: true, address: `${u}@${formattedHost}:${portNum}` };
+  };
+
+  const syncRelayPolling = selectedOnline => {
+    const shouldPoll = mode === 'relay'
+      && relaySource === 'existing'
+      && Boolean(selectedRelayId)
+      && !selectedOnline
+      && isLive()
+      && form.isConnected !== false;
+    if (!shouldPoll) {
+      stopRelayPolling();
+      return;
+    }
+    if (relayPollTimer === null) {
+      relayPollTimer = setInterval(() => {
+        if (!isLive() || form.isConnected === false || mode !== 'relay' || !selectedRelayId) {
+          stopRelayPolling();
+          return;
+        }
+        if (relayLoading) return;
+        void loadRelayResources(true, true).catch(() => {});
+      }, 4000);
+    }
+  };
+
+  let lastRelaySelectKey = null;
+  let lastRelayStatusKey = null;
+  let hydratedRelayNodeId = null;
+  let relayPolicyDirty = false;
+  let justCreatedRelayNodeId = null;
+
+  const extractRelaySavedPolicy = node => {
+    const m = node && typeof node.metrics === 'object' && node.metrics ? node.metrics : null;
+    if (!m) return null;
+    const hasFields = Array.isArray(m.relay_allow_targets)
+      || Array.isArray(m.relay_allow_cidrs)
+      || typeof m.relay_no_default_loopback === 'boolean'
+      || typeof m.relay_log_file === 'string';
+    if (!hasFields) return null;
+    const allowTargets = Array.isArray(m.relay_allow_targets)
+      ? m.relay_allow_targets.map(s => String(s || '').trim()).filter(Boolean)
+      : [];
+    const allowCidrs = Array.isArray(m.relay_allow_cidrs)
+      ? m.relay_allow_cidrs.map(s => String(s || '').trim()).filter(Boolean)
+      : [];
+    const noDefaultLoopback = Boolean(m.relay_no_default_loopback);
+    const logFile = typeof m.relay_log_file === 'string' ? m.relay_log_file.trim() : '';
+    const isDefaultLog = !logFile || /[/\\]\.bot-ssh-relay[/\\](?:nodes[/\\][^/\\]+[/\\])?relay\.log$/i.test(logFile);
+    return { allowTargets, allowCidrs, noDefaultLoopback, logFile, isDefaultLog };
+  };
+
+  const isPendingFreshRelay = selected => Boolean(
+    selected
+    && selected.id === justCreatedRelayNodeId
+    && !(selected.connected || selected.ws_connected || selected.status === 'online')
+    && selected.status !== 'offline',
+  );
+
+  const hydrateRelayPolicyIfNeeded = selected => {
+    if (!selected || relaySource !== 'existing') {
+      hydratedRelayNodeId = null;
+      savedPolicySummary.hidden = true;
+      clearAllowTargetsWrap.hidden = true;
+      resetPolicyActions.hidden = true;
+      return;
+    }
+    const isExistingPaired = !isPendingFreshRelay(selected);
+    clearAllowTargetsWrap.hidden = !isExistingPaired;
+    resetPolicyActions.hidden = !isExistingPaired;
+    const saved = extractRelaySavedPolicy(selected);
+    if (saved) {
+      const parts = [];
+      parts.push(saved.allowTargets.length ? `目标 ${saved.allowTargets.join('、')}` : '无额外目标');
+      if (saved.allowCidrs.length) parts.push(`网段 ${saved.allowCidrs.join('、')}`);
+      parts.push(saved.noDefaultLoopback ? '已关闭本机 22' : '允许本机 22');
+      parts.push(saved.isDefaultLog ? '默认日志路径' : `日志 ${saved.logFile}`);
+      savedPolicySummary.textContent = `当前中转已生效策略：${parts.join(' · ')}`;
+      savedPolicySummary.hidden = false;
     } else {
-      relaySelect.add(new Option('请选择反向中转节点…', ''));
+      savedPolicySummary.hidden = true;
+    }
+    if (hydratedRelayNodeId !== selected.id) {
+      hydratedRelayNodeId = selected.id;
+      if (isExistingPaired && saved) {
+        extraCidrs.value = saved.allowCidrs.join(', ');
+        noDefaultLoopbackCheckbox.checked = saved.noDefaultLoopback;
+        relayLogFile.value = saved.isDefaultLog ? '' : saved.logFile;
+        clearAllowTargetsCheckbox.checked = false;
+        relayPolicyDirty = false;
+      } else if (isExistingPaired) {
+        clearAllowTargetsCheckbox.checked = false;
+        relayPolicyDirty = false;
+      }
+    }
+  };
+
+  const computeRelayCommandPatch = selected => {
+    const targetSpec = currentAllowTarget();
+    const formCidrs = sshRelayParseCidrsInput(extraCidrs.value);
+    const formNoLoopback = currentNoDefaultLoopback();
+    const formLog = relayLogFile.value.trim();
+
+    if (relaySource === 'new' || !selected || isPendingFreshRelay(selected)) {
+      return {
+        allowTarget: null,
+        allowTargets: targetSpec ? [targetSpec] : [],
+        addAllowTargets: [],
+        clearAllowTargets: false,
+        allowCidrs: formCidrs,
+        clearAllowCidrs: false,
+        noDefaultLoopback: formNoLoopback,
+        explicitLoopback: false,
+        logFile: formLog,
+        defaultLogFile: false,
+        applyPolicy: false,
+      };
+    }
+
+    const saved = extractRelaySavedPolicy(selected);
+    const clearTargets = Boolean(clearAllowTargetsCheckbox.checked);
+    const cidrsChanged = saved
+      ? JSON.stringify([...formCidrs].sort()) !== JSON.stringify([...saved.allowCidrs].sort())
+      : formCidrs.length > 0;
+    const loopbackChanged = saved
+      ? formNoLoopback !== saved.noDefaultLoopback
+      : formNoLoopback;
+    const savedCustomLog = saved && !saved.isDefaultLog ? saved.logFile : '';
+    const logChanged = formLog !== savedCustomLog;
+    const targetMissing = Boolean(targetSpec && saved && !saved.allowTargets.includes(targetSpec));
+    const needsApply = relayPolicyDirty || clearTargets || cidrsChanged || loopbackChanged || logChanged || targetMissing;
+
+    if (!needsApply) {
+      return {
+        allowTarget: null,
+        allowTargets: [],
+        addAllowTargets: targetSpec ? [targetSpec] : [],
+        clearAllowTargets: false,
+        allowCidrs: [],
+        clearAllowCidrs: false,
+        noDefaultLoopback: false,
+        explicitLoopback: false,
+        logFile: '',
+        defaultLogFile: false,
+        applyPolicy: false,
+      };
+    }
+
+    return {
+      allowTarget: null,
+      allowTargets: [],
+      addAllowTargets: targetSpec ? [targetSpec] : [],
+      clearAllowTargets: clearTargets,
+      allowCidrs: formCidrs,
+      clearAllowCidrs: formCidrs.length === 0,
+      noDefaultLoopback: formNoLoopback,
+      explicitLoopback: !formNoLoopback,
+      logFile: formLog,
+      defaultLogFile: formLog === '',
+      applyPolicy: true,
+    };
+  };
+
+  const renderRelaySelection = () => {
+    const selectEntries = [];
+    if (!relayNodes.length) {
+      selectEntries.push([relayLoading ? '正在加载中转节点…' : '暂无反向中转节点', '']);
+    } else {
+      selectEntries.push(['请选择已有反向中转…', '']);
       for (const node of relayNodes) {
         const [stLabel] = sshRelayStatusBadgeInfo(node.status, node.connected || node.ws_connected);
-        const opt = new Option(`${node.name}（${node.id} · ${stLabel}）`, node.id);
-        relaySelect.add(opt);
+        selectEntries.push([`${node.name}（${node.id} · ${stLabel}）`, node.id]);
       }
     }
     if (selectedRelayId && !relayNodes.some(n => n.id === selectedRelayId)) {
-      relaySelect.add(new Option(`${selectedRelayId}（未找到或已撤销）`, selectedRelayId));
+      selectEntries.push([`${selectedRelayId}（未找到或已撤销）`, selectedRelayId]);
     }
-    relaySelect.value = selectedRelayId || '';
-
-    const selected = relayNodes.find(n => n.id === selectedRelayId) || null;
-    relayReissueBtn.hidden = !selected;
-    relayNodeStatusHost.replaceChildren();
-    if (selected) {
-      const online = Boolean(selected.connected || selected.ws_connected || selected.status === 'online');
-      const [label, tone] = sshRelayStatusBadgeInfo(selected.status, online);
-      relayNodeStatusHost.append(
-        badge(label, tone),
-        element(
-          'span',
-          online
-            ? '中转已上线，填写下方目标地址（默认 127.0.0.1:22）与 SSH 私钥后点击「测试连接并保存」。'
-            : '等待目标主机运行下方命令连回控制面，启动后点击「刷新中转状态」。',
-          'muted',
-        ),
-      );
-    } else if (selectedRelayId) {
-      relayNodeStatusHost.append(badge('节点缺失或已撤销', 'danger'), element('span', '请改选或新建反向中转节点。', 'muted'));
+    const selectKey = JSON.stringify(selectEntries);
+    if (selectKey !== lastRelaySelectKey) {
+      lastRelaySelectKey = selectKey;
+      relaySelect.replaceChildren();
+      for (const [label, value] of selectEntries) {
+        relaySelect.add(new Option(label, value));
+      }
+    }
+    if (relaySelect.value !== (selectedRelayId || '')) {
+      relaySelect.value = selectedRelayId || '';
     }
 
-    const tokenForSelected = issuedRelayNodeId === selectedRelayId ? issuedRelayToken : null;
-    const cmdsForSelected = issuedRelayNodeId === selectedRelayId ? issuedRelayCommands : null;
+    const hasExistingNodes = relayNodes.length > 0 || Boolean(selectedRelayId);
+    relaySourceWrap.hidden = !hasExistingNodes;
+    if (!hasExistingNodes && relayLoaded) relaySource = 'new';
+
+    relaySourceNewBtn.setAttribute('aria-pressed', relaySource === 'new' ? 'true' : 'false');
+    relaySourceExistingBtn.setAttribute('aria-pressed', relaySource === 'existing' ? 'true' : 'false');
+    relaySourceNewBtn.className = relaySource === 'new' ? 'btn-secondary ssh-mode-btn is-active' : 'quiet ssh-mode-btn';
+    relaySourceExistingBtn.className = relaySource === 'existing' ? 'btn-secondary ssh-mode-btn is-active' : 'quiet ssh-mode-btn';
+
+    newRelayNameField.hidden = relaySource !== 'new';
+    relayPickerRow.hidden = relaySource !== 'existing';
+
+    const selected = relaySource === 'existing' ? (relayNodes.find(n => n.id === selectedRelayId) || null) : null;
+    const online = Boolean(selected && (selected.connected || selected.ws_connected || selected.status === 'online'));
+    hydrateRelayPolicyIfNeeded(selected);
+    const policyPatch = computeRelayCommandPatch(selected);
+
+    const tokenForSelected = selected && issuedRelayNodeId === selected.id ? issuedRelayToken : null;
+    generateCmdBtn.textContent = relaySource === 'new'
+      ? '生成完整运行命令'
+      : (tokenForSelected
+        ? '重签令牌并更新命令'
+        : (online || selected?.status === 'offline' ? '重签令牌并生成完整命令' : '生成完整运行命令'));
+    generateRow.hidden = Boolean(selected && online && !tokenForSelected);
+
+    const statusKey = JSON.stringify([
+      relaySource,
+      selected?.id || null,
+      selectedRelayId || null,
+      selected?.status || null,
+      online,
+      Boolean(tokenForSelected),
+      policyPatch.applyPolicy,
+    ]);
+    if (statusKey !== lastRelayStatusKey) {
+      lastRelayStatusKey = statusKey;
+      relayNodeStatusHost.replaceChildren();
+      if (selected) {
+        const [label, tone] = sshRelayStatusBadgeInfo(selected.status, online);
+        relayNodeStatusHost.append(
+          badge(label, tone),
+          element(
+            'span',
+            online
+              ? (policyPatch.applyPolicy
+                ? '中转已在线，但上方运行策略或目标白名单已变更；请在目标主机执行下方重启命令使新策略生效。'
+                : '中转已在线。可直接点击下方「保存配置」，保存后按指引将系统生成的公钥配置到目标机器即可测试连接。')
+              : (tokenForSelected
+                ? '等待目标主机执行下方完整命令连回控制面（连上后将自动刷新状态）；您也可以先点击「保存配置」，稍后再测试。'
+                : '该中转尚未在线；可直接启动已配对的中转，或点击上方按钮生成完整运行命令。'),
+            'muted',
+          ),
+        );
+      } else if (relaySource === 'existing' && selectedRelayId) {
+        relayNodeStatusHost.append(badge('节点缺失或已撤销', 'danger'), element('span', '请改选其他中转或切换为「新建反向中转」。', 'muted'));
+      }
+    }
+
     downloadSection.update({
       catalog: binariesCatalog,
+      selectedPlatform,
       pairingToken: tokenForSelected,
-      relayCommands: cmdsForSelected,
       hasNode: Boolean(selected),
+      nodeId: selected?.id || null,
+      nodeOnline: online,
+      nodeStatus: selected?.status || null,
+      background: relayRunMode === 'background',
+      ...policyPatch,
     });
+
+    const foldInstall = Boolean(selected && online && !tokenForSelected && !policyPatch.applyPolicy);
+    if (foldInstall) {
+      relayInstallFold.hidden = false;
+      if (downloadSection.root.parentElement !== relayInstallFoldBody) {
+        relayInstallFoldBody.append(downloadSection.root);
+      }
+    } else {
+      relayInstallFold.hidden = true;
+      if (downloadSection.root.parentElement !== relayDownloadSlot) {
+        relayDownloadSlot.append(downloadSection.root);
+      }
+    }
+
+    syncRelayPolling(online);
   };
 
   relaySelect.addEventListener('change', () => {
@@ -566,23 +1906,44 @@ function sshTargetEditorForm({ target = null, probePath, scopeLabel, headingLeve
     syncFormState();
   });
 
-  const loadRelayResources = async (force = false) => {
+  const loadRelayResources = async (force = false, silent = false) => {
     if (relayLoading && !force) return;
+    const hadLoaded = relayLoaded;
+    const prevSelected = relayNodes.find(n => n.id === selectedRelayId) || null;
+    const wasOnline = Boolean(prevSelected && (prevSelected.connected || prevSelected.ws_connected || prevSelected.status === 'online'));
     relayLoading = true;
-    renderRelaySelection();
+    if (!silent) renderRelaySelection();
     try {
       const [nodesRes, binsRes] = await Promise.all([
         api('/api/nodes'),
-        api('/api/relay-binaries').catch(() => null),
+        binariesCatalog && silent ? Promise.resolve(null) : api('/api/relay-binaries').catch(() => null),
       ]);
       if (!isLive()) return;
       const allNodes = Array.isArray(nodesRes?.nodes) ? nodesRes.nodes : [];
       relayNodes = allNodes.filter(n => n.driver === 'relay' && n.status !== 'revoked');
       if (binsRes && typeof binsRes === 'object') binariesCatalog = binsRes;
-      if (!selectedRelayId && relayNodes.length === 1) {
+      if (!selectedRelayId && relayNodes.length === 1 && target) {
         selectedRelayId = relayNodes[0].id;
       }
       relayLoaded = true;
+      const nowSelected = relayNodes.find(n => n.id === selectedRelayId) || null;
+      const nowOnline = Boolean(nowSelected && (nowSelected.connected || nowSelected.ws_connected || nowSelected.status === 'online'));
+      if (nowSelected && nowOnline && justCreatedRelayNodeId === nowSelected.id) {
+        justCreatedRelayNodeId = null;
+        hydratedRelayNodeId = null;
+        if (issuedRelayNodeId === nowSelected.id) {
+          issuedRelayToken = null;
+          issuedRelayNodeId = null;
+        }
+      }
+      if (hadLoaded && nowSelected && nowOnline && !wasOnline && lastOnlineNodeId !== nowSelected.id) {
+        lastOnlineNodeId = nowSelected.id;
+        if (issuedRelayNodeId === nowSelected.id) {
+          issuedRelayToken = null;
+          issuedRelayNodeId = null;
+        }
+        sshTargetAnnounce(relayPanelStatus, `反向中转「${nowSelected.name}」已上线。`, false);
+      }
     } finally {
       relayLoading = false;
       if (isLive()) {
@@ -592,71 +1953,27 @@ function sshTargetEditorForm({ target = null, probePath, scopeLabel, headingLeve
     }
   };
 
-  const alias = input('alias', target?.alias ?? '', { required: true, placeholder: '如 board-01' });
-  const address = input('address', initialAddress, {
-    required: true,
-    spellcheck: false,
-    autocomplete: 'off',
-    placeholder: '如 tester@10.0.1.25:22 或 deploy@[::1]:2222',
-  });
-  const privateKey = textarea('private_key', '', {
-    rows: 4,
-    spellcheck: false,
-    autocomplete: 'off',
-    className: 'code',
-    placeholder: '-----BEGIN OPENSSH PRIVATE KEY-----',
-  });
-  privateKey.required = !target || Boolean(target.legacy_password);
+  function setRelaySource(nextSource) {
+    if (relaySource === nextSource) return;
+    relaySource = nextSource;
+    if (nextSource === 'existing' && !selectedRelayId && relayNodes.length === 1) {
+      selectedRelayId = relayNodes[0].id;
+    }
+    renderRelaySelection();
+    syncFormState();
+  }
 
-  const jumpAddress = input('jump_address', initialJumpAddress, {
-    spellcheck: false,
-    autocomplete: 'off',
-    placeholder: '留空表示直连，如 ops@bastion.internal:22',
-  });
-  const jumpPrivateKey = textarea('jump_private_key', '', {
-    rows: 3,
-    spellcheck: false,
-    autocomplete: 'off',
-    className: 'code',
-    placeholder: '留空默认复用目标私钥',
-  });
-  const reuseJumpWrap = target?.has_jump_private_key
-    ? checkbox('reuse_target_key_for_jump', false, '跳板机改用目标私钥（清除已保存的独立跳板私钥）')
-    : null;
-  const reuseJumpCheckbox = reuseJumpWrap ? reuseJumpWrap.querySelector('input') : null;
+  function setRelayScope(nextScope) {
+    if (relayTargetScope === nextScope) return;
+    relayTargetScope = nextScope;
+    syncFormState();
+  }
 
-  const jumpKeyWrap = element('div', '', 'ssh-jump-key-wrap');
-  const jumpKeyNote = note(
-    target?.has_jump_private_key
-      ? '当前已保存独立跳板私钥，留空将继续保留；填写新私钥可替换，或勾选下方选项改用目标私钥。'
-      : '留空默认复用上方目标私钥；仅当跳板机使用独立私钥时填写。',
-  );
-  jumpKeyWrap.append(field('跳板主机私钥（可选）', jumpPrivateKey), jumpKeyNote);
-  if (reuseJumpWrap) jumpKeyWrap.append(reuseJumpWrap);
-
-  const untrusted = checkbox('allow_untrusted_pr', Boolean(target?.allow_untrusted_pr), '允许不可信 PR 使用此主机');
-  const formStatus = element('p', '', 'ssh-target-status muted');
-  formStatus.setAttribute('role', 'status');
-
-  const save = element('button', '测试连接并保存', 'btn-primary');
-  save.type = 'submit';
-  const cancel = button('取消', () => onCancel(), 'quiet');
-  const formActions = element('div', '', 'actions form-actions');
-  formActions.append(save, cancel);
-
-  const addressHint = note('');
-
-  const currentRelayValue = () => (mode === 'relay' ? (selectedRelayId || null) : null);
-
-  const needsProbe = () => !target
-    || !target.verified
-    || Boolean(target.legacy_password)
-    || address.value.trim() !== initialAddress
-    || jumpAddress.value.trim() !== initialJumpAddress
-    || currentRelayValue() !== initialRelayNode
-    || Boolean(privateKey.value.trim())
-    || Boolean(jumpAddress.value.trim() && jumpPrivateKey.value.trim())
-    || Boolean(reuseJumpCheckbox && reuseJumpCheckbox.checked);
+  function setRunMode(nextRunMode) {
+    if (relayRunMode === nextRunMode) return;
+    relayRunMode = nextRunMode;
+    syncFormState();
+  }
 
   const syncFormState = () => {
     const isRelay = mode === 'relay';
@@ -664,83 +1981,168 @@ function sshTargetEditorForm({ target = null, probePath, scopeLabel, headingLeve
     relayModeBtn.setAttribute('aria-pressed', isRelay ? 'true' : 'false');
     directModeBtn.className = isRelay ? 'quiet ssh-mode-btn' : 'btn-secondary ssh-mode-btn is-active';
     relayModeBtn.className = isRelay ? 'btn-secondary ssh-mode-btn is-active' : 'quiet ssh-mode-btn';
+
+    directSection.hidden = isRelay;
     relayPanel.hidden = !isRelay;
+    address.required = !isRelay;
+    relayUsername.required = isRelay;
 
-    address.placeholder = isRelay
-      ? '如 ubuntu@127.0.0.1:22（中转机本机 SSH）'
-      : '如 tester@10.0.1.25:22 或 deploy@[::1]:2222';
-    addressHint.textContent = isRelay
-      ? '反向中转模式下目标地址从中转机视角解析：连接中转机本机填 <用户名>@127.0.0.1:22；访问同局域网其他主机请同时为 bot-ssh-relay 追加 --allow-target。容器内仅暴露别名，不暴露真实地址。'
-      : '省略 :port 时默认端口 22，兼容 IPv4、域名与 [IPv6]。容器内仅暴露别名，统一通过控制面隧道访问，不暴露真实地址。';
+    if (isRelay) {
+      if (relaySource === 'new') {
+        if (aliasField.parentElement !== relayAliasSlot || newRelayNameField.parentElement !== relayAliasSlot) {
+          relayAliasSlot.replaceChildren(aliasField, newRelayNameField);
+        }
+        relayAliasSlot.className = 'field-grid';
+      } else {
+        if (aliasField.parentElement !== relayAliasSlot || relayAliasSlot.children.length !== 1) {
+          relayAliasSlot.replaceChildren(aliasField);
+        }
+        relayAliasSlot.className = 'ssh-single-field-slot';
+      }
+      const isLan = relayTargetScope === 'lan';
+      localScopeBtn.setAttribute('aria-pressed', isLan ? 'false' : 'true');
+      lanScopeBtn.setAttribute('aria-pressed', isLan ? 'true' : 'false');
+      localScopeBtn.className = isLan ? 'quiet ssh-mode-btn' : 'btn-secondary ssh-mode-btn is-active';
+      lanScopeBtn.className = isLan ? 'btn-secondary ssh-mode-btn is-active' : 'quiet ssh-mode-btn';
 
-    const hasJump = jumpAddress.value.trim() !== '';
-    jumpKeyWrap.hidden = !hasJump;
-    if (reuseJumpCheckbox) {
-      jumpPrivateKey.disabled = reuseJumpCheckbox.checked;
-      if (reuseJumpCheckbox.checked) jumpPrivateKey.value = '';
+      if (isLan) {
+        if (relayHostField.parentElement !== relayTargetGrid || relayTargetGrid.children.length !== 3) {
+          relayTargetGrid.replaceChildren(relayHostField, relayPortField, relayUsernameField);
+        }
+        relayHost.required = true;
+        relayUseJumpWrap.hidden = false;
+        relayJumpBox.hidden = !relayUseJump.checked;
+        relayScopeHint.textContent = '中转程序将作为内网入口转发到上述局域网机器，生成的运行命令会自动附带 --allow-target 白名单参数。';
+      } else {
+        if (relayUsernameField.parentElement !== relayTargetGrid || relayTargetGrid.children.length !== 2) {
+          relayTargetGrid.replaceChildren(relayUsernameField, relayPortField);
+        }
+        relayHost.required = false;
+        relayUseJumpWrap.hidden = true;
+        relayJumpBox.hidden = true;
+        const pVal = Number(relayPort.value.trim() || '22');
+        relayScopeHint.textContent = pVal !== 22
+          ? `将连接中转机本机 127.0.0.1:${pVal}，生成的运行命令会自动附带 --allow-target '127.0.0.1:${pVal}'。`
+          : '将直接连接运行 bot-ssh-relay 的本机 SSH（127.0.0.1:22），采用最小权限白名单。';
+      }
+
+      for (const { spec, btn } of platformButtons) {
+        const active = spec.platform === selectedPlatform;
+        btn.className = active ? 'btn-secondary ssh-platform-btn is-active' : 'quiet ssh-platform-btn';
+        btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+      }
+
+      const isBg = relayRunMode === 'background';
+      bgRunBtn.setAttribute('aria-pressed', isBg ? 'true' : 'false');
+      fgRunBtn.setAttribute('aria-pressed', isBg ? 'false' : 'true');
+      bgRunBtn.className = isBg ? 'btn-secondary ssh-mode-btn is-active' : 'quiet ssh-mode-btn';
+      fgRunBtn.className = isBg ? 'quiet ssh-mode-btn' : 'btn-secondary ssh-mode-btn is-active';
+
+      const defaultLogPreview = sshRelayDefaultLogPath(selectedPlatform, relaySource === 'existing' ? selectedRelayId : null);
+      relayLogFile.placeholder = isBg
+        ? `留空自动使用 ${defaultLogPreview}`
+        : `前台模式可选写日志文件，如 ${defaultLogPreview}`;
+
+      const localDefault22 = !isLan && Number(relayPort.value.trim() || '22') === 22;
+      noDefaultLoopbackCheckbox.disabled = localDefault22;
+      if (localDefault22 && noDefaultLoopbackCheckbox.checked) {
+        noDefaultLoopbackCheckbox.checked = false;
+      }
+
+      const selected = relaySource === 'existing' ? (relayNodes.find(n => n.id === selectedRelayId) || null) : null;
+      const online = Boolean(selected && (selected.connected || selected.ws_connected || selected.status === 'online'));
+      const policyPatch = computeRelayCommandPatch(selected);
+      downloadSection.update({
+        selectedPlatform,
+        background: isBg,
+        ...policyPatch,
+      });
+      if (selected && online) {
+        const tokenForSelected = issuedRelayNodeId === selected.id ? issuedRelayToken : null;
+        const foldInstall = Boolean(!tokenForSelected && !policyPatch.applyPolicy);
+        if (foldInstall) {
+          relayInstallFold.hidden = false;
+          if (downloadSection.root.parentElement !== relayInstallFoldBody) {
+            relayInstallFoldBody.append(downloadSection.root);
+          }
+        } else {
+          relayInstallFold.hidden = true;
+          if (downloadSection.root.parentElement !== relayDownloadSlot) {
+            relayDownloadSlot.append(downloadSection.root);
+          }
+        }
+      }
+    } else {
+      stopRelayPolling();
+      if (aliasField.parentElement !== directBasicGrid) {
+        directBasicGrid.replaceChildren(aliasField, addressField);
+      }
+      directJumpBox.hidden = !directUseJump.checked;
     }
-    save.textContent = needsProbe() ? '测试连接并保存' : '保存更改';
   };
 
   function setMode(nextMode) {
     if (mode === nextMode) return;
+    if (nextMode === 'relay' && !relayUsername.value.trim()) {
+      const parsed = sshRelayParseAddressParts(address.value);
+      if (parsed?.username) relayUsername.value = parsed.username;
+    }
     mode = nextMode;
     sshTargetAnnounce(formStatus, '', false);
     syncFormState();
-    if (mode === 'relay' && !relayLoaded) {
-      void loadRelayResources(false).catch(err => {
-        if (isLive()) sshTargetAnnounce(relayPanelStatus, '加载反向中转信息失败：' + sshTargetErrorText(err), true);
-      });
+    if (mode === 'relay') {
+      if (!relayLoaded) {
+        void loadRelayResources(false, false).catch(err => {
+          if (isLive()) sshTargetAnnounce(relayPanelStatus, '加载反向中转信息失败：' + sshTargetErrorText(err), true);
+        });
+      } else {
+        renderRelaySelection();
+      }
     }
   }
 
-  for (const ctrl of [address, privateKey, jumpAddress, jumpPrivateKey]) {
+  for (const ctrl of [
+    alias, address, jumpAddress, relayUsername, relayHost, relayPort,
+    relayJumpHost, relayJumpPort, relayJumpUser,
+  ]) {
     ctrl.addEventListener('input', syncFormState);
     ctrl.addEventListener('change', syncFormState);
   }
-  if (reuseJumpCheckbox) reuseJumpCheckbox.addEventListener('change', syncFormState);
-  syncFormState();
-  if (mode === 'relay') {
-    void loadRelayResources(false).catch(err => {
-      if (isLive()) sshTargetAnnounce(relayPanelStatus, '加载反向中转信息失败：' + sshTargetErrorText(err), true);
-    });
+  const onPolicyControlEdit = () => {
+    const selected = relaySource === 'existing' ? (relayNodes.find(n => n.id === selectedRelayId) || null) : null;
+    if (selected && !isPendingFreshRelay(selected)) {
+      relayPolicyDirty = true;
+    }
+    syncFormState();
+    renderRelaySelection();
+  };
+  for (const ctrl of [relayLogFile, extraCidrs]) {
+    ctrl.addEventListener('input', onPolicyControlEdit);
+    ctrl.addEventListener('change', onPolicyControlEdit);
   }
-
-  const basicGrid = element('div', '', 'field-grid');
-  basicGrid.append(
-    field('别名', alias),
-    field('目标地址（username@ip:port）', address),
-  );
-
-  const keyBlock = element('div', '', 'ssh-key-block');
-  keyBlock.append(
-    field('SSH 私钥', privateKey),
-    note(
-      target && !target.legacy_password
-        ? '留空将保留控制面当前加密保存的私钥；填写新私钥将替换并重新验证。'
-        : '每台主机须使用专用、未加密的 OpenSSH 或 PEM 私钥（ed25519 / RSA / ECDSA）。',
-    ),
-  );
-
-  const jumpGroup = element('div', '', 'ssh-jump-group');
-  jumpGroup.append(
-    field('跳板主机（可选，username@ip:port）', jumpAddress),
-    note('无需先单独登记跳板主机；填写后由控制面先验证跳板机公钥与私钥再转发至目标主机（反向中转模式下可经中转再过跳板机），容器内不可见跳板机拓扑。'),
-    jumpKeyWrap,
-  );
-
-  const scopeHint = note('项目内所有角色均可使用已验证的主机，支持原生 ssh / scp / rsync / sftp 与 -L / -R / -D 端口转发；不可信 PR 默认关闭。');
+  directUseJump.addEventListener('change', syncFormState);
+  relayUseJump.addEventListener('change', syncFormState);
+  noDefaultLoopbackCheckbox.addEventListener('change', onPolicyControlEdit);
+  clearAllowTargetsCheckbox.addEventListener('change', onPolicyControlEdit);
 
   const children = [
     element(headingLevel, (target ? '编辑' : '新增') + scopeLabel, headingLevel === 'h3' ? 'card-sub' : ''),
     securityNotice,
   ];
   if (target?.legacy_password) {
-    const legacyWarn = element('p', '当前记录为已停用的旧密码配置，请填写 SSH 私钥并完成连接测试与指纹确认以重新启用。', 'view-error');
-    children.push(legacyWarn);
+    children.push(element('p', '当前记录为已停用的旧密码配置，点击「保存更改」后系统将自动生成专用 Ed25519 密钥对并展示公钥配置指引。', 'view-error'));
   }
-  children.push(modeWrap, relayPanel, basicGrid, addressHint, keyBlock, jumpGroup, untrusted, scopeHint, formStatus, formActions);
+  children.push(modeWrap, directSection, relayPanel);
+  if (editKeySection) children.push(editKeySection);
+  children.push(untrusted, scopeHint, formStatus, formActions);
   form.append(...children);
+
+  syncFormState();
+  if (mode === 'relay') {
+    void loadRelayResources(false, false).catch(err => {
+      if (isLive()) sshTargetAnnounce(relayPanelStatus, '加载反向中转信息失败：' + sshTargetErrorText(err), true);
+    });
+  }
 
   form.addEventListener('submit', async event => {
     event.preventDefault();
@@ -748,94 +2150,70 @@ function sshTargetEditorForm({ target = null, probePath, scopeLabel, headingLeve
     sshTargetAnnounce(formStatus, '', false);
 
     const aliasVal = alias.value.trim();
-    const addressVal = address.value.trim();
-    const jumpAddressVal = jumpAddress.value.trim();
-    const privateKeyVal = privateKey.value.trim();
-    const jumpPrivateKeyVal = jumpAddressVal && !reuseJumpCheckbox?.checked ? jumpPrivateKey.value.trim() : '';
-    const relayVal = currentRelayValue();
-
     if (!aliasVal) {
       sshTargetAnnounce(formStatus, '请填写主机别名。', true);
       alias.focus();
       return;
     }
-    if (mode === 'relay' && !relayVal) {
-      sshTargetAnnounce(formStatus, '请先选择或新建一个反向中转节点。', true);
-      relaySelect.focus();
-      return;
-    }
-    if (!addressVal) {
-      sshTargetAnnounce(formStatus, '请填写目标地址（username@ip:port）。', true);
-      address.focus();
-      return;
-    }
-    if ((!target || target.legacy_password) && !privateKeyVal) {
-      sshTargetAnnounce(formStatus, '请填写 SSH 私钥。', true);
-      privateKey.focus();
-      return;
+
+    let addressVal = '';
+    let jumpAddressVal = '';
+    let relayVal = currentRelayValue();
+
+    if (mode === 'relay') {
+      const composed = composeRelayAddress();
+      if (!composed.ok) {
+        sshTargetAnnounce(formStatus, composed.message, true);
+        (composed.field === 'username' ? relayUsername : composed.field === 'port' ? relayPort : relayHost).focus();
+        return;
+      }
+      addressVal = composed.address;
+      if (relayTargetScope === 'lan' && relayUseJump.checked) {
+        jumpAddressVal = effectiveRelayJumpAddress();
+        if (!jumpAddressVal) {
+          sshTargetAnnounce(formStatus, '已勾选局域网跳板机，请完整填写跳板机地址、端口与用户名。', true);
+          (!relayJumpHost.value.trim() ? relayJumpHost : !relayJumpUser.value.trim() ? relayJumpUser : relayJumpPort).focus();
+          return;
+        }
+      }
+      if (relaySource === 'existing' && !relayVal) {
+        sshTargetAnnounce(formStatus, '请选择一个反向中转节点，或切换为「新建反向中转」。', true);
+        relaySelect.focus();
+        return;
+      }
+    } else {
+      addressVal = address.value.trim();
+      if (!addressVal) {
+        sshTargetAnnounce(formStatus, '请填写目标地址（username@ip:port）。', true);
+        address.focus();
+        return;
+      }
+      if (directUseJump.checked) {
+        jumpAddressVal = jumpAddress.value.trim();
+        if (!jumpAddressVal) {
+          sshTargetAnnounce(formStatus, '已勾选跳板机，请填写跳板主机地址（username@ip:port）。', true);
+          jumpAddress.focus();
+          return;
+        }
+      }
     }
 
     save.disabled = true;
     try {
-      if (!needsProbe()) {
-        await onSave({
-          alias: aliasVal,
-          allow_untrusted_pr: untrusted.querySelector('input').checked,
-        });
-        return;
-      }
-
-      sshTargetAnnounce(formStatus, mode === 'relay' ? '正在经反向中转测试 SSH 连接并验证私钥…' : '正在从控制面测试 SSH 连接并验证私钥…', false);
-      const probeBody = {
-        address: addressVal,
-        jump_address: jumpAddressVal || null,
-        relay_node: relayVal,
-      };
-      if (target) probeBody.target_id = target.id;
-      if (privateKeyVal) probeBody.private_key = privateKeyVal;
-      if (jumpPrivateKeyVal) probeBody.jump_private_key = jumpPrivateKeyVal;
-      if (jumpAddressVal && reuseJumpCheckbox?.checked) probeBody.reuse_target_key_for_jump = true;
-
-      const probed = await api(probePath, 'POST', probeBody);
-      if (!isLive()) return;
-      if (!probed?.ok || !probed.probe_token) {
-        sshTargetAnnounce(formStatus, '连接测试失败：' + sshTargetErrorText({ code: probed?.error || 'ssh_connect_failed' }), true);
-        return;
-      }
-
-      const details = [];
-      if (relayVal) {
-        const relayMeta = relayNodes.find(n => n.id === relayVal);
-        details.push(`反向中转节点：${relayMeta ? `${relayMeta.name}（${relayVal}）` : relayVal}`);
-      }
-      if (probed.jump) {
-        details.push(`跳板主机：${probed.jump.address}`);
-        details.push(`跳板公钥算法：${probed.jump.host_key_algorithm}`);
-        details.push(`跳板公钥指纹：${probed.jump.host_key_sha256}`);
-        if (target?.jump_host_key_sha256 && target.jump_host_key_sha256 !== probed.jump.host_key_sha256) {
-          details.push('注意：跳板主机公钥指纹与此前已保存指纹不一致，请确认跳板机是否更换了主机密钥。');
+      // If user chose「新建反向中转」and saved directly before clicking「生成完整运行命令」, create the relay node seamlessly.
+      if (mode === 'relay' && relaySource === 'new' && !relayVal) {
+        const name = newRelayName.value.trim() || aliasVal || `ssh-relay-${relayNodes.length + 1}`;
+        const createdNode = await api('/api/nodes', 'POST', { name, driver: 'relay', ttl_minutes: 60 });
+        if (!isLive()) return;
+        if (createdNode?.node?.id) {
+          relayNodes = [createdNode.node, ...relayNodes.filter(n => n.id !== createdNode.node.id)];
+          selectedRelayId = createdNode.node.id;
+          justCreatedRelayNodeId = createdNode.node.id;
+          relaySource = 'existing';
+          relayVal = createdNode.node.id;
+          issuedRelayNodeId = createdNode.node.id;
+          issuedRelayToken = createdNode.pairing_token || null;
         }
-      }
-      details.push(`目标主机：${probed.target.address}`);
-      details.push(`目标公钥算法：${probed.target.host_key_algorithm}`);
-      details.push(`目标公钥指纹：${probed.target.host_key_sha256}`);
-      if (target?.host_key_sha256 && target.host_key_sha256 !== probed.target.host_key_sha256) {
-        details.push('注意：目标主机公钥指纹与此前已保存指纹不一致，请确认目标机是否更换了主机密钥。');
-      }
-
-      const confirmed = await askConfirm({
-        title: '确认 SSH 主机公钥指纹并保存',
-        body: [
-          '控制面连接测试与公钥认证已通过。请核对以下主机公钥指纹，确认无误后再保存启用：',
-          details,
-          '确认后将固化上述指纹并正式启用；容器内仅可见别名，统一经控制面隧道连接，不暴露真实地址与私钥。',
-        ],
-        action: '确认指纹并保存',
-      });
-      if (!isLive()) return;
-      if (!confirmed) {
-        sshTargetAnnounce(formStatus, '已取消保存，请核对指纹或配置后重试。', false);
-        return;
       }
 
       const saveBody = {
@@ -844,13 +2222,24 @@ function sshTargetEditorForm({ target = null, probePath, scopeLabel, headingLeve
         jump_address: jumpAddressVal || null,
         relay_node: relayVal,
         allow_untrusted_pr: untrusted.querySelector('input').checked,
-        probe_token: probed.probe_token,
       };
-      if (privateKeyVal) saveBody.private_key = privateKeyVal;
-      if (jumpPrivateKeyVal) saveBody.jump_private_key = jumpPrivateKeyVal;
-      if (jumpAddressVal && reuseJumpCheckbox?.checked) saveBody.reuse_target_key_for_jump = true;
+      const shaByPlatform = new Map(
+        (Array.isArray(binariesCatalog?.binaries) ? binariesCatalog.binaries : [])
+          .filter(b => b.available && b.sha256)
+          .map(b => [b.platform, b.sha256]),
+      );
+      const selectedForSave = relayNodes.find(n => n.id === relayVal) || null;
+      const savePolicyPatch = mode === 'relay' && relayVal ? computeRelayCommandPatch(selectedForSave) : null;
+      const relayContext = mode === 'relay' && relayVal ? {
+        platform: selectedPlatform,
+        pairingToken: issuedRelayNodeId === relayVal ? issuedRelayToken : null,
+        background: relayRunMode === 'background',
+        ...savePolicyPatch,
+        shaByPlatform,
+      } : null;
 
-      await onSave(saveBody);
+      stopRelayPolling();
+      await onSave(saveBody, { relayContext });
     } catch (err) {
       if (isLive()) sshTargetAnnounce(formStatus, sshTargetErrorText(err), true);
     } finally {
@@ -871,7 +2260,7 @@ function sshTargetsCard(project, canManage) {
   status.setAttribute('role', 'status');
   listing.append(note('正在读取 SSH 主机…'));
   root.append(
-    note('项目电脑里的所有角色任务（含独立 QA 门禁）均可对已验证生效的别名使用 ssh、scp、sftp、rsync 与 -L/-R/-D 端口转发；不可信 PR 默认关闭。支持直连、跳板机与轻量单二进制反向中转（NAT 穿透），所有目标统一经控制面隧道转发，容器内隐藏真实地址、跳板机与私钥。此处绑定与增删改操作即时生效，无需点击页面保存栏。'),
+    note('项目电脑里的所有角色任务（含独立 QA 门禁）均可对已验证生效的别名使用 ssh、scp、sftp、rsync 与 -L/-R/-D 端口转发；不可信 PR 默认关闭。支持直连、跳板机与轻量单二进制反向中转（NAT 穿透），私钥由系统自动生成并加密留在控制面，容器内隐藏真实地址、跳板机与私钥。此处绑定与增删改操作即时生效，无需点击页面保存栏。'),
     status,
     listing,
   );
@@ -879,6 +2268,7 @@ function sshTargetsCard(project, canManage) {
   const projectPath = '/api/repositories/' + project + '/ssh-targets';
   const poolPath = '/api/ssh-targets';
   let revision = 0;
+  let pendingGuide = null; // { targetId, justSaved, relayContext }
 
   const live = () => (typeof current === 'undefined' || current === targetProject)
     && (typeof renderToken !== 'number' || renderToken === token)
@@ -926,7 +2316,7 @@ function sshTargetsCard(project, canManage) {
     globalSection.append(
       globalHead,
       note(canManage
-        ? '从平台全局 SSH 主机池按需绑定到本项目；全局主机的新增、编辑、测试验证与删除请前往「全局设置 → SSH 远程主机」。'
+        ? '从平台全局 SSH 主机池按需绑定到本项目；全局主机的新增、编辑、公钥配置、测试验证与删除请前往「全局设置 → SSH 远程主机」。'
         : '以下为本项目已绑定的全局 SSH 主机（只读，隐藏真实地址与跳板拓扑）。全局主机的维护与绑定由超级管理员统一管理。'),
     );
 
@@ -956,7 +2346,7 @@ function sshTargetsCard(project, canManage) {
           linked ? 'quiet' : 'btn-secondary');
           if (!linked && !row.verified) {
             bind.disabled = true;
-            bind.title = '请先前往全局设置完成密钥配置与连接验证';
+            bind.title = '请先前往全局设置完成公钥配置与连接验证';
           }
           actions.append(bind);
           tableCell(tr, '操作', actions);
@@ -990,19 +2380,57 @@ function sshTargetsCard(project, canManage) {
     const ownSection = element('section', '', 'ssh-targets-section');
     ownSection.dataset.testid = 'project-ssh-own-targets';
     const ownEditor = element('div', '', 'ssh-target-editor-host');
+
+    const openOwnGuide = (row, justSaved = false, relayContext = null) => {
+      pendingGuide = { targetId: row.id, justSaved, relayContext };
+      const { root: guideRoot, focusEl } = sshTargetSetupGuide({
+        target: row,
+        basePath: projectPath,
+        headingLevel: 'h4',
+        justSaved,
+        relayContext,
+        isLive: live,
+        onVerified: async () => {
+          pendingGuide = null;
+          await load();
+          if (live()) sshTargetAnnounce(status, `已验证并启用项目专属主机「${row.alias}」。`, false);
+        },
+        onClose: () => {
+          pendingGuide = null;
+          ownEditor.replaceChildren();
+        },
+      });
+      ownEditor.replaceChildren(guideRoot);
+      if (focusEl && typeof focusEl.focus === 'function') focusEl.focus();
+    };
+
     const openOwnEditor = target => {
+      pendingGuide = null;
       const { form, focusField } = sshTargetEditorForm({
         target,
-        probePath: `${projectPath}/probe`,
         scopeLabel: '项目专属主机',
         headingLevel: 'h4',
         isLive: live,
         onCancel: () => ownEditor.replaceChildren(),
-        onSave: async body => {
-          await api(projectPath + (target ? '/' + target.id : ''), target ? 'PUT' : 'POST', body);
+        onSave: async (body, meta = {}) => {
+          const saved = await api(projectPath + (target ? '/' + target.id : ''), target ? 'PUT' : 'POST', body);
           if (!live()) return;
+          if (!saved?.verified || meta.rotatedKey) {
+            pendingGuide = { targetId: saved.id, justSaved: true, relayContext: meta.relayContext || null };
+          } else {
+            pendingGuide = null;
+          }
           await load();
-          if (live()) sshTargetAnnounce(status, target ? `已更新项目专属主机「${body.alias}」。` : `已新增并验证项目专属主机「${body.alias}」。`, false);
+          if (live()) {
+            const label = body.alias || target?.alias || '';
+            sshTargetAnnounce(
+              status,
+              meta.rotatedKey
+                ? `已为项目专属主机「${label}」重新生成密钥，请将新公钥配置到目标机后测试连接。`
+                : (saved?.verified ? `已更新项目专属主机「${label}」。` : `已保存项目专属主机「${label}」（待测试），请配置公钥后测试启用。`),
+              false,
+            );
+          }
         },
       });
       ownEditor.replaceChildren(form);
@@ -1014,7 +2442,7 @@ function sshTargetsCard(project, canManage) {
     if (canManage) ownHead.append(button('新增项目专属主机', () => openOwnEditor(null), 'btn-secondary'));
     ownSection.append(
       ownHead,
-      note('仅归本项目使用的专属 SSH 主机，不会对其他项目可见。' + (canManage ? '仅支持密钥认证，支持直连、跳板机与轻量单二进制反向中转，保存前须通过连接测试并确认主机指纹。' : '仅超级管理员可查看真实地址与维护主机。')),
+      note('仅归本项目使用的专属 SSH 主机，不会对其他项目可见。' + (canManage ? '系统自动生成专用 Ed25519 密钥对，支持直连、跳板机与轻量单二进制反向中转，可先保存再随时测试启用。' : '仅超级管理员可查看真实地址与维护主机。')),
       ownEditor,
     );
 
@@ -1034,6 +2462,7 @@ function sshTargetsCard(project, canManage) {
           const actions = element('div', '', 'ssh-target-actions');
           actions.append(
             sshTargetTestButton(projectPath, row, actions, live, () => load()),
+            button('公钥与指引', () => openOwnGuide(row, false), 'quiet'),
             button('编辑', () => openOwnEditor(row), 'quiet'),
           );
           const remove = button('删除', async () => {
@@ -1044,6 +2473,7 @@ function sshTargetsCard(project, canManage) {
               danger: true,
             })) return;
             if (!live()) return;
+            if (pendingGuide?.targetId === row.id) pendingGuide = null;
             await act(remove, () => api(`${projectPath}/${row.id}`, 'DELETE', {}), `已删除项目专属主机「${row.alias}」。`);
           }, 'quiet destructive');
           actions.append(remove);
@@ -1055,6 +2485,12 @@ function sshTargetsCard(project, canManage) {
         body.append(tr);
       }
       ownSection.append(table);
+    }
+
+    if (canManage && pendingGuide) {
+      const matched = ownTargets.find(r => r.id === pendingGuide.targetId);
+      if (matched) openOwnGuide(matched, pendingGuide.justSaved, pendingGuide.relayContext);
+      else pendingGuide = null;
     }
 
     listing.replaceChildren(globalSection, ownSection);
