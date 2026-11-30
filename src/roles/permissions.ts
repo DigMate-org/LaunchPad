@@ -67,7 +67,7 @@ export const permissionItems: PermissionItem[] = [
   platform(access('project_memory','项目共享知识',['search_project_memory','read_project_memory'],['remember_project_memory'],'读写项目共享笔记（../notes/），与同项目角色和控制台共享；自己的私有记忆默认可用。')),
   platform(access('project_configuration','项目设置与角色配置',['management_query'],['management_command'],'按操作核对项目配置、角色和共享规则的读取或修改权限；不会增加操作者授权。')),
   platform(access('schedules','项目定时与通知',['management_query'],['management_command'],'管理仓库的项目级定时任务和事件通知订阅，目标与收件人仍受项目范围限制；不影响飞书群或私聊自己的会话定时任务。')),
-  github(access('github_issues','Issue',[...githubReads,'fetch_github_media'],['github_write'],'只读：查看 Issue、评论、标签及引用的图片/视频媒体。读写：还可以用 github_write 新建、修改和关闭 Issue，评论，加删标签、指派人和里程碑。')),
+  github(access('github_issues','Issue',[...githubReads,'fetch_github_media'],['github_write'],'只读：查看 Issue、评论、标签及引用的图片/视频媒体。读写：还可以用 github_write 新建、修改和关闭 Issue，评论，加删标签、指派负责人（assignees）和里程碑。')),
   github(access('github_pull_requests','Pull Request',[...githubReads,'fetch_github_media'],['github_write'],'只读：查看 PR、diff、检视及引用的图片/视频媒体。读写：还可以用 github_write 开 PR、修改 PR，评论，发检视（包括批准和要求修改）、请求检视人。合并 PR 需要 Contents 和 Pull Request 都是读写，并按项目的自动合并策略。')),
   github(access('github_actions','Actions',[...githubReads,'read_job_log','download_artifact'],['github_write'],'只读：查看工作流运行、job、日志并下载构建产物到任务工作区。读写：还可以用 github_write 触发 workflow_dispatch、重跑或取消运行与 job。失败处理的重跑不需要这项。')),
   github(access('github_contents','Contents',[...githubReads,'fetch_github_media'],['github_write'],'只读：读取代码、提交及仓库媒体文件。读写：还可以用 github_write 提交文件、创建 Git 对象、分支和引用，可以直接推送到分支；合并 PR 另需 Pull Request 读写，并按项目的自动合并策略。')),

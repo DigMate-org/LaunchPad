@@ -33,10 +33,11 @@ Actions runs, call `github_read_token` and read them through the GitHub API, whi
 the repository is private. If something still cannot be read, say so instead of guessing what it
 contains.
 
-`claims` in the context lists who is assigned to the Issue and the open pull requests of other
-people that GitHub links to it (`closes` when merging one closes the Issue); the comments are in
-`../context/comments.json`. `unavailable` names what could not be read: look it up yourself instead
-of taking a missing list as "nobody".
+`claims` in the context lists who is assigned to the Issue, each with who made the assignment
+(`assigned_by`, null when it could not be read; `by_bot` when this bot made it), and the open pull
+requests of other people that GitHub links to it (`closes` when merging one closes the Issue); the
+comments are in `../context/comments.json`. `unavailable` names what could not be read: look it up
+yourself instead of taking a missing list as "nobody".
 
 Read the repository before judging: its agent or contributor instructions (`AGENTS.md`,
 `CLAUDE.md`, `CONTRIBUTING.md`), any label manifest, the architecture and contract docs, and the
@@ -68,9 +69,11 @@ allows: a feature request has no reproduction, and a question needs no change.
    whether the Issue mixes several problems that should be split.
 8. **Related work**: only Issues or PRs you actually verified; name the numbers. Never link,
    close, reopen or mark duplicates yourself.
-9. **Claim**: whether someone other than this bot has taken the Issue on: they are assigned, an open
-   pull request of theirs in `claims` addresses it, or they wrote in a comment that they will do it
-   or are doing it, in whatever words or language. Judge what the comment means, not how it is
+9. **Claim**: whether someone other than this bot has taken the Issue on: a person assigned them (an
+   assignment this bot made on its own, `by_bot` with no request from a person in the discussion,
+   is no claim; one it made because a person asked, or one you cannot attribute, is a person's),
+   an open pull request of theirs in `claims` addresses it, or they wrote in a comment that they
+   will do it or are doing it, in whatever words or language. Judge what the comment means, not how it is
    phrased: a question, a "+1", an offer to test or review, or "someone should fix this" is no
    claim, and a claim ends when its author or a maintainer gives it up or hands it to the bot. State
    the result in one clause of the `recommendation`: nobody else has claimed it, or who has and the

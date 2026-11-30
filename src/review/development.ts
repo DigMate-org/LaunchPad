@@ -63,8 +63,9 @@ export function queueDevelopment(context:DevelopmentContext,github:GitHub,task:R
     const earlier=context.store.get("SELECT 1 FROM tasks t WHERE t.repository_id=? AND (t.kind='development.issue' OR (t.kind='task.request' AND EXISTS (SELECT 1 FROM task_write_grants g WHERE g.task_id=t.id AND json_valid(g.writes) AND EXISTS (SELECT 1 FROM json_each(g.writes) WHERE value='pull_request')))) AND t.object_number=? AND t.unique_key IS NOT NULL LIMIT 1",task.repository_id,number);
     Object.assign(facts,{development:{...approved,bot_pull_request:owned?true:false}});
     const concluded:Record<string,string>={ready_for_development:'可开发',needs_information:'缺信息',human_decision_required:'需要人决定',no_code_change:'不需要改代码'};
+    // An assignee the bot set is no claim (#1446): only a person's assignment keeps the default off.
     event('issue',approved.label?`Issue 检视已发布，开发标签已加：#${number}`:`Issue 检视已发布${concluded[result.conclusion]?`，结论为${concluded[result.conclusion]}`:''}：#${number}`,{id:'development',work:'development.issue',title:`开发 Issue #${number}`,
-      default:!!approved.label&&!approved.assignees.length&&!earlier,
+      default:!!approved.label&&!claimingAssignees(approved.assignees,approved.claims).length&&!earlier,
       spec:{type:'generic',number,head:null,input:{review:result,object_hash:input.object_hash},delivery:task.source_delivery_id,source_task:task.id,update_id:task.id}});
   }else{
     if(!filters['review.published.pr'])return;
@@ -86,6 +87,14 @@ export function queueDevelopment(context:DevelopmentContext,github:GitHub,task:R
   }
 }
 
+/**
+ * The assignees whose assignment is a claim (#1446): all but those the claim facts show this bot assigned. An assignee the
+ * facts do not cover, or all of them without facts, counts as assigned by a person.
+ */
+function claimingAssignees(assignees:string[],claims?:ClaimFacts){
+  const byBot=new Set((claims?.assignees??[]).filter(a=>a.by_bot).map(a=>a.login.toLowerCase()));
+  return assignees.filter(login=>!byBot.has(login.toLowerCase()));
+}
 /** A person's go-ahead for developing an Issue, as the Manager reads it. */
 export interface GoAhead { label:string; labeled_by:string; assignees:string[] }
 /**

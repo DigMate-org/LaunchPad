@@ -30,10 +30,29 @@ test('claim facts list assignees and other people\'s open linked pull requests, 
       { willCloseTarget: false, source: {} }] } } } }) });
   const facts = await issueClaims(github, store, { number: 5, assignees: [{ login: 'alice' }] });
   assert.deepEqual(github.calls, [['graphql', { owner: 'fixture', name: 'project-101', number: 5 }]], 'comments are read only when asked for');
-  assert.deepEqual(facts, { assignees: ['alice'], pull_requests: [
+  assert.deepEqual(facts, { assignees: [{ login: 'alice', assigned_by: null, by_bot: false }], pull_requests: [
     { number: 11, title: 'PR 11', author: 'carol', draft: false, url: 'https://github.example/fixture/project-101/pull/11', closes: true },
     { number: 12, title: 'PR 12', author: 'dave', draft: true, url: 'https://github.example/fixture/project-101/pull/12', closes: false },
     { number: 4, repository: 'other/repo', title: 'PR 4', author: 'frank', draft: false, url: 'https://github.example/other/repo/pull/4', closes: true }] });
+});
+
+test('claim facts say who made each assignment: one the bot made is no claim, a person\'s or an unknown one is (#1446)', async () => {
+  const assign = (assignee, actor) => ({ actor: { login: actor }, assignee: { login: assignee } });
+  const github = client({ graphql: () => ({ repository: { issue: { closedByPullRequestsReferences: { nodes: [] }, timelineItems: { nodes: [] }, assigned: { nodes: [
+    // GraphQL names an App by its slug, without the [bot] of the REST login the client knows.
+    assign('alice', 'fixture-app'),
+    // Bob was assigned by the bot, then assigned himself again: the latest assignment is his own.
+    assign('bob', 'fixture-app'), assign('bob', 'bob'),
+    // A maintainer assigned Carol; Dave was assigned by the bot but is no longer assigned.
+    assign('Carol', 'maintainer'), assign('dave', 'fixture-app')] } } } }) });
+  const facts = await issueClaims(github, store, { number: 5, assignees: ['alice', 'bob', 'carol', 'erin'].map(login => ({ login })) });
+  assert.deepEqual(facts.assignees, [
+    { login: 'alice', assigned_by: 'fixture-app', by_bot: true },
+    { login: 'bob', assigned_by: 'bob', by_bot: false },
+    { login: 'carol', assigned_by: 'maintainer', by_bot: false },
+    // No assignment of Erin in the timeline read: who made it is unknown, so it counts as a person's.
+    { login: 'erin', assigned_by: null, by_bot: false }]);
+  assert.equal(facts.unavailable, undefined);
 });
 
 test('the Manager\'s claim facts add the latest comments as written, without the bot\'s own', async () => {
@@ -54,9 +73,12 @@ test('the Manager\'s claim facts add the latest comments as written, without the
   assert.deepEqual(read.calls.map(call => call[0]), ['graphql']); assert.deepEqual(given.comments.map(c => c.body), ['I am on it']);
 });
 
-test('a failed read is named, so an empty list never reads as "nobody"', async () => {
+test('a failed read is named, so an empty list never reads as "nobody" and an assignment counts as a person\'s', async () => {
   const github = client({ graphql: () => { throw new TaskError('github_permission_404', 'waiting_permission', 'Not Found'); } });
   github.pages = async () => { throw new Error('socket hang up'); };
   const facts = await issueClaims(github, store, { number: 5, assignees: [{ login: 'alice' }] }, { comments: true });
-  assert.deepEqual(facts, { assignees: ['alice'], pull_requests: [], unavailable: 'pull_requests: github_permission_404; comments: read_failed' });
+  assert.deepEqual(facts, { assignees: [{ login: 'alice', assigned_by: null, by_bot: false }], pull_requests: [],
+    unavailable: 'pull_requests: github_permission_404; assigned_by: github_permission_404; comments: read_failed' });
+  // Without assignees there is no assignment to attribute.
+  assert.equal((await issueClaims(github, store, { number: 5, assignees: [] })).unavailable, 'pull_requests: github_permission_404');
 });

@@ -196,7 +196,7 @@ test('GitHub 权限文案说明读写开放 github_write；默认只有 Manager 
     // Actions write (starting workflows, #1072) follows Issues write by default.
     for (const [label, value] of [['Issue', 'write'], ['Pull Request', 'write'], ['Contents', 'write'], ['Actions', 'write']])
       await expect(page.getByLabel('manager ' + label + '权限', { exact: true })).toHaveValue(value);
-    await expect(box).toContainText('读写：还可以用 github_write 新建、修改和关闭 Issue，评论，加删标签、指派人和里程碑。');
+    await expect(box).toContainText('读写：还可以用 github_write 新建、修改和关闭 Issue，评论，加删标签、指派负责人（assignees）和里程碑。');
     await expect(box).toContainText('读写：还可以用 github_write 开 PR、修改 PR，评论，发检视（包括批准和要求修改）、请求检视人。合并 PR 需要 Contents 和 Pull Request 都是读写，并按项目的自动合并策略。');
     await expect(box).toContainText('读写：还可以用 github_write 提交文件、创建 Git 对象、分支和引用，可以直接推送到分支；合并 PR 另需 Pull Request 读写，并按项目的自动合并策略。');
     await expect(box).toContainText('只读：查看工作流运行、job、日志并下载构建产物到任务工作区。');

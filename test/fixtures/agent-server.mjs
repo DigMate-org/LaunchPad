@@ -34,8 +34,10 @@ function dispatch(context){
   const work=event.type==='review.published'?`development.${event.object.type}`:`review.${event.object.type}`;
   const option=options.create.find(option=>option.work===work);
   const review=event.facts.review;
-  // Development of an Issue starts on a person's development label (#815); without one, or with someone assigned, it waits.
-  if(!option||event.type==='review.published'&&event.object.type==='issue'&&(!event.facts.development?.label||event.facts.development?.assignees?.length||event.facts.development?.bot_pull_request))
+  // Development of an Issue starts on a person's development label (#815); without one, or with someone a person assigned, it
+  // waits. An assignee the claim facts show the bot assigned is no claim (#1446).
+  const development=event.facts.development,byBot=new Set((development?.claims?.assignees||[]).filter(a=>a.by_bot).map(a=>a.login));
+  if(!option||event.type==='review.published'&&event.object.type==='issue'&&(!development?.label||(development?.assignees||[]).some(login=>!byBot.has(login))||development?.bot_pull_request))
     return {decision:'ignore',option_ids:[],reason:'没有符合本场景的待办工作。'};
   return {decision:'create',option_ids:[option.id],reason:event.type==='review.published'?'按已发布的检视启动开发。':'检视这次对象事件。',
     // This scripted model answers as one developer, so it names dev: an Issue's development defaults to the team (#1250).

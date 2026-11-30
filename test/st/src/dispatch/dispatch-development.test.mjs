@@ -179,6 +179,26 @@ test('the built-in rule for clear Issues is a project_rule basis when a review c
   assert.match(system, /How to change the code, which tests to run and which existing labels to use still follow the repository's own documents and skills\./);
 });
 
+test('an assignee the bot set is no claim: the development defaults stay on for it and off for a person\'s assignment (#1446)', async t => {
+  const f = await fixture(t);
+  await f.admin('/api/repositories/101/policy', 'PATCH', { development_enabled: true });
+  const now = new Date().toISOString(), result = { summary: 'parse() drops the last CRLF line.', recommendation: 'Keep the last line.', conclusion: 'ready_for_development', findings: [] };
+  const claims = by => ({ assignees: [{ login: 'Carol', assigned_by: by, by_bot: by === 'fixture-app' }], pull_requests: [] });
+  f.h.store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,unique_key,input,result,object_number,created_at,updated_at) VALUES('rv','101','review.issue','succeeded','r','101:review.issue:5:opened','{}',?,5,?,?)",
+    JSON.stringify(result), now, now);
+  const offered = type => JSON.parse(f.h.store.all('SELECT options FROM dispatch_events WHERE type=? ORDER BY created_at,rowid', type).at(-1).options).find(o => o.id === 'development').default;
+  // A published review: the claim facts read at publication say who made each assignment.
+  const publish = approved => queueDevelopment({ store: f.h.store, owned: () => assert.fail('no pull request'), label: () => 'bot-develop' }, {}, f.h.store.get("SELECT * FROM tasks WHERE id='rv'"), { object: issue, object_hash: 'h' }, result,
+    { label: 'bot-develop', labeled_by: 'maintainer', assignees: ['carol'], ...approved });
+  publish({ claims: claims('fixture-app') }); assert.equal(offered('review.published'), true);
+  publish({ claims: claims('carol') }); assert.equal(offered('review.published'), false);
+  publish({}); assert.equal(offered('review.published'), false, 'without claim facts every assignee counts as a person\'s');
+  // A person's development label arrives by webhook, which does not say who assigned anyone: every assignee counts there.
+  const assigned = { ...issue, labels: [{ name: 'bot-develop' }], assignees: [{ login: 'carol' }] };
+  queueWebhook(f.h.store, '101', 'issues', { action: 'labeled', label: { name: 'bot-develop' }, issue: assigned, sender: { ...alice, login: 'maintainer' } }, 'labeled-assigned');
+  assert.equal(offered('issue.labeled'), false);
+});
+
 // The bot's own pull request #12 for Issue #5 (#1104), opened by the development 'dev' with its brief.
 function botPullRequest(f) {
   f.h.store.run("UPDATE policies SET development_enabled=1,capability_ceiling='develop' WHERE repository_id='101'");

@@ -28,7 +28,7 @@ export const ceilingTitles: Record<Ceiling, string> = { read: '只读问答', co
  */
 export const ceilingScopes: Record<Ceiling, string> = {
   read: '不在 GitHub 上写任何内容',
-  comment: '可以写 Issue 和 PR：评论、加删标签、改标题和正文、指派人、关闭或重开、新建 Issue、发检视；可以触发 Actions 工作流，不改代码',
+  comment: '可以写 Issue 和 PR：评论、加删标签、改标题和正文、指派负责人（assignees）、关闭或重开、新建 Issue、发检视；可以触发 Actions 工作流，不改代码',
   develop: '另外可以改代码、开 PR、写分支和合并 PR',
 };
 

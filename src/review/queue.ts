@@ -469,6 +469,8 @@ function labeledDevelopment(store: Store, repositoryId: string, payload: any, nu
   if (!offer) return null;
   const facts = { label, labeled_by: String(payload.sender?.login || ''), assignees: offer.assignees, review: offer.review };
   // What the control plane did before #207 (for the rule decider in tests): the first development of an unassigned, reviewed Issue.
+  // A webhook does not say who assigned anyone, so here every assignee counts as a person's (#1446); the Manager reads the
+  // Issue's events when it matters.
   return { facts, option: { ...offer.option, default: !!offer.review && !offer.assignees.length
     && !store.get("SELECT 1 FROM tasks t WHERE t.repository_id=? AND t.object_number=? AND t.unique_key IS NOT NULL AND (t.kind='development.issue' OR (t.kind='task.request' AND EXISTS (SELECT 1 FROM task_write_grants g WHERE g.task_id=t.id AND json_valid(g.writes) AND EXISTS (SELECT 1 FROM json_each(g.writes) WHERE value='pull_request')))) LIMIT 1", repositoryId, number) } };
 }

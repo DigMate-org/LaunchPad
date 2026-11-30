@@ -5,7 +5,7 @@ const bindingStates = { active: '生效中', paused: '已暂停', disabled: '已
 // Group binding permissions are split into three orthogonal dimensions (#1206): GitHub, project tasks, and platform capabilities.
 const githubLevelOptions = [
   ['read', '只读', '读取范围内仓库的 Issue、PR、代码、Actions 和检查状态；不写 GitHub。'],
-  ['comment', 'Issue / PR / Actions 读写', '可以在 Issue 和 PR 上评论、加删标签、指派人、新建和修改 Issue，开 PR、发检视（含批准和要求修改）、请求检视人，并触发、重跑或取消 Actions 工作流（例如「跑一下 Nightly」）。不含 Contents 写，不能改代码或合并。'],
+  ['comment', 'Issue / PR / Actions 读写', '可以在 Issue 和 PR 上评论、加删标签、指派负责人（assignees）、新建和修改 Issue，开 PR、发检视（含批准和要求修改）、请求检视人，并触发、重跑或取消 Actions 工作流（例如「跑一下 Nightly」）。不含 Contents 写，不能改代码或合并。'],
   ['custom', '逐项设置', '按下面 6 项 GitHub 资源分别选择。Contents 读写（提交文件、推送分支；在群里合并 PR 另需 Pull Request 读写并按项目的自动合并策略）只能在这里打开。'],
 ];
 const groupTaskOptions = [

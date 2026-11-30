@@ -9,7 +9,7 @@ launchpad 把单个仓库的行为集中收敛在控制台的项目配置里（�
 | 档位 | 适用场景 | 允许的 GitHub 写入 |
 | --- | --- | --- |
 | `read` 只读问答 | 仅在控制台和飞书问答、拉分支跑测试诊断 | 无 |
-| `comment` 可评论和打标签（新项目默认） | 自动检视 Issue/PR、打标签、排查并提报 Actions 失败、触发/重跑工作流 | Issues、Pull requests、Actions |
+| `comment` 可评论和打标签（新项目默认） | 自动检视 Issue/PR、打标签、按要求或明确规则指派负责人、排查并提报 Actions 失败、触发/重跑工作流 | Issues、Pull requests、Actions |
 | `develop` 可开发并开 PR | 在 `comment` 基础上允许改代码、推送 `bot/*` 分支并创建/更新 PR | 再加 Contents（合并 PR 另受下方自动合并策略约束） |
 
 调低能力上限不会取消正在运行的任务，需要更高权限的动作会暂停等待权限，调回后可继续。

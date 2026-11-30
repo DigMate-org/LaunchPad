@@ -204,7 +204,7 @@ test('an Issue review reads the claim facts, and its publication hands them to t
   assert.equal((await h.run()).status,'succeeded');
   // The review gets assignees and linked pull requests in its context; the comments are its comments.json.
   const prompt=JSON.parse(JSON.parse(Buffer.concat(config).toString()).prompt);
-  assert.deepEqual(prompt.claims,{assignees:['someone'],pull_requests:[{number:8,title:'Fix it',author:'carol',draft:true,url:'https://github.example/fixture/project-101/pull/8',closes:true}]});
+  assert.deepEqual(prompt.claims,{assignees:[{login:'someone',assigned_by:null,by_bot:false}],pull_requests:[{number:8,title:'Fix it',author:'carol',draft:true,url:'https://github.example/fixture/project-101/pull/8',closes:true}]});
   // Published, it offers development with the facts read again, now with the latest comments as written.
   const facts=JSON.parse(h.store.get("SELECT facts FROM dispatch_events WHERE type='review.published'").facts);
   assert.deepEqual(facts.development.claims,{...prompt.claims,comments:[{id:'51',author:'carol',association:'CONTRIBUTOR',created_at:'2026-11-18T01:00:00Z',body:'I will take this one.',url:'https://github.example/c/51'}]});
