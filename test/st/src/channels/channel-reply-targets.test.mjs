@@ -115,6 +115,8 @@ test('group and private turns expose complete parent_id/reply_to_message_id/root
     }
     if (pCalls === 2) {
       dmMergedBatch = incoming(body)[0];
+      // #1441: a merged private message that replies to another is read with read_message_text.
+      assert.match(body.messages[0].content, /when its meaning depends on the message it replies to, read that message with read_message_text/);
       return say(res, '私聊第一轮汇总回复');
     }
     dmNextCtx = JSON.parse(body.messages[1].content);
@@ -625,4 +627,69 @@ test('ambiguous prior delivery followed by anchor recall reuses original UUID wi
   const expRow = gf.h.store.get('SELECT state, last_error FROM channel_outbox WHERE id=?', expOutbox.id);
   assert.deepEqual({ state: expRow.state, last_error: expRow.last_error }, { state: 'failed', last_error: 'channel_delivery_unknown' });
   assert.equal(gf.wire.sent.length, 2, 'expired unknown delivery must fail closed even when anchor was recalled');
+});
+
+test('a reply points the assistant at the replied-to message, which it reads itself instead of getting it copied into context (#1441)', async t => {
+  // Group: someone replies to another member's statement with nothing but @that-member @bot.
+  const f = await group(t), statementText = '对，上下文被污染，每次正常询问都会被这个敏感词影响';
+  const statement = inGroup('', 'ou_bob'); statement.event.message.mentions = [];
+  statement.event.message.content = JSON.stringify({ text: statementText });
+  await done(f, await post(f.h, f.id, statement));
+  const mention = inGroup('', 'ou_alice');
+  Object.assign(mention.event.message, { content: JSON.stringify({ text: '@_user_2 @_user_1' }),
+    mentions: [{ key: '@_user_2', id: { open_id: 'ou_bob' }, name: 'Bob' }, { key: '@_user_1', id: { open_id: 'ou_bot' } }],
+    parent_id: statement.event.message.message_id, root_id: statement.event.message.message_id });
+  let groupRead;
+  f.modelState.respond = async (body, res) => {
+    const obs = observations(body), seed = JSON.parse(body.messages[1].content);
+    if (obs.length === 0) {
+      assert.match(body.messages[0].content, /When context\.current_message has reply_to_message_id, its sender is pointing at that message: read it with read_conversation_message/);
+      assert.match(body.messages[0].content, /never reply that there is no concrete question/);
+      assert.match(body.messages[0].content, /when its meaning depends on the message it replies to, read that message with read_conversation_message/);
+      assert.equal(seed.context.current_message.reply_to_message_id, statement.event.message.message_id);
+      assert.equal(seed.request.includes(statementText), false, 'the replied-to text is not copied into the request');
+      return call(res, 'read_conversation_message', { message_id: seed.context.current_message.reply_to_message_id });
+    }
+    groupRead = obs[0];
+    return say(res, '这条说的是上下文被敏感词污染的问题，我来看一下。');
+  };
+  assert.equal((await done(f, await post(f.h, f.id, mention))).state, 'completed');
+  assert.equal(groupRead.text, statementText);
+  assert.equal(groupRead.sender_id, 'ou_bob');
+
+  // Private chat: the person quote-replies their own earlier question with a short text. Their messages are recorded in the
+  // local ledger as they arrive; the assistant's own private answers are not (only a p2p history resync imports them), which
+  // is why the prompt falls back to the conversation history for those.
+  const pf = await channelFixture(t);
+  await privateChat(pf);
+  pf.modelState.respond = async (_body, res) => say(res, '目前有 2 个 blocked 任务：#12 等待评审，#15 等待 CI。');
+  const question = envelope('blocked 任务有哪些'), asked = question.event.message.message_id;
+  assert.equal((await finished(pf.h, (await post(pf.h, pf.id, question)).value.operation_id)).state, 'completed');
+  await until(() => pf.wire.sent.length >= 1);
+  const answer = pf.h.store.get("SELECT remote_message_id FROM channel_outbox WHERE state='sent' AND remote_message_id IS NOT NULL ORDER BY rowid DESC LIMIT 1").remote_message_id;
+  let privateReads;
+  pf.modelState.respond = async (body, res) => {
+    const obs = observations(body);
+    if (obs.length === 0) {
+      assert.match(body.messages[0].content, /When message_source has reply_to_message_id, the person is pointing at that Feishu message: read it with read_message_text before deciding/);
+      assert.match(body.messages[0].content, /your own earlier answers are usually not stored there and come back channel_message_unavailable; find them in history instead/);
+      assert.equal(JSON.parse(body.messages[1].content).message_source.reply_to_message_id, asked);
+      return call(res, 'read_message_text', { message_id: asked }, 'call-read-question');
+    }
+    if (obs.length === 1) return call(res, 'read_message_text', { message_id: answer }, 'call-read-answer');
+    privateReads = obs;
+    return say(res, '#12 在等评审，#15 在等 CI。');
+  };
+  const quote = envelope('这个怎么处理', { message: { parent_id: asked, root_id: asked } });
+  assert.equal((await finished(pf.h, (await post(pf.h, pf.id, quote)).value.operation_id)).state, 'completed');
+  assert.equal(privateReads[0].text, 'blocked 任务有哪些');
+  assert.equal(privateReads[1].error, 'channel_message_unavailable', 'the assistant\'s own private answer is not in the local ledger');
+
+  // The web console has no Feishu message to read, so its prompt carries no such guidance.
+  let webSystem;
+  pf.modelState.respond = async (body, res) => { webSystem = body.messages[0].content; return say(res, '网页完成'); };
+  const conv = (await pf.admin('/api/management/conversations', 'POST', { scope: 'platform' })).value.conversation.id;
+  const web = (await pf.admin(`/api/management/conversations/${conv}/messages`, 'POST', { source_message: 'web-1441', content: '网页测试' })).value;
+  await settled(pf.admin, conv, web.id);
+  assert.doesNotMatch(webSystem, /read it with read_message_text/);
 });
