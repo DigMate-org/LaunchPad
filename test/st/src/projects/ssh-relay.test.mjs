@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash, generateKeyPairSync } from 'node:crypto';
 import { once } from 'node:events';
-import { spawn, execFileSync } from 'node:child_process';
+import { spawn, spawnSync, execFileSync } from 'node:child_process';
 import { createServer as createHttpServer } from 'node:http';
 import { connect as tcpConnect } from 'node:net';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
@@ -597,19 +597,31 @@ function findGoBinary() {
   return null;
 }
 
+let sharedGoCacheDir = null;
+function getGoTestEnv() {
+  if (process.env.GOCACHE) return { ...process.env, CGO_ENABLED: '0' };
+  if (!sharedGoCacheDir) {
+    sharedGoCacheDir = mkdtempSync(join(tmpdir(), 'go-relay-cache-'));
+    process.once('exit', () => {
+      try { rmSync(sharedGoCacheDir, { recursive: true, force: true }); } catch {}
+    });
+  }
+  return { ...process.env, CGO_ENABLED: '0', GOCACHE: sharedGoCacheDir };
+}
+
 test('Go relay unit test suite passes when go toolchain is available', { timeout: 120_000 }, t => {
   const goBin = findGoBinary();
   if (!goBin) {
     t.skip('go compiler is unavailable on this host');
     return;
   }
-  const cacheDir = mkdtempSync(join(tmpdir(), 'go-relay-test-cache-'));
-  t.after(() => rmSync(cacheDir, { recursive: true, force: true }));
-  execFileSync(goBin, ['test', '-count=1', './...'], {
+  const run = spawnSync(goBin, ['test', '-v', '-count=1', './...'], {
     cwd: resolve(repoRoot, 'relay'),
-    env: { ...process.env, GOCACHE: cacheDir },
-    stdio: 'pipe',
+    env: getGoTestEnv(),
+    encoding: 'utf8',
+    timeout: 90_000,
   });
+  assert.equal(run.status, 0, `go test failed (status=${run.status}):\n${run.stdout}\n${run.stderr}`);
 });
 
 test('real compiled Go bot-ssh-relay binary pairs, persists 0600 state, enforces default allowlist, reconnects via Ed25519 session through webhook proxy, tunnels OpenSSH, and exits on revoke', { timeout: 120_000 }, async t => {
@@ -623,11 +635,13 @@ test('real compiled Go bot-ssh-relay binary pairs, persists 0600 state, enforces
     const buildDir = mkdtempSync(join(tmpdir(), 'go-relay-bin-'));
     t.after(() => rmSync(buildDir, { recursive: true, force: true }));
     relayBin = join(buildDir, 'bot-ssh-relay');
-    execFileSync(goBin, ['build', '-o', relayBin, '.'], {
+    const build = spawnSync(goBin, ['build', '-o', relayBin, '.'], {
       cwd: resolve(repoRoot, 'relay'),
-      env: { ...process.env, CGO_ENABLED: '0', GOCACHE: join(buildDir, 'gocache') },
-      stdio: 'pipe',
+      env: getGoTestEnv(),
+      encoding: 'utf8',
+      timeout: 90_000,
     });
+    assert.equal(build.status, 0, `go build failed (status=${build.status}):\n${build.stdout}\n${build.stderr}`);
   }
   assert.ok(existsSync(relayBin), `relay binary missing: ${relayBin}`);
 

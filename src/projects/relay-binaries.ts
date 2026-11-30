@@ -97,11 +97,17 @@ function shellQuotePowerShell(value: string): string {
   return "'" + value.replace(/'/g, "''") + "'";
 }
 
+function stripTrailingSlashes(value: string): string {
+  let end = value.length;
+  while (end > 0 && value.charCodeAt(end - 1) === 47) end--;
+  return end === value.length ? value : value.slice(0, end);
+}
+
 /**
  * Generates a ready-to-paste one-line download + run command for `bot-ssh-relay` on the given platform.
  */
 export function buildRelayCommand(origin: string, platform: RelayPlatform, pairingToken: string | null): string {
-  const cleanOrigin = String(origin || 'https://<your-control-plane>').trim().replace(/\/+$/, '');
+  const cleanOrigin = stripTrailingSlashes(String(origin || 'https://<your-control-plane>').trim());
   const downloadUrl = `${cleanOrigin}/relay/download/${platform}`;
   const tok = pairingToken && pairingToken.trim() ? pairingToken.trim() : '<PAIRING_TOKEN>';
   if (platform === 'windows-amd64') {

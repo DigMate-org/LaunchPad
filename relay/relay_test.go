@@ -419,12 +419,19 @@ func TestClientPairTunnelAllowlistRPCDenyAndRevoke(t *testing.T) {
 				}
 			}
 
+			reportResult := func(resErr error) {
+				select {
+				case testDone <- resErr:
+				default:
+				}
+			}
+
 			if attempt == 1 {
 				// 1) Denied target must fail with tunnel_target_denied.
 				_ = serverWriteJSON(conn, map[string]any{"type": "tunnel.open", "tunnel_id": "t-deny", "host": "10.0.0.99", "port": 22})
 				msg, err := readMsg()
 				if err != nil || msg["type"] != "tunnel.error" || msg["error"] != "tunnel_target_denied" {
-					testDone <- fmt.Errorf("expected tunnel_target_denied, got %v (err=%v)", msg, err)
+					reportResult(fmt.Errorf("expected tunnel_target_denied, got %v (err=%v)", msg, err))
 					return
 				}
 
@@ -432,13 +439,13 @@ func TestClientPairTunnelAllowlistRPCDenyAndRevoke(t *testing.T) {
 				_ = serverWriteJSON(conn, map[string]any{"type": "rpc.request", "request_id": "r1"})
 				msg, err = readMsg()
 				if err != nil || msg["type"] != "rpc.error" || msg["error"] != "relay_rpc_not_supported" {
-					testDone <- fmt.Errorf("expected relay_rpc_not_supported for rpc.request, got %v (err=%v)", msg, err)
+					reportResult(fmt.Errorf("expected relay_rpc_not_supported for rpc.request, got %v (err=%v)", msg, err))
 					return
 				}
 				_ = serverWriteJSON(conn, map[string]any{"type": "op.submit", "operation_id": "op1", "method": "GET", "path": "/v1/projects"})
 				msg, err = readMsg()
 				if err != nil || msg["type"] != "op.result" || msg["error"] != "relay_rpc_not_supported" {
-					testDone <- fmt.Errorf("expected relay_rpc_not_supported for op.submit, got %v (err=%v)", msg, err)
+					reportResult(fmt.Errorf("expected relay_rpc_not_supported for op.submit, got %v (err=%v)", msg, err))
 					return
 				}
 
@@ -446,7 +453,7 @@ func TestClientPairTunnelAllowlistRPCDenyAndRevoke(t *testing.T) {
 				_ = serverWriteJSON(conn, map[string]any{"type": "tunnel.open", "tunnel_id": "t-ok", "host": "127.0.0.1", "port": echoPort})
 				msg, err = readMsg()
 				if err != nil || msg["type"] != "tunnel.opened" || msg["tunnel_id"] != "t-ok" {
-					testDone <- fmt.Errorf("expected tunnel.opened, got %v (err=%v)", msg, err)
+					reportResult(fmt.Errorf("expected tunnel.opened, got %v (err=%v)", msg, err))
 					return
 				}
 				_ = serverWriteJSON(conn, map[string]any{
@@ -456,12 +463,12 @@ func TestClientPairTunnelAllowlistRPCDenyAndRevoke(t *testing.T) {
 				})
 				msg, err = readMsg()
 				if err != nil || msg["type"] != "tunnel.data" {
-					testDone <- fmt.Errorf("expected tunnel.data, got %v (err=%v)", msg, err)
+					reportResult(fmt.Errorf("expected tunnel.data, got %v (err=%v)", msg, err))
 					return
 				}
 				decoded, _ := base64.StdEncoding.DecodeString(msg["data_b64"].(string))
 				if string(decoded) != "echo:ping-relay" {
-					testDone <- fmt.Errorf("unexpected echo payload %q", string(decoded))
+					reportResult(fmt.Errorf("unexpected echo payload %q", string(decoded)))
 					return
 				}
 				_ = serverWriteJSON(conn, map[string]any{"type": "tunnel.close", "tunnel_id": "t-ok"})
@@ -471,14 +478,30 @@ func TestClientPairTunnelAllowlistRPCDenyAndRevoke(t *testing.T) {
 
 			// Attempt 3 (after 401 forced Ed25519 session exchange): revoke with close code 4003.
 			if r.Header.Get("Authorization") != "Bearer bnsess_222222222222.token2" {
-				testDone <- fmt.Errorf("expected refreshed session token, got %q", r.Header.Get("Authorization"))
+				reportResult(fmt.Errorf("expected refreshed session token, got %q", r.Header.Get("Authorization")))
 				return
+			}
+			// Drain initial hello/heartbeat from the client before sending close 4003 so closing the TCP socket
+			// cannot emit a Linux RST over unread receive-buffer bytes and race with client ws.ReadMessage().
+			_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+			for i := 0; i < 2; i++ {
+				if _, _, err := serverReadFrame(br); err != nil {
+					break
+				}
 			}
 			closePayload := make([]byte, 2+len("node_revoked"))
 			binary.BigEndian.PutUint16(closePayload[:2], wsCloseCodeRevoked)
 			copy(closePayload[2:], "node_revoked")
 			_ = serverWriteFrame(conn, wsOpClose, closePayload)
-			testDone <- nil
+			// Wait briefly for the client's close frame / EOF so the close frame is delivered cleanly without RST.
+			_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+			for {
+				op, _, err := serverReadFrame(br)
+				if err != nil || op == wsOpClose {
+					break
+				}
+			}
+			reportResult(nil)
 		default:
 			http.NotFound(w, r)
 		}
@@ -501,7 +524,7 @@ func TestClientPairTunnelAllowlistRPCDenyAndRevoke(t *testing.T) {
 		t.Fatalf("NewClient: %v", err)
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
 	runErr := client.Run(ctx)
@@ -513,7 +536,7 @@ func TestClientPairTunnelAllowlistRPCDenyAndRevoke(t *testing.T) {
 		if err != nil {
 			t.Fatalf("server assertion failed: %v", err)
 		}
-	default:
+	case <-time.After(5 * time.Second):
 		t.Fatal("server test sequence did not complete")
 	}
 

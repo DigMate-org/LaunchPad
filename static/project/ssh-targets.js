@@ -41,9 +41,15 @@ const SSH_RELAY_PLATFORMS = [
   { platform: 'windows-amd64', shortLabel: 'Windows x86_64', label: 'Windows (x86_64 / amd64)', filename: 'bot-ssh-relay-windows-amd64.exe' },
 ];
 
+function sshRelayStripTrailingSlashes(value) {
+  let end = value.length;
+  while (end > 0 && value.charCodeAt(end - 1) === 47) end--;
+  return end === value.length ? value : value.slice(0, end);
+}
+
 function sshRelayCurrentOrigin() {
   if (typeof location !== 'undefined' && typeof location.origin === 'string' && location.origin && location.origin !== 'null') {
-    return location.origin.replace(/\/+$/, '');
+    return sshRelayStripTrailingSlashes(location.origin);
   }
   return 'https://<your-control-plane>';
 }
@@ -69,7 +75,7 @@ function sshRelayBuildCommand(origin, platform, pairingToken, relayCommands = nu
   if (relayCommands && typeof relayCommands[platform] === 'string' && relayCommands[platform]) {
     return relayCommands[platform];
   }
-  const cleanOrigin = String(origin || sshRelayCurrentOrigin()).trim().replace(/\/+$/, '');
+  const cleanOrigin = sshRelayStripTrailingSlashes(String(origin || sshRelayCurrentOrigin()).trim());
   const downloadUrl = `${cleanOrigin}/relay/download/${platform}`;
   const tok = pairingToken && String(pairingToken).trim() ? String(pairingToken).trim() : '<配对令牌>';
   if (platform === 'windows-amd64') {
