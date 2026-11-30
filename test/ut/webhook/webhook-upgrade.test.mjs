@@ -1,0 +1,156 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import http from 'node:http';
+import { once } from 'node:events';
+import { createWebhookProxy } from '../../../webhook/main.mjs';
+import { connectWs, upgradeHttpToWs } from '../../../runner/wire-protocol.mjs';
+
+async function listenServer(server) {
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  return server.address().port;
+}
+
+function rawHttpRequest(port, method, path, headers = {}) {
+  return new Promise((resolve, reject) => {
+    const req = http.request({ host: '127.0.0.1', port, method, path, headers });
+    req.on('upgrade', (res, socket, head) => resolve({ upgraded: true, status: res.statusCode, headers: res.headers, socket, head }));
+    req.on('response', res => {
+      const chunks = [];
+      res.on('data', c => chunks.push(c));
+      res.on('end', () => resolve({
+        upgraded: false,
+        status: res.statusCode,
+        headers: res.headers,
+        body: Buffer.concat(chunks).toString('utf8'),
+      }));
+    });
+    req.on('error', reject);
+    req.end();
+  });
+}
+
+test('webhook proxy forwards allowlisted /cluster/nodes/ws and /cluster/nodes/ssh-tunnel upgrades and rejects disallowed paths/headers', async t => {
+  let upstreamUpgradeHits = 0;
+  const upstream = http.createServer((req, res) => {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ ok: true, path: req.url }));
+  });
+  upstream.on('upgrade', (req, socket, head) => {
+    upstreamUpgradeHits++;
+    const url = new URL(req.url || '/', 'http://localhost');
+    if (url.pathname === '/cluster/nodes/ws') {
+      if (req.headers.authorization !== 'Bearer valid-session') {
+        socket.end('HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{"error":"node_session_invalid"}');
+        return;
+      }
+      const ws = upgradeHttpToWs(req, socket, head);
+      if (!ws) return;
+      ws.on('text', msg => {
+        ws.sendText('echo:' + msg);
+      });
+      return;
+    }
+    if (url.pathname === '/cluster/nodes/ssh-tunnel') {
+      socket.on('error', () => {});
+      socket.write('HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: bot-ssh-tunnel\r\n\r\n');
+      if (head.length) socket.write(Buffer.concat([Buffer.from('head:'), head]));
+      socket.on('data', chunk => socket.write(Buffer.concat([Buffer.from('raw:'), chunk])));
+      // Node http.Server sets allowHalfOpen: true on accepted sockets; close write half when client sends FIN.
+      socket.on('end', () => socket.end());
+      return;
+    }
+    socket.end('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n');
+  });
+  const upstreamPort = await listenServer(upstream);
+  t.after(() => new Promise(resolve => { upstream.close(resolve); upstream.closeAllConnections?.(); }));
+
+  const { proxy, closeUpgrades } = createWebhookProxy({ upstreamHost: '127.0.0.1', upstreamPort });
+  const proxyPort = await listenServer(proxy);
+  t.after(() => new Promise(resolve => { closeUpgrades(); proxy.close(resolve); proxy.closeAllConnections?.(); }));
+
+  // 1. Regular HTTP requests continue forwarding cleanly.
+  const httpRes = await rawHttpRequest(proxyPort, 'GET', '/healthz');
+  assert.equal(httpRes.status, 200);
+  assert.deepEqual(JSON.parse(httpRes.body), { ok: true, path: '/healthz' });
+
+  // 2. Disallowed upgrade paths are blocked with 403 before ever reaching upstream.
+  const hitsBeforeBlocked = upstreamUpgradeHits;
+  for (const blockedPath of ['/api/nodes', '/v1/ssh/tunnel/' + 'a'.repeat(48), '/cluster/nodes/other', '/']) {
+    const res = await rawHttpRequest(proxyPort, 'GET', blockedPath, {
+      Connection: 'Upgrade',
+      Upgrade: 'websocket',
+      'Sec-WebSocket-Key': 'dGhlIHNhbXBsZSBub25jZQ==',
+      'Sec-WebSocket-Version': '13',
+    });
+    assert.equal(res.upgraded, false);
+    assert.equal(res.status, 403, `path ${blockedPath} must be forbidden`);
+    assert.equal(JSON.parse(res.body).error, 'upgrade_path_forbidden');
+  }
+  assert.equal(upstreamUpgradeHits, hitsBeforeBlocked, 'blocked upgrade paths must never touch upstream');
+
+  // 3. Malformed upgrade headers on allowlisted path are rejected with 400.
+  const badWsVersion = await rawHttpRequest(proxyPort, 'GET', '/cluster/nodes/ws', {
+    Connection: 'Upgrade',
+    Upgrade: 'websocket',
+    'Sec-WebSocket-Key': 'dGhlIHNhbXBsZSBub25jZQ==',
+    'Sec-WebSocket-Version': '12',
+  });
+  assert.equal(badWsVersion.status, 400);
+  assert.equal(JSON.parse(badWsVersion.body).error, 'invalid_upgrade_request');
+
+  const wrongProtocol = await rawHttpRequest(proxyPort, 'GET', '/cluster/nodes/ws', {
+    Connection: 'Upgrade',
+    Upgrade: 'h2c',
+  });
+  assert.equal(wrongProtocol.status, 400);
+
+  // 4. Upstream 401 rejection on /cluster/nodes/ws propagates cleanly back to the client.
+  const unauth = await rawHttpRequest(proxyPort, 'GET', '/cluster/nodes/ws', {
+    Connection: 'Upgrade',
+    Upgrade: 'websocket',
+    'Sec-WebSocket-Key': 'dGhlIHNhbXBsZSBub25jZQ==',
+    'Sec-WebSocket-Version': '13',
+    Authorization: 'Bearer bad-session',
+  });
+  assert.equal(unauth.upgraded, false);
+  assert.equal(unauth.status, 401);
+  assert.equal(JSON.parse(unauth.body).error, 'node_session_invalid');
+
+  // 5. Valid WebSocket upgrade on /cluster/nodes/ws exchanges bidirectional messages and pings cleanly.
+  const ws = await connectWs({
+    baseUrl: `http://127.0.0.1:${proxyPort}`,
+    path: '/cluster/nodes/ws',
+    token: 'valid-session',
+  });
+  ws.on('error', () => {});
+  const reply = await new Promise((resolve, reject) => {
+    ws.once('text', resolve);
+    ws.once('error', reject);
+    ws.sendText('hello-through-webhook');
+  });
+  assert.equal(reply, 'echo:hello-through-webhook');
+  const pong = await new Promise((resolve, reject) => {
+    ws.once('pong', buf => resolve(buf.toString('utf8')));
+    ws.once('error', reject);
+    ws.ping(Buffer.from('keepalive'));
+  });
+  assert.equal(pong, 'keepalive');
+  ws.close(1000, 'done');
+
+  // 6. Valid Upgrade: bot-ssh-tunnel on /cluster/nodes/ssh-tunnel forwards raw bidirectional bytes.
+  const sshTunnel = await rawHttpRequest(proxyPort, 'GET', '/cluster/nodes/ssh-tunnel?path=/v1/ssh/tunnel/' + 'a'.repeat(48), {
+    Connection: 'Upgrade',
+    Upgrade: 'bot-ssh-tunnel',
+    Authorization: 'Bearer valid-session',
+  });
+  assert.equal(sshTunnel.upgraded, true);
+  assert.equal(sshTunnel.status, 101);
+  const rawEcho = await new Promise((resolve, reject) => {
+    sshTunnel.socket.once('data', buf => resolve(buf.toString('utf8')));
+    sshTunnel.socket.once('error', reject);
+    sshTunnel.socket.write('ssh-bytes');
+  });
+  assert.equal(rawEcho, 'raw:ssh-bytes');
+  sshTunnel.socket.destroy();
+});

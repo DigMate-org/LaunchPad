@@ -13,7 +13,7 @@ async function sshTargetsSettingsPage(request) {
   computeNodesLink.dataset.testid = 'ssh-to-compute-nodes-link';
   guidance.append(computeNodesLink, '；任务内通过 ssh / scp / rsync 与端口转发访问异构主机、测试机或嵌入式设备，请在此登记全局 SSH 主机。');
 
-  const intro = note('全局主机由超级管理员统一登记、验证、编辑与删除，变更即时生效。仅支持 SSH 密钥认证，可直接填写跳板主机；保存前必须从控制面完成连接测试并由管理员确认主机公钥指纹，测试通过后才正式启用。任务容器内隐藏真实地址、跳板机与私钥，全角色可用。');
+  const intro = note('全局主机由超级管理员统一登记、验证、编辑与删除，变更即时生效。仅支持 SSH 密钥认证，支持直连、跳板主机与轻量单二进制反向中转（私网/NAT 穿透，可在表单内直接下载二进制并一键拷贝运行命令）；保存前必须完成连接测试并由管理员确认主机公钥指纹，测试通过后才正式启用。任务容器内隐藏真实地址、跳板机与私钥，全角色可用。');
 
   const toolbar = element('div', '', 'actions ssh-targets-toolbar');
   const status = element('p', '', 'ssh-target-status muted');

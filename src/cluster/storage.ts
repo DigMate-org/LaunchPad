@@ -122,7 +122,7 @@ function rowToNode(row: Row): ComputeNodeRecord {
     id: String(row.id),
     name: String(row.name),
     kind: row.kind === 'local' ? 'local' : 'remote',
-    driver: row.driver === 'host' ? 'host' : 'docker',
+    driver: row.driver === 'relay' ? 'relay' : row.driver === 'host' ? 'host' : 'docker',
     os: String(row.os || 'linux'),
     arch: String(row.arch || 'amd64'),
     labels: safeJsonObject<Record<string, string>>(row.labels, {}),
@@ -180,7 +180,7 @@ export function clusterStorage(store: Store): void {
       id TEXT PRIMARY KEY,
       name TEXT NOT NULL,
       kind TEXT NOT NULL CHECK(kind IN ('local','remote')),
-      driver TEXT NOT NULL DEFAULT 'docker' CHECK(driver IN ('docker','host')),
+      driver TEXT NOT NULL DEFAULT 'docker' CHECK(driver IN ('docker','host','relay')),
       os TEXT NOT NULL DEFAULT 'linux',
       arch TEXT NOT NULL DEFAULT 'amd64',
       labels TEXT NOT NULL DEFAULT '{}',
@@ -261,6 +261,53 @@ export function clusterStorage(store: Store): void {
       binding_epoch INTEGER NOT NULL DEFAULT 1
     );
   `);
+
+  // Existing databases created before #1443 carry CHECK(driver IN ('docker','host')).
+  // Rebuild compute_nodes once with foreign_keys temporarily disabled so child tables remain intact.
+  const tableDef = store.get("SELECT sql FROM sqlite_master WHERE type='table' AND name='compute_nodes'");
+  if (typeof tableDef?.sql === 'string' && !/'relay'/i.test(tableDef.sql)) {
+    const cols = 'id,name,kind,driver,os,arch,labels,status,transport,direct_url,protocol_version,agent_version,auth_type,credential_hash,public_key,pairing_expires_at,paired_at,last_heartbeat_at,metrics,drain_requested_at,drain_timeout_ms,drained_at,revoked_at,created_at,updated_at';
+    store.db.exec('PRAGMA foreign_keys=OFF;');
+    try {
+      store.transaction(() => {
+        store.db.exec(`
+          CREATE TABLE compute_nodes_v2(
+            id TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            kind TEXT NOT NULL CHECK(kind IN ('local','remote')),
+            driver TEXT NOT NULL DEFAULT 'docker' CHECK(driver IN ('docker','host','relay')),
+            os TEXT NOT NULL DEFAULT 'linux',
+            arch TEXT NOT NULL DEFAULT 'amd64',
+            labels TEXT NOT NULL DEFAULT '{}',
+            status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','online','draining','offline','revoked')),
+            transport TEXT NOT NULL DEFAULT 'websocket' CHECK(transport IN ('local','websocket','long_poll','direct')),
+            direct_url TEXT,
+            protocol_version INTEGER,
+            agent_version TEXT,
+            auth_type TEXT NOT NULL DEFAULT 'pairing_token' CHECK(auth_type IN ('local','pairing_token','public_key')),
+            credential_hash TEXT,
+            public_key TEXT,
+            pairing_expires_at INTEGER,
+            paired_at TEXT,
+            last_heartbeat_at TEXT,
+            metrics TEXT NOT NULL DEFAULT '{}',
+            drain_requested_at TEXT,
+            drain_timeout_ms INTEGER,
+            drained_at TEXT,
+            revoked_at TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+          );
+          INSERT INTO compute_nodes_v2(${cols}) SELECT ${cols} FROM compute_nodes;
+          DROP TABLE compute_nodes;
+          ALTER TABLE compute_nodes_v2 RENAME TO compute_nodes;
+          CREATE INDEX IF NOT EXISTS compute_nodes_status ON compute_nodes(status, kind);
+        `);
+      });
+    } finally {
+      store.db.exec('PRAGMA foreign_keys=ON;');
+    }
+  }
 
   const nowIso = new Date().toISOString();
   const osName = normalizeNodeOs(process.platform);
@@ -414,7 +461,7 @@ export class ClusterStore {
       return fail(400, 'invalid_node_labels');
     }
 
-    let nodeId = input.id ? String(input.id).trim().toLowerCase() : `node-${randomBytes(6).toString('hex')}`;
+    let nodeId = input.id ? String(input.id).trim().toLowerCase() : `${driver === 'relay' ? 'relay' : 'node'}-${randomBytes(6).toString('hex')}`;
     if (!isValidNodeId(nodeId) || nodeId === LOCAL_NODE_ID) {
       fail(400, 'invalid_node_id');
     }
@@ -424,6 +471,7 @@ export class ClusterStore {
 
     let directUrl: string | null = null;
     if (input.directUrl !== undefined && input.directUrl !== null && String(input.directUrl).trim()) {
+      if (driver === 'relay') fail(400, 'invalid_direct_url');
       const rawUrl = String(input.directUrl).trim();
       let parsed: URL;
       try {
@@ -662,9 +710,10 @@ export class ClusterStore {
     if (!match) return fail(401, 'node_unauthorized');
     const [, , tokenId, secret] = match;
 
-    const driver = input.driver ?? 'docker';
-    if (!isValidNodeDriver(driver)) fail(400, 'invalid_node_driver');
-    if (driver === 'host') fail(501, 'host_driver_not_implemented');
+    if (input.driver !== undefined) {
+      if (!isValidNodeDriver(input.driver)) fail(400, 'invalid_node_driver');
+      if (input.driver === 'host') fail(501, 'host_driver_not_implemented');
+    }
 
     let publicKeyPem: string;
     try {
@@ -695,6 +744,12 @@ export class ClusterStore {
     if (String(matchedRow.status) === 'revoked') return fail(403, 'node_revoked');
     if (!matchedRow.pairing_expires_at || Number(matchedRow.pairing_expires_at) <= now) {
       return fail(401, 'node_pairing_token_expired');
+    }
+
+    const registeredDriver: NodeDriver = matchedRow.driver === 'relay' ? 'relay' : matchedRow.driver === 'host' ? 'host' : 'docker';
+    const driver: NodeDriver = (input.driver as NodeDriver | undefined) ?? registeredDriver;
+    if ((registeredDriver === 'relay') !== (driver === 'relay')) {
+      return fail(400, 'node_driver_mismatch');
     }
 
     const nodeId = String(matchedRow.id);
@@ -939,6 +994,7 @@ export class ClusterStore {
     const node = this.getNode(nodeId);
     if (!node) return fail(404, 'node_not_found');
     if (node.status === 'revoked') return fail(409, 'node_revoked');
+    if (node.driver === 'relay') return fail(409, 'relay_node_cannot_drain');
     if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1_000 || timeoutMs > 24 * 3600_000) {
       fail(400, 'invalid_drain_timeout');
     }
@@ -1121,6 +1177,7 @@ export class ClusterStore {
     }
     const targetNode = this.getNode(targetNodeId);
     if (!targetNode) return fail(404, 'node_not_found');
+    if (targetNode.driver !== 'docker') return fail(400, 'relay_node_not_compute');
     if (targetNode.status !== 'online') return fail(409, 'target_node_not_online');
 
     let normalizedLabels: Record<string, string>;
@@ -1390,7 +1447,7 @@ export class ClusterStore {
     now = this.now(),
   ): { nodeId: string; existing: AssistantPlacementRecord | null } | null {
     const nodes = this.listNodes().filter(
-      n => n.status === 'online' && onlineNodeIds.has(n.id) && !n.metrics?.disk_low,
+      n => n.status === 'online' && n.driver === 'docker' && onlineNodeIds.has(n.id) && !n.metrics?.disk_low,
     );
     if (!nodes.length) return null;
 

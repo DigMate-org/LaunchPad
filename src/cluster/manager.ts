@@ -6,6 +6,7 @@ import type { SyncTokenService } from '../sync/storage.js';
 import { fail, HttpError, randomId, type Json } from '../core/security.js';
 import { computerResultOwner } from '../../runner/result-owner.mjs';
 import { FileTree } from '../../manager/file-tree.mjs';
+import { bindStoreClusterHub, sshAccess, unbindStoreClusterHub } from '../projects/ssh-access.js';
 import { ClusterHub } from './hub.js';
 import {
   ClusterStore,
@@ -148,6 +149,7 @@ export class ClusterManager implements Manager {
       (options.store.path === ':memory:'
         ? join(options.store.trajectories.root, '.project-notes')
         : join(dirname(options.store.path), 'project-notes'));
+    bindStoreClusterHub(this.store, this.hub);
   }
 
   getSyncTokens(): SyncTokenService | undefined {
@@ -173,6 +175,7 @@ export class ClusterManager implements Manager {
     this.closed = true;
     clearInterval(this.drainTimer);
     this.drainTimer = undefined;
+    unbindStoreClusterHub(this.store, this.hub);
     await this.hub.close();
   }
 
@@ -183,7 +186,7 @@ export class ClusterManager implements Manager {
   private onlineRemoteNodes(): ComputeNodeRecord[] {
     return this.clusterStore
       .listNodes()
-      .filter(n => n.kind === 'remote' && ['online', 'draining'].includes(n.status) && this.hub.isNodeConnected(n.id));
+      .filter(n => n.kind === 'remote' && n.driver === 'docker' && ['online', 'draining'].includes(n.status) && this.hub.isNodeConnected(n.id));
   }
 
   private async callSpecificNode(
@@ -374,7 +377,7 @@ export class ClusterManager implements Manager {
     const targets: string[] = [];
     if (this.hasLocalManager()) targets.push(LOCAL_NODE_ID);
     for (const node of this.clusterStore.listNodes()) {
-      if (node.kind === 'remote' && node.status !== 'revoked' && node.status !== 'pending') {
+      if (node.kind === 'remote' && node.driver === 'docker' && node.status !== 'revoked' && node.status !== 'pending') {
         targets.push(node.id);
       }
     }
@@ -1138,7 +1141,8 @@ export class ClusterManager implements Manager {
   }
 
   private async finalizeNodeDrain(nodeId: string): Promise<void> {
-    const reachable = nodeId === LOCAL_NODE_ID ? this.hasLocalManager() : this.hub.isNodeConnected(nodeId);
+    const node = this.clusterStore.getNode(nodeId);
+    const reachable = node?.driver !== 'relay' && (nodeId === LOCAL_NODE_ID ? this.hasLocalManager() : this.hub.isNodeConnected(nodeId));
     if (reachable) {
       // Stop project containers gracefully on this node (flushing notes on remote nodes first!).
       for (const repoId of this.clusterStore.listRepositoriesOnNode(nodeId)) {
@@ -1281,8 +1285,9 @@ export class ClusterManager implements Manager {
       });
     }
 
-    // Best-effort notify connected node to stop and delete all its containers before severing the link.
-    if (this.hub.isNodeConnected(nodeId)) {
+    // Best-effort notify connected Docker node to stop and delete all its containers before severing the link.
+    // Relay nodes never host containers and reject all manager RPCs, so skip the RPC and disconnect immediately.
+    if (existing.driver !== 'relay' && this.hub.isNodeConnected(nodeId)) {
       await this.hub
         .callNode(nodeId, 'POST', '/v1/node/revoke', { reason: 'revoked_by_admin' }, { timeoutMs: 10_000 })
         .catch(() => {});
@@ -1294,6 +1299,7 @@ export class ClusterManager implements Manager {
     }
     this.syncTokens?.revokeByActor(`node:${nodeId}`, options.actor);
     this.hub.disconnectNode(nodeId, 'node_revoked');
+    sshAccess.reconcile();
     return revoked;
   }
 }

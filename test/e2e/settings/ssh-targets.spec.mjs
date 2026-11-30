@@ -2,11 +2,15 @@ import { test, expect } from '@playwright/test';
 import { createHash, generateKeyPairSync } from 'node:crypto';
 import { once } from 'node:events';
 import { connect as tcpConnect } from 'node:net';
-import { rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import ssh2 from 'ssh2';
 import { harness, setup, account, repository } from '../../fixtures/helpers.mjs';
 import { managerFixture } from '../../fixtures/project-manager-fixture.mjs';
 import { consoleNavigate } from '../helpers/console-navigation.mjs';
+import { connectWs } from '../../../runner/wire-protocol.mjs';
+import { RELAY_PLATFORMS } from '../../../dist/projects/relay-binaries.js';
 
 function genEd25519() {
   for (;;) {
@@ -156,12 +160,13 @@ test('simplified SSH host pool & project bindings enforce probe-confirm gate, hi
     const globalCard = page.getByTestId('global-ssh-targets');
     await expect(globalCard).toBeVisible();
 
-    // 2. Open create form: key-only notice visible, no password/auth/route/fingerprint/roles controls.
+    // 2. Open create form: key-only notice visible, relay panel hidden in direct mode, no legacy auth/route/password controls.
     await globalCard.getByRole('button', { name: '新增全局主机', exact: true }).click();
     const editor = globalCard.getByTestId('ssh-target-editor-form');
     await expect(editor).toBeVisible();
     await expect(editor.getByTestId('ssh-key-only-notice')).toContainText('仅支持 SSH 密钥认证，不支持密码登录');
-    await expect(editor.locator('select')).toHaveCount(0);
+    await expect(editor.getByTestId('ssh-relay-panel')).toBeHidden();
+    await expect(editor.locator('select[name="auth"], select[name="route"], select[name="jump_id"]')).toHaveCount(0);
     await expect(editor.locator('input[type="password"]')).toHaveCount(0);
 
     // Failed probe with wrong key blocks saving.
@@ -296,6 +301,175 @@ test('simplified SSH host pool & project bindings enforce probe-confirm gate, hi
     expect(paText).not.toContain(String(sshServer.port));
     expect(paText).not.toContain(String(jumpServer.port));
     expect(paText).not.toContain('bastion');
+
+    expect(errors).toEqual([]);
+  } finally {
+    await h.stop();
+    for (const action of cleanup) await action();
+    rmSync(h.directory, { recursive: true, force: true });
+  }
+});
+
+test('SSH reverse relay UI supports inline creation, binary download & platform commands, live WS tunnel probe-save, and compute-nodes relay management across light/dark modes', async ({ page }) => {
+  test.setTimeout(120_000);
+  const cleanup = [];
+  const relaySshKey = genEd25519();
+  const sshServer = await startSshServer({
+    hostKeyType: 'ed25519',
+    users: { natops: ssh2.utils.parseKey(relaySshKey) },
+  });
+  cleanup.push(sshServer.close);
+
+  const binDir = mkdtempSync(join(tmpdir(), 'e2e-relay-bins-'));
+  cleanup.push(() => rmSync(binDir, { recursive: true, force: true }));
+  const manifestBinaries = [];
+  for (const spec of RELAY_PLATFORMS) {
+    const data = Buffer.from(`relay-binary-${spec.platform}-${'0'.repeat(1024)}`, 'utf8');
+    const sha256 = createHash('sha256').update(data).digest('hex');
+    writeFileSync(join(binDir, spec.filename), data);
+    manifestBinaries.push({ platform: spec.platform, os: spec.os, arch: spec.arch, filename: spec.filename, size: data.length, sha256 });
+  }
+  writeFileSync(join(binDir, 'manifest.json'), JSON.stringify({ version: 'e2e-1.0', built_at: '2026-11-30T00:00:00Z', binaries: manifestBinaries }));
+
+  const manager = await managerFixture({ after: action => cleanup.push(action) });
+  const h = await harness(undefined, manager.manager, { relayBinariesDir: binDir });
+  const errors = [];
+  page.on('pageerror', err => errors.push(err.message));
+
+  try {
+    const { admin, password } = await setup(h);
+    const acc = await account(admin);
+    await repository(admin, acc.id, '101');
+    await h.projects.reconcile();
+
+    await page.setViewportSize({ width: 1440, height: 960 });
+    await page.goto(h.admin);
+    await page.getByLabel('用户名', { exact: true }).fill('administrator');
+    await page.getByLabel('密码', { exact: true }).fill(password);
+    await page.getByRole('button', { name: '登录', exact: true }).click();
+    await expect(page.getByRole('button', { name: '退出登录', exact: true })).toBeVisible();
+
+    await consoleNavigate(page, '全局设置');
+    const settingsNav = page.locator('#console-secondary-nav .project-nav');
+    await settingsNav.getByRole('link', { name: 'SSH 远程主机', exact: true }).click();
+    await expect(page).toHaveURL(/#\/settings\/ssh-targets$/);
+
+    const globalCard = page.getByTestId('global-ssh-targets');
+    await globalCard.getByRole('button', { name: '新增全局主机', exact: true }).click();
+    const editor = globalCard.getByTestId('ssh-target-editor-form');
+    await editor.locator('[data-ssh-mode="relay"]').click();
+
+    const relayPanel = editor.getByTestId('ssh-relay-panel');
+    await expect(relayPanel).toBeVisible();
+    await expect(relayPanel.getByTestId('ssh-relay-download-panel')).toBeVisible();
+
+    // Create a relay node inline and inspect generated one-line commands + direct download links.
+    await relayPanel.getByTestId('ssh-relay-new-toggle').click();
+    await relayPanel.getByLabel('新反向中转名称', { exact: true }).fill('办公室中转机');
+    await relayPanel.getByTestId('ssh-relay-create-submit').click();
+
+    const cmdEl = relayPanel.getByTestId('ssh-relay-command');
+    await expect(cmdEl).toContainText('curl -fsSL');
+    await expect(cmdEl).toContainText('/relay/download/linux-amd64');
+    await expect(cmdEl).toContainText('bnode_');
+    const dlLink = relayPanel.getByTestId('ssh-relay-download-link');
+    await expect(dlLink).toHaveAttribute('href', '/relay/download/linux-amd64');
+    await expect(relayPanel.getByTestId('ssh-relay-checksums-link')).toHaveAttribute('href', '/relay/checksums.txt');
+
+    // Switch platform to Windows x86_64 -> PowerShell irm command + .exe link.
+    await relayPanel.locator('[data-relay-platform="windows-amd64"]').click();
+    await expect(cmdEl).toContainText('irm ');
+    await expect(cmdEl).toContainText('/relay/download/windows-amd64');
+    await expect(dlLink).toHaveAttribute('href', '/relay/download/windows-amd64');
+    await relayPanel.locator('[data-relay-platform="linux-amd64"]').click();
+
+    // Extract pairing token from displayed command and connect a live WS relay client.
+    const cmdText = await cmdEl.innerText();
+    const tokMatch = /(bnode_[a-f0-9]{12}\.[a-f0-9]{48})/.exec(cmdText);
+    expect(tokMatch).not.toBeNull();
+    const { publicKey } = generateKeyPairSync('ed25519');
+    const pairResp = await fetch(`${h.admin}/cluster/nodes/pair`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${tokMatch[1]}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        public_key: publicKey.export({ type: 'spki', format: 'pem' }).toString(),
+        protocol_version: 1,
+        min_protocol_version: 1,
+        agent_version: 'bot-ssh-relay/e2e',
+        driver: 'relay',
+        os: 'linux',
+        arch: 'amd64',
+        transport: 'websocket',
+      }),
+    });
+    expect(pairResp.status).toBe(200);
+    const paired = await pairResp.json();
+    const ws = await connectWs({ baseUrl: h.admin, path: '/cluster/nodes/ws', token: paired.session_token });
+    cleanup.push(() => ws.close());
+    const openSocks = new Map();
+    ws.on('text', raw => {
+      const msg = JSON.parse(raw);
+      if (msg.type === 'tunnel.open') {
+        const s = tcpConnect(msg.port, msg.host);
+        openSocks.set(msg.tunnel_id, s);
+        s.once('connect', () => ws.sendJson({ type: 'tunnel.opened', tunnel_id: msg.tunnel_id }));
+        s.on('data', chunk => ws.sendJson({ type: 'tunnel.data', tunnel_id: msg.tunnel_id, data_b64: Buffer.from(chunk).toString('base64') }));
+        s.once('close', () => { if (openSocks.delete(msg.tunnel_id)) ws.sendJson({ type: 'tunnel.close', tunnel_id: msg.tunnel_id }); });
+      } else if (msg.type === 'tunnel.data') {
+        openSocks.get(msg.tunnel_id)?.write(Buffer.from(msg.data_b64, 'base64'));
+      } else if (msg.type === 'tunnel.close') {
+        openSocks.get(msg.tunnel_id)?.destroy();
+        openSocks.delete(msg.tunnel_id);
+      }
+    });
+    ws.sendJson({ type: 'hello', node_id: paired.node_id, driver: 'relay', os: 'linux', arch: 'amd64', agent_version: 'bot-ssh-relay/e2e' });
+
+    // Refresh relay status in form -> flips to 中转在线!
+    await relayPanel.getByTestId('ssh-relay-refresh').click();
+    await expect(relayPanel.getByTestId('ssh-relay-node-status')).toContainText('中转在线');
+
+    // Verify light/dark contrast & zero horizontal overflow at desktop and mobile while relay panel is open.
+    for (const scheme of ['light', 'dark']) {
+      await page.emulateMedia({ colorScheme: scheme });
+      for (const vp of [{ width: 1440, height: 960 }, { width: 390, height: 844 }]) {
+        await page.setViewportSize(vp);
+        expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1),
+          `relay editor overflow (${scheme} ${vp.width}px)`).toBe(true);
+        expect(await checkContrast(page, '[data-testid="global-ssh-targets"]'),
+          `relay editor contrast (${scheme} ${vp.width}px)`).toEqual([]);
+      }
+    }
+    await page.emulateMedia({ colorScheme: 'light' });
+    await page.setViewportSize({ width: 1440, height: 960 });
+
+    // Complete probe -> fingerprint confirm -> save through the reverse relay!
+    await editor.getByLabel('别名', { exact: true }).fill('office-nat-box');
+    await editor.getByLabel('目标地址（username@ip:port）', { exact: true }).fill(`natops@127.0.0.1:${sshServer.port}`);
+    await editor.getByLabel('SSH 私钥', { exact: true }).fill(relaySshKey);
+    await editor.getByRole('button', { name: '测试连接并保存', exact: true }).click();
+
+    const confirmDialog = page.getByRole('dialog');
+    await expect(confirmDialog).toBeVisible();
+    await expect(confirmDialog).toContainText('办公室中转机');
+    await expect(confirmDialog).toContainText(sshServer.fingerprint);
+    await confirmDialog.getByRole('button', { name: '确认指纹并保存', exact: true }).click();
+
+    const relayRow = globalCard.locator('tr[data-ssh-alias="office-nat-box"]');
+    await expect(relayRow).toBeVisible();
+    await expect(relayRow).toContainText('已验证启用');
+    await expect(relayRow).toContainText('反向中转：办公室中转机');
+    await expect(relayRow).toContainText('中转在线');
+
+    // Verify compute-nodes page displays relay node properly (SSH 反向中转 badge, no drain button, reissue shows download panel).
+    await settingsNav.getByRole('link', { name: '计算节点', exact: true }).click();
+    await expect(page).toHaveURL(/#\/settings\/compute-nodes$/);
+    const relayCard = page.locator(`[data-node-id="${paired.node_id}"]`);
+    await expect(relayCard).toBeVisible();
+    await expect(relayCard).toContainText('SSH 反向中转');
+    await expect(relayCard.getByRole('button', { name: '开始排水' })).toHaveCount(0);
+    await relayCard.getByRole('button', { name: '重签接入令牌', exact: true }).click();
+    await page.getByRole('dialog').getByRole('button', { name: '重签令牌', exact: true }).click();
+    await expect(page.getByTestId('compute-node-pairing-result')).toContainText('/relay/download/linux-amd64');
 
     expect(errors).toEqual([]);
   } finally {

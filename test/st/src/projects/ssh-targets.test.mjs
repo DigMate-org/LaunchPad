@@ -263,8 +263,8 @@ test('probe-before-save gate, key-only enforcement, jump forwardOut, single-use 
   assert.equal(paRes.status, 200);
   assert.equal(paRes.value.targets.length, 2);
   for (const row of paRes.value.targets) {
-    assert.deepEqual(Object.keys(row).sort(), ['alias', 'allow_untrusted_pr', 'has_jump', 'id', 'legacy_password', 'owner_project', 'verified', 'verified_at']);
-    for (const secretField of ['host', 'port', 'username', 'address', 'jump_host', 'jump_port', 'jump_username', 'jump_address', 'host_key_sha256', 'jump_host_key_sha256', 'sealed', 'private_key', 'jump_private_key', 'password']) {
+    assert.deepEqual(Object.keys(row).sort(), ['alias', 'allow_untrusted_pr', 'has_jump', 'has_relay', 'id', 'legacy_password', 'owner_project', 'verified', 'verified_at']);
+    for (const secretField of ['host', 'port', 'username', 'address', 'jump_host', 'jump_port', 'jump_username', 'jump_address', 'relay_node', 'relay_node_name', 'host_key_sha256', 'jump_host_key_sha256', 'sealed', 'private_key', 'jump_private_key', 'password']) {
       assert.equal(Object.hasOwn(row, secretField), false, `project_admin must not see ${secretField}`);
     }
   }

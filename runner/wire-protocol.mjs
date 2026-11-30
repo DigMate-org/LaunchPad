@@ -134,6 +134,11 @@ export class WsConnection extends EventEmitter {
     socket.on('error', err => {
       if (!this.closed) this.emit('error', err);
     });
+    socket.on('end', () => {
+      if (!socket.destroyed && !socket.writableEnded) {
+        try { socket.end(); } catch {}
+      }
+    });
     socket.on('close', () => {
       this._drainWaiters.clear();
       if (!this.closed) {

@@ -1,4 +1,6 @@
 import { sshTargetsApi } from './projects/ssh-targets.js';
+import { RelayBinariesService, resolveRelayBinariesDir } from './projects/relay-binaries.js';
+import { bindStoreClusterHub, unbindStoreClusterHub } from './projects/ssh-access.js';
 import { knowledgeFilesApi } from './projects/knowledge-files.js';
 import { registerKnowledge } from './memory/management.js';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
@@ -103,7 +105,9 @@ interface Options { store: Store; staticDirectory: string; secureCookies?: boole
   sync?: SyncRuntime;
   syncOptions?: Partial<CreateDefaultSyncRuntimeOptions>;
   /** Optional distributed Linux Docker compute cluster router (#1380). */
-  cluster?: ClusterManager; }
+  cluster?: ClusterManager;
+  /** Optional directory holding pre-built `bot-ssh-relay` binaries (#1443). */
+  relayBinariesDir?: string; }
 async function body(req: IncomingMessage, limit: number): Promise<{ bytes: Buffer; complete: boolean }> {
   const chunks: Buffer[] = []; let size = 0, complete = true;
   for await (const chunk of req) {
@@ -189,6 +193,8 @@ export function createControlPlane(options: Options, security: { trustedProxies?
     imageTag: options.imageTag,
   });
   if (!cluster.getSyncTokens()) cluster.setSyncTokens(sync.tokens);
+  bindStoreClusterHub(store, cluster.hub);
+  const relayBinaries = new RelayBinariesService(resolveRelayBinariesDir(options.relayBinariesDir));
   sharedManagement.assistants = assistants;
   sharedManagement.projectTools = projectTools;
   sharedManagement.gitCache = options.gitCache ?? options.engine?.gitCache;
@@ -302,6 +308,7 @@ export function createControlPlane(options: Options, security: { trustedProxies?
     }
     if (await sync.handleHttp(req, res, url)) return;
     if (await cluster.hub.handleHttp(req, res, url)) return;
+    if (await relayBinaries.handlePublicHttp(req, res, url)) return;
     const match = /^\/hooks\/github\/([a-f0-9]{48})\/([a-f0-9]{48})$/.exec(path);
     if (method === 'POST' && match) {
       const input = await body(req, options.maxBodyBytes ?? 2 * 1024 * 1024);
@@ -558,6 +565,10 @@ export function createControlPlane(options: Options, security: { trustedProxies?
     if (path === '/api/status' && method === 'GET') {
       respond(res, 200, { review_available: true, development_available: true, project_environments_available: true, model_calls_available: true }); return;
     }
+    if (path === '/api/relay-binaries' && method === 'GET') {
+      superAdmin(user);
+      respond(res, 200, await relayBinaries.toApiJson()); return;
+    }
     if (path.startsWith('/api/environments') && !options.projects) fail(503, 'manager_not_configured');
     // Writes are decided against the stored grants (#708): only a principal whose GitHub proof lapsed verifies, once, joining
     // a check already in flight. Everyone else's write sends nothing to GitHub.
@@ -633,9 +644,13 @@ export function createControlPlane(options: Options, security: { trustedProxies?
     }
   });
   let drained:Promise<unknown>=Promise.resolve();
-  server.once('close',()=>{ closing = true; clearInterval(connectionTimer); channels.close(); channelConnections.close(); githubLogin.identity?.close(); drained=Promise.allSettled([cluster.close(),channels.drain(),assistants.close(),projectTools.stop(),scheduler.close(),consolidation.stop(),managementApi.agent.close(),githubLogin.identity?.drain()]); });
+  server.once('close',()=>{ closing = true; clearInterval(connectionTimer); unbindStoreClusterHub(store, cluster.hub); channels.close(); channelConnections.close(); githubLogin.identity?.close(); drained=Promise.allSettled([cluster.close(),channels.drain(),assistants.close(),projectTools.stop(),scheduler.close(),consolidation.stop(),managementApi.agent.close(),githubLogin.identity?.drain()]); });
   const close=server.close.bind(server);
-  // The caller may close SQLite after this callback; every background consumer must have finished first.
-  server.close=((callback?: (error?:Error)=>void)=>close(error=>{void drained.then(()=>callback?.(error));})) as typeof server.close;
+  // Close active cluster WebSocket/poll streams before net.Server.close(), because http.Server.closeAllConnections()
+  // does not close upgraded sockets; and wait for every background consumer before invoking the caller's callback.
+  server.close=((callback?: (error?:Error)=>void)=>{
+    void cluster.hub.close();
+    return close(error=>{void drained.then(()=>callback?.(error));});
+  }) as typeof server.close;
   return { server, sync, cluster };
 }

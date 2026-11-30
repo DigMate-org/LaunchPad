@@ -17,6 +17,13 @@ COPY package.json package-lock.json ./
 COPY public-board/dashboard/package.json ./public-board/dashboard/package.json
 RUN npm ci --omit=dev --ignore-scripts
 
+# Zero-dependency pure-Go cross-compilation of the lightweight reverse SSH relay binaries (#1443).
+FROM golang:1.24-alpine AS relay-builder
+WORKDIR /src
+COPY relay ./relay
+COPY scripts/build-relay-binaries.sh ./scripts/build-relay-binaries.sh
+RUN sh ./scripts/build-relay-binaries.sh /out/relay-bin
+
 FROM node:22-bookworm-slim AS runtime
 WORKDIR /app
 # git keeps the repository mirrors (/data/git-cache) that tasks copy their files from.
@@ -28,6 +35,7 @@ RUN groupadd --gid 10001 bot && useradd --uid 10001 --gid bot --no-create-home b
 COPY --from=dependencies /app/node_modules ./node_modules
 COPY package.json ./package.json
 COPY --from=build /app/dist ./dist
+COPY --from=relay-builder /out/relay-bin ./relay-bin
 COPY static ./static
 COPY public-board ./public-board
 COPY --from=build /app/public-board/dashboard/dist ./public-board/dashboard/dist
@@ -39,7 +47,7 @@ COPY skills ./skills
 COPY runner/agent-products.mjs runner/acp-products.mjs runner/acp-install-worker.mjs runner/cli-config.mjs runner/command-policy.mjs runner/command-output.mjs runner/image-budget.mjs runner/result-owner.mjs runner/filesystem-id.mjs runner/credential-redaction.mjs runner/paths.mjs runner/disk.mjs runner/artifact-zip.mjs runner/notes.mjs runner/note-catalog.mjs runner/note-path.mjs runner/sensitive-paths.mjs runner/wire-protocol.mjs runner/node-protocol.mjs ./runner/
 # The control plane compacts control.sqlite at start with the manager's routine (#671).
 COPY manager/compaction.mjs manager/storage-footprint.mjs manager/file-tree.mjs ./manager/
-RUN node --input-type=module -e "await import('./dist/app/storage.js'); await import('./dist/agent/workspace.js'); await import('./dist/projects/local-manager.js'); await import('./dist/projects/tools.js'); await import('./dist/feedback/index.js'); await import('./dist/roles/skill-store.js'); await import('./dist/roles/skill-library.js'); await import('./dist/roles/skill-library-api.js'); await import('./dist/roles/builtin-bundles.js'); await import('./dist/roles/skill-migration.js'); await import('./dist/sync/index.js'); await import('./dist/cluster/index.js'); await import('./dist/public-board/service.js'); await import('./dist/public-board/redaction-worker.js'); await import('./manager/compaction.mjs');"
+RUN node --input-type=module -e "await import('./dist/app/storage.js'); await import('./dist/agent/workspace.js'); await import('./dist/projects/local-manager.js'); await import('./dist/projects/tools.js'); await import('./dist/projects/relay-binaries.js'); await import('./dist/feedback/index.js'); await import('./dist/roles/skill-store.js'); await import('./dist/roles/skill-library.js'); await import('./dist/roles/skill-library-api.js'); await import('./dist/roles/builtin-bundles.js'); await import('./dist/roles/skill-migration.js'); await import('./dist/sync/index.js'); await import('./dist/cluster/index.js'); await import('./dist/public-board/service.js'); await import('./dist/public-board/redaction-worker.js'); await import('./manager/compaction.mjs');"
 COPY scripts/external-token.mjs ./scripts/external-token.mjs
 # The entry gateway service runs from this image too (node webhook/main.mjs), as its own container.
 COPY webhook/main.mjs ./webhook/main.mjs

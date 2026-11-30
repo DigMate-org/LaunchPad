@@ -39,7 +39,7 @@ BOT_BUILD_CONTEXT=. docker compose --project-directory . -f docker/compose.yaml 
 
 | 镜像 | 用途 | Compose 服务 |
 | --- | --- | --- |
-| `ghcr.io/agent-ci-infra/bot-control-plane` | 控制面、密钥初始化与入口网关 | `bot`、`key-init`、`webhook` |
+| `ghcr.io/agent-ci-infra/bot-control-plane` | 控制面、密钥初始化、入口网关与预编译 5 平台 `bot-ssh-relay` 二进制分发 | `bot`、`key-init`、`webhook` |
 | `ghcr.io/agent-ci-infra/bot-computer-manager` | 管理动态项目电脑与助手电脑（唯一挂载本地 Docker socket；亦作为远端计算节点 `node-agent` 镜像） | `manager` / `node-agent` |
 | `ghcr.io/agent-ci-infra/bot-project-computer` | 项目电脑与助手电脑批准基础镜像（预装 OpenSSH 客户端、rsync、开发工具链、Chromium 与 X11 虚拟桌面） | `project-image` |
 | `ghcr.io/agent-ci-infra/bot-cloudflare-tunnel` | 可选 Cloudflare Tunnel 连接器 | `tunnel` |
@@ -59,6 +59,7 @@ BOT_BUILD_CONTEXT=. docker compose --project-directory . -f docker/compose.yaml 
 | `BOT_COMMAND_TIMEOUT_MAX_SECONDS` | `600` | 模型命令显式超时的统一上限（秒，1–2147363） |
 | `BOT_SSH_TUNNEL_PER_GRANT` / `BOT_SSH_TUNNEL_PER_COMPUTER` | `32` / `64` | 控制面统一 SSH 隧道单次运行（1–512）与单项目电脑（1–1024）最大并发连接数（经 grant 同步至容器代理） |
 | `BOT_SSH_TUNNEL_IDLE_MS` / `BOT_SSH_TUNNEL_LIFETIME_MS` / `BOT_SSH_TUNNEL_CONNECT_MS` | `3600000` / `28800000` / `15000` | 控制面统一 SSH 隧道空闲超时（毫秒，默认 60 分钟，`0` 关闭）、最长存活（默认 8 小时，`0` 关闭）与建连超时（默认 15 秒）；任务结束或撤权始终立即断开 |
+| `BOT_RELAY_BINARIES_DIR` | `/app/relay-bin` | 控制面提供 `/relay/download/<platform>` 与 `/relay/checksums.txt` 的静态 `bot-ssh-relay` 二进制目录（由 `control-plane.Dockerfile` 多阶段预编译内置，本地开发可通过 `./scripts/build-relay-binaries.sh` 生成） |
 | `BOT_MENTION_NAMES` | `bot,agent-ci-infra-bot` | 评论中 `@` 触发检视的名字（逗号分隔，`off` 关闭） |
 | `BOT_OBSOLETE_FAILURE_DAYS` | `7` | 临时/平台类失败自动移出「待处理」的天数 |
 | `BOT_PUBLIC_BOARD_COOLDOWN_MS` | `300000` | 公开看板按仓库的 Webhook 刷新冷却窗口（毫秒，整数 `>= 0`；设为 `0` 关闭冷却防抖） |
@@ -116,6 +117,14 @@ BOT_NODE_LABELS=region=cn-east,arch=amd64 \
   1. **先升级控制面**（拉取新 `BOT_IMAGE_TAG` 并重启 `bot` 与本机 `manager`）；
   2. **逐台升级远端节点**：对目标节点执行「开始排水」→ 待排空后在节点主机更新 `BOT_IMAGE_TAG` 并执行 `docker compose -f docker/compose.node.yaml pull && docker compose -f docker/compose.node.yaml up -d` → 在控制台点击「恢复上线」。
   3. 控制面与 `node-agent` 在配对和会话握手时强校验协议版本范围（当前支持协议 `v1`）；若两端版本不兼容，控制面直接返回 `426 node_protocol_incompatible` 并在日志与错误明细中给出明确升级指引。
+
+### 轻量反向 SSH 中转客户端（`bot-ssh-relay`）
+
+目标主机位于私网、NAT 后或为非 Linux / 无 Docker 设备（如 macOS、Windows、ARM 开发板）时，可使用随 `bot-control-plane` 镜像多阶段编译内置的零依赖纯 Go 单二进制 `bot-ssh-relay` 建立反向 SSH 中转通道：
+
+- **免登录静态分发**：控制面直接提供 5 个平台的静态二进制下载（`GET /relay/download/<platform>`，白名单覆盖 `linux-amd64`、`linux-arm64`、`darwin-amd64`、`darwin-arm64`、`windows-amd64`）与 `GET /relay/checksums.txt`；下载不含任何凭据，认证完全由一次性配对令牌（`bnode_...`）与本机持久化 Ed25519 私钥（默认 `~/.bot-ssh-relay/state.json`，`0600` 权限，不保存明文配对令牌）完成。
+- **一键启动与代理穿透**：在「全局设置 → SSH 远程主机」选择「反向中转」或在「计算节点」重签令牌时，控制台自动生成对应平台的直接下载链接与 `curl` / PowerShell `irm` 一键运行命令。客户端主动向控制面发起出站 WebSocket（`/cluster/nodes/ws`，`webhook` 入口网关按严格路径白名单透传 `Upgrade: websocket`），自动遵循标准 `HTTP_PROXY` / `HTTPS_PROXY` / `NO_PROXY` 环境变量。
+- **最小权限边界**：中转节点以 `driver = 'relay'` 注册，不参与项目电脑或助手电脑调度，且服务端与客户端双向拒绝所有容器 RPC、文件同步、模型代理与操作派发请求；客户端默认白名单仅允许拨号本机回环 SSH（`127.0.0.1:22`、`[::1]:22`、`localhost:22`），如需转发到同局域网其他设备，显式附加 `--allow-target <host:port>` 或 `--allow-cidr <cidr>:<port>`（可用 `--no-default-loopback` 关闭默认回环规则）。节点被撤销后立即断开并退出（退出码 `3`），不无限重试。
 
 ### 标签发版与自动化部署（`release.yml`）
 

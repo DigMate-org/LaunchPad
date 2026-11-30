@@ -14,7 +14,7 @@ export const DEFAULT_NODE_PAIRING_TTL_MS: number;
 export const MAX_NODE_CONTROL_FRAME_BYTES: number;
 export const NODE_RESULT_CHUNK_BYTES: number;
 
-export type NodeDriver = 'docker' | 'host';
+export type NodeDriver = 'docker' | 'host' | 'relay';
 export type NodeStatus = 'pending' | 'online' | 'draining' | 'offline' | 'revoked';
 export type BindingState = 'bound' | 'active' | 'draining' | 'offline' | 'rebinding';
 

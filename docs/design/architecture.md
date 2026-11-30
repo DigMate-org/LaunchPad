@@ -14,16 +14,17 @@ flowchart LR
   Bot --> SQLite["bot-data: SQLite + trajectories + blobs + git-cache"]
   Bot --> Manager["local manager (local node, control net + Docker socket)"]
   NodeAgent["remote node-agent (Linux Docker hosts, outbound WS / <=25s HTTPS long-poll)"] --> Bot
+  Relay["bot-ssh-relay (single Go binary, outbound WS /cluster/nodes/ws)"] --> Webhook
   Manager --> ProjComp["Local Project / Assistant Computers (UID 10001)"]
   NodeAgent --> RemoteComp["Remote Project / Assistant Computers (local Docker + SyncClient + UDS model proxy)"]
 ```
 
 | 服务 | 源码目录 | 核心职责 |
 | --- | --- | --- |
-| `bot`（控制面） | `src/`、`static/`、`public-board/` | 单一业务端口 `8791` 统一承接管理 API、控制台静态页、OAuth/App 回调、GitHub/飞书 Webhook、外部执行端、公开看板、文件同步网关（`/sync/*`）与节点接入总线（`/cluster/nodes/*`）；承担全部认证授权、事件分派、任务调度、集群路由与助手租约、模型网关、GitHub 发布与存储持久化。 |
+| `bot`（控制面） | `src/`、`static/`、`public-board/`、`relay/` | 单一业务端口 `8791` 统一承接管理 API、控制台静态页、OAuth/App 回调、GitHub/飞书 Webhook、外部执行端、公开看板、文件同步网关（`/sync/*`）、静态 `bot-ssh-relay` 二进制下载（`/relay/download/*`、`/relay/checksums.txt`）与节点接入总线（`/cluster/nodes/*`）；承担全部认证授权、事件分派、任务调度、集群路由与助手租约、模型网关、GitHub 发布与存储持久化。 |
 | `manager` / `node-agent` | `manager/` | **唯一挂载本地 Docker socket 的计算面服务**（永不暴露 Docker TCP）。单机部署运行 `manager/main.mjs` 作为内置 `local` 节点；分布式扩展节点复用同一镜像运行 `manager/node-agent.mjs`（`ComputeDriver` Linux Docker 实现，预留 `host` 返回 501），通过主动反向 WS / 长轮询接入控制面，保留本机 `manager.sqlite`、容器与预编译镜像缓存。 |
 | `runner` | `runner/` | 预装在项目/助手电脑镜像内的常驻守护进程（`runner/daemon.mjs`），经每容器隔离挂载的 UDS（`/run/bot-runner/runner.sock`，带一次性 Bearer 令牌鉴权，容器间及非 `manager` 服务均不可见）提供统一 HTTP/1.1 + WebSocket 线协议，进程内直接执行命令（异步流式 + 心跳 + HTTP 长轮询降级）、文件/二进制流、Git、Harness 与 inotify 邮箱唤醒，并维护本地 journal；`runner/runner.mjs --stdin` 保留供本地开发与 `docker exec` 大载荷兼容回退使用。 |
-| `webhook`、`tunnel` | `webhook/`、`tunnel/` | 边界转发网关与可选 Cloudflare Tunnel；`tunnel` 仅位于 `edge` 网络，只能经 `webhook` 到达 `bot:8791`，无法触及 `manager`。 |
+| `webhook`、`tunnel` | `webhook/`、`tunnel/` | 边界转发网关与可选 Cloudflare Tunnel；`tunnel` 仅位于 `edge` 网络，只能经 `webhook` 到达 `bot:8791`，无法触及 `manager`。`webhook` 除转发普通 HTTP 请求外，还按严格路径白名单转发 `Upgrade` 连接（`/cluster/nodes/ws` 对应 `Upgrade: websocket`、`/cluster/nodes/ssh-tunnel` 对应 `Upgrade: bot-ssh-tunnel`）到固定上游 `bot:8791`，拒绝任意其他升级路径。 |
 
 > 四个核心常驻服务（`bot`、`manager`、`webhook`、`tunnel`）在 `docker/compose.yaml` 中统一启用 `init: true`，且各进程在收到 `SIGTERM`/`SIGINT` 后立即关闭空闲 HTTP keep-alive 连接、经有限排空后主动收口并在 `stop_grace_period` 之前自主退出，避免升级重建时因连接滞留触发 Docker `SIGKILL`。
 
@@ -57,11 +58,12 @@ flowchart LR
 
 - **状态归属与路由边界（`src/cluster/manager.ts`）**：
   - 控制面 `control.sqlite` 仅保存集群期望态与协调账本：`compute_nodes`（默认自动注册内置 `local` 节点）、`compute_node_sessions`、`repository_node_bindings`、`repository_node_volumes`、`assistant_placements` 与 `environment_operation_nodes`；每个节点保留本机实态（`manager.sqlite`、本机容器、本机预编译镜像缓存与宿主机资源水位）。
-  - `ClusterManager` 实现 `Manager` 接口并按纯路由表分流：项目笔记与文件树（`/file-tree`、`/files`、`/notes`）始终由控制面权威处理，绝不将写入路由至远端节点；项目生命周期与执行按 `repository_node_bindings` 路由并执行 `binding_epoch` 栅栏校验；全局读接口（`/v1/projects`、`/v1/defaults`、`/v1/storage`、`/v1/precompiled-images`、`/v1/project-tools/mounts`、`/v1/notes-volumes`）聚合本机与在线远端节点，全局写接口扇出同步。
-- **节点身份、双向传输与统一同步（`src/cluster/hub.ts`、`manager/node-agent.mjs`、`manager/node-sync.mjs`、`manager/node-model-proxy.mjs`）**：
-  - 节点通过一次性配对令牌（`bnode_...`，数据库仅存哈希）绑定 Ed25519 公钥并换发绑定至 `node_id` 的短期会话（`bnsess_...`，均纳入全局红线脱敏）；所有远端调用采用异步 `operation_id` 立即 ack、断线重连后按 `op.resume` 幂等续传、超阈结果自动 `op.chunk` 分片传输（支持最长 35 分钟启停/构建与 `<=25s` HTTPS 长轮询回退）。
+  - `ClusterManager` 实现 `Manager` 接口并按纯路由表分流：项目笔记与文件树（`/file-tree`、`/files`、`/notes`）始终由控制面权威处理，绝不将写入路由至远端节点；项目生命周期与执行按 `repository_node_bindings` 路由并执行 `binding_epoch` 栅栏校验；全局读接口（`/v1/projects`、`/v1/defaults`、`/v1/storage`、`/v1/precompiled-images`、`/v1/project-tools/mounts`、`/v1/notes-volumes`）聚合本机与在线远端 `docker` 计算节点，全局写接口扇出同步（`driver = 'relay'` 节点严格排除在算力调度、项目绑定、助手分配、全局聚合/扇出与排水之外）。
+- **节点身份、双向传输、反向 SSH 中转与统一同步（`src/cluster/hub.ts`、`manager/node-agent.mjs`、`manager/node-sync.mjs`、`manager/node-model-proxy.mjs`、`relay/`）**：
+  - 节点通过一次性配对令牌（`bnode_...`，数据库仅存哈希）绑定 Ed25519 公钥并换发绑定至 `node_id` 的短期会话（`bnsess_...`，均纳入全局红线脱敏），配对时强制核验上报 `driver` 与节点注册 `driver` 一致（防提权）；所有远端算力调用采用异步 `operation_id` 立即 ack、断线重连后按 `op.resume` 幂等续传、超阈结果自动 `op.chunk` 分片传输（支持最长 35 分钟启停/构建与 `<=25s` HTTPS 长轮询回退）。
   - 节点目录同步严格复用统一 `FileSyncEngine` 与 `runner/sync-client.mjs`（共享本地 CAS 对象缓存池，向 `/cluster/nodes/sync-token` 申请严格按节点绑定与助手归属校验的短期 `bsync_...` 令牌），不引入第二套同步或冲突合并实现。
-  - 节点本地监听 `/run/model-gateway/gateway.sock`（只读挂入容器），将容器 `rrt_...` 模型请求与 `rsg_...` SSH 请求（`/v1/ssh/{check,sign}` 及 `Upgrade: bot-ssh-tunnel`）经已认证节点 WebSocket（`model.*` / `ssh.tunnel.*`）或流式 HTTP/Upgrade 回退（`/cluster/nodes/model-proxy`、`/cluster/nodes/ssh-tunnel`）转发至控制面 `ModelGatewayHub` 与 `SshAccess`，长期 API Key、SSH 私钥与真实 SSH 主机地址永不离开控制面；认证 WS 上另保留默认拒绝（`allowTunnel=false`）的通用 TCP 隧道原语供后续 `relay_node` 接入复用。
+  - `docker` 计算节点本地监听 `/run/model-gateway/gateway.sock`（只读挂入容器），将容器 `rrt_...` 模型请求与 `rsg_...` SSH 请求（`/v1/ssh/{check,sign}` 及 `Upgrade: bot-ssh-tunnel`）经已认证节点 WebSocket（`model.*` / `ssh.tunnel.*`）或流式 HTTP/Upgrade 回退（`/cluster/nodes/model-proxy`、`/cluster/nodes/ssh-tunnel`）转发至控制面 `ModelGatewayHub` 与 `SshAccess`，长期 API Key、SSH 私钥与真实 SSH 主机地址永不离开控制面。
+  - **轻量反向 SSH 中转节点（`driver = 'relay'`、`relay/`）**：纯 Go 零外部依赖单二进制 `bot-ssh-relay`（随 `control-plane.Dockerfile` 多阶段交叉编译内置 5 个平台静态文件并由 `src/projects/relay-binaries.ts` 提供下载）复用同一 Ed25519 配对与认证 WS（`/cluster/nodes/ws`）协议，但仅承载 `tunnel.{open,opened,data,close,error}` 反向 TCP 隧道转发；控制面 `ClusterHub` 在接口层拒绝 `relay` 节点调用 `sync-token`、`poll`、`ack`、`model-proxy`、`ssh-tunnel` 及 WS `model.request`/`ssh.tunnel.open`（`403 relay_node_forbidden`），客户端侧亦显式拒绝 `rpc.request` 与 `op.*` 帧，并以默认仅允许本机回环 `:22` 的拨号白名单收缩暴露面。
 - **助手电脑单写者与排水/改绑安全**：
   - 控制面通过 `assistant_placements`（`owner, node_id, epoch, generation, turn, state, lease_expires_at, affinity_until`）执行 SQLite CAS 租约：同一归属任何时刻至多运行一台容器，保留亲和窗口与 `owner_busy` 排队语义；跨节点迁移严格遵循「先停旧节点容器并经 `SyncClient` 刷回 `assistant-homes` → 原子提交新 placement → 再在新节点拉起容器」，消除跨节点双写。
   - 绑定状态机维护 `bound | active | draining | offline | rebinding`；节点排水后 `claimQueuedTask` 与 `ProjectService.reconcileProject` 立即拒绝新任务认领与失败自动重启，待在跑任务结束或超时后再停止容器；项目改绑先写回 `project-notes` 并就地回收旧节点容器/工作卷（不跨节点拷贝工作卷），孤儿笔记卷回收（`reclaimNotes` / `NotesReclaimer`）严格按 `node_id` 命中真实持卷节点。

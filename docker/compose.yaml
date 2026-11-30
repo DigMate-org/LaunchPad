@@ -36,6 +36,7 @@ services:
       BOT_TOOL_RESULTS_DIR: /tool-results
       BOT_PROJECT_TOOLS_DIR: /project-tools
       BOT_SKILL_STORE_DIR: /skill-store
+      BOT_RELAY_BINARIES_DIR: "${BOT_RELAY_BINARIES_DIR:-/app/relay-bin}"
       BOT_AGENT_TOOLS_AUTO_INSTALL: "${BOT_AGENT_TOOLS_AUTO_INSTALL:-1}"
       BOT_MASTER_KEY_FILE: /keys/master.key
       BOT_MANAGER_TOKEN_FILE: /internal/manager.token

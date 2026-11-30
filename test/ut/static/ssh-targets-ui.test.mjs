@@ -145,7 +145,8 @@ test('global settings ssh-targets page simplifies form, enforces probe-then-conf
   assert.equal(editorForm.querySelector('h3').textContent, '新增全局主机');
   assert.equal(editorForm.querySelector('h4'), null);
   assert.match(textOf(editorForm), /仅支持 SSH 密钥认证，不支持密码登录/);
-  assert.equal(editorForm.querySelectorAll('select').length, 0, 'no auth/route/jump dropdowns');
+  assert.equal(editorForm.querySelector('[data-testid=ssh-relay-panel]').hidden, true, 'relay panel starts hidden in direct mode');
+  assert.equal(editorForm.querySelectorAll('select').filter(el => ['auth', 'route', 'jump_id'].includes(el.name)).length, 0, 'no legacy auth/route/jump dropdowns');
   assert.equal(editorForm.querySelectorAll('input').some(el => el.type === 'password'), false, 'no password input');
   assert.equal(editorForm.querySelectorAll('input').some(el => el.name === 'fingerprint'), false, 'no manual fingerprint input');
   assert.equal(editorForm.querySelectorAll('input').some(el => el.name === 'roles'), false, 'no allowed_roles input');
@@ -321,7 +322,8 @@ test('project machine ssh card hides real addresses from project_admin and block
   buttonsOf(updatedOwnSection, '新增项目专属主机')[0].click();
   const ownEditor = updatedOwnSection.querySelector('[data-testid=ssh-target-editor-form]');
   assert.equal(ownEditor.querySelector('h4').textContent, '新增项目专属主机');
-  assert.equal(ownEditor.querySelectorAll('select').length, 0);
+  assert.equal(ownEditor.querySelector('[data-testid=ssh-relay-panel]').hidden, true);
+  assert.equal(ownEditor.querySelectorAll('select').filter(el => ['auth', 'route', 'jump_id'].includes(el.name)).length, 0);
 
   // Project admin view: read-only, never calls /api/ssh-targets, never displays real IP/port/jump address.
   sent.length = 0;
@@ -341,4 +343,151 @@ test('project machine ssh card hides real addresses from project_admin and block
   assert.ok(!adminText.includes('gw.internal'), 'project_admin must not see global host address');
   assert.ok(!adminText.includes('10.1.2.3'), 'project_admin must not see project host IP');
   assert.ok(!adminText.includes('jump.internal'), 'project_admin must not see jump host address');
+});
+
+test('ssh target editor supports reverse relay mode, inline relay creation, binary downloads, platform switching, copy commands, and relay status badges', async () => {
+  const sent = [];
+  const copied = [];
+  const relayNodes = [];
+  const binariesCatalog = {
+    available: true,
+    version: 'v1.2.3',
+    built_at: '2026-11-30T00:00:00Z',
+    checksums_url: '/relay/checksums.txt',
+    binaries: [
+      { platform: 'linux-amd64', os: 'linux', arch: 'amd64', label: 'Linux (x86_64 / amd64)', filename: 'bot-ssh-relay-linux-amd64', available: true, size: 6291456, sha256: 'a'.repeat(64), download_url: '/relay/download/linux-amd64' },
+      { platform: 'linux-arm64', os: 'linux', arch: 'arm64', label: 'Linux (ARM64 / aarch64)', filename: 'bot-ssh-relay-linux-arm64', available: true, size: 6000000, sha256: 'b'.repeat(64), download_url: '/relay/download/linux-arm64' },
+      { platform: 'darwin-amd64', os: 'darwin', arch: 'amd64', label: 'macOS (Intel / amd64)', filename: 'bot-ssh-relay-darwin-amd64', available: true, size: 6400000, sha256: 'c'.repeat(64), download_url: '/relay/download/darwin-amd64' },
+      { platform: 'darwin-arm64', os: 'darwin', arch: 'arm64', label: 'macOS (Apple Silicon / arm64)', filename: 'bot-ssh-relay-darwin-arm64', available: true, size: 6100000, sha256: 'd'.repeat(64), download_url: '/relay/download/darwin-arm64' },
+      { platform: 'windows-amd64', os: 'windows', arch: 'amd64', label: 'Windows (x86_64 / amd64)', filename: 'bot-ssh-relay-windows-amd64.exe', available: true, size: 6500000, sha256: 'e'.repeat(64), download_url: '/relay/download/windows-amd64' },
+    ],
+  };
+  let pool = [
+    {
+      id: 'd'.repeat(48),
+      owner_project: null,
+      alias: 'office-nat',
+      address: 'ubuntu@127.0.0.1:22',
+      host: '127.0.0.1',
+      port: 22,
+      username: 'ubuntu',
+      host_key_sha256: 'SHA256:' + 'R'.repeat(43),
+      jump_address: null,
+      has_jump: false,
+      has_jump_private_key: false,
+      auth: 'key',
+      verified: true,
+      verified_at: '2026-11-30T00:00:00Z',
+      legacy_password: false,
+      allow_untrusted_pr: false,
+      relay_node: 'relay-existing',
+      has_relay: true,
+      relay_node_name: '办公室 Mac',
+      relay_node_status: 'online',
+      relay_node_connected: true,
+      relay_node_driver: 'relay',
+      bound_projects: [],
+    },
+  ];
+  const probeToken = 'spt_' + 'r'.repeat(43);
+
+  const page = loadConsole(scripts, (method, path, body) => {
+    sent.push([method, path, body]);
+    if (method === 'GET' && path === '/api/ssh-targets') return [200, { targets: pool }];
+    if (method === 'GET' && path === '/api/nodes') return [200, { protocol_version: 1, nodes: relayNodes }];
+    if (method === 'GET' && path === '/api/relay-binaries') return [200, binariesCatalog];
+    if (method === 'POST' && path === '/api/nodes') {
+      assert.equal(body.driver, 'relay');
+      const node = { id: 'relay-new-1', name: body.name, kind: 'remote', driver: 'relay', os: 'linux', arch: 'amd64', status: 'pending', connected: false, ws_connected: false, labels: {}, metrics: {}, bound_projects: [], assistant_placements: [] };
+      relayNodes.push(node);
+      return [201, {
+        node,
+        pairing_token: 'bnode_112233445566.' + 'f'.repeat(48),
+        pairing_expires_at: '2026-11-30T02:00:00Z',
+        join_command: null,
+        relay_commands: {
+          'linux-amd64': "curl -fsSL 'https://bot.test/relay/download/linux-amd64' -o bot-ssh-relay && chmod +x bot-ssh-relay && ./bot-ssh-relay --center 'https://bot.test' --token 'bnode_112233445566." + 'f'.repeat(48) + "'",
+          'windows-amd64': "irm 'https://bot.test/relay/download/windows-amd64' -OutFile bot-ssh-relay.exe; .\\bot-ssh-relay.exe --center 'https://bot.test' --token 'bnode_112233445566." + 'f'.repeat(48) + "'",
+        },
+      }];
+    }
+    if (method === 'POST' && path === '/api/ssh-targets/probe') {
+      assert.equal(body.relay_node, 'relay-new-1');
+      return [201, {
+        ok: true,
+        probe_token: probeToken,
+        expires_in_seconds: 300,
+        relay_node: body.relay_node,
+        target: { address: body.address, host: '127.0.0.1', port: 22, username: 'ubuntu', host_key_sha256: 'SHA256:' + 'K'.repeat(43), host_key_algorithm: 'ssh-ed25519' },
+        jump: null,
+      }];
+    }
+    if (method === 'POST' && path === '/api/ssh-targets') {
+      return [201, { id: 'e'.repeat(48), verified: true }];
+    }
+    return [404, { error: 'not_found' }];
+  });
+
+  page.run("navigator.clipboard = { writeText: async text => { globalThis.__copied.push(text); } }; globalThis.__copied = [];");
+  page.run("me = { role: 'super_admin', csrf_token: 'csrf' }; location.hash = '#/settings/ssh-targets';");
+  await page.run('renderSettings(renderVersion)');
+
+  const panel = page.$('settings-panel');
+  const card = panel.querySelector('[data-testid=global-ssh-targets]');
+  // List displays relay node name and online badge.
+  assert.match(textOf(card), /反向中转：办公室 Mac/);
+  assert.match(textOf(card), /中转在线/);
+
+  // Open editor and switch to reverse relay mode.
+  buttonsOf(card, '新增全局主机')[0].click();
+  const editor = card.querySelector('[data-testid=ssh-target-editor-form]');
+  const relayModeBtn = editor.querySelector('[data-ssh-mode=relay]');
+  relayModeBtn.click();
+  await settle();
+
+  const relayPanel = editor.querySelector('[data-testid=ssh-relay-panel]');
+  assert.equal(relayPanel.hidden, false);
+
+  // Create relay node inline.
+  relayPanel.querySelector('[data-testid=ssh-relay-new-toggle]').click();
+  const nameInput = relayPanel.querySelectorAll('input').find(el => el.name === 'new_relay_name');
+  nameInput.value = '家里测试机';
+  relayPanel.querySelector('[data-testid=ssh-relay-create-submit]').click();
+  await settle();
+
+  // Linux command & download metadata rendered by default.
+  const dlLink = relayPanel.querySelector('[data-testid=ssh-relay-download-link]');
+  assert.equal(dlLink.href, '/relay/download/linux-amd64');
+  assert.match(textOf(relayPanel), /a{64}/);
+  assert.match(relayPanel.querySelector('[data-testid=ssh-relay-command]').textContent, /^curl -fsSL 'https:\/\/bot\.test\/relay\/download\/linux-amd64'/);
+  assert.equal(relayPanel.querySelector('[data-testid=ssh-relay-checksums-link]').href, '/relay/checksums.txt');
+
+  // Switch platform to Windows x86_64 -> PowerShell irm command + .exe download link.
+  relayPanel.querySelector('[data-relay-platform=windows-amd64]').click();
+  assert.equal(relayPanel.querySelector('[data-testid=ssh-relay-download-link]').href, '/relay/download/windows-amd64');
+  assert.match(relayPanel.querySelector('[data-testid=ssh-relay-command]').textContent, /^irm 'https:\/\/bot\.test\/relay\/download\/windows-amd64'/);
+
+  // Copy command writes exact text to clipboard.
+  relayPanel.querySelector('[data-testid=ssh-relay-copy-command]').click();
+  await settle();
+  const copiedNow = page.run('globalThis.__copied');
+  assert.equal(copiedNow.length, 1);
+  assert.match(copiedNow[0], /^irm 'https:\/\/bot\.test\/relay\/download\/windows-amd64'/);
+
+  // Submit form -> probe includes relay_node, confirm dialog displays relay node, save submits relay_node!
+  const fieldByName = (tag, name) => editor.querySelectorAll(tag).find(el => el.name === name);
+  fieldByName('input', 'alias').value = 'home-box';
+  fieldByName('input', 'address').value = 'ubuntu@127.0.0.1:22';
+  fieldByName('textarea', 'private_key').value = '-----BEGIN OPENSSH PRIVATE KEY-----\nAAAA\n-----END OPENSSH PRIVATE KEY-----';
+  const submitDone = editor.listeners.submit[0]({ preventDefault() {} });
+  await settle();
+  const dialog = page.run('confirmView');
+  assert.match(textOf(dialog), /反向中转节点：家里测试机/);
+  dialog.querySelector('form').listeners.submit[0]({ preventDefault() {} });
+  await submitDone;
+  await settle();
+  const saveCall = sent.find(([m, p]) => m === 'POST' && p === '/api/ssh-targets');
+  assert.equal(saveCall[2].relay_node, 'relay-new-1');
+  assert.equal(saveCall[2].probe_token, probeToken);
+  assert.equal(copied.length, 0);
 });

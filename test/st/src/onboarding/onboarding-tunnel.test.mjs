@@ -2,10 +2,10 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
 import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
-import vm from 'node:vm';
 import { harness, setup } from '../../../fixtures/helpers.mjs';
 import { loadConsole } from '../../../fixtures/console-page.mjs';
 import { Onboarding } from '../../../../dist/onboarding/service.js';
+import { startWebhookGateway } from '../../../../webhook/main.mjs';
 
 const encode = value => Buffer.from(JSON.stringify(value)).toString('base64');
 const fixtureToken = () => encode({ a: 'fixture-account', t: 'fixture-tunnel', s: randomBytes(32).toString('hex') });
@@ -93,11 +93,12 @@ test('invalid and ambiguous pastes cannot create or replace tunnel credentials',
 // Exercise the actual bridge handlers with an in-memory HTTP transport, without binding deployment ports.
 function bridge(config) {
   const handlers = [];
-  vm.runInNewContext(readFileSync('webhook/main.mjs', 'utf8').replace("import http from 'node:http';", ''), {
-    http: { createServer(handler) { handlers.push(handler); return { listen() { return this; }, close() {}, closeIdleConnections() {}, closeAllConnections() {} }; } },
-    process: { on() {}, exit() {} },
-    setTimeout: () => ({ unref() {} }), clearTimeout() {},
-    fetch: async () => new Response(JSON.stringify(config)), URL, AbortSignal,
+  startWebhookGateway({
+    httpImpl: { createServer(handler) { handlers.push(handler); return { listen() { return this; }, close() {}, closeIdleConnections() {}, closeAllConnections() {} }; } },
+    processImpl: { on() {}, exit() {} },
+    setTimeoutImpl: () => ({ unref() {} }),
+    clearTimeoutImpl() {},
+    fetchImpl: async () => new Response(JSON.stringify(config)),
   });
   return async path => {
     let status, body;

@@ -10,3 +10,4 @@ dist
 *.sqlite*
 test-results
 playwright-report
+relay-bin

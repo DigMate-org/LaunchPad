@@ -31,7 +31,9 @@ const computeNodeErrorText = err => {
     node_revoked: '该节点已撤销，无法再操作。',
     node_draining: '目标节点正在排水中，暂不接收新绑定或新任务。',
     target_node_not_online: '目标节点当前不在线，请先确保节点在线再切换绑定。',
-    host_driver_not_implemented: '宿主机直跑驱动（host）尚未实现，目前仅支持 Linux Docker（docker）。',
+    host_driver_not_implemented: '宿主机直跑驱动（host）尚未实现，目前仅支持 Linux Docker（docker）与 SSH 反向中转（relay）。',
+    relay_node_cannot_drain: 'SSH 反向中转节点不承载项目或助手容器，无需排水。',
+    relay_node_not_compute: 'SSH 反向中转节点仅用于 SSH 隧道转发，不可绑定为项目计算节点。',
   };
   return map[code] || readErrorText(err);
 };
@@ -106,21 +108,50 @@ function formatNodeMetricsSummary(metrics) {
   return parts.length ? parts.join(' · ') : '等待节点上报心跳水位';
 }
 
-function renderPairingTokenBox(target, issued) {
+function renderPairingTokenBox(target, issued, relayBinariesCatalog = null) {
   if (!issued || !issued.pairing_token) {
     target.replaceChildren();
     target.hidden = true;
     return;
   }
   target.hidden = false;
+  const isRelay = issued.node?.driver === 'relay';
   const heading = element('h3', `一次性接入令牌已签发：${issued.node?.name || issued.node?.id || ''}`);
   const warn = note('该令牌仅展示一次，节点首次配对成功后会自动换发 Ed25519 公钥身份并失效。请勿提交到仓库或公开日志。');
   const tokenLine = element('pre', issued.pairing_token, 'code compute-node-command');
-  const commandText = issued.join_command || '';
-  const cmdPre = element('pre', commandText, 'code compute-node-command');
   const copyStatus = note('');
   copyStatus.setAttribute('role', 'status');
   const actions = element('div', '', 'actions');
+
+  if (isRelay && typeof sshRelayDownloadSection === 'function') {
+    const relaySection = sshRelayDownloadSection({
+      catalog: relayBinariesCatalog,
+      pairingToken: issued.pairing_token,
+      relayCommands: issued.relay_commands || null,
+      hasNode: true,
+    });
+    actions.append(button('收起令牌提示', () => {
+      target.replaceChildren();
+      target.hidden = true;
+    }, 'quiet'));
+    target.replaceChildren(
+      heading,
+      warn,
+      facts([
+        ['中转节点 ID', issued.node?.id || '—'],
+        ['令牌有效期至', issued.pairing_expires_at ? timeText(issued.pairing_expires_at) : '—'],
+      ]),
+      element('p', '一次性配对令牌（BOT_NODE_PAIRING_TOKEN）：', 'muted'),
+      tokenLine,
+      relaySection.root,
+      actions,
+      copyStatus,
+    );
+    return;
+  }
+
+  const commandText = issued.join_command || '';
+  const cmdPre = element('pre', commandText, 'code compute-node-command');
   if (commandText) {
     actions.append(button('复制接入命令', async () => {
       try {
@@ -151,7 +182,10 @@ function renderPairingTokenBox(target, issued) {
 }
 
 async function computeNodesSettingsPage(request) {
-  let state = await api('/api/nodes');
+  let [state, relayBinariesCatalog] = await Promise.all([
+    api('/api/nodes'),
+    api('/api/relay-binaries').catch(() => null),
+  ]);
   let issuedBannerData = null;
 
   const overviewCard = settingsCard('计算节点总览', 'h2');
@@ -238,7 +272,7 @@ async function computeNodesSettingsPage(request) {
       overviewActions,
     );
 
-    renderPairingTokenBox(pairingBox, issuedBannerData);
+    renderPairingTokenBox(pairingBox, issuedBannerData, relayBinariesCatalog);
 
     listHost.replaceChildren();
     if (!nodes.length) {
@@ -247,8 +281,10 @@ async function computeNodesSettingsPage(request) {
     }
 
     for (const node of nodes) {
+      const isRelay = node.driver === 'relay';
       const item = element('article', '', 'compute-node-item');
       item.dataset.nodeId = node.id;
+      item.dataset.nodeDriver = node.driver || 'docker';
       const head = element('div', '', 'compute-node-head');
       const titleWrap = element('div', '', 'compute-node-title');
       const [statusLabel, statusTone] = computeNodeStatusLabels[node.status] || [String(node.status || '未知'), ''];
@@ -256,7 +292,7 @@ async function computeNodesSettingsPage(request) {
         element('h3', node.name),
         element('code', node.id, 'compute-node-id'),
         badge(statusLabel, statusTone),
-        badge(node.kind === 'local' ? '内置本机' : '远端节点', node.kind === 'local' ? 'info' : ''),
+        badge(isRelay ? 'SSH 反向中转' : (node.kind === 'local' ? '内置本机' : '远端节点'), isRelay || node.kind === 'local' ? 'info' : ''),
         ...(node.drained ? [badge('已排空', 'warning')] : []),
       );
       head.append(titleWrap);
@@ -268,15 +304,22 @@ async function computeNodesSettingsPage(request) {
         : '无绑定项目';
       const labelsDisplay = formatComputeNodeLabels(node.labels) || '无';
 
-      const detailFacts = facts([
-        ['驱动与架构', `${node.driver || 'docker'} · ${node.os || 'linux'}/${node.arch || 'amd64'}`],
-        ['连接与协议', `${computeNodeTransportLabels[node.transport] || node.transport} · 协议 ${node.protocol_version ? 'v' + node.protocol_version : '未握手'}${node.agent_version ? ' · ' + node.agent_version : ''}`],
-        ['调度标签', labelsDisplay],
-        ['资源水位', formatNodeMetricsSummary(node.metrics)],
-        ['托管负载', `项目电脑 ${boundProjects.length} 台（运行任务 ${node.active_tasks ?? 0} 个） · 助手电脑 ${placements.length} 台（忙碌 ${node.busy_assistants ?? 0} 个）`],
-        ['绑定项目', projectsSummary],
-        ['最近心跳', node.last_heartbeat_at ? timeText(node.last_heartbeat_at) : '尚未连接'],
-      ]);
+      const detailFacts = isRelay
+        ? facts([
+            ['驱动与平台', `SSH 反向中转（relay） · ${node.os || 'linux'}/${node.arch || 'amd64'}`],
+            ['连接与协议', `${computeNodeTransportLabels[node.transport] || node.transport} · 协议 ${node.protocol_version ? 'v' + node.protocol_version : '未握手'}${node.agent_version ? ' · ' + node.agent_version : ''}`],
+            ['用途说明', '仅用于私网 / NAT 后 SSH 主机的反向隧道中转，不承载项目电脑或助手电脑。'],
+            ['最近心跳', node.last_heartbeat_at ? timeText(node.last_heartbeat_at) : '尚未连接'],
+          ])
+        : facts([
+            ['驱动与架构', `${node.driver || 'docker'} · ${node.os || 'linux'}/${node.arch || 'amd64'}`],
+            ['连接与协议', `${computeNodeTransportLabels[node.transport] || node.transport} · 协议 ${node.protocol_version ? 'v' + node.protocol_version : '未握手'}${node.agent_version ? ' · ' + node.agent_version : ''}`],
+            ['调度标签', labelsDisplay],
+            ['资源水位', formatNodeMetricsSummary(node.metrics)],
+            ['托管负载', `项目电脑 ${boundProjects.length} 台（运行任务 ${node.active_tasks ?? 0} 个） · 助手电脑 ${placements.length} 台（忙碌 ${node.busy_assistants ?? 0} 个）`],
+            ['绑定项目', projectsSummary],
+            ['最近心跳', node.last_heartbeat_at ? timeText(node.last_heartbeat_at) : '尚未连接'],
+          ]);
 
       const itemStatus = element('p', '', 'view-error');
       itemStatus.setAttribute('role', 'status');
@@ -314,7 +357,7 @@ async function computeNodesSettingsPage(request) {
       editDetails.append(editForm);
 
       const actions = element('div', '', 'actions compute-node-actions');
-      if (node.status !== 'draining' && node.status !== 'revoked') {
+      if (!isRelay && node.status !== 'draining' && node.status !== 'revoked') {
         actions.append(button('开始排水', async () => {
           const ok = await askConfirm({
             title: `开始排水节点「${node.name}」？`,
@@ -372,11 +415,13 @@ async function computeNodesSettingsPage(request) {
         actions.append(button('下线撤销', async () => {
           const boundCount = boundProjects.length;
           const ok = await askConfirm({
-            title: `永久撤销节点「${node.name}」？`,
-            body: [
-              '撤销后会立即断开节点连接、作废其会话与文件同步令牌，并尝试停止清理该节点上的容器。此操作不可逆。',
-              ...(boundCount > 0 ? [`注意：当前仍有 ${boundCount} 个项目绑定在该节点上；建议先在各项目「机器配置」中改绑后再撤销，或继续执行强制撤销。`] : []),
-            ],
+            title: isRelay ? `永久撤销 SSH 反向中转「${node.name}」？` : `永久撤销节点「${node.name}」？`,
+            body: isRelay
+              ? ['撤销后会立即断开该中转连接并中断所有经由其中转的 SSH 隧道，关联该中转的 SSH 主机将不可达。此操作不可逆。']
+              : [
+                  '撤销后会立即断开节点连接、作废其会话与文件同步令牌，并尝试停止清理该节点上的容器。此操作不可逆。',
+                  ...(boundCount > 0 ? [`注意：当前仍有 ${boundCount} 个项目绑定在该节点上；建议先在各项目「机器配置」中改绑后再撤销，或继续执行强制撤销。`] : []),
+                ],
             action: boundCount > 0 ? '强制撤销节点' : '撤销节点',
             tone: 'danger',
           });

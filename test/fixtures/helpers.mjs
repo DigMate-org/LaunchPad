@@ -47,19 +47,19 @@ export function fixtureHook(h) {
 }
 export async function harness(t, manager, options = {}) {
   const directory = mkdtempSync(join(tmpdir(), 'test-')), database = join(directory, 'control.sqlite'), key = randomBytes(32);
-  let store, server;
+  let store, server, cluster;
   const h = { directory, database, key };
   h.start = async () => {
     store = fixtureStore(database, key);
     h.projects = manager ? new ProjectService(store, manager) : undefined;
     const extra = typeof options === 'function' ? options(store) : options; h.external = extra.external;
     const { trustedProxies, security, ...rest } = extra;
-    ({ server } = createControlPlane({ store, staticDirectory: resolve('static'), maxBodyBytes: 2048, projects: h.projects, ...rest },
+    ({ server, cluster } = createControlPlane({ store, staticDirectory: resolve('static'), maxBodyBytes: 2048, projects: h.projects, ...rest },
       security ?? (trustedProxies ? { trustedProxies } : {})));
     server.listen(0, '127.0.0.1'); await once(server, 'listening');
     // One listener serves the console and every delivery path; both names stay so tests read as the caller would use them.
     const base = `http://127.0.0.1:${server.address().port}`;
-    Object.assign(h, { store, admin: base, webhook: base });
+    Object.assign(h, { store, cluster, admin: base, webhook: base });
   };
   // A browser page may still hold open connections (including speculative ones without a request) when a test stops
   // its servers; close them instead of waiting for the browser to give them up.

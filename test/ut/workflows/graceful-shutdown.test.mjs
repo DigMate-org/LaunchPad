@@ -1,11 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import vm from 'node:vm';
 import { parse } from 'yaml';
+import { startWebhookGateway } from '../../../webhook/main.mjs';
 
 const compose = parse(readFileSync('docker/compose.yaml', 'utf8'));
-const webhookSource = readFileSync('webhook/main.mjs', 'utf8');
 const managerSource = readFileSync('manager/main.mjs', 'utf8');
 const botSource = readFileSync('src/main.ts', 'utf8');
 const releaseWorkflow = parse(readFileSync('.github/workflows/release.yml', 'utf8'));
@@ -23,8 +22,8 @@ function loadWebhookInSandbox({ autoClose = true } = {}) {
     timers.push(handle);
     return handle;
   };
-  vm.runInNewContext(webhookSource.replace("import http from 'node:http';", ''), {
-    http: {
+  startWebhookGateway({
+    httpImpl: {
       createServer() {
         const state = { closed: 0, idleClosed: 0, allClosed: 0, closeCb: null };
         const server = {
@@ -37,13 +36,13 @@ function loadWebhookInSandbox({ autoClose = true } = {}) {
         return server;
       },
     },
-    process: {
+    processImpl: {
       on(sig, fn) { listeners.set(sig, fn); },
       exit(code) { exits.push(code); },
     },
-    setTimeout: nextTimer,
-    clearTimeout(handle) { if (handle) handle.cleared = true; },
-    fetch: async () => new Response('{}'), URL, AbortSignal,
+    setTimeoutImpl: nextTimer,
+    clearTimeoutImpl(handle) { if (handle) handle.cleared = true; },
+    fetchImpl: async () => new Response('{}'),
   });
   return { listeners, timers, servers, exits };
 }

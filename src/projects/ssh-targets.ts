@@ -1,14 +1,15 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { isIP } from 'node:net';
+import { isValidNodeId } from '../../runner/node-protocol.mjs';
 import { repository, superAdmin, type Actor } from '../app/auth.js';
 import { fail, fields, randomId, type Json } from '../core/security.js';
 import { requireProjectConfigWrite } from './service.js';
 import type { Row, Store } from '../storage/database.js';
 import { probeSshConnection, testSshTarget } from './ssh-target-test.js';
-import { sshAccess, sshPublicKey } from './ssh-access.js';
+import { checkRelayNodeAvailability, getStoreClusterHub, sshAccess, sshPublicKey } from './ssh-access.js';
 
 const columns = 'id,owner_project,alias,host,port,username,host_key_sha256,auth,route,jump_id,relay_node,allowed_roles,allow_untrusted_pr,jump_host,jump_port,jump_username,jump_host_key_sha256,verified,verified_at';
-const probeParameters = ['target_id', 'address', 'private_key', 'jump_address', 'jump_private_key', 'reuse_target_key_for_jump'];
+const probeParameters = ['target_id', 'address', 'private_key', 'jump_address', 'jump_private_key', 'reuse_target_key_for_jump', 'relay_node'];
 const saveParameters = ['alias', 'address', 'private_key', 'jump_address', 'jump_private_key', 'reuse_target_key_for_jump', 'allow_untrusted_pr', 'probe_token', 'relay_node'];
 
 const aliasPattern = /^[a-z0-9][a-z0-9.-]*$/;
@@ -105,6 +106,23 @@ function openSealedSafely(store: Store, row: Row): { private_key?: string; jump_
   }
 }
 
+function validateRelayNode(store: Store, value: unknown): string | null {
+  if (value === undefined || value === null) return null;
+  if (typeof value !== 'string') return fail(400, 'invalid_ssh_target', 'relay_node');
+  const nodeId = value.trim();
+  if (!nodeId) return null;
+  if (!isValidNodeId(nodeId) || nodeId === 'local') {
+    return fail(400, 'invalid_ssh_target', 'relay_node');
+  }
+  if (!store.hasTable('compute_nodes')) {
+    return fail(400, 'ssh_relay_not_found', 'relay_node');
+  }
+  const node = store.get('SELECT id, status FROM compute_nodes WHERE id=?', nodeId);
+  if (!node) return fail(400, 'ssh_relay_not_found', 'relay_node');
+  if (String(node.status) === 'revoked') return fail(400, 'ssh_relay_revoked', 'relay_node');
+  return nodeId;
+}
+
 interface ProbeBinding {
   actorId: string;
   scope: string;
@@ -117,6 +135,7 @@ interface ProbeBinding {
   jumpPort: number | null;
   jumpUsername: string | null;
   jumpPublicKeyHash: string | null;
+  relayNode: string | null;
 }
 
 interface ProbeTicket extends ProbeBinding {
@@ -171,7 +190,8 @@ class ProbeTokenStore {
       && ticket.jumpHost === expected.jumpHost
       && ticket.jumpPort === expected.jumpPort
       && ticket.jumpUsername === expected.jumpUsername
-      && ticket.jumpPublicKeyHash === expected.jumpPublicKeyHash;
+      && ticket.jumpPublicKeyHash === expected.jumpPublicKeyHash
+      && ticket.relayNode === expected.relayNode;
     if (!matches) return { ok: false, error: 'ssh_probe_mismatch' };
     if (consume) this.tickets.delete(key);
     return { ok: true, ticket };
@@ -196,13 +216,16 @@ function projectTargetRow(store: Store, row: Row, isSuper: boolean): Record<stri
   const verified = row.verified === 1 && row.auth === 'key';
   const legacyPassword = row.auth !== 'key';
   const hasJump = Boolean(row.jump_host);
+  const relayId = typeof row.relay_node === 'string' && row.relay_node.trim() ? row.relay_node.trim() : null;
+  const hasRelay = Boolean(relayId);
   if (!isSuper) {
-    // Non-super-admin project views never expose real host IP/domain, port, username or jump topology.
+    // Non-super-admin project views never expose real host IP/domain, port, username, jump topology or relay node IDs.
     return {
       id: row.id,
       owner_project: row.owner_project ?? null,
       alias: row.alias,
       has_jump: hasJump,
+      has_relay: hasRelay,
       verified,
       verified_at: verified ? (row.verified_at ?? null) : null,
       legacy_password: legacyPassword,
@@ -210,6 +233,26 @@ function projectTargetRow(store: Store, row: Row, isSuper: boolean): Record<stri
     };
   }
   const cred = row.auth === 'key' ? openSealedSafely(store, row) : null;
+  let relayNodeName: string | null = null;
+  let relayNodeStatus: string | null = null;
+  let relayNodeConnected = false;
+  let relayNodeDriver: string | null = null;
+  if (relayId) {
+    const node = store.hasTable('compute_nodes')
+      ? store.get('SELECT id, name, status, driver FROM compute_nodes WHERE id=?', relayId)
+      : undefined;
+    if (node) {
+      const hub = getStoreClusterHub(store);
+      const rawStatus = String(node.status || 'offline');
+      relayNodeName = String(node.name || relayId);
+      relayNodeDriver = String(node.driver || 'relay');
+      relayNodeConnected = rawStatus !== 'revoked' && (hub ? hub.isNodeWsConnected(relayId) : rawStatus === 'online');
+      relayNodeStatus = rawStatus === 'online' && hub && !relayNodeConnected ? 'offline' : rawStatus;
+    } else {
+      relayNodeName = relayId;
+      relayNodeStatus = 'missing';
+    }
+  }
   return {
     id: row.id,
     owner_project: row.owner_project ?? null,
@@ -231,7 +274,12 @@ function projectTargetRow(store: Store, row: Row, isSuper: boolean): Record<stri
     verified_at: verified ? (row.verified_at ?? null) : null,
     legacy_password: legacyPassword,
     allow_untrusted_pr: Boolean(row.allow_untrusted_pr),
-    relay_node: row.relay_node ?? null,
+    relay_node: relayId,
+    has_relay: hasRelay,
+    relay_node_name: relayNodeName,
+    relay_node_status: relayNodeStatus,
+    relay_node_connected: relayNodeConnected,
+    relay_node_driver: relayNodeDriver,
   };
 }
 
@@ -379,11 +427,27 @@ export function sshTargetsApi(store: Store, user: Actor, method: string, url: UR
     const jumpAddr = input.jump_address === undefined || input.jump_address === null || (typeof input.jump_address === 'string' && !input.jump_address.trim())
       ? null
       : parseSshAddress(input.jump_address, 'jump_address');
+    const relayNode = 'relay_node' in input
+      ? validateRelayNode(store, input.relay_node)
+      : (previous?.relay_node ? validateRelayNode(store, previous.relay_node) : null);
     const resolved = resolveKeys(store, input, previous, Boolean(jumpAddr));
     if (store.get('SELECT 1 FROM ssh_targets WHERE public_key=? AND id<>?', resolved.targetKey.publicKey, targetId ?? '')) {
       return fail(409, 'ssh_key_reused');
     }
     return (async () => {
+      let relayOption: { nodeId: string; openTunnel: (host: string, port: number, timeoutMs: number) => Promise<import('node:stream').Duplex> } | null = null;
+      if (relayNode) {
+        const relayCheck = checkRelayNodeAvailability(store, relayNode);
+        if (!relayCheck.ok) {
+          store.audit(user.id, 'ssh_target.probe.' + relayCheck.error, targetId ?? 'new', project);
+          return { ok: false, error: relayCheck.error };
+        }
+        const hub = relayCheck.hub;
+        relayOption = {
+          nodeId: relayNode,
+          openTunnel: (host, port, timeoutMs) => hub.openTcpTunnel(relayNode, { host, port, timeoutMs }),
+        };
+      }
       const checkAuth = () => {
         try { store.checkAuthorization(); return null; } catch { return 'ssh_target_denied' as const; }
       };
@@ -398,6 +462,7 @@ export function sshTargetsApi(store: Store, user: Actor, method: string, url: UR
           username: jumpAddr.username,
           privateKey: resolved.jumpKey.privateKey,
         } : null,
+        relay: relayOption,
         checkAuth,
       });
       store.audit(user.id, 'ssh_target.probe.' + (result.ok ? 'ok' : result.error), targetId ?? 'new', project);
@@ -414,6 +479,7 @@ export function sshTargetsApi(store: Store, user: Actor, method: string, url: UR
         jumpPort: jumpAddr?.port ?? null,
         jumpUsername: jumpAddr?.username ?? null,
         jumpPublicKeyHash: resolved.jumpKey ? digest(resolved.jumpKey.publicKey) : null,
+        relayNode,
         hostKeySha256: result.host_key_sha256,
         hostKeyAlgorithm: result.host_key_algorithm,
         jumpHostKeySha256: result.jump_host_key_sha256 ?? null,
@@ -423,6 +489,7 @@ export function sshTargetsApi(store: Store, user: Actor, method: string, url: UR
         ok: true,
         probe_token: probeToken,
         expires_in_seconds: Math.round(sshProbeTokens.ttlMs / 1000),
+        relay_node: relayNode,
         target: {
           address: formatSshAddress(targetAddr.username, targetAddr.host, targetAddr.port),
           host: targetAddr.host,
@@ -507,11 +574,9 @@ export function sshTargetsApi(store: Store, user: Actor, method: string, url: UR
   }
   const allowUntrusted = 'allow_untrusted_pr' in input ? Boolean(input.allow_untrusted_pr) : Boolean(previous?.allow_untrusted_pr);
 
-  // Reserved for a tunnel through a compute node near the host (#1380). Until nodes relay, such a tunnel is refused.
-  const relay = 'relay_node' in input ? (input.relay_node ?? null) : (previous?.relay_node ?? null);
-  if (relay !== null && (typeof relay !== 'string' || !/^[a-z0-9][a-z0-9-]{0,62}$/.test(relay))) {
-    return fail(400, 'invalid_ssh_target', 'relay_node');
-  }
+  const relay = 'relay_node' in input
+    ? validateRelayNode(store, input.relay_node)
+    : (previous?.relay_node ? validateRelayNode(store, previous.relay_node) : null);
 
   const resolved = resolveKeys(store, input, previous, Boolean(jumpAddr));
   const connectionChanged = !previous
@@ -523,6 +588,7 @@ export function sshTargetsApi(store: Store, user: Actor, method: string, url: UR
     || (previous.jump_host ?? null) !== (jumpAddr?.host ?? null)
     || (previous.jump_port ?? null) !== (jumpAddr?.port ?? null)
     || (previous.jump_username ?? null) !== (jumpAddr?.username ?? null)
+    || (previous.relay_node ?? null) !== relay
     || resolved.newTargetKey
     || resolved.jumpKeyChanged
     || Boolean(jumpAddr && !previous.jump_host_key_sha256);
@@ -539,6 +605,7 @@ export function sshTargetsApi(store: Store, user: Actor, method: string, url: UR
     jumpPort: jumpAddr?.port ?? null,
     jumpUsername: jumpAddr?.username ?? null,
     jumpPublicKeyHash: resolved.jumpKey ? digest(resolved.jumpKey.publicKey) : null,
+    relayNode: relay,
   };
 
   const hasProbeToken = input.probe_token !== undefined && input.probe_token !== null && input.probe_token !== '';

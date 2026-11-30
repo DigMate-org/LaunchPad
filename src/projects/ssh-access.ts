@@ -3,7 +3,75 @@ import { connect as tcpConnect, type Socket } from 'node:net';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { Duplex } from 'node:stream';
 import ssh2, { type ServerHostKeyAlgorithm } from 'ssh2';
+import type { ClusterHub } from '../cluster/hub.js';
 import type { Row, Store } from '../storage/database.js';
+
+export type SshRelayError =
+  | 'ssh_relay_offline'
+  | 'ssh_relay_not_found'
+  | 'ssh_relay_revoked'
+  | 'ssh_relay_target_denied'
+  | 'ssh_relay_connect_failed'
+  | 'ssh_relay_connect_timeout';
+
+// Bind each Store to its control-plane ClusterHub instance so multiple createControlPlane() instances
+// (e.g. parallel tests) never share global cluster state (#1443).
+const storeClusterHubs = new WeakMap<Store, ClusterHub>();
+
+export function bindStoreClusterHub(store: Store, hub: ClusterHub): void {
+  storeClusterHubs.set(store, hub);
+}
+
+export function unbindStoreClusterHub(store: Store, hub: ClusterHub): void {
+  if (storeClusterHubs.get(store) === hub) storeClusterHubs.delete(store);
+}
+
+export function getStoreClusterHub(store: Store): ClusterHub | undefined {
+  return storeClusterHubs.get(store);
+}
+
+export function mapRelayTunnelError(err: unknown): SshRelayError {
+  const code = typeof (err as { code?: unknown })?.code === 'string'
+    ? String((err as { code: string }).code)
+    : err instanceof Error
+      ? err.message
+      : '';
+  switch (code) {
+    case 'tunnel_target_denied':
+    case 'tunnel_disabled':
+      return 'ssh_relay_target_denied';
+    case 'node_tunnel_requires_websocket':
+    case 'node_offline':
+    case 'node_disconnected':
+      return 'ssh_relay_offline';
+    case 'node_revoked':
+      return 'ssh_relay_revoked';
+    case 'node_not_found':
+      return 'ssh_relay_not_found';
+    case 'tunnel_open_timeout':
+    case 'tunnel_connect_timeout':
+      return 'ssh_relay_connect_timeout';
+    default:
+      return 'ssh_relay_connect_failed';
+  }
+}
+
+export function checkRelayNodeAvailability(
+  store: Store,
+  relayNodeId: string,
+): { ok: true; hub: ClusterHub } | { ok: false; error: 'ssh_relay_not_found' | 'ssh_relay_revoked' | 'ssh_relay_offline' } {
+  if (!store.hasTable('compute_nodes')) {
+    return { ok: false, error: 'ssh_relay_not_found' };
+  }
+  const node = store.get('SELECT id, status FROM compute_nodes WHERE id=?', relayNodeId);
+  if (!node) return { ok: false, error: 'ssh_relay_not_found' };
+  if (String(node.status) === 'revoked') return { ok: false, error: 'ssh_relay_revoked' };
+  const hub = getStoreClusterHub(store);
+  if (!hub || !hub.isNodeWsConnected(relayNodeId)) {
+    return { ok: false, error: 'ssh_relay_offline' };
+  }
+  return { ok: true, hub };
+}
 
 /**
  * Task-side SSH (#1379, #1434). A run that starts processes on its project computer gets a grant: a one-time secret the
@@ -571,8 +639,17 @@ export class SshAccess {
     if (!grant) { refuse(401, 'ssh_grant_invalid'); return true; }
     const row = this.target(grant, id);
     if (!row) { this.audit(grant, 'tunnel.denied', id); refuse(403, 'ssh_target_denied'); return true; }
-    // A tunnel through a compute node (#1380) has no relay yet: refused, never opened from here instead.
-    if (row.relay_node) { this.audit(grant, 'tunnel.unavailable', id); refuse(503, 'ssh_relay_unavailable'); return true; }
+    const relayNodeId = typeof row.relay_node === 'string' && row.relay_node.trim() ? row.relay_node.trim() : null;
+    let relayHub: ClusterHub | null = null;
+    if (relayNodeId) {
+      const relayCheck = checkRelayNodeAvailability(grant.store, relayNodeId);
+      if (!relayCheck.ok) {
+        this.audit(grant, 'tunnel.unavailable', id);
+        refuse(503, relayCheck.error);
+        return true;
+      }
+      relayHub = relayCheck.hub;
+    }
     const computer = [...this.grants.values()].filter(other => other.computerKey === grant.computerKey).reduce((sum, other) => sum + other.tunnels.size, 0);
     if (grant.tunnels.size >= this.limits.perGrant || computer >= this.limits.perComputer) {
       this.audit(grant, 'tunnel.limited', id); refuse(429, 'ssh_tunnel_limit'); return true;
@@ -581,11 +658,17 @@ export class SshAccess {
     let idle: NodeJS.Timeout | undefined, lifetime: NodeJS.Timeout | undefined;
     let open = false, closed = false, streamClosed = false;
     let upstream: Duplex | null = null;
+    let relayStream: Duplex | null = null;
     let jumpClient: ssh2.Client | null = null;
     const destroyJump = () => {
       const client = jumpClient;
       jumpClient = null;
       if (client) try { client.destroy(); } catch {}
+      if (relayStream && relayStream !== upstream) {
+        const rs = relayStream;
+        relayStream = null;
+        try { rs.destroy(); } catch {}
+      }
     };
     const end = () => {
       if (closed) return;
@@ -594,6 +677,8 @@ export class SshAccess {
       grant.tunnels.delete(tunnel);
       try { upstream?.destroy(); } catch {}
       upstream = null;
+      try { relayStream?.destroy(); } catch {}
+      relayStream = null;
       destroyJump();
     };
     // Only an error, a timeout, early abort or a revoked grant cuts the connection; a normal end runs each direction to EOF.
@@ -654,6 +739,26 @@ export class SshAccess {
     };
 
     if (!row.jump_host) {
+      if (relayNodeId && relayHub) {
+        relayHub.openTcpTunnel(relayNodeId, {
+          host: String(row.host),
+          port: Number(row.port),
+          timeoutMs: this.limits.connectMs,
+        }).then(
+          stream => {
+            if (closed) { stream.destroy(); return; }
+            relayStream = stream;
+            attach(stream);
+          },
+          err => {
+            if (closed) return;
+            const code = mapRelayTunnelError(err);
+            const status = code === 'ssh_relay_connect_timeout' ? 504 : code === 'ssh_relay_target_denied' ? 403 : 503;
+            fail(status, code, 'tunnel.failed');
+          },
+        );
+        return true;
+      }
       const sock = this.connect(String(row.host), Number(row.port));
       upstream = sock;
       sock.on('error', () => { if (open) tunnel.close(); else fail(502, 'ssh_connect_failed', 'tunnel.failed'); });
@@ -669,48 +774,73 @@ export class SshAccess {
     const jumpKey = typeof jumpSecret === 'string' ? parsedPrivateKey(jumpSecret) : null;
     if (!jumpKey) { fail(403, 'ssh_target_denied', 'tunnel.denied'); return true; }
 
-    const client = new ssh2.Client();
-    jumpClient = client;
-    let jumpVerified = false, jumpAttempted = false, jumpError: string | null = null;
-    client.on('error', (reason: Error & { level?: string }) => {
-      if (open) { if (!streamClosed) tunnel.close(); return; }
-      const code = jumpError ?? (reason.level === 'client-authentication' ? 'ssh_jump_auth_failed'
-        : reason.level === 'client-timeout' ? 'ssh_connect_timeout' : 'ssh_jump_connect_failed');
-      fail(code === 'ssh_connect_timeout' ? 504 : 502, code, 'tunnel.failed');
-    });
-    client.once('close', () => {
-      if (open) { if (!streamClosed && !closed) tunnel.close(); return; }
-      fail(502, jumpError ?? 'ssh_jump_connect_failed', 'tunnel.failed');
-    });
-    client.once('ready', () => {
-      if (closed) return;
-      if (!jumpVerified || !jumpAttempted || !this.target(grant, id)) { fail(403, 'ssh_target_denied', 'tunnel.denied'); return; }
-      client.forwardOut('127.0.0.1', 0, String(row.host), Number(row.port), (err, channel) => {
-        if (closed) { channel?.destroy(); return; }
-        if (err || !channel) { fail(502, 'ssh_connect_failed', 'tunnel.failed'); return; }
-        attach(channel);
+    const startJump = (sock?: Duplex) => {
+      if (closed) { sock?.destroy(); return; }
+      const client = new ssh2.Client();
+      jumpClient = client;
+      let jumpVerified = false, jumpAttempted = false, jumpError: string | null = null;
+      client.on('error', (reason: Error & { level?: string }) => {
+        if (open) { if (!streamClosed) tunnel.close(); return; }
+        const code = jumpError ?? (reason.level === 'client-authentication' ? 'ssh_jump_auth_failed'
+          : reason.level === 'client-timeout' ? 'ssh_connect_timeout' : 'ssh_jump_connect_failed');
+        fail(code === 'ssh_connect_timeout' ? 504 : 502, code, 'tunnel.failed');
       });
-    });
-    try {
-      client.connect({
+      client.once('close', () => {
+        if (open) { if (!streamClosed && !closed) tunnel.close(); return; }
+        fail(502, jumpError ?? 'ssh_jump_connect_failed', 'tunnel.failed');
+      });
+      client.once('ready', () => {
+        if (closed) return;
+        if (!jumpVerified || !jumpAttempted || !this.target(grant, id)) { fail(403, 'ssh_target_denied', 'tunnel.denied'); return; }
+        client.forwardOut('127.0.0.1', 0, String(row.host), Number(row.port), (err, channel) => {
+          if (closed) { channel?.destroy(); return; }
+          if (err || !channel) { fail(502, 'ssh_connect_failed', 'tunnel.failed'); return; }
+          attach(channel);
+        });
+      });
+      try {
+        client.connect({
+          ...(sock ? { sock } : { host: String(row.jump_host), port: Number(row.jump_port) }),
+          username: String(row.jump_username),
+          readyTimeout: this.limits.connectMs,
+          algorithms: { serverHostKey: [...SERVER_HOST_KEY_ALGORITHMS] },
+          hostVerifier: (key: Buffer) => {
+            jumpVerified = hostKeyInfo(key).fingerprint === row.jump_host_key_sha256;
+            if (!jumpVerified) jumpError = 'ssh_jump_host_key_mismatch';
+            return jumpVerified;
+          },
+          authHandler: () => {
+            if (!jumpVerified || jumpAttempted || closed) return false;
+            if (!this.target(grant, id)) { jumpError = 'ssh_target_denied'; return false; }
+            jumpAttempted = true;
+            return { type: 'publickey', username: String(row.jump_username), key: jumpKey };
+          },
+        });
+      } catch { fail(502, 'ssh_jump_connect_failed', 'tunnel.failed'); }
+    };
+
+    if (relayNodeId && relayHub) {
+      relayHub.openTcpTunnel(relayNodeId, {
         host: String(row.jump_host),
         port: Number(row.jump_port),
-        username: String(row.jump_username),
-        readyTimeout: this.limits.connectMs,
-        algorithms: { serverHostKey: [...SERVER_HOST_KEY_ALGORITHMS] },
-        hostVerifier: (key: Buffer) => {
-          jumpVerified = hostKeyInfo(key).fingerprint === row.jump_host_key_sha256;
-          if (!jumpVerified) jumpError = 'ssh_jump_host_key_mismatch';
-          return jumpVerified;
+        timeoutMs: this.limits.connectMs,
+      }).then(
+        stream => {
+          if (closed) { stream.destroy(); return; }
+          relayStream = stream;
+          startJump(stream);
         },
-        authHandler: () => {
-          if (!jumpVerified || jumpAttempted || closed) return false;
-          if (!this.target(grant, id)) { jumpError = 'ssh_target_denied'; return false; }
-          jumpAttempted = true;
-          return { type: 'publickey', username: String(row.jump_username), key: jumpKey };
+        err => {
+          if (closed) return;
+          const code = mapRelayTunnelError(err);
+          const status = code === 'ssh_relay_connect_timeout' ? 504 : code === 'ssh_relay_target_denied' ? 403 : 503;
+          fail(status, code, 'tunnel.failed');
         },
-      });
-    } catch { fail(502, 'ssh_jump_connect_failed', 'tunnel.failed'); }
+      );
+      return true;
+    }
+
+    startJump();
     return true;
   }
 

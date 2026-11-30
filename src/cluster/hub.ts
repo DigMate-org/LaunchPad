@@ -69,7 +69,10 @@ interface PendingTunnel {
   host: string;
   port: number;
   opened: boolean;
-  stream: PassThrough;
+  duplex: NodeTunnelStream;
+  pushInbound: (bytes: Buffer) => void;
+  endInbound: () => void;
+  failStream: (err: Error) => void;
   onOpenResolve?: (stream: NodeTunnelStream) => void;
   onOpenReject?: (error: Error) => void;
   openTimer?: ReturnType<typeof setTimeout>;
@@ -195,6 +198,12 @@ export class ClusterHub extends EventEmitter {
     for (const active of [...this.wsSessions.values()]) {
       clearInterval(active.pingTimer);
       try { active.ws.close(1001, 'center_shutdown'); } catch {}
+      // Upgraded http.Server sockets are not closed by server.closeAllConnections(); ensure
+      // unresponsive peers cannot wedge graceful shutdown past a brief close-frame flush window.
+      const fallback = setTimeout(() => {
+        try { active.ws.destroy(); } catch {}
+      }, 100);
+      fallback.unref?.();
     }
     this.wsSessions.clear();
 
@@ -228,13 +237,18 @@ export class ClusterHub extends EventEmitter {
     this.wsSshTunnels.clear();
   }
 
+  isNodeWsConnected(nodeId: string): boolean {
+    return Boolean(this.wsSessions.get(nodeId)?.ws.open);
+  }
+
   isNodeConnected(nodeId: string): boolean {
     if (nodeId === LOCAL_NODE_ID) return true;
     const ws = this.wsSessions.get(nodeId);
     if (ws?.ws.open) return true;
-    if (this.pollWaiters.has(nodeId)) return true;
     const node = this.clusterStore.getNode(nodeId);
     if (!node || !['online', 'draining'].includes(node.status)) return false;
+    if (node.driver === 'relay') return false;
+    if (this.pollWaiters.has(nodeId)) return true;
     if (node.last_heartbeat_at) {
       const seen = Date.parse(node.last_heartbeat_at);
       if (Number.isFinite(seen) && this.clusterStore.now() - seen <= this.offlineAfterMs) return true;
@@ -391,9 +405,9 @@ export class ClusterHub extends EventEmitter {
   }
 
   /**
-   * Default-deny TCP forwarding primitive over an authenticated node WebSocket session (reserved for #1379).
-   * Only the control plane can initiate a tunnel, naming the exact target host:port; remote nodes default-deny
-   * unless explicitly enabled and never allow containers to pick arbitrary destinations.
+   * Default-deny TCP forwarding primitive over an authenticated node WebSocket session (#1379, #1443).
+   * Only the control plane can initiate a tunnel, naming the exact target host:port; remote relay/node clients
+   * enforce their local target allowlist and never allow containers to pick arbitrary destinations.
    */
   openTcpTunnel(
     nodeId: string,
@@ -410,60 +424,135 @@ export class ClusterHub extends EventEmitter {
     }
     const tunnelId = randomId().slice(0, 24);
     const timeoutMs = target.timeoutMs ?? 15_000;
-    const stream = new PassThrough();
+    const chunkBytes = 32 * 1024;
+    const maxInboundBufferedBytes = 8 * 1024 * 1024;
 
     return new Promise<NodeTunnelStream>((resolve, reject) => {
-      const pending: PendingTunnel = {
-        tunnelId,
-        nodeId,
-        host,
-        port,
-        opened: false,
-        stream,
-        onOpenResolve: resolve,
-        onOpenReject: reject,
-        closed: false,
-      };
-      pending.openTimer = setTimeout(() => {
-        this._teardownTunnel(pending, new HttpError(504, 'tunnel_open_timeout'));
-      }, timeoutMs);
-      pending.openTimer.unref?.();
+      let pendingWrite: { buf: Buffer; offset: number; cb: (err?: Error | null) => void } | null = null;
+      let unsubDrain: (() => void) | null = null;
 
-      const wrapped = new PassThrough();
-      (wrapped as any)._write = (chunk: Buffer, _enc: BufferEncoding, cb: (err?: Error | null) => void) => {
-        if (pending.closed) { cb(new Error('tunnel_closed')); return; }
-        const ok = this.sendControlMessage(nodeId, {
-          type: 'tunnel.data',
-          tunnel_id: tunnelId,
-          data_b64: Buffer.from(chunk).toString('base64'),
-        });
-        cb(ok ? null : new Error('node_disconnected'));
-      };
-      const closeOutbound = () => {
-        if (!pending.closed) {
-          this.sendControlMessage(nodeId, { type: 'tunnel.close', tunnel_id: tunnelId });
-          pending.closed = true;
-          clearTimeout(pending.openTimer);
-          this.tunnels.delete(tunnelId);
+      const clearPendingWrite = (err?: Error | null) => {
+        unsubDrain?.();
+        unsubDrain = null;
+        if (pendingWrite) {
+          const pw = pendingWrite;
+          pendingWrite = null;
+          pw.cb(err ?? null);
         }
       };
-      wrapped.on('finish', closeOutbound);
-      wrapped.on('close', closeOutbound);
-      stream.on('data', chunk => { wrapped.push(chunk); });
-      stream.on('end', () => { wrapped.push(null); });
-      stream.on('error', err => { wrapped.destroy(err); });
 
-      const publicTunnel = Object.assign(wrapped, {
+      const sendWs = (payload: Json): boolean => {
+        const cur = this.wsSessions.get(nodeId);
+        if (!cur || cur !== active || !cur.ws.open) return false;
+        return cur.ws.sendJson(payload);
+      };
+
+      const pumpWrite = () => {
+        if (!pendingWrite) return;
+        if (pending.closed || !active.ws.open) {
+          clearPendingWrite(new Error('tunnel_closed'));
+          return;
+        }
+        unsubDrain?.();
+        unsubDrain = null;
+        while (pendingWrite.offset < pendingWrite.buf.length) {
+          if (active.ws.backpressured) {
+            unsubDrain = active.ws.onDrain(() => {
+              unsubDrain = null;
+              pumpWrite();
+            });
+            return;
+          }
+          const end = Math.min(pendingWrite.buf.length, pendingWrite.offset + chunkBytes);
+          const slice = pendingWrite.buf.subarray(pendingWrite.offset, end);
+          pendingWrite.offset = end;
+          if (!sendWs({ type: 'tunnel.data', tunnel_id: tunnelId, data_b64: slice.toString('base64') })) {
+            clearPendingWrite(new Error('node_disconnected'));
+            return;
+          }
+        }
+        clearPendingWrite(null);
+      };
+
+      const hub = this;
+      const duplex = new Duplex({
+        allowHalfOpen: true,
+        readableHighWaterMark: 128 * 1024,
+        writableHighWaterMark: 128 * 1024,
+        read() {},
+        write(chunk: Buffer | string, _enc, cb) {
+          const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), 'utf8');
+          if (pending.closed) { cb(new Error('tunnel_closed')); return; }
+          if (!buf.length) { cb(); return; }
+          pendingWrite = { buf, offset: 0, cb };
+          pumpWrite();
+        },
+        final(cb) {
+          cb();
+        },
+        destroy(err, cb) {
+          clearPendingWrite(err ?? new Error('tunnel_closed'));
+          if (!pending.closed) {
+            pending.closed = true;
+            clearTimeout(pending.openTimer);
+            hub.tunnels.delete(tunnelId);
+            sendWs({ type: 'tunnel.close', tunnel_id: tunnelId });
+          }
+          cb(err);
+        },
+      });
+
+      const publicTunnel = Object.assign(duplex, {
         tunnelId,
         nodeId,
         host,
         port,
       }) as unknown as NodeTunnelStream;
 
-      pending.onOpenResolve = () => resolve(publicTunnel);
+      const pending: PendingTunnel = {
+        tunnelId,
+        nodeId,
+        host,
+        port,
+        opened: false,
+        duplex: publicTunnel,
+        pushInbound: (bytes: Buffer) => {
+          if (pending.closed || duplex.destroyed) return;
+          if (duplex.readableLength + bytes.length > maxInboundBufferedBytes) {
+            hub._teardownTunnel(pending, new HttpError(502, 'tunnel_buffer_overflow'));
+            sendWs({ type: 'tunnel.close', tunnel_id: tunnelId });
+            return;
+          }
+          duplex.push(bytes);
+        },
+        endInbound: () => {
+          clearPendingWrite(null);
+          if (!duplex.readableEnded && !duplex.destroyed) {
+            duplex.push(null);
+          }
+          if (!duplex.destroyed) {
+            duplex.end();
+          }
+        },
+        failStream: (err: Error) => {
+          clearPendingWrite(err);
+          if (!duplex.destroyed) {
+            duplex.destroy(err);
+          }
+        },
+        onOpenResolve: resolve,
+        onOpenReject: reject,
+        closed: false,
+      };
+      pending.openTimer = setTimeout(() => {
+        sendWs({ type: 'tunnel.close', tunnel_id: tunnelId });
+        this._teardownTunnel(pending, new HttpError(504, 'tunnel_open_timeout'));
+      }, timeoutMs);
+      pending.openTimer.unref?.();
+
       this.tunnels.set(tunnelId, pending);
 
-      const sent = active.ws.sendJson({
+      const sent = sendWs({
         type: 'tunnel.open',
         tunnel_id: tunnelId,
         host,
@@ -483,9 +572,9 @@ export class ClusterHub extends EventEmitter {
     if (!tunnel.opened && tunnel.onOpenReject) {
       tunnel.onOpenReject(error ?? new HttpError(502, 'tunnel_closed'));
     } else if (error) {
-      tunnel.stream.destroy(error);
+      tunnel.failStream(error);
     } else {
-      tunnel.stream.end();
+      tunnel.endInbound();
     }
   }
 
@@ -498,6 +587,7 @@ export class ClusterHub extends EventEmitter {
     const node = this.clusterStore.getNode(nodeId);
     if (!node || node.kind !== 'remote') return fail(401, 'node_unauthorized');
     if (node.status === 'revoked') return fail(403, 'node_revoked');
+    if (node.driver === 'relay') return fail(403, 'relay_node_forbidden');
 
     if (!isSyncNamespaceName(namespaceRaw)) return fail(400, 'sync_namespace_not_found');
     const namespace: SyncNamespaceName = namespaceRaw as SyncNamespaceName;
@@ -598,7 +688,11 @@ export class ClusterHub extends EventEmitter {
         socket.end(`HTTP/1.1 ${status} ${reason}\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n${JSON.stringify({ ok: false, error })}`);
       };
       try {
-        this.clusterStore.authenticateSession(req.headers.authorization);
+        const sshSession = this.clusterStore.authenticateSession(req.headers.authorization);
+        if (sshSession.node.driver === 'relay') {
+          refuse(403, 'relay_node_forbidden');
+          return true;
+        }
       } catch (err) {
         const status = err instanceof HttpError ? err.status : 401;
         const code = err instanceof HttpError ? err.code : 'node_unauthorized';
@@ -679,6 +773,10 @@ export class ClusterHub extends EventEmitter {
       if (this.wsSessions.get(nodeId) === active) {
         clearInterval(active.pingTimer);
         this.wsSessions.delete(nodeId);
+        const currentNode = this.clusterStore.getNode(nodeId);
+        if (currentNode?.driver === 'relay' && currentNode.status === 'online') {
+          this.clusterStore.markNodeOffline(nodeId);
+        }
       }
       // Close active tunnels on this WS connection; operations stay pending so reconnect can resume by operation_id!
       for (const tunnel of [...this.tunnels.values()]) {
@@ -745,7 +843,7 @@ export class ClusterHub extends EventEmitter {
       return;
     }
 
-    if (type === 'heartbeat') {
+    if (type === 'hello' || type === 'heartbeat') {
       try {
         this.clusterStore.recordHeartbeat(nodeId, {
           metrics: (msg.metrics as NodeMetrics | undefined) ?? undefined,
@@ -859,7 +957,7 @@ export class ClusterHub extends EventEmitter {
       if (!tunnel || tunnel.nodeId !== nodeId || tunnel.opened) return;
       clearTimeout(tunnel.openTimer);
       tunnel.opened = true;
-      tunnel.onOpenResolve?.(tunnel.stream as any);
+      tunnel.onOpenResolve?.(tunnel.duplex);
       return;
     }
 
@@ -867,7 +965,7 @@ export class ClusterHub extends EventEmitter {
       const tunnel = this.tunnels.get(String(msg.tunnel_id || ''));
       if (!tunnel || tunnel.nodeId !== nodeId || tunnel.closed) return;
       const bytes = Buffer.from(String(msg.data_b64 || ''), 'base64');
-      if (bytes.length) tunnel.stream.write(bytes);
+      if (bytes.length) tunnel.pushInbound(bytes);
       return;
     }
 
@@ -881,6 +979,10 @@ export class ClusterHub extends EventEmitter {
 
     // WS-tunneled model gateway request from a remote node's local /run/model-gateway/gateway.sock proxy.
     if (type === 'model.request' && ws) {
+      if (this.clusterStore.getNode(nodeId)?.driver === 'relay') {
+        ws.sendJson({ type: 'model.response.error', stream_id: String(msg.stream_id || ''), status: 403, error: 'relay_node_forbidden' });
+        return;
+      }
       this._handleWsModelRequest(nodeId, msg, ws);
       return;
     }
@@ -897,6 +999,10 @@ export class ClusterHub extends EventEmitter {
 
     // WS-tunneled SSH Upgrade stream (`Upgrade: bot-ssh-tunnel`) from a remote node's `/run/model-gateway/gateway.sock`.
     if (type === 'ssh.tunnel.open' && ws) {
+      if (this.clusterStore.getNode(nodeId)?.driver === 'relay') {
+        ws.sendJson({ type: 'ssh.tunnel.refused', stream_id: String(msg.stream_id || ''), status: 403, error: 'relay_node_forbidden' });
+        return;
+      }
       this._handleWsSshTunnelOpen(nodeId, msg, ws);
       return;
     }
@@ -1356,6 +1462,10 @@ export class ClusterHub extends EventEmitter {
       });
       sendJson(res, 200, { ok: true, node_id: nodeId, status: node.status, server_time: new Date(this.clusterStore.now()).toISOString() });
       return true;
+    }
+
+    if (session.node.driver === 'relay') {
+      fail(403, 'relay_node_forbidden');
     }
 
     if (path === '/cluster/nodes/poll') {

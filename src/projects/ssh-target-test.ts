@@ -2,9 +2,17 @@ import ssh2 from 'ssh2';
 import type { Duplex } from 'node:stream';
 import { fail } from '../core/security.js';
 import type { Store } from '../storage/database.js';
-import { SERVER_HOST_KEY_ALGORITHMS, hostKeyInfo, parsedPrivateKey } from './ssh-access.js';
+import {
+  SERVER_HOST_KEY_ALGORITHMS,
+  checkRelayNodeAvailability,
+  hostKeyInfo,
+  mapRelayTunnelError,
+  parsedPrivateKey,
+  type SshRelayError,
+} from './ssh-access.js';
 
 export type SshTestError =
+  | SshRelayError
   | 'ssh_target_changed'
   | 'ssh_target_denied'
   | 'ssh_password_not_supported'
@@ -31,6 +39,10 @@ export interface SshProbeOptions {
     username: string;
     privateKey: string;
     expectedHostKeySha256?: string | null;
+  } | null;
+  relay?: {
+    nodeId: string;
+    openTunnel: (host: string, port: number, timeoutMs: number) => Promise<Duplex>;
   } | null;
   checkAuth?: () => SshTestError | null;
   timeoutMs?: number;
@@ -65,6 +77,7 @@ export async function probeSshConnection(options: SshProbeOptions): Promise<SshP
     let jumpClient: ssh2.Client | null = null;
     let targetClient: ssh2.Client | null = null;
     let forwardStream: Duplex | null = null;
+    let relayStream: Duplex | null = null;
     let jumpInfo: { fingerprint: string; algorithm: string } | null = null;
     let targetInfo: { fingerprint: string; algorithm: string } | null = null;
 
@@ -76,6 +89,8 @@ export async function probeSshConnection(options: SshProbeOptions): Promise<SshP
       forwardStream = null;
       try { jumpClient?.destroy(); } catch {}
       jumpClient = null;
+      try { relayStream?.destroy(); } catch {}
+      relayStream = null;
     };
     const finish = (result: SshProbeResult) => {
       if (settled) return;
@@ -84,7 +99,14 @@ export async function probeSshConnection(options: SshProbeOptions): Promise<SshP
       resolve(result);
     };
     const overallTimer = setTimeout(() => {
-      finish({ ok: false, error: options.jump && !forwardStream ? 'ssh_jump_connect_timeout' : 'ssh_connect_timeout' });
+      finish({
+        ok: false,
+        error: options.relay && !relayStream
+          ? 'ssh_relay_connect_timeout'
+          : options.jump && !forwardStream
+            ? 'ssh_jump_connect_timeout'
+            : 'ssh_connect_timeout',
+      });
     }, timeoutMs);
     overallTimer.unref?.();
 
@@ -138,60 +160,77 @@ export async function probeSshConnection(options: SshProbeOptions): Promise<SshP
       }
     };
 
+    const startJump = (sock?: Duplex) => {
+      const jump = options.jump!;
+      const jClient = new ssh2.Client();
+      jumpClient = jClient;
+      let jumpVerified = false, jumpAttempted = false, jumpStopped: SshTestError | null = null;
+      jClient.on('error', (reason: Error & { level?: string }) => {
+        const code: SshTestError = reason.level === 'client-authentication' ? 'ssh_jump_auth_failed'
+          : reason.level === 'client-timeout' ? 'ssh_jump_connect_timeout' : 'ssh_jump_connect_failed';
+        finish({ ok: false, error: jumpStopped ?? code });
+      });
+      jClient.once('close', () => finish({ ok: false, error: jumpStopped ?? 'ssh_jump_connect_failed' }));
+      jClient.once('ready', () => {
+        if (!jumpVerified || !jumpAttempted || !jumpInfo) { finish({ ok: false, error: jumpStopped ?? 'ssh_jump_auth_failed' }); return; }
+        const authErr = options.checkAuth?.() ?? null;
+        if (authErr) { finish({ ok: false, error: authErr }); return; }
+        jClient.forwardOut('127.0.0.1', 0, options.host, options.port, (err, stream) => {
+          if (settled) { stream?.destroy(); return; }
+          if (err || !stream) { finish({ ok: false, error: 'ssh_jump_forward_failed' }); return; }
+          forwardStream = stream;
+          connectTarget(stream);
+        });
+      });
+      try {
+        jClient.connect({
+          ...(sock ? { sock } : { host: jump.host, port: jump.port }),
+          username: jump.username,
+          readyTimeout: hopTimeoutMs,
+          algorithms: { serverHostKey: [...SERVER_HOST_KEY_ALGORITHMS] },
+          hostVerifier: (key: Buffer) => {
+            jumpInfo = hostKeyInfo(key);
+            if (jump.expectedHostKeySha256) {
+              jumpVerified = jumpInfo.fingerprint === jump.expectedHostKeySha256;
+              if (!jumpVerified) jumpStopped = 'ssh_jump_host_key_mismatch';
+            } else {
+              jumpVerified = true;
+            }
+            return jumpVerified;
+          },
+          authHandler: () => {
+            if (!jumpVerified || jumpAttempted) return false;
+            jumpStopped = options.checkAuth?.() ?? null;
+            if (jumpStopped) return false;
+            jumpAttempted = true;
+            return { type: 'publickey', username: jump.username, key: jumpKey };
+          },
+        });
+      } catch {
+        finish({ ok: false, error: 'ssh_jump_connect_failed' });
+      }
+    };
+
+    if (options.relay) {
+      const firstHopHost = options.jump ? options.jump.host : options.host;
+      const firstHopPort = options.jump ? options.jump.port : options.port;
+      options.relay.openTunnel(firstHopHost, firstHopPort, hopTimeoutMs).then(
+        stream => {
+          if (settled) { stream.destroy(); return; }
+          relayStream = stream;
+          if (options.jump) startJump(stream);
+          else connectTarget(stream);
+        },
+        err => finish({ ok: false, error: mapRelayTunnelError(err) }),
+      );
+      return;
+    }
+
     if (!options.jump) {
       connectTarget();
       return;
     }
-
-    const jump = options.jump;
-    const jClient = new ssh2.Client();
-    jumpClient = jClient;
-    let jumpVerified = false, jumpAttempted = false, jumpStopped: SshTestError | null = null;
-    jClient.on('error', (reason: Error & { level?: string }) => {
-      const code: SshTestError = reason.level === 'client-authentication' ? 'ssh_jump_auth_failed'
-        : reason.level === 'client-timeout' ? 'ssh_jump_connect_timeout' : 'ssh_jump_connect_failed';
-      finish({ ok: false, error: jumpStopped ?? code });
-    });
-    jClient.once('close', () => finish({ ok: false, error: jumpStopped ?? 'ssh_jump_connect_failed' }));
-    jClient.once('ready', () => {
-      if (!jumpVerified || !jumpAttempted || !jumpInfo) { finish({ ok: false, error: jumpStopped ?? 'ssh_jump_auth_failed' }); return; }
-      const authErr = options.checkAuth?.() ?? null;
-      if (authErr) { finish({ ok: false, error: authErr }); return; }
-      jClient.forwardOut('127.0.0.1', 0, options.host, options.port, (err, stream) => {
-        if (settled) { stream?.destroy(); return; }
-        if (err || !stream) { finish({ ok: false, error: 'ssh_jump_forward_failed' }); return; }
-        forwardStream = stream;
-        connectTarget(stream);
-      });
-    });
-    try {
-      jClient.connect({
-        host: jump.host,
-        port: jump.port,
-        username: jump.username,
-        readyTimeout: hopTimeoutMs,
-        algorithms: { serverHostKey: [...SERVER_HOST_KEY_ALGORITHMS] },
-        hostVerifier: (key: Buffer) => {
-          jumpInfo = hostKeyInfo(key);
-          if (jump.expectedHostKeySha256) {
-            jumpVerified = jumpInfo.fingerprint === jump.expectedHostKeySha256;
-            if (!jumpVerified) jumpStopped = 'ssh_jump_host_key_mismatch';
-          } else {
-            jumpVerified = true;
-          }
-          return jumpVerified;
-        },
-        authHandler: () => {
-          if (!jumpVerified || jumpAttempted) return false;
-          jumpStopped = options.checkAuth?.() ?? null;
-          if (jumpStopped) return false;
-          jumpAttempted = true;
-          return { type: 'publickey', username: jump.username, key: jumpKey };
-        },
-      });
-    } catch {
-      finish({ ok: false, error: 'ssh_jump_connect_failed' });
-    }
+    startJump();
   });
 }
 
@@ -234,6 +273,21 @@ export async function testSshTarget(store: Store, actorId: string, id: string, p
     return { ok: false, error: 'ssh_credential_invalid' as const };
   }
 
+  const relayNodeId = typeof target.relay_node === 'string' && target.relay_node.trim() ? target.relay_node.trim() : null;
+  let relayOption: SshProbeOptions['relay'] = null;
+  if (relayNodeId) {
+    const relayCheck = checkRelayNodeAvailability(store, relayNodeId);
+    if (!relayCheck.ok) {
+      store.audit(actorId, 'ssh_target.test.' + relayCheck.error, id, project);
+      return { ok: false, error: relayCheck.error };
+    }
+    const hub = relayCheck.hub;
+    relayOption = {
+      nodeId: relayNodeId,
+      openTunnel: (host, port, timeoutMs) => hub.openTcpTunnel(relayNodeId, { host, port, timeoutMs }),
+    };
+  }
+
   const result = await probeSshConnection({
     host: String(target.host),
     port: Number(target.port),
@@ -247,6 +301,7 @@ export async function testSshTarget(store: Store, actorId: string, id: string, p
       privateKey: jumpPrivateKey ?? privateKey,
       expectedHostKeySha256: String(target.jump_host_key_sha256),
     } : null,
+    relay: relayOption,
     checkAuth: current,
   });
 

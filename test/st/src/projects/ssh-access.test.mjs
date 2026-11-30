@@ -248,13 +248,14 @@ test('verified key-only targets hide real addresses, work for all roles, support
       private_key: keys.untrustedAllowed,
       allow_untrusted_pr: true,
     }),
-    relayed: await probeAndCreate({
-      alias: 'relay-box',
-      address: `relay@127.0.0.1:${targetPort}`,
-      private_key: keys.relayed,
-      relay_node: 'lab-node-1',
-    }),
   };
+
+  // Register an offline relay node and insert a verified target bound to it: must refuse with ssh_relay_offline, never fall back to direct.
+  await admin('/api/nodes', 'POST', { id: 'lab-node-1', name: 'Offline Relay Node', driver: 'relay' });
+  ids.relayed = 'c'.repeat(48);
+  h.store.run(`INSERT INTO ssh_targets(id,owner_project,alias,host,port,username,host_key_sha256,auth,sealed,route,jump_id,relay_node,allowed_roles,allow_untrusted_pr,public_key,verified,verified_at)
+    VALUES(?,'101','relay-box','127.0.0.1',?,'relay',?,'key',?,'tunnel',NULL,'lab-node-1','[]',0,?,1,'2026-11-30T00:00:00Z')`,
+    ids.relayed, targetPort, targetSrv.fingerprint, h.store.secrets.seal({ private_key: keys.relayed }, 'ssh-target:' + ids.relayed), sshPublicKey(keys.relayed));
 
   // Insert an unverified key host and a legacy password host directly into SQLite: both must be strictly refused!
   const unverifiedId = 'e'.repeat(48);
@@ -454,9 +455,9 @@ test('verified key-only targets hide real addresses, work for all roles, support
   for (let i = 0; i < 30 && jumpSrv.seen.active > 0; i++) await new Promise(r => setTimeout(r, 50));
   assert.equal(jumpSrv.seen.active, 0, 'jumpClient must close when client ssh process is killed');
 
-  // 10. Relay node returns ssh_relay_unavailable; unregistered/escaped callers get ssh_target_denied.
+  // 10. Offline relay node returns ssh_relay_offline (never falls back to direct); unregistered/escaped callers get ssh_target_denied.
   const relayed = await registered('ssh -F "$SSH_CONFIG_FILE" relay-box hello');
-  assert.equal(relayed.code, 255); assert.match(relayed.stderr, /ssh_relay_unavailable/);
+  assert.equal(relayed.code, 255); assert.match(relayed.stderr, /ssh_relay_offline/);
   const outsider = await run('/bin/sh', ['-c', 'ssh -F "$SSH_CONFIG_FILE" build-box hello'], env);
   assert.equal(outsider.code, 255); assert.match(outsider.stderr, /ssh_target_denied: build-box/);
   const escaped = await registered('setsid ssh -F "$SSH_CONFIG_FILE" build-box hello');

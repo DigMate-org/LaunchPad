@@ -1,11 +1,13 @@
 import { type Actor, repository, superAdmin } from '../app/auth.js';
 import { fail, fields, text, type Json } from '../core/security.js';
 import { NODE_AGENT_PROTOCOL_VERSION, normalizeNodeLabels } from '../../runner/node-protocol.mjs';
+import { buildRelayCommands } from '../projects/relay-binaries.js';
 import type { ClusterManager } from './manager.js';
 import { DEFAULT_DRAIN_TIMEOUT_MS, type ComputeNodeRecord } from './storage.js';
 
 function nodeView(cluster: ClusterManager, node: ComputeNodeRecord): Json {
   const connected = node.kind === 'local' ? node.status !== 'offline' : cluster.hub.isNodeConnected(node.id);
+  const wsConnected = node.kind === 'local' ? node.status !== 'offline' : cluster.hub.isNodeWsConnected(node.id);
   const boundRepoIds = cluster.clusterStore.listRepositoriesOnNode(node.id);
   const boundProjects = boundRepoIds.map(repoId => {
     const repo = cluster.store.get('SELECT id, full_name FROM repositories WHERE id=?', repoId);
@@ -28,6 +30,7 @@ function nodeView(cluster: ClusterManager, node: ComputeNodeRecord): Json {
   return {
     ...node,
     connected,
+    ws_connected: wsConnected,
     active_tasks: work.running_tasks,
     busy_assistants: work.busy_assistants,
     drained: node.status === 'draining' && node.drained_at !== null,
@@ -81,7 +84,7 @@ export async function clusterApi(
       const nodes = isSuper
         ? cluster.clusterStore
             .listNodes()
-            .filter(n => n.status !== 'revoked')
+            .filter(n => n.status !== 'revoked' && n.driver !== 'relay')
             .map(n => ({
               id: n.id,
               name: n.name,
@@ -177,11 +180,13 @@ export async function clusterApi(
         actor: user.id,
       });
       const origin = options.origin || 'https://<your-control-plane>';
+      const isRelay = created.node.driver === 'relay';
       return {
         node: nodeView(cluster, created.node),
         pairing_token: created.pairing_token,
         pairing_expires_at: created.pairing_expires_at,
-        join_command: buildJoinCommand(origin, created.node.id, created.pairing_token, options.imageTag),
+        join_command: isRelay ? null : buildJoinCommand(origin, created.node.id, created.pairing_token, options.imageTag),
+        ...(isRelay ? { relay_commands: buildRelayCommands(origin, created.pairing_token) } : {}),
       };
     }
     return fail(405, 'method_not_allowed');
@@ -234,11 +239,13 @@ export async function clusterApi(
     }
     const reissued = cluster.clusterStore.reissuePairingToken(nodeId, { ttlMs, actor: user.id });
     const origin = options.origin || 'https://<your-control-plane>';
+    const isRelay = reissued.node.driver === 'relay';
     return {
       node: nodeView(cluster, reissued.node),
       pairing_token: reissued.pairing_token,
       pairing_expires_at: reissued.pairing_expires_at,
-      join_command: buildJoinCommand(origin, reissued.node.id, reissued.pairing_token, options.imageTag),
+      join_command: isRelay ? null : buildJoinCommand(origin, reissued.node.id, reissued.pairing_token, options.imageTag),
+      ...(isRelay ? { relay_commands: buildRelayCommands(origin, reissued.pairing_token) } : {}),
     };
   }
 

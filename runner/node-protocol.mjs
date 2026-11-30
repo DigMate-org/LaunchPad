@@ -16,7 +16,7 @@ export const DEFAULT_NODE_PAIRING_TTL_MS = 60 * 60 * 1000;
 export const MAX_NODE_CONTROL_FRAME_BYTES = 16 * 1024 * 1024;
 export const NODE_RESULT_CHUNK_BYTES = 512 * 1024;
 
-export const NODE_DRIVERS = Object.freeze(['docker', 'host']);
+export const NODE_DRIVERS = Object.freeze(['docker', 'host', 'relay']);
 export const NODE_STATUSES = Object.freeze(['pending', 'online', 'draining', 'offline', 'revoked']);
 export const BINDING_STATES = Object.freeze(['bound', 'active', 'draining', 'offline', 'rebinding']);
 
