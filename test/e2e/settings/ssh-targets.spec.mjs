@@ -371,6 +371,9 @@ test('SSH reverse relay UI supports inline creation, binary download & platform 
     const cmdEl = relayPanel.getByTestId('ssh-relay-command');
     await expect(cmdEl).toContainText('curl -fsSL');
     await expect(cmdEl).toContainText('/relay/download/linux-amd64');
+    await expect(cmdEl).toContainText('sha256sum -c -');
+    await expect(cmdEl).toContainText('BOT_NODE_PAIRING_TOKEN=');
+    await expect(cmdEl).not.toContainText('--token ');
     await expect(cmdEl).toContainText('bnode_');
     const dlLink = relayPanel.getByTestId('ssh-relay-download-link');
     await expect(dlLink).toHaveAttribute('href', '/relay/download/linux-amd64');
@@ -379,6 +382,8 @@ test('SSH reverse relay UI supports inline creation, binary download & platform 
     // Switch platform to Windows x86_64 -> PowerShell irm command + .exe link.
     await relayPanel.locator('[data-relay-platform="windows-amd64"]').click();
     await expect(cmdEl).toContainText('irm ');
+    await expect(cmdEl).toContainText('Get-FileHash');
+    await expect(cmdEl).toContainText('$env:BOT_NODE_PAIRING_TOKEN=');
     await expect(cmdEl).toContainText('/relay/download/windows-amd64');
     await expect(dlLink).toHaveAttribute('href', '/relay/download/windows-amd64');
     await relayPanel.locator('[data-relay-platform="linux-amd64"]').click();

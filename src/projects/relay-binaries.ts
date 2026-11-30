@@ -104,22 +104,41 @@ function stripTrailingSlashes(value: string): string {
 }
 
 /**
- * Generates a ready-to-paste one-line download + run command for `bot-ssh-relay` on the given platform.
+ * Generates a ready-to-paste one-line download + SHA-256 verification + run command for `bot-ssh-relay`.
+ * Passes the one-time pairing token via `BOT_NODE_PAIRING_TOKEN` (never `--token` argv) to keep it out of `ps`.
  */
-export function buildRelayCommand(origin: string, platform: RelayPlatform, pairingToken: string | null): string {
+export function buildRelayCommand(
+  origin: string,
+  platform: RelayPlatform,
+  pairingToken: string | null,
+  sha256?: string | null,
+): string {
   const cleanOrigin = stripTrailingSlashes(String(origin || 'https://<your-control-plane>').trim());
   const downloadUrl = `${cleanOrigin}/relay/download/${platform}`;
+  const checksumsUrl = `${cleanOrigin}/relay/checksums.txt`;
+  const filename = PLATFORM_MAP.get(platform)?.filename ?? `bot-ssh-relay-${platform}`;
   const tok = pairingToken && pairingToken.trim() ? pairingToken.trim() : '<PAIRING_TOKEN>';
+  const pinnedSha = typeof sha256 === 'string' && /^[a-f0-9]{64}$/i.test(sha256.trim()) ? sha256.trim().toLowerCase() : null;
   if (platform === 'windows-amd64') {
-    return `irm ${shellQuotePowerShell(downloadUrl)} -OutFile bot-ssh-relay.exe; .\\bot-ssh-relay.exe --center ${shellQuotePowerShell(cleanOrigin)} --token ${shellQuotePowerShell(tok)}`;
+    const verifyExpr = pinnedSha
+      ? `if ((Get-FileHash bot-ssh-relay.exe -Algorithm SHA256).Hash -ine ${shellQuotePowerShell(pinnedSha)}) { Remove-Item bot-ssh-relay.exe -ErrorAction SilentlyContinue; throw 'SHA-256 mismatch' }`
+      : `$h=((irm ${shellQuotePowerShell(checksumsUrl)}) -split "\`n" | Where-Object { $_ -match 'bot-ssh-relay-windows-amd64\\.exe$' } | Select-Object -First 1) -replace '\\s+.*',''; if (-not $h -or (Get-FileHash bot-ssh-relay.exe -Algorithm SHA256).Hash -ine $h) { Remove-Item bot-ssh-relay.exe -ErrorAction SilentlyContinue; throw 'SHA-256 mismatch' }`;
+    return `irm ${shellQuotePowerShell(downloadUrl)} -OutFile bot-ssh-relay.exe; ${verifyExpr}; $env:BOT_NODE_PAIRING_TOKEN=${shellQuotePowerShell(tok)}; try { .\\bot-ssh-relay.exe --center ${shellQuotePowerShell(cleanOrigin)} } finally { Remove-Item Env:BOT_NODE_PAIRING_TOKEN -ErrorAction SilentlyContinue }`;
   }
-  return `curl -fsSL ${shellQuotePosix(downloadUrl)} -o bot-ssh-relay && chmod +x bot-ssh-relay && ./bot-ssh-relay --center ${shellQuotePosix(cleanOrigin)} --token ${shellQuotePosix(tok)}`;
+  const verifyCmd = pinnedSha
+    ? `printf '%s  bot-ssh-relay\\n' ${shellQuotePosix(pinnedSha)} | (command -v sha256sum >/dev/null 2>&1 && sha256sum -c - || shasum -a 256 -c -)`
+    : `SHA="$(curl -fsSL ${shellQuotePosix(checksumsUrl)} | awk -v f=${shellQuotePosix(filename)} '$2==f{print $1; exit}')" && [ -n "$SHA" ] && printf '%s  bot-ssh-relay\\n' "$SHA" | (command -v sha256sum >/dev/null 2>&1 && sha256sum -c - || shasum -a 256 -c -)`;
+  return `curl -fsSL ${shellQuotePosix(downloadUrl)} -o bot-ssh-relay && ${verifyCmd} && chmod +x bot-ssh-relay && BOT_NODE_PAIRING_TOKEN=${shellQuotePosix(tok)} ./bot-ssh-relay --center ${shellQuotePosix(cleanOrigin)}`;
 }
 
-export function buildRelayCommands(origin: string, pairingToken: string | null): Record<RelayPlatform, string> {
+export function buildRelayCommands(
+  origin: string,
+  pairingToken: string | null,
+  checksums?: Partial<Record<RelayPlatform, string | null>>,
+): Record<RelayPlatform, string> {
   const out = {} as Record<RelayPlatform, string>;
   for (const spec of RELAY_PLATFORMS) {
-    out[spec.platform] = buildRelayCommand(origin, spec.platform, pairingToken);
+    out[spec.platform] = buildRelayCommand(origin, spec.platform, pairingToken, checksums?.[spec.platform] ?? null);
   }
   return out;
 }

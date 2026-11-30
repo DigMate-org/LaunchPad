@@ -36,6 +36,12 @@ jobs:
           node-version: 22
           cache: npm
 
+      # Match relay/go.mod so Go relay unit tests and real-binary integration tests run deterministically in CI.
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: relay/go.mod
+          cache: false
+
       - run: npm ci
       # The Pi SDK of the project computer image, for the real Pi controller test; BOT_REQUIRE_PI turns a skip into a failure.
       - run: npm ci --prefix runner --omit=dev --ignore-scripts
@@ -50,6 +56,7 @@ jobs:
         env:
           BOT_TEST_SET_TIMEOUT: '900'
           BOT_REQUIRE_PI: '1'
+          BOT_REQUIRE_RELAY_BINARY: '1'
           BOT_TEST_JOBS: '4'
           BOT_TEST_SHARD: ${{ matrix.shard }}/2
           BOT_TEST_REPORT: .tmp/unit-shard-${{ matrix.shard }}.json

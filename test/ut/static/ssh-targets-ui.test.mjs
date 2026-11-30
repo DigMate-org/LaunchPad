@@ -406,8 +406,8 @@ test('ssh target editor supports reverse relay mode, inline relay creation, bina
         pairing_expires_at: '2026-11-30T02:00:00Z',
         join_command: null,
         relay_commands: {
-          'linux-amd64': "curl -fsSL 'https://bot.test/relay/download/linux-amd64' -o bot-ssh-relay && chmod +x bot-ssh-relay && ./bot-ssh-relay --center 'https://bot.test' --token 'bnode_112233445566." + 'f'.repeat(48) + "'",
-          'windows-amd64': "irm 'https://bot.test/relay/download/windows-amd64' -OutFile bot-ssh-relay.exe; .\\bot-ssh-relay.exe --center 'https://bot.test' --token 'bnode_112233445566." + 'f'.repeat(48) + "'",
+          'linux-amd64': "curl -fsSL 'https://bot.test/relay/download/linux-amd64' -o bot-ssh-relay && printf '%s  bot-ssh-relay\\n' '" + 'a'.repeat(64) + "' | (command -v sha256sum >/dev/null 2>&1 && sha256sum -c - || shasum -a 256 -c -) && chmod +x bot-ssh-relay && BOT_NODE_PAIRING_TOKEN='bnode_112233445566." + 'f'.repeat(48) + "' ./bot-ssh-relay --center 'https://bot.test'",
+          'windows-amd64': "irm 'https://bot.test/relay/download/windows-amd64' -OutFile bot-ssh-relay.exe; if ((Get-FileHash bot-ssh-relay.exe -Algorithm SHA256).Hash -ine '" + 'b'.repeat(64) + "') { Remove-Item bot-ssh-relay.exe -ErrorAction SilentlyContinue; throw 'SHA-256 mismatch' }; $env:BOT_NODE_PAIRING_TOKEN='bnode_112233445566." + 'f'.repeat(48) + "'; try { .\\bot-ssh-relay.exe --center 'https://bot.test' } finally { Remove-Item Env:BOT_NODE_PAIRING_TOKEN -ErrorAction SilentlyContinue }",
         },
       }];
     }
@@ -455,17 +455,32 @@ test('ssh target editor supports reverse relay mode, inline relay creation, bina
   relayPanel.querySelector('[data-testid=ssh-relay-create-submit]').click();
   await settle();
 
-  // Linux command & download metadata rendered by default.
+  // Linux command & download metadata rendered by default (verifies SHA-256 & passes token via env, never --token).
   const dlLink = relayPanel.querySelector('[data-testid=ssh-relay-download-link]');
   assert.equal(dlLink.href, '/relay/download/linux-amd64');
   assert.match(textOf(relayPanel), /a{64}/);
-  assert.match(relayPanel.querySelector('[data-testid=ssh-relay-command]').textContent, /^curl -fsSL 'https:\/\/bot\.test\/relay\/download\/linux-amd64'/);
+  const linuxCmd = relayPanel.querySelector('[data-testid=ssh-relay-command]').textContent;
+  assert.match(linuxCmd, /^curl -fsSL 'https:\/\/bot\.test\/relay\/download\/linux-amd64'/);
+  assert.match(linuxCmd, /sha256sum -c -/);
+  assert.match(linuxCmd, /BOT_NODE_PAIRING_TOKEN=/);
+  assert.equal(linuxCmd.includes('--token '), false);
   assert.equal(relayPanel.querySelector('[data-testid=ssh-relay-checksums-link]').href, '/relay/checksums.txt');
 
-  // Switch platform to Windows x86_64 -> PowerShell irm command + .exe download link.
+  // Client-side fallback builder (darwin-arm64 not in relay_commands) pins the catalog SHA-256 and uses env token.
+  relayPanel.querySelector('[data-relay-platform=darwin-arm64]').click();
+  const darwinCmd = relayPanel.querySelector('[data-testid=ssh-relay-command]').textContent;
+  assert.match(darwinCmd, /d{64}/);
+  assert.match(darwinCmd, /sha256sum -c -/);
+  assert.match(darwinCmd, /BOT_NODE_PAIRING_TOKEN=/);
+  assert.equal(darwinCmd.includes('--token '), false);
+
+  // Switch platform to Windows x86_64 -> PowerShell irm command + Get-FileHash + env token + .exe download link.
   relayPanel.querySelector('[data-relay-platform=windows-amd64]').click();
   assert.equal(relayPanel.querySelector('[data-testid=ssh-relay-download-link]').href, '/relay/download/windows-amd64');
-  assert.match(relayPanel.querySelector('[data-testid=ssh-relay-command]').textContent, /^irm 'https:\/\/bot\.test\/relay\/download\/windows-amd64'/);
+  const winCmd = relayPanel.querySelector('[data-testid=ssh-relay-command]').textContent;
+  assert.match(winCmd, /^irm 'https:\/\/bot\.test\/relay\/download\/windows-amd64'/);
+  assert.match(winCmd, /Get-FileHash/);
+  assert.match(winCmd, /\$env:BOT_NODE_PAIRING_TOKEN=/);
 
   // Copy command writes exact text to clipboard.
   relayPanel.querySelector('[data-testid=ssh-relay-copy-command]').click();

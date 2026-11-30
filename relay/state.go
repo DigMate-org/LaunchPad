@@ -124,6 +124,24 @@ func LoadState(path string) (*RelayState, error) {
 	return &st, nil
 }
 
+// buildWindowsUserOnlySDDL constructs a protected Windows DACL string (SDDL) granting
+// Full Access exclusively to the given user SID and Local SYSTEM, blocking inherited reads.
+func buildWindowsUserOnlySDDL(userSID string) (string, error) {
+	if len(userSID) < 5 || len(userSID) > 128 || !strings.HasPrefix(userSID, "S-1-") {
+		return "", fmt.Errorf("invalid Windows user SID: %q", userSID)
+	}
+	for i := 4; i < len(userSID); i++ {
+		ch := userSID[i]
+		if (ch < '0' || ch > '9') && ch != '-' {
+			return "", fmt.Errorf("invalid Windows user SID: %q", userSID)
+		}
+	}
+	if strings.HasSuffix(userSID, "-") || strings.Contains(userSID, "--") {
+		return "", fmt.Errorf("invalid Windows user SID: %q", userSID)
+	}
+	return fmt.Sprintf("D:P(A;;FA;;;%s)(A;;FA;;;SY)", userSID), nil
+}
+
 func SaveState(path string, st *RelayState) error {
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
@@ -163,6 +181,9 @@ func SaveState(path string, st *RelayState) error {
 	if err := tmp.Close(); err != nil {
 		return err
 	}
+	if err := restrictStateFile(tmpPath); err != nil {
+		return fmt.Errorf("protect state file: %w", err)
+	}
 	if err := os.Rename(tmpPath, path); err != nil {
 		if runtime.GOOS == "windows" {
 			_ = os.Remove(path)
@@ -174,8 +195,8 @@ func SaveState(path string, st *RelayState) error {
 		}
 	}
 	cleanup = false
-	if runtime.GOOS != "windows" {
-		_ = os.Chmod(path, 0o600)
+	if err := restrictStateFile(path); err != nil {
+		return fmt.Errorf("protect state file: %w", err)
 	}
 	return nil
 }

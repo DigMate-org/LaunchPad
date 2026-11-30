@@ -187,6 +187,19 @@ func TestStatePersistenceAndAssertionSignature(t *testing.T) {
 	if !ed25519.Verify(pub, []byte(payload), sigBytes) {
 		t.Fatal("Ed25519 verification failed for bot.node-auth/1 assertion")
 	}
+
+	sddl, err := buildWindowsUserOnlySDDL("S-1-5-21-3623811015-3361044348-30300820-1013")
+	if err != nil {
+		t.Fatalf("buildWindowsUserOnlySDDL valid SID failed: %v", err)
+	}
+	if sddl != "D:P(A;;FA;;;S-1-5-21-3623811015-3361044348-30300820-1013)(A;;FA;;;SY)" {
+		t.Fatalf("unexpected Windows SDDL: %q", sddl)
+	}
+	for _, badSID := range []string{"", "S-1-", "S-2-5-18", "S-1-5-21-1000)", "S-1-5-21--1", "S-1-5-21-1-"} {
+		if _, err := buildWindowsUserOnlySDDL(badSID); err == nil {
+			t.Errorf("expected error for invalid SID %q", badSID)
+		}
+	}
 }
 
 // Minimal RFC 6455 test server frame helpers for Go-only end-to-end client tests.

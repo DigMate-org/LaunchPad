@@ -122,8 +122,8 @@ BOT_NODE_LABELS=region=cn-east,arch=amd64 \
 
 目标主机位于私网、NAT 后或为非 Linux / 无 Docker 设备（如 macOS、Windows、ARM 开发板）时，可使用随 `bot-control-plane` 镜像多阶段编译内置的零依赖纯 Go 单二进制 `bot-ssh-relay` 建立反向 SSH 中转通道：
 
-- **免登录静态分发**：控制面直接提供 5 个平台的静态二进制下载（`GET /relay/download/<platform>`，白名单覆盖 `linux-amd64`、`linux-arm64`、`darwin-amd64`、`darwin-arm64`、`windows-amd64`）与 `GET /relay/checksums.txt`；下载不含任何凭据，认证完全由一次性配对令牌（`bnode_...`）与本机持久化 Ed25519 私钥（默认 `~/.bot-ssh-relay/state.json`，`0600` 权限，不保存明文配对令牌）完成。
-- **一键启动与代理穿透**：在「全局设置 → SSH 远程主机」选择「反向中转」或在「计算节点」重签令牌时，控制台自动生成对应平台的直接下载链接与 `curl` / PowerShell `irm` 一键运行命令。客户端主动向控制面发起出站 WebSocket（`/cluster/nodes/ws`，`webhook` 入口网关按严格路径白名单透传 `Upgrade: websocket`），自动遵循标准 `HTTP_PROXY` / `HTTPS_PROXY` / `NO_PROXY` 环境变量。
+- **免登录静态分发**：控制面直接提供 5 个平台的静态二进制下载（`GET /relay/download/<platform>`，白名单覆盖 `linux-amd64`、`linux-arm64`、`darwin-amd64`、`darwin-arm64`、`windows-amd64`）与 `GET /relay/checksums.txt`；下载不含任何凭据，认证完全由一次性配对令牌（`bnode_...`）与本机持久化 Ed25519 私钥（默认 `~/.bot-ssh-relay/state.json`，不保存明文配对令牌；Linux/macOS 以 `0600` 权限落盘，Windows 自动配置仅当前用户与 `SYSTEM` 可访问的受保护文件 DACL，不依赖 POSIX 权限位或 DPAPI）完成。
+- **一键启动、完整性校验与代理穿透**：在「全局设置 → SSH 远程主机」选择「反向中转」或在「计算节点」重签令牌时，控制台自动生成对应平台的直接下载链接与 `curl` / PowerShell `irm` 一键运行命令；命令自动核对 SHA-256 摘要（优先校验控制面签发的固定哈希，未内置时从 `/relay/checksums.txt` 拉取校验）并通过 `BOT_NODE_PAIRING_TOKEN` 环境变量传入一次性令牌（避免令牌出现在 `ps` 进程命令行参数 `argv` 中，客户端读取后立即清出进程环境，并在首次配对后立即失效）。客户端主动向控制面发起出站 WebSocket（`/cluster/nodes/ws`，`webhook` 入口网关按严格路径白名单透传 `Upgrade: websocket`），自动遵循标准 `HTTP_PROXY` / `HTTPS_PROXY` / `NO_PROXY` 环境变量。
 - **最小权限边界**：中转节点以 `driver = 'relay'` 注册，不参与项目电脑或助手电脑调度，且服务端与客户端双向拒绝所有容器 RPC、文件同步、模型代理与操作派发请求；客户端默认白名单仅允许拨号本机回环 SSH（`127.0.0.1:22`、`[::1]:22`、`localhost:22`），如需转发到同局域网其他设备，显式附加 `--allow-target <host:port>` 或 `--allow-cidr <cidr>:<port>`（可用 `--no-default-loopback` 关闭默认回环规则）。节点被撤销后立即断开并退出（退出码 `3`），不无限重试。
 
 ### 标签发版与自动化部署（`release.yml`）

@@ -71,17 +71,27 @@ function sshRelayQuotePowerShell(val) {
   return "'" + String(val).replace(/'/g, "''") + "'";
 }
 
-function sshRelayBuildCommand(origin, platform, pairingToken, relayCommands = null) {
+function sshRelayBuildCommand(origin, platform, pairingToken, relayCommands = null, sha256 = null) {
   if (relayCommands && typeof relayCommands[platform] === 'string' && relayCommands[platform]) {
     return relayCommands[platform];
   }
   const cleanOrigin = sshRelayStripTrailingSlashes(String(origin || sshRelayCurrentOrigin()).trim());
   const downloadUrl = `${cleanOrigin}/relay/download/${platform}`;
+  const checksumsUrl = `${cleanOrigin}/relay/checksums.txt`;
+  const spec = SSH_RELAY_PLATFORMS.find(p => p.platform === platform);
+  const filename = spec?.filename || `bot-ssh-relay-${platform}`;
   const tok = pairingToken && String(pairingToken).trim() ? String(pairingToken).trim() : '<配对令牌>';
+  const pinnedSha = typeof sha256 === 'string' && /^[a-f0-9]{64}$/i.test(sha256.trim()) ? sha256.trim().toLowerCase() : null;
   if (platform === 'windows-amd64') {
-    return `irm ${sshRelayQuotePowerShell(downloadUrl)} -OutFile bot-ssh-relay.exe; .\\bot-ssh-relay.exe --center ${sshRelayQuotePowerShell(cleanOrigin)} --token ${sshRelayQuotePowerShell(tok)}`;
+    const verifyExpr = pinnedSha
+      ? `if ((Get-FileHash bot-ssh-relay.exe -Algorithm SHA256).Hash -ine ${sshRelayQuotePowerShell(pinnedSha)}) { Remove-Item bot-ssh-relay.exe -ErrorAction SilentlyContinue; throw 'SHA-256 mismatch' }`
+      : `$h=((irm ${sshRelayQuotePowerShell(checksumsUrl)}) -split "\`n" | Where-Object { $_ -match 'bot-ssh-relay-windows-amd64\\.exe$' } | Select-Object -First 1) -replace '\\s+.*',''; if (-not $h -or (Get-FileHash bot-ssh-relay.exe -Algorithm SHA256).Hash -ine $h) { Remove-Item bot-ssh-relay.exe -ErrorAction SilentlyContinue; throw 'SHA-256 mismatch' }`;
+    return `irm ${sshRelayQuotePowerShell(downloadUrl)} -OutFile bot-ssh-relay.exe; ${verifyExpr}; $env:BOT_NODE_PAIRING_TOKEN=${sshRelayQuotePowerShell(tok)}; try { .\\bot-ssh-relay.exe --center ${sshRelayQuotePowerShell(cleanOrigin)} } finally { Remove-Item Env:BOT_NODE_PAIRING_TOKEN -ErrorAction SilentlyContinue }`;
   }
-  return `curl -fsSL ${sshRelayQuotePosix(downloadUrl)} -o bot-ssh-relay && chmod +x bot-ssh-relay && ./bot-ssh-relay --center ${sshRelayQuotePosix(cleanOrigin)} --token ${sshRelayQuotePosix(tok)}`;
+  const verifyCmd = pinnedSha
+    ? `printf '%s  bot-ssh-relay\\n' ${sshRelayQuotePosix(pinnedSha)} | (command -v sha256sum >/dev/null 2>&1 && sha256sum -c - || shasum -a 256 -c -)`
+    : `SHA="$(curl -fsSL ${sshRelayQuotePosix(checksumsUrl)} | awk -v f=${sshRelayQuotePosix(filename)} '$2==f{print $1; exit}')" && [ -n "$SHA" ] && printf '%s  bot-ssh-relay\\n' "$SHA" | (command -v sha256sum >/dev/null 2>&1 && sha256sum -c - || shasum -a 256 -c -)` ;
+  return `curl -fsSL ${sshRelayQuotePosix(downloadUrl)} -o bot-ssh-relay && ${verifyCmd} && chmod +x bot-ssh-relay && BOT_NODE_PAIRING_TOKEN=${sshRelayQuotePosix(tok)} ./bot-ssh-relay --center ${sshRelayQuotePosix(cleanOrigin)}`;
 }
 
 function sshRelayStatusBadgeInfo(status, connected) {
@@ -209,12 +219,12 @@ function sshRelayDownloadSection(initialOptions = {}) {
 
     const isWin = selectedSpec.platform === 'windows-amd64';
     cmdLabel.textContent = isWin
-      ? '在 Windows PowerShell 拷贝并运行（自动下载并连回控制面）：'
-      : '在目标主机终端拷贝并运行（自动下载、赋权并连回控制面）：';
-    cmdPre.textContent = sshRelayBuildCommand(state.origin, selectedSpec.platform, state.pairingToken, state.relayCommands);
+      ? '在 Windows PowerShell 拷贝并运行（自动下载、校验 SHA-256 并通过环境变量连回控制面）：'
+      : '在目标主机终端拷贝并运行（自动下载、校验 SHA-256、赋权并通过环境变量连回控制面）：';
+    cmdPre.textContent = sshRelayBuildCommand(state.origin, selectedSpec.platform, state.pairingToken, state.relayCommands, info?.sha256 || null);
 
     if (state.pairingToken) {
-      tokenHint.textContent = '上方命令已填入本次签发的一次性配对令牌（仅展示一次），首次连回控制面后会自动持久化 Ed25519 密钥。';
+      tokenHint.textContent = '上方命令通过环境变量 BOT_NODE_PAIRING_TOKEN 传入一次性配对令牌（不进入进程命令行参数），首次连回控制面后立即失效并持久化 Ed25519 密钥。';
     } else if (state.hasNode) {
       tokenHint.textContent = '如果目标主机已完成首次配对，直接运行 ./bot-ssh-relay（Windows 运行 .\\bot-ssh-relay.exe）即可重连；若需重新配对，请点击上方「重签配对令牌」生成含新令牌的一键命令。';
     } else {

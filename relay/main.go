@@ -51,7 +51,7 @@ func main() {
 
 	fs := flag.NewFlagSet("bot-ssh-relay", flag.ExitOnError)
 	fs.StringVar(&centerURL, "center", strings.TrimSpace(os.Getenv("BOT_CENTER_URL")), "Control plane origin URL (e.g. https://bot.example.com)")
-	fs.StringVar(&pairingToken, "token", strings.TrimSpace(os.Getenv("BOT_NODE_PAIRING_TOKEN")), "One-time node pairing token (bnode_...) for initial pairing")
+	fs.StringVar(&pairingToken, "token", strings.TrimSpace(os.Getenv("BOT_NODE_PAIRING_TOKEN")), "One-time node pairing token (prefer BOT_NODE_PAIRING_TOKEN env var to keep it out of process argv)")
 	fs.StringVar(&statePath, "state", strings.TrimSpace(os.Getenv("BOT_RELAY_STATE_FILE")), "Path to persistent Ed25519 state file (default ~/.bot-ssh-relay/state.json)")
 	fs.Var(&allowTargets, "allow-target", "Additional allowed TCP target <host:port> (repeatable; default allows loopback SSH 127.0.0.1:22, [::1]:22, localhost:22)")
 	fs.Var(&allowCIDRs, "allow-cidr", "Additional allowed CIDR target <cidr>:<port> (repeatable, e.g. 192.168.1.0/24:22)")
@@ -60,11 +60,13 @@ func main() {
 	fs.BoolVar(&showVersion, "version", false, "Print version and exit")
 	fs.Usage = func() {
 		fmt.Fprintf(os.Stderr, "bot-ssh-relay %s — lightweight reverse SSH TCP relay client for launchpad\n\n", version)
-		fmt.Fprintf(os.Stderr, "Usage:\n  bot-ssh-relay --center <origin> --token <bnode_...> [options]\n  bot-ssh-relay [options]   (after initial pairing)\n\nOptions:\n")
+		fmt.Fprintf(os.Stderr, "Usage:\n  BOT_NODE_PAIRING_TOKEN=<bnode_...> bot-ssh-relay --center <origin> [options]\n  bot-ssh-relay [options]   (after initial pairing)\n\nOptions:\n")
 		fs.PrintDefaults()
 	}
 
 	_ = fs.Parse(os.Args[1:])
+	// Clear one-time pairing token from process environment once captured.
+	_ = os.Unsetenv("BOT_NODE_PAIRING_TOKEN")
 
 	if showVersion {
 		fmt.Printf("bot-ssh-relay %s\n", version)

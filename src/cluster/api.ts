@@ -1,7 +1,7 @@
 import { type Actor, repository, superAdmin } from '../app/auth.js';
 import { fail, fields, text, type Json } from '../core/security.js';
 import { NODE_AGENT_PROTOCOL_VERSION, normalizeNodeLabels } from '../../runner/node-protocol.mjs';
-import { buildRelayCommands } from '../projects/relay-binaries.js';
+import { buildRelayCommands, type RelayBinariesService, type RelayPlatform } from '../projects/relay-binaries.js';
 import type { ClusterManager } from './manager.js';
 import { DEFAULT_DRAIN_TIMEOUT_MS, type ComputeNodeRecord } from './storage.js';
 
@@ -62,13 +62,27 @@ function buildJoinCommand(origin: string, nodeId: string, pairingToken: string |
  * - `GET /api/repositories/:id/node`
  * - `PUT /api/repositories/:id/node`
  */
+async function relayChecksumsMap(service?: RelayBinariesService): Promise<Partial<Record<RelayPlatform, string | null>> | undefined> {
+  if (!service) return undefined;
+  try {
+    const cat = await service.list();
+    const out: Partial<Record<RelayPlatform, string | null>> = {};
+    for (const item of cat.binaries) {
+      if (item.available && item.sha256) out[item.platform] = item.sha256;
+    }
+    return out;
+  } catch {
+    return undefined;
+  }
+}
+
 export async function clusterApi(
   cluster: ClusterManager,
   user: Actor,
   method: string,
   url: URL,
   input: Json,
-  options: { origin?: string; imageTag?: string; onRebound?: () => void } = {},
+  options: { origin?: string; imageTag?: string; onRebound?: () => void; relayBinaries?: RelayBinariesService } = {},
 ): Promise<Json | undefined> {
   const path = url.pathname;
 
@@ -181,12 +195,13 @@ export async function clusterApi(
       });
       const origin = options.origin || 'https://<your-control-plane>';
       const isRelay = created.node.driver === 'relay';
+      const relayChecksums = isRelay ? await relayChecksumsMap(options.relayBinaries) : undefined;
       return {
         node: nodeView(cluster, created.node),
         pairing_token: created.pairing_token,
         pairing_expires_at: created.pairing_expires_at,
         join_command: isRelay ? null : buildJoinCommand(origin, created.node.id, created.pairing_token, options.imageTag),
-        ...(isRelay ? { relay_commands: buildRelayCommands(origin, created.pairing_token) } : {}),
+        ...(isRelay ? { relay_commands: buildRelayCommands(origin, created.pairing_token, relayChecksums) } : {}),
       };
     }
     return fail(405, 'method_not_allowed');
@@ -240,12 +255,13 @@ export async function clusterApi(
     const reissued = cluster.clusterStore.reissuePairingToken(nodeId, { ttlMs, actor: user.id });
     const origin = options.origin || 'https://<your-control-plane>';
     const isRelay = reissued.node.driver === 'relay';
+    const relayChecksums = isRelay ? await relayChecksumsMap(options.relayBinaries) : undefined;
     return {
       node: nodeView(cluster, reissued.node),
       pairing_token: reissued.pairing_token,
       pairing_expires_at: reissued.pairing_expires_at,
       join_command: isRelay ? null : buildJoinCommand(origin, reissued.node.id, reissued.pairing_token, options.imageTag),
-      ...(isRelay ? { relay_commands: buildRelayCommands(origin, reissued.pairing_token) } : {}),
+      ...(isRelay ? { relay_commands: buildRelayCommands(origin, reissued.pairing_token, relayChecksums) } : {}),
     };
   }
 

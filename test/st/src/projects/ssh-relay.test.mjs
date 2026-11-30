@@ -387,9 +387,13 @@ test('relay driver API isolation, SSH probe/save/test/runtime tunnel via webhook
     const cmd = createdNode.value.relay_commands[spec.platform];
     assert.ok(typeof cmd === 'string' && cmd.includes(`/relay/download/${spec.platform}`), `missing relay command for ${spec.platform}`);
     assert.ok(cmd.includes(createdNode.value.pairing_token));
+    assert.ok(cmd.includes('BOT_NODE_PAIRING_TOKEN='), `pairing token must be passed via BOT_NODE_PAIRING_TOKEN env for ${spec.platform}`);
+    assert.equal(cmd.includes('--token '), false, `pairing token must not be passed in --token argv for ${spec.platform}`);
   }
   assert.match(createdNode.value.relay_commands['linux-amd64'], /^curl -fsSL /);
+  assert.match(createdNode.value.relay_commands['linux-amd64'], /sha256sum -c -/);
   assert.match(createdNode.value.relay_commands['windows-amd64'], /^irm /);
+  assert.match(createdNode.value.relay_commands['windows-amd64'], /Get-FileHash/);
 
   // Relay node is excluded from GET /api/repositories/:id/node and refused on PUT.
   const repoNodeList = await admin('/api/repositories/101/node');
@@ -609,9 +613,21 @@ function getGoTestEnv() {
   return { ...process.env, CGO_ENABLED: '0', GOCACHE: sharedGoCacheDir };
 }
 
+const requireRelayBinary = process.env.BOT_REQUIRE_RELAY_BINARY === '1' || process.env.BOT_REQUIRE_RELAY_BINARY === 'true';
+
+test('checks.yml explicitly installs Go from relay/go.mod and sets BOT_REQUIRE_RELAY_BINARY=1', () => {
+  const workflow = readFileSync(resolve(repoRoot, '.github/workflows/checks.yml'), 'utf8');
+  assert.match(workflow, /uses:\s*actions\/setup-go@v\d+/);
+  assert.match(workflow, /go-version-file:\s*relay\/go\.mod/);
+  assert.match(workflow, /BOT_REQUIRE_RELAY_BINARY:\s*'1'/);
+});
+
 test('Go relay unit test suite passes when go toolchain is available', { timeout: 120_000 }, t => {
   const goBin = findGoBinary();
   if (!goBin) {
+    if (requireRelayBinary) {
+      assert.fail('BOT_REQUIRE_RELAY_BINARY=1 requires a go toolchain on PATH');
+    }
     t.skip('go compiler is unavailable on this host');
     return;
   }
@@ -629,6 +645,9 @@ test('real compiled Go bot-ssh-relay binary pairs, persists 0600 state, enforces
   if (!relayBin) {
     const goBin = findGoBinary();
     if (!goBin) {
+      if (requireRelayBinary) {
+        assert.fail('BOT_REQUIRE_RELAY_BINARY=1 requires either BOT_RELAY_TEST_BIN or a go toolchain on PATH');
+      }
       t.skip('go compiler and BOT_RELAY_TEST_BIN are unavailable on this host');
       return;
     }
