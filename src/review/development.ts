@@ -88,8 +88,10 @@ export function queueDevelopment(context:DevelopmentContext,github:GitHub,task:R
 }
 
 /**
- * The assignees whose assignment is a claim (#1446): all but those the claim facts show this bot assigned. An assignee the
- * facts do not cover, or all of them without facts, counts as assigned by a person.
+ * The assignees whose assignment keeps the development default off (#1446): all but those the claim facts show this bot
+ * assigned. It looks only at who made the assignment, not at whether a person asked the bot for it; that counts as the
+ * person's claim, and the Manager judges it from the comments. An assignee the facts do not cover, or all of them without
+ * facts, counts as assigned by a person.
  */
 function claimingAssignees(assignees:string[],claims?:ClaimFacts){
   const byBot=new Set((claims?.assignees??[]).filter(a=>a.by_bot).map(a=>a.login.toLowerCase()));

@@ -55,6 +55,16 @@ test('claim facts say who made each assignment: one the bot made is no claim, a 
   assert.equal(facts.unavailable, undefined);
 });
 
+test('the claim query selects no field that needs read:org, or GitHub rejects the whole query (#1446)', async () => {
+  // Organization.login needs the read:org scope: a repository-scoped bot_account token or an App installation without
+  // members permission would then lose every claim fact, the linked pull requests included.
+  let sent = '';
+  const github = client({ graphql: query => { sent = query; return {}; } });
+  await issueClaims(github, store, { number: 5, assignees: [{ login: 'alice' }] });
+  assert.doesNotMatch(sent, /on Organization\b/);
+  assert.match(sent, /assigned:timelineItems\(last:100,itemTypes:\[ASSIGNED_EVENT\]\)/);
+});
+
 test('the Manager\'s claim facts add the latest comments as written, without the bot\'s own', async () => {
   const comment = (id, login, body) => ({ id, user: { login }, author_association: 'NONE', created_at: `2026-11-18T00:00:${String(id).padStart(2, '0')}Z`, body, html_url: 'https://github.example/c/' + id });
   const comments = [comment(1, 'fixture-app[bot]', 'Review summary'), comment(2, 'bob', 'Old remark'),

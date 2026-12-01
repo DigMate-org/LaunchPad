@@ -26,11 +26,12 @@ const clip = (value: unknown, limit: number) => { const text = String(value ?? '
 const pullRequest = 'number title url state isDraft author{login} repository{nameWithOwner}';
 // GitHub's own links between the Issue and pull requests: the ones that close it when merged (closing keywords or the
 // Development sidebar) and every cross-reference from a pull request, in this repository or another one. The same request
-// reads the latest assignments, oldest first, to tell who assigned each current assignee.
+// reads the latest assignments, oldest first, to tell who assigned each current assignee. The assignee selection leaves out
+// Organization: its login needs the read:org scope, and without it GitHub rejects the whole query.
 const linked = `query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){issue(number:$number){
   closedByPullRequestsReferences(first:20,includeClosedPrs:false){nodes{${pullRequest}}}
   timelineItems(last:50,itemTypes:[CROSS_REFERENCED_EVENT]){nodes{...on CrossReferencedEvent{willCloseTarget source{...on PullRequest{${pullRequest}}}}}}
-  assigned:timelineItems(last:100,itemTypes:[ASSIGNED_EVENT]){nodes{...on AssignedEvent{actor{login} assignee{...on User{login} ...on Bot{login} ...on Mannequin{login} ...on Organization{login}}}}}}}}`;
+  assigned:timelineItems(last:100,itemTypes:[ASSIGNED_EVENT]){nodes{...on AssignedEvent{actor{login} assignee{...on User{login} ...on Bot{login} ...on Mannequin{login}}}}}}}}`;
 const latestComments = 10;
 // A GraphQL login has no [bot] suffix; the REST one of an App has.
 const login = (value: unknown) => String(value ?? '').replace(/\[bot\]$/, '').toLowerCase();
