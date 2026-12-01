@@ -178,6 +178,9 @@ export class Workspace {
         request:{...request,workspace_id:this.task.workspace_id},...(ssh?{ssh}:{}),...(secrets?{secrets}:{})},90000);
     } catch (error) {
       if (error instanceof HttpError && error.code === 'disk_full') stop('disk_full','waiting_environment',`manager 的数据盘空间不足，调用未完成：${request.type}`);
+      // No answer came back (ManagerClient's timeout, a dropped connection, a body it could not read): named apart from a
+      // runner's refusal, so a caller that only reads can ask again (#1460).
+      if (error instanceof HttpError && error.code === 'manager_unavailable') return {error:'manager_unavailable'};
       response=null;
     }
     // Nothing records this answer, so the same call can simply be made again once there is space.

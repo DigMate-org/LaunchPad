@@ -21,6 +21,17 @@ export const piRuntime = { agent: 'pi', package: '@earendil-works/pi-coding-agen
  * manager/project-runner-calls.mjs allow the same 3 s; their tests pin the three together.
  */
 const pollWait = 3000;
+/**
+ * How the loop rides out a read the manager did not answer (#1460): a progress poll or the runtime query that
+ * Workspace.deliver reports as manager_unavailable. ManagerClient gives up on a call after 90 s; a control-plane main thread
+ * blocked longer than that by synchronous work fails a call whose answer was already on its way all the same (production,
+ * 2026-12-01: one 95 s stall, and 134 s of stalls within 140 s, each time with the session still running). The read is
+ * asked again after each delay in turn, the last repeating: soon at first, since a stall is usually over by the time its
+ * call fails, then less often, so a manager that is really down is not flooded. No retry starts once windowMs has passed
+ * since the first unanswered read: 3 minutes is twice the client timeout and outlasts the stalls seen, while a manager or
+ * computer that is really gone still ends the session within minutes, as before.
+ */
+export const managerReadRetry = { windowMs: 180_000, delaysMs: [1_000, 2_000, 5_000, 10_000, 15_000] } as const;
 
 /**
  * A review's conversation with its Pi session. The session itself lives in Pi's session files (#1040); the control plane
@@ -104,6 +115,8 @@ export interface PiSession<T> {
   ssh?: { role: string; trusted: boolean; live?: () => boolean } | { assistant: AssistantSshProvider };
   /** The project secrets context (#1464): project role context, or management assistant controlled secrets provider. */
   secrets?: { role: string; trusted: boolean; live?: () => boolean } | { assistant: AssistantSecretProvider };
+  /** Replaces managerReadRetry; tests shorten it. */
+  managerReadRetry?: { windowMs: number; delaysMs: readonly number[] };
 }
 
 function toolNameOf(tool: any): string {
@@ -148,6 +161,37 @@ export function piAdapter<T>(session: PiSession<T>) {
     ? workspace.deliver(request)
     : workspace.call(fallbackKey, request);
   const pause = (ms: number) => abortable(new Promise(resolve => setTimeout(resolve, ms)));
+  // A read-only call the manager did not answer (#1460): nothing came back from the runner, so asking again repeats nothing.
+  const unanswered = (answer: any) => answer?.error === 'manager_unavailable';
+  const retry = session.managerReadRetry ?? managerReadRetry;
+  // Consecutive unanswered reads of one operation. next() logs a retry and gives its delay, or null once the window is over;
+  // answered() starts the count again.
+  const rereads = (operation: string) => {
+    let since: number | null = null, failures = 0;
+    const seconds = () => Math.round((Date.now() - (since ?? Date.now())) / 1000);
+    return {
+      get failures() { return failures; },
+      seconds,
+      answered() { since = null; failures = 0; },
+      next(extra: Record<string, unknown> = {}): number | null {
+        since ??= Date.now(); failures++;
+        if (Date.now() - since >= retry.windowMs) return null;
+        const delay = retry.delaysMs[Math.min(failures, retry.delaysMs.length) - 1] ?? 0;
+        workspace.log({ type: 'manager_retry', operation, error: 'manager_unavailable', attempt: failures, delay_ms: delay, ...extra,
+          detail: `manager 没有回答 ${operation}（超时、连接中断或回答无法解析），${delay / 1000} 秒后第 ${failures} 次重试。` });
+        return delay;
+      },
+    };
+  };
+  const readRuntime = async () => {
+    const reads = rereads('workspace_agent_runtime');
+    for (;;) {
+      const runtime = await deliver(key + ':runtime', { type: 'workspace_agent_runtime' });
+      const delay = unanswered(runtime) ? reads.next() : null;
+      if (delay === null) return runtime;
+      await pause(delay);
+    }
+  };
   return async ({ model, outputTokens }: AgentServices): Promise<T> => {
     redactor.add(model.key);
     config.model = model.capabilities
@@ -163,7 +207,7 @@ export function piAdapter<T>(session: PiSession<T>) {
     // Revising an unpublished result continues this execution; later tasks choose a fresh model.
     if (conversation) conversation.model = model;
     const checkRuntime = (runtime: any) => {
-      if (runtime.error === 'runner_operation_failed') stop('execution_interrupted', 'waiting_environment', '查询 Pi 运行时信息时中断。');
+      if (runtime.error === 'runner_operation_failed' || unanswered(runtime)) stop('execution_interrupted', 'waiting_environment', '查询 Pi 运行时信息时中断。');
       if (runtime.error || runtime.agent !== 'pi') stop('pi_runtime_unavailable', 'waiting_environment', '项目电脑的 runner 不支持 Pi 运行时查询，请升级项目电脑镜像。');
       session.runtime!.report(runtime);
       if (runtime.version !== session.runtime!.version) stop('harness_version_mismatch', 'waiting_configuration', `项目电脑的 Pi 版本是 ${runtime.version}，角色配置固定的是 ${session.runtime!.version}；不会换用其他版本。`);
@@ -404,7 +448,7 @@ export function piAdapter<T>(session: PiSession<T>) {
       // Deliver the ephemeral gateway connection (short-lived run_token + UDS/loopback address) out-of-band before
       // starting or resuming the Pi process so workspace_agent_config stays deterministic across retries/restarts
       // and run_token never enters persisted tool_operations.
-      if (!fresh && session.runtime) checkRuntime(await deliver(key + ':runtime', { type: 'workspace_agent_runtime' }));
+      if (!fresh && session.runtime) checkRuntime(await readRuntime());
       const gwUpdate = {
         run_token: runToken,
         ...(modelGateway.gatewayUrl ? { model_gateway_url: modelGateway.gatewayUrl } : {}),
@@ -440,7 +484,7 @@ export function piAdapter<T>(session: PiSession<T>) {
           if (final && saved.runtime && typeof saved.runtime === 'object') launched = saved;
         }
       }
-      if (session.runtime && fresh) checkRuntime(launched ? launched.runtime : await deliver(key + ':runtime', { type: 'workspace_agent_runtime' }));
+      if (session.runtime && fresh) checkRuntime(launched ? launched.runtime : await readRuntime());
       // A stored started receipt is not evidence that its PID still exists. Ask the runner again on every entry;
       // it checks the saved process before returning started, including after a control-plane restart. A start that rode
       // with the configuration can be such a receipt too: the first poll checks the saved process the same way.
@@ -481,6 +525,7 @@ export function piAdapter<T>(session: PiSession<T>) {
         inFlight.set(idKey, run);
       };
 
+      const polls = rereads('workspace_agent_poll');
       for (;;) {
         if (backgroundError !== null) throw backgroundError;
         await guard();
@@ -488,9 +533,17 @@ export function piAdapter<T>(session: PiSession<T>) {
         // Read-only liveness/event polls are safe to repeat; deliver() avoids flooding task_tools and task_history (#1266).
         // The runner holds the poll up to pollWait until something new appears (#1277).
         const state = await polled(deliver(`${key}:poll:${randomId()}`, { type: 'workspace_agent_poll', offset, wait_ms: pollWait, ...seenIds() }));
-        last = state;
         await guard();
         if (backgroundError !== null) throw backgroundError;
+        // An unanswered poll says nothing about the session: offset and the handled ids stay as they were, and the same
+        // poll is asked again within managerReadRetry (#1460). Every answer of the runner, an error included, counts below.
+        if (unanswered(state)) {
+          const delay = polls.next({ offset });
+          if (delay === null) return stop('execution_interrupted', 'waiting_environment', `轮询任务执行进程时中断：manager 连续 ${polls.failures} 次没有回答（${polls.seconds()} 秒），offset=${offset}。`);
+          await waitNextPoll(delay); continue;
+        }
+        polls.answered();
+        last = state;
         await emitPollEvents(state);
         // A finished agent can leave more than one page of events; retain the tail before exiting.
         if (state.has_more && ['completed', 'review_ready', 'failed', 'interrupted'].includes(state.state)) continue;

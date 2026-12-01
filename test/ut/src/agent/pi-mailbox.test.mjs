@@ -1,4 +1,4 @@
-import test from 'node:test';
+import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -6,22 +6,27 @@ import { join } from 'node:path';
 import { Store } from '../../../../dist/storage/database.js';
 import { Redactor } from '../../../../dist/agent/common.js';
 import { piAdapter } from '../../../../dist/agent/pi.js';
+import { Workspace } from '../../../../dist/agent/workspace.js';
+import { HttpError } from '../../../../dist/core/security.js';
+import { serviceRoleStorage } from '../../../../dist/service-roles/roles.js';
 import { agentPollWaitLimit } from '../../../../runner/agent.mjs';
 
 // The control plane's side of a Pi session's mailbox (src/agent/pi.ts): how it starts the session and how often it polls,
 // against a runner that holds polls (#1277) and against one that answers at once (an older image, a test double).
 const T = 'a'.repeat(48), M = 'b'.repeat(48);
-function store(t) {
-  const directory = mkdtempSync(join(tmpdir(), 'pi-mailbox-')); t.after(() => rmSync(directory, { recursive: true, force: true }));
-  const value = new Store(join(directory, 'control.sqlite'), Buffer.alloc(32, 7)); t.after(() => value.close());
+function open() {
+  const directory = mkdtempSync(join(tmpdir(), 'pi-mailbox-'));
+  const value = new Store(join(directory, 'control.sqlite'), Buffer.alloc(32, 7));
   value.run("INSERT INTO accounts VALUES('a','Fixture','bot_account',NULL,'{}','2026-01-01')");
   value.run("INSERT INTO repositories VALUES('101','fixture/project','10','a')");
   value.run("INSERT INTO tasks(id,repository_id,kind,status,summary,input) VALUES('t','101','task.request','running','Fixture','{}')");
-  return value;
+  return { value, close: () => { value.close(); rmSync(directory, { recursive: true, force: true }); } };
 }
-// A runner mailbox; polls(request, n) answers the n-th poll (from 1).
-function computer({ legacy = false, version = '1.4.0', polls }) {
-  const calls = [];
+function store(t) { const opened = open(); t.after(opened.close); return opened.value; }
+// A runner mailbox; polls(request, n) answers the n-th poll (from 1), runtimes(n) the n-th runtime query. answer() is
+// what the runner says, before any transport; logs holds what the session logged.
+function computer({ legacy = false, version = '1.4.0', polls, runtimes = () => ({ agent: 'pi', version }) }) {
+  const calls = [], logs = [];
   const answer = async request => {
     const call = { type: request.type, request, at: Date.now() }; calls.push(call);
     if (request.type === 'workspace_agent_config') {
@@ -29,12 +34,12 @@ function computer({ legacy = false, version = '1.4.0', polls }) {
       const runtime = { agent: 'pi', package: '@earendil-works/pi-coding-agent', version };
       return request.runtime_version !== undefined && request.runtime_version !== version ? { written: false, started: false, runtime } : { written: true, started: true, runtime };
     }
-    if (request.type === 'workspace_agent_runtime') return { agent: 'pi', version };
+    if (request.type === 'workspace_agent_runtime') return runtimes(calls.filter(c => c.type === 'workspace_agent_runtime').length);
     if (request.type === 'workspace_agent_start') return { started: true };
     if (request.type === 'workspace_agent_poll') { const value = await polls(request, calls.filter(c => c.type === 'workspace_agent_poll').length); call.returned = Date.now(); return value; }
     return { written: true };
   };
-  return { calls, workspace: { call: (_key, request) => answer(request), deliver: answer, log: () => {} } };
+  return { calls, logs, answer, workspace: { call: (_key, request) => answer(request), deliver: answer, log: value => logs.push(value) } };
 }
 function run(t, mailbox, { store: given, ...extra } = {}) {
   const adapter = piAdapter({ store: given ?? store(t), taskId: 't', workspace: mailbox.workspace, redactor: new Redactor(), guard: async () => {},
@@ -111,4 +116,104 @@ test('a held poll ends at once when the session is cancelled or background work 
   const second = store(t), began = Date.now();
   await assert.rejects(run(t, failing, { store: second }), error => error.code === 'execution_interrupted');
   assert.ok(Date.now() - began < agentPollWaitLimit, `${Date.now() - began} ms`);
+});
+
+// #1460: a poll the manager did not answer (Workspace.deliver's manager_unavailable: ManagerClient's timeout during a
+// control-plane stall, a dropped connection, an unreadable body) is asked again for a bounded window instead of ending a
+// session that is still running. The task, conversation and service-turn sessions share the loop; each is run here.
+const unanswered = { error: 'manager_unavailable' }, quick = { windowMs: 60_000, delaysMs: [5, 10] };
+const shapes = {
+  task: () => ({}),
+  conversation: () => ({ conversation: { offset: 0, boundary: async () => ({}) } }),
+  'service turn': () => ({ service: { steer: () => [], boundary: async () => ({ messages: [] }), text: async () => {}, responded: () => {}, retry: async () => {} } }),
+};
+const retries = mailbox => mailbox.logs.filter(entry => entry.type === 'manager_retry');
+// One store for the tests below: a new schema takes seconds on a busy machine, and their sessions only read task 't'.
+let kept = null; after(() => kept?.close());
+const shared = () => (kept ??= open()).value;
+const pollRequests = mailbox => mailbox.calls.filter(call => call.type === 'workspace_agent_poll').map(call => call.request);
+
+for (const [name, shape] of Object.entries(shapes)) {
+  test(`${name}: unanswered polls are asked again from the same offset with the same handled ids, and the session completes`, async t => {
+    const mailbox = computer({ polls: (_request, n) => [
+      { state: 'running', long_poll: true, events: [{ type: 'model', step: 1 }], offset: 1, tool_requests: [{ id: T, kind: 'control', name: 'probe', arguments: {} }] },
+      unanswered,
+      unanswered,
+      { state: 'running', long_poll: true, events: [{ type: 'model', step: 2 }], offset: 2, tool_requests: [{ id: T, stub: true }] },
+      { state: 'completed', long_poll: true, events: [], offset: 2, result: { summary: 'done' } },
+    ][n - 1] });
+    const extra = shape();
+    assert.deepEqual(await run(t, mailbox, { ...extra, store: shared(), managerReadRetry: quick }), { summary: 'done' });
+    const polls = pollRequests(mailbox);
+    assert.equal(polls.length, 5);
+    assert.deepEqual(polls.slice(1, 4).map(request => [request.offset, request.known_tool_ids]), [[1, [T]], [1, [T]], [1, [T]]]);
+    // Every event is logged once, and every retry once, with its delay.
+    assert.deepEqual(mailbox.logs.filter(entry => entry.type === 'model').map(entry => entry.step), [1, 2]);
+    assert.deepEqual(retries(mailbox).map(entry => [entry.operation, entry.attempt, entry.delay_ms, entry.offset]), [['workspace_agent_poll', 1, 5, 1], ['workspace_agent_poll', 2, 10, 1]]);
+    if (extra.conversation) assert.equal(extra.conversation.offset, 2);
+  });
+
+  test(`${name}: polls the manager keeps leaving unanswered end the session as before once the window is over`, async t => {
+    const mailbox = computer({ polls: (_request, n) => n === 1 ? { state: 'running', long_poll: true, events: [], offset: 0 } : unanswered });
+    const began = Date.now();
+    await assert.rejects(run(t, mailbox, { ...shape(), store: shared(), managerReadRetry: { windowMs: 150, delaysMs: [10, 20] } }),
+      error => error.code === 'execution_interrupted' && error.state === 'waiting_environment' && /manager 连续 \d+ 次没有回答.*offset=0/.test(error.detail));
+    assert.ok(Date.now() - began >= 150, `${Date.now() - began} ms`);
+    // The first answered poll, a poll per retry, and the unanswered poll after the window that ends the session. The last
+    // delay repeats; how many retries fit depends on how late the timers fire.
+    const delays = retries(mailbox).map(entry => entry.delay_ms);
+    assert.equal(pollRequests(mailbox).length, delays.length + 2);
+    assert.ok(delays.length >= 2 && delays[0] === 10 && delays.slice(1).every(delay => delay === 20), delays.join());
+  });
+
+  test(`${name}: what the runner answers stops the session at once, an error included`, async t => {
+    for (const answer of [{ state: 'interrupted', events: [], offset: 0 }, { state: 'missing', events: [], offset: 0 }, { error: 'runner_operation_failed', detail: 'workspace_agent_poll: EIO' }]) {
+      const mailbox = computer({ polls: () => answer });
+      await assert.rejects(run(t, mailbox, { ...shape(), store: shared(), managerReadRetry: quick }), error => error.code === 'execution_interrupted');
+      assert.deepEqual([pollRequests(mailbox).length, retries(mailbox).length], [1, 0], JSON.stringify(answer));
+    }
+  });
+}
+
+test('the runtime query is asked again too, and ends the session as an interruption when the window is over', async t => {
+  const mailbox = computer({ legacy: true, runtimes: n => n === 1 ? unanswered : { agent: 'pi', version: '1.4.0' }, polls: () => ({ state: 'completed', events: [], offset: 0, result: { summary: 'done' } }) });
+  assert.deepEqual(await run(t, mailbox, { store: shared(), managerReadRetry: quick }), { summary: 'done' });
+  assert.deepEqual(retries(mailbox).map(entry => [entry.operation, entry.attempt]), [['workspace_agent_runtime', 1]]);
+
+  const silent = computer({ legacy: true, runtimes: () => unanswered, polls: () => assert.fail('no poll') });
+  await assert.rejects(run(t, silent, { store: shared(), managerReadRetry: { windowMs: 50, delaysMs: [10] } }), error => error.code === 'execution_interrupted' && /运行时/.test(error.detail));
+  assert.ok(!types(silent).includes('workspace_agent_start'), types(silent).join());
+});
+
+// The project computer's manager as Workspace sees it. lost(type, n) is what the n-th call of a type throws instead of an
+// answer, as ManagerClient does; the calls it lets through reach the runner.
+function manager(mailbox, lost) {
+  const seen = new Map();
+  return { async call(_method, _path, input) {
+    const type = input.request.type, n = (seen.get(type) ?? 0) + 1; seen.set(type, n);
+    const error = lost(type, n); if (error) throw error;
+    return { ok: true, result: await mailbox.answer(input.request) };
+  } };
+}
+
+test('through Workspace, only a call the manager did not answer is retried, for a task and for a service turn', async t => {
+  const value = shared(); serviceRoleStorage(value);
+  // Each session records its configuration under its own attempt, so the recorded operations of one never answer another.
+  let attempt = 0;
+  for (const kind of ['task', 'service turn']) {
+    const row = { ...value.get("SELECT * FROM tasks WHERE id='t'"), workspace_id: 'd'.repeat(48), generation: 1, ...(kind === 'service turn' ? { conversation_id: 'c' } : {}) };
+    const session = (mailbox, lost) => ({ ...mailbox, workspace: new Workspace(value, manager(mailbox, lost), { ...row, attempt: ++attempt }, new Redactor(), async () => {},
+      entry => mailbox.logs.push(entry), kind === 'service turn' ? 'service_role_operations' : undefined) });
+    const polls = (_request, n) => n === 1 ? { state: 'running', long_poll: true, events: [], offset: 0 } : { state: 'completed', long_poll: true, events: [], offset: 0, result: { summary: kind } };
+    const riding = computer({ polls });
+    const lost = (type, n) => type === 'workspace_agent_poll' && [2, 3].includes(n) ? new HttpError(503, 'manager_unavailable') : null;
+    assert.deepEqual(await run(t, session(riding, lost), { store: value, managerReadRetry: quick }), { summary: kind });
+    assert.equal(retries(riding).length, 2, kind);
+
+    // A refusal the manager did give (here: the runner is not ready) still ends the session at once.
+    const refused = computer({ polls });
+    const refusal = (type, n) => type === 'workspace_agent_poll' && n === 2 ? new HttpError(503, 'runner_not_ready') : null;
+    await assert.rejects(run(t, session(refused, refusal), { store: value, managerReadRetry: quick }), error => error.code === 'execution_interrupted' && /状态=未知/.test(error.detail));
+    assert.equal(retries(refused).length, 0, kind);
+  }
 });
