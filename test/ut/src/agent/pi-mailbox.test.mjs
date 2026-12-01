@@ -36,8 +36,8 @@ function computer({ legacy = false, version = '1.4.0', polls }) {
   };
   return { calls, workspace: { call: (_key, request) => answer(request), deliver: answer, log: () => {} } };
 }
-function run(t, mailbox, extra = {}) {
-  const adapter = piAdapter({ store: store(t), taskId: 't', workspace: mailbox.workspace, redactor: new Redactor(), guard: async () => {},
+function run(t, mailbox, { store: given, ...extra } = {}) {
+  const adapter = piAdapter({ store: given ?? store(t), taskId: 't', workspace: mailbox.workspace, redactor: new Redactor(), guard: async () => {},
     config: { prompt: 'hello', tools: [], control_tools: ['probe'] }, runtime: { version: '1.4.0', report: () => {} }, offered: () => true,
     control: async () => ({ result: { ok: true } }), complete: state => state.result, ...extra });
   return adapter({ request: async () => ({ value: { choices: [{ message: { role: 'assistant', content: 'ok' } }] }, status: 200, model: { model: 'm' } }), model: { id: 'm', model: 'm', url: 'http://127.0.0.1:9/v1', key: 'k' } });
@@ -88,20 +88,27 @@ test('another Pi version stops a new session before it starts, as the separate r
   }
 });
 
-test('a held poll ends at once when the session is cancelled or background work fails', async t => {
-  const held = () => new Promise(() => {});
+// A run that ignores the cancel keeps polling for good; the timeout turns that into a failure.
+test('a held poll ends at once when the session is cancelled or background work fails', { timeout: 60_000 }, async t => {
+  // Like the runner, a held poll answers "nothing new" once its wait_ms is over, so a run that did not cut the poll short
+  // ends only after agentPollWaitLimit. The stores are created before the clock starts: a new schema alone takes seconds
+  // on a busy machine.
+  const held = request => new Promise(resolve => {
+    const timer = setTimeout(resolve, request.wait_ms, { state: 'running', long_poll: true, events: [], offset: 0 });
+    t.after(() => clearTimeout(timer));
+  });
   const controller = new AbortController(), cancelled = new Error('cancelled by the user');
-  const waiting = computer({ polls: held });
+  const waiting = computer({ polls: held }), first = store(t);
   setTimeout(() => controller.abort(cancelled), 100);
   const start = Date.now();
-  await assert.rejects(run(t, waiting, { signal: controller.signal }), error => error === cancelled);
-  assert.ok(Date.now() - start < 2500, `${Date.now() - start} ms`);
+  await assert.rejects(run(t, waiting, { store: first, signal: controller.signal }), error => error === cancelled);
+  assert.ok(Date.now() - start < agentPollWaitLimit, `${Date.now() - start} ms`);
 
   // The tool's reply cannot be delivered while the next poll is held.
-  const failing = computer({ polls: (_request, n) => n === 1 ? { state: 'running', long_poll: true, events: [], offset: 0, tool_requests: [{ id: T, kind: 'repository', name: 'github_read', arguments: {} }] } : held() });
+  const failing = computer({ polls: (request, n) => n === 1 ? { state: 'running', long_poll: true, events: [], offset: 0, tool_requests: [{ id: T, kind: 'repository', name: 'github_read', arguments: {} }] } : held(request) });
   const deliver = failing.workspace.deliver;
   failing.workspace.deliver = async request => request.type === 'workspace_agent_tool' ? { error: 'runner_operation_failed' } : deliver(request);
-  const began = Date.now();
-  await assert.rejects(run(t, failing), error => error.code === 'execution_interrupted');
-  assert.ok(Date.now() - began < 2500, `${Date.now() - began} ms`);
+  const second = store(t), began = Date.now();
+  await assert.rejects(run(t, failing, { store: second }), error => error.code === 'execution_interrupted');
+  assert.ok(Date.now() - began < agentPollWaitLimit, `${Date.now() - began} ms`);
 });
