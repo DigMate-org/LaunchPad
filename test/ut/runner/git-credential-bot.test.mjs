@@ -233,39 +233,47 @@ process.stderr.write("debug header Authorization: Bearer " + process.env.GH_TOKE
 
 test('credential-helper caches and isolates tokens by (purpose, repository)', async t => {
   const agentDir = mkdtempSync(join(tmpdir(), 'cred-helper-'));
-  t.after(() => rmSync(agentDir, { recursive: true, force: true }));
+  let helper;
+  let responder;
+  let responderStop = false;
+  t.after(async () => {
+    responderStop = true;
+    try {
+      await responder;
+    } finally {
+      await helper?.close();
+      rmSync(agentDir, { recursive: true, force: true });
+    }
+  });
   mkdirSync(join(agentDir, 'token-requests'), { recursive: true });
   mkdirSync(join(agentDir, 'token-replies'), { recursive: true });
 
   const secrets = [];
-  const seen = [];
-  const helper = await startCredentialHelperServer({
+  const replied = new Set();
+  helper = await startCredentialHelperServer({
     agentDir,
     runToken: 'rrt_test_run_token_123456',
     addSecret: s => secrets.push(s),
   });
-  t.after(() => helper.close());
-
-  let responderStop = false;
-  const responder = (async () => {
+  responder = (async () => {
     while (!responderStop) {
       const files = readdirSync(join(agentDir, 'token-requests')).filter(f => f.endsWith('.json'));
       for (const file of files) {
+        // The exchange can unlink a replied-to request after readdirSync snapshots its name.
+        if (replied.has(file)) continue;
         const reqPath = join(agentDir, 'token-requests', file);
         const req = JSON.parse(readFileSync(reqPath, 'utf8'));
-        if (seen.some(s => s.id === req.id)) continue;
-        seen.push(req);
         const reply = {
           token: `ghs_${req.purpose}_${(req.repository || 'default').replace('/', '_')}_tok12345`,
           expires_at: '2099-01-01T00:00:00Z',
           repository: req.repository || 'default/repo',
         };
         writeFileSync(join(agentDir, 'token-replies', `${req.id}.json`), JSON.stringify(reply));
+        replied.add(file);
       }
       await new Promise(r => setTimeout(r, 15));
     }
   })();
-  t.after(async () => { responderStop = true; await responder; });
 
   const ask = async (query) => {
     const res = await fetch(`${helper.url}/github-read-token?${query}`, {
@@ -284,6 +292,6 @@ test('credential-helper caches and isolates tokens by (purpose, repository)', as
   assert.equal(gitA1.token, gitA2.token, 'same (purpose, repository) hits cache case-insensitively');
   assert.notEqual(gitA1.token, gitB.token, 'different repositories never share cached tokens');
   assert.notEqual(gitA1.token, ghA.token, 'different purposes never share cached tokens');
-  assert.equal(seen.length, 3);
+  assert.equal(replied.size, 3);
   assert.ok(secrets.includes(gitA1.token) && secrets.includes(gitB.token) && secrets.includes(ghA.token));
 });
