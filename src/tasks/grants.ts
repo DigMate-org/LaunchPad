@@ -13,9 +13,9 @@ import { pullRequestRefusal } from './pull-request.js';
 export interface GrantDefinition { id: string; title: string; tool: string; level: Ceiling; detail: string }
 export const grantCatalog: GrantDefinition[] = [
   { id: 'pull_request', title: '开或更新 bot PR', tool: 'open_pull_request', level: 'develop',
-    detail: '把当前候选交给控制面安全预检和 PR 门槛（默认要求独立 QA 通过），通过后由控制面推 bot 分支、开或更新 bot PR。' },
+    detail: '把当前候选交给控制面安全预检和 PR 门槛（默认要求独立 QA 通过），通过后由控制面推 bot 分支、开或更新 bot PR。也可以按请求或规则改本任务 Issue/PR 及其 bot PR 的负责人。' },
   { id: 'review', title: '发布正式检视', tool: 'post_review', level: 'comment',
-    detail: '在本项目的 PR 或 Issue 上发布正式检视（支持 diff 锚点校验、汇总评论原地更新与已修复线程自动 resolve）；从不批准或要求修改。' },
+    detail: '在本项目的 PR 或 Issue 上发布正式检视（支持 diff 锚点校验、汇总评论原地更新与已修复线程自动 resolve）；从不批准或要求修改。也可以按请求或规则改这个 Issue/PR 的负责人。' },
   { id: 'github', title: '评论、标签和 Issue', tool: 'github_write', level: 'comment',
     detail: '按 GitHub REST 写评论、标签、Issue 等；每次调用按项目上限和来源角色的 GitHub 权限核对。' },
   { id: 'actions_rerun', title: '重跑失败的 Actions 运行', tool: 'rerun_failed_run', level: 'comment',

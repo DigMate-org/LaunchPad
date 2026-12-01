@@ -547,6 +547,50 @@ export async function publishReviewDelivery(
   }
 }
 
+/** Whether pull request #prNumber is this task's own bot pull request: adopted by it, opened by it or on a branch it pushed. */
+function ownsBotPullRequest(store: Store, task: Row, prNumber: number): boolean {
+  const repoId = String(task.repository_id), taskId = String(task.id);
+  const taskInput = (() => { try { return JSON.parse(String(task.input || '{}')); } catch { return {}; } })();
+  const adoptedPrNumber = Number.isSafeInteger(Number(taskInput?.bot_pr?.number)) ? Number(taskInput.bot_pr.number) : null;
+  const prRow = store.hasTable('bot_pull_requests')
+    ? store.get('SELECT source_task_id,branch FROM bot_pull_requests WHERE repository_id=? AND number=?', repoId, prNumber)
+    : undefined;
+  return Boolean(
+    (adoptedPrNumber !== null && prNumber === adoptedPrNumber)
+    || (prRow && (
+      String(prRow.source_task_id) === taskId
+      || (typeof prRow.branch === 'string' && store.hasTable('bot_branches') && store.get('SELECT 1 FROM bot_branches WHERE repository_id=? AND branch=? AND task_id=?', repoId, prRow.branch, taskId))
+    )),
+  );
+}
+
+/** The Issue or pull request a task works on, or null when it is bound to neither (a branch, a commit, nothing). */
+function taskObjectNumber(task: Row): number | null {
+  const taskInput = (() => { try { return JSON.parse(String(task.input || '{}')); } catch { return {}; } })();
+  if ((taskInput.target?.type === 'issue' || taskInput.target?.type === 'pr') && Number.isSafeInteger(taskInput.target.number) && taskInput.target.number >= 1)
+    return Number(taskInput.target.number);
+  const number = Number(task.object_number);
+  return Number.isSafeInteger(number) && number >= 1 ? number : null;
+}
+
+/**
+ * Assignees of the task's own Issue or pull request (and, with the pull_request write, of its own bot pull request) may
+ * be set under the review or pull_request write without full github write. Whether to assign is decided by the request or
+ * rule the agent cites (a person's request, a role or Manager prompt, project instructions, a skill or repository docs),
+ * not by which kind of task holds it; the role's Issues or Pull requests write and the ceiling still apply at the call.
+ */
+function checkScopedAssigneeWrite(store: Store, task: Row, args: any, pullRequest: boolean): { allowed: true } | { allowed: false; detail: string } {
+  const method = String(args?.method ?? '').toUpperCase();
+  const path = typeof args?.path === 'string' ? args.path.trim() : '';
+  const own = taskObjectNumber(task);
+  const scope = `Under the review or pull_request write (without full github write), github_write may change only the assignees of this task's own Issue or pull request${own ? ` (POST or DELETE /issues/${own}/assignees)` : ''}${pullRequest ? ' and of its own bot pull request' : ''}`;
+  const match = (method === 'POST' || method === 'DELETE') ? /^\/issues\/([1-9]\d{0,9})\/assignees$/.exec(path) : null;
+  if (!match) return { allowed: false, detail: `${scope}; other routes need their own grant.` };
+  const number = Number(match[1]);
+  if (number === own || (pullRequest && ownsBotPullRequest(store, task, number))) return { allowed: true };
+  return { allowed: false, detail: `${scope}; #${number} is not this task's Issue or pull request.` };
+}
+
 /**
  * Checks whether a `github_write` call targets strictly this task's own bot PR lifecycle (allowed under a `pull_request`
  * grant even when the task does not hold full `github` write):
@@ -565,7 +609,6 @@ function checkScopedPullRequestWrite(
   const repoId = String(task.repository_id);
   const taskId = String(task.id);
   const taskInput = (() => { try { return JSON.parse(String(task.input || '{}')); } catch { return {}; } })();
-  const adoptedPrNumber = Number.isSafeInteger(Number(taskInput?.bot_pr?.number)) ? Number(taskInput.bot_pr.number) : null;
   const adoptedBranch = typeof taskInput?.bot_pr?.head?.ref === 'string' ? taskInput.bot_pr.head.ref.trim() : null;
 
   if (method === 'POST' && path === '/pulls') {
@@ -601,17 +644,7 @@ function checkScopedPullRequestWrite(
     || ((method === 'POST' || method === 'DELETE') && /^\/issues\/([1-9]\d{0,9})\/labels(?:\/[^/]+)?$/.exec(path));
   if (prMatch) {
     const prNumber = Number(prMatch[1]);
-    const prRow = store.hasTable('bot_pull_requests')
-      ? store.get('SELECT source_task_id,branch FROM bot_pull_requests WHERE repository_id=? AND number=?', repoId, prNumber)
-      : undefined;
-    const ownsPr = Boolean(
-      (adoptedPrNumber !== null && prNumber === adoptedPrNumber)
-      || (prRow && (
-        String(prRow.source_task_id) === taskId
-        || (typeof prRow.branch === 'string' && store.hasTable('bot_branches') && store.get('SELECT 1 FROM bot_branches WHERE repository_id=? AND branch=? AND task_id=?', repoId, prRow.branch, taskId))
-      )),
-    );
-    if (ownsPr) return { allowed: true };
+    if (ownsBotPullRequest(store, task, prNumber)) return { allowed: true };
     return {
       allowed: false,
       detail: `Under the pull_request grant (without full github write), github_write is restricted to this task's own bot pull request (#${prNumber} is not owned by this task).`,
@@ -646,8 +679,9 @@ export function grantedTaskWrite(
 
     const hasFullGithub = name === 'github_write' && effective.includes('github');
     const hasScopedPrWrite = name === 'github_write' && effective.includes('pull_request');
+    const hasScopedAssignees = name === 'github_write' && (hasScopedPrWrite || effective.includes('review'));
     if (name === 'github_write') {
-      if (!hasFullGithub && !hasScopedPrWrite) return refused('github');
+      if (!hasFullGithub && !hasScopedPrWrite && !hasScopedAssignees) return refused('github');
     } else if (!effective.includes(write)) {
       return refused();
     }
@@ -660,14 +694,18 @@ export function grantedTaskWrite(
     const repository = store.get('SELECT * FROM repositories WHERE id=?', task.repository_id)!;
     const workspace = getWorkspace?.();
     if (name === 'github_write') {
-      const scopedCheck = hasScopedPrWrite ? checkScopedPullRequestWrite(store, task, repository, args) : { allowed: false as const, detail: '' };
-      if (!hasFullGithub) {
+      // Without full github write, an assignee change on the task's own object is checked first: it needs no pull request
+      // conditions, only the role's write on the object, which the allowed() callback below checks live.
+      const assigneeCheck = !hasFullGithub && hasScopedAssignees ? checkScopedAssigneeWrite(store, task, args, hasScopedPrWrite) : null;
+      const scopedCheck = hasScopedPrWrite && !assigneeCheck?.allowed ? checkScopedPullRequestWrite(store, task, repository, args) : { allowed: false as const, detail: '' };
+      if (!hasFullGithub && !assigneeCheck?.allowed) {
+        if (!hasScopedPrWrite) return { error: 'github_write_scope_forbidden', tool: 'github_write', detail: assigneeCheck?.detail ?? '' };
         const prRefusal = pullRequestRefusal(store, task);
         if (prRefusal) {
           return { error: prRefusal.code, tool: 'github_write', missing: prRefusal.missing, message: prRefusal.message };
         }
         if (!scopedCheck.allowed) {
-          return { error: 'github_write_scope_forbidden', tool: 'github_write', detail: scopedCheck.detail };
+          return { error: 'github_write_scope_forbidden', tool: 'github_write', detail: assigneeCheck && /\/assignees$/.test(String(args?.path ?? '').trim()) ? assigneeCheck.detail : scopedCheck.detail };
         }
       }
       const roleHasGithubWrite = taskRolePolicies(store, task).every(p => githubWrites(p));
@@ -688,6 +726,9 @@ export function grantedTaskWrite(
             return true;
           }
           if (liveEffective.includes('pull_request') && resource === 'pull_requests' && !pullRequestRefusal(store, task) && scopedCheck.allowed) {
+            return true;
+          }
+          if (assigneeCheck?.allowed && (liveEffective.includes('review') || liveEffective.includes('pull_request')) && taskWriteAllowed(store, task, resource as WriteResource, operation)) {
             return true;
           }
           return false;

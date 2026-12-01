@@ -1596,7 +1596,7 @@ export async function runRequest(
             : name === milestoneToolName
               ? issueProgressActive()
               : name === 'github_write'
-                ? effective().includes('github') || effective().includes('pull_request')
+                ? effective().includes('github') || effective().includes('pull_request') || effective().includes('review')
                 : toolGrant(name)
                   ? effective().includes(toolGrant(name)!)
                   : undefined;
@@ -1628,7 +1628,9 @@ export async function runRequest(
               report,
               ...(limit.includes('pull_request') ? [pushBotBranchTool, openPullRequest] : []),
               ...(limit.includes('review') ? [postReviewTool] : []),
-              ...(limit.includes('github') || limit.includes('pull_request') ? withMergePolicy([grantedGithubWriteTool], autoMergePolicy(store, String(task.repository_id))) : []),
+              // The review and pull_request writes carry a github_write scoped to the task's own object (its assignees, and the
+              // bot pull request lifecycle under pull_request); full github write lifts the scope.
+              ...(limit.includes('github') || limit.includes('pull_request') || limit.includes('review') ? withMergePolicy([grantedGithubWriteTool], autoMergePolicy(store, String(task.repository_id))) : []),
               ...(limit.includes('actions_rerun') ? [rerunFailedRunTool] : []),
               ...(targetSpec?.type === 'issue' && limit.includes('pull_request') ? [milestoneTool] : []),
             ]

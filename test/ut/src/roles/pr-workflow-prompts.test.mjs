@@ -59,31 +59,45 @@ test('issue-development prompt respects onboarding size and content invariants',
   assert.doesNotMatch(issueDevPrompt, /PPMA|ScienceDiscovery|agent-CI-Infra/);
 });
 
-test('assignees are set only on a request or a rule naming them, and the bot\'s own assignment is no claim (#1446)', () => {
+test('assignees follow a request or a rule from any instruction in every flow, and the bot\'s own assignment is no claim (#1446)', () => {
   const flat = text => text.replace(/\s+/g, ' ');
   const issueReviewPrompt = flat(readFileSync(new URL('../../../../docs/prompts/issue-review.md', import.meta.url), 'utf8'));
-  // Every holder of github_write learns the route and when to use it, whichever variant of the tool it gets.
+  const prReviewPrompt = flat(readFileSync(new URL('../../../../docs/prompts/pr-review.md', import.meta.url), 'utf8'));
+  // Every holder of github_write learns the route and when to use it, whichever variant of the tool it gets: a request in
+  // the body, a comment or a conversation, or a rule in any instruction it follows, no source singled out.
   for (const [label, content] of [
     ['githubWriteTool', githubWriteTool.function.description],
     ['grantedGithubWriteTool', grantedGithubWriteTool.function.description],
     ['scopedGithubWriteTool', scopedGithubWriteTool.function.description],
   ]) {
     assert.ok(content.includes('POST or DELETE /issues/12/assignees {assignees} adds or removes assignees'), `${label}: names the assignee route`);
-    assert.ok(content.includes('set or change them only when a person asks for it, or when a skill, the Manager prompt or project instructions give a rule that determines the assignee, and cite that request or rule; otherwise leave assignees as they are'), `${label}: says when to assign`);
+    assert.ok(content.includes('set or change them when a person asks for it (in the Issue or pull request body, a comment or a conversation), or when an instruction you follow (a role or Manager prompt, project instructions, a platform or repository skill, repository docs) gives a rule that determines the assignee, and cite that request or rule; otherwise leave assignees as they are'), `${label}: says when to assign`);
   }
-  assert.ok(githubWriteInstructions('disallow').includes("an assignee only on a person's request or a rule that determines it"));
-  // The Manager assigns on a request or a rule it cites, and tells the bot's own assignments from a person's claim.
+  // The task variant tells a review or pull_request holder that it may change its own object's assignees.
+  assert.ok(grantedGithubWriteTool.function.description.includes("without full github write, calls may change the assignees of this task's own Issue or pull request (POST or DELETE /issues/{n}/assignees)"));
+  assert.ok(githubWriteInstructions('disallow').includes("an assignee on a person's request or a rule in an instruction you follow that determines it"));
+  // The Manager assigns on a request or a rule it cites, and tells the bot's own assignments from a person's claim; on the
+  // REST events route the one who assigned is `assigner`, while `actor` there is the assignee.
   const manager = flat(managerDispatchPrompt);
   for (const phrase of [
-    'Set or change assignees only on such a request or a rule (a skill, this prompt or project instructions) naming the assignee, and name it in your reason; else leave them alone.',
-    'claiming in a comment counts as claimed, except an assignment the bot made on its own, unasked (`by_bot` in `facts.development.claims.assignees`, else the latest `assigned` event in `/issues/{n}/events`; an unattributed one is a person\'s);',
+    'Set or change assignees on such a request (body or comment) or a rule naming the assignee in any instruction you follow (prompts, project instructions, skills, repository docs), and name it in your reason; else leave them alone.',
+    'claiming in a comment counts as claimed, except an assignment the bot made on its own, unasked (`by_bot` in `facts.development.claims.assignees`, else `assigner` (not `actor`) of the latest `assigned` in `/issues/{n}/events`; an unattributed one is a person\'s);',
   ]) assert.ok(manager.includes(phrase), phrase);
-  // Assistants follow the same rule; the Issue review never assigns and reads who made each assignment from its claim facts.
-  assert.ok(flat(serviceSessionSrc).includes('Set or change assignees only when someone here asks for it, or when a skill or the project\\\'s instructions give a rule that determines the assignee; cite that request or rule.'));
-  assert.ok(flat(managementAgentSrc).includes('Set or change assignees only when the user asks for it, or when a skill or the project\\\'s instructions give a rule that determines the assignee; cite that request or rule.'));
+  assert.ok(!manager.includes('else the latest `assigned` event in `/issues/{n}/events`'));
+  // Assistants follow the same rule.
+  for (const [label, src, who] of [['service-session', serviceSessionSrc, 'someone here'], ['management agent', managementAgentSrc, 'the user']])
+    assert.ok(flat(src).includes(`Set or change assignees when ${who} asks for it, when the Issue or PR author or a maintainer asks for it in its body or comments, or when an instruction you follow (your role prompt, the project\\'s instructions, a platform or repository skill, repository docs) gives a rule that determines the assignee; cite that request or rule.`), label);
+  // Reviews set assignees on the author's or a maintainer's request in the body or a comment, or on a rule, instead of
+  // leaving them to a person, and read who made each assignment from their claim facts.
+  for (const [label, prompt] of [['issue-review.md', issueReviewPrompt], ['pr-review.md', prReviewPrompt]]) {
+    assert.ok(prompt.includes('to assign or unassign someone: follow **Assignees**'), `${label}: the trust rules make the exception`);
+    assert.ok(prompt.includes('/issues/{n}/assignees`) when its author or a maintainer asks for it in the'), `${label}: assigns on a request`);
+    assert.ok(prompt.includes('or when an instruction you follow (your role prompt, project instructions, a platform or repository skill, the repository\'s contributor docs) gives a rule that determines the assignee'), `${label}: assigns on a rule`);
+  }
+  assert.ok(!issueReviewPrompt.includes('claim, assign, close'));
+  assert.ok(issueReviewPrompt.includes('Never implement, claim, close, merge or push while reviewing'));
   assert.ok(issueReviewPrompt.includes('a person assigned them (an assignment this bot made on its own, `by_bot` with no request from a person in the discussion, is no claim; one it made because a person asked, or one you cannot attribute, is a person\'s)'));
   assert.ok(issueReviewPrompt.includes('(`assigned_by`, null when it could not be read; `by_bot` when this bot made it)'));
-  assert.ok(issueReviewPrompt.includes('Never implement, claim, assign, close, merge or push while reviewing'));
 });
 
 test('human-first duplicate PR convergence and Event Dispatch Manager task tools are reflected in prompts', () => {

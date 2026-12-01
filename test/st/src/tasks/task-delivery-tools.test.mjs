@@ -352,6 +352,67 @@ test('post_review and github_write refuse without the grant and write nothing', 
   assert.equal(requests, 0);
 });
 
+// #1446: whichever flow runs, a task that may publish a review or a bot PR may also set the assignees of its own Issue or
+// pull request when a request or a rule calls for it; github_write stays scoped to that one route on that one object and
+// still needs the role's write on it.
+test('a review or pull_request task may change only its own object\'s assignees through github_write, with the role\'s write', async t => {
+  const { s, create, task } = grantFixture(t);
+  s.run("UPDATE accounts SET credentials=? WHERE id='a'", s.secrets.seal({ token: 'fixture-bot-token' }, 'account:a'));
+  const requests = [];
+  const server = createServer(async (req, res) => {
+    let raw = ''; for await (const chunk of req) raw += chunk;
+    const path = new URL(req.url, 'http://fixture').pathname;
+    requests.push({ method: req.method, path, body: raw ? JSON.parse(raw) : null });
+    const send = (value, status = 200) => { res.writeHead(status, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(value)); };
+    if (path === '/repositories/r') return send({ id: 'r', owner: { id: '1' }, full_name: 'fixture/r', default_branch: 'main' });
+    const issue = /^\/repos\/fixture\/r\/issues\/(\d+)$/.exec(path);
+    if (issue && req.method === 'GET') return send({ number: Number(issue[1]), state: 'open', assignees: [] });
+    const assign = /^\/repos\/fixture\/r\/issues\/(\d+)\/assignees$/.exec(path);
+    if (assign) return send({ number: Number(assign[1]), assignees: req.method === 'POST' ? [{ login: 'alice' }] : [] }, req.method === 'POST' ? 201 : 200);
+    send({ message: 'Not Found' }, 404);
+  });
+  server.listen(0, '127.0.0.1'); await once(server, 'listening');
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  const apiUrl = 'http://127.0.0.1:' + server.address().port;
+  const writes = () => requests.filter(r => r.method !== 'GET');
+  // An Issue review holding only the review write, as the standing rule creates it for a new Issue.
+  const { id } = create({ request: 'Review Issue #7', target: { type: 'issue', number: 7 }, writes: ['review'] });
+  assert.deepEqual(grantedWrites(s, id), ['review']);
+  const write = (args) => grantedTaskWrite(s, task(id), new Redactor(), async () => {}, apiUrl)('github_write', args);
+  const assigned = await write({ method: 'POST', path: '/issues/7/assignees', body: { assignees: ['alice'] }, key: 'assign-alice' });
+  assert.equal(assigned.error, undefined, JSON.stringify(assigned));
+  assert.deepEqual(writes(), [{ method: 'POST', path: '/repos/fixture/r/issues/7/assignees', body: { assignees: ['alice'] } }]);
+  assert.equal((await write({ method: 'DELETE', path: '/issues/7/assignees', body: { assignees: ['alice'] }, key: 'unassign-alice' })).error, undefined);
+  // Anything else stays out of the review write: another object, a comment, a label; nothing reaches GitHub.
+  const before = writes().length;
+  for (const args of [
+    { method: 'POST', path: '/issues/8/assignees', body: { assignees: ['alice'] }, key: 'other' },
+    { method: 'POST', path: '/issues/7/comments', body: { body: 'hi' }, key: 'comment' },
+    { method: 'POST', path: '/issues/7/labels', body: { labels: ['bug'] }, key: 'label' },
+  ]) {
+    const refused = await write(args);
+    assert.equal(refused.error, 'github_write_scope_forbidden', JSON.stringify(refused));
+    assert.match(refused.detail, /assignees of this task's own Issue or pull request \(POST or DELETE \/issues\/7\/assignees\)/);
+  }
+  assert.equal(writes().length, before);
+  // The role's write on the object still decides: a Manager whose Issues are read-only cannot assign.
+  const cfg = roleConfiguration(s, 'r'); cfg.roles.find(role => role.role_id === cfg.controller.role).permissions.github_issues = 'read';
+  s.run("UPDATE settings SET value=? WHERE key='roles:r'", JSON.stringify(cfg));
+  const forbidden = await write({ method: 'POST', path: '/issues/7/assignees', body: { assignees: ['alice'] }, key: 'assign-again' });
+  assert.equal(forbidden.error, 'github_resource_forbidden', JSON.stringify(forbidden));
+  assert.equal(writes().length, before);
+  // A development task holding only pull_request may assign its target Issue too, with the same write.
+  cfg.roles.find(role => role.role_id === cfg.controller.role).permissions.github_issues = 'write';
+  s.run("UPDATE settings SET value=? WHERE key='roles:r'", JSON.stringify(cfg));
+  const dev = create({ request: 'Fix Issue #9', target: { type: 'issue', number: 9 }, writes: ['pull_request'] });
+  const devAssigned = await grantedTaskWrite(s, task(dev.id), new Redactor(), async () => {}, apiUrl)('github_write', { method: 'POST', path: '/issues/9/assignees', body: { assignees: ['alice'] }, key: 'assign-dev' });
+  assert.equal(devAssigned.error, undefined, JSON.stringify(devAssigned));
+  assert.deepEqual(writes().at(-1), { method: 'POST', path: '/repos/fixture/r/issues/9/assignees', body: { assignees: ['alice'] } });
+  // Without the review or pull_request write the tool is not held at all.
+  const report = create({ request: 'Report on Issue #7', target: { type: 'issue', number: 7 } });
+  assert.equal((await grantedTaskWrite(s, task(report.id), new Redactor(), async () => {}, apiUrl)('github_write', { method: 'POST', path: '/issues/7/assignees', body: { assignees: ['alice'] }, key: 'assign-report' })).error, 'delivery_not_granted');
+});
+
 test('the QA gate before a PR is on by default, shown with the policy, decoupled from legacy test_command, and only takes a boolean', t => {
   const { s } = grantFixture(t);
   assert.equal(pullRequestQaGate(s, 'r'), true, 'independent QA before a PR is on by default');
