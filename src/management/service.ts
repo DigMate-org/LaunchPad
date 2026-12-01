@@ -378,6 +378,7 @@ export class ManagementService {
   }
   receipt(row:Row):Json {
     const {arguments:args,result,target,...safe}=row;
+    if(row.operation==='project_secrets.add')delete safe.parameter_hash;
     return redactEgress(traceClean({...safe,target:JSON.parse(target),arguments:JSON.parse(args),result:result?JSON.parse(result):null}));
   }
   read(actor:ActorContext,id:string):Json {
@@ -397,10 +398,10 @@ export class ManagementService {
     validate(entry.arguments,submitted.arguments);
     if(submitted.operation==='project_secrets.add')this.assertHumanProjectSecretsActor(actor);
     if(!platformComputerOperations.has(submitted.operation))this.scope(actor,submitted.target.project_id,entry.capability);
-    const hash=parameterHash(submitted);
     const cleanedArgs=configuredRedactor(this.store).clean(submitted.arguments);
     const persistedArgs=submitted.operation==='project_secrets.add'?sanitizeProjectSecretsAddArguments(cleanedArgs):cleanedArgs;
     const command={...submitted, arguments:persistedArgs};
+    const hash=parameterHash(command);
     const previous=this.store.get('SELECT * FROM management_commands WHERE principal_id=? AND idempotency_key=?',actor.principal_id,command.idempotency_key);
     if(previous){if(previous.parameter_hash!==hash)fail(409,'idempotency_conflict');return this.receipt(previous);}
     const row=this.store.transaction(()=>{

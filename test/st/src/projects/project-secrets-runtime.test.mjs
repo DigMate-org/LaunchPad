@@ -14,7 +14,7 @@ import { session } from '../../../../dist/app/auth.js';
 import { createModelGatewayHub } from '../../../../dist/harness/model-gateway.js';
 import { secretAccess } from '../../../../dist/projects/secret-access.js';
 import { createProjectSecretEnvironment, updateProjectSecretEnvironment } from '../../../../dist/projects/secrets.js';
-import { ManagementService } from '../../../../dist/management/service.js';
+import { ManagementService, parameterHash } from '../../../../dist/management/service.js';
 import { RuleService } from '../../../../dist/rules/service.js';
 import { TaskCommands } from '../../../../dist/tasks/commands.js';
 import { resolvePrincipalActor } from '../../../../dist/identity/authorization.js';
@@ -460,7 +460,7 @@ test('Management assistant query/command and AssistantSecretProvider respect liv
     assert.deepEqual(initial.environments, []);
 
     const secretInput = 'assistant_added_secret_55443322';
-    const receipt = await mgmt.submit(adminActor, {
+    const submittedCmd = {
       operation: 'project_secrets.add',
       target: { project_id: '101' },
       arguments: {
@@ -476,15 +476,55 @@ test('Management assistant query/command and AssistantSecretProvider respect liv
       idempotency_key: 'sec-add-1',
       source_conversation: 'conv-1',
       source_message: 'msg-1',
-    });
+    };
+    const receipt = await mgmt.submit(adminActor, submittedCmd);
     assert.equal(receipt.state, 'succeeded');
     assert.equal(receipt.result.console_path, '#/projects/101/secrets');
     assert.deepEqual(receipt.result.pending_variables, ['HUMAN_ONLY_KEY']);
-    // CRITICAL: secret plaintext NEVER appears in management receipt OR management_commands DB row!
+    // CRITICAL: secret plaintext NEVER appears in management receipt OR management_commands DB row,
+    // and neither the receipt, read API, list_audit, nor DB parameter_hash can confirm a candidate secret value!
+    assert.equal(receipt.parameter_hash, undefined);
     assert.ok(!JSON.stringify(receipt).includes(secretInput));
+    const readBack = mgmt.read(adminActor, receipt.id);
+    assert.equal(readBack.parameter_hash, undefined);
+    const auditRes = await mgmt.query(adminActor, {
+      operation: 'list_audit',
+      target: { project_id: '101' },
+      arguments: {},
+    });
+    const auditEntry = auditRes.audit.find(a => a.id === receipt.id);
+    assert.ok(auditEntry);
+    assert.equal(auditEntry.parameter_hash, undefined);
+
+    const rawCandidateHash = parameterHash(submittedCmd);
+    const sanitizedExpectedHash = parameterHash({
+      ...submittedCmd,
+      arguments: {
+        ...submittedCmd.arguments,
+        variables: [
+          { name: 'DEPLOY_KEY', is_secret: true, value: '[redacted]' },
+          { name: 'HUMAN_ONLY_KEY', is_secret: true },
+          { name: 'REGION', is_secret: false, value: 'ap-east-1' },
+        ],
+      },
+    });
     const cmdRow = store.get('SELECT * FROM management_commands WHERE id=?', receipt.id);
     assert.ok(!String(cmdRow.arguments).includes(secretInput));
     assert.ok(!String(cmdRow.result).includes(secretInput));
+    assert.notEqual(cmdRow.parameter_hash, rawCandidateHash);
+    assert.equal(cmdRow.parameter_hash, sanitizedExpectedHash);
+    assert.ok(!JSON.stringify(receipt).includes(rawCandidateHash));
+    assert.ok(!JSON.stringify(readBack).includes(rawCandidateHash));
+    assert.ok(!JSON.stringify(auditEntry).includes(rawCandidateHash));
+
+    // Reusing the same idempotency_key with a different non-secret structure still triggers 409 idempotency_conflict.
+    await assert.rejects(
+      () => mgmt.submit(adminActor, {
+        ...submittedCmd,
+        arguments: { ...submittedCmd.arguments, environment: 'other-env' },
+      }),
+      err => err.status === 409 && err.code === 'idempotency_conflict',
+    );
 
     // Verify list_project_secrets shows metadata (plain value visible, secret value null).
     const listed = await mgmt.query(adminActor, {
