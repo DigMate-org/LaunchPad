@@ -12,7 +12,7 @@ import { harness, setup, account, repository } from '../../../fixtures/helpers.m
 import { SecretBox } from '../../../../dist/core/security.js';
 import { configuredRedactor } from '../../../../dist/core/redaction.js';
 import { ResultSession, commandResult } from '../../../../dist/agent/tool-results.js';
-import { parseSshAddress, formatSshAddress, sshProbeTokens } from '../../../../dist/projects/ssh-targets.js';
+import { parseSshAddress, formatSshAddress, sshProbeTokens, sshKeyDrafts } from '../../../../dist/projects/ssh-targets.js';
 import { sshAccess, sshPublicKey } from '../../../../dist/projects/ssh-access.js';
 import { testSshTarget } from '../../../../dist/projects/ssh-target-test.js';
 import { Store } from '../../../../dist/storage/database.js';
@@ -304,6 +304,111 @@ test('system-generated SSH keys, decoupled save-then-test with TOFU confirmation
   assert.equal(expTest.value.needs_fingerprint_confirmation, true);
   await new Promise(resolve => setTimeout(resolve, 15));
   assert.equal((await admin(`${pool}/${id}/test`, 'POST', { probe_token: expTest.value.probe_token })).value.error, 'ssh_probe_invalid');
+});
+
+test('key-draft pre-generates SSH public key for create form, supports probe + one-step verified save, preserves tokens on alias collision, and enforces actor/scope/expiry isolation', async t => {
+  const h = await harness(t), { admin } = await setup(h), acc = await account(admin);
+  for (const id of ['101', '202']) await repository(admin, acc.id, id);
+
+  const targetHostKey = genKey('ed25519');
+  const targetUsers = { ops: [], draftuser: [] };
+  const targetSrv = await startMockSshServer(t, { hostKey: targetHostKey, users: targetUsers });
+  const pool = '/api/ssh-targets';
+  const project = '/api/repositories/101/ssh-targets';
+  const address = `ops@127.0.0.1:${targetSrv.port}`;
+
+  // Non-super-admin (project_admin) cannot mint draft keys on either global or project scope.
+  await admin('/api/users', 'POST', { username: 'pa', password: 'ProjectAdminPassword123!', role: 'project_admin', repository_ids: ['101'] });
+  const pa = h.client();
+  await pa('/api/auth/login', 'POST', { username: 'pa', password: 'ProjectAdminPassword123!' });
+  assert.equal((await pa(`${pool}/key-draft`, 'POST', {})).status, 403);
+  assert.equal((await pa(`${project}/key-draft`, 'POST', {})).status, 403);
+
+  // Create a second super_admin to verify cross-actor draft key isolation.
+  await admin('/api/users', 'POST', { username: 'admin2', password: 'SecondAdminPassword123!', role: 'super_admin' });
+  const admin2 = h.client();
+  await admin2('/api/auth/login', 'POST', { username: 'admin2', password: 'SecondAdminPassword123!' });
+
+  // 1. Mint draft key on global scope; response NEVER leaks private key!
+  const draft = await admin(`${pool}/key-draft`, 'POST', { alias: 'edge-box' });
+  assert.equal(draft.status, 201, JSON.stringify(draft.value));
+  assert.match(draft.value.draft_key_token, /^skd_[A-Za-z0-9_-]{43}$/);
+  assert.match(draft.value.authorized_key, /^ssh-ed25519 [A-Za-z0-9+/]+=* launchpad-edge-box$/);
+  assert.equal(typeof draft.value.public_key, 'string');
+  assert.ok(draft.value.expires_in_seconds >= 60);
+  assert.equal(JSON.stringify(draft.value).includes('PRIVATE KEY'), false);
+
+  // Cross-actor and cross-scope use of draft_key_token is rejected fail-closed.
+  assert.equal((await admin2(`${pool}/probe`, 'POST', { address, draft_key_token: draft.value.draft_key_token })).value.error, 'ssh_draft_key_expired');
+  assert.equal((await admin(`${project}/probe`, 'POST', { address, draft_key_token: draft.value.draft_key_token })).value.error, 'ssh_draft_key_expired');
+  assert.equal((await admin(project, 'POST', { alias: 'edge-box', address, draft_key_token: draft.value.draft_key_token })).value.error, 'ssh_draft_key_expired');
+
+  // Invalid combinations (draft_key_token + private_key) are rejected.
+  assert.equal((await admin(`${pool}/probe`, 'POST', { address, draft_key_token: draft.value.draft_key_token, private_key: genKey('ed25519') })).value.error, 'invalid_ssh_credential');
+
+  // 2. Probe BEFORE installing draft public key fails with ssh_auth_failed without consuming draft_key_token.
+  const preInstallProbe = await admin(`${pool}/probe`, 'POST', { address, draft_key_token: draft.value.draft_key_token });
+  assert.deepEqual(preInstallProbe.value, { ok: false, error: 'ssh_auth_failed' });
+
+  // 3. Install draft public key on target SSH server -> probe succeeds and returns probe_token!
+  targetUsers.ops.push(ssh2.utils.parseKey(draft.value.authorized_key));
+  const okProbe = await admin(`${pool}/probe`, 'POST', { address, draft_key_token: draft.value.draft_key_token });
+  assert.equal(okProbe.status, 201, JSON.stringify(okProbe.value));
+  assert.equal(okProbe.value.ok, true);
+  assert.match(okProbe.value.probe_token, /^spt_/);
+  assert.equal(okProbe.value.target.host_key_sha256, targetSrv.fingerprint);
+
+  // Seed an existing target with alias 'taken-alias' to prove alias collision does NOT burn draft_key_token or probe_token!
+  const blocker = await admin(pool, 'POST', { alias: 'taken-alias', address: `draftuser@127.0.0.1:${targetSrv.port}` });
+  assert.equal(blocker.status, 201);
+  assert.equal((await admin(pool, 'POST', {
+    alias: 'taken-alias',
+    address,
+    draft_key_token: draft.value.draft_key_token,
+    probe_token: okProbe.value.probe_token,
+  })).value.error, 'ssh_alias_in_use');
+
+  // Retrying with a free alias succeeds in ONE step as verified=true with the EXACT pre-installed public key!
+  const verifiedSave = await admin(pool, 'POST', {
+    alias: 'edge-box',
+    address,
+    draft_key_token: draft.value.draft_key_token,
+    probe_token: okProbe.value.probe_token,
+  });
+  assert.equal(verifiedSave.status, 201, JSON.stringify(verifiedSave.value));
+  assert.equal(verifiedSave.value.verified, true);
+  assert.equal(verifiedSave.value.host_key_sha256, targetSrv.fingerprint);
+  assert.equal(verifiedSave.value.authorized_key, draft.value.authorized_key);
+
+  // Replaying consumed draft_key_token fails cleanly, and passing draft_key_token to PUT /:id is rejected.
+  assert.equal((await admin(pool, 'POST', { alias: 'replay-box', address, draft_key_token: draft.value.draft_key_token })).value.error, 'ssh_draft_key_expired');
+  assert.equal((await admin(`${pool}/${verifiedSave.value.id}`, 'PUT', { draft_key_token: draft.value.draft_key_token })).value.error, 'invalid_ssh_target');
+
+  // 4. Decoupled save with draft_key_token (NO probe_token) saves as verified=false with the EXACT draft key, then /:id/test passes immediately!
+  const projDraft = await admin(`${project}/key-draft`, 'POST', { alias: 'proj-draft' });
+  assert.equal(projDraft.status, 201);
+  targetUsers.draftuser.push(ssh2.utils.parseKey(projDraft.value.authorized_key));
+  const savedPending = await admin(project, 'POST', {
+    alias: 'proj-draft',
+    address: `draftuser@127.0.0.1:${targetSrv.port}`,
+    draft_key_token: projDraft.value.draft_key_token,
+  });
+  assert.equal(savedPending.status, 201, JSON.stringify(savedPending.value));
+  assert.equal(savedPending.value.verified, false);
+  assert.equal(savedPending.value.authorized_key, projDraft.value.authorized_key);
+  const laterTest = await admin(`${project}/${savedPending.value.id}/test`, 'POST', {});
+  assert.equal(laterTest.value.ok, true);
+  assert.equal(laterTest.value.needs_fingerprint_confirmation, true);
+
+  // 5. Expired draft_key_token fails closed (never silently generates a different key).
+  const prevDraftTtl = sshKeyDrafts.ttlMs;
+  sshKeyDrafts.ttlMs = 1;
+  t.after(() => { sshKeyDrafts.ttlMs = prevDraftTtl; });
+  const shortDraft = await admin(`${pool}/key-draft`, 'POST', {});
+  assert.equal(shortDraft.status, 201);
+  await new Promise(resolve => setTimeout(resolve, 15));
+  assert.equal((await admin(`${pool}/probe`, 'POST', { address, draft_key_token: shortDraft.value.draft_key_token })).value.error, 'ssh_draft_key_expired');
+  assert.equal((await admin(pool, 'POST', { alias: 'expired-box', address, draft_key_token: shortDraft.value.draft_key_token })).value.error, 'ssh_draft_key_expired');
 });
 
 test('true legacy-schema database migration adds columns, disables all pre-existing hosts until sealed-key re-verification, and is idempotent across restarts', async t => {

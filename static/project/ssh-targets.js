@@ -31,6 +31,10 @@ const sshErrorHints = {
   ssh_relay_connect_timeout: '经反向中转连接目标主机超时（ssh_relay_connect_timeout）。',
   ssh_target_changed: '测试期间主机配置已变更，请刷新列表后重试（ssh_target_changed）。',
   ssh_target_denied: '当前无权测试该主机（ssh_target_denied）。',
+  ssh_draft_key_expired: '预生成的 SSH 密钥草稿已过期，请点击「换一对新公钥」获取新公钥并更新目标机配置后重试（ssh_draft_key_expired）。',
+  node_not_found: '所选反向中转节点不存在或已被删除（node_not_found）。',
+  invalid_node_name: '请填写有效的中转名称（1–100 字符）（invalid_node_name）。',
+  node_revoked: '该反向中转节点已被撤销（node_revoked）。',
 };
 
 const SSH_RELAY_PLATFORMS = [
@@ -298,6 +302,22 @@ function sshRelayBuildCommand(origin, platform, pairingToken, options = {}) {
   return `mkdir -p "$HOME/.bot-ssh-relay" && curl -fsSL ${sshRelayQuotePosix(downloadUrl)} -o "$HOME/.bot-ssh-relay/bot-ssh-relay.tmp" && ${verifyCmd} && chmod +x "$HOME/.bot-ssh-relay/bot-ssh-relay.tmp" && mv -f "$HOME/.bot-ssh-relay/bot-ssh-relay.tmp" "$HOME/.bot-ssh-relay/bot-ssh-relay" && BOT_NODE_PAIRING_TOKEN=${sshRelayQuotePosix(tok)} "$HOME/.bot-ssh-relay/bot-ssh-relay" ${subcmd} --center ${sshRelayQuotePosix(cleanOrigin)} ${extraFlags}`;
 }
 
+function sshFormatAuthorizedKey(rawKey, alias = '') {
+  const trimmed = String(rawKey || '').trim();
+  if (!trimmed) return '';
+  const safeAlias = String(alias || '')
+    .trim()
+    .replace(/[^A-Za-z0-9._@-]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 120);
+  const comment = safeAlias ? `launchpad-${safeAlias}` : 'launchpad';
+  const parts = trimmed.split(/\s+/);
+  if (parts.length >= 2 && /^[a-z0-9@.-]+$/.test(parts[0])) {
+    return `${parts[0]} ${parts[1]} ${comment}`;
+  }
+  return `ssh-ed25519 ${trimmed} ${comment}`;
+}
+
 function sshBuildAuthorizedKeyInstallCommand(authorizedKey, targetOs = 'posix') {
   const key = String(authorizedKey || '').trim();
   if (!key) return '';
@@ -309,6 +329,242 @@ function sshBuildAuthorizedKeyInstallCommand(authorizedKey, targetOs = 'posix') 
   }
   const q = sshRelayQuotePosix(key);
   return `mkdir -p ~/.ssh && chmod 700 ~/.ssh && (grep -qxF ${q} ~/.ssh/authorized_keys 2>/dev/null || printf '%s\\n' ${q} >> ~/.ssh/authorized_keys) && chmod 600 ~/.ssh/authorized_keys`;
+}
+
+function sshRelayBuildCombinedCommand(platform, relayCmd, authorizedKey) {
+  const cmd = String(relayCmd || '').trim();
+  const key = String(authorizedKey || '').trim();
+  if (!cmd || !key) return cmd;
+  const isWin = platform === 'windows-amd64';
+  const keyCmd = sshBuildAuthorizedKeyInstallCommand(key, isWin ? 'windows' : 'posix');
+  if (!keyCmd) return cmd;
+  return isWin ? `${keyCmd}; ${cmd}` : `${keyCmd} && ${cmd}`;
+}
+
+function sshExtractRelayPolicy(node) {
+  const m = node && typeof node.metrics === 'object' && node.metrics ? node.metrics : null;
+  if (!m) return null;
+  const hasFields = Array.isArray(m.relay_allow_targets)
+    || Array.isArray(m.relay_allow_cidrs)
+    || typeof m.relay_no_default_loopback === 'boolean'
+    || typeof m.relay_log_file === 'string';
+  if (!hasFields) return null;
+  const allowTargets = Array.isArray(m.relay_allow_targets)
+    ? m.relay_allow_targets.map(s => String(s || '').trim()).filter(Boolean)
+    : [];
+  const allowCidrs = Array.isArray(m.relay_allow_cidrs)
+    ? m.relay_allow_cidrs.map(s => String(s || '').trim()).filter(Boolean)
+    : [];
+  const noDefaultLoopback = Boolean(m.relay_no_default_loopback);
+  const logFile = typeof m.relay_log_file === 'string' ? m.relay_log_file.trim() : '';
+  const isDefaultLog = !logFile || /[/\\]\.bot-ssh-relay[/\\](?:nodes[/\\][^/\\]+[/\\])?relay\.log$/i.test(logFile);
+  return { allowTargets, allowCidrs, noDefaultLoopback, logFile, isDefaultLog };
+}
+
+function sshFormatRelayPolicySummary(saved) {
+  if (!saved) return '';
+  const parts = [];
+  parts.push(saved.allowTargets.length ? `目标 ${saved.allowTargets.join('、')}` : '无额外目标');
+  if (saved.allowCidrs.length) parts.push(`网段 ${saved.allowCidrs.join('、')}`);
+  parts.push(saved.noDefaultLoopback ? '已关闭本机 22' : '允许本机 22');
+  parts.push(saved.isDefaultLog ? '默认日志路径' : `日志 ${saved.logFile}`);
+  return parts.join(' · ');
+}
+
+function sshConfirmDeleteRelayNode(node) {
+  const targets = Array.isArray(node?.ssh_targets) ? node.ssh_targets : [];
+  const body = [`中转节点 ID：${node?.id || ''}`];
+  if (targets.length) {
+    body.push(`注意：当前有 ${targets.length} 台 SSH 主机使用此中转，删除后会立即断开该中转与所有活跃隧道，这些主机将无法继续通过此中转连接：`);
+    body.push(targets.map(t => `${t.alias}（${t.owner_project ? (t.owner_project_name || t.owner_project) : '全局主机'}）`));
+  } else {
+    body.push('当前没有 SSH 主机关联此中转。删除后会立即断开该中转连接并从列表中移除，此操作不可逆。');
+  }
+  return askConfirm({
+    title: `删除反向中转「${node?.name || node?.id || ''}」？`,
+    body,
+    action: '删除中转',
+    danger: true,
+  });
+}
+
+function sshPublicKeyBlock(initialOptions = {}) {
+  const root = element('div', '', 'ssh-pubkey-card');
+  root.dataset.testid = initialOptions.cardTestId || 'ssh-pubkey-card';
+
+  let state = {
+    title: initialOptions.title || '系统生成的 SSH 公钥（无需手动提供私钥）',
+    authorizedKey: initialOptions.authorizedKey || '',
+    emptyText: initialOptions.emptyText || '（旧密码记录尚未生成密钥，请先保存以升级为系统生成密钥）',
+    loading: Boolean(initialOptions.loading),
+    error: initialOptions.error || '',
+    username: initialOptions.username || '',
+    hasJump: Boolean(initialOptions.hasJump),
+    jumpAddress: initialOptions.jumpAddress || '',
+    targetOs: initialOptions.defaultOs === 'windows' ? 'windows' : 'posix',
+    userPickedOs: false,
+    regenerateLabel: initialOptions.regenerateLabel || '',
+    regenerateDanger: Boolean(initialOptions.regenerateDanger),
+    regenerateTestId: initialOptions.regenerateTestId || '',
+    onRegenerate: typeof initialOptions.onRegenerate === 'function' ? initialOptions.onRegenerate : null,
+    onRetry: typeof initialOptions.onRetry === 'function' ? initialOptions.onRetry : null,
+    steps: Array.isArray(initialOptions.steps) ? initialOptions.steps : null,
+  };
+
+  const head = element('div', '', 'ssh-pubkey-head');
+  const titleEl = element('strong', state.title);
+  head.append(titleEl);
+
+  let regenBtn = null;
+  if (state.onRegenerate && state.regenerateLabel) {
+    regenBtn = button(
+      state.regenerateLabel,
+      () => state.onRegenerate(),
+      state.regenerateDanger ? 'quiet destructive ssh-mini-btn' : 'quiet ssh-mini-btn',
+    );
+    if (state.regenerateTestId) regenBtn.dataset.testid = state.regenerateTestId;
+    head.append(regenBtn);
+  }
+
+  const pubPre = element('pre', '', 'code ssh-pubkey-pre');
+  pubPre.dataset.testid = initialOptions.pubKeyTestId || 'ssh-public-key-text';
+
+  const errorRow = element('div', '', 'ssh-pubkey-error-row');
+  const errorText = element('p', '', 'ssh-target-status view-error');
+  errorText.setAttribute('role', 'alert');
+  let retryBtn = null;
+  if (state.onRetry) {
+    retryBtn = button('重试生成公钥', () => state.onRetry(), 'btn-secondary ssh-mini-btn');
+    retryBtn.dataset.testid = 'ssh-retry-draft-key';
+    errorRow.append(errorText, retryBtn);
+  } else {
+    errorRow.append(errorText);
+  }
+
+  const osSwitch = element('div', '', 'ssh-mode-switch');
+  osSwitch.setAttribute('role', 'group');
+  osSwitch.setAttribute('aria-label', '选择目标主机系统以生成公钥配置命令');
+  const posixBtn = button('Linux / macOS 一键配置命令', () => {
+    state.userPickedOs = true;
+    if (state.targetOs !== 'posix') {
+      state.targetOs = 'posix';
+      render();
+    }
+  }, 'btn-secondary ssh-mode-btn is-active');
+  posixBtn.dataset.sshPubOs = 'posix';
+  const winBtn = button('Windows OpenSSH 一键配置命令', () => {
+    state.userPickedOs = true;
+    if (state.targetOs !== 'windows') {
+      state.targetOs = 'windows';
+      render();
+    }
+  }, 'quiet ssh-mode-btn');
+  winBtn.dataset.sshPubOs = 'windows';
+  osSwitch.append(posixBtn, winBtn);
+
+  const installCmdPre = element('pre', '', 'code compute-node-command');
+  installCmdPre.dataset.testid = 'ssh-authorized-keys-cmd';
+  const osNote = element('p', '', 'muted ssh-target-meta');
+  const jumpNote = element('p', '', 'muted ssh-target-meta ssh-pubkey-jump-note');
+  jumpNote.dataset.testid = 'ssh-pubkey-jump-note';
+
+  const copyStatus = element('p', '', 'ssh-target-status muted');
+  copyStatus.setAttribute('role', 'status');
+
+  const copyPubBtn = button('复制公钥', () => sshCopyText(state.authorizedKey, copyStatus, '已复制系统生成的 SSH 公钥。'), 'btn-secondary');
+  copyPubBtn.dataset.testid = 'ssh-copy-public-key';
+  const copyInstallBtn = button('复制公钥配置命令', () => sshCopyText(installCmdPre.textContent || '', copyStatus, '已复制目标机公钥配置命令，使用目标用户登录机器粘贴执行即可。'), 'btn-secondary');
+  copyInstallBtn.dataset.testid = 'ssh-copy-auth-cmd';
+
+  const pubActions = element('div', '', 'actions');
+  pubActions.append(copyPubBtn, copyInstallBtn);
+
+  const stepsList = element('ol', '', 'ssh-guide-steps');
+  let lastStepsKey = '';
+
+  const render = () => {
+    titleEl.textContent = state.title;
+    if (regenBtn) regenBtn.disabled = state.loading;
+
+    const hasKey = Boolean(state.authorizedKey);
+    if (state.loading) {
+      pubPre.textContent = '正在由控制面生成专用 Ed25519 SSH 公钥…';
+    } else if (hasKey) {
+      pubPre.textContent = state.authorizedKey;
+    } else {
+      pubPre.textContent = state.emptyText;
+    }
+
+    errorRow.hidden = !state.error;
+    if (state.error) errorText.textContent = state.error;
+
+    posixBtn.setAttribute('aria-pressed', state.targetOs === 'posix' ? 'true' : 'false');
+    winBtn.setAttribute('aria-pressed', state.targetOs === 'windows' ? 'true' : 'false');
+    posixBtn.className = state.targetOs === 'posix' ? 'btn-secondary ssh-mode-btn is-active' : 'quiet ssh-mode-btn';
+    winBtn.className = state.targetOs === 'windows' ? 'btn-secondary ssh-mode-btn is-active' : 'quiet ssh-mode-btn';
+
+    osSwitch.hidden = !hasKey;
+    installCmdPre.hidden = !hasKey;
+    installCmdPre.textContent = hasKey ? sshBuildAuthorizedKeyInstallCommand(state.authorizedKey, state.targetOs) : '';
+    copyPubBtn.disabled = !hasKey || state.loading;
+    copyInstallBtn.disabled = !hasKey || state.loading;
+
+    const userLabel = state.username ? `目标用户（${state.username}）` : '目标登录用户';
+    osNote.textContent = !hasKey
+      ? '控制面仅保存加密私钥（绝不进入容器或浏览器），无需手动上传私钥。'
+      : (state.targetOs === 'windows'
+        ? `请以${userLabel}在目标主机 PowerShell 执行；命令会通过 whoami /groups 检查 Windows Administrators 组成员身份（即使非提权终端也能识别并提示「以管理员身份运行」写入 %ProgramData%\\ssh\\administrators_authorized_keys 及修正 ACL），普通用户直接写入 ~/.ssh/authorized_keys。`
+        : `请以${userLabel}在目标主机终端执行，命令会自动创建 ~/.ssh、去重写入公钥并设置 700/600 权限（目标机 sshd 须开启 PubkeyAuthentication yes）。`);
+
+    jumpNote.hidden = !state.hasJump;
+    if (state.hasJump) {
+      jumpNote.textContent = state.jumpAddress
+        ? `已启用跳板机（${state.jumpAddress}）：请将上方同一份公钥同时添加到跳板机与目标机的 authorized_keys。`
+        : '已启用跳板机：请将上方同一份公钥同时添加到跳板机与目标机的 authorized_keys。';
+    }
+
+    if (Array.isArray(state.steps) && state.steps.length) {
+      stepsList.hidden = false;
+      const key = JSON.stringify(state.steps);
+      if (key !== lastStepsKey) {
+        lastStepsKey = key;
+        stepsList.replaceChildren(...state.steps.map(t => element('li', t)));
+      }
+    } else {
+      stepsList.hidden = true;
+    }
+  };
+
+  render();
+  root.append(head, pubPre, errorRow, osSwitch, installCmdPre, osNote, jumpNote, pubActions, copyStatus, stepsList);
+
+  return {
+    root,
+    focusEl: copyPubBtn,
+    statusEl: copyStatus,
+    setOsAuto(nextOs) {
+      if (state.userPickedOs) return;
+      const normalized = nextOs === 'windows' ? 'windows' : 'posix';
+      if (state.targetOs !== normalized) {
+        state.targetOs = normalized;
+        render();
+      }
+    },
+    update(patch = {}) {
+      let changed = false;
+      for (const [k, v] of Object.entries(patch)) {
+        if (k === 'steps') {
+          if (JSON.stringify(state.steps) !== JSON.stringify(v)) { changed = true; break; }
+        } else if (state[k] !== v) {
+          changed = true;
+          break;
+        }
+      }
+      if (!changed) return;
+      state = { ...state, ...patch };
+      render();
+    },
+  };
 }
 
 function sshRelayStatusBadgeInfo(status, connected) {
@@ -396,6 +652,10 @@ function sshRelayDownloadSection(initialOptions = {}) {
     explicitLoopback: Boolean(initialOptions.explicitLoopback),
     applyPolicy: Boolean(initialOptions.applyPolicy),
     showPlatformBar: initialOptions.showPlatformBar !== false,
+    canIncludePubkey: Boolean(initialOptions.canIncludePubkey),
+    includePubkey: Boolean(initialOptions.includePubkey),
+    authorizedKey: initialOptions.authorizedKey || '',
+    onIncludePubkeyChange: typeof initialOptions.onIncludePubkeyChange === 'function' ? initialOptions.onIncludePubkeyChange : null,
     onPlatformChange: typeof initialOptions.onPlatformChange === 'function' ? initialOptions.onPlatformChange : null,
     onIssueToken: typeof initialOptions.onIssueToken === 'function' ? initialOptions.onIssueToken : null,
   };
@@ -430,6 +690,21 @@ function sshRelayDownloadSection(initialOptions = {}) {
   let lastGateKey = null;
 
   const cmdWrap = element('div', '', 'ssh-relay-command-wrap');
+  const includePubkeyWrap = checkbox(
+    'relay_include_pubkey',
+    state.includePubkey,
+    '一条命令同时写入当前用户 SSH 公钥并启动中转（终端用户与上方 SSH 登录用户名一致时勾选）',
+  );
+  const includePubkeyCheckbox = includePubkeyWrap.querySelector('input');
+  includePubkeyCheckbox.dataset.testid = 'ssh-relay-include-pubkey';
+  includePubkeyWrap.hidden = true;
+  includePubkeyCheckbox.addEventListener('change', () => {
+    state.includePubkey = Boolean(includePubkeyCheckbox.checked);
+    sshTargetAnnounce(copyStatus, '', false);
+    render();
+    if (state.onIncludePubkeyChange) state.onIncludePubkeyChange(state.includePubkey);
+  });
+
   const cmdLabel = element('p', '', 'muted ssh-relay-command-label');
   const cmdPre = element('pre', '', 'code compute-node-command');
   cmdPre.dataset.testid = 'ssh-relay-command';
@@ -441,14 +716,16 @@ function sshRelayDownloadSection(initialOptions = {}) {
   const copyCmdBtn = button('复制完整运行命令', () => sshCopyText(
     cmdPre.textContent || '',
     copyStatus,
-    state.pairingToken ? '已复制完整运行命令到剪贴板，粘贴到目标主机终端执行即可。' : '已复制启动命令到剪贴板。',
+    state.pairingToken && state.canIncludePubkey && state.includePubkey && state.authorizedKey
+      ? '已复制合并命令（配置公钥 + 启动中转），使用目标 SSH 用户在终端执行即可。'
+      : (state.pairingToken ? '已复制完整运行命令到剪贴板，粘贴到目标主机终端执行即可。' : '已复制启动命令到剪贴板。'),
   ), 'btn-secondary');
   copyCmdBtn.dataset.testid = 'ssh-relay-copy-command';
   cmdActions.append(copyCmdBtn);
 
   const tokenHint = note('');
   tokenHint.className = 'muted ssh-relay-token-hint';
-  cmdWrap.append(cmdLabel, cmdPre, cmdActions, copyStatus, tokenHint);
+  cmdWrap.append(includePubkeyWrap, cmdLabel, cmdPre, cmdActions, copyStatus, tokenHint);
 
   const manageBlock = sshRelayManagementCommandsBlock(state.selectedPlatform, {
     nodeId: state.nodeId,
@@ -543,6 +820,10 @@ function sshRelayDownloadSection(initialOptions = {}) {
     manageBlock.update(selectedSpec.platform, cmdOpts);
 
     const gateKey = JSON.stringify([Boolean(fullCmd), state.hasNode, state.nodeOnline, state.nodeStatus, state.applyPolicy, Boolean(state.onIssueToken)]);
+    const showIncludePubkey = Boolean(fullCmd && state.canIncludePubkey && state.authorizedKey);
+    includePubkeyWrap.hidden = !showIncludePubkey;
+    includePubkeyCheckbox.checked = Boolean(state.includePubkey);
+    const combinePubkey = Boolean(showIncludePubkey && state.includePubkey);
     if (fullCmd) {
       cmdWrap.hidden = false;
       manageBlock.root.hidden = false;
@@ -551,16 +832,25 @@ function sshRelayDownloadSection(initialOptions = {}) {
         lastGateKey = gateKey;
         cmdGate.replaceChildren();
       }
-      cmdLabel.textContent = isWin
-        ? (state.background
-          ? '在 Windows PowerShell 拷贝并执行（自动下载校验并后台守护运行，写入日志文件）：'
-          : '在 Windows PowerShell 拷贝并执行（自动下载校验并前台调试运行）：')
-        : (state.background
-          ? '在目标主机终端拷贝并执行（自动下载校验并后台守护运行，写入日志文件）：'
-          : '在目标主机终端拷贝并执行（自动下载校验并前台调试运行）：');
-      cmdPre.textContent = fullCmd;
-      copyCmdBtn.textContent = '复制完整运行命令';
+      if (combinePubkey) {
+        cmdLabel.textContent = isWin
+          ? '在 Windows PowerShell 拷贝并执行（一条命令完成：写入 SSH 公钥 + 下载校验并启动反向中转）：'
+          : '在目标主机终端拷贝并执行（一条命令完成：写入 SSH 公钥 + 下载校验并启动反向中转）：';
+        cmdPre.textContent = sshRelayBuildCombinedCommand(selectedSpec.platform, fullCmd, state.authorizedKey);
+        copyCmdBtn.textContent = '复制合并命令（公钥 + 启动中转）';
+      } else {
+        cmdLabel.textContent = isWin
+          ? (state.background
+            ? '在 Windows PowerShell 拷贝并执行（自动下载校验并后台守护运行，写入日志文件）：'
+            : '在 Windows PowerShell 拷贝并执行（自动下载校验并前台调试运行）：')
+          : (state.background
+            ? '在目标主机终端拷贝并执行（自动下载校验并后台守护运行，写入日志文件）：'
+            : '在目标主机终端拷贝并执行（自动下载校验并前台调试运行）：');
+        cmdPre.textContent = fullCmd;
+        copyCmdBtn.textContent = '复制完整运行命令';
+      }
       const summaryParts = [];
+      if (combinePubkey) summaryParts.push('含写入当前用户 SSH 公钥');
       if (state.background) summaryParts.push('后台常驻守护并自动轮转日志');
       else summaryParts.push('前台调试运行');
       if (state.clearAllowTargets) summaryParts.push('重置历史目标白名单');
@@ -881,7 +1171,6 @@ function sshTargetSetupGuide({
   box.dataset.testid = 'ssh-setup-guide';
 
   let currentTarget = { ...target };
-  let targetOs = 'posix';
   let relayPlatform = relayContext?.platform || 'linux-amd64';
 
   const head = element('div', '', 'ssh-setup-guide-head');
@@ -899,56 +1188,11 @@ function sshTargetSetupGuide({
   const summaryNote = element(
     'p',
     justSaved
-      ? `主机「${currentTarget.alias}」已保存！系统已自动生成专用 Ed25519 私钥并加密保存在控制面。请按下方步骤将公钥添加到目标机器，完成后点击「测试连接」验证并启用；也可先关闭，稍后随时在列表中测试。`
+      ? `主机「${currentTarget.alias}」已保存！专用 Ed25519 私钥已加密保存在控制面。确认目标机器已写入下方公钥后，点击「测试连接」验证并启用；也可先关闭，稍后随时在列表中测试。`
       : `该主机的 SSH 私钥由系统自动生成并加密保存在控制面（绝不进入容器或浏览器）。将下方公钥添加到目标机器的 authorized_keys 后即可通过「测试连接」核验启用。`,
     'ssh-key-only-notice',
   );
 
-  const copyStatus = element('p', '', 'ssh-target-status muted');
-  copyStatus.setAttribute('role', 'status');
-
-  // Public key card
-  const pubBlock = element('div', '', 'ssh-pubkey-card');
-  pubBlock.dataset.testid = 'ssh-pubkey-card';
-  const pubKeyText = currentTarget.authorized_key || '';
-  const pubPre = element('pre', pubKeyText || '（旧密码记录尚未生成密钥，请先编辑保存升级为系统生成密钥）', 'code ssh-pubkey-pre');
-  pubPre.dataset.testid = 'ssh-public-key-text';
-
-  const copyPubBtn = button('复制公钥', () => sshCopyText(pubKeyText, copyStatus, '已复制系统生成的 SSH 公钥。'), 'btn-secondary');
-  copyPubBtn.dataset.testid = 'ssh-copy-public-key';
-  copyPubBtn.disabled = !pubKeyText;
-
-  // Target OS switch for one-click authorized_keys setup command
-  const osSwitch = element('div', '', 'ssh-mode-switch');
-  osSwitch.setAttribute('role', 'group');
-  osSwitch.setAttribute('aria-label', '选择目标主机系统以生成公钥配置命令');
-  const posixBtn = button('Linux / macOS 一键配置命令', () => setTargetOs('posix'), 'btn-secondary ssh-mode-btn is-active');
-  posixBtn.dataset.sshPubOs = 'posix';
-  const winBtn = button('Windows OpenSSH 一键配置命令', () => setTargetOs('windows'), 'quiet ssh-mode-btn');
-  winBtn.dataset.sshPubOs = 'windows';
-  osSwitch.append(posixBtn, winBtn);
-
-  const installCmdPre = element('pre', '', 'code compute-node-command');
-  installCmdPre.dataset.testid = 'ssh-authorized-keys-cmd';
-  const copyInstallBtn = button('复制公钥配置命令', () => sshCopyText(installCmdPre.textContent || '', copyStatus, '已复制目标机公钥配置命令，使用目标用户登录机器粘贴执行即可。'), 'btn-secondary');
-  copyInstallBtn.dataset.testid = 'ssh-copy-auth-cmd';
-  copyInstallBtn.disabled = !pubKeyText;
-  const osNote = element('p', '', 'muted ssh-target-meta');
-
-  const setTargetOs = nextOs => {
-    targetOs = nextOs;
-    posixBtn.setAttribute('aria-pressed', nextOs === 'posix' ? 'true' : 'false');
-    winBtn.setAttribute('aria-pressed', nextOs === 'windows' ? 'true' : 'false');
-    posixBtn.className = nextOs === 'posix' ? 'btn-secondary ssh-mode-btn is-active' : 'quiet ssh-mode-btn';
-    winBtn.className = nextOs === 'windows' ? 'btn-secondary ssh-mode-btn is-active' : 'quiet ssh-mode-btn';
-    installCmdPre.textContent = pubKeyText ? sshBuildAuthorizedKeyInstallCommand(pubKeyText, nextOs) : '';
-    osNote.textContent = nextOs === 'windows'
-      ? `请以目标用户（${currentTarget.username || '对应账号'}）在 PowerShell 执行；命令会通过 whoami /groups 检查 Windows Administrators 组成员身份（即使非提权终端也能识别并提示「以管理员身份运行」写入 %ProgramData%\\ssh\\administrators_authorized_keys 及修正 ACL），普通用户直接写入 ~/.ssh/authorized_keys。`
-      : `请以目标用户（${currentTarget.username || '对应账号'}）在目标主机终端执行，命令会自动创建 ~/.ssh、去重写入公钥并设置 700/600 权限。`;
-  };
-  setTargetOs('posix');
-
-  const guideSteps = element('ol', '', 'ssh-guide-steps');
   const stepItems = [
     `目标连接地址：${sshTargetAddressText(currentTarget)}${currentTarget.relay_node ? `（经反向中转：${currentTarget.relay_node_name || currentTarget.relay_node}）` : ''}。`,
     '使用上方目标登录用户登录到被连接的机器，执行「一键配置命令」（或手动将上方公钥追加到 ~/.ssh/authorized_keys 新行）。',
@@ -957,20 +1201,16 @@ function sshTargetSetupGuide({
     stepItems.push(`当前配置了跳板机（${currentTarget.jump_address}），请将同一份系统公钥一并添加到跳板机的 ~/.ssh/authorized_keys。`);
   }
   stepItems.push('确保目标机 sshd 已启用公钥认证（PubkeyAuthentication yes），完成后点击下方「测试连接」核验主机指纹并启用。');
-  for (const text of stepItems) guideSteps.append(element('li', text));
 
-  const pubActions = element('div', '', 'actions');
-  pubActions.append(copyPubBtn, copyInstallBtn);
-  pubBlock.append(
-    element('strong', '系统生成的 SSH 公钥（无需手动提供私钥）'),
-    pubPre,
-    osSwitch,
-    installCmdPre,
-    osNote,
-    pubActions,
-    copyStatus,
-    guideSteps,
-  );
+  const pubBlock = sshPublicKeyBlock({
+    title: '系统生成的 SSH 公钥（无需手动提供私钥）',
+    authorizedKey: currentTarget.authorized_key || '',
+    username: currentTarget.username || '',
+    hasJump: Boolean(currentTarget.has_jump),
+    jumpAddress: currentTarget.jump_address || '',
+    defaultOs: relayPlatform === 'windows-amd64' ? 'windows' : 'posix',
+    steps: stepItems,
+  });
 
   // Optional reverse relay command & management reminder block
   let relayExtra = null;
@@ -1091,13 +1331,22 @@ function sshTargetSetupGuide({
   const footerActions = element('div', '', 'actions form-actions');
   footerActions.append(testBtn, closeBtn);
 
-  box.append(head, summaryNote, pubBlock);
+  box.append(head, summaryNote, pubBlock.root);
   if (relayExtra) box.append(relayExtra);
   box.append(testStatus, footerActions);
-  return { root: box, focusEl: copyPubBtn };
+  return { root: box, focusEl: pubBlock.focusEl };
 }
 
-function sshTargetEditorForm({ target = null, scopeLabel, headingLevel = 'h4', onSave, onCancel, isLive = () => true }) {
+function sshTargetEditorForm({
+  target = null,
+  basePath = '/api/ssh-targets',
+  scopeLabel,
+  headingLevel = 'h4',
+  onSave,
+  onCancel,
+  onRelaysChanged = null,
+  isLive = () => true,
+}) {
   const form = element('form', '', 'project-form ssh-target-editor');
   form.dataset.testid = 'ssh-target-editor-form';
 
@@ -1121,13 +1370,23 @@ function sshTargetEditorForm({ target = null, scopeLabel, headingLevel = 'h4', o
   let relayNodes = [];
   let relayLoaded = false;
   let relayLoading = false;
+  let deletingRelay = false;
   let selectedRelayId = initialRelayNode || '';
   let binariesCatalog = null;
   let issuedRelayToken = null;
   let issuedRelayNodeId = null;
   let generatingRelay = false;
+  let relayIncludePubkey = false;
   let relayPollTimer = null;
   let lastOnlineNodeId = null;
+  let relayLoadRevision = 0;
+
+  let draftKeyToken = null;
+  let draftPublicKey = '';
+  let draftLoading = !target;
+  let draftError = '';
+  let draftRevision = 0;
+  let submitBusy = false;
 
   const stopRelayPolling = () => {
     if (relayPollTimer !== null) {
@@ -1146,7 +1405,9 @@ function sshTargetEditorForm({ target = null, scopeLabel, headingLevel = 'h4', o
 
   const securityNotice = element(
     'p',
-    '仅支持 SSH 密钥认证，不支持密码登录。系统会自动为每台主机生成专用 Ed25519 私钥并加密保存在控制面，您无需填写私钥——保存后按指引将系统给出的公钥配置到目标机器即可，且支持先保存、稍后再测试连接。',
+    target
+      ? '仅支持 SSH 密钥认证，不支持密码登录。专用 Ed25519 私钥由控制面加密保存（绝不进入容器或浏览器），您无需填写私钥，可随时核对下方公钥、保存更改或直接测试连接。'
+      : '仅支持 SSH 密钥认证，不支持密码登录。系统已自动为您预生成专用 Ed25519 密钥对（私钥加密留在控制面，绝不进入容器或浏览器）——配置下方公钥后可直接「测试连接并保存」一步启用，也可先保存、稍后再测试。',
     'ssh-key-only-notice',
   );
   securityNotice.dataset.testid = 'ssh-key-only-notice';
@@ -1190,14 +1451,22 @@ function sshTargetEditorForm({ target = null, scopeLabel, headingLevel = 'h4', o
   const directJumpBox = element('div', '', 'ssh-jump-group');
   directJumpBox.append(
     field('跳板主机地址（username@ip:port）', jumpAddress),
-    note('无需先单独登记跳板机；请将系统生成的同一份 SSH 公钥同时添加到跳板机与目标机的 authorized_keys。'),
+    note('无需先单独登记跳板机；请将下方同一份系统生成的 SSH 公钥同时添加到跳板机与目标机的 authorized_keys。'),
   );
 
   const directBasicGrid = element('div', '', 'field-grid');
   directBasicGrid.append(aliasField, addressField);
+  const directPubKeySlot = element('div', '', 'ssh-pubkey-slot');
   const directSection = element('div', '', 'ssh-direct-section');
   directSection.dataset.testid = 'ssh-direct-section';
-  directSection.append(directBasicGrid, directAddressHint, directUseJumpWrap, directJumpBox);
+  directSection.append(
+    makeStepHead(1, '填写目标主机连接信息'),
+    directBasicGrid,
+    directAddressHint,
+    directUseJumpWrap,
+    directJumpBox,
+    directPubKeySlot,
+  );
 
   // Reverse relay mode — Step 1: fill ALL human-understandable info BEFORE generating the command!
   const relayPanel = element('div', '', 'ssh-relay-panel');
@@ -1236,9 +1505,45 @@ function sshTargetEditorForm({ target = null, scopeLabel, headingLevel = 'h4', o
   }, 'quiet');
   relayRefreshBtn.dataset.testid = 'ssh-relay-refresh';
 
+  const relayDeleteBtn = button('删除所选中转', async () => {
+    const selected = relayNodes.find(n => n.id === selectedRelayId) || null;
+    if (!selected || deletingRelay) return;
+    const confirmed = await sshConfirmDeleteRelayNode(selected);
+    if (!confirmed || !isLive()) return;
+    deletingRelay = true;
+    relayDeleteBtn.disabled = true;
+    sshTargetAnnounce(relayPanelStatus, '', false);
+    try {
+      await api(`/api/nodes/${encodeURIComponent(selected.id)}`, 'DELETE', { confirm: true });
+      if (!isLive()) return;
+      const removedId = selected.id;
+      const removedName = selected.name;
+      relayNodes = relayNodes.filter(n => n.id !== removedId);
+      if (selectedRelayId === removedId) selectedRelayId = '';
+      if (issuedRelayNodeId === removedId) {
+        issuedRelayNodeId = null;
+        issuedRelayToken = null;
+      }
+      if (justCreatedRelayNodeId === removedId) justCreatedRelayNodeId = null;
+      if (hydratedRelayNodeId === removedId) hydratedRelayNodeId = null;
+      if (!relayNodes.length) relaySource = 'new';
+      renderRelaySelection();
+      syncFormState();
+      sshTargetAnnounce(relayPanelStatus, `已删除反向中转「${removedName}」。`, false);
+      if (onRelaysChanged) void Promise.resolve(onRelaysChanged({ action: 'deleted', nodeId: removedId })).catch(() => {});
+    } catch (err) {
+      if (isLive()) sshTargetAnnounce(relayPanelStatus, '删除反向中转失败：' + sshTargetErrorText(err), true);
+    } finally {
+      deletingRelay = false;
+      if (isLive()) renderRelaySelection();
+    }
+  }, 'quiet destructive');
+  relayDeleteBtn.dataset.testid = 'ssh-relay-delete-selected';
+  relayDeleteBtn.disabled = true;
+
   const relayPickerRow = element('div', '', 'ssh-relay-picker-row');
   const relayPickerActions = element('div', '', 'actions ssh-relay-picker-actions');
-  relayPickerActions.append(relayRefreshBtn);
+  relayPickerActions.append(relayRefreshBtn, relayDeleteBtn);
   relayPickerRow.append(field('选择已有反向中转', relaySelect), relayPickerActions);
 
   // Target machine choice: Local (the machine running relay) vs Other LAN machine
@@ -1310,7 +1615,7 @@ function sshTargetEditorForm({ target = null, scopeLabel, headingLevel = 'h4', o
   );
   relayJumpBox.append(
     relayJumpGrid,
-    note('勾选后，生成的运行命令会自动放行该跳板机地址，请将系统生成的 SSH 公钥同时添加到跳板机与目标机。'),
+    note('勾选后，生成的运行命令会自动放行该跳板机地址，请将下方第 2 步系统生成的 SSH 公钥同时添加到跳板机与目标机。'),
   );
 
   // Client runtime settings (platform, background daemon vs foreground, log file, extra CIDR/loopback policy)
@@ -1401,7 +1706,99 @@ function sshTargetEditorForm({ target = null, scopeLabel, headingLevel = 'h4', o
     extraPolicyDetails,
   );
 
-  // Step 2 inside relay mode: Generate complete command CTA + output panel
+  // Step 2 (shared across Direct & Relay modes): live system-generated SSH public key & one-click setup command!
+  const currentAuthorizedKey = () => {
+    if (!target) {
+      return draftPublicKey ? sshFormatAuthorizedKey(draftPublicKey, alias.value.trim()) : '';
+    }
+    if (!target.legacy_password && target.authorized_key) {
+      return sshFormatAuthorizedKey(target.authorized_key, alias.value.trim() || target.alias);
+    }
+    return '';
+  };
+
+  const loadDraftKey = async () => {
+    if (target) return;
+    const version = ++draftRevision;
+    draftLoading = true;
+    draftError = '';
+    syncPublicKeyBlock();
+    try {
+      const aliasVal = alias.value.trim();
+      const res = await api(`${basePath}/key-draft`, 'POST', aliasVal ? { alias: aliasVal } : {});
+      if (version !== draftRevision || !isLive()) return;
+      draftKeyToken = typeof res?.draft_key_token === 'string' ? res.draft_key_token : null;
+      draftPublicKey = typeof res?.public_key === 'string' && res.public_key
+        ? res.public_key
+        : (typeof res?.authorized_key === 'string' ? res.authorized_key : '');
+      draftLoading = false;
+      draftError = draftKeyToken && draftPublicKey ? '' : '未收到有效的预生成 SSH 公钥，请重试或直接先保存配置。';
+    } catch (err) {
+      if (version !== draftRevision || !isLive()) return;
+      draftKeyToken = null;
+      draftPublicKey = '';
+      draftLoading = false;
+      draftError = '预生成 SSH 公钥失败：' + sshTargetErrorText(err) + '（可点「重试生成公钥」，或先保存配置由系统自动生成）';
+    }
+    syncFormState();
+    if (mode === 'relay') renderRelaySelection();
+  };
+
+  const pubKeyStepSection = element('div', '', 'ssh-pubkey-step');
+  pubKeyStepSection.dataset.testid = 'ssh-editor-pubkey-step';
+  pubKeyStepSection.hidden = Boolean(target?.legacy_password);
+
+  const pubKeyBlock = sshPublicKeyBlock(
+    target
+      ? {
+          cardTestId: 'ssh-edit-pubkey-box',
+          pubKeyTestId: 'ssh-public-key-text',
+          title: '系统已生成的 SSH 公钥（无需填写私钥）',
+          authorizedKey: currentAuthorizedKey(),
+          username: target.username || '',
+          hasJump: Boolean(target.has_jump),
+          jumpAddress: target.jump_address || '',
+          regenerateLabel: '重新生成密钥对',
+          regenerateDanger: true,
+          regenerateTestId: 'ssh-rotate-key-btn',
+          onRegenerate: async () => {
+            const ok = await askConfirm({
+              title: `为主机「${target.alias}」重新生成 SSH 密钥对？`,
+              body: [
+                '控制面将生成一对新的 Ed25519 密钥并立即替换旧私钥，当前活跃 SSH 隧道将断开。',
+                '主机状态将变为「待测试」，您需要将新公钥重新配置到目标机器后再测试启用。',
+              ],
+              action: '重新生成密钥',
+              danger: true,
+            });
+            if (!ok || !isLive()) return;
+            try {
+              stopRelayPolling();
+              await onSave({ regenerate_key: true }, { rotatedKey: true });
+            } catch (err) {
+              if (isLive()) sshTargetAnnounce(pubKeyBlock.statusEl, sshTargetErrorText(err), true);
+            }
+          },
+        }
+      : {
+          cardTestId: 'ssh-draft-pubkey-box',
+          pubKeyTestId: 'ssh-public-key-text',
+          title: '系统已预生成专用 SSH 公钥（无需填写私钥，配置后即可直接测试启用）',
+          authorizedKey: '',
+          loading: true,
+          regenerateLabel: '换一对新公钥',
+          regenerateDanger: false,
+          regenerateTestId: 'ssh-refresh-draft-key',
+          onRegenerate: () => { void loadDraftKey(); },
+          onRetry: () => { void loadDraftKey(); },
+        },
+  );
+  pubKeyStepSection.append(
+    makeStepHead(2, target ? '目标机 SSH 公钥配置' : '配置目标机 SSH 公钥（已自动生成，无需先保存）'),
+    pubKeyBlock.root,
+  );
+
+  // Step 3 inside relay mode: Generate complete command CTA + output panel
   const relayPanelStatus = element('p', '', 'ssh-target-status muted');
   relayPanelStatus.setAttribute('role', 'status');
   const relayNodeStatusHost = element('div', '', 'ssh-relay-node-status');
@@ -1452,6 +1849,7 @@ function sshTargetEditorForm({ target = null, scopeLabel, headingLevel = 'h4', o
           relaySource = 'existing';
           issuedRelayNodeId = node.id;
           issuedRelayToken = created?.pairing_token || null;
+          if (onRelaysChanged) void Promise.resolve(onRelaysChanged({ action: 'created', nodeId: node.id })).catch(() => {});
         }
         sshTargetAnnounce(relayPanelStatus, `已创建反向中转「${node?.name || name}」并生成完整运行命令，复制到目标机终端执行即可。`, false);
       } else {
@@ -1487,6 +1885,7 @@ function sshTargetEditorForm({ target = null, scopeLabel, headingLevel = 'h4', o
     hasNode: Boolean(selectedRelayId),
     nodeId: selectedRelayId || null,
     showPlatformBar: false,
+    onIncludePubkeyChange: checked => { relayIncludePubkey = Boolean(checked); },
     onIssueToken: () => generateRelayCommand(),
   });
 
@@ -1501,12 +1900,13 @@ function sshTargetEditorForm({ target = null, scopeLabel, headingLevel = 'h4', o
   const relayInstallFoldBody = relayInstallFold.lastElementChild;
 
   const relayStep1Head = makeStepHead(1, '填写中转与目标机器信息');
-  const relayStep2Head = makeStepHead(2, '生成完整运行命令并执行');
+  const relayPubKeySlot = element('div', '', 'ssh-pubkey-slot');
+  const relayStep3Head = makeStepHead(3, '生成完整运行命令并启动中转');
   const relayAliasSlot = element('div', '', 'field-grid');
 
   relayPanel.append(
     relayStep1Head,
-    note('适用于目标主机位于办公室局域网、家庭宽带或 NAT 后无公网 IP 的场景。先填写下方信息，最后点一次按钮即可生成完整运行命令（含后台守护、日志与停止/重启命令），无需手工改参数。'),
+    note('适用于目标主机位于办公室局域网、家庭宽带或 NAT 后无公网 IP 的场景。填完基本信息后，即可直接看到第 2 步系统公钥并在第 3 步生成完整运行命令（本机场景还可勾选合并成一条命令一次粘贴完成）。'),
     relaySourceWrap,
     relayAliasSlot,
     relayPickerRow,
@@ -1516,7 +1916,8 @@ function sshTargetEditorForm({ target = null, scopeLabel, headingLevel = 'h4', o
     relayUseJumpWrap,
     relayJumpBox,
     runtimeBox,
-    relayStep2Head,
+    relayPubKeySlot,
+    relayStep3Head,
     generateRow,
     relayNodeStatusHost,
     relayPanelStatus,
@@ -1524,63 +1925,53 @@ function sshTargetEditorForm({ target = null, scopeLabel, headingLevel = 'h4', o
     relayInstallFold,
   );
 
-  // Existing target's system-generated SSH public key preview + optional rotation inside Edit mode
-  let editKeySection = null;
-  if (target && !target.legacy_password && target.authorized_key) {
-    editKeySection = element('div', '', 'ssh-pubkey-card ssh-edit-key-box');
-    editKeySection.dataset.testid = 'ssh-edit-pubkey-box';
-    const keyStatus = element('p', '', 'ssh-target-status muted');
-    keyStatus.setAttribute('role', 'status');
-    const pubPre = element('pre', target.authorized_key, 'code ssh-pubkey-pre');
-    pubPre.dataset.testid = 'ssh-edit-public-key';
-    const keyActions = element('div', '', 'actions');
-    const copyPub = button('复制当前公钥', () => sshCopyText(target.authorized_key, keyStatus, '已复制当前主机公钥。'), 'quiet');
-    const copyCmd = button('复制公钥配置命令', () => sshCopyText(sshBuildAuthorizedKeyInstallCommand(target.authorized_key, 'posix'), keyStatus, '已复制 Linux/macOS 公钥配置命令。'), 'quiet');
-    const rotateBtn = button('重新生成密钥对', async () => {
-      const ok = await askConfirm({
-        title: `为主机「${target.alias}」重新生成 SSH 密钥对？`,
-        body: [
-          '控制面将生成一对新的 Ed25519 密钥并立即替换旧私钥，当前活跃 SSH 隧道将断开。',
-          '主机状态将变为「待测试」，您需要将新公钥重新配置到目标机器后再测试启用。',
-        ],
-        action: '重新生成密钥',
-        danger: true,
-      });
-      if (!ok || !isLive()) return;
-      rotateBtn.disabled = true;
-      try {
-        stopRelayPolling();
-        await onSave({ regenerate_key: true }, { rotatedKey: true });
-      } catch (err) {
-        if (isLive()) sshTargetAnnounce(keyStatus, sshTargetErrorText(err), true);
-      } finally {
-        if (isLive()) rotateBtn.disabled = false;
-      }
-    }, 'quiet destructive');
-    rotateBtn.dataset.testid = 'ssh-rotate-key-btn';
-    keyActions.append(copyPub, copyCmd, rotateBtn);
-    editKeySection.append(
-      element('strong', '系统已生成的 SSH 公钥'),
-      pubPre,
-      keyActions,
-      keyStatus,
-    );
-  }
-
   const untrusted = checkbox('allow_untrusted_pr', Boolean(target?.allow_untrusted_pr), '允许不可信 PR 使用此主机');
-  const scopeHint = note('保存配置后系统将自动生成专用 Ed25519 私钥并展示公钥配置指引；测试连接与保存已拆开，您可以先保存下来，随时再测试并启用。');
+  const scopeHint = note(
+    target?.legacy_password
+      ? '旧密码认证已停用，保存后将自动切换为系统生成密钥，配置公钥后即可测试启用。'
+      : '目标机已写入上方公钥（反向中转已上线）时，点击「测试连接并保存」即可一步验证指纹并启用；若暂未配置目标机，也可点击「先保存（稍后测试）」，随时再测试启用。',
+  );
   const formStatus = element('p', '', 'ssh-target-status muted');
   formStatus.setAttribute('role', 'status');
 
-  const save = element('button', target ? '保存更改' : '保存配置', 'btn-primary');
-  save.type = 'submit';
-  save.dataset.testid = 'ssh-target-save-btn';
+  const isEditVerified = Boolean(target && !target.legacy_password && target.verified);
+  const isLegacyPassword = Boolean(target?.legacy_password);
+  let testAndSaveBtn = null;
+  let saveOnlyBtn = null;
+  const formActions = element('div', '', 'actions form-actions');
+
+  if (isLegacyPassword) {
+    saveOnlyBtn = element('button', '生成密钥并保存', 'btn-primary');
+    saveOnlyBtn.type = 'submit';
+    saveOnlyBtn.dataset.testid = 'ssh-target-save-btn';
+    formActions.append(saveOnlyBtn);
+  } else if (isEditVerified) {
+    saveOnlyBtn = element('button', '保存更改', 'btn-primary');
+    saveOnlyBtn.type = 'submit';
+    saveOnlyBtn.dataset.testid = 'ssh-target-save-btn';
+    testAndSaveBtn = button('测试连接并保存', () => { void handleTestAndSave(); }, 'btn-secondary');
+    testAndSaveBtn.dataset.testid = 'ssh-target-test-save-btn';
+    formActions.append(saveOnlyBtn, testAndSaveBtn);
+  } else {
+    testAndSaveBtn = element('button', '测试连接并保存', 'btn-primary');
+    testAndSaveBtn.type = 'submit';
+    testAndSaveBtn.dataset.testid = 'ssh-target-test-save-btn';
+    saveOnlyBtn = button(target ? '保存更改（稍后测试）' : '先保存（稍后测试）', () => { void handleSaveOnly(); }, 'btn-secondary');
+    saveOnlyBtn.dataset.testid = 'ssh-target-save-btn';
+    formActions.append(testAndSaveBtn, saveOnlyBtn);
+  }
+
   const cancel = button('取消', () => {
     stopRelayPolling();
     onCancel();
   }, 'quiet');
-  const formActions = element('div', '', 'actions form-actions');
-  formActions.append(save, cancel);
+  formActions.append(cancel);
+
+  const setSubmitBusy = busy => {
+    submitBusy = busy;
+    if (testAndSaveBtn) testAndSaveBtn.disabled = busy;
+    if (saveOnlyBtn) saveOnlyBtn.disabled = busy;
+  };
 
   const currentRelayValue = () => (mode === 'relay' && relaySource === 'existing' ? (selectedRelayId || null) : null);
 
@@ -1628,6 +2019,27 @@ function sshTargetEditorForm({ target = null, scopeLabel, headingLevel = 'h4', o
     return { ok: true, address: `${u}@${formattedHost}:${portNum}` };
   };
 
+  const syncPublicKeyBlock = () => {
+    if (target?.legacy_password) return;
+    const isRelay = mode === 'relay';
+    const username = isRelay
+      ? relayUsername.value.trim()
+      : (sshRelayParseAddressParts(address.value)?.username || '');
+    const hasJump = isRelay ? (relayTargetScope === 'lan' && relayUseJump.checked) : directUseJump.checked;
+    const jumpAddr = isRelay ? effectiveRelayJumpAddress() : jumpAddress.value.trim();
+    if (isRelay && relayTargetScope === 'local') {
+      pubKeyBlock.setOsAuto(selectedPlatform === 'windows-amd64' ? 'windows' : 'posix');
+    }
+    pubKeyBlock.update({
+      authorizedKey: currentAuthorizedKey(),
+      loading: !target && draftLoading,
+      error: !target ? draftError : '',
+      username,
+      hasJump,
+      jumpAddress: jumpAddr,
+    });
+  };
+
   const syncRelayPolling = selectedOnline => {
     const shouldPoll = mode === 'relay'
       && relaySource === 'existing'
@@ -1657,26 +2069,6 @@ function sshTargetEditorForm({ target = null, scopeLabel, headingLevel = 'h4', o
   let relayPolicyDirty = false;
   let justCreatedRelayNodeId = null;
 
-  const extractRelaySavedPolicy = node => {
-    const m = node && typeof node.metrics === 'object' && node.metrics ? node.metrics : null;
-    if (!m) return null;
-    const hasFields = Array.isArray(m.relay_allow_targets)
-      || Array.isArray(m.relay_allow_cidrs)
-      || typeof m.relay_no_default_loopback === 'boolean'
-      || typeof m.relay_log_file === 'string';
-    if (!hasFields) return null;
-    const allowTargets = Array.isArray(m.relay_allow_targets)
-      ? m.relay_allow_targets.map(s => String(s || '').trim()).filter(Boolean)
-      : [];
-    const allowCidrs = Array.isArray(m.relay_allow_cidrs)
-      ? m.relay_allow_cidrs.map(s => String(s || '').trim()).filter(Boolean)
-      : [];
-    const noDefaultLoopback = Boolean(m.relay_no_default_loopback);
-    const logFile = typeof m.relay_log_file === 'string' ? m.relay_log_file.trim() : '';
-    const isDefaultLog = !logFile || /[/\\]\.bot-ssh-relay[/\\](?:nodes[/\\][^/\\]+[/\\])?relay\.log$/i.test(logFile);
-    return { allowTargets, allowCidrs, noDefaultLoopback, logFile, isDefaultLog };
-  };
-
   const isPendingFreshRelay = selected => Boolean(
     selected
     && selected.id === justCreatedRelayNodeId
@@ -1695,14 +2087,9 @@ function sshTargetEditorForm({ target = null, scopeLabel, headingLevel = 'h4', o
     const isExistingPaired = !isPendingFreshRelay(selected);
     clearAllowTargetsWrap.hidden = !isExistingPaired;
     resetPolicyActions.hidden = !isExistingPaired;
-    const saved = extractRelaySavedPolicy(selected);
+    const saved = sshExtractRelayPolicy(selected);
     if (saved) {
-      const parts = [];
-      parts.push(saved.allowTargets.length ? `目标 ${saved.allowTargets.join('、')}` : '无额外目标');
-      if (saved.allowCidrs.length) parts.push(`网段 ${saved.allowCidrs.join('、')}`);
-      parts.push(saved.noDefaultLoopback ? '已关闭本机 22' : '允许本机 22');
-      parts.push(saved.isDefaultLog ? '默认日志路径' : `日志 ${saved.logFile}`);
-      savedPolicySummary.textContent = `当前中转已生效策略：${parts.join(' · ')}`;
+      savedPolicySummary.textContent = `当前中转已生效策略：${sshFormatRelayPolicySummary(saved)}`;
       savedPolicySummary.hidden = false;
     } else {
       savedPolicySummary.hidden = true;
@@ -1744,7 +2131,7 @@ function sshTargetEditorForm({ target = null, scopeLabel, headingLevel = 'h4', o
       };
     }
 
-    const saved = extractRelaySavedPolicy(selected);
+    const saved = sshExtractRelayPolicy(selected);
     const clearTargets = Boolean(clearAllowTargetsCheckbox.checked);
     const cidrsChanged = saved
       ? JSON.stringify([...formCidrs].sort()) !== JSON.stringify([...saved.allowCidrs].sort())
@@ -1827,6 +2214,7 @@ function sshTargetEditorForm({ target = null, scopeLabel, headingLevel = 'h4', o
     relayPickerRow.hidden = relaySource !== 'existing';
 
     const selected = relaySource === 'existing' ? (relayNodes.find(n => n.id === selectedRelayId) || null) : null;
+    relayDeleteBtn.disabled = deletingRelay || !selected;
     const online = Boolean(selected && (selected.connected || selected.ws_connected || selected.status === 'online'));
     hydrateRelayPolicyIfNeeded(selected);
     const policyPatch = computeRelayCommandPatch(selected);
@@ -1860,9 +2248,9 @@ function sshTargetEditorForm({ target = null, scopeLabel, headingLevel = 'h4', o
             online
               ? (policyPatch.applyPolicy
                 ? '中转已在线，但上方运行策略或目标白名单已变更；请在目标主机执行下方重启命令使新策略生效。'
-                : '中转已在线。可直接点击下方「保存配置」，保存后按指引将系统生成的公钥配置到目标机器即可测试连接。')
+                : '中转已在线。确认已在目标机配置上方第 2 步公钥后，可直接点击下方「测试连接并保存」一步启用（或先保存、稍后测试）。')
               : (tokenForSelected
-                ? '等待目标主机执行下方完整命令连回控制面（连上后将自动刷新状态）；您也可以先点击「保存配置」，稍后再测试。'
+                ? '等待目标主机执行下方完整命令连回控制面（连上后将自动刷新状态）；上线并配好公钥即可「测试连接并保存」，也可先点击「先保存（稍后测试）」。'
                 : '该中转尚未在线；可直接启动已配对的中转，或点击上方按钮生成完整运行命令。'),
             'muted',
           ),
@@ -1872,6 +2260,7 @@ function sshTargetEditorForm({ target = null, scopeLabel, headingLevel = 'h4', o
       }
     }
 
+    const authKey = currentAuthorizedKey();
     downloadSection.update({
       catalog: binariesCatalog,
       selectedPlatform,
@@ -1881,6 +2270,9 @@ function sshTargetEditorForm({ target = null, scopeLabel, headingLevel = 'h4', o
       nodeOnline: online,
       nodeStatus: selected?.status || null,
       background: relayRunMode === 'background',
+      canIncludePubkey: relayTargetScope === 'local' && Boolean(authKey),
+      includePubkey: relayIncludePubkey,
+      authorizedKey: authKey,
       ...policyPatch,
     });
 
@@ -1908,6 +2300,7 @@ function sshTargetEditorForm({ target = null, scopeLabel, headingLevel = 'h4', o
 
   const loadRelayResources = async (force = false, silent = false) => {
     if (relayLoading && !force) return;
+    const version = ++relayLoadRevision;
     const hadLoaded = relayLoaded;
     const prevSelected = relayNodes.find(n => n.id === selectedRelayId) || null;
     const wasOnline = Boolean(prevSelected && (prevSelected.connected || prevSelected.ws_connected || prevSelected.status === 'online'));
@@ -1918,7 +2311,7 @@ function sshTargetEditorForm({ target = null, scopeLabel, headingLevel = 'h4', o
         api('/api/nodes'),
         binariesCatalog && silent ? Promise.resolve(null) : api('/api/relay-binaries').catch(() => null),
       ]);
-      if (!isLive()) return;
+      if (version !== relayLoadRevision || !isLive()) return;
       const allNodes = Array.isArray(nodesRes?.nodes) ? nodesRes.nodes : [];
       relayNodes = allNodes.filter(n => n.driver === 'relay' && n.status !== 'revoked');
       if (binsRes && typeof binsRes === 'object') binariesCatalog = binsRes;
@@ -1945,10 +2338,12 @@ function sshTargetEditorForm({ target = null, scopeLabel, headingLevel = 'h4', o
         sshTargetAnnounce(relayPanelStatus, `反向中转「${nowSelected.name}」已上线。`, false);
       }
     } finally {
-      relayLoading = false;
-      if (isLive()) {
-        renderRelaySelection();
-        syncFormState();
+      if (version === relayLoadRevision) {
+        relayLoading = false;
+        if (isLive()) {
+          renderRelaySelection();
+          syncFormState();
+        }
       }
     }
   };
@@ -1986,6 +2381,12 @@ function sshTargetEditorForm({ target = null, scopeLabel, headingLevel = 'h4', o
     relayPanel.hidden = !isRelay;
     address.required = !isRelay;
     relayUsername.required = isRelay;
+
+    const targetPubSlot = isRelay ? relayPubKeySlot : directPubKeySlot;
+    if (pubKeyStepSection.parentElement !== targetPubSlot) {
+      targetPubSlot.replaceChildren(pubKeyStepSection);
+    }
+    syncPublicKeyBlock();
 
     if (isRelay) {
       if (relaySource === 'new') {
@@ -2052,9 +2453,13 @@ function sshTargetEditorForm({ target = null, scopeLabel, headingLevel = 'h4', o
       const selected = relaySource === 'existing' ? (relayNodes.find(n => n.id === selectedRelayId) || null) : null;
       const online = Boolean(selected && (selected.connected || selected.ws_connected || selected.status === 'online'));
       const policyPatch = computeRelayCommandPatch(selected);
+      const authKey = currentAuthorizedKey();
       downloadSection.update({
         selectedPlatform,
         background: isBg,
+        canIncludePubkey: !isLan && Boolean(authKey),
+        includePubkey: relayIncludePubkey,
+        authorizedKey: authKey,
         ...policyPatch,
       });
       if (selected && online) {
@@ -2130,42 +2535,37 @@ function sshTargetEditorForm({ target = null, scopeLabel, headingLevel = 'h4', o
     securityNotice,
   ];
   if (target?.legacy_password) {
-    children.push(element('p', '当前记录为已停用的旧密码配置，点击「保存更改」后系统将自动生成专用 Ed25519 密钥对并展示公钥配置指引。', 'view-error'));
+    children.push(element('p', '当前记录为已停用的旧密码配置，点击「生成密钥并保存」后系统将自动生成专用 Ed25519 密钥对并展示公钥配置指引。', 'view-error'));
   }
-  children.push(modeWrap, directSection, relayPanel);
-  if (editKeySection) children.push(editKeySection);
-  children.push(untrusted, scopeHint, formStatus, formActions);
+  children.push(modeWrap, directSection, relayPanel, untrusted, scopeHint, formStatus, formActions);
   form.append(...children);
 
   syncFormState();
+  if (!target) void loadDraftKey();
   if (mode === 'relay') {
     void loadRelayResources(false, false).catch(err => {
       if (isLive()) sshTargetAnnounce(relayPanelStatus, '加载反向中转信息失败：' + sshTargetErrorText(err), true);
     });
   }
 
-  form.addEventListener('submit', async event => {
-    event.preventDefault();
-    if (save.disabled) return;
-    sshTargetAnnounce(formStatus, '', false);
-
+  const validateFormInputs = () => {
     const aliasVal = alias.value.trim();
     if (!aliasVal) {
       sshTargetAnnounce(formStatus, '请填写主机别名。', true);
       alias.focus();
-      return;
+      return { ok: false };
     }
 
     let addressVal = '';
     let jumpAddressVal = '';
-    let relayVal = currentRelayValue();
+    const relayVal = currentRelayValue();
 
     if (mode === 'relay') {
       const composed = composeRelayAddress();
       if (!composed.ok) {
         sshTargetAnnounce(formStatus, composed.message, true);
         (composed.field === 'username' ? relayUsername : composed.field === 'port' ? relayPort : relayHost).focus();
-        return;
+        return { ok: false };
       }
       addressVal = composed.address;
       if (relayTargetScope === 'lan' && relayUseJump.checked) {
@@ -2173,32 +2573,155 @@ function sshTargetEditorForm({ target = null, scopeLabel, headingLevel = 'h4', o
         if (!jumpAddressVal) {
           sshTargetAnnounce(formStatus, '已勾选局域网跳板机，请完整填写跳板机地址、端口与用户名。', true);
           (!relayJumpHost.value.trim() ? relayJumpHost : !relayJumpUser.value.trim() ? relayJumpUser : relayJumpPort).focus();
-          return;
+          return { ok: false };
         }
       }
       if (relaySource === 'existing' && !relayVal) {
         sshTargetAnnounce(formStatus, '请选择一个反向中转节点，或切换为「新建反向中转」。', true);
         relaySelect.focus();
-        return;
+        return { ok: false };
       }
     } else {
       addressVal = address.value.trim();
       if (!addressVal) {
         sshTargetAnnounce(formStatus, '请填写目标地址（username@ip:port）。', true);
         address.focus();
-        return;
+        return { ok: false };
       }
       if (directUseJump.checked) {
         jumpAddressVal = jumpAddress.value.trim();
         if (!jumpAddressVal) {
           sshTargetAnnounce(formStatus, '已勾选跳板机，请填写跳板主机地址（username@ip:port）。', true);
           jumpAddress.focus();
-          return;
+          return { ok: false };
         }
       }
     }
+    return { ok: true, aliasVal, addressVal, jumpAddressVal, relayVal };
+  };
 
-    save.disabled = true;
+  const buildSaveRelayContext = relayVal => {
+    if (mode !== 'relay' || !relayVal) return null;
+    const shaByPlatform = new Map(
+      (Array.isArray(binariesCatalog?.binaries) ? binariesCatalog.binaries : [])
+        .filter(b => b.available && b.sha256)
+        .map(b => [b.platform, b.sha256]),
+    );
+    const selectedForSave = relayNodes.find(n => n.id === relayVal) || null;
+    const savePolicyPatch = computeRelayCommandPatch(selectedForSave);
+    return {
+      platform: selectedPlatform,
+      pairingToken: issuedRelayNodeId === relayVal ? issuedRelayToken : null,
+      background: relayRunMode === 'background',
+      ...savePolicyPatch,
+      shaByPlatform,
+    };
+  };
+
+  async function handleTestAndSave() {
+    if (submitBusy) return;
+    sshTargetAnnounce(formStatus, '', false);
+
+    const validated = validateFormInputs();
+    if (!validated.ok) return;
+    const { aliasVal, addressVal, jumpAddressVal, relayVal } = validated;
+
+    if (mode === 'relay' && !relayVal) {
+      sshTargetAnnounce(formStatus, '请先在第 3 步点击「生成完整运行命令」并在目标主机启动反向中转，待显示「中转在线」后再测试；或点击「先保存（稍后测试）」。', true);
+      generateCmdBtn.focus();
+      return;
+    }
+    if (!target) {
+      if (draftLoading) {
+        sshTargetAnnounce(formStatus, '正在生成预置 SSH 公钥，请稍候片刻再测试。', true);
+        return;
+      }
+      if (!draftKeyToken) {
+        sshTargetAnnounce(formStatus, '尚未生成预置 SSH 公钥，请点击第 2 步「重试生成公钥」或先保存配置。', true);
+        return;
+      }
+    }
+
+    setSubmitBusy(true);
+    try {
+      sshTargetAnnounce(formStatus, relayVal ? '正在经反向中转测试 SSH 连接并核验公钥…' : '正在从控制面测试 SSH 连接并核验公钥…', false);
+      const probeBody = {
+        ...(target ? { target_id: target.id } : { draft_key_token: draftKeyToken }),
+        address: addressVal,
+        jump_address: jumpAddressVal || null,
+        relay_node: relayVal,
+      };
+      const probeReply = await api(`${basePath}/probe`, 'POST', probeBody);
+      if (!isLive()) return;
+      if (!probeReply?.ok || !probeReply?.probe_token) {
+        const hint = sshTargetErrorText({ code: probeReply?.error || 'ssh_connect_failed' });
+        sshTargetAnnounce(
+          formStatus,
+          '测试失败：' + hint + (!target ? '（也可先点击「先保存（稍后测试）」保存草稿）' : ''),
+          true,
+        );
+        return;
+      }
+
+      const selectedNode = relayVal ? relayNodes.find(n => n.id === relayVal) : null;
+      const details = [];
+      if (relayVal) {
+        details.push(`反向中转节点：${selectedNode?.name ? `${selectedNode.name}（${relayVal}）` : relayVal}`);
+      }
+      if (probeReply.jump) {
+        details.push(`跳板主机：${probeReply.jump.address}`);
+        details.push(`跳板公钥算法：${probeReply.jump.host_key_algorithm}`);
+        details.push(`跳板公钥指纹：${probeReply.jump.host_key_sha256}`);
+      }
+      if (probeReply.target) {
+        details.push(`目标主机：${probeReply.target.address}`);
+        details.push(`目标公钥算法：${probeReply.target.host_key_algorithm}`);
+        details.push(`目标公钥指纹：${probeReply.target.host_key_sha256}`);
+      }
+
+      const confirmed = await askConfirm({
+        title: '确认 SSH 主机公钥指纹并保存启用',
+        body: [
+          '控制面连接测试与公钥认证已通过。请核对以下主机公钥指纹，确认无误后保存并正式启用：',
+          details,
+          '确认后将固化上述指纹并立即启用；容器内仅可见别名，统一经控制面隧道连接，不暴露真实地址与私钥。',
+        ],
+        action: '确认指纹并保存启用',
+      });
+      if (!isLive()) return;
+      if (!confirmed) {
+        sshTargetAnnounce(formStatus, '已取消指纹确认，可随时重新点击「测试连接并保存」，或先保存草稿。', false);
+        return;
+      }
+
+      const saveBody = {
+        alias: aliasVal,
+        address: addressVal,
+        jump_address: jumpAddressVal || null,
+        relay_node: relayVal,
+        allow_untrusted_pr: untrusted.querySelector('input').checked,
+        probe_token: probeReply.probe_token,
+        ...(!target && draftKeyToken ? { draft_key_token: draftKeyToken } : {}),
+      };
+      const relayContext = buildSaveRelayContext(relayVal);
+      stopRelayPolling();
+      await onSave(saveBody, { relayContext, verifiedOnSave: true });
+    } catch (err) {
+      if (isLive()) sshTargetAnnounce(formStatus, sshTargetErrorText(err), true);
+    } finally {
+      if (isLive()) setSubmitBusy(false);
+    }
+  }
+
+  async function handleSaveOnly() {
+    if (submitBusy) return;
+    sshTargetAnnounce(formStatus, '', false);
+
+    const validated = validateFormInputs();
+    if (!validated.ok) return;
+    let { aliasVal, addressVal, jumpAddressVal, relayVal } = validated;
+
+    setSubmitBusy(true);
     try {
       // If user chose「新建反向中转」and saved directly before clicking「生成完整运行命令」, create the relay node seamlessly.
       if (mode === 'relay' && relaySource === 'new' && !relayVal) {
@@ -2213,6 +2736,7 @@ function sshTargetEditorForm({ target = null, scopeLabel, headingLevel = 'h4', o
           relayVal = createdNode.node.id;
           issuedRelayNodeId = createdNode.node.id;
           issuedRelayToken = createdNode.pairing_token || null;
+          if (onRelaysChanged) void Promise.resolve(onRelaysChanged({ action: 'created', nodeId: createdNode.node.id })).catch(() => {});
         }
       }
 
@@ -2222,32 +2746,33 @@ function sshTargetEditorForm({ target = null, scopeLabel, headingLevel = 'h4', o
         jump_address: jumpAddressVal || null,
         relay_node: relayVal,
         allow_untrusted_pr: untrusted.querySelector('input').checked,
+        ...(!target && draftKeyToken ? { draft_key_token: draftKeyToken } : {}),
       };
-      const shaByPlatform = new Map(
-        (Array.isArray(binariesCatalog?.binaries) ? binariesCatalog.binaries : [])
-          .filter(b => b.available && b.sha256)
-          .map(b => [b.platform, b.sha256]),
-      );
-      const selectedForSave = relayNodes.find(n => n.id === relayVal) || null;
-      const savePolicyPatch = mode === 'relay' && relayVal ? computeRelayCommandPatch(selectedForSave) : null;
-      const relayContext = mode === 'relay' && relayVal ? {
-        platform: selectedPlatform,
-        pairingToken: issuedRelayNodeId === relayVal ? issuedRelayToken : null,
-        background: relayRunMode === 'background',
-        ...savePolicyPatch,
-        shaByPlatform,
-      } : null;
+      const relayContext = buildSaveRelayContext(relayVal);
 
       stopRelayPolling();
       await onSave(saveBody, { relayContext });
     } catch (err) {
       if (isLive()) sshTargetAnnounce(formStatus, sshTargetErrorText(err), true);
     } finally {
-      if (isLive()) save.disabled = false;
+      if (isLive()) setSubmitBusy(false);
+    }
+  }
+
+  form.addEventListener('submit', event => {
+    event.preventDefault();
+    if (isLegacyPassword || isEditVerified) {
+      void handleSaveOnly();
+    } else {
+      void handleTestAndSave();
     }
   });
 
-  return { form, focusField: alias };
+  return {
+    form,
+    focusField: alias,
+    reloadRelays: () => (mode === 'relay' ? loadRelayResources(true, true).catch(() => {}) : Promise.resolve()),
+  };
 }
 
 function sshTargetsCard(project, canManage) {
@@ -2406,12 +2931,18 @@ function sshTargetsCard(project, canManage) {
 
     const openOwnEditor = target => {
       pendingGuide = null;
+      let relaysMutated = false;
       const { form, focusField } = sshTargetEditorForm({
         target,
+        basePath: projectPath,
         scopeLabel: '项目专属主机',
         headingLevel: 'h4',
         isLive: live,
-        onCancel: () => ownEditor.replaceChildren(),
+        onRelaysChanged: () => { relaysMutated = true; },
+        onCancel: () => {
+          ownEditor.replaceChildren();
+          if (relaysMutated) void load().catch(() => {});
+        },
         onSave: async (body, meta = {}) => {
           const saved = await api(projectPath + (target ? '/' + target.id : ''), target ? 'PUT' : 'POST', body);
           if (!live()) return;
@@ -2427,7 +2958,9 @@ function sshTargetsCard(project, canManage) {
               status,
               meta.rotatedKey
                 ? `已为项目专属主机「${label}」重新生成密钥，请将新公钥配置到目标机后测试连接。`
-                : (saved?.verified ? `已更新项目专属主机「${label}」。` : `已保存项目专属主机「${label}」（待测试），请配置公钥后测试启用。`),
+                : (meta.verifiedOnSave
+                  ? `已验证并启用项目专属主机「${label}」。`
+                  : (saved?.verified ? `已更新项目专属主机「${label}」。` : `已保存项目专属主机「${label}」（待测试），请配置公钥后测试启用。`)),
               false,
             );
           }

@@ -637,6 +637,59 @@ test('relay driver API isolation, SSH probe/save/test/runtime tunnel via webhook
   assert.equal(jumpProbe.value.jump.host_key_sha256, jumpSrv.fingerprint);
   assert.equal(jumpProbe.value.target.host_key_sha256, targetSrv2.fingerprint);
 
+  // 5b. One-step draft-key probe & verified save over live reverse relay + GET /api/nodes ssh_targets association metadata!
+  const draftKey = await admin('/api/ssh-targets/key-draft', 'POST', { alias: 'global-relay-draft' });
+  assert.equal(draftKey.status, 201);
+  const draftSrv = await startSshServer(t, { users: { natdev: ssh2.utils.parseKey(draftKey.value.authorized_key) } });
+  const draftRelayNode = await admin('/api/nodes', 'POST', { id: 'nat-relay-draft', name: 'Draft Flow Relay', driver: 'relay' });
+  await startMockWsRelay(t, { baseUrl: edgeUrl, pairingToken: draftRelayNode.value.pairing_token, allowPort: draftSrv.port });
+  const draftProbe = await admin('/api/ssh-targets/probe', 'POST', {
+    address: `natdev@127.0.0.1:${draftSrv.port}`,
+    draft_key_token: draftKey.value.draft_key_token,
+    relay_node: 'nat-relay-draft',
+  });
+  assert.equal(draftProbe.value.ok, true, JSON.stringify(draftProbe.value));
+  const draftSaved = await admin('/api/ssh-targets', 'POST', {
+    alias: 'global-relay-draft',
+    address: `natdev@127.0.0.1:${draftSrv.port}`,
+    relay_node: 'nat-relay-draft',
+    draft_key_token: draftKey.value.draft_key_token,
+    probe_token: draftProbe.value.probe_token,
+  });
+  assert.equal(draftSaved.status, 201, JSON.stringify(draftSaved.value));
+  assert.equal(draftSaved.value.verified, true);
+  assert.equal(draftSaved.value.authorized_key, draftKey.value.authorized_key);
+
+  // GET /api/nodes includes associated ssh_targets (both global and project-scoped) on relay nodes!
+  const listedNodes = (await admin('/api/nodes')).value.nodes;
+  const natRelay1View = listedNodes.find(n => n.id === 'nat-relay-1');
+  assert.ok(natRelay1View);
+  assert.deepEqual(natRelay1View.ssh_targets, [{
+    id: targetId,
+    alias: 'nat-box',
+    owner_project: '101',
+    owner_project_name: 'fixture/project-101',
+    verified: true,
+  }]);
+  const draftRelayView = listedNodes.find(n => n.id === 'nat-relay-draft');
+  assert.ok(draftRelayView);
+  assert.deepEqual(draftRelayView.ssh_targets, [{
+    id: draftSaved.value.id,
+    alias: 'global-relay-draft',
+    owner_project: null,
+    owner_project_name: null,
+    verified: true,
+  }]);
+
+  // Deleting relay via DELETE /api/nodes/:id removes it from active list and marks associated target relay_node_status=revoked.
+  const deletedDraftRelay = await admin('/api/nodes/nat-relay-draft', 'DELETE', { confirm: true });
+  assert.equal(deletedDraftRelay.status, 200);
+  assert.equal(deletedDraftRelay.value.revoked, true);
+  assert.equal((await admin('/api/nodes')).value.nodes.some(n => n.id === 'nat-relay-draft'), false);
+  const globalTargetsAfterDel = (await admin('/api/ssh-targets')).value.targets;
+  const affectedGlobal = globalTargetsAfterDel.find(row => row.id === draftSaved.value.id);
+  assert.equal(affectedGlobal?.relay_node_status, 'revoked');
+
   // 6. Revoking relay node disconnects WS immediately (4003) and blocks subsequent test/ssh with ssh_relay_revoked.
   const revokeRes = await admin('/api/nodes/nat-relay-1/revoke', 'POST', { confirm: true });
   assert.equal(revokeRes.status, 201);

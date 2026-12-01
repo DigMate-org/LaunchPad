@@ -128,7 +128,7 @@ label.check{flex-direction:row;align-items:flex-start;gap:8px;font-size:var(--fo
 .ssh-mode-switch{display:flex;flex-wrap:wrap;gap:var(--space-2);min-width:0}
 .ssh-mode-switch button.ssh-mode-btn[aria-pressed="true"],.ssh-relay-platforms button.ssh-platform-btn[aria-pressed="true"]{background:var(--color-brand-weak);background-color:var(--color-brand-weak);border-color:var(--color-brand);color:var(--color-brand);font-weight:650}
 .ssh-relay-panel{display:grid;gap:var(--space-3);padding:var(--space-4);border:1px solid var(--color-info-border);border-radius:var(--radius-3);background:var(--color-surface);min-width:0}
-.ssh-relay-panel[hidden],.ssh-relay-create-box[hidden],.ssh-direct-section[hidden],.ssh-relay-ssh-section[hidden],.ssh-relay-picker-row[hidden],.ssh-relay-command-wrap[hidden],.ssh-relay-command-gate[hidden],.ssh-relay-install-fold[hidden],.ssh-relay-manage-box[hidden],.ssh-jump-group[hidden],.ssh-relay-generate-row[hidden],.ssh-mode-block[hidden],.ssh-relay-platforms[hidden],.ssh-target-editor label[hidden],.ssh-target-editor .check[hidden]{display:none}
+.ssh-relay-panel[hidden],.ssh-relay-create-box[hidden],.ssh-direct-section[hidden],.ssh-relay-ssh-section[hidden],.ssh-relay-picker-row[hidden],.ssh-relay-command-wrap[hidden],.ssh-relay-command-gate[hidden],.ssh-relay-install-fold[hidden],.ssh-relay-manage-box[hidden],.ssh-jump-group[hidden],.ssh-relay-generate-row[hidden],.ssh-mode-block[hidden],.ssh-relay-platforms[hidden],.ssh-target-editor label[hidden],.ssh-target-editor .check[hidden],.ssh-pubkey-step[hidden],.ssh-pubkey-error-row[hidden],.ssh-pubkey-jump-note[hidden],.ssh-guide-steps[hidden],.ssh-pubkey-card pre[hidden],.ssh-pubkey-card .ssh-mode-switch[hidden]{display:none}
 .ssh-direct-section{display:grid;gap:var(--space-3);min-width:0}
 .ssh-relay-runtime-box{display:grid;gap:var(--space-2);padding:var(--space-3);border:1px solid var(--color-border);border-radius:var(--radius-2);background:var(--color-surface-alt);min-width:0}
 .ssh-relay-extra-policy{min-width:0}
@@ -145,7 +145,12 @@ label.check{flex-direction:row;align-items:flex-start;gap:8px;font-size:var(--fo
 .ssh-setup-guide{display:grid;gap:var(--space-3);margin:var(--space-3) 0;padding:var(--space-4);border:1px solid var(--color-info-border);border-radius:var(--radius-3);background:var(--color-surface-alt);min-width:0}
 .ssh-setup-guide-head{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:var(--space-2);min-width:0}
 .ssh-setup-guide-head h3,.ssh-setup-guide-head h4{margin:0}
+.ssh-pubkey-slot,.ssh-pubkey-step{display:grid;gap:var(--space-2);min-width:0}
 .ssh-pubkey-card{display:grid;gap:var(--space-2);padding:var(--space-3);border:1px solid var(--color-border);border-radius:var(--radius-2);background:var(--color-surface);min-width:0}
+.ssh-pubkey-head{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:var(--space-2);min-width:0}
+.ssh-pubkey-error-row{display:flex;flex-wrap:wrap;align-items:center;gap:var(--space-2);min-width:0}
+.ssh-pubkey-error-row>p{margin:0}
+.ssh-pubkey-jump-note{margin:0;padding:var(--space-2) var(--space-3);border:1px solid var(--color-info-border);border-radius:var(--radius-2);background:var(--color-info-bg);color:var(--color-text)}
 .ssh-pubkey-pre{margin:0;padding:var(--space-2) var(--space-3);border:1px solid var(--color-border);border-radius:var(--radius-2);background:var(--color-surface-alt);color:var(--color-text);white-space:pre-wrap;overflow-wrap:anywhere;word-break:break-all;font-size:var(--font-size-1);line-height:var(--line-height-relaxed)}
 .ssh-guide-steps{margin:var(--space-1) 0 0;padding-left:var(--space-5);display:grid;gap:var(--space-1);font-size:var(--font-size-1);color:var(--color-text-muted);line-height:var(--line-height-relaxed)}
 .ssh-guide-relay-fold{min-width:0}
@@ -191,8 +196,10 @@ label.check{flex-direction:row;align-items:flex-start;gap:8px;font-size:var(--fo
 .ssh-bound-projects{display:flex;flex-wrap:wrap;gap:var(--space-1) var(--space-2);align-items:center;min-width:0}
 .ssh-bound-project-link{color:var(--color-brand);text-decoration:none;text-underline-offset:3px;font-size:var(--font-size-1);overflow-wrap:anywhere}
 .ssh-bound-project-link:hover{text-decoration:underline}
+.ssh-relay-host-chip{display:inline-flex;align-items:center;padding:2px 8px;border:1px solid var(--color-border);border-radius:var(--radius-2);background:var(--color-surface-alt);color:var(--color-text);font-size:var(--font-size-1);overflow-wrap:anywhere}
 .ssh-target-actions{display:flex;flex-wrap:wrap;gap:var(--space-2);align-items:center;min-width:0}.ssh-target-actions>p{flex-basis:100%;margin:0}
 .ssh-target-table-global th:nth-child(1){width:14%}.ssh-target-table-global th:nth-child(2){width:24%}.ssh-target-table-global th:nth-child(3){width:17%}.ssh-target-table-global th:nth-child(4){width:19%}.ssh-target-table-global th:nth-child(5){width:26%}
+.ssh-relay-table th:nth-child(1){width:24%}.ssh-relay-table th:nth-child(2){width:26%}.ssh-relay-table th:nth-child(3){width:22%}.ssh-relay-table th:nth-child(4){width:28%}
 .ssh-target-table-bind th:nth-child(1){width:22%}.ssh-target-table-bind th:nth-child(2){width:34%}.ssh-target-table-bind th:nth-child(3){width:22%}.ssh-target-table-bind th:nth-child(4){width:22%}
 .ssh-target-table-project th:nth-child(1){width:16%}.ssh-target-table-project th:nth-child(2){width:30%}.ssh-target-table-project th:nth-child(3){width:20%}.ssh-target-table-project th:nth-child(4){width:34%}
 .ssh-target-table-readonly th:nth-child(1){width:26%}.ssh-target-table-readonly th:nth-child(2){width:32%}.ssh-target-table-readonly th:nth-child(3){width:42%}
@@ -201,8 +208,9 @@ label.check{flex-direction:row;align-items:flex-start;gap:8px;font-size:var(--fo
 .ssh-target-table tr:last-child{border-bottom:0}.ssh-target-table td{display:block;padding:0;border:0;min-width:0}
 .ssh-target-table td[data-label="验证状态"] .ssh-status-cell{display:flex;flex-wrap:wrap;align-items:center;gap:var(--space-2)}
 .ssh-target-table td[data-label="验证状态"] .ssh-target-meta{margin:0}
-.ssh-target-table td[data-label="已绑定项目"]{margin-top:var(--space-1)}
+.ssh-target-table td[data-label="已绑定项目"],.ssh-target-table td[data-label="关联 SSH 主机"]{margin-top:var(--space-1)}
 .ssh-target-table td[data-label="已绑定项目"]::before{content:"已绑定项目：";display:block;color:var(--color-text-muted);font-size:var(--font-size-1);margin-bottom:2px}
+.ssh-target-table td[data-label="关联 SSH 主机"]::before{content:"关联 SSH 主机：";display:block;color:var(--color-text-muted);font-size:var(--font-size-1);margin-bottom:2px}
 .ssh-target-table td[data-label="操作"]{margin-top:var(--space-1)}
 .ssh-target-table button{min-height:var(--control-min)}}
 .add-model{margin-top:8px}.add-model>summary{font-weight:600;color:var(--color-brand)}.add-model .side-card{border:0;padding:8px 0 0}

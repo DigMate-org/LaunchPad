@@ -27,6 +27,34 @@ function nodeView(cluster: ClusterManager, node: ComputeNodeRecord): Json {
     turn: p.turn,
   }));
   const work = cluster.activeWorkOnNode(node.id);
+  const sshTargets = node.driver === 'relay' && cluster.store.hasTable('ssh_targets')
+    ? cluster.store
+        .all(
+          cluster.store.hasTable('installed_repositories')
+            ? `SELECT t.id, t.alias, t.owner_project, t.verified,
+                 COALESCE(r.full_name,
+                   (SELECT ir.full_name FROM installed_repositories ir WHERE ir.repository_id=t.owner_project ORDER BY ir.installed DESC, ir.synced_at DESC LIMIT 1),
+                   t.owner_project) AS owner_project_name
+               FROM ssh_targets t
+               LEFT JOIN repositories r ON r.id=t.owner_project
+               WHERE t.relay_node=?
+               ORDER BY CASE WHEN t.owner_project IS NULL THEN 0 ELSE 1 END, t.alias COLLATE NOCASE`
+            : `SELECT t.id, t.alias, t.owner_project, t.verified,
+                 COALESCE(r.full_name, t.owner_project) AS owner_project_name
+               FROM ssh_targets t
+               LEFT JOIN repositories r ON r.id=t.owner_project
+               WHERE t.relay_node=?
+               ORDER BY CASE WHEN t.owner_project IS NULL THEN 0 ELSE 1 END, t.alias COLLATE NOCASE`,
+          node.id,
+        )
+        .map(row => ({
+          id: String(row.id),
+          alias: String(row.alias),
+          owner_project: row.owner_project ? String(row.owner_project) : null,
+          owner_project_name: row.owner_project_name ? String(row.owner_project_name) : null,
+          verified: row.verified === 1,
+        }))
+    : [];
   return {
     ...node,
     connected,
@@ -36,6 +64,7 @@ function nodeView(cluster: ClusterManager, node: ComputeNodeRecord): Json {
     drained: node.status === 'draining' && node.drained_at !== null,
     bound_projects: boundProjects,
     assistant_placements: placements,
+    ssh_targets: sshTargets,
   } as unknown as Json;
 }
 

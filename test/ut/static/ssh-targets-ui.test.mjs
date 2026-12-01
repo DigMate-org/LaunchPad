@@ -62,28 +62,54 @@ test('global settings ssh-targets page omits private key inputs, decouples save 
   ];
   let testShouldFail = true;
   const probeToken = 'spt_' + 'x'.repeat(43);
+  const draftToken = 'skd_' + 'd'.repeat(43);
+  const draftPubBase64 = 'AAAAC3NzaC1lZDI1NTE5AAAAIGeneratedKey';
+  let draftCount = 0;
 
   const page = loadConsole(scripts, (method, path, body) => {
     sent.push([method, path, body]);
     if (method === 'GET' && path === '/api/ssh-targets') return [200, { targets: pool }];
+    if (method === 'GET' && path === '/api/nodes') return [200, { protocol_version: 1, nodes: [] }];
+    if (method === 'GET' && path === '/api/relay-binaries') return [200, { available: false, binaries: [] }];
+    if (method === 'POST' && path === '/api/ssh-targets/key-draft') {
+      draftCount++;
+      const comment = body?.alias ? `launchpad-${body.alias}` : 'launchpad';
+      return [201, {
+        draft_key_token: draftToken,
+        public_key: draftPubBase64,
+        authorized_key: `ssh-ed25519 ${draftPubBase64} ${comment}`,
+        expires_in_seconds: 3600,
+      }];
+    }
+    if (method === 'POST' && path === '/api/ssh-targets/probe') {
+      assert.equal(body.draft_key_token, draftToken);
+      return [201, {
+        ok: true,
+        probe_token: probeToken,
+        expires_in_seconds: 300,
+        target: { address: body.address, host: '10.0.0.66', port: 22, username: 'ops', host_key_sha256: 'SHA256:' + 'O'.repeat(43), host_key_algorithm: 'ssh-ed25519' },
+        jump: null,
+      }];
+    }
     if (method === 'POST' && path === `/api/ssh-targets/${pool[0].id}/test`) return [200, { ok: false, error: 'ssh_host_key_mismatch' }];
     if (method === 'POST' && path === '/api/ssh-targets') {
+      const verified = Boolean(body.probe_token);
       const created = {
-        id: 'b'.repeat(48),
+        id: verified ? 'd'.repeat(48) : 'b'.repeat(48),
         owner_project: null,
         alias: body.alias,
         address: body.address,
-        host: '10.0.0.55',
-        port: 2222,
-        username: 'deploy',
-        host_key_sha256: null,
-        authorized_key: `ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGeneratedKey launchpad-${body.alias}`,
+        host: verified ? '10.0.0.66' : '10.0.0.55',
+        port: verified ? 22 : 2222,
+        username: verified ? 'ops' : 'deploy',
+        host_key_sha256: verified ? 'SHA256:' + 'O'.repeat(43) : null,
+        authorized_key: `ssh-ed25519 ${draftPubBase64} launchpad-${body.alias}`,
         jump_address: body.jump_address,
         has_jump: Boolean(body.jump_address),
         has_jump_private_key: false,
         auth: 'key',
-        verified: false,
-        verified_at: null,
+        verified,
+        verified_at: verified ? '2026-12-01T00:00:00Z' : null,
         legacy_password: false,
         allow_untrusted_pr: Boolean(body.allow_untrusted_pr),
         relay_node: null,
@@ -95,9 +121,9 @@ test('global settings ssh-targets page omits private key inputs, decouples save 
         alias: created.alias,
         address: created.address,
         authorized_key: created.authorized_key,
-        verified: false,
-        verified_at: null,
-        host_key_sha256: null,
+        verified,
+        verified_at: created.verified_at,
+        host_key_sha256: created.host_key_sha256,
         jump_host_key_sha256: null,
       }];
     }
@@ -160,8 +186,10 @@ test('global settings ssh-targets page omits private key inputs, decouples save 
   await settle();
   assert.match(textOf(card), /ssh_host_key_mismatch/);
 
-  // Opening inline create form has ZERO private_key or password inputs, and button is「保存配置」(decoupled from test!).
+  // Opening inline create form has ZERO private_key or password inputs, immediately pre-generates SSH public key,
+  // and exposes BOTH「测试连接并保存」and「先保存（稍后测试）」!
   buttonsOf(card, '新增全局主机')[0].click();
+  await settle();
   const editorForm = card.querySelector('[data-testid=ssh-target-editor-form]');
   assert.ok(editorForm);
   assert.equal(editorForm.querySelector('h3').textContent, '新增全局主机');
@@ -169,24 +197,38 @@ test('global settings ssh-targets page omits private key inputs, decouples save 
   assert.equal(editorForm.querySelectorAll('textarea').length, 0, 'no private key textarea in UI');
   assert.equal(editorForm.querySelectorAll('input').some(el => el.type === 'password'), false, 'no password input');
   assert.equal(editorForm.querySelectorAll('select').filter(el => ['auth', 'route', 'jump_id'].includes(el.name)).length, 0);
-  assert.equal(buttonsOf(editorForm, '保存配置').length, 1);
+  assert.equal(buttonsOf(editorForm, '测试连接并保存').length, 1);
+  assert.equal(buttonsOf(editorForm, '先保存（稍后测试）').length, 1);
+  assert.equal(draftCount, 1);
 
-  // Fill alias + address + enable jump checkbox -> save immediately WITHOUT testing!
+  // Public key & one-click authorized_keys command are visible right inside the create form BEFORE saving!
+  assert.match(editorForm.querySelector('[data-testid=ssh-public-key-text]').textContent, /^ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGeneratedKey launchpad$/);
+  assert.match(editorForm.querySelector('[data-testid=ssh-authorized-keys-cmd]').textContent, /authorized_keys/);
+
+  // Fill alias + address + enable jump checkbox -> live updates public key comment & jump reminder!
   const fieldByName = (tag, name) => editorForm.querySelectorAll(tag).find(el => el.name === name);
-  fieldByName('input', 'alias').value = 'new-box';
+  const aliasInput = fieldByName('input', 'alias');
+  aliasInput.value = 'new-box';
+  for (const fn of aliasInput.listeners.input || []) fn({});
+  assert.match(editorForm.querySelector('[data-testid=ssh-public-key-text]').textContent, /^ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGeneratedKey launchpad-new-box$/);
   fieldByName('input', 'address').value = 'deploy@10.0.0.55:2222';
   const useJump = fieldByName('input', 'direct_use_jump');
   useJump.checked = true;
   for (const fn of useJump.listeners.change || []) fn({});
   fieldByName('input', 'jump_address').value = 'ops@10.0.0.1:22';
+  for (const fn of fieldByName('input', 'jump_address').listeners.input || []) fn({});
+  assert.equal(editorForm.querySelector('[data-testid=ssh-pubkey-jump-note]').hidden, false);
+  assert.match(editorForm.querySelector('[data-testid=ssh-pubkey-jump-note]').textContent, /ops@10\.0\.0\.1:22/);
 
-  await editorForm.listeners.submit[0]({ preventDefault() {} });
+  // Clicking「先保存（稍后测试）」saves immediately WITHOUT testing using draft_key_token!
+  editorForm.querySelector('[data-testid=ssh-target-save-btn]').click();
   await settle();
 
   const saveCall = sent.find(([m, p]) => m === 'POST' && p === '/api/ssh-targets');
   assert.ok(saveCall, 'saving works without testing first');
   assert.equal(saveCall[2].private_key, undefined);
   assert.equal(saveCall[2].probe_token, undefined);
+  assert.equal(saveCall[2].draft_key_token, draftToken);
   assert.equal(saveCall[2].address, 'deploy@10.0.0.55:2222');
   assert.equal(saveCall[2].jump_address, 'ops@10.0.0.1:22');
   assert.match(textOf(card), /new-box/);
@@ -230,6 +272,25 @@ test('global settings ssh-targets page omits private key inputs, decouples save 
   const newRow = card.querySelectorAll('tr').find(r => r.dataset.sshAlias === 'new-box');
   assert.ok(newRow);
   assert.match(textOf(newRow), /已验证启用/);
+
+  // One-step「测试连接并保存」flow directly inside the create form: probes draft_key_token, confirms fingerprint, saves verified=true with NO extra guide step!
+  buttonsOf(card, '新增全局主机')[0].click();
+  await settle();
+  const oneStepForm = card.querySelector('[data-testid=ssh-target-editor-form]');
+  const oneStepField = (tag, name) => oneStepForm.querySelectorAll(tag).find(el => el.name === name);
+  oneStepField('input', 'alias').value = 'instant-box';
+  oneStepField('input', 'address').value = 'ops@10.0.0.66:22';
+  await oneStepForm.listeners.submit[0]({ preventDefault() {} });
+  await settle();
+  const fpDialog = page.run('confirmView');
+  assert.match(textOf(fpDialog), /确认 SSH 主机公钥指纹并保存启用/);
+  assert.match(textOf(fpDialog), /SHA256:O{43}/);
+  fpDialog.querySelector('form').listeners.submit[0]({ preventDefault() {} });
+  await settle();
+  assert.equal(card.querySelector('[data-testid=ssh-setup-guide]'), null, 'verified one-step creation closes form without redundant guide');
+  const instantRow = card.querySelectorAll('tr').find(r => r.dataset.sshAlias === 'instant-box');
+  assert.ok(instantRow);
+  assert.match(textOf(instantRow), /已验证启用/);
 
   // Deleting a bound global host warns with affected projects in confirmDialog.
   const firstRow = card.querySelectorAll('tr').find(r => r.dataset.sshAlias === 'lab-arm64');
@@ -401,15 +462,39 @@ test('reverse relay form collects relay name, local vs LAN machine, background/l
     ],
   };
   let pool = [];
+  let nodeSeq = 0;
+  const draftToken = 'skd_' + 'r'.repeat(43);
+  const draftPubBase64 = 'AAAAC3NzaC1lZDI1NTE5AAAAIRelayTargetKey';
 
   const page = loadConsole(scripts, (method, path, body) => {
     sent.push([method, path, body]);
     if (method === 'GET' && path === '/api/ssh-targets') return [200, { targets: pool }];
-    if (method === 'GET' && path === '/api/nodes') return [200, { protocol_version: 1, nodes: relayNodes.map(n => ({ ...n, metrics: n.metrics ? { ...n.metrics } : {} })) }];
+    if (method === 'GET' && path === '/api/nodes') {
+      return [200, {
+        protocol_version: 1,
+        nodes: relayNodes.map(n => ({
+          ...n,
+          metrics: n.metrics ? { ...n.metrics } : {},
+          ssh_targets: pool
+            .filter(t => t.relay_node === n.id)
+            .map(t => ({ id: t.id, alias: t.alias, owner_project: t.owner_project, owner_project_name: null, verified: t.verified })),
+        })),
+      }];
+    }
     if (method === 'GET' && path === '/api/relay-binaries') return [200, binariesCatalog];
+    if (method === 'POST' && path === '/api/ssh-targets/key-draft') {
+      const comment = body?.alias ? `launchpad-${body.alias}` : 'launchpad';
+      return [201, {
+        draft_key_token: draftToken,
+        public_key: draftPubBase64,
+        authorized_key: `ssh-ed25519 ${draftPubBase64} ${comment}`,
+        expires_in_seconds: 3600,
+      }];
+    }
     if (method === 'POST' && path === '/api/nodes') {
       assert.equal(body.driver, 'relay');
-      const node = { id: 'relay-lan-' + (relayNodes.length + 1), name: body.name, kind: 'remote', driver: 'relay', os: 'linux', arch: 'amd64', status: 'pending', connected: false, ws_connected: false, labels: {}, metrics: {}, bound_projects: [], assistant_placements: [] };
+      nodeSeq++;
+      const node = { id: 'relay-lan-' + nodeSeq, name: body.name, kind: 'remote', driver: 'relay', os: 'linux', arch: 'amd64', status: 'pending', connected: false, ws_connected: false, labels: {}, metrics: {}, bound_projects: [], assistant_placements: [], ssh_targets: [] };
       relayNodes.push(node);
       return [201, {
         node,
@@ -418,7 +503,34 @@ test('reverse relay form collects relay name, local vs LAN machine, background/l
         join_command: null,
       }];
     }
+    const patchNode = /^\/api\/nodes\/([^/]+)$/.exec(path);
+    if (method === 'PATCH' && patchNode) {
+      const found = relayNodes.find(n => n.id === patchNode[1]);
+      if (!found) return [404, { error: 'node_not_found' }];
+      found.name = body.name;
+      pool = pool.map(t => (t.relay_node === found.id ? { ...t, relay_node_name: found.name } : t));
+      return [200, { node: found }];
+    }
+    if (method === 'DELETE' && patchNode) {
+      assert.equal(body.confirm, true);
+      const idx = relayNodes.findIndex(n => n.id === patchNode[1]);
+      if (idx < 0) return [404, { error: 'node_not_found' }];
+      const [removed] = relayNodes.splice(idx, 1);
+      pool = pool.map(t => (t.relay_node === removed.id ? { ...t, relay_node_status: 'revoked', relay_node_connected: false } : t));
+      return [200, { node: { ...removed, status: 'revoked' }, revoked: true }];
+    }
+    const tokenNode = /^\/api\/nodes\/([^/]+)\/token$/.exec(path);
+    if (method === 'POST' && tokenNode) {
+      const found = relayNodes.find(n => n.id === tokenNode[1]);
+      if (!found) return [404, { error: 'node_not_found' }];
+      return [201, {
+        node: found,
+        pairing_token: 'bnode_998877665544.' + 'e'.repeat(48),
+        pairing_expires_at: '2026-12-01T03:00:00Z',
+      }];
+    }
     if (method === 'POST' && path === '/api/ssh-targets') {
+      const relayObj = relayNodes.find(n => n.id === body.relay_node);
       const created = {
         id: 'e'.repeat(48),
         owner_project: null,
@@ -428,7 +540,7 @@ test('reverse relay form collects relay name, local vs LAN machine, background/l
         port: 2222,
         username: 'ubuntu',
         host_key_sha256: null,
-        authorized_key: 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIRelayTargetKey launchpad-' + body.alias,
+        authorized_key: `ssh-ed25519 ${draftPubBase64} launchpad-${body.alias}`,
         jump_address: body.jump_address,
         has_jump: Boolean(body.jump_address),
         has_jump_private_key: false,
@@ -439,8 +551,8 @@ test('reverse relay form collects relay name, local vs LAN machine, background/l
         allow_untrusted_pr: false,
         relay_node: body.relay_node,
         has_relay: true,
-        relay_node_name: '办公室中转机',
-        relay_node_status: 'pending',
+        relay_node_name: relayObj?.name || '办公室中转机',
+        relay_node_status: relayObj?.status || 'pending',
         relay_node_connected: false,
         bound_projects: [],
       };
@@ -470,6 +582,14 @@ test('reverse relay form collects relay name, local vs LAN machine, background/l
   const relayPanel = editor.querySelector('[data-testid=ssh-relay-panel]');
   assert.equal(relayPanel.hidden, false);
   assert.equal(editor.querySelector('[data-testid=ssh-direct-section]').hidden, true);
+  // Step 2 SSH public key is IMMEDIATELY visible inside the relay panel BEFORE clicking save!
+  assert.match(relayPanel.querySelector('[data-testid=ssh-public-key-text]').textContent, /^ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIRelayTargetKey launchpad$/);
+  assert.match(relayPanel.querySelector('[data-testid=ssh-authorized-keys-cmd]').textContent, /authorized_keys/);
+  // Selecting Windows platform in local mode auto-syncs Step 2 public key install command to Windows OpenSSH!
+  relayPanel.querySelector('[data-relay-platform=windows-amd64]').click();
+  assert.match(relayPanel.querySelector('[data-testid=ssh-authorized-keys-cmd]').textContent, /whoami \/groups/);
+  relayPanel.querySelector('[data-relay-platform=linux-amd64]').click();
+  assert.match(relayPanel.querySelector('[data-testid=ssh-authorized-keys-cmd]').textContent, /chmod 600 ~\/\.ssh\/authorized_keys/);
   // Before clicking「生成完整运行命令」, NO placeholder token command is rendered!
   assert.equal(relayPanel.querySelector('.ssh-relay-command-wrap').hidden, true);
   assert.equal(textOf(relayPanel).includes('<配对令牌>'), false);
@@ -477,7 +597,10 @@ test('reverse relay form collects relay name, local vs LAN machine, background/l
 
   // Fill info FIRST: alias, relay name, choose「同局域网其他机器 / 设备」, host, port, username, custom log file, extra CIDR, disable loopback!
   const fieldByName = (tag, name) => editor.querySelectorAll(tag).find(el => el.name === name);
-  fieldByName('input', 'alias').value = 'lan-board';
+  const aliasInput = fieldByName('input', 'alias');
+  aliasInput.value = 'lan-board';
+  for (const fn of aliasInput.listeners.input || []) fn({});
+  assert.match(relayPanel.querySelector('[data-testid=ssh-public-key-text]').textContent, /launchpad-lan-board$/);
   fieldByName('input', 'new_relay_name').value = '办公室中转机';
   relayPanel.querySelector('[data-relay-scope=lan]').click();
   fieldByName('input', 'relay_host').value = '192.168.1.50';
@@ -526,14 +649,15 @@ test('reverse relay form collects relay name, local vs LAN machine, background/l
   assert.match(winCmd, /--log-file '~\/logs\/office-relay\.log'/);
   assert.match(relayPanel.querySelector('[data-testid=ssh-relay-cmd-stop]').textContent, /& "\$HOME\\\.bot-ssh-relay\\nodes\\relay-lan-1\\bot-ssh-relay\.exe" stop --state/);
 
-  // Save BEFORE relay even comes online -> succeeds immediately and opens setup guide with generated SSH public key + relay commands!
-  await editor.listeners.submit[0]({ preventDefault() {} });
+  // Save BEFORE relay even comes online via「先保存（稍后测试）」-> succeeds immediately with draft_key_token and opens setup guide!
+  editor.querySelector('[data-testid=ssh-target-save-btn]').click();
   await settle();
   const saveCall = sent.find(([m, p]) => m === 'POST' && p === '/api/ssh-targets');
   assert.ok(saveCall);
   assert.equal(saveCall[2].alias, 'lan-board');
   assert.equal(saveCall[2].address, 'ubuntu@192.168.1.50:2222');
   assert.equal(saveCall[2].relay_node, 'relay-lan-1');
+  assert.equal(saveCall[2].draft_key_token, draftToken);
   assert.equal(saveCall[2].private_key, undefined);
   assert.equal(saveCall[2].probe_token, undefined);
 
@@ -661,4 +785,71 @@ test('reverse relay form collects relay name, local vs LAN machine, background/l
   assert.match(inPlaceRestartCmd, /--clear-allow-targets/);
   assert.match(inPlaceRestartCmd, /--clear-allow-cidrs/);
   assert.match(inPlaceRestartCmd, /--no-default-loopback=false/);
+
+  // Combined one-command option in local relay mode transparently prepends authorized_keys install before relay start!
+  freshPanel.querySelector('[data-relay-scope=local]').click();
+  freshPanel.querySelector('[data-testid=ssh-relay-generate-cmd]').click();
+  await settle();
+  const includePub = freshPanel.querySelector('[data-testid=ssh-relay-include-pubkey]');
+  assert.equal(includePub.parentElement.hidden, false);
+  includePub.checked = true;
+  for (const fn of includePub.listeners.change || []) fn({});
+  const combinedLinux = freshPanel.querySelector('[data-testid=ssh-relay-command]').textContent;
+  assert.match(combinedLinux, /authorized_keys.*&&.*bot-ssh-relay" start --center/);
+  freshPanel.querySelector('[data-relay-platform=windows-amd64]').click();
+  const combinedWin = freshPanel.querySelector('[data-testid=ssh-relay-command]').textContent;
+  assert.match(combinedWin, /administrators_authorized_keys.*;.*\$d="\$HOME\\\.bot-ssh-relay\\nodes\\relay-lan-2"/);
+
+  // Inline「删除所选中转」inside the form's existing-relay picker deletes relay-lan-2 after confirmation!
+  freshPanel.querySelector('[data-testid=ssh-relay-delete-selected]').click();
+  await settle();
+  const inlineDelDialog = page.run('confirmView');
+  assert.match(textOf(inlineDelDialog), /删除反向中转「刚建中转机」/);
+  inlineDelDialog.querySelector('form').listeners.submit[0]({ preventDefault() {} });
+  await settle();
+  assert.ok(sent.some(([m, p, b]) => m === 'DELETE' && p === '/api/nodes/relay-lan-2' && b?.confirm === true));
+  assert.equal(relayNodes.some(n => n.id === 'relay-lan-2'), false);
+
+  // Dedicated「反向中转节点管理」card manages relay list: create, commands/reissue, rename, and delete with associated host warning!
+  const relayCard = page.$('settings-panel').querySelector('[data-testid=ssh-relay-nodes-card]');
+  assert.ok(relayCard, 'renders ssh-relay-nodes-card');
+  assert.equal(relayCard.querySelector('h2').textContent, '反向中转节点管理');
+  const relayRow1 = relayCard.querySelector('tr[data-relay-node-id=relay-lan-1]');
+  assert.ok(relayRow1);
+  assert.match(textOf(relayRow1), /办公室中转机/);
+  assert.match(textOf(relayRow1), /lan-board（全局）/);
+
+  // Create a new relay directly from the relay management card -> opens command panel immediately.
+  relayCard.querySelector('[data-testid=ssh-relay-create-btn]').click();
+  const createRelayForm = relayCard.querySelector('[data-testid=ssh-relay-create-form]');
+  assert.ok(createRelayForm);
+  createRelayForm.querySelectorAll('input').find(el => el.name === 'relay_name').value = '独立中转';
+  await createRelayForm.listeners.submit[0]({ preventDefault() {} });
+  await settle();
+  assert.ok(relayCard.querySelector('[data-testid=ssh-relay-commands-panel]'));
+  assert.match(relayCard.querySelector('[data-testid=ssh-relay-command]').textContent, /BOT_NODE_PAIRING_TOKEN=/);
+  relayCard.querySelector('[data-testid=ssh-relay-detail-close]').click();
+
+  // Rename relay-lan-1 -> updates both relay table and global SSH host list!
+  const row1BeforeRename = relayCard.querySelector('tr[data-relay-node-id=relay-lan-1]');
+  buttonsOf(row1BeforeRename, '重命名')[0].click();
+  const renameForm = relayCard.querySelector('[data-testid=ssh-relay-rename-form]');
+  renameForm.querySelectorAll('input').find(el => el.name === 'relay_name').value = '研发室中转机';
+  await renameForm.listeners.submit[0]({ preventDefault() {} });
+  await settle();
+  assert.match(textOf(relayCard.querySelector('tr[data-relay-node-id=relay-lan-1]')), /研发室中转机/);
+  assert.match(textOf(card.querySelector('tr[data-ssh-alias=lan-board]')), /研发室中转机/);
+
+  // Delete relay-lan-1 from the relay management card -> warns about dependent SSH host lan-board and removes it!
+  buttonsOf(relayCard.querySelector('tr[data-relay-node-id=relay-lan-1]'), '删除')[0].click();
+  await settle();
+  const cardDelDialog = page.run('confirmView');
+  const cardDelText = textOf(cardDelDialog);
+  assert.match(cardDelText, /删除反向中转「研发室中转机」/);
+  assert.match(cardDelText, /lan-board（全局主机）/);
+  cardDelDialog.querySelector('form').listeners.submit[0]({ preventDefault() {} });
+  await settle();
+  assert.ok(sent.some(([m, p, b]) => m === 'DELETE' && p === '/api/nodes/relay-lan-1' && b?.confirm === true));
+  assert.equal(relayCard.querySelector('tr[data-relay-node-id=relay-lan-1]'), null);
+  assert.match(textOf(card.querySelector('tr[data-ssh-alias=lan-board]')), /已撤销/);
 });

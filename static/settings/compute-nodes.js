@@ -300,15 +300,20 @@ async function computeNodesSettingsPage(request) {
 
       const boundProjects = Array.isArray(node.bound_projects) ? node.bound_projects : [];
       const placements = Array.isArray(node.assistant_placements) ? node.assistant_placements : [];
+      const linkedSshTargets = Array.isArray(node.ssh_targets) ? node.ssh_targets : [];
       const projectsSummary = boundProjects.length
         ? boundProjects.map(p => `${p.full_name}（${p.state}）`).join('、')
         : '无绑定项目';
+      const sshTargetsSummary = linkedSshTargets.length
+        ? linkedSshTargets.map(t => `${t.alias}（${t.owner_project ? (t.owner_project_name || t.owner_project) : '全局主机'}）`).join('、')
+        : '无关联 SSH 主机';
       const labelsDisplay = formatComputeNodeLabels(node.labels) || '无';
 
       const detailFacts = isRelay
         ? facts([
             ['驱动与平台', `SSH 反向中转（relay） · ${node.os || 'linux'}/${node.arch || 'amd64'}`],
             ['连接与协议', `${computeNodeTransportLabels[node.transport] || node.transport} · 协议 ${node.protocol_version ? 'v' + node.protocol_version : '未握手'}${node.agent_version ? ' · ' + node.agent_version : ''}`],
+            ['关联 SSH 主机', sshTargetsSummary],
             ['用途说明', '仅用于私网 / NAT 后 SSH 主机的反向隧道中转，不承载项目电脑或助手电脑。'],
             ['最近心跳', node.last_heartbeat_at ? timeText(node.last_heartbeat_at) : '尚未连接'],
           ])
@@ -418,13 +423,21 @@ async function computeNodesSettingsPage(request) {
           const ok = await askConfirm({
             title: isRelay ? `永久撤销 SSH 反向中转「${node.name}」？` : `永久撤销节点「${node.name}」？`,
             body: isRelay
-              ? ['撤销后会立即断开该中转连接并中断所有经由其中转的 SSH 隧道，关联该中转的 SSH 主机将不可达。此操作不可逆。']
+              ? [
+                  '撤销后会立即断开该中转连接并中断所有经由其中转的 SSH 隧道。此操作不可逆。',
+                  ...(linkedSshTargets.length > 0
+                    ? [
+                        `注意：当前有 ${linkedSshTargets.length} 台 SSH 主机使用此中转，撤销后将无法继续经由其中转连接：`,
+                        linkedSshTargets.map(t => `${t.alias}（${t.owner_project ? (t.owner_project_name || t.owner_project) : '全局主机'}）`),
+                      ]
+                    : []),
+                ]
               : [
                   '撤销后会立即断开节点连接、作废其会话与文件同步令牌，并尝试停止清理该节点上的容器。此操作不可逆。',
                   ...(boundCount > 0 ? [`注意：当前仍有 ${boundCount} 个项目绑定在该节点上；建议先在各项目「机器配置」中改绑后再撤销，或继续执行强制撤销。`] : []),
                 ],
             action: boundCount > 0 ? '强制撤销节点' : '撤销节点',
-            tone: 'danger',
+            danger: true,
           });
           if (!ok) return;
           itemStatus.className = 'view-error';
