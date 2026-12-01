@@ -6,7 +6,7 @@
 
 兑换地址路径必须是 `/external/token`，不能带查询参数、片段或用户信息。它来自部署的公开入口：系统初始化验证过公开地址后，`<该地址>/external/token` 直接生效（这里只按公开路由规则推导，不额外探测 `/external/`；如果反代把这个前缀单独转到别的实例，请改用超级管理员保存的显式地址）；超级管理员也可以在「外部执行端 → 设置兑换地址」保存或覆写一个完整 HTTPS 地址，保存的值优先。这个完整地址也是签名证明的 `aud`，必须逐字一致，不能只写域名。两者都不存在时需要超级管理员先设置，不要猜一个域名。
 
-在目标项目设置的「外部执行」中新增个人电脑客户端，自动绑定当前已启用的 GitHub App 仓库，取得客户端 ID。客户端不能自行指定别的仓库或扩展权限。在自己的电脑上准备密钥，**先检查文件是否存在，不要覆盖已有私钥**；如果没有，在私有目录执行：
+在目标项目设置的「外部执行」中新增个人电脑客户端，自动绑定当前已启用的 GitHub App 仓库，取得客户端 ID。令牌权限由管理员在这个客户端上配置（默认 `contents: read`、`issues: write`、`pull_requests: write`，见[令牌权限](features/external-executors.md#3-令牌权限)）；客户端不能自行指定别的仓库或扩展权限。在自己的电脑上准备密钥，**先检查文件是否存在，不要覆盖已有私钥**；如果没有，在私有目录执行：
 
 ```sh
 umask 077
@@ -84,15 +84,15 @@ HTTP 200 返回 JSON：
   "token_type": "Bearer",
   "expires_at": "<GitHub 返回的到期时间>",
   "repository_id": "<客户端绑定的仓库 ID>",
-  "permissions": {"contents":"read","issues":"write","pull_requests":"write"}
+  "permissions": {"metadata":"read","contents":"read","issues":"write","pull_requests":"write"}
 }
 ```
 
-`token` 是该客户端绑定仓库的 GitHub App 安装令牌，固定为 `contents: read`、`issues: write`、`pull_requests: write`。不能当 Contents write 使用，不能扩权限或切换仓库。令牌通常有效一小时，按实际 `expires_at` 到期；120 秒限制的是签名证明，而不是这个安装令牌。响应带 `Cache-Control: no-store`；仍需由接收端保护响应文件，不能打印进聊天、CI 日志或提交。
+`token` 是该客户端绑定仓库的 GitHub App 安装令牌，按客户端在管理页配置的权限申请；`permissions` 是 GitHub 实际授予的权限，另含 GitHub 总会附带的 `metadata: read`。上例是默认配置。令牌不能扩权限或切换仓库；管理员修改客户端权限后，之后的兑换按新权限申请，已签发的令牌在撤销或到期前保持原权限。令牌通常有效一小时，按实际 `expires_at` 到期；120 秒限制的是签名证明，而不是这个安装令牌。响应带 `Cache-Control: no-store`；仍需由接收端保护响应文件，不能打印进聊天、CI 日志或提交。
 
 ## 3. 用 Bearer Token 调用 GitHub
 
-下面演示向绑定仓库的 Issue 或 PR 发普通评论。将 `COMMENT_URL` 中的占位值替换为该仓库和目标编号，不要请求别的仓库。也可按 GitHub API 使用相同 Bearer Token 读取内容或提交 PR 行内评论；检视使用 `COMMENT`，不自动合并，遵守仓库策略。
+下面演示向绑定仓库的 Issue 或 PR 发普通评论，需要客户端有 `issues: write`（默认配置就有）。将 `COMMENT_URL` 中的占位值替换为该仓库和目标编号，不要请求别的仓库。也可按 GitHub API 使用相同 Bearer Token 读取内容或提交 PR 行内评论；检视使用 `COMMENT`，不自动合并，遵守仓库策略。
 
 ```sh
 # token-use
@@ -179,7 +179,9 @@ unset SIGNATURE SIGNING_INPUT PAYLOAD HEADER REQUEST_ID
 | `400 invalid_request_id` | request_id 应为 16–128 位字母、数字、下划线或短横线 |
 | `409 identity_already_exchanged` | 该证明／请求已使用，不可重放；确需另一令牌时生成新 jti 并重新签名 |
 | `429 external_rate_limited` | 每客户端每小时最多 20 次兑换，失败签发也计入；稍后再试 |
-| `502 external_token_unavailable` | 检查 App 安装、权限和上游状态；可能已消耗该请求，不能原样重发 |
+| `403 capability_ceiling` | 客户端配置了 Contents 读写，而项目能力上限低于「可开发并开 PR」(`develop`)；请管理员调高能力上限或把 Contents 改为只读 |
+| `409 external_permissions_insufficient` | GitHub App 安装缺少客户端配置的权限，`detail.missing` 列出 `permission`、`required` 和安装当前的 `current`；请管理员更新安装授权或修改客户端权限。该请求已消耗，重试时重新签名 |
+| `502 external_token_unavailable` | 检查 App 安装和上游状态；兑换期间客户端被停用或改了公钥、权限时也会这样失败。可能已消耗该请求，不能原样重发 |
 | `502 external_revoke_unavailable` | 保存本次 grant_id 与 token，稍后重试撤销 |
 
 成功响应丢失也不能原样重放证明；服务端会持久拒绝重复请求。不要用 curl 自动重试兑换 POST。现有 `scripts/external-token.mjs` 只是这一协议的可选客户端实现，不是使用接口的前提。

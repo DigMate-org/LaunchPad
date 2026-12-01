@@ -1,11 +1,11 @@
 import { type Store } from '../storage/database.js';
-import { GitHub } from '../github/client.js';
+import { GitHub, missingPermissions } from '../github/client.js';
 import { Redactor } from '../agent/common.js';
 import { digest, fail, fields, randomId, text, type Json } from '../core/security.js';
 import { authenticate, tokenAudience } from './identity.js';
+import { assertPermissionCeiling, clientPermissions, tokenPermissions } from './permissions.js';
 import { type JWTVerifyGetKey } from 'jose';
 
-export const reviewPermissions={contents:'read',issues:'write',pull_requests:'write'};
 export class TokenBroker {
   constructor(readonly store:Store,readonly githubUrl?:string,readonly oidcKeys?:JWTVerifyGetKey){}
   async issue(body:Json,authorization:string):Promise<Json>{
@@ -16,8 +16,11 @@ export class TokenBroker {
     const repo=this.store.get('SELECT * FROM repositories WHERE id=?',client!.repository_id)!;
     const account=this.store.get('SELECT * FROM accounts WHERE id=?',repo.account_id);
     if(account?.type!=='github_app')fail(409,'github_app_required');
+    // Exactly the client's permissions; changing them bumps the version, so an exchange in flight fails the guard below.
+    const permissions=tokenPermissions(clientPermissions(client!));
     const guard=async()=>{
       if(!this.store.get('SELECT 1 FROM external_clients c JOIN policies p ON p.repository_id=c.repository_id WHERE c.id=? AND c.enabled=1 AND c.version=? AND p.enabled=1',id,client!.version))fail(403,'external_grant_disabled');
+      assertPermissionCeiling(this.store,repo.id,permissions);
       if(this.store.get('SELECT account_id FROM repositories WHERE id=?',repo.id)?.account_id!==repo.account_id)fail(403,'external_account_changed');
       if(audience!==undefined&&tokenAudience(this.store)!==audience)fail(403,'external_audience_changed');
     };
@@ -30,15 +33,20 @@ export class TokenBroker {
     const github=new GitHub(this.store,repo,new Redactor(),guard,this.githubUrl);
     try{
       if(!Number.isSafeInteger(Number(repo.id)))fail(400,'repository_id_out_of_range');
-      await github.connect(false,reviewPermissions);await guard();
+      await github.connect(false,permissions);await guard();
       const expires=Date.parse(github.expiresAt);
       if(!Number.isFinite(expires)||expires<=Date.now()||expires>Date.now()+65*60000)throw new Error('invalid_expiry');
       this.store.run("UPDATE external_grants SET state='issued',token_hash=?,expires_at=? WHERE id=?",digest(github.token),github.expiresAt,grant);
-      return {grant_id:grant,token:github.token,token_type:'Bearer',expires_at:github.expiresAt,repository_id:repo.id,permissions:reviewPermissions};
+      // What GitHub actually granted, as the access token response lists it.
+      return {grant_id:grant,token:github.token,token_type:'Bearer',expires_at:github.expiresAt,repository_id:repo.id,permissions:github.permissions};
     }catch{
       // The GitHub request may already have minted a token. Consume this identity even after an unknown result.
       if(github.token){try{await fetch((this.githubUrl||'https://api.github.com').replace(/\/$/,'')+'/installation/token',{method:'DELETE',redirect:'error',signal:AbortSignal.timeout(10000),headers:{Authorization:'Bearer '+github.token,Accept:'application/vnd.github+json'}});}catch{}}
-      this.store.run("UPDATE external_grants SET state='failed' WHERE id=?",grant);return fail(502,'external_token_unavailable');
+      this.store.run("UPDATE external_grants SET state='failed' WHERE id=?",grant);
+      // connect refuses before minting when the installation lacks a requested permission: name them instead of a bare 502.
+      const missing=github.installationPermissions&&!github.token?missingPermissions(github.installationPermissions,permissions):[];
+      if(missing.length)fail(409,'external_permissions_insufficient','permissions',{missing});
+      return fail(502,'external_token_unavailable');
     }
   }
   async revoke(body:Json):Promise<Json>{

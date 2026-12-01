@@ -32,7 +32,7 @@ test('read-only project access keeps client records readable without offering co
     const principal=h.store.get('SELECT id FROM principals WHERE user_id=?',created.value.user.id).id,tenant=h.store.get("SELECT tenant_id FROM identity_projects WHERE project_id='101'").tenant_id;
     expect((await h.admin('/api/identity/grants','POST',{principal_id:principal,tenant_id:tenant,project_id:'101',capabilities:['tasks.read']})).status).toBe(201);
     await login(page,h,'external-reader-ui',password);await project(page,h);
-    const panel=page.locator('#project-page'),mutations=()=>panel.getByRole('button',{name:/^(新增客户端|新增转发订阅|编辑|停用|启用|更换公钥|登记公钥|删除|重试)$/});
+    const panel=page.locator('#project-page'),mutations=()=>panel.getByRole('button',{name:/^(新增客户端|新增转发订阅|编辑|编辑权限|停用|启用|更换公钥|登记公钥|删除|重试)$/});
     await expect(panel).toContainText('当前身份仅可查看本项目');await expect(panel).toContainText('Read-only forward');await expect(mutations()).toHaveCount(0);
     await page.getByRole('link',{name:'查看客户端 '+client.client.name+' 的认证与活动详情',exact:true}).click();
     await expect(panel.locator('.external-client-detail')).toContainText(client.client.id);await expect(mutations()).toHaveCount(0);
@@ -306,5 +306,57 @@ test('项目说明原页展开收起并复制当前项目客户端，刷新读�
     await expect(guide).toContainText('兑换地址尚未配置');await copy.click();const missing=await page.evaluate(()=>navigator.clipboard.readText());expect(missing).toContain('兑换地址尚未配置');expect(missing).not.toContain(updated);
     await page.evaluate(()=>Object.defineProperty(navigator,'clipboard',{configurable:true,value:{writeText:async()=>{throw new Error('unavailable');}}}));
     await copy.click();await expect(guide.getByLabel('可手动复制的接入指令')).toHaveValue(missing);await expect(page).toHaveURL(/\/projects\/101\/external$/);
+  }finally{await cleanup(h);}
+});
+
+test('每个客户端单独配置令牌权限：新建只读与 Actions 读写客户端、编辑权限，复制的说明随客户端变化（#1450）',async({page,context})=>{
+  test.setTimeout(90000);const h=await externalFixture(),errors=[];page.on('pageerror',e=>errors.push(e.message));
+  try{
+    const key=generateKeyPairSync('rsa',{modulusLength:2048}).publicKey.export({type:'spki',format:'pem'});
+    await context.grantPermissions(['clipboard-read','clipboard-write'],{origin:h.adminBase});
+    await page.setViewportSize({width:1440,height:900});await login(page,h);await project(page,h);
+    const panel=page.locator('#project-page'),form=page.locator('#external-fields'),permission=name=>form.getByRole('combobox',{name,exact:true});
+    const row=name=>panel.locator('.row',{hasText:name}),stored=name=>JSON.parse(h.store.get('SELECT permissions FROM external_clients WHERE name=?',name).permissions);
+    // A new client starts from the old fixed set; this one is narrowed to reads.
+    await panel.getByRole('button',{name:'新增客户端',exact:true}).click();
+    await expect(permission('Contents（代码）')).toHaveValue('read');await expect(permission('Issues')).toHaveValue('write');await expect(permission('Actions')).toHaveValue('none');
+    await page.getByLabel('客户端名称',{exact:true}).fill('Read-only analyzer');await page.getByLabel('RSA 公钥（PEM）',{exact:true}).fill(key);
+    await permission('Issues').selectOption('read');await permission('Pull requests').selectOption('read');await noOverflow(page);await save(page);
+    await expect(row('Read-only analyzer')).toContainText('令牌权限：contents: read、issues: read、pull_requests: read');
+    expect(stored('Read-only analyzer')).toEqual({contents:'read',issues:'read',pull_requests:'read'});
+    // On a phone: Actions write, which the fixture installation lacks; Contents write stays refused below the develop ceiling.
+    await page.setViewportSize({width:390,height:844});await panel.getByRole('button',{name:'新增客户端',exact:true}).click();
+    await page.getByLabel('客户端名称',{exact:true}).fill('Actions runner');await page.getByLabel('RSA 公钥（PEM）',{exact:true}).fill(key);
+    await permission('Actions').selectOption('write');await permission('Contents（代码）').selectOption('write');
+    await visibleButton(page,page.locator('#external-form').getByRole('button',{name:'保存',exact:true}));await noOverflow(page);await save(page);
+    await expect(page.locator('#external-error')).toContainText('可开发并开 PR');expect(h.store.get("SELECT count(*) n FROM external_clients WHERE name='Actions runner'").n).toBe(0);
+    await permission('Contents（代码）').selectOption('read');await save(page);
+    const runner=row('Actions runner');await expect(runner).toContainText('令牌权限：contents: read、issues: write、pull_requests: write、actions: write');
+    await expect(runner.locator('.external-permission-warning')).toContainText('GitHub App 安装缺少 actions: write（当前无）');await noOverflow(page);
+    // Editing replaces the set, bumps the version and says that tokens already issued keep theirs.
+    await runner.getByRole('button',{name:'编辑权限',exact:true}).click();const editor=page.getByRole('dialog',{name:'编辑令牌权限'});
+    await expect(editor).toContainText('已签发的令牌在撤销或到期（最长 1 小时）之前保持原权限');await expect(permission('Actions')).toHaveValue('write');
+    await permission('Issues').selectOption('none');await permission('Checks').selectOption('read');await visibleButton(page,page.locator('#external-form').getByRole('button',{name:'保存',exact:true}));await save(page);
+    await expect(editor).not.toBeVisible();await expect(runner).toContainText('令牌权限：contents: read、pull_requests: write、actions: write、checks: read');
+    expect(stored('Actions runner')).toEqual({contents:'read',pull_requests:'write',actions:'write',checks:'read'});expect(h.store.get("SELECT version FROM external_clients WHERE name='Actions runner'").version).toBe(2);
+    await noOverflow(page);
+    // The guide and the copied agent instructions show the selected client's own permissions.
+    const guide=panel.locator('.external-guide'),select=guide.getByRole('combobox',{name:'复制指令所用客户端',exact:true}),copy=guide.getByRole('button',{name:'复制给我的 AI agent',exact:true});
+    const ids=Object.fromEntries(h.store.all('SELECT name,id FROM external_clients').map(c=>[c.name,c.id]));
+    for(const width of [1440,390]){
+      await page.setViewportSize({width,height:900});
+      await select.selectOption(ids['Actions runner']);await expect(guide.locator('.external-happy-path')).toContainText('这个客户端的令牌权限：contents: read、pull_requests: write、actions: write、checks: read');
+      await visibleButton(page,copy);await copy.click();let copied=await page.evaluate(()=>navigator.clipboard.readText());
+      expect(copied).toContain(ids['Actions runner']);expect(copied).toContain('这个客户端的令牌权限为 contents: read、pull_requests: write、actions: write、checks: read');expect(copied).not.toContain('issues: write');
+      await select.selectOption(ids['Read-only analyzer']);await expect(guide.locator('.external-happy-path')).toContainText('这个客户端的令牌权限：contents: read、issues: read、pull_requests: read');
+      await copy.click();copied=await page.evaluate(()=>navigator.clipboard.readText());
+      expect(copied).toContain('这个客户端的令牌权限为 contents: read、issues: read、pull_requests: read');expect(copied).toContain('不能当 Contents write 使用');expect(copied).not.toContain(ids['Actions runner']);
+      await noOverflow(page);
+    }
+    // The detail page lists the permissions with the installation gap and offers the same editor.
+    await page.goto(h.adminBase+'/#/projects/101/external/'+ids['Actions runner']);const detail=page.locator('.external-client-detail');
+    await expect(detail).toContainText('contents: read、pull_requests: write、actions: write、checks: read');await expect(detail.locator('.external-permission-warning')).toContainText('actions: write');
+    await expect(detail.getByRole('button',{name:'编辑权限',exact:true})).toBeVisible();await noOverflow(page);
+    await page.setViewportSize({width:1440,height:900});await noOverflow(page);expect(errors).toEqual([]);
   }finally{await cleanup(h);}
 });

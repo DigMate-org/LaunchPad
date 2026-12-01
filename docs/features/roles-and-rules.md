@@ -14,6 +14,8 @@ launchpad 把单个仓库的行为集中收敛在控制台的项目配置里（�
 
 调低能力上限不会取消正在运行的任务，需要更高权限的动作会暂停等待权限，调回后可继续。
 
+外部执行端客户端的 GitHub 令牌权限只有 Contents 读写受能力上限约束（需要 `develop`），其余写权限（Issues、Pull requests，以及新增的 Actions、Checks、Statuses）不依赖能力上限，由管理员按客户端显式配置，见 [外部执行端](external-executors.md#3-令牌权限)。
+
 ## 2. 项目自动合并策略
 
 在「项目设置 → 监听与触发」的「自动合并」卡片设置 `auto_merge_policy`，控制 Agent（包括 Manager、工作角色、管理助手与群聊助手）经 `github_write` 合并 PR 或直接写默认分支的权限：

@@ -14,7 +14,35 @@ function audienceCaption(audience=externalAudience,source=externalAudienceSource
   return source==='onboarding'?audience+'（来自系统初始化已验证的公开地址；超级管理员可覆写）':audience;
 }
 const externalKeyCommands='umask 077\nopenssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:3072 -out bot-client.pem\nopenssl pkey -in bot-client.pem -pubout -out bot-client.pub.pem';
-const externalTokenPermissions='contents: read、issues: write、pull_requests: write';
+// Each client's token carries its own GitHub permissions (#1450): per App resource none, read or write. The API lists only
+// the resources a client gets; new clients start with the set every client had before.
+const externalPermissionResources=[['contents','Contents（代码）'],['issues','Issues'],['pull_requests','Pull requests'],['actions','Actions'],['checks','Checks'],['statuses','Commit statuses']];
+const externalPermissionLevels=[['none','无'],['read','只读'],['write','读写']];
+const externalDefaultPermissions={contents:'read',issues:'write',pull_requests:'write'};
+function externalTokenPermissions(permissions=externalDefaultPermissions){
+  const granted=externalPermissionResources.filter(([key])=>['read','write'].includes(permissions?.[key])).map(([key])=>key+': '+permissions[key]);
+  return granted.length?granted.join('、'):'仅 metadata: read（其余资源均为无）';
+}
+// Why an exchange with this client's permissions would be refused now: the ceiling (Contents write) or the installation.
+function externalPermissionWarnings(client){
+  const warnings=[];
+  if(client.ceiling_blocked)warnings.push('Contents 读写需要项目能力上限为「可开发并开 PR」(develop)，当前兑换会被拒绝；请调高能力上限，或把 Contents 改为只读。');
+  if(client.installation_missing?.length)warnings.push('GitHub App 安装缺少 '+client.installation_missing.map(row=>row.permission+': '+row.required+'（当前'+(row.current||'无')+'）').join('、')+'，兑换会被拒绝；请先在 GitHub 更新安装授权。');
+  return warnings;
+}
+const externalIssuedTokens='已签发的令牌在撤销或到期（最长 1 小时）之前保持原权限；需要立即生效时，请让执行端撤销旧令牌。';
+function externalPermissionFields(permissions=externalDefaultPermissions){
+  const group=element('fieldset','','external-permissions');group.append(element('legend','GitHub 令牌权限'));
+  for(const [key,caption] of externalPermissionResources)group.append(externalField('permission_'+key,caption,['read','write'].includes(permissions?.[key])?permissions[key]:'none',externalPermissionLevels));
+  group.append(element('p','上限为 GitHub App 安装授予的权限：安装缺少的权限会在客户端上标出，兑换时被拒绝。Contents 读写可以推送代码，需要项目能力上限为「可开发并开 PR」。metadata: read 总会附带。','muted'));
+  return group;
+}
+const externalPermissionValue=data=>Object.fromEntries(externalPermissionResources.map(([key])=>[key,data['permission_'+key]||'none']));
+// The client's permissions and any reason its exchange would be refused, under a list row.
+function externalClientNotes(row,client){
+  const content=row.querySelector('.row-content');content.append(externalNote('令牌权限：'+externalTokenPermissions(client.permissions)));
+  for(const text of externalPermissionWarnings(client)){const line=externalNote(text);line.classList.add('external-permission-warning');content.append(line);}
+}
 const externalTokenDocs='/docs/external-token-api.md';
 function externalTokenRequest(audience){
   const quote=value=>"'"+value.replaceAll("'","'\\''")+"'";
@@ -54,7 +82,7 @@ function externalAgentInstructions(client,audience){
     +'1. 可使用任意语言或工具，不需要 Node.js，也不要求下载项目脚本。详细接口规则和 OpenSSL＋curl 完整示例：https://github.com/agent-CI-Infra/bot/blob/main/docs/external-token-api.md（管理入口也可打开 '+new URL(externalTokenDocs,location.origin).href+'）。先检查密钥文件是否已存在，不要覆盖已有私钥；如果没有，在本机私有目录运行：\n'+externalKeyCommands+'\n只将 bot-client.pub.pem 的公钥内容交给我，由我在这个客户端的「登记公钥／更换公钥」中保存，并等待我确认。只接受 BEGIN PUBLIC KEY 的 SPKI PEM、2048–4096 位 RSA。bot-client.pem 私钥始终留在我的电脑，不要粘贴到 Bot、聊天或日志。\n\n'
     +'2. '+exchange+'\n签名证明是最长 120 秒的 RS256 JWT：header 为 {"alg":"RS256","typ":"JWT"}；payload 中 iss 和 sub 都为 '+client.id+'，aud 必须与上面的完整兑换地址一致，iat 为当前 Unix 秒，exp 大于 iat 且不超过 iat + 120，jti 为每次新生成的 16–128 位字母、数字、下划线或短横线。JWT 三段都用无填充 base64url 编码，对 header.payload 用 RSA-SHA256 签名。\n'
     +'在 umask 077 的私有目录中，将 Authorization: Bearer <签名JWT> 写入 proof-header.txt；将 '+JSON.stringify({client_id:client.id,request_id:'<与 jti 完全相同>'})+' 写入 token-request.json，再发送上面的 POST 请求。只发送签名证明，不上传私钥；不要开启 shell 跟踪或在聊天、日志、提交中显示私钥、签名证明或响应 token。请求不可重放，失败时先查看原因，确需重新兑换时生成新的 jti 和证明。安全地保留响应里的 grant_id、token 和 expires_at 供本次任务使用。\n\n'
-    +'3. 成功响应里的 token 是该仓库的 GitHub App 安装令牌。以 Authorization: Bearer <token> 调用 GitHub，只操作绑定仓库。固定权限为 '+externalTokenPermissions+'，不能扩大权限，不能当 Contents write 使用；按 expires_at 到期。\n\n'
+    +'3. 成功响应里的 token 是该仓库的 GitHub App 安装令牌。以 Authorization: Bearer <token> 调用 GitHub，只操作绑定仓库。这个客户端的令牌权限为 '+externalTokenPermissions(client.permissions)+'（以兑换响应的 permissions 为准），不能扩大权限'+(client.permissions?.contents==='write'?'':'，不能当 Contents write 使用')+'；按 expires_at 到期。\n\n'
     +'4. 使用同一个 token，以 Authorization: Bearer <token> 调用 GET '+(audience?new URL('/external/events',audience).href:'与兑换地址同源的 /external/events')+' 轮询事件，不需要第二种令牌或管理登录，也不消耗每小时 20 次兑换额度。只返回绑定仓库最近 24 小时的 issues 和 pull_request 事件，每批最多 100 条，没有新事件时返回 {"events":[]}。每个客户端各自记住进度，换令牌不重置；服务端成功返回 200 并写出事件后旧事件不再返回，其他客户端不受影响。成功响应若在客户端丢失，服务端不补发；响应发出前失败不推进进度。未知、过期、已撤销令牌不能轮询。Webhook 转发仍然保留。\n\n'
     +'5. 完成任务后，对'+(audience?' '+new URL('/external/revoke',audience).href+' ':'与兑换地址同源的 /external/revoke ')+'发送 POST，Content-Type: application/json，正文为 {"grant_id":"<响应中的 grant_id>","token":"<响应中的 token>"}，撤销本次令牌。不要输出实际 token。';
 }
@@ -82,7 +110,7 @@ function externalPublicKeyGuide(clients=[],audience=externalAudience,{expanded=f
   if(available.length){
     const selection=externalField('guide_client','复制指令所用客户端',available[0].id,available.map(c=>[c.id,c.name+' · 仓库 '+c.repository_id]));
     const select=selection.querySelector('select'),fallback=element('textarea','');fallback.readOnly=true;fallback.hidden=true;fallback.rows=10;fallback.setAttribute('aria-label','可手动复制的接入指令');
-    select.onchange=()=>{fallback.value='';fallback.hidden=true;status.textContent='';if(exchangeCommand&&audience)exchangeCommand.querySelector('pre').textContent=externalExchangeScript(select.value,audience);};
+    select.onchange=()=>{fallback.value='';fallback.hidden=true;status.textContent='';if(exchangeCommand&&audience)exchangeCommand.querySelector('pre').textContent=externalExchangeScript(select.value,audience);usePermissions.textContent=permissionCaption();};
     head.append(button('复制给我的 AI agent',async()=>{
       const text=externalAgentInstructions(available.find(c=>c.id===select.value),audience);
       try{await navigator.clipboard.writeText(text);status.textContent='已复制接入指令';}catch{fallback.value=text;fallback.hidden=false;fallback.focus();fallback.select();status.textContent='剪贴板不可用，请手动复制下方完整指令。';}
@@ -92,6 +120,9 @@ function externalPublicKeyGuide(clients=[],audience=externalAudience,{expanded=f
   const revokeUrl=audience?new URL('/external/revoke',audience).href:'/external/revoke（与兑换地址同源）';
   const steps=element('ol','','external-happy-path');
   const selectedClient=()=>available.find(c=>c.id===(body.querySelector('select')?.value))||available[0];
+  // The selected client's own permissions; the exchange response lists what GitHub actually granted.
+  const permissionCaption=()=>selectedClient()?'这个客户端的令牌权限：'+externalTokenPermissions(selectedClient().permissions)+'。兑换响应的 permissions 列出 GitHub 实际授予的权限。':'令牌权限按客户端分别配置，新增客户端后在这里显示。';
+  const usePermissions=element('p',permissionCaption());
   const keyStep=element('li','');
   keyStep.append(element('strong','在本机生成密钥'),element('p','在个人电脑的私有目录执行。先检查文件是否已存在，不要覆盖已有私钥。'),copyableCommand(externalKeyCommands,status,'复制生成密钥命令'));
   const registerStep=element('li','');
@@ -116,7 +147,7 @@ function externalPublicKeyGuide(clients=[],audience=externalAudience,{expanded=f
     exchangeStep.append(exchangeCommand);
   }else exchangeStep.append(element('p','兑换地址尚未配置：请超级管理员设置，或先在系统初始化中验证公开地址，再重新打开说明。配置前无法兑换，不要猜测 URL。'));
   const useStep=element('li','');
-  useStep.append(element('strong','用 token 发起请求'),element('p','兑换脚本结束时会打印结果文件路径。在同一个 shell 里用 jq -r .token "$WORK_DIR/token-response.json" 读取 token，再用它调用 GitHub，或轮询绑定仓库的事件。用完后撤销，不要把 token 写入聊天、日志或提交。'),copyableCommand('Authorization: Bearer <token>\nGET '+eventsUrl,status,'复制轮询命令'),element('p','用完后向 '+revokeUrl+' 发送撤销请求。'));
+  useStep.append(element('strong','用 token 发起请求'),usePermissions,element('p','兑换脚本结束时会打印结果文件路径。在同一个 shell 里用 jq -r .token "$WORK_DIR/token-response.json" 读取 token，再用它调用 GitHub，或轮询绑定仓库的事件。用完后撤销，不要把 token 写入聊天、日志或提交。'),copyableCommand('Authorization: Bearer <token>\nGET '+eventsUrl,status,'复制轮询命令'),element('p','用完后向 '+revokeUrl+' 发送撤销请求。'));
   steps.append(keyStep,registerStep,exchangeStep,useStep);
   const advanced=element('details','','external-guide-advanced');
   advanced.append(element('summary','高级／协议说明'));
@@ -125,7 +156,7 @@ function externalPublicKeyGuide(clients=[],audience=externalAudience,{expanded=f
   adv.append(element('p','签名证明是最长 120 秒的 RS256 JWT：header 为 {"alg":"RS256","typ":"JWT"}；payload 中 iss 和 sub 都为所选客户端 ID，aud 必须与完整兑换地址一致，iat 为当前 Unix 秒，exp 大于 iat 且不超过 iat + 120，jti 为每次新生成的 16–128 位字母、数字、下划线或短横线。'));
   adv.append(element('p','POST /external/token：Authorization: Bearer <签名JWT>，Content-Type: application/json。正文的 request_id 必须等于 jti；只发送证明，不上传私钥。'));
   adv.append(element('pre',JSON.stringify({client_id:'<所选客户端ID>',request_id:'<与 jti 完全相同>'},null,2)));
-  adv.append(element('p','curl 示例从私有文件读取请求头和正文（umask 077），响应保存到 token-response.json。成功的 token 是绑定仓库的 GitHub App 安装令牌，权限固定为 '+externalTokenPermissions+'，按 expires_at 到期。'));
+  adv.append(element('p','curl 示例从私有文件读取请求头和正文（umask 077），响应保存到 token-response.json。成功的 token 是绑定仓库的 GitHub App 安装令牌，权限为所选客户端配置的权限（见第 4 步），按 expires_at 到期。'));
   adv.append(element('p','轮询 GET '+eventsUrl+'：每个客户端各自记住进度，换令牌不重置；服务端成功返回后旧事件不再返回，丢失的成功响应不补发。'));
   adv.append(element('p','撤销 POST '+revokeUrl+'，正文：'),element('pre','{"grant_id":"<响应中的 grant_id>","token":"<响应中的 token>"}'));
   const docs=element('a','详细接口文档：OpenSSL 签名、curl 兑换与撤销');docs.href=externalTokenDocs;docs.target='_blank';docs.rel='noopener noreferrer';adv.append(docs);
@@ -156,28 +187,31 @@ $('external-form').onsubmit=async event=>{
     if(samePage()&&request===renderVersion&&!externalDialog.open&&(!project||current?.id===project&&$('project-page').querySelector('.external-group'))&&result.signing_secret)externalSecret(result.signing_secret);
   }
   catch(err){
-    if(live()&&[401,403].includes(err.status)){
+    // A refused Contents write (403 capability_ceiling) is a form error; any other 401/403 means access changed.
+    if(live()&&[401,403].includes(err.status)&&err.code!=='capability_ceiling'){
       externalDialog.close();clearExternalCredential();if(project&&current?.id===project)current.external=null;
       $(project?'project-page':'external-panel').replaceChildren(consoleState('外部执行端暂不可访问','权限已变化，原记录和输入已清除。请重新读取这一页。',{tone:'error'}));
-    }else if(live())$('external-error').textContent=({invalid_client_public_key:'请填写 2048–4096 位 RSA 公钥（BEGIN PUBLIC KEY），不要提交私钥。',invalid_token_audience:'请填写以 /external/token 结尾的 HTTPS 地址，不能带查询参数、用户名或密码。'})[err.message]|| readErrorText(err);
+    }else if(live())$('external-error').textContent=({invalid_client_public_key:'请填写 2048–4096 位 RSA 公钥（BEGIN PUBLIC KEY），不要提交私钥。',invalid_token_audience:'请填写以 /external/token 结尾的 HTTPS 地址，不能带查询参数、用户名或密码。',
+      invalid_client_permissions:'令牌权限只能为无、只读或读写。',capability_ceiling:err.detail?.message||'Contents 读写需要项目能力上限为「可开发并开 PR」。'})[err.code]|| readErrorText(err);
   }
   finally{if(externalEditorVersion===version)submit.disabled=false;}
 };
 function editor(title,help,fields,save){externalEditorVersion++;$('external-title').textContent=title;$('external-help').textContent=help;$('external-fields').replaceChildren(...fields);$('external-error').textContent='';$('external-form').querySelector('[type=submit]').disabled=false;saveExternal=save;externalDialog.showModal();}
 function addClient(repositoryId){
   if(!repositoryId){error(new Error('请先登记有权使用的 GitHub App 仓库'));return;}
-  const name=externalField('name','客户端名称'),type=externalField('auth_type','身份认证','private_key_jwt',[['private_key_jwt','个人电脑 / 公钥签名'],['github_actions_oidc','GitHub Actions OIDC']]);
+  const name=externalField('name','客户端名称'),type=externalField('auth_type','身份认证','private_key_jwt',[['private_key_jwt','个人电脑 / 公钥签名'],['github_actions_oidc','GitHub Actions OIDC']]),permissions=externalPermissionFields();
   const key=publicKeyField(),keyHelp=externalKeyHelp();
   const trust=element('fieldset','');trust.hidden=true;trust.append(element('legend','受信任工作流'));
   const entries=[['audience','Audience'],['subject','Subject'],['repository','工作流仓库 owner/repo'],['repository_id','工作流仓库 ID'],['owner_id','工作流组织 ID'],['workflow_ref','Workflow ref'],['ref','分支 ref']];
   for(const [key,caption]of entries){const field=externalField('trust_'+key,caption,key==='ref'?'refs/heads/main':'');field.querySelector('input').disabled=true;trust.append(field);}
   type.querySelector('select').onchange=event=>{trust.hidden=event.target.value!=='github_actions_oidc';trust.querySelectorAll('input').forEach(input=>input.disabled=trust.hidden);key.hidden=!trust.hidden;keyHelp.hidden=key.hidden;key.querySelector('textarea').disabled=key.hidden;$('external-help').textContent=trust.hidden?'在个人电脑生成密钥，只登记 RSA 公钥，私钥留在本机。授权限定为单仓库。':'GitHub Actions OIDC 使用受信任工作流身份，不登记个人电脑公钥。';};
-  editor('新增客户端','在个人电脑生成密钥，只登记 RSA 公钥，私钥留在本机。授权限定为单仓库。',[name,type,keyHelp,key,trust],data=>{
-    const body={name:data.name,auth_type:data.auth_type};if(data.auth_type==='github_actions_oidc')body.trust=Object.fromEntries(entries.map(([key])=>[key,data['trust_'+key]]));else body.public_key=publicKeyValue(data.public_key);return externalProjectApi(repositoryId,'/clients','POST',body);
+  editor('新增客户端','在个人电脑生成密钥，只登记 RSA 公钥，私钥留在本机。授权限定为单仓库。',[name,type,keyHelp,key,trust,permissions],data=>{
+    const body={name:data.name,auth_type:data.auth_type,permissions:externalPermissionValue(data)};if(data.auth_type==='github_actions_oidc')body.trust=Object.fromEntries(entries.map(([key])=>[key,data['trust_'+key]]));else body.public_key=publicKeyValue(data.public_key);return externalProjectApi(repositoryId,'/clients','POST',body);
   });
 }
 function publicKeyField(){const label=element('label','RSA 公钥（PEM）'),input=document.createElement('textarea');input.name='public_key';input.required=true;input.rows=7;input.spellcheck=false;input.placeholder='-----BEGIN PUBLIC KEY-----';label.append(input);return label;}
 function publicKeyValue(value){if(!value.trim().startsWith('-----BEGIN PUBLIC KEY-----')||value.includes('PRIVATE KEY'))throw new Error('请只粘贴公钥（BEGIN PUBLIC KEY），私钥必须留在个人电脑。');return value;}
+function editPermissions(client){editor('编辑令牌权限','保存后客户端配置版本加一，正在进行的兑换会失败，之后的兑换按新权限申请。'+externalIssuedTokens,[externalPermissionFields(client.permissions)],data=>externalProjectApi(client.repository_id,'/clients/'+client.id,'PATCH',{permissions:externalPermissionValue(data)}));}
 function registerPublicKey(client){editor(client.key_configured?'更换客户端公钥':'登记客户端公钥','只粘贴公钥，不能提交私钥。保存后旧公钥立即失效，尚未发出的转发取消，客户端 ID 和订阅保留；已签发的 GitHub 令牌需由执行端主动撤销或等待到期。',[publicKeyField()],data=>externalProjectApi(client.repository_id,'/clients/'+client.id,'PATCH',{public_key:publicKeyValue(data.public_key)}));}
 function editSubscription(repositoryId,clients,row=null){
   if(!clients.length){error(new Error('请先新增客户端'));return;}
@@ -226,7 +260,7 @@ async function renderExternal(params,request){
   if(!clients.length)projects.append(element('p','尚未配置外部客户端，请到项目设置 → 外部执行添加。','muted'));panel.append(projects);
   if(clients.length){
     const list=externalGroup('外部客户端');
-    for(const c of clients)list.append(externalRow(c.name,`${repositories.find(r=>r.id===c.repository_id)?.full_name||'仓库 '+c.repository_id} · ${c.auth_type==='private_key_jwt'?'公钥签名':'GitHub Actions OIDC'} · ID ${c.id}`,c.enabled?'已启用':'已停用',[externalClientLink(c)]));
+    for(const c of clients){const row=externalRow(c.name,`${repositories.find(r=>r.id===c.repository_id)?.full_name||'仓库 '+c.repository_id} · ${c.auth_type==='private_key_jwt'?'公钥签名':'GitHub Actions OIDC'} · ID ${c.id}`,c.enabled?'已启用':'已停用',[externalClientLink(c)]);externalClientNotes(row,c);list.append(row);}
     panel.append(list);
   }
 }
@@ -264,7 +298,7 @@ function externalClientDetail(client,data){
   const identity=externalGroup('客户端详情'),actions=element('div','','actions');identity.classList.add('external-client-identity');
   identity.append(element('h3',client.name),facts([['客户端 ID',client.id],['绑定项目',current.repository.full_name],['认证方式',client.auth_type==='private_key_jwt'?'个人电脑 · 公钥签名':'GitHub Actions OIDC'],
     ['认证状态',!client.enabled?'已停用':client.auth_type==='private_key_jwt'&&!client.key_configured?'待登记公钥':'已启用'],['客户端配置版本',client.version],['创建时间',timestamp(client.created_at)]]));
-  if(editable)actions.append(externalClientToggle(client));
+  if(editable)actions.append(externalClientToggle(client),button('编辑权限',()=>editPermissions(client)));
   if(client.auth_type==='private_key_jwt'){
     identity.append(facts([['公钥状态',client.key_configured?'已登记':'待登记'],['公钥指纹 SHA256',client.key_fingerprint||'未提供']]));
     if(client.public_key)identity.append(collapsible('已登记公钥（公开信息）',client.public_key));
@@ -275,7 +309,8 @@ function externalClientDetail(client,data){
   }
   if(editable)actions.append(button('删除',()=>deleteExternalClient(client),'quiet destructive'));identity.append(actions);
   const capabilities=externalGroup('接入能力与运行记录');
-  capabilities.append(facts([['协议能力','单仓库 GitHub 临时授权、事件轮询与 Webhook 转发'],['令牌权限',externalTokenPermissions],['Agent 与模型版本','未提供记录'],['运行隔离核验','未提供记录'],['项目转发订阅',ownSubscriptions.length]]),
+  capabilities.append(facts([['协议能力','单仓库 GitHub 临时授权、事件轮询与 Webhook 转发'],['令牌权限',externalTokenPermissions(client.permissions)],['Agent 与模型版本','未提供记录'],['运行隔离核验','未提供记录'],['项目转发订阅',ownSubscriptions.length]]),
+    ...externalPermissionWarnings(client).map(text=>element('p',text,'external-permission-warning')),note('修改令牌权限后，新的兑换按新权限申请；'+externalIssuedTokens),
     note('认证启用表示允许按当前身份规则请求授权。这里没有执行环境心跳、模型运行或隔离验证结果。'),
     note(records.length?`已读取范围内最新记录：${records[0].kind} · ${timestamp(records[0].created_at)}。`:'当前已读取记录中暂无活动，无法据此判断执行端在线状态。'),
     note('下方分别从当前项目最近最多 100 条授权和转发中筛选此客户端，不代表完整历史或最后一次实际执行。'));
@@ -285,17 +320,17 @@ function externalSection(){
   const repositoryId=current.id,{clients,subscriptions,deliveries,grants,settings}=current.external,editable=current.canConfigure===true;
   const mutate=async(path,body)=>{const result=await externalProjectApi(repositoryId,path,'PATCH',body);await route();if(result.signing_secret)externalSecret(result.signing_secret);};
   const intro=externalGroup('当前项目的外部执行');
-  intro.append(element('p','客户端只授权当前仓库，固定权限为 '+externalTokenPermissions+'。Webhook 推送和事件轮询可同时使用。','muted'),element('p','兑换地址：'+audienceCaption(settings.token_audience||'',settings.token_audience_source),'muted'),externalPublicKeyGuide(current.item?clients.filter(row=>row.id===current.item):clients,settings.token_audience||'',{expanded:!current.item}));
+  intro.append(element('p','客户端只授权当前仓库，令牌权限按客户端分别配置（新客户端默认 '+externalTokenPermissions()+'）。Webhook 推送和事件轮询可同时使用。','muted'),element('p','兑换地址：'+audienceCaption(settings.token_audience||'',settings.token_audience_source),'muted'),externalPublicKeyGuide(current.item?clients.filter(row=>row.id===current.item):clients,settings.token_audience||'',{expanded:!current.item}));
   if(!editable)intro.append(note('当前身份仅可查看本项目的外部执行记录；配置客户端、公钥和转发订阅或重试转发，需要联系具有项目配置权限的管理员。'));
   if(current.item){
     const client=clients.find(row=>row.id===current.item),back=consoleLink(`#/projects/${repositoryId}/external`,'返回客户端列表');
     return [intro,back,client?externalClientDetail(client,current.external):consoleState('找不到此外部客户端','客户端可能已删除，或不属于当前项目。请返回列表重新读取。',{tone:'error'})];
   }
   const group=externalGroup('客户端',...(editable?[button('新增客户端',()=>addClient(repositoryId))]:[]));
-  for(const c of clients){const actions=[externalClientLink(c)];if(editable){actions.push(externalClientToggle(c));if(c.auth_type==='private_key_jwt')actions.push(button(c.key_configured?'更换公钥':'登记公钥',()=>registerPublicKey(c)));actions.push(button('删除',()=>deleteExternalClient(c),'quiet destructive'));}
+  for(const c of clients){const actions=[externalClientLink(c)];if(editable){actions.push(externalClientToggle(c),button('编辑权限',()=>editPermissions(c)));if(c.auth_type==='private_key_jwt')actions.push(button(c.key_configured?'更换公钥':'登记公钥',()=>registerPublicKey(c)));actions.push(button('删除',()=>deleteExternalClient(c),'quiet destructive'));}
     const pending=c.auth_type==='private_key_jwt'&&!c.key_configured,row=externalRow(c.name,`仓库 ${c.repository_id} · ${c.auth_type==='private_key_jwt'?'公钥签名':'GitHub Actions OIDC'} · ID ${c.id}`,pending?'待登记公钥':c.enabled?'已启用':'已停用',actions);
     if(c.key_fingerprint)row.querySelector('.row-content').append(externalNote('公钥指纹 SHA256 '+c.key_fingerprint));
-    if(pending)row.querySelector('.row-content').append(externalNote('旧客户端凭据已停用，请在个人电脑生成密钥后登记公钥。'));group.append(row);
+    if(pending)row.querySelector('.row-content').append(externalNote('旧客户端凭据已停用，请在个人电脑生成密钥后登记公钥。'));externalClientNotes(row,c);group.append(row);
   }
   if(!clients.length)group.append(element('p','尚未配置外部客户端','muted'));
   const subs=externalGroup('Webhook 转发订阅',...(editable?[button('新增转发订阅',()=>editSubscription(repositoryId,clients))]:[]));

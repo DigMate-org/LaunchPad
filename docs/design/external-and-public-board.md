@@ -9,7 +9,12 @@
 - **强认证与防重放（`POST /external/token`）**：
   - **个人电脑（`private_key_jwt`）**：登记 2048–4096 位 RSA SPKI 公钥，验签 RS256 JWT，严格核对 `iss/sub = client_id`、固定 HTTPS `aud`（不信任请求 `Host` 头）、`exp - iat ≤ 120s` 与 `jti = request_id`。
   - **GitHub Actions OIDC**：仅信任 `https://token.actions.githubusercontent.com` JWKS，严格比对登记的 `audience`、`subject`、仓库/组织数字 ID、`workflow_ref`、`ref` 且限定非 PR 事件。
-  - **持久化防重放与限流**：签发前在 SQLite 事务内占用 `request_id` 与身份摘要（跨重启防重放），每客户端每小时限 20 次兑换；仅签发绑定单仓、权限固定为 `contents: read` + `issues: write` + `pull_requests: write` 的 GitHub App 安装令牌，响应 `Cache-Control: no-store`，库内仅存令牌哈希不存明文；支持 `POST /external/revoke` 幂等撤销。
+  - **持久化防重放与限流**：签发前在 SQLite 事务内占用 `request_id` 与身份摘要（跨重启防重放），每客户端每小时限 20 次兑换；只签发绑定单仓的 GitHub App 安装令牌，响应 `Cache-Control: no-store`，库内仅存令牌哈希不存明文；支持 `POST /external/revoke` 幂等撤销。
+- **按客户端配置的令牌权限（`src/external/permissions.ts`）**：
+  - `external_clients.permissions` 保存 `contents`、`issues`、`pull_requests`、`actions`、`checks`、`statuses` 中取 `read`/`write` 的项（`none` 不存）。列默认值即旧的固定权限，升级时存量客户端按此迁移；新建不传权限时也用它。管理 API 的 `POST`/`PATCH .../clients` 接受 `permissions`（整体替换，未列出视为 `none`），写入仍要求 `config.write`。
+  - 兑换把 `metadata: read` 加上客户端权限作为 `GitHub.connect` 的必需权限：安装缺少任何一项时在签发前拒绝，Broker 按安装实际权限算出缺口，返回 `409 external_permissions_insufficient`（`detail.missing`）。显式带上 `metadata` 让全部为 `none` 的客户端也不会发出空权限请求（GitHub 会把空对象当作全部权限）。响应的 `permissions` 是 GitHub 签发响应里实际授予的权限。
+  - Contents `write` 是唯一受项目能力上限约束的权限：保存时与兑换守卫里都要求能力上限为 `develop`，否则 `403 capability_ceiling`；其余写权限（Issues、Pull requests 与新增的 Actions、Checks、Statuses）不依赖能力上限，只由 `config.write` 按客户端显式授予。客户端视图另给出 `installation_missing`（按安装同步最近读到的授权计算，未读到时为 `null`）和 `ceiling_blocked`，供控制台提示。
+  - 修改权限与换公钥、启停一样递增 `external_clients.version`，签发前后的守卫按版本拒绝在途兑换并撤销已签发的令牌；早先签发的令牌不受影响，直到撤销或到期。权限修改不取消待发送的转发（转发不使用令牌）。
 - **Webhook 签名转发**：
   - Webhook 验签归档与转发任务入队在同一事务完成；后台按「至少一次」语义投递，携带 `X-Bot-Delivery`、`X-Bot-Event` 与原始字节 HMAC-SHA256 `X-Bot-Signature-256`，剥离原 GitHub 认证头。
   - **SSRF 防护**：默认只允许 HTTPS 且每次投递前校验并固定解析 IP（拒绝回环/私网/链路本地且不跟随重定向）；内网接收主机仅允许 `BOT_FORWARD_PRIVATE_HOSTS` 显式精确白名单。

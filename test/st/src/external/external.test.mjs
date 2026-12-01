@@ -15,7 +15,8 @@ test('external token exchange uses the registered App identity, one repository a
  const h=await externalFixture(t),created=await h.client(),client=created.client;
  const privatePem=created.privateKey.export({type:'pkcs8',format:'pem'});const read=await h.admin('/api/external/clients/'+client.id);assert.ok(!JSON.stringify(read).includes(privatePem));assert.equal(read.value.client.auth_type,'private_key_jwt');assert.equal(read.value.client.key_configured,true);assert.equal(read.value.client_secret,undefined);assert.ok(!('secret_hash'in read.value.client));
  const requestId=random(),result=await h.exchange(client.id,created.privateKey,{request_id:requestId});assert.equal(result.status,200);assert.equal(result.headers.get('cache-control'),'no-store');
- assert.deepEqual(h.github.grants[0],{repository_ids:[101],permissions:{contents:'read',issues:'write',pull_requests:'write'}});assert.equal(result.value.repository_id,'101');
+ assert.deepEqual(h.github.grants[0],{repository_ids:[101],permissions:{metadata:'read',contents:'read',issues:'write',pull_requests:'write'}});assert.equal(result.value.repository_id,'101');
+ assert.deepEqual(result.value.permissions,{metadata:'read',contents:'read',issues:'write',pull_requests:'write'});
  const posted=await fetch(h.github.url+'/repos/fixture/project-101/issues/1/comments',{method:'POST',headers:{Authorization:'Bearer '+result.value.token,'Content-Type':'application/json'},body:JSON.stringify({body:'Review complete'})});assert.equal(posted.status,201);assert.equal((await posted.json()).user.login,'fixture-app[bot]');
  assert.equal((await fetch(h.github.url+'/repos/fixture/project-202/issues/1/comments',{method:'POST',headers:{Authorization:'Bearer '+result.value.token,'Content-Type':'application/json'},body:'{}'})).status,403);
  await h.restart();assert.equal((await h.exchange(client.id,created.privateKey,{request_id:requestId})).status,409);assert.equal((await h.exchange(client.id,'wrong')).status,401);
@@ -23,6 +24,51 @@ test('external token exchange uses the registered App identity, one repository a
  assert.equal(h.store.get('SELECT count(*) n FROM deliveries').n,0);const records=JSON.stringify(h.store.all('SELECT * FROM external_grants'));assert.ok(!records.includes(result.value.token));assert.ok(!records.includes(privatePem));
  assert.equal((await h.admin('/api/external/grants')).value.grants[0].state,'issued');
  const revoke=await fetch(h.webhook+'/external/revoke',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({grant_id:result.value.grant_id,token:result.value.token})});assert.equal(revoke.status,200);assert.equal(h.github.tokens.get(result.value.token).revoked,true);
+});
+
+test('each client carries its own GitHub permissions: default and migration, validation, Contents-write ceiling and installation bounds (#1450)',async t=>{
+ const h=await externalFixture(t),legacy=await h.client(),fallback={contents:'read',issues:'write',pull_requests:'write'};
+ assert.deepEqual(legacy.client.permissions,fallback);assert.deepEqual(legacy.client.installation_missing,[]);assert.equal(legacy.client.ceiling_blocked,false);
+ // A database from before #1450: the migration gives every existing client exactly the old set.
+ h.store.db.exec('ALTER TABLE external_clients DROP COLUMN permissions');await h.restart();
+ assert.deepEqual((await h.admin('/api/external/clients/'+legacy.client.id)).value.client.permissions,fallback);
+ const post=(permissions,repo='101')=>h.admin('/api/repositories/'+repo+'/external/clients','POST',{name:'Scoped',auth_type:'private_key_jwt',public_key:legacy.publicKey,permissions});
+ for(const permissions of ['read',[],{contents:'admin'},{workflows:'write'},{metadata:'read'},{issues:null}]){const r=await post(permissions);assert.equal(r.status,400,JSON.stringify(permissions));assert.equal(r.value.error,'invalid_client_permissions');}
+ // Contents write pushes code: only while the project's ceiling is develop. Other writes do not depend on the ceiling.
+ const refused=await post({contents:'write'});assert.equal(refused.status,403);assert.equal(refused.value.error,'capability_ceiling');assert.equal(refused.value.detail.needed,'develop');
+ assert.equal((await post({actions:'write',checks:'write',statuses:'write'})).status,201);
+ assert.equal((await h.admin('/api/repositories/101/policy','PATCH',{capability_ceiling:'develop'})).status,200);
+ const pusher=await h.client('101',{permissions:{contents:'write',pull_requests:'write'}});assert.deepEqual(pusher.client.permissions,{contents:'write',pull_requests:'write'});
+ assert.equal((await h.exchange(pusher.client.id,pusher.privateKey)).status,200);assert.deepEqual(h.github.grants.at(-1).permissions,{metadata:'read',contents:'write',pull_requests:'write'});
+ await h.admin('/api/repositories/101/policy','PATCH',{capability_ceiling:'comment'});assert.equal((await h.admin('/api/external/clients/'+pusher.client.id)).value.client.ceiling_blocked,true);
+ const grants=h.github.grants.length,lowered=await h.exchange(pusher.client.id,pusher.privateKey);assert.equal(lowered.status,403);assert.equal(lowered.value.error,'capability_ceiling');assert.equal(h.github.grants.length,grants);
+ assert.equal((await h.admin('/api/external/clients/'+pusher.client.id,'PATCH',{permissions:{contents:'write'}})).status,403);
+ // Exactly the client's permissions are requested, and the response carries what GitHub granted.
+ const reader=await h.client('101',{permissions:{contents:'read',issues:'read',pull_requests:'read',actions:'none'}}),read=await h.exchange(reader.client.id,reader.privateKey);assert.equal(read.status,200);
+ assert.deepEqual(h.github.grants.at(-1).permissions,{metadata:'read',contents:'read',issues:'read',pull_requests:'read'});assert.deepEqual(read.value.permissions,{metadata:'read',contents:'read',issues:'read',pull_requests:'read'});
+ assert.equal((await fetch(h.github.url+'/repos/fixture/project-101/issues/1/comments',{method:'POST',headers:{Authorization:'Bearer '+read.value.token,'Content-Type':'application/json'},body:'{}'})).status,403);
+ // Every resource at none still names metadata, so the request is never empty (GitHub reads an empty map as everything).
+ const none=await h.client('101',{permissions:{}});assert.equal((await h.exchange(none.client.id,none.privateKey)).status,200);assert.deepEqual(h.github.grants.at(-1).permissions,{metadata:'read'});
+ // What the installation lacks shows on save and is refused on exchange with the missing permissions named.
+ const actions=await h.client('101',{permissions:{issues:'write',actions:'write'}});assert.deepEqual(actions.client.installation_missing,[{permission:'actions',required:'write',current:null}]);
+ const before=h.github.grants.length,missing=await h.exchange(actions.client.id,actions.privateKey);
+ assert.equal(missing.status,409);assert.equal(missing.value.error,'external_permissions_insufficient');assert.deepEqual(missing.value.detail.missing,[{permission:'actions',required:'write',current:null}]);
+ assert.equal(h.github.grants.length,before);assert.equal(h.store.get("SELECT state FROM external_grants WHERE client_id=? ORDER BY created_at DESC",actions.client.id).state,'failed');
+ h.github.setInstallation({metadata:'read',contents:'write',issues:'write',pull_requests:'write',actions:'read'});
+ assert.deepEqual((await h.exchange(actions.client.id,actions.privateKey)).value.detail.missing,[{permission:'actions',required:'write',current:'read'}]);
+ h.github.setInstallation({metadata:'read',contents:'write',issues:'write',pull_requests:'write',actions:'write'});assert.equal((await h.exchange(actions.client.id,actions.privateKey)).status,200);
+ assert.equal((await h.admin('/api/repositories/202/external/clients','POST',{name:'Unknown grant',auth_type:'private_key_jwt',public_key:legacy.publicKey})).status,201);
+ h.store.run("UPDATE installed_repositories SET permissions=NULL WHERE repository_id='202'");assert.equal((await h.admin('/api/repositories/202/external/clients')).value.clients[0].installation_missing,null);
+});
+
+test('changing permissions bumps the version, fails an exchange in flight and keeps pending forwards (#1450)',async t=>{
+ const h=await externalFixture(t),c=await h.client(),sub=await subscription(h,c.client);await h.hook(h.a.path,h.a.secret,'permission-edit',payload(),{'X-GitHub-Event':'pull_request'});
+ h.github.onMint(()=>h.admin('/api/external/clients/'+c.client.id,'PATCH',{permissions:{issues:'read'}}));
+ const raced=await h.exchange(c.client.id,c.privateKey);assert.equal(raced.status,502);assert.equal(raced.value.token,undefined);assert.ok([...h.github.tokens.values()].every(t=>t.revoked));
+ const row=(await h.admin('/api/external/clients/'+c.client.id)).value.client;assert.equal(row.version,c.client.version+1);assert.deepEqual(row.permissions,{issues:'read'});
+ assert.equal(h.store.get('SELECT state FROM external_deliveries WHERE subscription_id=?',sub.subscription.id).state,'pending');
+ assert.equal((await h.admin('/api/external/clients/'+c.client.id,'PATCH',{permissions:{issues:'delete'}})).status,400);assert.deepEqual((await h.admin('/api/external/clients/'+c.client.id)).value.client.permissions,{issues:'read'});
+ const next=await h.exchange(c.client.id,c.privateKey);assert.equal(next.status,200);assert.deepEqual(h.github.grants.at(-1).permissions,{metadata:'read',issues:'read'});
 });
 
 test('revocation, rotation, quota and failed upstream issuance fail closed without reusing a request',async t=>{
@@ -201,6 +247,7 @@ test('read-only project visibility cannot mutate external clients, subscriptions
    ['/clients','POST',{repository_id:'101',name:'Refused',auth_type:'private_key_jwt',public_key:client.publicKey}],
    ['/clients/'+client.client.id,'PATCH',{enabled:false}],
    ['/clients/'+client.client.id,'PATCH',{public_key:client.publicKey}],
+   ['/clients/'+client.client.id,'PATCH',{permissions:{contents:'read'}}],
    ['/clients/'+client.client.id,'DELETE',{confirm:true}],
    ['/subscriptions','POST',{client_id:client.client.id,name:'Refused',url:'https://receiver.invalid/hook',filters:{events:['issues'],actions:[],exclude_drafts:false}}],
    ['/subscriptions/'+sub.id,'PATCH',{enabled:false,rotate_secret:true}],

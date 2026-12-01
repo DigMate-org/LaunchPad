@@ -8,9 +8,14 @@ import { trustConfig, publicKey, fingerprint, tokenAudience, audienceSource, aud
 import { type JWTVerifyGetKey } from 'jose';
 import { EventPoller } from './events.js';
 import { authorize } from '../identity/authorization.js';
+import { assertPermissionCeiling, ceilingBlocks, clientPermissions, defaultExternalPermissions, externalPermissions, installationMissing } from './permissions.js';
 
-function clientView(row:Row){return {id:row.id,repository_id:row.repository_id,name:row.name,auth_type:row.auth_type,trust:JSON.parse(row.trust),enabled:!!row.enabled,version:row.version,created_at:row.created_at,
-  public_key:row.public_key||null,key_configured:!!row.public_key,key_fingerprint:fingerprint(row.public_key)};}
+// permissions lists the resources the client's token gets (absent ones are none). installation_missing says which of them the
+// App installation lacked when last read (null: not read yet), ceiling_blocked that Contents write waits for the develop ceiling.
+function clientView(store:Store,row:Row){const permissions=clientPermissions(row);
+  return {id:row.id,repository_id:row.repository_id,name:row.name,auth_type:row.auth_type,trust:JSON.parse(row.trust),enabled:!!row.enabled,version:row.version,created_at:row.created_at,
+    public_key:row.public_key||null,key_configured:!!row.public_key,key_fingerprint:fingerprint(row.public_key),permissions,
+    installation_missing:installationMissing(store,row.repository_id,permissions),ceiling_blocked:ceilingBlocks(store,row.repository_id,permissions)};}
 function subView(row:Row){return {id:row.id,client_id:row.client_id,repository_id:row.repository_id,name:row.name,url:row.url,filters:JSON.parse(row.filters),enabled:!!row.enabled,version:row.version,created_at:row.created_at,secret_configured:true};}
 function filters(value:unknown):Json{
   if(!value||typeof value!=='object'||Array.isArray(value))return fail(400,'invalid_event_filters');const v=value as Json;fields(v,['events','actions','exclude_drafts']);
@@ -54,33 +59,39 @@ export class ExternalService{
     const filter=scope(user,'repository_id');
     const clauses=filter.sql+(repo?' AND repository_id=?':''),args=[...filter.args,...(repo?[repo]:[])];
     if(method==='GET'){
-      if(path==='/api/external/clients')return {clients:this.store.all(`SELECT * FROM external_clients WHERE ${clauses} ORDER BY created_at`,...args).map(clientView)};
+      if(path==='/api/external/clients')return {clients:this.store.all(`SELECT * FROM external_clients WHERE ${clauses} ORDER BY created_at`,...args).map(row=>clientView(this.store,row))};
       if(path==='/api/external/subscriptions')return {subscriptions:this.store.all(`SELECT * FROM external_subscriptions WHERE ${clauses} ORDER BY created_at`,...args).map(subView)};
       if(path==='/api/external/deliveries')return {deliveries:this.store.all(`SELECT id,subscription_id,repository_id,source_id,state,attempts,http_status,error,created_at FROM external_deliveries WHERE ${clauses} ORDER BY created_at DESC LIMIT 100`,...args)};
       if(path==='/api/external/grants')return {grants:this.store.all(`SELECT g.id,g.client_id,c.repository_id,g.state,g.created_at,g.expires_at FROM external_grants g JOIN external_clients c ON c.id=g.client_id WHERE ${scope(user,'c.repository_id').sql}${repo?' AND c.repository_id=?':''} ORDER BY g.created_at DESC LIMIT 100`,...scope(user,'c.repository_id').args,...(repo?[repo]:[]))};
     }
     if(path==='/api/external/clients'&&method==='POST'){
-      fields(body,['name','repository_id','auth_type','trust','public_key']);
+      fields(body,['name','repository_id','auth_type','trust','public_key','permissions']);
       if(repo&&body.repository_id!==undefined&&body.repository_id!==repo)fail(400,'external_repository_mismatch');
       const target=repo||text(body.repository_id);this.configure(user,target);
       if(!this.store.get("SELECT 1 FROM repositories r JOIN accounts a ON a.id=r.account_id WHERE r.id=? AND a.type='github_app'",target))fail(409,'github_app_required');
       const type=text(body.auth_type);if(!['private_key_jwt','github_actions_oidc'].includes(type))fail(400,'invalid_auth_type');
       if(type==='github_actions_oidc'&&body.public_key!==undefined||type==='private_key_jwt'&&body.trust!==undefined)fail(400,'invalid_client_config');
       const trust=type==='github_actions_oidc'?trustConfig(body.trust):{},id=randomId(),key=type==='private_key_jwt'?publicKey(body.public_key):null;
+      const permissions=body.permissions===undefined?defaultExternalPermissions:externalPermissions(body.permissions);assertPermissionCeiling(this.store,target,permissions);
       return this.store.transaction(()=>{
-        this.store.run('INSERT INTO external_clients(id,repository_id,name,auth_type,trust,created_at,public_key) VALUES(?,?,?,?,?,?,?)',id,target,text(body.name),type,JSON.stringify(trust),new Date().toISOString(),key);this.store.audit(user.id,'external.client.created',id,target);
-        return {client:clientView(this.row(user,'external_clients',id))};
+        this.store.run('INSERT INTO external_clients(id,repository_id,name,auth_type,trust,created_at,public_key,permissions) VALUES(?,?,?,?,?,?,?,?)',id,target,text(body.name),type,JSON.stringify(trust),new Date().toISOString(),key,JSON.stringify(permissions));this.store.audit(user.id,'external.client.created',id,target);
+        return {client:clientView(this.store,this.row(user,'external_clients',id))};
       });
     }
     const client=/^\/api\/external\/clients\/([a-f0-9]{48})$/.exec(path);
-    if(client){const row=this.row(user,'external_clients',client[1]!,repo);if(method==='GET')return {client:clientView(row)};
+    if(client){const row=this.row(user,'external_clients',client[1]!,repo);if(method==='GET')return {client:clientView(this.store,row)};
       if(method==='PATCH'){
         this.configure(user,row.repository_id);
-        fields(body,['enabled','public_key']);if(body.enabled!==undefined&&typeof body.enabled!=='boolean')fail(400,'invalid_client_update');
+        fields(body,['enabled','public_key','permissions']);if(body.enabled!==undefined&&typeof body.enabled!=='boolean')fail(400,'invalid_client_update');
         if(body.public_key!==undefined&&row.auth_type!=='private_key_jwt')fail(400,'client_uses_oidc');const key=body.public_key===undefined?row.public_key:publicKey(body.public_key);
-        return this.store.transaction(()=>{this.store.run('UPDATE external_clients SET enabled=?,public_key=?,secret_hash=NULL,version=version+1 WHERE id=?',body.enabled===undefined?row.enabled:Number(body.enabled),key,row.id);
-          this.store.run("UPDATE external_deliveries SET state='cancelled',error='client_changed' WHERE state IN ('pending','retry') AND subscription_id IN (SELECT id FROM external_subscriptions WHERE client_id=?)",row.id);
-          this.store.audit(user.id,'external.client.updated',row.id,row.repository_id);return {client:clientView(this.row(user,'external_clients',row.id))};});
+        // New permissions replace the old ones whole. The version bump makes an exchange in flight fail its guard; tokens
+        // issued before keep their permissions until revoked or expired.
+        const permissions=body.permissions===undefined?row.permissions:JSON.stringify(externalPermissions(body.permissions));
+        if(body.permissions!==undefined)assertPermissionCeiling(this.store,row.repository_id,JSON.parse(permissions));
+        return this.store.transaction(()=>{this.store.run('UPDATE external_clients SET enabled=?,public_key=?,permissions=?,secret_hash=NULL,version=version+1 WHERE id=?',body.enabled===undefined?row.enabled:Number(body.enabled),key,permissions,row.id);
+          // Forwards do not use the token, so only a change to the client's state or key cancels the pending ones.
+          if(body.enabled!==undefined||body.public_key!==undefined)this.store.run("UPDATE external_deliveries SET state='cancelled',error='client_changed' WHERE state IN ('pending','retry') AND subscription_id IN (SELECT id FROM external_subscriptions WHERE client_id=?)",row.id);
+          this.store.audit(user.id,'external.client.updated',row.id,row.repository_id);return {client:clientView(this.store,this.row(user,'external_clients',row.id))};});
       }
       // Deleting a client takes its grants, subscriptions, event cursor and forwards with it; the project stays. Delivery rows
       // reference their subscription, so the forwarding history of its subscriptions goes too.

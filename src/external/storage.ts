@@ -1,4 +1,5 @@
 import { type Store } from '../storage/database.js';
+import { defaultExternalPermissions } from './permissions.js';
 
 export function externalStorage(store: Store): void {
   store.db.exec(`
@@ -39,6 +40,10 @@ export function externalStorage(store: Store): void {
     AND NOT EXISTS(SELECT 1 FROM deliveries first WHERE first.repository_id=d.repository_id AND first.delivery_id=d.delivery_id
       AND first.status='accepted' AND first.rowid<d.rowid) ORDER BY d.rowid`,cutoff);
   if(!store.all('PRAGMA table_info(external_clients)').some(row=>row.name==='public_key'))store.db.exec('ALTER TABLE external_clients ADD COLUMN public_key TEXT');
+  // Per-client GitHub permissions (#1450). Existing clients take the set every client had before, so nothing changes for
+  // them until someone edits it.
+  if(!store.all('PRAGMA table_info(external_clients)').some(row=>row.name==='permissions'))
+    store.db.exec(`ALTER TABLE external_clients ADD COLUMN permissions TEXT NOT NULL DEFAULT '${JSON.stringify(defaultExternalPermissions)}'`);
   // Keep client IDs and subscriptions, but never accept legacy reusable credentials after upgrade.
   store.run("UPDATE external_clients SET auth_type='private_key_jwt',secret_hash=NULL,version=version+1 WHERE auth_type='client_secret'");
 }
