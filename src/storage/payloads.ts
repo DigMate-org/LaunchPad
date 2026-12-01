@@ -60,9 +60,39 @@ export function unreadable(error: unknown) {
   throw error;
 }
 
+// An operation's task_history row (one per state change of a task_tools row) used to repeat the call's request and
+// result, or since #436 their headers and refs. Since #1459 it only names the call, its state then and whether it had
+// a result then: {"$operation":<task_tools id>,"state":…,"result":true|false}. The request and result are read from
+// the task_tools row, so they are stored once.
+
+/** The call an operation history row names, or null for a row that holds its own snapshot. */
+export function operationHistoryCall(stored: unknown): { id: string; state: unknown; result: boolean } | null {
+  const value = stored as { $operation?: unknown; state?: unknown; result?: unknown } | null;
+  return value && typeof value === 'object' && typeof value.$operation === 'string' ? { id: value.$operation, state: value.state, result: value.result === true } : null;
+}
+
+const refBytes = (ref: unknown) => typeof ref === 'string' ? Number(ref.split(':')[2] ?? 0) : 0;
+
+/**
+ * The snapshot an operation history row stands for, as the trigger used to write it: the task_tools row's request, and
+ * its result if the call had one at that state. A call recorded with trajectory refs reads like a #436 row did; one
+ * recorded inline is masked with the registered credentials, as the trigger masked its copy.
+ */
+function operationSnapshot(store: Store, call: { id: string; state: unknown; result: boolean }): string {
+  const row = store.get('SELECT id,request,result,request_ref,result_ref FROM task_tools WHERE id=?', call.id);
+  if (!row) throw new TrajectoryError('trajectory_missing', 'task_tools:' + call.id);
+  if (typeof row.request_ref === 'string') {
+    const result = call.result && typeof row.result_ref === 'string' ? JSON.stringify(store.trajectories.read(row.result_ref).data) : null;
+    return traceSnapshot({ operation_id: call.id, state: call.state, request: JSON.stringify(store.trajectories.read(row.request_ref).data), result });
+  }
+  const value = { operation_id: call.id, state: call.state, request: row.request ?? null, result: call.result ? row.result ?? null : null };
+  return traceSnapshot(configuredRedactor(store).clean(value));
+}
+
 /**
  * A task_history row's data. The snapshot an operation or a large log left there since #436 holds small fields and
- * refs; it is rebuilt from the trajectory file exactly as the full snapshot was stored before.
+ * refs; it is rebuilt from the trajectory file exactly as the full snapshot was stored before. An operation row since
+ * #1459 is rebuilt from its task_tools row.
  */
 export function historyData(store: Store, row: Row): string {
   // A submitted candidate keeps its file lists as blobs (#1403); it is read back whole, exactly as it was stored before.
@@ -73,6 +103,8 @@ export function historyData(store: Store, row: Row): string {
   }
   if (row.type !== 'operation' && row.type !== 'runtime_log') return row.data;
   const stored = JSON.parse(row.data), data = stored?.data;
+  const call = row.type === 'operation' ? operationHistoryCall(stored) : null;
+  if (call) return operationSnapshot(store, call);
   // A snapshot the background migration moved to a file as it was.
   if (typeof stored?.$trajectory === 'string') return JSON.stringify(store.trajectories.read(stored.$trajectory).data);
   if (row.type === 'operation' && typeof data?.request_ref === 'string') {
@@ -84,8 +116,11 @@ export function historyData(store: Store, row: Row): string {
   return row.data;
 }
 
-/** The size of the body a history snapshot refers to (characters when recorded, else record bytes), or null for one that holds its own data. */
-export function historyRefBytes(row: Row): number | null {
+/**
+ * The size of the body a history snapshot refers to (characters when recorded, else record bytes), or null for one that
+ * holds its own data. An operation row since #1459 counts its task_tools row's request and result.
+ */
+export function historyRefBytes(store: Store, row: Row): number | null {
   if (row.type === 'candidate') {
     let stored: any; try { stored = JSON.parse(row.data); } catch { return null; }
     const refs = taskCandidateBlobs(stored);
@@ -93,9 +128,17 @@ export function historyRefBytes(row: Row): number | null {
   }
   if (row.type !== 'operation' && row.type !== 'runtime_log') return null;
   let stored: any; try { stored = JSON.parse(row.data); } catch { return null; }
+  const call = row.type === 'operation' ? operationHistoryCall(stored) : null;
+  if (call) {
+    const tool = store.get('SELECT length(request) AS request_chars,length(result) AS result_chars,request_ref,result_ref FROM task_tools WHERE id=?', call.id);
+    if (!tool) return 0;
+    const request = typeof tool.request_ref === 'string' ? refBytes(tool.request_ref) : Number(tool.request_chars ?? 0);
+    const result = !call.result ? 0 : typeof tool.result_ref === 'string' ? refBytes(tool.result_ref) : Number(tool.result_chars ?? 0);
+    return request + result;
+  }
   if (typeof stored?.$trajectory === 'string' && Number.isSafeInteger(stored.characters)) return stored.characters;
   const data = stored?.data, refs = [stored?.$trajectory, data?.request_ref, data?.result_ref, data?.content_ref].filter((ref): ref is string => typeof ref === 'string');
-  return refs.length ? refs.reduce((sum, ref) => sum + Number(ref.split(':')[2] ?? 0), 0) : null;
+  return refs.length ? refs.reduce((sum, ref) => sum + refBytes(ref), 0) : null;
 }
 
 /** Logs larger than this go to the run's trajectory file; the row keeps their small fields. */

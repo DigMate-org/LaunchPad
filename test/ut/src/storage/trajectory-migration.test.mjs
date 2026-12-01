@@ -8,13 +8,15 @@ import { Store } from '../../../../dist/storage/database.js';
 import { Workspace } from '../../../../dist/agent/workspace.js';
 import { operationId, Redactor } from '../../../../dist/agent/common.js';
 import { PayloadMigration, migrationKey } from '../../../../dist/storage/migration.js';
-import { TrajectoryError } from '../../../../dist/storage/trajectories.js';
+import { payloadHeader, runScope, TrajectoryError } from '../../../../dist/storage/trajectories.js';
 import { deliveryBody } from '../../../../dist/storage/webhook-bodies.js';
 import { historyData, resolvedTaskCandidate } from '../../../../dist/storage/payloads.js';
 import { TaskRecords } from '../../../../dist/tasks/service.js';
 import { deliveryResult } from '../../../../dist/review/delivery.js';
 import { blobValue, logContent, modelSnapshot, operationRequestText, operationResult } from '../../../../dist/storage/payloads.js';
-import { taskTrace, traceSnapshot, traceSource } from '../../../../dist/tasks/trace.js';
+import { beginRun, taskTrace, traceSnapshot, traceSource } from '../../../../dist/tasks/trace.js';
+import { createHash } from 'node:crypto';
+import { withLegacyOperationHistory } from '../../../fixtures/legacy-operation-history.mjs';
 
 const key = Buffer.alloc(32, 9);
 function database(t) {
@@ -26,7 +28,8 @@ const open = (t, path) => { const store = new Store(path, key); t.after(() => { 
 
 // Rows as a deployment before #436 wrote them: whole payloads in the rows, copied into task_history by the triggers,
 // conversation payloads sealed.
-function legacy(store, { tasks = 3, operations = 4, size = 3000, runs = true } = {}) {
+const legacy = (store, options) => withLegacyOperationHistory(store, () => legacyRows(store, options));
+function legacyRows(store, { tasks = 3, operations = 4, size = 3000, runs = true } = {}) {
   store.run("INSERT INTO accounts VALUES('a','Fixture','bot_account',NULL,'{}','2026-01-01')");
   store.run("INSERT INTO repositories VALUES('101','fixture/project','10','a')");
   store.run("INSERT INTO models(id,repository_id,api_url,model_name,api_key,updated_at) VALUES('m','101','http://model','fixture',NULL,'now')");
@@ -80,11 +83,13 @@ function view(store) {
   for (const task of tasks) {
     const url = type => new URL(`http://local/api/tasks/${task}/events?include_data=1&limit=100&type=${type}`);
     out[task] = {
+      // A log line reads the same once its runtime_log copy is gone (#1459), only no longer through that copy's event.
       sources: Object.fromEntries([...store.all('SELECT id FROM task_tools WHERE task_id=?', task).map(r => 'task_tools:' + r.id), ...store.all('SELECT id FROM task_logs WHERE task_id=?', task).map(r => 'task_logs:' + r.id),
-        `model_requests:${task}-mr:request`, `model_requests:${task}-mr:response`].map(source => [source, traceSource(store, task, source)])),
-      history: store.all("SELECT id FROM task_history WHERE task_id=? AND type IN ('operation','runtime_log') ORDER BY id", task).map(r => traceSource(store, task, 'task_history:' + r.id)),
+        `model_requests:${task}-mr:request`, `model_requests:${task}-mr:response`].map(source => [source, traceSource(store, task, source)])
+        .map(([source, value]) => [source, source.startsWith('task_logs:') ? { ...value, source_event_id: undefined } : value])),
+      history: store.all("SELECT id FROM task_history WHERE task_id=? AND type='operation' ORDER BY id", task).map(r => traceSource(store, task, 'task_history:' + r.id)),
       runs: store.all('SELECT id FROM task_runs WHERE task_id=? ORDER BY id', task).flatMap(r => ['context', 'config'].map(part => traceSource(store, task, `task_runs:${r.id}:${part}`))),
-      events: ['operation', 'runtime_log'].flatMap(type => taskTrace(store, task, url(type), 'events').events.map(({ data, body_chars, source_ref }) => ({ data, body_chars, source_ref }))),
+      events: taskTrace(store, task, url('operation'), 'events').events.map(({ data, body_chars, source_ref }) => ({ data, body_chars, source_ref })),
       results: store.all('SELECT * FROM task_tools WHERE task_id=? ORDER BY id', task).map(row => [operationRequestText(store, 'task_tools', row), operationResult(store, 'task_tools', row)]),
       logs: store.all('SELECT * FROM task_logs WHERE task_id=? ORDER BY id', task).map(row => logContent(store, row)),
       input: Object.fromEntries(Object.entries(JSON.parse(store.get('SELECT input FROM tasks WHERE id=?', task).input)).map(([key, value]) => [key, blobValue(store, value)])),
@@ -101,7 +106,7 @@ async function migrate(store, options = {}) {
   migration.start();
   for (let i = 0; i < 2000; i++) {
     const state = store.get('SELECT value FROM settings WHERE key=?', migrationKey);
-    if (state && ['task_tools', 'role_conversation_operations', 'model_requests', 'task_logs', 'task_history', 'task_history_candidates'].every(name => JSON.parse(state.value).phases[name]?.finished_at) && JSON.parse(state.value).phases.tasks?.finished_at) break;
+    if (state && ['task_tools', 'role_conversation_operations', 'model_requests', 'task_logs', 'task_history', 'task_history_candidates', 'task_history_copies'].every(name => JSON.parse(state.value).phases[name]?.finished_at) && JSON.parse(state.value).phases.tasks?.finished_at) break;
     await new Promise(resolve => setTimeout(resolve, 10));
   }
   await migration.stop();
@@ -111,8 +116,10 @@ async function migrate(store, options = {}) {
 test('migrated rows read the same as before; their payloads leave the rows', async t => {
   const store = open(t, database(t)); legacy(store);
   const before = view(store);
+  assert.equal(store.get("SELECT count(*) n FROM task_history WHERE type='runtime_log'").n, 3);
   const migration = await migrate(store);
   assert.deepEqual(view(store), before);
+  assert.equal(store.get("SELECT count(*) n FROM task_history WHERE type='runtime_log'").n, 0, 'the copies of task_logs lines are gone');
   // The payload columns hold headers and refs only.
   for (const row of store.all("SELECT * FROM task_tools WHERE state='completed' AND id LIKE '%-op-%'")) {
     assert.ok(row.request_ref && row.result_ref && row.request_sha256); assert.ok(row.result.length < 200); assert.equal(JSON.parse(row.result).tree_sha, 'b'.repeat(40));
@@ -359,6 +366,79 @@ test('candidates, their history copies and context files written before #1403 mo
   assert.ok(Array.isArray(JSON.parse(store.get("SELECT candidate FROM task_records WHERE task_id='small'").candidate).artifacts[1].content.files), 'small lists stay');
   assert.equal(JSON.parse(store.get("SELECT input FROM tasks WHERE id='small'").input).context_files['object.json'], 'small');
   for (const phase of ['task_records_files', 'tasks_context_files', 'task_history_candidates']) assert.equal(migration.state().remaining[phase], 0, phase);
+});
+
+// #1459: v0.4.16 copied every state change of a runner call into task_history (since #436 the headers and refs of the
+// task_tools row), and before #1266 every task log line as a runtime_log row.
+test('operation history copies become pointers to their task_tools rows and read the same; log copies go while their line exists', async t => {
+  const store = open(t, database(t));
+  store.run("INSERT INTO accounts VALUES('a','Fixture','bot_account',NULL,'{}','2026-01-01')");
+  store.run("INSERT INTO repositories VALUES('101','fixture/project','10','a')");
+  store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,input) VALUES('t','101','task.request','running','Fixture','{}')");
+  const run = beginRun(store, { id: 't' }, 'execution', {}), scope = runScope('101', 't', run.id);
+  // Recorded the way Workspace.call records since #436: headers in the row, request and result in the run's file.
+  const call = (id, result) => {
+    const request = { operation_id: id, generation: 1, request: { type: 'workspace_command', command: 'npm test ' + id, workspace_id: 'w' } };
+    store.run("INSERT INTO task_tools(id,task_id,request,result,state,request_ref,request_sha256) VALUES(?,'t',?,NULL,'pending',?,'h')", id, JSON.stringify(payloadHeader(request)), store.trajectories.append(scope, 'tool_call', id, request));
+    if (result) store.run("UPDATE task_tools SET state='completed',result=?,result_ref=? WHERE id=?", JSON.stringify(payloadHeader(result)), store.trajectories.append(scope, 'tool_result', id, result), id);
+  };
+  withLegacyOperationHistory(store, () => {
+    call('done', { exit_code: 0, output: 'observed '.repeat(500) }); call('waiting'); call('rewritten', { exit_code: 1, output: 'first' }); call('removed', { exit_code: 0, output: 'gone' });
+    // A call without a run to file it under kept its request and result in the row, and the history copied them.
+    store.run("INSERT INTO task_tools(id,task_id,request,result,state) VALUES('inline','t',?,NULL,'pending')", JSON.stringify({ operation_id: 'inline', request: { type: 'workspace_read', path: 'a' } }));
+    store.run("UPDATE task_tools SET state='completed',result=? WHERE id='inline'", JSON.stringify({ content: 'a' }));
+  });
+  // A call whose row later points at another result record, and one whose row is gone, keep their copies.
+  store.run("UPDATE task_tools SET result_ref=? WHERE id='rewritten'", store.trajectories.append(scope, 'tool_result', 'rewritten', { exit_code: 1, output: 'second' }));
+  store.run("DELETE FROM task_tools WHERE id='removed'");
+  // Log copies: one of a line still in task_logs, one of a line removed since, one written by an event, not a trigger.
+  store.run("INSERT INTO task_logs(id,task_id,content,created_at) VALUES('line','t',?,'now')", JSON.stringify({ type: 'phase', phase: 'prepare' }));
+  for (const source of ['task_logs:line', 'task_logs:missing', null]) store.run("INSERT INTO task_history(task_id,type,data,created_at,source_ref) VALUES('t','runtime_log',trace_snapshot(?),'now',?)", JSON.stringify({ type: 'phase', phase: 'prepare' }), source);
+
+  // What a reader sees of every operation row: its source view, the digest evidence takes of it, the event list.
+  const rows = () => store.all("SELECT * FROM task_history WHERE type='operation' ORDER BY id");
+  const digest = row => { try { return createHash('sha256').update(historyData(store, row)).digest('hex'); } catch (error) { return error.code; } };
+  const events = include => taskTrace(store, 't', new URL(`http://local/api/tasks/t/events?type=operation&limit=100${include ? '&include_data=1' : ''}`), 'events').events.map(({ data, body_chars }) => ({ data, body_chars }));
+  const seen = () => ({ sources: rows().map(row => traceSource(store, 't', 'task_history:' + row.id)), digests: rows().map(digest), events: [events(false), events(true)],
+    calls: ['done', 'waiting', 'rewritten', 'inline'].map(id => traceSource(store, 't', 'task_tools:' + id)), line: { ...traceSource(store, 't', 'task_logs:line'), source_event_id: undefined } });
+  const before = seen(), copies = rows();
+  assert.equal(copies.length, 9);
+
+  const prepared = new Set(), prepare = store.db.prepare;
+  store.db.prepare = function (sql) { prepared.add(sql); return prepare.call(this, sql); };
+  await migrate(store);
+  assert.deepEqual(seen(), before);
+  delete store.db.prepare;
+
+  // The copies of calls whose rows hold the same refs now only name the call; the others are as they were.
+  const after = Object.fromEntries(rows().map(row => [row.id, JSON.parse(row.data)]));
+  const byCall = id => copies.filter(row => row.source_ref === 'task_tools:' + id).map(row => after[row.id]);
+  assert.deepEqual(byCall('done'), [{ $operation: 'done', state: 'pending', result: false }, { $operation: 'done', state: 'completed', result: true }]);
+  assert.deepEqual(byCall('waiting'), [{ $operation: 'waiting', state: 'pending', result: false }]);
+  assert.deepEqual(byCall('rewritten')[0], { $operation: 'rewritten', state: 'pending', result: false });
+  const kept = copies.filter(row => ['task_tools:removed', 'task_tools:inline'].includes(row.source_ref) || row.source_ref === 'task_tools:rewritten' && JSON.parse(row.data).data.state === 'completed');
+  assert.equal(kept.length, 5);
+  for (const row of kept) assert.equal(store.get('SELECT data FROM task_history WHERE id=?', row.id).data, row.data, row.source_ref);
+  // The event's row has no line to point at (the history trigger names it by its own id).
+  assert.deepEqual(store.all("SELECT source_ref FROM task_history WHERE type='runtime_log' ORDER BY id").map(row => row.source_ref.replace(/^task_history:\d+$/, 'own')), ['task_logs:missing', 'own']);
+  const phase = finished(store).phases.task_history_copies;
+  assert.deepEqual([phase.migrated, phase.failed], [5, 0]);
+
+  // Production has no statistics: the walk and every lookup and rewrite go through a primary key.
+  const fresh = new Store(':memory:', key); t.after(() => fresh.close());
+  for (const [statement, plan] of [
+    [/octet_length\(data\) AS data_bytes.* FROM task_history WHERE rowid>\?/, /^SEARCH task_history USING INTEGER PRIMARY KEY \(rowid>\?\)$/],
+    [/^SELECT request_ref,result_ref FROM task_tools WHERE id=\?$/, /^SEARCH task_tools USING INDEX sqlite_autoindex_task_tools_1 \(id=\?\)$/],
+    [/^SELECT 1 FROM task_logs WHERE id=\? AND task_id=\?$/, /^SEARCH task_logs USING INDEX sqlite_autoindex_task_logs_1 \(id=\?\)$/],
+    [/^UPDATE task_history SET data=\? WHERE id=\? AND data=\?$/, /^SEARCH task_history USING INTEGER PRIMARY KEY \(rowid=\?\)$/],
+    [/^DELETE FROM task_history WHERE id=\? AND type='runtime_log'$/, /^SEARCH task_history USING INTEGER PRIMARY KEY \(rowid=\?\)$/],
+    [/^SELECT id,request,result,request_ref,result_ref FROM task_tools WHERE id=\?$/, /^SEARCH task_tools USING INDEX sqlite_autoindex_task_tools_1 \(id=\?\)$/],
+    [/^SELECT length\(request\) AS request_chars.* FROM task_tools WHERE id=\?$/, /^SEARCH task_tools USING INDEX sqlite_autoindex_task_tools_1 \(id=\?\)$/],
+  ]) {
+    const matched = [...prepared].filter(sql => statement.test(sql));
+    assert.ok(matched.length, `prepared ${statement}`);
+    for (const sql of matched) assert.match(fresh.all('EXPLAIN QUERY PLAN ' + sql).map(row => row.detail).join(' | '), plan, sql);
+  }
 });
 
 test('the migration reads tables by rowid ranges', t => {

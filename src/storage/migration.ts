@@ -332,7 +332,34 @@ export class PayloadMigration {
       // read; the walk over the other rows reads their small leading columns.
       { name: 'task_history_candidates', table: 'task_history', maxRows: 4, select: "id,task_id,type,CASE WHEN type='candidate' THEN data END AS data",
         move: row => row.type === 'candidate' ? this.candidateMove(row, 'task_history', 'data', 'id') : null },
+      // The copies #1459 removes from task_history. Only operation rows' small bodies are read; the walk over the other
+      // rows reads their leading columns and the size of their body.
+      { name: 'task_history_copies', table: 'task_history',
+        select: "id,task_id,type,source_ref,octet_length(data) AS data_bytes,CASE WHEN type='operation' AND octet_length(data)<=8192 THEN data END AS data",
+        move: row => row.type === 'operation' ? this.operationCopy(row) : row.type === 'runtime_log' ? this.logCopy(row) : null },
     ];
+  }
+  /**
+   * An operation history row that repeats the headers and refs of its task_tools row (#436) becomes a pointer to it
+   * (#1459) when that row still holds the same refs: historyData() then rebuilds the same snapshot from the same
+   * records, so digests taken of it still match. Rows that hold their own request or result are left as they are.
+   */
+  private operationCopy(row: Row): Move | null {
+    const raw = row.data == null ? '' : String(row.data);
+    if (!raw) return null;
+    const call = (JSON.parse(raw) as { data?: { operation_id?: unknown; state?: unknown; request_ref?: unknown; result_ref?: unknown } } | null)?.data;
+    if (!call || typeof call.operation_id !== 'string' || typeof call.request_ref !== 'string' || row.source_ref !== 'task_tools:' + call.operation_id) return null;
+    const tool = this.store.get('SELECT request_ref,result_ref FROM task_tools WHERE id=?', call.operation_id);
+    const result = typeof call.result_ref === 'string';
+    if (!tool || tool.request_ref !== call.request_ref || (result && tool.result_ref !== call.result_ref)) return null;
+    const text = JSON.stringify({ $operation: call.operation_id, state: call.state, result });
+    return { refs: [], bytes: raw.length - text.length, apply: () => this.store.run('UPDATE task_history SET data=? WHERE id=? AND data=?', text, row.id, raw) };
+  }
+  /** A runtime_log row is a copy of a task_logs line written before #1266: it goes while the line is still there. */
+  private logCopy(row: Row): Move | null {
+    const line = /^task_logs:(.+)$/.exec(String(row.source_ref ?? ''))?.[1];
+    if (!line || !this.store.get('SELECT 1 FROM task_logs WHERE id=? AND task_id=?', line, row.task_id)) return null;
+    return { refs: [], bytes: Number(row.data_bytes ?? 0), apply: () => this.store.run("DELETE FROM task_history WHERE id=? AND type='runtime_log'", row.id) };
   }
   /** A candidate column's move: its file lists become blobs, the row keeps the rest; a row changed meanwhile keeps its own. */
   private candidateMove(row: Row, table: 'task_records' | 'task_history', column: 'candidate' | 'data', key: 'task_id' | 'id'): Move | null {
@@ -359,7 +386,8 @@ export class PayloadMigration {
 export const migratedPhases: [phase: string, table: string][] = [['task_runs', 'task_runs'], ['deliveries', 'deliveries'], ['task_records_files', 'task_records'],
   ['tasks_context_files', 'tasks'], ['task_tools', 'task_tools'], ['role_conversation_operations', 'role_conversation_operations'],
   ['service_role_operations', 'service_role_operations'], ['model_requests', 'model_requests'], ['task_logs', 'task_logs'], ['tasks', 'tasks'],
-  ['development_candidates', 'development_candidates'], ['task_history', 'task_history'], ['task_history_candidates', 'task_history']];
+  ['development_candidates', 'development_candidates'], ['task_history', 'task_history'], ['task_history_candidates', 'task_history'],
+  ['task_history_copies', 'task_history']];
 
 /**
  * Progress per table (cursor, counts, bytes, last error, finished time), the rate, and the rows not examined yet per

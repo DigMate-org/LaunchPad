@@ -9,6 +9,7 @@ import { operationId, Redactor } from '../../../../dist/agent/common.js';
 import { runScope, TrajectoryError } from '../../../../dist/storage/trajectories.js';
 import { blobValue, insertTaskLog, logContent, modelSnapshot, operationResult, storedInput } from '../../../../dist/storage/payloads.js';
 import { beginRun, endRun, taskTrace, traceSource, traceSnapshot } from '../../../../dist/tasks/trace.js';
+import { withLegacyOperationHistory } from '../../../fixtures/legacy-operation-history.mjs';
 
 const key = Buffer.alloc(32, 7);
 function database(t) {
@@ -142,45 +143,55 @@ test('a recorded result whose file was altered stops the call instead of running
   assert.equal(f.calls.length, 1);
 });
 
-// The same operation and log recorded the old way (payload in the row, copied into task_history by the triggers) and
-// the new way (payload in the run's file, refs in the row) read the same through every source.
+// The same operation and log recorded the old way (payload in the row, copied into task_history by the triggers), the
+// #436 way (payload in the run's file, refs in the row, their headers and refs copied into task_history) and the current
+// way (the history row only names the call, #1459) read the same through every source.
 function recordBoth(t) {
-  const stores = ['legacy', 'files'].map(mode => {
+  const stores = ['legacy', 'refs', 'files'].map(mode => {
     const { path } = database(t), store = new Store(path, key); t.after(() => store.close()); seed(store);
     const run = beginRun(store, { id: 't' }, 'execution', {}), scope = runScope('101', 't', run.id);
     const request = { operation_id: 'op', generation: 1, request: { type: 'workspace_command', command: 'npm test', token: 'ghp_SECRET123456789012345678901234567890', workspace_id: 'w' } };
     const result = { exit_code: 0, output: 'observed '.repeat(1500) };
-    if (mode === 'legacy') {
-      store.run("INSERT INTO task_tools(id,task_id,request,result,state) VALUES('op','t',?,NULL,'pending')", JSON.stringify(request));
-      store.run("UPDATE task_tools SET state='completed',result=? WHERE id='op'", JSON.stringify(result));
-    } else {
-      store.run("INSERT INTO task_tools(id,task_id,request,result,state,request_ref,request_sha256) VALUES('op','t','{}',NULL,'pending',?,'h')", store.trajectories.append(scope, 'tool_call', 'op', request));
-      store.run("UPDATE task_tools SET state='completed',result='{}',result_ref=? WHERE id='op'", store.trajectories.append(scope, 'tool_result', 'op', result));
-    }
+    const record = () => {
+      if (mode === 'legacy') {
+        store.run("INSERT INTO task_tools(id,task_id,request,result,state) VALUES('op','t',?,NULL,'pending')", JSON.stringify(request));
+        store.run("UPDATE task_tools SET state='completed',result=? WHERE id='op'", JSON.stringify(result));
+      } else {
+        store.run("INSERT INTO task_tools(id,task_id,request,result,state,request_ref,request_sha256) VALUES('op','t','{}',NULL,'pending',?,'h')", store.trajectories.append(scope, 'tool_call', 'op', request));
+        store.run("UPDATE task_tools SET state='completed',result='{}',result_ref=? WHERE id='op'", store.trajectories.append(scope, 'tool_result', 'op', result));
+      }
+    };
+    if (mode === 'files') record(); else withLegacyOperationHistory(store, record);
     const log = JSON.stringify({ type: 'tool', name: 'run_command', attempt: 1, detail: 'd'.repeat(3000), result: { exit_code: 0 }, output: 'o'.repeat(4000) });
     if (mode === 'legacy') store.run("INSERT INTO task_logs(id,task_id,content,created_at) VALUES('log','t',?,'now')", log);
     else insertTaskLog(store, { id: 't', repository_id: '101', trace_run_id: run.id }, log, 'now', 'log');
     return { store, run, log };
   });
-  return { legacy: stores[0], files: stores[1] };
+  return { legacy: stores[0], refs: stores[1], files: stores[2] };
 }
 
 test('evidence references read the same content from a file as from the old columns', t => {
-  const { legacy, files } = recordBoth(t);
+  const { legacy, refs, files } = recordBoth(t);
   for (const source of ['task_tools:op', 'task_logs:log']) assert.deepEqual(traceSource(files.store, 't', source), traceSource(legacy.store, 't', source));
   assert.match(JSON.stringify(traceSource(files.store, 't', 'task_tools:op')), /ghp_SECRET123456789012345678901234567890/);
-  // The operation history rows the triggers wrote are small; read through task_history they expand to the old snapshots.
+  // The operation history rows the triggers wrote only name the call and its state (#1459); read through task_history
+  // they expand to the old snapshots, and to the ones the #436 rows (headers and refs) expand to.
   // #1266: task_logs are no longer duplicated into task_history as runtime_log, while traceSource('task_logs:<id>') still resolves them.
-  const history = store => store.all("SELECT id,length(data) n FROM task_history WHERE type='operation' ORDER BY id");
-  const old = history(legacy.store), current = history(files.store);
+  const history = store => store.all("SELECT id,length(data) n,data FROM task_history WHERE type='operation' ORDER BY id");
+  const old = history(legacy.store), copied = history(refs.store), current = history(files.store);
   assert.deepEqual(current.map(row => row.id), old.map(row => row.id));
-  assert.ok(current.every(row => row.n < 4000)); assert.ok(old.some(row => row.n > 8192));
+  assert.deepEqual(current.map(row => JSON.parse(row.data)), [{ $operation: 'op', state: 'pending', result: false }, { $operation: 'op', state: 'completed', result: true }]);
+  assert.ok(old.some(row => row.n > 8192)); assert.ok(copied.every(row => row.n > 300 && row.n < 4000));
   assert.equal(files.store.get("SELECT count(*) n FROM task_history WHERE type='runtime_log'").n, 0);
-  for (const row of old) assert.deepEqual(traceSource(files.store, 't', 'task_history:' + row.id), traceSource(legacy.store, 't', 'task_history:' + row.id));
+  for (const row of old) {
+    assert.deepEqual(traceSource(files.store, 't', 'task_history:' + row.id), traceSource(legacy.store, 't', 'task_history:' + row.id));
+    assert.deepEqual(traceSource(files.store, 't', 'task_history:' + row.id), traceSource(refs.store, 't', 'task_history:' + row.id));
+  }
   // The console's event list shows the same: small snapshots inline, large ones by size.
   const events = store => taskTrace(store, 't', new URL('http://local/api/tasks/t/events?include_data=1&type=operation'), 'events').events
     .map(({ data, body_chars }) => ({ data, body_chars }));
   assert.deepEqual(events(files.store), events(legacy.store));
+  assert.deepEqual(events(files.store), events(refs.store));
   // The large log's row keeps its header for queries and a ref for the whole text; a small log stays inline.
   const row = files.store.get("SELECT * FROM task_logs WHERE id='log'");
   assert.ok(row.content_ref); assert.equal(JSON.parse(row.content).name, 'run_command'); assert.equal(JSON.parse(row.content).detail.length, 3000);
@@ -511,7 +522,7 @@ test('#1266 runner polls add no task_tools or task_history rows; effectful opera
   assert.equal(polls, 6);
   const pollToolRows = store.all("SELECT id,request FROM task_tools WHERE task_id='t' AND json_extract(request,'$.request.type') IN ('workspace_agent_poll','workspace_agent_runtime')");
   assert.equal(pollToolRows.length, 0, 'polls and runtime probes must not create task_tools rows');
-  const pollHistoryRows = store.all("SELECT id,data FROM task_history WHERE task_id='t' AND type='operation' AND json_extract(data,'$.data.request') LIKE '%workspace_agent_poll%'");
+  const pollHistoryRows = store.all("SELECT h.id FROM task_history h JOIN task_tools o ON h.source_ref='task_tools:'||o.id WHERE h.task_id='t' AND h.type='operation' AND json_extract(o.request,'$.request.type')='workspace_agent_poll'");
   assert.equal(pollHistoryRows.length, 0, 'polls must not create task_history operation rows');
 
   // 2) Defense-in-depth: even a direct task_tools insert/update for poll/liveness types adds zero task_history rows.
@@ -529,7 +540,7 @@ test('#1266 runner polls add no task_tools or task_history rows; effectful opera
   store.run("INSERT INTO github_effects(id,task_id,kind,state,request,response,marker) VALUES('pub-1','t','comment','pending','{\"body\":\"hi\"}',NULL,'m1')");
   store.run("UPDATE github_effects SET state='completed',response='{\"id\":1}' WHERE id='pub-1'");
 
-  const opHistory = store.all("SELECT source_ref,json_extract(data,'$.data.state') AS state FROM task_history WHERE task_id='t' AND type='operation'");
+  const opHistory = store.all("SELECT source_ref,json_extract(data,'$.state') AS state FROM task_history WHERE task_id='t' AND type='operation'");
   for (const keyName of ['cmd-1', 'write-1', 'checkout-1']) {
     const id = operationId(`t:1:${keyName}`);
     const states = opHistory.filter(r => r.source_ref === 'task_tools:' + id).map(r => r.state);

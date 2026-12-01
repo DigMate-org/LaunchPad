@@ -83,13 +83,13 @@ export function traceStorage(store:Store){
       INSERT INTO task_history(task_id,type,data,created_at,source_ref) VALUES(NEW.task_id,'${kind}',trace_snapshot(${body}),strftime('%Y-%m-%dT%H:%M:%fZ','now'),'${table}:'||NEW.id);
     END;`);
   };
-  // An operation recorded since #436 keeps its request and result in the run's trajectory file: the row and so this
-  // snapshot hold only their small fields and refs, which traceSource expands. The update trigger fires on state
-  // changes only, so moving an old row's payload to a file adds no history. Read-only poll/liveness calls never
-  // produce operation snapshots even if written to task_tools directly (#1266).
+  // One history row per state change of a runner call. The request and result stay in task_tools (since #436 in the
+  // run's trajectory file): the row names the call, its state and whether it had a result then (#1459), and
+  // historyData() reads the rest from task_tools. The update trigger fires on state changes only, so moving an old
+  // row's payload to a file adds no history. Read-only poll/liveness calls never produce operation rows even if
+  // written to task_tools directly (#1266).
   store.db.exec('DROP TRIGGER IF EXISTS trace_task_tools_insert;DROP TRIGGER IF EXISTS trace_task_tools_update;');
-  const operation="trace_snapshot(CASE WHEN NEW.request_ref IS NULL THEN json_object('operation_id',NEW.id,'state',NEW.state,'request',NEW.request,'result',NEW.result) "+
-    "ELSE json_object('operation_id',NEW.id,'state',NEW.state,'request',NEW.request,'result',NEW.result,'request_ref',NEW.request_ref,'result_ref',NEW.result_ref) END)";
+  const operation="json_object('$operation',NEW.id,'state',NEW.state,'result',json(CASE WHEN NEW.result IS NULL AND NEW.result_ref IS NULL THEN 'false' ELSE 'true' END))";
   const pollFilter="WHEN coalesce(json_extract(NEW.request,'$.request.type'),json_extract(NEW.request,'$.type'),'') NOT IN ('workspace_agent_poll','workspace_harness_poll','workspace_agent_live','workspace_agent_runtime')";
   for(const [name,event] of [['insert','INSERT'],['update','UPDATE OF state']])store.db.exec(`CREATE TRIGGER trace_task_tools_${name} AFTER ${event} ON task_tools ${pollFilter} BEGIN
       INSERT INTO task_history(task_id,type,data,created_at,source_ref) VALUES(NEW.task_id,'operation',${operation},strftime('%Y-%m-%dT%H:%M:%fZ','now'),'task_tools:'||NEW.id);
@@ -204,7 +204,7 @@ export function taskTrace(store:Store,taskId:string,url:URL,section:string,acces
   const rows=store.all(`SELECT id,task_id,type,created_at,run_id,actor,source_ref,caused_by,schema_version,length(data) AS body_chars,CASE WHEN length(data)<=8192 THEN data END AS data FROM task_history WHERE ${sql} ORDER BY id LIMIT ?`,...args,limit+1),more=rows.length>limit;rows.splice(limit);
   // A snapshot whose body is in a trajectory file counts the body it stands for: a small one is expanded and shown
   // inline like before, a large one is left to the source view.
-  for(const r of rows){const bytes=r.data?historyRefBytes(r):null;if(bytes===null)continue;
+  for(const r of rows){const bytes=r.data?historyRefBytes(store,r):null;if(bytes===null)continue;
     if(bytes>65536){r.body_chars=bytes;r.data=null;continue;}
     try{const expanded=historyData(store,r);r.body_chars=expanded.length;if(expanded.length>8192)r.data=null;}catch{r.data=null;}}
   return {events:rows.map(r=>({...r,event_id:'task_history:'+r.id,data:r.data&&url.searchParams.get('include_data')==='1'?sourceView('task_history:'+r.id).data??{body_omitted:true,missing_reason:'role_private'}:{body_omitted:true,source:'task_history:'+r.id,characters:r.body_chars},caused_by:JSON.parse(r.caused_by)})),next_after:more?rows.at(-1)!.id:null,coverage:{legacy_run_links_may_be_missing:true}};
