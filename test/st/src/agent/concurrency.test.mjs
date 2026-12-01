@@ -412,3 +412,44 @@ test('TaskEngine rejects a revoked pinned model before workspace execution, even
   assert.equal(f.task(1).error_code, 'model_not_configured');
   assert.equal(f.calls.filter(call => call.body?.request?.type === 'workspace_agent_start').length, 0);
 });
+
+// #476: a full project still lets a strictly higher priority task in. The scheduler moves one running lower priority
+// task back to its own queue ticket in the same transaction and starts the new task in that same tick; the mover keeps
+// its attempt, workspace and ticket, and continues where it stood once a slot frees.
+test('#476: a strictly higher priority task takes the slot of a running one in the same tick', {timeout: 20000}, async t => {
+  const f = await fixture(t);
+  f.engine.tick(); await f.reached(1); await settle();
+  const victim = f.task(1), workspace = victim.workspace_id, attempt = victim.attempt, sequence = victim.queue_seq;
+  const config = () => f.h.store.get('SELECT snapshot FROM task_execution_configs WHERE task_id=?', victim.id)?.snapshot, pinned = config();
+  assert.equal(typeof pinned, 'string');
+  assert.equal(victim.status, 'running');
+  const roleRun = f.h.store.get("SELECT id,harness FROM task_runs WHERE task_id=? AND status='running' AND role IS NOT NULL", victim.id);
+  assert.equal(roleRun.harness, 'pi');
+  f.h.store.run("UPDATE tasks SET priority='P0' WHERE id=?", f.task(2).id);
+  // A run inside the protected slice is not interrupted, however urgent the waiting task: it just started spending.
+  await settle(); f.engine.tick(); await settle();
+  assert.deepEqual([f.task(2).status, f.task(1).status], ['queued', 'running']);
+  f.h.store.run("UPDATE task_runs SET started_at=? WHERE id=?", new Date(Date.now() - 4 * 60000).toISOString(), roleRun.id);
+  f.engine.tick(); await f.reached(2);
+  // The higher priority task runs while the victim is still at its poll: those two calls overlap until its next guard.
+  assert.equal(f.task(2).status, 'running');
+  assert.deepEqual([f.task(1).status, f.task(1).error_code, f.task(1).priority], ['queued', 'preempted_by_priority', 'P2']);
+  assert.deepEqual([f.task(1).queue_seq, f.task(1).attempt, f.task(1).workspace_id, f.task(1).phase], [sequence, attempt, workspace, 'model']);
+  assert.equal(f.h.store.get('SELECT count(*) n FROM task_claims WHERE task_id=?', victim.id).n, 0);
+  assert.deepEqual(f.h.store.all("SELECT data FROM task_history WHERE task_id=? AND type='queue_preempted'", victim.id).map(row => JSON.parse(row.data)),
+    [{ priority: 'P2', sequence, by: f.task(2).id, by_priority: 'P0' }]);
+  // The victim leaves at its next guard: it waits in the queue, spending no attempt, retry or workspace.
+  await f.finish(1);
+  const waiting = f.task(1);
+  assert.deepEqual([waiting.status, waiting.error_code, waiting.attempt, waiting.retry_count, waiting.workspace_id], ['queued', 'preempted_by_priority', attempt, 0, workspace]);
+  assert.deepEqual([...Object.values(f.h.store.get('SELECT stop_reason FROM task_runs WHERE id=?', roleRun.id))], ['preempted_by_priority']);
+  assert.equal(f.h.store.get("SELECT count(*) n FROM task_runs WHERE task_id=? AND status='running'", victim.id).n, 0);
+  // Its pinned execution configuration is not rewritten either.
+  assert.deepEqual([config(), 'json'], [pinned, 'json']);
+
+  // A slot frees: the task that gave way continues at the attempt and workspace it kept.
+  await f.finish(2); f.engine.tick(); await f.reached(1);
+  assert.deepEqual([f.task(1).status, f.task(1).attempt, f.task(1).workspace_id], ['running', attempt, workspace]);
+  await f.finish(1);
+  assert.equal(f.task(1).status, 'succeeded');
+});

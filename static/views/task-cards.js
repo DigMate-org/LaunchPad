@@ -270,7 +270,7 @@ function renderTaskSide(detail, environment, roles = null, purposes = {}) {
   if (detail.can_manage !== false && !terminalStates.includes(task.status)) {
     const priority=element('select'),reason=element('input','','priority-reason-input');priority.setAttribute('aria-label','任务优先级');reason.placeholder='影响证据与调整理由';reason.setAttribute('aria-label','优先级调整理由');
     for(const level of ['P0','P1','P2','P3']){const option=element('option',level);option.value=level;priority.append(option);}priority.value=task.priority||'P2';
-    info.append(mutedLine('P0 紧急止损 · P1 核心阻塞 · P2 正常开发 · P3 非核心完善；改级排到新级队尾，不抢占运行。'),priority,reason,button('调整优先级',async()=>{try{await api('/api/tasks/'+task.id+'/priority','POST',{priority:priority.value,reason:reason.value});await refreshTask();}catch(e){taskPollError='';notice('task-error',readErrorText(e));}}));
+    info.append(mutedLine('P0 紧急止损 · P1 核心阻塞 · P2 正常开发 · P3 非核心完善；改级排到新级队尾，严格更高优先级会抢占运行中的低优先级任务，被抢占任务保留原排队序号、不消耗重试。'),priority,reason,button('调整优先级',async()=>{try{await api('/api/tasks/'+task.id+'/priority','POST',{priority:priority.value,reason:reason.value});await refreshTask();}catch(e){taskPollError='';notice('task-error',readErrorText(e));}}));
   }
   if(record?.relations?.length){const relations=card('关联任务');for(const r of record.relations){const target=r.source_task_id===task.id?r.target_task_id:r.source_task_id;relations.append(button(shortId(target)+' · '+r.relationship,()=>openTask(target)),element('p',r.reason,'muted'));}side.append(relations);}
   const result = resultCard(task); if (result) side.append(result);

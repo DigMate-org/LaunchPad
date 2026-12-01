@@ -18,7 +18,8 @@ const goalText = text => String(text ?? '').replace(/<!--[\s\S]*?(?:-->|$)/g, ''
 const publicationLabels = { comment: '总结评论', review: '行内检视（COMMENT）', label: '标签', branch: 'bot 分支', pull_request: 'PR' };
 const publicationStates = { sent: ['已发布', 'success'], pending: ['待发布', 'info'], inflight: ['发布中', 'info'], unknown: ['结果待确认', 'warning'], recheck: ['重试前再查一次', 'info'] };
 const emptyRepositoryMessage = '仓库还没有提交；默认分支出现提交后会自动继续。';
-function taskErrorText(code) { return code === 'repository_has_no_commit' ? emptyRepositoryMessage : code; }
+const preemptedMessage = '被更高优先级任务抢占，保留原排队序号、不消耗重试';
+function taskErrorText(code) { return code === 'repository_has_no_commit' ? emptyRepositoryMessage : code === 'preempted_by_priority' ? preemptedMessage : code; }
 // The cause says whose move it is (a passing outage, a GitHub setting, the bot itself); the code stays for searching logs.
 function faultSummary(code, cause) { return code === 'repository_has_no_commit' || !cause ? taskErrorText(code) : `${cause.label}（${code}）`; }
 // What a project computer's fault code means.

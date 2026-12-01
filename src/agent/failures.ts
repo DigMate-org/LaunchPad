@@ -59,7 +59,9 @@ const causes: Record<FailureCause,{label:string,codes:string[]}> = {
     // A RoleRun whose lease was taken over, whose fixed candidate changed, or a second run of one assignment.
     'candidate_writer_busy','required_stages_incomplete','lease_epoch_stale','candidate_changed','role_run_already_active','run_token_revoked','run_token_expired',
     // A role at its concurrency limit: nothing ran, so the queue retries it without spending an attempt.
-    'role_capacity','task_children_pending','event_subscription_pending','manager_execution_stopped',
+    'role_capacity',
+    // #476: a strictly higher priority task took this task's slot; it keeps its ticket, attempt and workspace.
+    'preempted_by_priority','task_children_pending','event_subscription_pending','manager_execution_stopped',
     // #735: the install named a CLI version (or Node runtime) an active run is still executing; it waits for that run.
     'agent_tool_version_in_use'] },
   // The project's RoleDefinitionV2 configuration: a pinned reference became unusable, or an authority was withdrawn.

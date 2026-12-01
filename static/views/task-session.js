@@ -789,7 +789,9 @@ async function refreshLive(task, current = () => openTaskId === task.id && taskV
 const ownershipErrors = { bot_pr_identity_changed: 'PR 身份改变，需要核对原 PR', bot_pr_author_changed: 'PR 作者改变，需要管理员确认', bot_pr_head_repository_changed: 'PR 的 head 仓库改变，需要管理员确认', bot_pr_branch_changed: 'PR 的 head 分支改变，需要管理员确认' };
 function liveText(task) {
   if (terminalStates.includes(task.status)) return null;
-  if (task.status === 'queued') return '排队中，等待这个仓库的虚拟电脑空闲…';
+  if (task.status === 'queued') return task.error_code === 'preempted_by_priority'
+    ? `${preemptedMessage}（第 ${task.queue_seq ?? '—'} 位）；执行槽位空出后自动继续。`
+    : '排队中，等待这个仓库的虚拟电脑空闲…';
   const next = task.error_cause?.attempt_retry && task.next_run_at ? `下次重试：${timestamp(task.next_run_at)}。` : '';
   if (task.status === 'waiting_configuration' && task.error_code === 'repository_has_no_commit') return emptyRepositoryMessage;
   if (task.status === 'waiting_pr_head') return `PR 尚未指向刚推送的提交 ${task.pushed_sha || '（读取中）'}；正在自动重读 PR head，匹配后继续更新 PR 描述。不会重复推送或增加修订轮数。`;

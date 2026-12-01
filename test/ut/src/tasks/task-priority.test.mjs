@@ -18,14 +18,66 @@ function fixture(t,path=':memory:'){
  return {s,key,create,records:new TaskRecords(s)};
 }
 function release(s,id,status='completed'){s.run('DELETE FROM task_claims WHERE task_id=?',id);s.run('UPDATE tasks SET status=? WHERE id=?',status,id);}
+// #476: a running task is preemptable only through the role run it is executing right now; that run names the harness
+// (pi can stop at its next safe point, an unknown or external backend cannot) and its start is the runtime clock.
+let runSeq=0;
+function running(f,id,{priority='P2',harness='pi',startedAt=Date.now()-30*60000,role='dev',claim='claim-'+id}={}){
+ f.s.run("UPDATE tasks SET status='running',phase='model',claim_token=? WHERE id=?",claim,id);
+ f.s.run('INSERT OR REPLACE INTO task_claims(task_id,repository_id,token,claimed_at) VALUES(?,?,?,?)',id,'r',claim,new Date().toISOString());
+ if(priority)f.s.run('UPDATE tasks SET priority=? WHERE id=?',priority,id);
+ const run='run-'+(++runSeq);
+ f.s.run('INSERT INTO task_runs(id,task_id,kind,attempt,revision,started_at,status,context_snapshot,config_snapshot,role,harness) VALUES(?,?,?,?,?,?,?,?,?,?,?)',run,id,'role',1,1,new Date(startedAt).toISOString(),'running','{}','{}',role,harness);
+ return run;
+}
 function stage(f,id){f.records.contract(id,{goal:'Deliver bounded verified work',scope:['docs'],criteria:['Actual evidence'],endpoint:'artifact',source:{},completeness:'explicit'});return f.records.submit(id,[{kind:'report',reference:'report.md',version:'tree-'+id}],[],{summary:'Observed evidence'});}
 function plan(f,id,candidate,items){f.s.run('INSERT INTO task_followup_plans VALUES(?,?,?,?,?,?)',id,candidate.id,candidate.revision,JSON.stringify(validateFollowupPlan(f.s,f.s.get('SELECT * FROM tasks WHERE id=?',id),candidate,items.map(i=>({...residual,key:i.key})),{items})),'manager:actual-decision','now');}
 const decision=(key,priority='P3',action='new',task_id)=>({key,priority,action,needs:[],...(task_id?{task_id}:{}),reason:'Only optional documentation; no core flow or delivery blocked',evidence_refs:[residual.evidence]});
 
-test('P0-P3, FIFO and nonpreemption use persistent tickets and not task IDs or creation timestamps',t=>{
+test('P0-P3 and FIFO use persistent tickets and not task IDs or creation timestamps',t=>{
  const f=fixture(t);f.create('z-first','P2');f.create('a-second','P2');f.create('low','P3');f.create('critical','P0');
  const a=claimQueuedTask(f.s,'r',kind,2),b=claimQueuedTask(f.s,'r',kind,2);assert.deepEqual([a.id,b.id],['critical','z-first']);assert.equal(claimQueuedTask(f.s,'r',kind,2),undefined);
  f.create('urgent','P1');assert.equal(f.s.get("SELECT status FROM tasks WHERE id='z-first'").status,'running');release(f.s,a.id);assert.equal(claimQueuedTask(f.s,'r',kind,2).id,'urgent');release(f.s,b.id);assert.equal(claimQueuedTask(f.s,'r',kind,2).id,'a-second');
+});
+test('a strictly higher priority task preempts one running task, which keeps its queue ticket and place',t=>{
+ const f=fixture(t);f.create('solo','P2');f.create('peer','P2');f.create('tail','P3');f.create('last','P3');
+ assert.equal(claimQueuedTask(f.s,'r',kind,1).id,'solo');running(f,'solo');
+ const victim=f.s.get("SELECT queue_seq FROM tasks WHERE id='solo'").queue_seq;f.create('critical','P0');
+ // Without preemption a full queue still waits; with it, only a strictly higher level takes the slot.
+ assert.equal(claimQueuedTask(f.s,'r',kind,1),undefined);
+ assert.equal(claimQueuedTask(f.s,'r',kind,1,Date.now(),[],true).id,'critical');
+ assert.equal(claimQueuedTask(f.s,'r',kind,1,Date.now(),[],true),undefined);
+ const queued=f.s.get("SELECT * FROM tasks WHERE id='solo'");
+ assert.equal(queued.status,'queued');assert.equal(queued.error_code,'preempted_by_priority');assert.equal(queued.queue_seq,victim);assert.equal(queued.phase,'model');assert.equal(f.s.get("SELECT 1 FROM task_claims WHERE task_id='solo'"),undefined);
+ // Returning to the queue keeps the ticket without writing a new queue entry: only the preemption itself is recorded.
+ assert.equal(f.s.get("SELECT count(*) n FROM task_history WHERE task_id='solo' AND type='queue_entered'").n,0);
+ assert.deepEqual(JSON.parse(f.s.get("SELECT data FROM task_history WHERE task_id='solo' AND type='queue_preempted'").data),{priority:'P2',sequence:victim,by:'critical',by_priority:'P0'});
+ // Freed slots go in order to the tasks that kept their place, ahead of the tasks that queued after them.
+ release(f.s,'critical');assert.equal(claimQueuedTask(f.s,'r',kind,1).id,'solo');
+ release(f.s,'solo');assert.equal(claimQueuedTask(f.s,'r',kind,1).id,'peer');
+});
+test('preemption leaves attempt, retry counters, workspace, generation and input untouched',t=>{
+ const f=fixture(t);f.create('work','P2');claimQueuedTask(f.s,'r',kind,1);running(f,'work');
+ f.s.run("UPDATE tasks SET attempt=3,retry_count=2,retry_cycle_started_at=1700000000000,workspace_id='w-work',generation=4,input='{\"kept\":true}',head_sha='abc' WHERE id='work'");
+ f.create('critical','P0');assert.equal(claimQueuedTask(f.s,'r',kind,1,Date.now(),[],true).id,'critical');
+ const row=f.s.get("SELECT * FROM tasks WHERE id='work'");assert.equal(row.attempt,3);assert.equal(row.retry_count,2);assert.equal(row.retry_cycle_started_at,1700000000000);assert.equal(row.workspace_id,'w-work');assert.equal(row.generation,4);assert.equal(row.input,'{"kept":true}');assert.equal(row.head_sha,'abc');assert.equal(row.error_code,'preempted_by_priority');
+ release(f.s,'critical');assert.equal(claimQueuedTask(f.s,'r',kind,1).id,'work');assert.equal(f.s.get("SELECT workspace_id FROM tasks WHERE id='work'").workspace_id,'w-work');
+});
+test('preemption skips publish, merging, external or unknown backends and too short a running slice',t=>{
+ const f=fixture(t);f.create('work','P2');claimQueuedTask(f.s,'r',kind,1);const run=running(f,'work');f.create('critical','P0');
+ const tryPreempt=()=>claimQueuedTask(f.s,'r',kind,1,Date.now(),[],true);
+ f.s.run("UPDATE tasks SET phase='publish' WHERE id='work'");assert.equal(tryPreempt(),undefined);
+ f.s.run("UPDATE tasks SET phase='model',publication_started=1 WHERE id='work'");assert.equal(tryPreempt(),undefined);
+ f.s.run("UPDATE tasks SET publication_started=0 WHERE id='work'");
+ f.s.run("INSERT INTO task_merge_requests(task_id,expected_sha,method,revision,state,next_run_at,updated_at,actor) VALUES('work','abc','squash',1,'queued',0,'now','{}')");assert.equal(tryPreempt(),undefined);
+ f.s.run("DELETE FROM task_merge_requests WHERE task_id='work'");
+ // An equal priority never preempts: only a strictly higher level may.
+ f.s.run("UPDATE tasks SET priority='P2' WHERE id='critical'");assert.equal(tryPreempt(),undefined);f.s.run("UPDATE tasks SET priority='P0' WHERE id='critical'");
+ // An external executor's own agent, an unknown backend, or a run whose backend is unrecorded cannot be stopped gracefully.
+ for(const harness of ['external_harness','icode','unknown_backend',null]){f.s.run('UPDATE task_runs SET harness=? WHERE id=?',harness,run);assert.equal(tryPreempt(),undefined);}
+ f.s.run("UPDATE task_runs SET status='stopped' WHERE id=?",run);assert.equal(tryPreempt(),undefined);
+ // A run that started a moment ago is inside its protected slice; once that has passed the same task is preemptable.
+ const fresh=running(f,'work',{startedAt:Date.now()-5000});assert.equal(tryPreempt(),undefined);
+ f.s.run('UPDATE task_runs SET started_at=? WHERE id=?',new Date(Date.now()-3*60000).toISOString(),fresh);assert.equal(tryPreempt().id,'critical');
 });
 test('changing priority joins the target tail; no-op changes preserve position; retries cannot monopolize the head',t=>{
  const f=fixture(t);f.create('one');f.create('two');f.create('three','P3');const old=f.s.get("SELECT queue_seq FROM tasks WHERE id='two'").queue_seq;

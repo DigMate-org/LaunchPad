@@ -3,7 +3,7 @@ import { checkpoint } from '../tasks/checkpoint.js';
 import { resumeParentTasks } from '../tasks/children.js';
 import { hasActiveEventSubscriptions, nextEventSubscriptionTimeout, onSubscriptionWake, resumeExpiredEventSubscriptions } from '../tasks/event-subscriptions.js';
 import { taskReadScopes } from '../tasks/management.js';
-import { claimQueuedTask } from '../tasks/priority.js';
+import { claimQueuedTask, preemptedCode } from '../tasks/priority.js';
 import { resumeCoordinatedTasks, coordinationApi } from '../tasks/coordination.js';
 import { taskConfiguration, executionRuleFiles, taskPermissions } from '../tasks/configuration.js';
 import { TaskCommands } from '../tasks/commands.js';
@@ -190,8 +190,13 @@ export class TaskEngine {
       // A computer refresh stops admission for this project, not for other projects.
       if (!limits.has(repo)) limits.set(repo, this.store.get("SELECT 1 FROM environment_operations WHERE repository_id=? AND action='refresh' AND state='pending'", repo) ? 0 : repositoryConcurrency(this.store, repo));
       const running = this.running.get(repo) || new Set<string>();
-      if (running.size >= limits.get(repo)!) continue;
-      const task = claimQueuedTask(this.store, repo, engineKinds, limits.get(repo)!, Date.now(), [...this.active.keys()]);
+      const limit = limits.get(repo)!;
+      // A full project still lets strictly higher priority work in: the scheduler moves one running lower priority task
+      // back to its own queue ticket and the new task starts in the same tick (#476). A computer being rebuilt admits
+      // nothing, so its limit of 0 is not something to preempt into. The two tasks overlap only until the victim reaches
+      // its next guard, which is why the runner is told to allow that extra call (share()).
+      if (running.size >= limit && !limit) continue;
+      const task = claimQueuedTask(this.store, repo, engineKinds, limit, Date.now(), [...this.active.keys()], running.size >= limit);
       if (!task) continue;
       const token = task.claim_token;
       running.add(task.id);
@@ -336,6 +341,11 @@ export class TaskEngine {
       }
       // Only this task's own claim counts; other tasks on the same computer hold their own.
       const current = this.store.get('SELECT * FROM tasks WHERE id=?', id), claim = this.store.get('SELECT token FROM task_claims WHERE task_id=?', id);
+      // #476: the scheduler gave this task's slot to strictly higher priority work. It waits in the queue at its own
+      // ticket, keeping its attempt, workspace and configuration, and continues when a slot frees; this is not a cancel.
+      if (current?.status === 'queued' && current.error_code === preemptedCode && claim?.token !== token) {
+        stop(preemptedCode, 'queued', '有更高优先级的任务需要使用这个仓库的执行槽位，任务已回到原排队位置；保留本轮进度，不消耗尝试次数，槽位空出后自动继续。');
+      }
       if (current?.claim_token !== token || claim?.token !== token || ['cancelled', 'superseded'].includes(current.status)) {
         stop('task_claim_revoked', 'cancelled', `任务 ${id} 的执行权已撤销或状态已变为 ${current?.status || '不存在'}。`);
       }
