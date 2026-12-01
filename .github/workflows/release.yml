@@ -106,10 +106,10 @@ jobs:
     # A manual check must run even though the release job was deliberately skipped.
     if: ${{ !cancelled() && (github.event_name == 'workflow_dispatch' || needs.release.result == 'success') }}
     runs-on: ubuntu-latest
-    # The step below waits up to 30 minutes for the manager to start and up to 85 minutes for bot to become healthy
-    # (about 88 minutes of wall clock once the loop's docker inspect calls are counted); a hung pull or recreate ends
-    # inside that budget, not at the platform ceiling.
-    timeout-minutes: 150
+    # The step below waits up to 18 minutes for the safe shutdown, up to 30 minutes for the manager to start and up to 85
+    # minutes for bot to become healthy (about 88 minutes of wall clock once the loop's docker inspect calls are counted);
+    # a hung pull or recreate ends inside that budget, not at the platform ceiling.
+    timeout-minutes: 170
     environment: production
     steps:
       - uses: actions/checkout@v7
@@ -202,11 +202,11 @@ jobs:
       # Keep all server writes behind the tag-push condition, independently of the SSH check.
       - name: Deploy
         if: github.event_name == 'push' && steps.ssh.outputs.configured == 'true'
-        # Under the job's 150 minutes, so the step that hangs fails first and shows its own log. Inside it the pull and
-        # the recreate carry a bound of their own (15 + 35 minutes) and the health loop below allows 85 (#923: about 88
-        # minutes of wall clock, because each round also makes two docker inspect calls), so the step's remaining
-        # minutes cover the SSH session, the container sweep before the pull and the EXIT trap.
-        timeout-minutes: 145
+        # Under the job's 170 minutes, so the step that hangs fails first and shows its own log. Inside it the pull, the
+        # safe shutdown and the recreate carry a bound of their own (15 + 18 + 35 minutes) and the health loop below allows
+        # 85 (#923: about 88 minutes of wall clock, because each round also makes two docker inspect calls), so the step's
+        # remaining minutes cover the SSH session, the container sweep before the pull and the EXIT trap.
+        timeout-minutes: 165
         env:
           DEPLOY_PATH: ${{ vars.DEPLOY_PATH }}
         run: |
@@ -229,9 +229,17 @@ jobs:
               done
             done
           }
-          # Whatever step fails, restore any recreated ingress containers left in created state (avoiding HTTP 530),
-          # then show every container of the project, including stopped and never-started ones.
-          trap 'status=$?; if [ "$status" -ne 0 ]; then recover_ingress || true; docker compose ps -a || true; fi' EXIT
+          # A deployment that fails after the safe shutdown but before bot was recreated lifts the pause, so the running
+          # version goes on with its work instead of waiting until it lifts the pause itself an hour later (#1463).
+          paused_bot=
+          lift_pause() {
+            [ -n "$paused_bot" ] && [ "$(docker compose ps -q bot 2>/dev/null || true)" = "$paused_bot" ] || return 0
+            echo "Lifting the safe shutdown of the bot container that was not replaced"
+            docker compose exec -T bot node dist/safe-shutdown.js --cancel || true
+          }
+          # Whatever step fails, lift a pause left on the old bot, restore any recreated ingress containers left in created
+          # state (avoiding HTTP 530), then show every container of the project, including stopped and never-started ones.
+          trap 'status=$?; if [ "$status" -ne 0 ]; then lift_pause || true; recover_ingress || true; docker compose ps -a || true; fi' EXIT
           # Pin the version in .env, so a later plain `docker compose up -d` keeps it; other settings stay.
           touch .env
           sed -i '/^BOT_IMAGE_TAG=/d' .env
@@ -255,6 +263,20 @@ jobs:
               docker rm -f "$id" > /dev/null
             fi
           done
+          # Safe shutdown (#1463): the running version pauses its work at safe points and saves it, and the new version
+          # continues it. Pulling first keeps the pause short, and a failed pull pauses nothing. It runs under its own bound
+          # like the commands around it. A version without the command, a bot that is not running, or work still inside a
+          # tool call at the limit does not block the release: such work keeps the interrupted handling of a restart, and
+          # the command names it as Actions warnings (exit 3).
+          if bot_before=$(docker compose ps -q bot 2>/dev/null) && [ -n "$bot_before" ]; then
+            if timeout -k 30s 18m docker compose exec -T bot node dist/safe-shutdown.js --wait 15m --annotate; then
+              paused_bot=$bot_before
+            else
+              code=$?
+              if [ "$code" = 3 ]; then paused_bot=$bot_before; fi
+              echo "::warning title=Safe shutdown incomplete::exit $code; work that did not pause keeps the interrupted handling of a restart"
+            fi
+          fi
           # Recreate every service from this release's compose.yaml, so running this job again converges whatever an
           # interrupted deployment left. A release changes every image tag, so every container is recreated anyway and a
           # normal deployment is down no longer.

@@ -152,12 +152,12 @@ BOT_NODE_LABELS=region=cn-east,arch=amd64 \
 1. 校验该提交位于 `main` 并等待对应 `sha-<12 位提交>` 镜像发布完成；
 2. 不重新构建，直接为四个镜像追加版本标签；
 3. 创建 GitHub Release（带预发布后缀如 `-rc.1` 自动标记为 Pre-release）；
-4. 若仓库 `production` Environment 配置了部署变量（`DEPLOY_HOST`、`DEPLOY_PORT`、`DEPLOY_USER`、`DEPLOY_PATH`、`DEPLOY_KNOWN_HOSTS`、`DEPLOY_SSH_KEY` 及可选跳板机 `DEPLOY_JUMP_*`），则经 SSH 自动发布：写入对应版本的 `compose.yaml` 与 `.env` 中的 `BOT_IMAGE_TAG`，清理中断残留的替换容器后拉取并重建服务。
+4. 若仓库 `production` Environment 配置了部署变量（`DEPLOY_HOST`、`DEPLOY_PORT`、`DEPLOY_USER`、`DEPLOY_PATH`、`DEPLOY_KNOWN_HOSTS`、`DEPLOY_SSH_KEY` 及可选跳板机 `DEPLOY_JUMP_*`），则经 SSH 自动发布：写入对应版本的 `compose.yaml` 与 `.env` 中的 `BOT_IMAGE_TAG`，拉取镜像、清理中断残留的替换容器，然后先对运行中的版本执行**安全停机**（`node dist/safe-shutdown.js --wait 15m --annotate`，见上文），再重建服务；新版本启动后自动继续暂停的工作。安全停机不阻塞发版：到达上限仍未暂停的工作、尚无该命令的旧版本或未运行的 `bot` 只在 Actions 中留下警告（逐条列出没暂停的工作），照常重建；部署在重建 `bot` 之前失败时，失败处理会解除旧 `bot` 的暂停。由于运行中的版本必须已经带有这个命令，包含安全停机的第一个版本发布时仍按原方式重建。
 
 **服务器超时前提与容错边界**：
 
 - 目标服务器必须安装 **GNU coreutils 的 `timeout`**（需支持 `15m`/`35m` 等时长后缀，缺失会以退出码 `127` 失败）。
-- 远端命令限时：`docker compose pull` 最多 **15 分钟**，`docker compose up -d --force-recreate` 最多 **35 分钟**（覆盖 manager 最长 30 分钟启动宽限），随后等待 `bot` 健康检查最多 **85 分钟**（包含启动时数据库压缩耗时），全部计入 Deploy 步骤的 145 分钟预算内。
+- 远端命令限时：`docker compose pull` 最多 **15 分钟**，安全停机最多 **18 分钟**（等待上限 15 分钟），`docker compose up -d --force-recreate` 最多 **35 分钟**（覆盖 manager 最长 30 分钟启动宽限），随后等待 `bot` 健康检查最多 **85 分钟**（包含启动时数据库压缩耗时），全部计入 Deploy 步骤的 165 分钟预算内（任务上限 170 分钟）。
 - 超时后先发 `SIGTERM`，30 秒宽限期未退出再发 `SIGKILL`：正常超时退出码为 **`124`**，触发宽限期强杀退出码为 **`137`**。核心常驻服务（`bot`、`manager`、`webhook`、`tunnel`）均启用 `init: true`，并在 `SIGTERM` 时主动清理空闲连接与限定排空时间，确保在 `stop_grace_period` 内自主退出而不触发 Docker `SIGKILL`。若某服务停止失败导致 `up -d --force-recreate` 中断，失败 `EXIT` trap 会在打印 `docker compose ps -a` 前兜底拉起处于 `created` 状态的规范入口容器（先 `webhook` 后 `tunnel`），避免公网进入 HTTP 530；部署中断或失败排查后，在 Actions 中对该 Release 运行直接 **Re-run failed jobs** 即可幂等恢复。
 - 可通过 Actions → Release → Run workflow 手动运行只读 SSH 连通性预检（不发版、不改容器）。
 

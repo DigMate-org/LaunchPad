@@ -18,12 +18,12 @@ test('the release and deploy jobs of the release workflow stop at a declared tim
   // release waits up to 30 minutes for the Images run of the tagged commit (seq 1 60, sleep 30) and then tags, so a
   // hang in the registry or in gh must end on its own shortly after that wait.
   assert.equal(minutes('release', workflow.jobs.release), 45, 'jobs.release.timeout-minutes');
-  assert.equal(minutes('deploy', deploy), 150, 'jobs.deploy.timeout-minutes');
+  assert.equal(minutes('deploy', deploy), 170, 'jobs.deploy.timeout-minutes');
   // The deploy job covers the manager's 30-minute start plus the 85-minute health loop plus pull and recreate; a value
   // under that sum would fail deployments that are only slow.
   assert.ok(minutes('deploy', deploy) > 30 + 85, 'the deploy bound covers 30 min manager start and 85 min health loop');
   // The step ends before its job, so the failure shows on the step that hung, with its own log.
-  assert.equal(minutes('deploy step', step), 145, 'the Deploy step timeout-minutes');
+  assert.equal(minutes('deploy step', step), 165, 'the Deploy step timeout-minutes');
   assert.ok(minutes('deploy step', step) < minutes('deploy', deploy), 'the Deploy step ends before its job');
   // The SSH check keeps its own 2 minutes; nothing else in the file declares a bound.
   const check = deploy.steps.find(entry => entry.name === 'Check SSH connection');
@@ -46,7 +46,11 @@ test('the remote commands of the Deploy step are bounded on the server, and the 
   assert.ok(loop, 'the health loop is still (seq 1 1700) with sleep 3');
   const health = Number(loop[1]) * Number(loop[2]) / 60;
   assert.equal(health, 85, 'the health loop allows 85 minutes');
-  const budget = Number(pull[2]) + Number(up[2]) + health;
+  // #1463: the safe shutdown waits up to its --wait and runs under a bound above it.
+  const pause = /timeout -k (\d+)s (\d+)m docker compose exec -T bot node dist\/safe-shutdown\.js --wait (\d+)m --annotate/.exec(script);
+  assert.ok(pause, 'the safe shutdown runs under a command-level timeout with a kill grace period');
+  assert.ok(Number(pause[2]) > Number(pause[3]), 'the safe shutdown bound is above its own limit');
+  const budget = Number(pull[2]) + Number(pause[2]) + Number(up[2]) + health;
   assert.ok(budget <= minutes('deploy step', step), `the inner bounds add up to ${budget} min and fit the ${minutes('deploy step', step)}-minute step`);
   // The heredoc markers are how the deploy test and the server receive the script unchanged.
   assert.ok(script.includes("<<'SCRIPT'\n") && script.trimEnd().endsWith('SCRIPT'), 'the remote script keeps its <<\'SCRIPT\' ... SCRIPT markers');
@@ -54,14 +58,14 @@ test('the remote commands of the Deploy step are bounded on the server, and the 
   assert.ok(/for attempt in \$\(seq 1 60\); do/.test(text) && script.includes('for i in $(seq 1 1700); do'), 'the Images wait and the 1700-round health wait are unchanged');
 });
 
-test('the Deploy step comment counts the inspect calls of the health loop in the 145-minute budget', () => {
+test('the Deploy step comment counts the inspect calls of the health loop in the 165-minute budget', () => {
   // #923: the loop's 1700 rounds are 85 minutes of sleep plus two docker inspect calls each, so the step's budget has to
   // name that cost instead of leaving the loop's wall-clock time out of the arithmetic.
   // The search is scoped to the Deploy step: `#923` and `docker inspect` both occur earlier in the file (the pull
   // comment and the container sweep), so a match against the whole workflow would pass even with the step's own
   // comment reverted.
   const start = text.indexOf('- name: Deploy');
-  const end = text.indexOf('timeout-minutes: 145', start);
+  const end = text.indexOf('timeout-minutes: 165', start);
   assert.ok(start > -1 && end > start, 'the Deploy step is present with its own timeout-minutes');
   const stepComment = text.slice(start, end);
   assert.match(stepComment, /#923[^]*?about 88[^]*?docker inspect/,
@@ -80,4 +84,18 @@ test('the deployment docs name the server timeout dependency, its bounds and its
   assert.match(docs, /137/, 'docs/features/deployment-and-operations.md names the exit code of the kill grace period');
   assert.match(docs, /85 分钟/, 'docs/features/deployment-and-operations.md states the shortened health wait');
   assert.ok(!docs.includes('90 分钟'), 'docs/features/deployment-and-operations.md has no stale 90-minute health wait');
+});
+
+// #1463: every release pauses running work at safe points before anything is recreated, and never fails because of it.
+test('the Deploy step pulls, runs the safe shutdown, and only then recreates; the pause never blocks the release', () => {
+  const script = step.run, at = text => script.indexOf(text);
+  const pull = at('docker compose pull'), pause = at('node dist/safe-shutdown.js --wait'), up = at('docker compose up -d --force-recreate');
+  assert.ok(pull > -1 && pause > pull && up > pause, 'pull, then safe shutdown, then recreate');
+  // The command runs as an if-condition, so set -e never ends the deployment on its exit code; a timeout or an old version
+  // only warns.
+  assert.match(script, /if timeout -k \d+s \d+m docker compose exec -T bot node dist\/safe-shutdown\.js[^\n]*; then/);
+  assert.match(script, /::warning title=Safe shutdown incomplete::/);
+  // A failed deployment that left the old bot running lifts its pause.
+  assert.match(script, /trap '[^']*lift_pause[^']*' EXIT/);
+  assert.match(script, /lift_pause\(\) \{[\s\S]*?safe-shutdown\.js --cancel/);
 });
