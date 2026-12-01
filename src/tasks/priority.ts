@@ -11,11 +11,11 @@ export const preemptedCode='preempted_by_priority';
 // resumed, over and over. The victim resumes from its kept workspace and ticket, so the floor only has to be long
 // enough to make the interruption worth it (#476).
 export const preemptionMinRuntimeMs=3*60*1000;
-// Backends that stop a live run at a guard, between steps, without losing its workspace: the Pi SDK loop (and its
-// legacy `native` id) and the process backends this runner launches. An unknown backend, or one whose steps belong to
-// another executor (external harnesses, ACP agents this deployment does not own), cannot be stopped gracefully and is
-// never preempted; it finishes and the waiting task takes the slot afterwards.
-export const preemptableHarnesses:string[]=['pi','native','claude_code','codex','process','acp'];
+// Backends that stop a live run at a guard safe point, between steps, and keep their workspace: the Pi SDK loop (and its
+// legacy `native` id) and the process backends this runner launches. External harnesses and ACP agents (`claude_code`,
+// `codex`, `acp`) and any unknown backend are owned by another executor the runner cannot interrupt losslessly, so they
+// are never preempted; they finish, and the waiting task takes the slot afterwards (#476).
+export const preemptableHarnesses:string[]=['pi','native','process'];
 export const priorityInstructions=`Task priority is decided by Task Manager, not QA. P0: observed or credibly imminent major damage requiring immediate containment (ongoing data loss, credential exposure/unauthorized access, widespread core-service outage without an alternative). P1: a core goal or critical delivery is blocked with no acceptable workaround. P2: ordinary planned work, final integration/acceptance, or bounded defects with an acceptable workaround. P3: non-core polish, wording, or verification beyond required acceptance. Cite occurrence conditions, affected scope, evidence, workaround and delivery impact; adjectives or your own task's importance are not evidence. Missing facts default to P2 with an explicit uncertainty; credible major risk may justify containment. Higher priority takes the next free slot, and a strictly higher priority task may take the slot of a running lower priority task: that task goes back to the queue at the position it already held, without spending an attempt or a retry, and continues when a slot frees. Same-priority tasks are FIFO and never preempt each other. Changed priority joins the new priority's tail; setting the same value does not move it. Retries receive a new queue ticket when scheduled, unless the user continues a task they paused: that one resumes at the queue position it already held. A retry is eligible only after its retry time/dependencies are ready.`;
 export function priorityStorage(s:Store){
  const columns=s.all('PRAGMA table_info(tasks)');

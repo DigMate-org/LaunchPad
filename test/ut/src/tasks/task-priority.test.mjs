@@ -73,7 +73,9 @@ test('preemption skips publish, merging, external or unknown backends and too sh
  // An equal priority never preempts: only a strictly higher level may.
  f.s.run("UPDATE tasks SET priority='P2' WHERE id='critical'");assert.equal(tryPreempt(),undefined);f.s.run("UPDATE tasks SET priority='P0' WHERE id='critical'");
  // An external executor's own agent, an unknown backend, or a run whose backend is unrecorded cannot be stopped gracefully.
- for(const harness of ['external_harness','icode','unknown_backend',null]){f.s.run('UPDATE task_runs SET harness=? WHERE id=?',harness,run);assert.equal(tryPreempt(),undefined);}
+ // External harnesses and ACP agents the runner cannot interrupt losslessly, any unknown backend, and a run whose
+ // backend is unrecorded are all skipped; only pi/native/process-like backends yield at a guard.
+ for(const harness of ['claude_code','codex','acp','external_harness','icode','unknown_backend',null]){f.s.run('UPDATE task_runs SET harness=? WHERE id=?',harness,run);assert.equal(tryPreempt(),undefined);}
  f.s.run("UPDATE task_runs SET status='stopped' WHERE id=?",run);assert.equal(tryPreempt(),undefined);
  // A run that started a moment ago is inside its protected slice; once that has passed the same task is preemptable.
  const fresh=running(f,'work',{startedAt:Date.now()-5000});assert.equal(tryPreempt(),undefined);
