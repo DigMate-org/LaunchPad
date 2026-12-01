@@ -25,6 +25,7 @@ import { blobValue, resolvedTaskCandidate } from '../storage/payloads.js';
 import { runRole,roleConfig,roleInstance,type RoleRunOptions } from './run.js';
 import { findingsSchema,nominationSchema } from './catalog.js';
 import { UnsupportedCapabilityError } from './role-run.js';
+import { isPaused } from '../maintenance/safe-shutdown.js';
 import type { Workspace } from '../agent/workspace.js';
 import { controllerWorkspaceInstructions,workspaceContext,workspaceTool,workspaceToolNames,workspaceTools } from '../agent/workspace-tools.js';
 const tool=(name:string,description:string,properties:any,required:string[]=[])=>({type:'function',function:{name,description,parameters:{type:'object',properties,required,additionalProperties:false}}});
@@ -321,6 +322,9 @@ export async function runTeam<T>(spec:AgentSpec<T>,environment:TeamEnvironment):
    s.run("UPDATE role_assignments SET status='completed',result_ref=? WHERE id=?",result.reference,assignment);if(executor)executed=result.reference;
    if(dev)await refreshCandidateChanges();
    return {result_ref:result.reference,instance_id:result.instance_id,...(dev?devReturn(result.reference):{}),candidate_participation:candidateParticipation(s,task.id),...(dev&&reviewUpdates?{review_updates:reviewUpdates()}:{})};}catch(error){
+    // A worker paused for maintenance (#1463) keeps its assignment: the Manager's delegation is sent again after the update
+    // with the same input key, and the same assignment continues the worker's native session.
+    if(isPaused(error)){s.run("UPDATE role_assignments SET status='paused' WHERE id=? AND status='running'",assignment);traceEvent(s,task.id,'role_assignment_paused',{assignment_id:assignment,role},task.trace_run_id,'framework');throw error;}
     // A run whose lease was taken over no longer owns the assignment: the current run decides its status.
     if((error as any)?.code!=='lease_epoch_stale')s.run("UPDATE role_assignments SET status='failed' WHERE id=? AND status='running'",assignment);const admission=error instanceof UnsupportedCapabilityError?error.observation:undefined;
     traceEvent(s,task.id,'role_assignment_fault',{assignment_id:assignment,role,code:(error as any).code??'runtime_fault',...(admission?{started:false,admission_ref:admission.admission_ref}:{})},task.trace_run_id,'framework');

@@ -4,7 +4,7 @@ import {SubmissionError} from './submission-error.js';
 import {traceEvent} from '../tasks/trace.js';
 /** Correctable model submissions stay observations, regardless of how often they are corrected. */
 export function submissionFeedback(spec:AgentSpec<any>,error:unknown) {
- if(error instanceof TaskError&&(['cancelled','paused','waiting_permission','waiting_configuration','waiting_environment'].includes(error.state)||/^(run_token_|lease_|task_claim_|role_budget_|stage_budget_|repository_policy_)/.test(error.code)))return undefined;
+ if(error instanceof TaskError&&(['cancelled','paused','waiting_permission','waiting_configuration','waiting_environment'].includes(error.state)||/^(run_token_|lease_|task_claim_|role_budget_|stage_budget_|repository_policy_|maintenance_paused$)/.test(error.code)))return undefined;
  const feedback=spec.repairInvalid?.(error);
  if(!(error instanceof SubmissionError)&&!feedback)return undefined;
  const code=String((error as any)?.code??'invalid_submission');

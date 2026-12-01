@@ -93,6 +93,12 @@ export interface ModelGatewaySessionOptions {
   onUpstreamTransportError?: (reason: string) => void;
   /** Optional callback for fatal control-plane errors raised inside a request handler. */
   onSessionFault?: (error: TaskError) => void;
+  /**
+   * Safe shutdown (#1463): while `requested()` holds, the run's next main-session request is its safe point. Every tool
+   * result is already in the agent's history, so the request is held (never forwarded, never answered) and `parked()`
+   * tells the run to stop. The hold ends when the session closes, which the run does only after it stopped the agent.
+   */
+  pause?: { requested(): boolean; parked(): void };
   maxRequestBytes?: number;
   maxOutputTokens?: number;
   signal?: AbortSignal;
@@ -109,6 +115,13 @@ export interface ModelGatewaySessionHandle {
   readonly activeCount: number;
   drain(): Promise<void>;
   close(): Promise<void>;
+  /**
+   * Safe shutdown at its limit (#1463): stops relaying a main-session response that has not reached its terminal event,
+   * so the agent never sees it and runs no tool from it. True when such a response was caught: the run is then waiting
+   * for a model reply, not inside a tool call, and may pause. False when no main request is open or one has already been
+   * delivered whole.
+   */
+  freeze(): boolean;
 }
 
 export interface ModelGatewayServerHandle {
@@ -316,6 +329,7 @@ interface RegisteredSession {
   readonly activeCount: () => number;
   readonly drain: () => Promise<void>;
   readonly close: () => Promise<void>;
+  readonly freeze: () => boolean;
 }
 
 function createRegisteredSession(options: ModelGatewaySessionOptions): RegisteredSession {
@@ -338,6 +352,7 @@ function createRegisteredSession(options: ModelGatewaySessionOptions): Registere
     onUpstreamHttpError,
     onUpstreamTransportError,
     onSessionFault,
+    pause,
     maxRequestBytes = maxGatewayRequestBytes,
     maxOutputTokens: explicitMaxTokens,
     signal,
@@ -355,6 +370,15 @@ function createRegisteredSession(options: ModelGatewaySessionOptions): Registere
   let closed = false;
   let requestSeq = 0;
   const inFlight = new Set<Promise<void>>();
+  // Safe shutdown (#1463): the main-session requests being relayed, and whether a freeze stopped relaying responses.
+  // A request counts as delivered once the chunk carrying its terminal event is committed to the socket.
+  const mainRequests = new Set<{ delivered: boolean }>();
+  let frozen = false;
+  const untilClosed = (also?: AbortSignal) => new Promise<void>(resolve => {
+    if (sessionAbort.signal.aborted || also?.aborted) return resolve();
+    sessionAbort.signal.addEventListener('abort', () => resolve(), { once: true });
+    also?.addEventListener('abort', () => resolve(), { once: true });
+  });
 
   const projectClause =
     '(m.repository_id=? OR (m.repository_id IS NULL AND (m.restricted=0 OR EXISTS(SELECT 1 FROM model_projects mp WHERE mp.model_id=m.id AND mp.repository_id=?))))';
@@ -622,6 +646,7 @@ function createRegisteredSession(options: ModelGatewaySessionOptions): Registere
     const requestAbort = new AbortController();
     const combinedSignal = AbortSignal.any([sessionAbort.signal, requestAbort.signal]);
     let clientClosed = false;
+    let relayed: { delivered: boolean } | null = null;
     const onClientClose = () => {
       if (!res.writableEnded) {
         clientClosed = true;
@@ -733,6 +758,17 @@ function createRegisteredSession(options: ModelGatewaySessionOptions): Registere
         }
 
         const isSubagent = req.headers['x-bot-subagent'] === '1';
+        // Safe shutdown (#1463): a main-session request while the run should pause is its boundary. A sub-agent's session
+        // lives in memory, so its requests go on and the main session pauses after its tool returns. A frozen session
+        // holds everything. The held request is never forwarded or recorded; it ends with the session, after the agent
+        // process was stopped, so the agent never records an answer for it.
+        if (frozen || (!isSubagent && pause?.requested())) {
+          if (!isSubagent) pause?.parked();
+          await untilClosed(requestAbort.signal);
+          sendJson(res, 503, formatErrorPayload(endpoint, 'maintenance_paused', 'Paused for maintenance.'));
+          return;
+        }
+        if (!isSubagent) mainRequests.add(relayed = { delivered: false });
         if (beforeRequest) {
           try {
             const rejected = await beforeRequest({
@@ -937,6 +973,10 @@ function createRegisteredSession(options: ModelGatewaySessionOptions): Registere
         };
         const emitChunk = async (chunk: Buffer | string) => {
           if (!chunk.length || clientClosed || res.destroyed) return;
+          // A frozen session (#1463) relays nothing more; the agent is stopped before it sees the rest.
+          if (frozen) { await untilClosed(requestAbort.signal); throw new Error('gateway_frozen'); }
+          // The chunk carrying the terminal event delivers the whole response: committed here, before the write awaits.
+          if (relayed && tap.completed) relayed.delivered = true;
           if (!res.headersSent) {
             res.writeHead(upstream.status, responseHeaders);
             res.flushHeaders?.();
@@ -1025,6 +1065,9 @@ function createRegisteredSession(options: ModelGatewaySessionOptions): Registere
           if (rest) await emitChunk(scrubSecrets(rest, redactor, secretToScrub));
         }
 
+        // A JSON body is complete for the agent only when the response ends; a frozen session never ends it (#1463).
+        if (frozen && relayed && !relayed.delivered) { await untilClosed(requestAbort.signal); throw new Error('gateway_frozen'); }
+        if (relayed) relayed.delivered = true;
         if (!res.headersSent) {
           res.writeHead(upstream.status, responseHeaders);
         }
@@ -1072,7 +1115,8 @@ function createRegisteredSession(options: ModelGatewaySessionOptions): Registere
             : networkReason(err, timing.idleMs);
           onUpstreamTransportError?.(transportReason);
         }
-        if (!clientClosed && !res.writableEnded && !res.destroyed) {
+        // A frozen session (#1463) tells the agent nothing: it is being stopped at its safe point.
+        if (!clientClosed && !frozen && !res.writableEnded && !res.destroyed) {
           const code = err instanceof TaskError ? err.code : isTimeout ? 'provider_timeout' : 'api_error';
           const detail = redactor.text(String(err?.message || code)).slice(0, 300);
           if (!res.headersSent) {
@@ -1087,6 +1131,7 @@ function createRegisteredSession(options: ModelGatewaySessionOptions): Registere
         }
       } finally {
         if (timer) clearTimeout(timer);
+        if (relayed) mainRequests.delete(relayed);
         req.off('aborted', onClientClose);
         res.off('close', onClientClose);
         requestAbort.abort();
@@ -1113,6 +1158,11 @@ function createRegisteredSession(options: ModelGatewaySessionOptions): Registere
       signal?.removeEventListener('abort', onParentAbort);
       sessionAbort.abort(new Error('gateway_closed'));
       await Promise.allSettled([...inFlight]);
+    },
+    freeze() {
+      if (![...mainRequests].some(request => !request.delivered)) return false;
+      frozen = true;
+      return true;
     },
   };
 }
@@ -1309,6 +1359,7 @@ export class ModelGatewayHub {
         return session.activeCount();
       },
       drain: () => session.drain(),
+      freeze: () => session.freeze(),
       close: async () => {
         if (closed) return;
         closed = true;

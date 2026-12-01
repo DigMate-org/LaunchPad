@@ -34,6 +34,7 @@ import { migrateLegacyProjectMemories } from './memory/migration.js';
 import { DEFAULT_MODEL_GATEWAY_SOCKET, resolveControlPlaneModelGatewaySocket, startModelGatewayServer } from './harness/model-gateway.js';
 import { ClusterManager } from './cluster/index.js';
 import { SyncTokenService } from './sync/index.js';
+import { safeShutdown } from './maintenance/safe-shutdown.js';
 
 process.umask(0o077);
 commandTimeoutLimit();
@@ -49,6 +50,8 @@ const store = new Store(databasePath, readFileSync(keyFile));
 store.run('INSERT INTO settings VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value', 'compaction', JSON.stringify(compaction));
 // Afterwards the pages later cleanups free go back to the disk in small steps.
 const vacuum = new IncrementalVacuum(store.db);
+// Safe shutdown (#1463): this process starts unpaused and reads pause requests from the deploy's CLI and the admin API.
+safeShutdown.attach(store);
 const githubLogin = new GitHubLogin(store, {
   defaultOrigin: publicOrigin, apiUrl: process.env.BOT_GITHUB_API_URL,
   environment: () => process.env.BOT_GITHUB_OAUTH_CLIENT_ID ? {
@@ -217,13 +220,21 @@ server.listen(8791, '0.0.0.0', () => {
   storage.start();modelCatalog(store).start();vacuum.start();retention.start();agentToolsAuto.start();projectTools.start();
 });
 // Bound HTTP draining and shutdown below compose.yaml stop_grace_period (100s) so deployments never hit Docker SIGKILL.
-const shutdownDrainMs = 5_000, shutdownLimitMs = 80_000;
+// A plain stop first pauses running work at its safe points (#1463) for at most stopPauseMs, then shuts down as before;
+// a pause the deploy already ran is not repeated.
+const shutdownDrainMs = 5_000, shutdownLimitMs = 80_000, stopPauseMs = 40_000;
 let stopping = false;
 for (const signal of ['SIGTERM', 'SIGINT']) process.on(signal, () => {
   if (stopping) return; stopping = true;
-  clearInterval(timer); clearInterval(syncTimer); clearInterval(trajectorySweep); void store.trajectories.stopSweep(); clearInterval(reclaimTimer); stalls.stop(); workspaces.close(); engine.obsolete.close();
   const forceExit = setTimeout(() => { console.error('[bot] shutdown timed out before stop_grace_period, exiting'); process.exit(1); }, shutdownLimitMs);
   forceExit.unref?.();
+  if (!safeShutdown.pausing) safeShutdown.begin({ waitMs: stopPauseMs, by: signal });
+  const paused = new Promise<void>(resolve => { const limit = setTimeout(resolve, stopPauseMs + 15_000); limit.unref?.(); void safeShutdown.settled().then(() => { clearTimeout(limit); resolve(); }); });
+  void paused.then(() => shutdown(forceExit));
+});
+function shutdown(forceExit: ReturnType<typeof setTimeout>) {
+  safeShutdown.close();
+  clearInterval(timer); clearInterval(syncTimer); clearInterval(trajectorySweep); void store.trajectories.stopSweep(); clearInterval(reclaimTimer); stalls.stop(); workspaces.close(); engine.obsolete.close();
   const forceConnections = setTimeout(() => server.closeAllConnections?.(), shutdownDrainMs);
   forceConnections.unref?.();
   server.close(async () => {
@@ -235,4 +246,4 @@ for (const signal of ['SIGTERM', 'SIGINT']) process.on(signal, () => {
     process.exit(0);
   });
   server.closeIdleConnections?.();
-});
+}

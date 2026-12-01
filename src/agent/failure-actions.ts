@@ -7,6 +7,8 @@ export const codeActions: Record<string,string> = {
   task_children_pending:'正在等待子任务返回；任一结果到达后由父任务 Manager 自动继续协调，无需人工重试。',
   event_subscription_pending:'正在等待已订阅的仓库事件触发；匹配事件到达或到达超时时间后任务会自动唤醒继续执行，期间不占用执行槽位，无需人工重试。',
   preempted_by_priority:'有更高优先级的任务占用了这个仓库的执行槽位，本任务已回到原来的排队位置，保留已完成的进度与工作区，也不消耗重试次数；槽位空出后会自动继续，无需处理。',
+  // #1463: a safe shutdown before a version update saved the run at a safe point; the new version continues it.
+  maintenance_paused:'系统更新前在安全点暂停，工作区、会话和已完成的工具结果都已保留；新版本启动后自动从暂停处继续，无需处理。',
   manager_execution_stopped:'Manager 已停止本次角色执行；已有产物和证据保留，接下来由 Manager 决定恢复或调整安排。',
   stage_policy_changed:'阶段策略已变化，任务已暂停。等到安全检查点后采用新配置，旧 run 和证据保留为历史。',
   stage_plan_stale:'阶段计划的合同版本已过期，任务已暂停。显式重试或采用当前配置并重新规划后继续。',

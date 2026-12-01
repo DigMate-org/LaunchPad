@@ -8,6 +8,7 @@ import { type Redactor, stop, TaskError } from './common.js';
 import { requestModel, modelOutputTokens, type AgentModel } from './gateway.js';
 import type { ModelDelta } from './model-stream.js';
 import type { PiRoleEnvironment } from './pi.js';
+import { isPaused, maintenancePaused } from '../maintenance/safe-shutdown.js';
 
 export interface AgentServices {
   model: AgentModel;
@@ -83,6 +84,13 @@ export interface AgentSpec<T> {
   executionSignal?: AbortSignal;
   /** RoleRun cancellation (operator cancel, exhausted budget); the harness session interrupts its agent through its protocol. */
   cancelSignal?: AbortSignal;
+  /** Safe shutdown (#1463): the run pauses at its next main model request; set for runs whose callers can resume them. */
+  pause?: import('./pi.js').PiPause;
+  /**
+   * Set when this run continues one paused for maintenance (#1463): the agent reopens its native session and receives this
+   * message instead of its full input. A session that cannot be reopened gets the full input, as any rebuilt run.
+   */
+  resumeMessage?: string;
   /** The run's capability token for adapters that present it (worker RPC, MCP), and the server-side check of a presented one. */
   runAccess?: { readonly token: string; check: (presented: unknown, capability?: string) => void };
   /** Controlled SSH provider for assistant-computer sessions (management assistant and Feishu group assistant). */
@@ -241,6 +249,7 @@ export async function runAgent<T>(spec: AgentSpec<T>): Promise<T> {
     try{if(spec.executionSignal?.aborted)throw spec.executionSignal.reason;result=await withRunTraceScope(String(spec.task.id??''),run?.id??null,activeRole,()=>connection?connection.run():adapter(services));}
     finally{spec.executionSignal?.removeEventListener('abort',abort);await connection?.close();}
     await spec.guard();endRun(spec.store,run,'succeeded');return result;
-  } catch(error){endRun(spec.store,run,'fault',(error as any).code||'runtime_error');throw error;}
+  // A run paused for maintenance (#1463) is not a fault: it stopped at a safe point and its next run continues it.
+  } catch(error){if(isPaused(error))endRun(spec.store,run,'stopped',maintenancePaused);else endRun(spec.store,run,'fault',(error as any).code||'runtime_error');throw error;}
   finally {spec.task.trace_run_id=previousRun;}
 }

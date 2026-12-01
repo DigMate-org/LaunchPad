@@ -856,3 +856,93 @@ test('resolveControlPlaneModelGatewaySocket defaults to /run/model-gateway/gatew
   assert.equal(resolveControlPlaneModelGatewaySocket(undefined, dir => dir === '/run/model-gateway'), DEFAULT_MODEL_GATEWAY_SOCKET);
   assert.equal(resolveControlPlaneModelGatewaySocket(undefined, () => false), null);
 });
+
+// Safe shutdown (#1463): a run that should pause has its next main request held at the gateway, never forwarded, until
+// the session closes (after the run stopped its agent); a sub-agent's requests go on. At the limit a response that has
+// not reached its terminal event is frozen, so the agent never sees it.
+test('a pausing run\'s next main request is held, never forwarded, and ends only when the session closes', async t => {
+  const upstreamReqs = [];
+  const upstream = createServer(async (req, res) => {
+    let raw = ''; for await (const c of req) raw += c; upstreamReqs.push(JSON.parse(raw));
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ id: 'c1', object: 'chat.completion', model: 'chat-model', choices: [{ index: 0, message: { role: 'assistant', content: 'sub-agent answer' }, finish_reason: 'stop' }], usage: { prompt_tokens: 1, completion_tokens: 1 } }));
+  });
+  upstream.listen(0, '127.0.0.1'); await once(upstream, 'listening');
+  t.after(() => new Promise(resolve => upstream.close(resolve)));
+  const rig = await createGatewayRig(t, { uds: false });
+  const model = addProjectModel(rig.store, rig.repoId, { url: `http://127.0.0.1:${upstream.address().port}/v1`, key: 'pause-key-' + hex48(), name: 'chat-model', interface_type: 'openai-chat-completions' });
+  let parked = 0, requested = true;
+  const { session } = await rig.startGateway({ primaryModel: model, pause: { requested: () => requested, parked: () => { parked++; } } });
+  const ask = (headers = {}) => fetch(`${rig.bridge.url}/v1/chat/completions`, { method: 'POST', headers: { 'content-type': 'application/json', Authorization: `Bearer ${rig.token}`, ...headers },
+    body: JSON.stringify({ model: 'chat-model', stream: false, messages: [{ role: 'user', content: 'next step' }] }) });
+  const held = ask();
+  const sub = await ask({ 'x-bot-subagent': '1' });
+  assert.equal(sub.status, 200, 'a sub-agent request is no boundary');
+  assert.equal(upstreamReqs.length, 1);
+  await new Promise(resolve => setTimeout(resolve, 200));
+  assert.equal(parked, 1, 'the main request parks the run');
+  assert.equal(upstreamReqs.length, 1, 'the held request was never forwarded');
+  assert.equal(rig.store.get("SELECT count(*) n FROM model_requests WHERE state<>'received'").n, 0, 'nor recorded');
+  let answered = false; void held.then(() => { answered = true; });
+  await new Promise(resolve => setTimeout(resolve, 200));
+  assert.equal(answered, false, 'the agent gets no answer while the run stops it');
+  await session.close();
+  const late = await held;
+  assert.equal(late.status, 503);
+  assert.equal((await late.json()).error.code, 'maintenance_paused');
+  requested = false;
+});
+
+test('at the limit a response still streaming is frozen before its terminal event; a delivered one is not', async t => {
+  let release; const gate = new Promise(resolve => { release = resolve; });
+  let calls = 0;
+  const upstream = createServer(async (req, res) => {
+    for await (const _ of req) {}
+    calls++;
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    const chunk = delta => `data: ${JSON.stringify({ id: 'c', object: 'chat.completion.chunk', model: 'chat-model', choices: [{ index: 0, delta, finish_reason: null }] })}\n\n`;
+    res.write(chunk({ role: 'assistant', content: 'part one ' }));
+    if (calls === 1) await gate;
+    res.write(chunk({ content: 'part two' }));
+    res.write(`data: ${JSON.stringify({ id: 'c', object: 'chat.completion.chunk', model: 'chat-model', choices: [{ index: 0, delta: {}, finish_reason: 'stop' }], usage: { prompt_tokens: 1, completion_tokens: 2 } })}\n\n`);
+    res.end('data: [DONE]\n\n');
+  });
+  upstream.listen(0, '127.0.0.1'); await once(upstream, 'listening');
+  t.after(() => new Promise(resolve => { upstream.close(resolve); upstream.closeAllConnections(); }));
+  const rig = await createGatewayRig(t, { uds: false });
+  const model = addProjectModel(rig.store, rig.repoId, { url: `http://127.0.0.1:${upstream.address().port}/v1`, key: 'freeze-key-' + hex48(), name: 'chat-model', interface_type: 'openai-chat-completions' });
+  const { session } = await rig.startGateway({ primaryModel: model });
+  const ask = () => fetch(`${rig.bridge.url}/v1/chat/completions`, { method: 'POST', headers: { 'content-type': 'application/json', Authorization: `Bearer ${rig.token}` },
+    body: JSON.stringify({ model: 'chat-model', stream: true, messages: [{ role: 'user', content: 'hi' }] }) });
+  assert.equal(session.freeze(), false, 'nothing open: nothing to cut');
+  const response = await ask();
+  const reader = response.body.getReader(), decoder = new TextDecoder();
+  let received = '';
+  const first = await reader.read(); received += decoder.decode(first.value);
+  assert.match(received, /part one/);
+  assert.equal(session.freeze(), true, 'an open response is caught');
+  release();
+  const rest = (async () => { for (;;) { const next = await reader.read().catch(() => ({ done: true })); if (next.done) return; received += decoder.decode(next.value); } })();
+  await new Promise(resolve => setTimeout(resolve, 300));
+  assert.doesNotMatch(received, /part two|\[DONE\]/, 'the agent never sees the rest of a frozen response');
+  await session.close();
+  await rest;
+  assert.doesNotMatch(received, /part two|\[DONE\]/);
+});
+
+test('a response already delivered whole is not frozen', async t => {
+  const upstream = createServer(async (req, res) => {
+    for await (const _ of req) {}
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ id: 'c1', object: 'chat.completion', model: 'chat-model', choices: [{ index: 0, message: { role: 'assistant', content: 'done' }, finish_reason: 'stop' }], usage: { prompt_tokens: 1, completion_tokens: 1 } }));
+  });
+  upstream.listen(0, '127.0.0.1'); await once(upstream, 'listening');
+  t.after(() => new Promise(resolve => upstream.close(resolve)));
+  const rig = await createGatewayRig(t, { uds: false });
+  const model = addProjectModel(rig.store, rig.repoId, { url: `http://127.0.0.1:${upstream.address().port}/v1`, key: 'delivered-key-' + hex48(), name: 'chat-model', interface_type: 'openai-chat-completions' });
+  const { session } = await rig.startGateway({ primaryModel: model });
+  const response = await fetch(`${rig.bridge.url}/v1/chat/completions`, { method: 'POST', headers: { 'content-type': 'application/json', Authorization: `Bearer ${rig.token}` },
+    body: JSON.stringify({ model: 'chat-model', stream: false, messages: [{ role: 'user', content: 'hi' }] }) });
+  assert.equal((await response.json()).choices[0].message.content, 'done');
+  assert.equal(session.freeze(), false);
+});

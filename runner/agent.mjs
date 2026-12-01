@@ -309,6 +309,20 @@ export async function agentOperation(input,root){
     return launch?{written:true,...await startAgent(dir,root,boot,input.workspace_id,{onSpawn:input._onSpawn,onAttach:input._onAttach,env:input._sshEnv}),runtime}:{written:true};
   }
   if(input.type==='workspace_agent_start')return startAgent(dir,root,boot,input.workspace_id,{onSpawn:input._onSpawn,onAttach:input._onAttach,env:input._sshEnv});
+  // Safe shutdown (#1463): the control plane stops a session it holds at a model request, so every tool result is already
+  // in its session file. Only this workspace's own Pi process group goes; the session file stays for the next run, and the
+  // stopped state lets the next configuration start a new process that reopens it.
+  if(input.type==='workspace_agent_stop'){
+    const state=await readFile(dir+'/state.json','utf8').then(JSON.parse).catch(()=>null);
+    if(state?.state!=='running'||!Number.isSafeInteger(state.pid)||state.pid<=1||state.boot!==boot)return {stopped:false};
+    const args=(await readFile(`/proc/${state.pid}/cmdline`,'utf8').catch(()=>'')).split('\0').filter(Boolean);
+    if(args[1]!==runnerRoot+'/pi-entry.mjs'||args[2]!==root)return {stopped:false};
+    try{process.kill(-state.pid,'SIGKILL');}catch{try{process.kill(state.pid,'SIGKILL');}catch{}}
+    for(const deadline=Date.now()+2000;Date.now()<deadline&&await readProcStat(state.pid);)await delay(25);
+    await writeFile(dir+'/state.stop.tmp',JSON.stringify({state:'stopped',reason:'maintenance_paused',pid:state.pid,boot}),{mode:0o600});
+    await rename(dir+'/state.stop.tmp',dir+'/state.json');
+    return {stopped:true};
+  }
   if(input.type==='workspace_agent_poll'){
     const offset=Number(input.offset)||0;
     const known={tools:knownIds(input.known_tool_ids),tokens:knownIds(input.known_token_ids),boundaries:knownIds(input.known_boundary_ids)};

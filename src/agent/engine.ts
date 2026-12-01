@@ -52,6 +52,7 @@ import { eventAdapterId, eventWork } from '../tasks/event-adapters.js';
 import { Dispatcher } from '../dispatch/worker.js';
 import { managerDecision } from '../dispatch/manager.js';
 import { releaseWorktrees } from '../projects/worktrees.js';
+import { maintenancePaused, safeShutdown, type WorkItem } from '../maintenance/safe-shutdown.js';
 // The modules that own active domain event work register it when loaded.
 import '../releases/observe.js';
 import '../releases/notes.js';
@@ -120,6 +121,7 @@ export class TaskEngine {
   private readonly granted = new Map<string, number>();
   private timer: ReturnType<typeof setInterval> | undefined;
   private closing = false;
+  private unpause: (() => void)[] = [];
   private readonly merging = new Map<string, Promise<unknown>>();
   // When tick() last moved running clocks into task_metrics.runtime_ms.
   private metricsCheckpointAt = 0;
@@ -146,13 +148,18 @@ export class TaskEngine {
     interruptRuns(this.store);
     this.store.run(`UPDATE tasks SET status='queued',claim_token=NULL WHERE ${engineKinds} AND status IN ('running','preparing','implementing','validating','publishing','result_ready')`);
     resumeFinishedReviews(this.store);
+    const paused = Number(this.store.get(`SELECT count(*) n FROM tasks WHERE ${engineKinds} AND status='queued' AND error_code=?`, maintenancePaused)?.n ?? 0);
+    if (paused) console.log(`[engine] ${paused} task(s) paused for maintenance continue now (#1463)`);
     onSubscriptionWake(() => this.tick());
+    // Safe shutdown (#1463): while paused nothing new starts here; the work still running is what the pause waits for.
+    this.unpause = [safeShutdown.provide('engine', () => this.pausingWork()), safeShutdown.onResume(() => queueMicrotask(() => this.tick()))];
     this.timer = setInterval(() => this.tick(), 1000);
     this.tick();
     this.dispatcher.start();
   }
   tick() {
-    if (this.closing) return;
+    // Safe shutdown (#1463): no task, merge continuation or progress sweep starts while the control plane is paused.
+    if (this.closing || safeShutdown.pausing) return;
     resumeParentTasks(this.store, id => this.active.has(id));
     resumeCoordinatedTasks(this.store, id => this.active.has(id));
     resumeExpiredEventSubscriptions(this.store, id => this.active.has(id));
@@ -257,8 +264,18 @@ export class TaskEngine {
     if (idle) this.clearing.add(repo);
     try { await workspace.release(idle); } finally { if (idle) this.clearing.delete(repo); }
   }
+  // The engine's work a safe shutdown still waits for: running tasks (with what they are doing), merges and the sweep.
+  private pausingWork(): WorkItem[] {
+    const tasks = [...this.active.keys()].map(id => {
+      const task = this.store.get('SELECT kind,object_number,phase,active_role FROM tasks WHERE id=?', id), command = currentOperation(id)?.request;
+      return { kind: 'task', id, label: `${task?.kind ?? 'task'}${task?.object_number != null ? ' #' + task.object_number : ''}`,
+        detail: [task?.phase, task?.active_role, command?.type === 'workspace_command' || command?.type === 'command' ? 'running ' + String(command.command ?? '').slice(0, 80) : null].filter(Boolean).join(', ') };
+    });
+    return [...tasks, ...[...this.merging.keys()].map(id => ({ kind: 'merge', id })), ...(this.progressSweep ? [{ kind: 'issue_progress', id: 'sweep' }] : [])];
+  }
   async close() {
     this.closing = true;
+    for (const off of this.unpause.splice(0)) off();
     onSubscriptionWake(null);
     if (this.timer) clearInterval(this.timer);
     await this.botPrWake.close();
@@ -684,6 +701,16 @@ export class TaskEngine {
           ? new TaskError('disk_full', 'waiting_environment', `任务在 ${task.phase} 阶段写入失败：数据盘空间不足（${redactor.text(String((error as Error)?.message || '')).replace(/\s+/g, ' ').slice(0, 200)}）。`)
           : new TaskError('task_runtime_failure', String((error as Error)?.message).includes('manager') ? 'waiting_environment' : 'failed', `任务在 ${task.phase} 阶段发生运行异常：${redactor.text(String((error as Error)?.message || '未知错误')).replace(/\s+/g, ' ').slice(0, 300)}`);
       const current = this.store.get('SELECT * FROM tasks WHERE id=?', id);
+      // Safe shutdown (#1463): the run stopped at a safe point, its session and workspace kept. The task waits queued with its
+      // phase, workspace, generation, attempt and retry counters unchanged; it is no fault and no failed attempt. The paused
+      // process claims nothing, so the next process (or this one, once the pause is lifted) continues it.
+      if (failure.code === maintenancePaused && current?.claim_token === token && !['cancelled', 'superseded'].includes(current.status)) {
+        update({ status: 'queued', error_code: maintenancePaused, next_run_at: 0 });
+        log({ type: 'paused', code: maintenancePaused, phase: task.phase, workspace_id: task.workspace_id ?? null });
+        traceEvent(this.store, id, 'maintenance_paused', { phase: task.phase, attempt: task.attempt, workspace_id: task.workspace_id ?? null }, attemptRun?.id, 'framework');
+        safeShutdown.noted({ kind: 'task', id, label: `${task.kind}${task.object_number != null ? ' #' + task.object_number : ''}`, detail: String(task.phase ?? '') });
+        return;
+      }
       const limited = failure.code === 'github_rate_limited';
       if ((failure.state === 'needs_replan' || failure.code === 'manager_execution_stopped' || ['stage_budget_exhausted', 'role_budget_exhausted'].includes(failure.code)) && !['development_not_approved', 'actions_development_not_approved'].includes(failure.code)) {
         const saved = JSON.parse(current?.input || '{}');

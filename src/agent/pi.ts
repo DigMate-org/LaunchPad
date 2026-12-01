@@ -13,6 +13,7 @@ import { registerModelGatewaySession } from '../harness/model-gateway.js';
 import type { ModelInterfaceType } from '../models/catalog.js';
 import { consumePendingTaskUpdates } from '../review/bot-pr-wake.js';
 import { RUNNER_TRANSFER_CHUNK_BYTES } from '../../runner/command-policy.mjs';
+import { isPaused, pausedError } from '../maintenance/safe-shutdown.js';
 
 /** The Pi SDK the project computer image installs (runner/package.json). scripts/check-runtime.mjs keeps the two equal. */
 export const piRuntime = { agent: 'pi', package: '@earendil-works/pi-coding-agent', version: '1.4.0' } as const;
@@ -117,7 +118,11 @@ export interface PiSession<T> {
   secrets?: { role: string; trusted: boolean; live?: () => boolean } | { assistant: AssistantSecretProvider };
   /** Replaces managerReadRetry; tests shorten it. */
   managerReadRetry?: { windowMs: number; delaysMs: readonly number[] };
+  /** Safe shutdown (#1463): a run that can pause stops at its next main model request (src/maintenance/safe-shutdown.ts). */
+  pause?: PiPause;
 }
+/** What a pausable Pi run reads from the safe shutdown: whether to pause, and the cut of a waiting request at the limit. */
+export interface PiPause { requested(): boolean; onLimit(cut: () => void): () => void }
 
 function toolNameOf(tool: any): string {
   if (!tool || typeof tool !== 'object') return '';
@@ -377,7 +382,11 @@ export function piAdapter<T>(session: PiSession<T>) {
         };
       },
       onSessionFault: err => failSession(err),
+      // Safe shutdown (#1463): the next main request is the run's boundary; the gateway holds it and the run ends paused.
+      ...(session.pause ? { pause: { requested: () => session.pause!.requested(), parked: () => failSession(pausedError()) } } : {}),
     });
+    // At the limit a session that only waits for its model reply pauses too: the reply is stopped before Pi sees it.
+    const offLimit = session.pause?.onLimit(() => { if (modelGateway.freeze()) failSession(pausedError('Paused for maintenance while waiting for a model reply; the request is sent again after the update.')); });
 
     // The SSH grant lives as long as the run: commands of the Pi process (#1379, #1436) may use the targets authorized
     // for this role or assistant turn, until the run ends, is cancelled or a target/permission is revoked. The call
@@ -671,8 +680,16 @@ export function piAdapter<T>(session: PiSession<T>) {
         if (state.long_poll !== true) await waitNextPoll(500);
       }
     } finally {
+      offLimit?.();
       sshGrant?.close();
       secretGrant?.close();
+      // A paused session's Pi process is stopped while its request is still held, so it records neither an answer nor an
+      // error for it; closing the gateway session afterwards ends the held request (#1463).
+      if (isPaused(backgroundError)) {
+        if (inFlight.size) await Promise.allSettled([...inFlight.values()]);
+        const stopped = await workspace.deliver({ type: 'workspace_agent_stop' }).catch(() => null);
+        workspace.log({ type: 'maintenance_paused', stopped: stopped?.stopped === true });
+      }
       await modelGateway.close();
       if (inFlight.size) await Promise.allSettled([...inFlight.values()]);
     }

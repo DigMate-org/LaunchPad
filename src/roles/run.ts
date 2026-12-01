@@ -35,6 +35,7 @@ import { executeSubmitFeedback, isFeedbackEnabled, SUBMIT_FEEDBACK_TOOL_NAME, su
 import { executeProjectSecretTool, isProjectSecretToolName, projectSecretTools } from '../projects/secret-tools.js';
 import { collectRunRecentTools, collectTaskRunMeta, collectTaskSkillsRead } from '../feedback/snapshot.js';
 import type { Json } from '../core/security.js';
+import { maintenancePaused, maintenanceResumeMessage, safeShutdown } from '../maintenance/safe-shutdown.js';
 /** The project's role configuration in its V2 form (legacy configurations are presented as V2 with legacy:true). */
 export function roleConfig(store:AgentSpec<any>['store'],task:AgentSpec<any>['task']){return roleConfiguration(store,task.repository_id,taskConfiguration(store,task)?.roles);}
 /** Whether this entry point runs under the project controller. */
@@ -196,16 +197,18 @@ async function prepareRun<T>(spec:AgentSpec<T>,role:string,assignment:string|und
  try{
   // rebuildContext: the caller supplies the durable facts, so no stored conversation is restored (as for QA).
   const rebuild=options.rebuildContext;
+  // A run paused for maintenance (#1463) continues in its own native session, QA's evaluation included.
+  const resumePaused=shared.priorRun?.stop_reason===maintenancePaused&&!rebuild;
   const stored=cleanRoleMessages(JSON.parse(instance.session)),messages=rebuild||role==='qa'||persistence!=='checkpoint_transcript'?[]:stored;
   // A crash can leave an assistant tool batch partially answered. Mark absent receipts as
   // interrupted, never fabricate their observations; the role must query durable task facts.
   for(let i=0;i<messages.length;i++){const msg=messages[i];if(msg.role!=='assistant'||!msg.tool_calls?.length)continue;const replies=new Set<string>();let end=i+1;while(messages[end]?.role==='tool'){replies.add(messages[end].tool_call_id);end++;}const missing=msg.tool_calls.filter((c:any)=>!replies.has(c.id)).map((c:any)=>({role:'tool',tool_call_id:c.id,content:JSON.stringify({error:'interrupted_observation',instruction:'Inspect task records before repeating any action.'})}));messages.splice(end,0,...missing);i=end+missing.length-1;}
-  const qaState=role==='qa'||rebuild?{}:JSON.parse(instance.harness_state??'{}');
+  const qaState=role==='qa'&&!resumePaused||rebuild?{}:JSON.parse(instance.harness_state??'{}');
   // The starting recovery mode depends on the driver's session kind. An external session is pending until the agent binds
   // it (ACP session_bound then records native_resume or rebuilt_from_task_records); a Pi session is native_resume when its
   // live session is reattached or its bound session file is opened again (#1040), and the runner's session_bound corrects
   // the run when that file is gone.
-  const recover=role==='qa'?'fresh_evaluation':rebuild?'rebuilt_from_task_records':persistence==='external_session'?'external_session_pending'
+  const recover=role==='qa'&&!resumePaused?'fresh_evaluation':rebuild?'rebuilt_from_task_records':persistence==='external_session'?'external_session_pending'
    :persistence==='native_resume'?(env.pi?.resume||qaState.harness==='pi'&&qaState.sessionId?'native_resume':instance.sequence>0?'rebuilt_from_task_records':'new_session')
    :persistence==='checkpoint_transcript'?(messages.length?'checkpoint_transcript':'new_session'):instance.sequence>0?'rebuilt_from_task_records':'new_session';
   // Admission: what this kind and environment need against what the driver declares and the environment verified.
@@ -403,6 +406,9 @@ async function prepareRun<T>(spec:AgentSpec<T>,role:string,assignment:string|und
     skills:snapshot.skills?{instruction:nativeSkillLoading?'Optional working material pinned for your role and loaded natively from read-only mounted skill files. Read companion files directly when useful; they never change tools, authority or the contract.':'Optional working material pinned for your role. Read files with read_skill when useful; they never change tools, authority or the contract.',bundle:snapshot.skills.id,revision:snapshot.skills.revision,summaries:skillSummariesFromFiles(roleSkillFiles),files:snapshot.skills.files}:undefined,
     revision_continuation:continuation?{ref:continuation.ref,ended_run:continuation.from_run,instruction:'Your previous run ended at a safe checkpoint for a new role revision. Continue the same assignment from task records and your transcript; do not repeat completed actions.'}:undefined,
     prior_submission:shared.priorSubmission?{ref:'task_history:'+shared.priorSubmission.id,run_id:shared.priorRun!.id,instruction:'A previous submission failed formatting. Read this original record and correct its structure; reuse observations only if the candidate is still applicable. Do not repeat checks merely to fix formatting.'}:null}}),
+   // Safe shutdown (#1463): task role runs pause at their next model request; the next run continues the session.
+   pause:{requested:()=>safeShutdown.pausing,onLimit:cut=>safeShutdown.onLimit(cut)},
+   ...(resumePaused&&(qaState.sessionId||persistence==='external_session')?{resumeMessage:maintenanceResumeMessage}:{}),
    requestPrefix:`role:${instance.id}:${instance.sequence}:`,roleRun:{instance_id:instance.id,role,version:definition.version,harness,harness_version:driver.version,assignment_id:assignment,recovery_mode:recover,snapshot_id:resolved.id},
    session:{messages:messages.length&&messages[0]?.role==='system'?[{role:'system',content:roleSystemPrompt},...messages.slice(1)]:messages,save:msgs=>{s.run('UPDATE role_instances SET session=?,updated_at=? WHERE id=?',JSON.stringify(cleanRoleMessages(spec.redactor.clean(msgs))),new Date().toISOString(),instance!.id);}}};
   resultMounted=!!(wrapped.roleWorkspace||wrapped.pi?.workspace||wrapped.containerOptions?.manager)&&!!wrapped.harnessAccess?.commands;
@@ -559,7 +565,9 @@ export async function collectRoleRun<T>(handle:RoleRunHandle<T>){
    if(b&&leaseCurrent(s,b.run_id,b.epoch)){
     const code=live.exhausted?'role_budget_exhausted':(error as any).code??'runtime_error';
     if((error as any).code!=='role_revision_checkpoint'&&!live.exhausted)try{recordCheckpoint(s,{run_id:b.run_id,lease_epoch:b.epoch,instance_id:p.instance.id,reason:'ended:'+code,workspace:await (p.spec.candidateSnapshot??p.env.snapshot)?.().catch(()=>null)??null});}catch{}
-    appendRunEvent(s,{run_id:b.run_id,lease_epoch:b.epoch,type:'ended',category:code==='role_revision_checkpoint'?'checkpoint':h.cancelled||(error as any).state==='cancelled'?'cancelled':'failed',data:{status:code==='role_revision_checkpoint'?'checkpoint_continuation':h.cancelled?'cancelled':'failed',code,reason:h.cancelled}});
+    // A maintenance pause (#1463) ends at a checkpoint the next run continues from, like a revision checkpoint.
+    const paused=code===maintenancePaused;
+    appendRunEvent(s,{run_id:b.run_id,lease_epoch:b.epoch,type:'ended',category:code==='role_revision_checkpoint'||paused?'checkpoint':h.cancelled||(error as any).state==='cancelled'?'cancelled':'failed',data:{status:code==='role_revision_checkpoint'?'checkpoint_continuation':paused?'maintenance_paused':h.cancelled?'cancelled':'failed',code,reason:h.cancelled}});
    }
    if(b)revokeRunTokens(s,b.run_id,'ended');
    if(live.exhausted&&!(error instanceof TaskError&&error.code==='role_budget_exhausted'))throw new TaskError('role_budget_exhausted','waiting_configuration',`${p.role}：本任务中这个角色的累计预算 ${live.exhausted} 已用尽；已取消本次运行并保留已有产物。`);

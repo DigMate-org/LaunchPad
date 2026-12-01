@@ -72,6 +72,7 @@ import { feedbackApi } from './feedback/api.js';
 import { skillLibraryApi } from './roles/skill-library-api.js';
 import { createDefaultSyncRuntime, syncTokensApi, type CreateDefaultSyncRuntimeOptions, type SyncRuntime } from './sync/index.js';
 import { clusterApi, ClusterManager } from './cluster/index.js';
+import { defaultWaitMs, readPauseStatus, safeShutdown } from './maintenance/safe-shutdown.js';
 
 interface Options { store: Store; staticDirectory: string; secureCookies?: boolean;
   // BOT_PUBLIC_ORIGIN: the deployment's own origin, always a valid Origin for writes; the wizard's verified address takes over URLs.
@@ -554,6 +555,21 @@ export function createControlPlane(options: Options, security: { trustedProxies?
       // Binding proves the platform session; repository grants and GitHub availability are unrelated to association.
       await channels.bindings.authenticate(text(input.challenge), sessionToken(req));
       respond(res, 201, { state: 'pending_confirmation' }); return;
+    }
+    // Safe shutdown before a version update (#1463): the same pause the deploy's CLI requests (src/safe-shutdown.ts).
+    if (path === '/api/maintenance/safe-shutdown' && ['GET', 'POST', 'DELETE'].includes(method)) {
+      superAdmin(user);
+      if (method === 'POST') {
+        fields(input, ['wait_seconds']);
+        const seconds = Number(input.wait_seconds ?? defaultWaitMs / 1000);
+        if (!Number.isSafeInteger(seconds) || seconds < 1 || seconds > 6 * 3600) fail(400, 'invalid_wait_seconds');
+        safeShutdown.begin({ waitMs: Number(seconds) * 1000, by: 'user:' + user.id });
+        store.audit(user.id, 'maintenance.safe_shutdown', 'pause');
+      } else if (method === 'DELETE') {
+        safeShutdown.cancel('user:' + user.id);
+        store.audit(user.id, 'maintenance.safe_shutdown', 'cancel');
+      }
+      respond(res, method === 'POST' ? 202 : 200, { pausing: safeShutdown.pausing, status: safeShutdown.current ?? readPauseStatus(store) }); return;
     }
     if (path === '/api/maintenance/orphans' && method === 'GET') {
       superAdmin(user);

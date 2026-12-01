@@ -13,6 +13,7 @@ import { stop } from '../../dist/agent/common.js';
 import { traceEvent } from '../../dist/tasks/trace.js';
 import { consumePendingTaskUpdates } from '../../dist/review/bot-pr-wake.js';
 import { createTaskToolDispatcher } from '../../dist/roles/task-tools.js';
+import { pausedError } from '../../dist/maintenance/safe-shutdown.js';
 
 export const scriptedHarness = 'scripted';
 registerRoleHarness({ id: scriptedHarness, version: 'test', listed: false, session: 'checkpoint_transcript', events: 'tool_observations',
@@ -93,6 +94,8 @@ async function run(spec, services) {
     if (spec.finish && turn === maxTurns - reserve) messages.push({ role: 'user', content: `Execution has ${reserve} turns left. ${spec.finish.finalizationMessage ?? 'Save the bounded artifact and submit the honest current result. Reuse existing evidence; do not invent verification.'}` });
     if (last) messages.push({ role: 'user', content: `This is the last turn. Call ${finishes.join(' or ')} to submit now.` });
     const toolChoice = last && finishes.length === 1 ? { type: 'function', function: { name: spec.finish.name } } : tools.length ? 'auto' : 'none';
+    // Safe shutdown (#1463): the next model request is the boundary, as the gateway holds Pi's; the transcript is saved.
+    if (spec.pause?.requested()) { await save(); throw pausedError(); }
     const { value, request_log_id } = await services.request({ messages, tools, tool_choice: toolChoice }, `turn:${turn}`);
     const message = value?.choices?.[0]?.message;
     if (!message) stop('agent_output_invalid');

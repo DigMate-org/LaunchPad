@@ -514,3 +514,59 @@ test('review-contract task refuses delivery:"report" nomination and defaults rev
   assert.equal(f.postedComments.length, 1, 'nominated reviewer result must publish a GitHub review comment');
   assert.match(f.postedComments[0].body, /calc\.mjs subtracts b from a/);
 });
+
+// Safe shutdown (#1463): a run stops at its next model request while the control plane is paused. The task waits queued
+// with its phase, workspace and attempt; the paused process claims nothing; a new process continues the same assignment,
+// so no tool runs twice and the review is published once.
+test('a review paused at the reviewer\'s model boundary continues after a restart without repeating a tool or a comment', { timeout: 60000 }, async t => {
+  const { safeShutdown } = await import('../../../../dist/maintenance/safe-shutdown.js');
+  const { interruptRuns } = await import('../../../../dist/tasks/trace.js');
+  t.after(() => safeShutdown.reset());
+  let paused = false;
+  const f = await reviewEndpointE2EFixture(t, body => {
+    const tools = (body.tools || []).map(x => x.function.name);
+    const toolOutputs = body.messages.filter(m => m.role === 'tool').map(m => { try { return JSON.parse(m.content); } catch { return {}; } });
+    if (tools.includes('submit_acceptance')) return call('submit_acceptance', { pass: true, issues: [] });
+    if (tools.includes('submit_role_result')) {
+      if (!toolOutputs.length) {
+        // The reviewer's first step reads its handoff; the update is requested while that tool call runs.
+        if (!paused) { paused = true; safeShutdown.begin({ waitMs: 60_000, by: 'test' }); }
+        const ref = /task_history:\d+/.exec(JSON.stringify(body.messages))?.[0];
+        return call('read_task_record', { ref });
+      }
+      return call('submit_role_result', { summary: 'calc.mjs subtracts b from a on line 1.', findings: [{ description: 'add(a, b) returns a - b', evidence: ['calc.mjs:1'], severity: 'high' }], inspected_scope: ['calc.mjs'], unknowns: [] });
+    }
+    const delegatedRef = toolOutputs.find(o => typeof o?.result_ref === 'string')?.result_ref;
+    if (!delegatedRef) return call('delegate_role', { role: 'reviewer', purpose: 'Inspect PR #42 diff for bugs', refs: [] });
+    return call('nominate_delivery', { result_ref: delegatedRef });
+  });
+  const store = f.h.store, logs = () => JSON.stringify(store.all('SELECT content FROM task_logs WHERE task_id=?', f.taskId));
+  const reads = () => store.get("SELECT count(*) n FROM task_history WHERE task_id=? AND type='role_record_read'", f.taskId).n;
+
+  let task = await f.run();
+  assert.deepEqual([task.status, task.error_code, task.attempt], ['queued', 'maintenance_paused', 1], logs());
+  const workspace = task.workspace_id, phase = task.phase;
+  assert.ok(workspace, 'the workspace is kept');
+  assert.equal(reads(), 1, 'the tool that had started finished and its result was recorded');
+  const assignment = store.get("SELECT a.status FROM role_assignments a JOIN role_instances i ON i.id=a.instance_id WHERE a.task_id=? AND i.role='reviewer'", f.taskId);
+  assert.equal(assignment.status, 'paused', 'a paused worker keeps its assignment');
+  const reviewerRun = store.get("SELECT status,stop_reason FROM task_runs WHERE task_id=? AND role='reviewer' ORDER BY rowid LIMIT 1", f.taskId);
+  assert.deepEqual([reviewerRun.status, reviewerRun.stop_reason], ['stopped', 'maintenance_paused']);
+  const contents = store.all('SELECT content FROM task_logs WHERE task_id=?', f.taskId).map(r => JSON.parse(r.content));
+  assert.ok(contents.some(c => c.type === 'paused' && c.code === 'maintenance_paused'));
+  assert.ok(!contents.some(c => c.type === 'fault'), 'a pause is no fault');
+  assert.equal(f.postedComments.length, 0);
+  // While paused, nothing is claimed: the paused task is queued and due, yet the engine leaves it.
+  f.engine.tick();
+  assert.equal(f.engine.active.size, 0);
+
+  // The next process: the pause is gone and the restart ends whatever was left running.
+  safeShutdown.reset(); interruptRuns(store);
+  task = await f.run();
+  assert.equal(task.status, 'succeeded', `${task.status} ${task.error_code} ${logs()}`);
+  assert.deepEqual([task.attempt, task.workspace_id], [1, workspace], `continued in phase ${phase} with the same attempt and workspace`);
+  assert.equal(reads(), 1, 'the reviewer continued from its transcript instead of running its tool again');
+  const assignments = store.all("SELECT a.status FROM role_assignments a JOIN role_instances i ON i.id=a.instance_id WHERE a.task_id=? AND i.role='reviewer'", f.taskId);
+  assert.deepEqual(assignments.map(a => a.status), ['completed'], 'the same assignment continued');
+  assert.equal(f.postedComments.length, 1, 'the review is published once');
+});

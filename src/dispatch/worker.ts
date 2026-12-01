@@ -20,6 +20,7 @@ import {
 } from './store.js';
 import { ruleDecision } from './rules.js';
 import { managerDecision } from './manager.js';
+import { safeShutdown } from '../maintenance/safe-shutdown.js';
 
 export type Decider = (store: Store, context: DispatchContext) => Promise<Decision>;
 const leaseMs = dispatchLeaseMs, reportEvery = 3;
@@ -33,6 +34,7 @@ export class Dispatcher {
   private readonly running = new Map<string, Promise<void>>();
   private timer: ReturnType<typeof setInterval> | undefined;
   private closing = false;
+  private unpause: (() => void)[] = [];
   constructor(readonly store: Store, readonly decide: Decider = managerDecision, readonly onApplied: () => void = () => {}, readonly concurrency = 4) {}
   start() {
     // A claim counts an attempt before the decision starts (see `tick`), so an event a restart found mid-decision spent one
@@ -41,11 +43,15 @@ export class Dispatcher {
     // the claim, and refunding it here would subtract a round that really ran.
     this.store.run("UPDATE dispatch_events SET state='pending',lease=NULL,lease_until=NULL,attempts=max(0,attempts-1) WHERE state='dispatching'");
     onDispatchEvent(() => this.tick());
+    // Safe shutdown (#1463): events stay pending while paused; a decision already running finishes (it changes nothing
+    // until it is applied in one transaction) and is what the pause waits for.
+    this.unpause = [safeShutdown.provide('dispatch', () => [...this.running.keys()].map(id => ({ kind: 'dispatch_event', id }))), safeShutdown.onResume(() => queueMicrotask(() => this.tick()))];
     this.timer = setInterval(() => this.tick(), 2000);
     this.tick();
   }
   async close() {
     this.closing = true;
+    for (const off of this.unpause.splice(0)) off();
     if (this.timer) clearInterval(this.timer);
     onDispatchEvent(null);
     await Promise.allSettled([...this.running.values()]);
@@ -55,7 +61,7 @@ export class Dispatcher {
   private pruned = 0;
 
   tick() {
-    if (this.closing) return;
+    if (this.closing || safeShutdown.pausing) return;
     if (Date.now() - this.pruned > 3600000) {
       this.pruned = Date.now();
       pruneFiltered(this.store);

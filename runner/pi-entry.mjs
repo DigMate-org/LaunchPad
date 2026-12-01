@@ -353,6 +353,29 @@ try{
   }
   // Compaction is Pi's: it compacts the reopened session when a request needs it, never an empty one up front.
   let prompt=config.prompt;
+  // Safe shutdown (#1463): a session paused for maintenance stopped at a held model request, so every tool result is in
+  // its file except those of control-plane calls it was waiting for (a delegation whose role paused with it). They are
+  // sent again: the control plane resumes the same assignment and answers with its real result, which joins the session
+  // as that call's result. Then a short message continues the session instead of the full prompt. A session that could
+  // not be reopened starts from the full prompt, as any rebuilt run.
+  if(config.resume?.message&&recovery==='native_resume'){
+    const messages=session.agent.state.messages;let last=messages.length-1;
+    while(last>=0&&messages[last].role!=='assistant')last--;
+    const call=last>=0&&!['error','aborted'].includes(messages[last].stopReason)?messages[last]:null;
+    const answered=new Set(messages.slice(last+1).filter(m=>m.role==='toolResult').map(m=>m.toolCallId));
+    const pending=call?call.content.filter(block=>block.type==='toolCall'&&controlTools.has(block.name)&&!answered.has(block.id)):[];
+    for(const block of pending){
+      const reply=await controlTool(block.name,block.arguments??{});
+      const extracted=Array.isArray(reply.images)?extractToolContentBlocks(reply):extractToolContentBlocks(reply.result);
+      if(reply.finish===true)finished=extracted.observation;
+      await writeEvent({type:'tool',name:block.name,call_id:block.id,arguments:block.arguments,result:extracted.observation,resumed:true});
+      const result={role:'toolResult',toolCallId:block.id,toolName:block.name,content:[{type:'text',text:clean(JSON.stringify(extracted.observation))},...extracted.images.map(img=>({type:'image',data:img.data,mimeType:img.mimeType}))],details:{},isError:false,timestamp:Date.now()};
+      session.sessionManager.appendMessage(result);
+      session.agent.state.messages=[...session.agent.state.messages,result];
+    }
+    await writeEvent({type:'session_resumed',reason:'maintenance_paused',answered_calls:pending.map(block=>block.name)});
+    prompt=config.resume.message;
+  }
   if(config.review_session)prompt=(await boundary('start',{recovery})).prompt||prompt;
   // A JSON result written as the last answer, the older way to finish; undefined when there is none.
   const textResult=()=>{
@@ -386,7 +409,8 @@ try{
     }
   }
   for(;;){
-    const result=await untilFinished(prompt);
+    // A resumed control-plane call that submitted the result finished the session already (#1463).
+    const result=finished??await untilFinished(prompt);
     await events;
     if(!config.review_session){await save({state:'completed',result,...sdk});break;}
     // The conversation is in the session file; a later round opens it again.

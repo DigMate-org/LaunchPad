@@ -390,3 +390,74 @@ for (const matched of [false,true]) test(`Pi receives selected model capabilitie
   assert.equal(config.contextWindow,matched?1048576:128000);assert.equal(config.maxTokens,matched?393216:8192);assert.equal(config.reasoning,matched);
   assert.equal(f.bodies[0].max_completion_tokens??f.bodies[0].max_tokens,matched?393216:8192);
 });
+
+// Safe shutdown (#1463) with the real Pi SDK: the update is requested while Dev's tool call runs. The call finishes and
+// its result is recorded; Dev's next model request is held and never sent; Dev and the Manager waiting on its delegation
+// stop with their sessions saved. After the restart the Manager's session reopens, its delegation is answered with Dev's
+// real result (Dev's own session reopened and continued from its recorded result), and both continue with the short
+// continue message instead of their full prompts. No tool runs twice and no model request is lost.
+test('a real Pi Manager and Dev paused mid-delegation continue after a restart without repeating a tool', { skip, timeout: 180000 }, async t => {
+  const { safeShutdown, maintenanceResumeMessage } = await import('../../../../dist/maintenance/safe-shutdown.js');
+  t.after(() => safeShutdown.reset());
+  const root = mkdtempSync(join(tmpdir(), 'bot-pi-pause-')), store = new Store(':memory:', randomBytes(32)), manager = new LocalManager('101', root), bodies = [];
+  t.after(async () => { await manager.recover(); store.close(); rmSync(root, { recursive: true, force: true }); });
+  const lastUser = body => text(body.messages.filter(m => m.role === 'user').at(-1)?.content);
+  const model = createServer(async (req, res) => {
+    let raw = ''; for await (const chunk of req) raw += chunk; const body = JSON.parse(raw); bodies.push(body);
+    const tools = body.tools.map(t => t.function.name), done = results(body.messages), ref = done.find(r => r.result_ref)?.result_ref;
+    let message;
+    if (tools.includes('nominate_delivery')) message = ref ? call('nominate_delivery', { result_ref: ref }) : call('delegate_role', { role: 'dev', purpose: 'Implement the contract', refs: ['task:t'] });
+    else if (!done.length) {
+      // The update is requested while Dev's first step is on its way: the tool call it carries still runs.
+      if (!safeShutdown.pausing) safeShutdown.begin({ waitMs: 120000, by: 'test' });
+      message = call('read_task_record', { ref: /task_history:\d+/.exec(JSON.stringify(body.messages))[0] });
+    } else message = call('finish', { summary: 'implemented by dev' });
+    replyChatCompletion(res, message, { stream: Boolean(body.stream), usage: { prompt_tokens: 10, completion_tokens: 5 } });
+  });
+  model.listen(0, '127.0.0.1'); await once(model, 'listening'); t.after(() => new Promise(resolve => { model.close(resolve); model.closeAllConnections(); }));
+  store.run("INSERT INTO accounts VALUES('a','a','github_app','1','{}','now')"); store.run("INSERT INTO repositories VALUES('101','fixture/pi','o','a')");
+  store.run('INSERT INTO models(id,repository_id,api_url,model_name,api_key,updated_at) VALUES(?,?,?,?,?,?)', 'm', '101', `http://127.0.0.1:${model.address().port}/v1`, 'fixture', store.secrets.seal({ value: 'pi-pause-key' }, 'model:m'), 'now');
+  store.run("INSERT INTO policies(repository_id,model_id,enabled,development_enabled) VALUES('101','m',1,1)");
+  const environment = await manager.call('PUT', '/v1/projects/101');
+  store.run('INSERT INTO tasks(id,repository_id,kind,status,summary,input,attempt,generation,workspace_id) VALUES(?,?,?,?,?,?,?,?,?)', 't', '101', 'task.request', 'running', 'pi pause fixture', '{}', 1, environment.generation, randomBytes(24).toString('hex'));
+  new TaskRecords(store).contract('t', { goal: 'implement fixture', scope: ['fixture'], criteria: ['Actual result'], endpoint: 'artifact' });
+  roleApi(store, { id: 'admin', role: 'project_admin', repositories: ['101'] }, 'PUT', new URL('http://local/api/repositories/101/roles'), { expected_revision: 0, enabled: true, roles: [{ role_id: 'manager' }] });
+  const reads = () => store.get("SELECT count(*) n FROM task_history WHERE type='role_record_read'").n;
+  const finish = { type: 'function', function: { name: 'finish', description: 'Submit the result', parameters: { type: 'object', properties: { summary: { type: 'string' } }, required: ['summary'], additionalProperties: false } } };
+  const team = () => {
+    const task = store.get("SELECT * FROM tasks WHERE id='t'"), redactor = new Redactor(), guard = async () => {};
+    const workspace = new Workspace(store, manager, task, redactor, guard, () => {});
+    return runTeam({ store, task, redactor, guard, system: 'Task execution', prompt: '{}', tools: [finish], finish: { name: 'finish', validate: v => v }, maxTurns: 8 },
+      { prepare: async () => {}, controller: controllerWorkspace(workspace), worker: controllerWorkspace(workspace) });
+  };
+
+  await assert.rejects(team(), error => error.code === 'maintenance_paused');
+  const devBodies = () => bodies.filter(b => !b.tools.some(t => t.function.name === 'nominate_delivery'));
+  assert.equal(reads(), 1, 'the tool call the delivered response carried ran');
+  assert.equal(devBodies().length, 1, 'Dev\'s next request was held, never sent');
+  const runs = store.all('SELECT role,status,stop_reason FROM task_runs WHERE role IS NOT NULL ORDER BY rowid');
+  assert.deepEqual(runs.map(r => [r.role, r.status, r.stop_reason]), [['manager', 'stopped', 'maintenance_paused'], ['dev', 'stopped', 'maintenance_paused']]);
+  assert.equal(store.get("SELECT status FROM role_assignments").status, 'paused');
+  for (const role of ['manager', 'dev']) {
+    const instance = store.get('SELECT harness_state,runtime FROM role_instances WHERE role=?', role), state = JSON.parse(instance.harness_state);
+    assert.ok(state.sessionId && existsSync(state.transcript), `${role} keeps its session binding and file`);
+    const agent = JSON.parse(readFileSync(join(root, 'tasks', JSON.parse(instance.runtime).workspace_id, 'agent', 'state.json'), 'utf8'));
+    assert.equal(agent.state, 'stopped', `${role}'s Pi process was stopped at its safe point`);
+  }
+
+  safeShutdown.reset();
+  const result = await team();
+  assert.equal(result.summary, 'implemented by dev');
+  assert.equal(reads(), 1, 'no tool ran twice');
+  const resumedDev = devBodies().at(-1);
+  assert.equal(devBodies().length, 2);
+  assert.equal(lastUser(resumedDev), maintenanceResumeMessage, 'Dev continues with the continue message');
+  assert.deepEqual(results(resumedDev.messages).map(r => typeof r.content), ['string'], 'Dev\'s recorded tool result is in its reopened session');
+  const resumedManager = bodies.filter(b => b.tools.some(t => t.function.name === 'nominate_delivery')).at(-1);
+  assert.equal(lastUser(resumedManager), maintenanceResumeMessage);
+  assert.ok(results(resumedManager.messages).some(r => typeof r.result_ref === 'string'), 'the Manager gets its delegation\'s real result, not a synthetic one');
+  assert.ok(!JSON.stringify(resumedManager.messages).includes('No result provided'));
+  assert.deepEqual(store.all('SELECT status FROM role_assignments').map(r => r.status), ['completed'], 'the same assignment continued');
+  const recovered = store.all("SELECT role,recovery_mode FROM task_runs WHERE role IS NOT NULL AND status='succeeded' ORDER BY rowid");
+  assert.deepEqual(recovered.map(r => [r.role, r.recovery_mode]), [['manager', 'native_resume'], ['dev', 'native_resume']]);
+});
