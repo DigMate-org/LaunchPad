@@ -1270,3 +1270,52 @@ button.danger{background:#a02b31;border-color:#a02b31;color:#fff}
 @media (max-width: 600px){
   .compute-node-actions button{flex:1 1 auto}
 }
+/* #1464: Per-project environments and secrets settings page (#/projects/:id/secrets). */
+.secrets-page{display:grid;gap:var(--space-4);min-width:0}
+.secrets-header-card{display:grid;gap:var(--space-3);min-width:0}
+.secrets-head-row{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:flex-start;gap:var(--space-3);min-width:0}
+.secrets-head-copy{flex:1 1 320px;min-width:0;display:grid;gap:var(--space-1)}
+.secrets-head-copy h2,.secrets-head-copy p{margin:0}
+.secrets-top-actions{display:flex;flex-wrap:wrap;gap:var(--space-2);align-items:center}
+.secrets-summary-bar{display:flex;flex-wrap:wrap;gap:var(--space-2);align-items:center}
+.secret-pending-banner{margin:0;padding:var(--space-3) var(--space-4);border-radius:var(--radius-2);background:var(--color-warning-bg);border:1px solid var(--color-warning-border);color:var(--color-text);font-size:var(--font-size-label);line-height:1.5}
+.secret-usage-code{margin:var(--space-2) 0 0;white-space:pre-wrap;overflow-wrap:anywhere;word-break:break-word;max-width:100%}
+.secret-env-list{display:grid;gap:var(--space-4);min-width:0}
+.secret-env-card{display:grid;gap:var(--space-3);min-width:0}
+.secret-env-head{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:var(--space-2);min-width:0}
+.secret-env-title{display:flex;flex-wrap:wrap;align-items:center;gap:var(--space-2);min-width:0}
+.secret-env-title h3{margin:0;font-size:var(--font-size-3);overflow-wrap:anywhere}
+.secret-env-desc{margin:0;overflow-wrap:anywhere}
+.secret-env-actions{display:flex;flex-wrap:wrap;gap:var(--space-2);align-items:center}
+.secret-editor-card,.secret-inline-editor{display:grid;gap:var(--space-3);min-width:0}
+.secret-inline-editor{padding:var(--space-4);border:1px solid var(--color-border);border-radius:var(--radius-2);background:var(--color-surface-alt)}
+.secret-inline-editor h4{margin:0;font-size:var(--font-size-2)}
+.secret-draft-rows{display:grid;gap:var(--space-3);min-width:0}
+.secret-draft-row{display:grid;grid-template-columns:minmax(0,1.1fr) minmax(0,.8fr) minmax(0,1.3fr) minmax(0,1fr) auto;gap:var(--space-2);align-items:end;padding:var(--space-3);border:1px solid var(--color-border);border-radius:var(--radius-2);background:var(--color-surface-alt);min-width:0}
+.secret-draft-row .field{margin:0;min-width:0}
+.secret-value-input-group{display:flex;align-items:stretch;gap:var(--space-2);min-width:0;width:100%}
+.secret-value-input-group input{flex:1 1 auto;min-width:0}
+.secret-reveal-toggle{flex:0 0 auto;white-space:nowrap}
+.secret-transition-notice{margin:0;padding:var(--space-2) var(--space-3);border-radius:var(--radius-2);background:var(--color-info-bg);border:1px solid var(--color-info-border);color:var(--color-text);font-size:var(--font-size-1);line-height:1.5}
+.secret-form-actions{display:flex;flex-wrap:wrap;gap:var(--space-2);align-items:center}
+.secret-table-wrap{min-width:0;overflow-x:auto}
+.secret-var-table{width:100%;table-layout:fixed}
+.secret-var-table th:nth-child(1){width:26%}.secret-var-table th:nth-child(2){width:12%}.secret-var-table th:nth-child(3){width:30%}.secret-var-table th:nth-child(4){width:32%}
+.secret-var-name-cell{display:grid;gap:2px;min-width:0}
+.secret-var-code,.secret-plain-value{overflow-wrap:anywhere;word-break:break-word;font-size:var(--font-size-1)}
+.secret-var-desc{margin:0;font-size:var(--font-size-1);overflow-wrap:anywhere}
+.secret-var-value-cell{display:flex;flex-wrap:wrap;align-items:center;gap:var(--space-2);min-width:0}
+.secret-masked-dots{letter-spacing:2px;color:var(--color-text-muted);font-weight:600}
+.secret-var-pending{background:var(--color-surface-alt);box-shadow:inset 3px 0 0 var(--color-warning)}
+.secret-var-actions{display:flex;flex-wrap:wrap;gap:var(--space-2);align-items:center}
+@media (max-width: 900px){
+  .secret-draft-row{grid-template-columns:minmax(0,1fr)}
+  .secret-var-table thead{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
+  .secret-var-table,.secret-var-table tbody{display:block;table-layout:auto}
+  .secret-var-table tr{display:grid;grid-template-columns:minmax(0,1fr);gap:var(--space-2);padding:var(--space-3);border-bottom:1px solid var(--color-border)}
+  .secret-var-table tr:last-child{border-bottom:0}
+  .secret-var-table td{display:block;padding:0;border:0;min-width:0}
+  .secret-var-table td[data-label="变量名"]::before,.secret-var-table td[data-label="类型"]::before,.secret-var-table td[data-label="值 / 状态"]::before{content:attr(data-label);display:block;color:var(--color-text-muted);font-size:var(--font-size-1);margin-bottom:2px}
+  .secret-var-table td[data-label="操作"]{margin-top:var(--space-1)}
+  .secret-var-table button,.secret-env-actions button,.secrets-top-actions button,.secret-form-actions button,.secret-draft-row button{min-height:var(--control-min)}
+}

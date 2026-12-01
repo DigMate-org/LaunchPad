@@ -49,6 +49,7 @@ import { migrateNativeToPi, pinAssistantsToPi, retireContainerAcpRoles, retireNa
 import { workspaceStorage } from '../projects/workspace-cleanup.js';
 import { worktreeStorage } from '../projects/worktrees.js';
 import { projectToolsStorage } from '../projects/tools.js';
+import { projectSecretsStorage } from '../projects/secrets.js';
 import { feedbackStorage } from '../feedback/storage.js';
 import { syncStorage } from '../sync/storage.js';
 import { clusterStorage } from '../cluster/storage.js';
@@ -374,6 +375,8 @@ export class Store {
     worktreeStorage(this);
     // Per-project isolated read-only tool volume revisions (#1322).
     projectToolsStorage(this);
+    // Per-project environment variable groups and sealed secrets (#1464).
+    projectSecretsStorage(this);
     // Platform-wide append-only role feedback box lightweight index (bodies live in store.feedbackDir).
     feedbackStorage(this);
     // Unified FileSyncEngine conflict audit & scope revision tracking (#1377).

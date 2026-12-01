@@ -4,6 +4,7 @@ import { ManagerError } from './docker.mjs';
 import { CONSERVATIVE_FALLBACK_CPUS, CONSERVATIVE_FALLBACK_MEMORY_MB, clampMemoryToHost, hostMemoryCap, resourceBounds, validResource } from './computer-resources.mjs';
 import { logFailure, validateCall as validateProjectCall } from './projects.mjs';
 import { SSH_AGENT_TYPES, SSH_COMMAND_TYPES, validSshGrant } from '../runner/ssh-config.mjs';
+import { SECRET_AGENT_TYPES, SECRET_COMMAND_TYPES, validSecretGrant } from '../runner/secret-config.mjs';
 
 /**
  * Assistant computers (#457): one short-lived container per conversation owner (a group, or a person's private chats and
@@ -574,6 +575,13 @@ export class AssistantComputers {
       try { ssh = validSshGrant(grant); } catch { throw new ManagerError('invalid_ssh_grant', 400); }
       input = rest;
     }
+    let secrets = null;
+    if (input && typeof input === 'object' && Object.hasOwn(input, 'secrets')) {
+      const { secrets: grant, ...rest } = input;
+      if (![...SECRET_COMMAND_TYPES, ...SECRET_AGENT_TYPES].includes(rest.request?.type)) throw new ManagerError('invalid_secret_grant', 400);
+      try { secrets = validSecretGrant(grant); } catch { throw new ManagerError('invalid_secret_grant', 400); }
+      input = rest;
+    }
     if (!input || Object.keys(input).some(k => !['turn', 'operation_id', 'request'].includes(k)) || !turnPattern.test(input.turn || '') || !idPattern.test(input.operation_id || '')) throw new ManagerError('invalid_operation', 400);
     const lease = this.held(owner, input.turn);
     validateCall(input.request, lease.harness);
@@ -587,7 +595,7 @@ export class AssistantComputers {
     try {
       const containerName = this.name(owner);
       if (ssh) await this.runnerSocket?.writeSshConfig?.(containerName, ssh.targets);
-      return await this.docker.runner(containerName, { ...input.request, operation_id: input.operation_id, ...(ssh ? { ssh } : {}) }, timeoutMs);
+      return await this.docker.runner(containerName, { ...input.request, operation_id: input.operation_id, ...(ssh ? { ssh } : {}), ...(secrets ? { secrets } : {}) }, timeoutMs);
     } catch (error) {
       if (lease.removed) throw new ManagerError('assistant_computer_released', 410);
       throw error;

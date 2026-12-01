@@ -11,6 +11,7 @@ import { removeProjectSkillStore, resolveSkillStoreRoot } from '../roles/skill-s
 import { deleteConsolidationScope, releaseConsolidationModels } from '../memory/consolidation-storage.js';
 import { deleteProjectSyncData, sweepUnreferencedSyncBlobs } from '../sync/storage.js';
 import { sshAccess } from './ssh-access.js';
+import { secretAccess } from './secret-access.js';
 
 // The task engine's running work on a repository's computer; a deletion waits for it before removing task rows.
 export interface RunningTasks { working(repositoryId: string): Promise<unknown>[] }
@@ -51,6 +52,7 @@ export function deleteProjectRecords(store: Store, id: string, options: { files?
     ['DELETE FROM environment_operations WHERE repository_id=?', 1], ['DELETE FROM project_environments WHERE repository_id=?', 1],
     ['DELETE FROM repository_node_bindings WHERE repository_id=?', 1], ['DELETE FROM repository_node_volumes WHERE repository_id=?', 1],
     ['DELETE FROM project_tool_revisions WHERE repository_id=?', 1], ['DELETE FROM project_tool_state WHERE repository_id=?', 1],
+    ['DELETE FROM project_secret_variables WHERE repository_id=?', 1], ['DELETE FROM project_secret_environments WHERE repository_id=?', 1],
     // Role configuration revisions, versioned project skills, pinned skill bundles and run snapshots belong to the project.
     ['DELETE FROM role_snapshots WHERE repository_id=?', 1], ['DELETE FROM skill_bundle_revisions WHERE repository_id=?', 1], ['DELETE FROM role_config_revisions WHERE repository_id=?', 1],
     ['DELETE FROM skill_versions WHERE skill_id IN (SELECT id FROM skills WHERE repository_id=?)', 1], ['DELETE FROM skills WHERE repository_id=?', 1],
@@ -154,6 +156,7 @@ export class ProjectRemoval {
         return { deleted: true, repository_id: id, registered: false };
       });
       sshAccess.reconcile();
+      secretAccess.reconcile();
       return removed;
     }
     return this.removeRegistered(user, id);
@@ -188,6 +191,7 @@ export class ProjectRemoval {
         return { deleted: true, repository_id: id, registered: true };
       });
       sshAccess.reconcile();
+      secretAccess.reconcile();
       // The notes volume goes only once the rows are committed: a refusal before or inside the transaction leaves the
       // project, its notes and its evidence intact, and a manager that cannot delete the volume no longer turns a
       // committed deletion into an error. The failure is recorded, and the volume may be left behind.

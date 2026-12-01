@@ -87,6 +87,8 @@ export interface AgentSpec<T> {
   runAccess?: { readonly token: string; check: (presented: unknown, capability?: string) => void };
   /** Controlled SSH provider for assistant-computer sessions (management assistant and Feishu group assistant). */
   assistantSsh?: import('../projects/ssh-access.js').AssistantSshProvider;
+  /** Controlled project secrets provider for a project administrator's management assistant sessions (never Feishu group assistants). */
+  assistantSecrets?: import('../projects/secret-access.js').AssistantSecretProvider;
   /** Fresh external session working directory when physical context must not be resumed. */
   harnessSessionKey?:string;
   /** Original authorized input for backends that must rebuild during a later send(). */

@@ -8,6 +8,7 @@ const fields: Record<string, string[]> = {
   account: ['token', 'private_key', 'webhook_secret', 'oauth_client_secret'],
   model: ['value'], endpoint: ['value'],
   'ssh-target': ['password', 'private_key', 'jump_private_key'],
+  'project-secret': ['value'],
   'channel-credential': ['app_secret', 'verification_token', 'encrypt_key', 'app_ticket']
 };
 // One entry per project (and '' for deployment-wide callers): a project's SSH secrets make its row set differ, and
@@ -23,7 +24,9 @@ function loadConfiguredRedactor(store: Store, project: string | null = null) {
     UNION ALL SELECT 'endpoint',id,secret FROM endpoints
     UNION ALL SELECT 'ssh-target',id,sealed FROM ssh_targets WHERE owner_project=? OR id IN
         (SELECT target_id FROM ssh_target_projects WHERE repository_id=?)
-    UNION ALL SELECT 'channel-credential',id,sealed FROM channel_credentials`,project,project);
+    UNION ALL SELECT 'project-secret',id,value_sealed FROM project_secret_variables
+        WHERE is_secret=1 AND has_value=1 AND value_sealed IS NOT NULL AND (? IS NULL OR repository_id=?)
+    UNION ALL SELECT 'channel-credential',id,sealed FROM channel_credentials`,project,project,project,project);
   const revision = JSON.stringify(rows), entries = cache.get(store) ?? new Map(), key = project ?? '', current = entries.get(key);
   if (!cache.has(store)) cache.set(store, entries);
   if (current?.revision === revision) return current;

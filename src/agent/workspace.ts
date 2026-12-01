@@ -17,6 +17,7 @@ import { sanitizeAgentPollTrajectory } from '../../runner/image-budget.mjs';
 import { MAX_ARTIFACT_COMPRESSED_BYTES } from '../../runner/artifact-zip.mjs';
 import { RUNNER_TRANSFER_CHUNK_BYTES, requestTooLarge } from '../../runner/command-policy.mjs';
 import type { SshGrantPayload } from '../projects/ssh-access.js';
+import type { SecretGrantPayload } from '../projects/secret-access.js';
 
 // Operations each task is waiting on in this process, oldest first. The console shows the newest as the command the task
 // is running. task_tools cannot answer that: it has no task index (2.8M rows in production, so finding a task's pending
@@ -74,9 +75,9 @@ export class Workspace {
     readonly operations?:'service_role_operations'){}
   // The id call() records the operation under: one per key and attempt.
   private operationOf(key:string){return operationId(`${this.task.id}:${this.task.attempt}:${key}`);}
-  // ssh is the run's SSH grant (#1379) for a call that starts processes. It goes to the manager beside the request and is
-  // neither recorded nor part of the operation's hash: a repeated call replays the result, not the grant.
-  async call(key:string,request:any,{ssh}:{ssh?:SshGrantPayload}={}){
+  // ssh (#1379) and secrets (#1464) are the run's ephemeral grants for calls that start processes. They go to the manager
+  // beside the request and are neither recorded nor part of the operation's hash: a repeated call replays the result, not the grant.
+  async call(key:string,request:any,{ssh,secrets}:{ssh?:SshGrantPayload;secrets?:SecretGrantPayload}={}){
     await this.guard();
     // A task gets its worktree when it first needs one (#769): the one its controller or agent chose, or the system's.
     if(!aside(request)){const ready=await this.ensure();if(ready.error)return ready;}
@@ -121,7 +122,7 @@ export class Workspace {
     else{
       const operations=inFlight.get(this.task.id)??new Map<string,any>();inFlight.set(this.task.id,operations);
       operations.delete(id);operations.set(id,input.request);
-      try{response=await this.manager.call('POST',`/v1/projects/${this.task.repository_id}/execute`,ssh?{...input,ssh}:input,wait);}
+      try{response=await this.manager.call('POST',`/v1/projects/${this.task.repository_id}/execute`,(ssh||secrets)?{...input,...(ssh?{ssh}:{}),...(secrets?{secrets}:{})}:input,wait);}
       catch(error){
         const code=error instanceof HttpError?error.code:null,what=`${request.type}${request.path?' '+request.path:''}`;
         if(code==='runner_request_too_large'){
@@ -168,13 +169,13 @@ export class Workspace {
   }
   // Hands a credential or read-only poll/liveness call to the runner without writing task_tools or task_history;
   // a lost answer is safe to repeat.
-  async deliver(request:any,{ssh}:{ssh?:SshGrantPayload}={}){
+  async deliver(request:any,{ssh,secrets}:{ssh?:SshGrantPayload;secrets?:SecretGrantPayload}={}){
     await this.guard();
     useWorkspace(this.store,this.task,request.type);
     let response:any;
     try {
       response=await this.manager.call('POST',`/v1/projects/${this.task.repository_id}/execute`,{operation_id:randomId(),generation:this.task.generation,
-        request:{...request,workspace_id:this.task.workspace_id},...(ssh?{ssh}:{})},90000);
+        request:{...request,workspace_id:this.task.workspace_id},...(ssh?{ssh}:{}),...(secrets?{secrets}:{})},90000);
     } catch (error) {
       if (error instanceof HttpError && error.code === 'disk_full') stop('disk_full','waiting_environment',`manager 的数据盘空间不足，调用未完成：${request.type}`);
       response=null;

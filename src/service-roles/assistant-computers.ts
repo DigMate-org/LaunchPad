@@ -12,6 +12,7 @@ import { RUNNER_TRANSFER_CHUNK_BYTES, commandFailure, commandLengthNotice, comma
 import { readFileChunks } from './checkout.js';
 import type { ProjectToolMountSpec } from '../projects/tools.js';
 import type { SshGrantPayload } from '../projects/ssh-access.js';
+import type { SecretGrantPayload } from '../projects/secret-access.js';
 import { deleteAssistantSyncData } from '../sync/storage.js';
 
 /**
@@ -608,6 +609,8 @@ export interface TurnOptions {
   projectTools?: () => ProjectToolMountSpec[];
   /** Controlled SSH grant for direct run_command calls on this turn's assistant computer (#1436). */
   ssh?: () => SshGrantPayload | null;
+  /** Controlled project secrets grant for direct run_command calls on a project admin's management assistant computer (#1464). */
+  secrets?: () => SecretGrantPayload | null;
   /** Tells the conversation that the turn waits for a computer. */
   notify?: (text: string) => Promise<unknown> | unknown;
 }
@@ -695,9 +698,10 @@ export class AssistantComputer {
     if (transport) throw new Refusal(transport);
     const owner = await this.computer();
     const ssh = request.type === 'command' ? this.options.ssh?.() ?? null : null;
+    const secrets = request.type === 'command' ? this.options.secrets?.() ?? null : null;
     let result: Json;
     try {
-      result = await this.service.manager!.call('POST', `/v1/assistant-computers/${owner}/execute`, { turn: this.options.turn, operation_id: operation, request, ...(ssh ? { ssh } : {}) }, timeoutMs + 60_000);
+      result = await this.service.manager!.call('POST', `/v1/assistant-computers/${owner}/execute`, { turn: this.options.turn, operation_id: operation, request, ...(ssh ? { ssh } : {}), ...(secrets ? { secrets } : {}) }, timeoutMs + 60_000);
     } catch (error) {
       if (error instanceof HttpError && error.code === 'disk_full') {
         throw new Refusal({ error: 'assistant_computer_disk_full', detail: '宿主机数据盘剩余空间低于安全预留，已拒绝写入或执行以保护宿主机与控制面。' });
@@ -739,7 +743,7 @@ export class AssistantComputer {
       await this.options.check();
       if(method==='GET')return {state:'ready',generation:this.home!.generation,computer:{egress:this.egress}};
       if(method!=='POST'||!input?.request)fail(400,'invalid_runner_request');
-      const result=await this.service.manager!.call('POST',`/v1/assistant-computers/${owner}/execute`,{turn:this.options.turn,operation_id:input!.operation_id,request:input!.request,...(input!.ssh?{ssh:input!.ssh}:{})});
+      const result=await this.service.manager!.call('POST',`/v1/assistant-computers/${owner}/execute`,{turn:this.options.turn,operation_id:input!.operation_id,request:input!.request,...(input!.ssh?{ssh:input!.ssh}:{}),...(input!.secrets?{secrets:input!.secrets}:{})});
       await this.options.check();return result;
     }} as Manager;
     const space=new Workspace(this.service.store,transport,{...task,workspace_id:workspaceId,generation:this.home!.generation},redactor,async()=>{await this.options.check();},log,'service_role_operations');

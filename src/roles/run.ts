@@ -32,6 +32,7 @@ import { TaskCommands } from '../tasks/commands.js';
 import { resolvePrincipalActor } from '../identity/authorization.js';
 import { externalModelRecorder } from '../metrics/accounting.js';
 import { executeSubmitFeedback, isFeedbackEnabled, SUBMIT_FEEDBACK_TOOL_NAME, submitFeedbackTool } from '../feedback/tool.js';
+import { executeProjectSecretTool, isProjectSecretToolName, projectSecretTools } from '../projects/secret-tools.js';
 import { collectRunRecentTools, collectTaskRunMeta, collectTaskSkillsRead } from '../feedback/snapshot.js';
 import type { Json } from '../core/security.js';
 /** The project's role configuration in its V2 form (legacy configurations are presented as V2 with legacy:true). */
@@ -232,13 +233,15 @@ async function prepareRun<T>(spec:AgentSpec<T>,role:string,assignment:string|und
   const managedTools=snapshot.kind==='evaluator'?[]:taskManagementTools.filter(t=>(t.function.name==='read_managed_task'||snapshot.capability.permissions?.delegation==='allow')&&(t.function.name!=='grant_writes'||role===roleConfiguration(s,task.repository_id).controller.role));
   const feedbackTools=isFeedbackEnabled(s)?[submitFeedbackTool]:[];
   const checkout=taskCheckoutContext(s,task);
+  const canAddProjectSecrets=checkout.trustedCheckout&&snapshot.kind!=='evaluator';
+  const secretTools=task.repository_id?projectSecretTools(canAddProjectSecrets):[];
   const roleHarnessAccess=harnessAccess(resolved.definition.permissions,Boolean(env.containerOptions?.egress),s.get('SELECT full_name FROM repositories WHERE id=?',task.repository_id)?.full_name??null,{read:taskToolAllowed(s,task,role,'read_file'),write:taskToolAllowed(s,task,role,'write_file'),commands:taskToolAllowed(s,task,role,'run_command'),trustedCheckout:checkout.trustedCheckout,trustedAgentsMd:checkout.trustedAgentsMd,trustedClaudeMd:checkout.trustedClaudeMd});
   const roleSkillFiles=snapshot.skills?skillFiles(s,task.repository_id,snapshot.skills):[];
   const skillStoreRoot=roleSkillFiles.length?resolveSkillStoreRoot(s):null;
   const skillSet:MaterializedSkillSet|null=roleSkillFiles.length&&skillStoreRoot?materializeSkillSet({root:skillStoreRoot,scope:projectSkillScope(String(task.repository_id)),files:roleSkillFiles}):null;
   const hasMountedRuntime=harness==='pi'?Boolean(env.pi??spec.pi):Boolean(env.containerOptions?.manager||spec.containerOptions?.manager||env.roleWorkspace||spec.roleWorkspace);
   const nativeSkillLoading=Boolean(skillSet&&NATIVE_SKILL_HARNESSES.has(harness)&&hasMountedRuntime&&roleHarnessAccess.fileTools!=='none'&&projectSkillMountReady(s,String(task.repository_id)));
-  const rawTools=[...(spec.tools??[]).filter(t=>!taskManagementTools.some(m=>m.function.name===t.function.name)&&t.function.name!==SUBMIT_FEEDBACK_TOOL_NAME),...managedTools,...(snapshot.skills&&!nativeSkillLoading?[skillTool]:[]),...feedbackTools].filter(t=>governed(t.function.name)?spec.grants!(t.function.name)===true:(!allowedTools||allowedTools.includes(t.function.name))&&taskToolAllowed(s,task,role,t.function.name));
+  const rawTools=[...(spec.tools??[]).filter(t=>!taskManagementTools.some(m=>m.function.name===t.function.name)&&t.function.name!==SUBMIT_FEEDBACK_TOOL_NAME&&!isProjectSecretToolName(t.function.name)),...managedTools,...(snapshot.skills&&!nativeSkillLoading?[skillTool]:[]),...feedbackTools,...secretTools].filter(t=>governed(t.function.name)?spec.grants!(t.function.name)===true:(!allowedTools||allowedTools.includes(t.function.name))&&taskToolAllowed(s,task,role,t.function.name));
   const cmdConfigured=configuredCommandTimeout(s,task,role),cmdBudget=cmdConfigured!==null?resolveCommandTimeout(s,task,role,cmdConfigured):null;
   const tools=cmdBudget?rawTools.map(t=>t.function.name==='run_command'?retimeCommandTool(t,cmdBudget.defaultSeconds,cmdBudget.maxSeconds):t):rawTools;
   if(spec.finish&&!tools.some(tool=>tool.function.name===spec.finish!.name))stop('role_submission_forbidden','waiting_configuration',`${role}：当前权限禁止提交本次任务要求的结果，请在角色权限中调整。`);
@@ -312,6 +315,9 @@ async function prepareRun<T>(spec:AgentSpec<T>,role:string,assignment:string|und
       traceEvent(s,task.id,'skill_read',{role,instance_id:instance.id,bundle:{id:snapshot.skills.id,revision:snapshot.skills.revision,content_hash:snapshot.skills.content_hash,source:snapshot.skills.source},path:file.path,sha256:file.sha256},task.trace_run_id,'role:'+role);
       if(file.encoding==='base64')return {path:file.path,sha256:file.sha256,bytes:file.bytes,encoding:'base64',notice:'Binary controlled asset file; read it directly from the mounted skill directory if file tools are available.'};
       return {path:file.path,sha256:file.sha256,content:file.content};}
+     if(task.repository_id&&isProjectSecretToolName(name)){
+      return executeProjectSecretTool(s,String(task.repository_id),String(task.id),checkout.trustedCheckout,name,args,{allowAdd:canAddProjectSecrets});
+     }
      if(name===SUBMIT_FEEDBACK_TOOL_NAME){
       const runId=b?.run_id??executionRun??null;
       const checkout=taskCheckoutContext(s,task);

@@ -31,8 +31,8 @@ flowchart LR
 ## 2. 核心设计原则
 
 1. **控制面是唯一权威与凭据边界**：
-   - GitHub App 私钥、机器人 Token、模型长期 API Key、OAuth Secret 与飞书凭据全部使用 **AES-256-GCM（`SecretBox`）绑定记录 AAD** 密封在控制面，绝不进入项目电脑、助手电脑、浏览器响应或日志。
-   - 项目容器与助手容器内仅能通过短期受限机制访问外部能力：所有平台模型调用统一经控制面只读挂载的 Unix Domain Socket 透传网关（`/run/model-gateway/gateway.sock`）持短期运行令牌（`rrt_…`）访问，容器内仅运行内存态回环 TCP→UDS 字节转发桥，长期模型 API Key 永不进入容器，在 `egress=false` / `NetworkMode: none` 下同样可用；GitHub 写入经控制面 `github_write` 执行，容器内按需签发单仓只读短期安装令牌（结束即撤销）。
+   - GitHub App 私钥、机器人 Token、模型长期 API Key、OAuth Secret、飞书凭据与项目环境密钥（`project_secret_variables`，绑定 `project-secret:<var_id>` AAD）全部使用 **AES-256-GCM（`SecretBox`）绑定记录 AAD** 密封在控制面，绝不进入项目电脑、助手电脑、浏览器响应或日志。
+   - 项目容器与助手容器内仅能通过短期受限机制访问外部能力：所有平台模型调用、受控 SSH 与项目环境密钥请求统一经控制面只读挂载的 Unix Domain Socket 透传网关（`/run/model-gateway/gateway.sock`）分别持短期运行令牌（`rrt_…`、`rsg_…`、`rsec_…`）访问，容器内仅运行内存态回环转发桥与进程校验代理，长期模型 API Key 与项目密钥明文永不落盘进容器，在 `egress=false` / `NetworkMode: none` 下同样可用；GitHub 写入经控制面 `github_write` 执行，容器内按需签发单仓只读短期安装令牌（结束即撤销）。
 2. **授权收敛与失败关闭**：
    - 任何外部输入（Issue/PR 文本、仓库文件、`.agents/skills/`、模型输出、飞书卡片参数）均视为不可信数据，不能扩大工具集、权限或改变平台规则。
    - 权限计算在控制面每次落库或外部写入前按实时授权、项目能力上限（`capability_ceiling`）、任务写授权（`task_write_grants`）与 GitHub App 安装范围取交集。
@@ -62,7 +62,7 @@ flowchart LR
 - **节点身份、双向传输、反向 SSH 中转与统一同步（`src/cluster/hub.ts`、`manager/node-agent.mjs`、`manager/node-sync.mjs`、`manager/node-model-proxy.mjs`、`relay/`）**：
   - 节点通过一次性配对令牌（`bnode_...`，数据库仅存哈希）绑定 Ed25519 公钥并换发绑定至 `node_id` 的短期会话（`bnsess_...`，均纳入全局红线脱敏），配对时强制核验上报 `driver` 与节点注册 `driver` 一致（防提权）；所有远端算力调用采用异步 `operation_id` 立即 ack、断线重连后按 `op.resume` 幂等续传、超阈结果自动 `op.chunk` 分片传输（支持最长 35 分钟启停/构建与 `<=25s` HTTPS 长轮询回退）。
   - 节点目录同步严格复用统一 `FileSyncEngine` 与 `runner/sync-client.mjs`（共享本地 CAS 对象缓存池，向 `/cluster/nodes/sync-token` 申请严格按节点绑定与助手归属校验的短期 `bsync_...` 令牌），不引入第二套同步或冲突合并实现。
-  - `docker` 计算节点本地监听 `/run/model-gateway/gateway.sock`（只读挂入容器），将容器 `rrt_...` 模型请求与 `rsg_...` SSH 请求（`/v1/ssh/{check,sign}` 及 `Upgrade: bot-ssh-tunnel`）经已认证节点 WebSocket（`model.*` / `ssh.tunnel.*`）或流式 HTTP/Upgrade 回退（`/cluster/nodes/model-proxy`、`/cluster/nodes/ssh-tunnel`）转发至控制面 `ModelGatewayHub` 与 `SshAccess`，长期 API Key、SSH 私钥与真实 SSH 主机地址永不离开控制面。
+  - `docker` 计算节点本地监听 `/run/model-gateway/gateway.sock`（只读挂入容器），将容器 `rrt_...` 模型请求、`rsg_...` SSH 请求（`/v1/ssh/{check,sign}` 及 `Upgrade: bot-ssh-tunnel`）与 `rsec_...` 项目密钥请求（`/v1/secrets/{list,get,env,add}`）经已认证节点 WebSocket（`model.*` / `ssh.tunnel.*`）或流式 HTTP/Upgrade 回退（`/cluster/nodes/model-proxy`、`/cluster/nodes/ssh-tunnel`）转发至控制面 `ModelGatewayHub`、`SshAccess` 与 `SecretAccess`，长期 API Key、SSH 私钥、真实 SSH 主机地址与项目密钥明文永不离开控制面持久落盘。
   - **轻量反向 SSH 中转节点（`driver = 'relay'`、`relay/`）**：纯 Go 零外部依赖单二进制 `bot-ssh-relay`（随 `control-plane.Dockerfile` 多阶段交叉编译内置 5 个平台静态文件并由 `src/projects/relay-binaries.ts` 提供下载）复用同一 Ed25519 配对与认证 WS（`/cluster/nodes/ws`）协议，但仅承载 `tunnel.{open,opened,data,close,error}` 反向 TCP 隧道转发；控制面 `ClusterHub` 在接口层拒绝 `relay` 节点调用 `sync-token`、`poll`、`ack`、`model-proxy`、`ssh-tunnel` 及 WS `model.request`/`ssh.tunnel.open`（`403 relay_node_forbidden`），客户端侧亦显式拒绝 `rpc.request` 与 `op.*` 帧，并以默认仅允许本机回环 `:22` 的拨号白名单收缩暴露面。
   - `src/projects/relay-commands.ts` 维护平台清单并生成安装与生命周期命令，`src/projects/relay-binaries.ts` 负责读取清单、提供二进制与校验和下载，并兼容原有命令导入。
 - **助手电脑单写者与排水/改绑安全**：

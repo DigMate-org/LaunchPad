@@ -8,6 +8,7 @@
  * project/triggers.js
  * project/ssh-targets.js
  * project/machine.js
+ * project/secrets.js
  * project/task-models.js
  * project/model-catalog.js
  * project/model-actions.js

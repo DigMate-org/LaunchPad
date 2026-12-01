@@ -370,6 +370,8 @@ export class ChannelServiceBindings {
   }
   /** Shared by both tool interfaces and by the execution fence of persisted commands. */
   checkOperation(binding: Row, operation: string, write: boolean, taskId?: unknown, denied = 'operation_not_allowed'): void {
+    // Project environments & secrets are restricted to project administrators' management assistant, never Feishu group assistants (#1464).
+    if (operation === 'list_project_secrets' || operation === 'project_secrets.add') fail(403, denied);
     const permissions = this.permissions(binding);
     if (permissions.project_tasks === 'create') {
       if (['list_tasks', 'get_task', 'task.create'].includes(operation)) return;

@@ -3,6 +3,7 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, statSync, unlinkSync } 
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { Duplex } from 'node:stream';
 import { sshAccess } from '../projects/ssh-access.js';
+import { secretAccess } from '../projects/secret-access.js';
 import { once } from 'node:events';
 import { dirname } from 'node:path';
 import { Readable } from 'node:stream';
@@ -224,10 +225,14 @@ function extractPresentedToken(headers: IncomingMessage['headers']): string {
   if (Array.isArray(rawApiKey) || Array.isArray(rawAuth)) return '';
   const apiKey = typeof rawApiKey === 'string' && rawApiKey.trim() ? rawApiKey.trim() : '';
   let bearer = '';
-  if (typeof rawAuth === 'string' && rawAuth.trim()) {
-    const match = /^Bearer\s+(.+)$/i.exec(rawAuth.trim());
-    if (!match?.[1]?.trim()) return '';
-    bearer = match[1].trim();
+  if (typeof rawAuth === 'string') {
+    const trimmed = rawAuth.trim();
+    if (trimmed) {
+      if (trimmed.length <= 7 || trimmed.slice(0, 6).toLowerCase() !== 'bearer' || (trimmed[6] !== ' ' && trimmed[6] !== '\t')) return '';
+      const token = trimmed.slice(7).trim();
+      if (!token || token.includes('\n') || token.includes('\r')) return '';
+      bearer = token;
+    }
   }
   if (apiKey && bearer && apiKey !== bearer) return '';
   return apiKey || bearer;
@@ -1127,8 +1132,9 @@ export class ModelGatewayHub {
   private loopbackRefs = 0;
 
   private readonly onRequest = (req: IncomingMessage, res: ServerResponse) => {
-    // The computers' SSH requests (#1379) share this read-only socket; their grant, not a run token, authorizes them.
+    // The computers' SSH (#1379) and secret (#1464) requests share this read-only socket; their grants authorize them.
     if (sshAccess.request(req, res)) return;
+    if (secretAccess.request(req, res)) return;
     const route = parseRoute(req.url, req.method);
     if (!route) {
       res.writeHead(403, { 'content-type': 'application/json' });
@@ -1266,6 +1272,20 @@ export class ModelGatewayHub {
       server.closeAllConnections?.();
       await new Promise<void>(resolve => server.close(() => resolve()));
     }
+  }
+
+  /** Acquires a ref-counted loopback gateway listener (for local execution / in-process tests without UDS). */
+  async acquireLoopbackHandle(): Promise<{ url: string; close: () => Promise<void> }> {
+    const url = await this.acquireLoopback();
+    let closed = false;
+    return {
+      url,
+      close: async () => {
+        if (closed) return;
+        closed = true;
+        await this.releaseLoopback();
+      },
+    };
   }
 
   async registerSession(options: ModelGatewaySessionOptions): Promise<ModelGatewaySessionHandle> {

@@ -118,6 +118,19 @@ test('a project whose repository GitHub answers 404 for is deleted with its reco
   h.store.run("INSERT INTO external_event_cursors VALUES('client-101',1)");
   h.store.run("INSERT INTO public_board_settings VALUES('101',0)");
   h.store.run("INSERT INTO repo_integrations(repository_id,checked_at) VALUES('101',?)", now);
+  for (const repoId of ['101', '202']) {
+    const createdEnv = await admin(`/api/repositories/${repoId}/secrets`, 'POST', {
+      name: 'staging',
+      description: 'fixture secrets',
+      variables: [
+        { name: 'API_KEY', is_secret: true, value: `super-secret-value-${repoId}-xyz` },
+        { name: 'PENDING_KEY', is_secret: true },
+      ],
+    });
+    assert.equal(createdEnv.status, 201);
+  }
+  assert.equal(h.store.get("SELECT count(*) n FROM project_secret_environments WHERE repository_id='101'").n, 1);
+  assert.equal(h.store.get("SELECT count(*) n FROM project_secret_variables WHERE repository_id='101'").n, 2);
   // Standing rules are kept with the Manager's revisions (#815) and go with the project, so a project added again starts
   // from the built-in rules and can save its own.
   const manager = (await admin('/api/repositories/101/manager')).value.manager;
@@ -175,7 +188,8 @@ test('a project whose repository GitHub answers 404 for is deleted with its reco
   assert.equal(retainedFeedback.value.entry.repository_full_name, 'fixture/project-101');
   assert.equal(retainedFeedback.value.entry.repository_deleted, true);
   assert.equal(retainedFeedback.value.payload.feedback.title, 'Retained across project deletion');
-  for (const table of ['worktrees', 'worktree_bindings', 'bot_pr_states', 'github_repository_member_cache', 'github_repository_collaborators', 'github_repository_assignees', 'event_subscriptions']) assert.equal(h.store.get(`SELECT count(*) n FROM ${table} WHERE repository_id='202'`).n, 1, table);
+  for (const table of ['worktrees', 'worktree_bindings', 'bot_pr_states', 'github_repository_member_cache', 'github_repository_collaborators', 'github_repository_assignees', 'event_subscriptions', 'project_secret_environments']) assert.equal(h.store.get(`SELECT count(*) n FROM ${table} WHERE repository_id='202'`).n, 1, table);
+  assert.equal(h.store.get("SELECT count(*) n FROM project_secret_variables WHERE repository_id='202'").n, 2);
   for (const table of ['task_logs', 'task_tools', 'github_effects', 'development_candidates', 'task_metrics']) assert.equal(h.store.get(`SELECT count(*) n FROM ${table} WHERE task_id LIKE '%-101'`).n, 0, table);
   for (const table of ['external_grants', 'external_subscriptions', 'external_event_cursors']) assert.equal(h.store.get(`SELECT count(*) n FROM ${table} WHERE client_id='client-101'`).n, 0, table);
   for (const table of ['models', 'model_pricing', 'model_projects']) assert.equal(h.store.get(`SELECT count(*) n FROM ${table} WHERE ${table === 'models' ? 'id' : 'model_id'}=?`, own.id).n, 0, table);

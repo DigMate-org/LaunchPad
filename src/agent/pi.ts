@@ -8,6 +8,7 @@ import type { Row, Store } from '../storage/database.js';
 import { finalizationReserve, hasImageContent, imageRequestLimit, requestLimit, textRequestBytes } from './tool-context.js';
 import { deliverMailboxToolReply } from '../roles/task-tools.js';
 import { sshAccess, type AssistantSshProvider, type SshGrantPayload } from '../projects/ssh-access.js';
+import { secretAccess, type AssistantSecretProvider, type SecretGrantPayload } from '../projects/secret-access.js';
 import { registerModelGatewaySession } from '../harness/model-gateway.js';
 import type { ModelInterfaceType } from '../models/catalog.js';
 import { consumePendingTaskUpdates } from '../review/bot-pr-wake.js';
@@ -101,6 +102,8 @@ export interface PiSession<T> {
   service?: PiServiceTurn;
   /** The SSH context (#1379, #1436): project role context, or assistant computer controlled SSH provider. */
   ssh?: { role: string; trusted: boolean; live?: () => boolean } | { assistant: AssistantSshProvider };
+  /** The project secrets context (#1464): project role context, or management assistant controlled secrets provider. */
+  secrets?: { role: string; trusted: boolean; live?: () => boolean } | { assistant: AssistantSecretProvider };
 }
 
 function toolNameOf(tool: any): string {
@@ -363,7 +366,39 @@ export function piAdapter<T>(session: PiSession<T>) {
         }
       }
     }
-    const starting = sshGrant ? { ssh: sshGrant.payload } : {};
+    let secretGrant: { payload: SecretGrantPayload; close: () => void } | null = null;
+    if (session.secrets) {
+      if ('assistant' in session.secrets) {
+        const provider = session.secrets.assistant;
+        secretGrant = secretAccess.issueAssistant({
+          store,
+          subject: provider.subject,
+          actorId: provider.actorId,
+          repository: provider.repository ?? null,
+          defaultProject: provider.defaultProject ?? null,
+          resolveProjects: provider.resolveProjects,
+          live: () => {
+            try {
+              if (session.runAccess) runAccess.check(runAccess.token);
+              return provider.live();
+            } catch {
+              return false;
+            }
+          },
+        });
+      } else {
+        const secLive = session.secrets.live ?? (session.runAccess ? () => { runAccess.check(runAccess.token); return true; } : null);
+        if (secLive && task.repository_id) {
+          secretGrant = secretAccess.issue({
+            store, repository: String(task.repository_id), task: String(task.id), role: session.secrets.role, trusted: session.secrets.trusted, live: secLive,
+          });
+        }
+      }
+    }
+    const starting = {
+      ...(sshGrant ? { ssh: sshGrant.payload } : {}),
+      ...(secretGrant ? { secrets: secretGrant.payload } : {}),
+    };
     try {
       const fresh = !conversation?.resume && !session.resume;
       // Deliver the ephemeral gateway connection (short-lived run_token + UDS/loopback address) out-of-band before
@@ -374,6 +409,9 @@ export function piAdapter<T>(session: PiSession<T>) {
         run_token: runToken,
         ...(modelGateway.gatewayUrl ? { model_gateway_url: modelGateway.gatewayUrl } : {}),
         ...(modelGateway.socketPath ? { model_gateway_socket: modelGateway.socketPath } : {}),
+        ...(modelGateway.gatewayUrl && !modelGateway.socketPath && secretGrant
+          ? { secret_gateway_url: modelGateway.gatewayUrl, secret_grant: secretGrant.payload.grant }
+          : {}),
       };
       await deliver(key + ':gateway:' + randomId(), {
         type: 'workspace_agent_gateway',
@@ -581,6 +619,7 @@ export function piAdapter<T>(session: PiSession<T>) {
       }
     } finally {
       sshGrant?.close();
+      secretGrant?.close();
       await modelGateway.close();
       if (inFlight.size) await Promise.allSettled([...inFlight.values()]);
     }

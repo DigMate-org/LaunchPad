@@ -51,11 +51,29 @@ export const commands: Record<string, { capability: string; arguments: Json; des
   'environment.configure': { capability: 'config.write', arguments: computerArgs, description: '配置单个项目的虚拟电脑叠加环境：项目管理员可配置增量 packages、setup_script（非特权安装到 /opt/preinstalled）、env 与 rebuild，自动在全局基座之上预编译并缓存镜像；CPU/内存/进程数/tmp/egress 仅超级管理员可修改。' },
   'environment.cancel_build': { capability: 'config.write', arguments: obj({}), description: '手动停止当前项目正在排队或构建中的预编译镜像任务；项目管理员与超级管理员可用，不影响正在运行的项目电脑。' },
   'environment.lifecycle': { capability: 'config.write', arguments: obj({ action: { type: 'string', enum: ['start', 'stop', 'reset'] } }, ['action']), description: '启停或重置项目电脑（start / stop / reset）；reset 时直接复用已缓存的预编译镜像，不重复运行初始化脚本。' },
+  'project_secrets.add': {
+    capability: 'config.write',
+    arguments: obj({
+      environment: { ...str, maxLength: 64 },
+      description: { type: 'string', maxLength: 500 },
+      variables: {
+        type: 'array',
+        maxItems: 100,
+        items: obj({
+          name: { ...str, maxLength: 128 },
+          description: { type: 'string', maxLength: 500 },
+          is_secret: bool,
+          value: { anyOf: [{ type: 'string', maxLength: 65536 }, { type: 'null' }] },
+        }, ['name', 'is_secret']),
+      },
+    }, ['environment', 'variables']),
+    description: '为项目新建环境或在已有环境中新增变量（仅项目管理员与超管个人管理助手可用）。支持不填 value（或填 null）只登记名称待人在控制台补填；永不覆盖已填变量，密文值不写入回执或审计。',
+  },
   ...schedulingCommands,
 };
 export const schedulingQueries = ['list_schedules','list_subscriptions','list_occurrences','list_notification_deliveries','list_schedule_audit','list_schedule_destinations','preview_schedule','preview_subscription','list_schedule_migrations'];
-export const queries = ['list_projects','list_tasks','get_task','get_effective_config','list_skills','get_skill','list_skill_versions','get_usage','list_audit','get_capabilities','search_knowledge','read_knowledge','knowledge_versions','get_computer_defaults','get_environment','list_precompiled_images', ...schedulingQueries] as const;
-export const querySchema = obj({ operation: { type:'string', enum: queries }, target: obj({ project_id: str, task_id: str }), arguments: obj({ offset: integer, limit: { type:'integer',minimum:1,maximum:100 }, section: { type:'string',enum:['detail','logs','runs','events','roles','source'] }, source: str, query: str, id:str, revision:{type:'integer',minimum:1}, version:{type:'integer',minimum:1}, origin:{type:'string',enum:['builtin','repository','console']}, include_builtin:bool, include_content:bool, baseline:str, plan: planSchema, subscription: subscriptionSchema, schedule_id: str }) }, ['operation','target','arguments']);
+export const queries = ['list_projects','list_tasks','get_task','get_effective_config','list_skills','get_skill','list_skill_versions','get_usage','list_audit','get_capabilities','search_knowledge','read_knowledge','knowledge_versions','get_computer_defaults','get_environment','list_precompiled_images','list_project_secrets', ...schedulingQueries] as const;
+export const querySchema = obj({ operation: { type:'string', enum: queries }, target: obj({ project_id: str, task_id: str }), arguments: obj({ offset: integer, limit: { type:'integer',minimum:1,maximum:100 }, section: { type:'string',enum:['detail','logs','runs','events','roles','source'] }, source: str, query: str, id:str, environment: { ...str, maxLength: 64 }, revision:{type:'integer',minimum:1}, version:{type:'integer',minimum:1}, origin:{type:'string',enum:['builtin','repository','console']}, include_builtin:bool, include_content:bool, baseline:str, plan: planSchema, subscription: subscriptionSchema, schedule_id: str }) }, ['operation','target','arguments']);
 export const commandSchema = obj({ operation: { type:'string',enum:Object.keys(commands) }, target: targetSchema, arguments: { type:'object' }, expected_revision: str,
   idempotency_key: { ...str,maxLength:240 }, source_conversation: { ...str,maxLength:240 }, source_message: { ...str,maxLength:240 } }, ['operation','target','arguments','expected_revision','idempotency_key','source_conversation','source_message']);
 

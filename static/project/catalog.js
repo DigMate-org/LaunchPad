@@ -1,11 +1,12 @@
 // Project work pages live in the scope navigation; settings share one secondary category list.
 // Loaded after app.js and views.js and reuses their helpers.
-const projectSections = [['overview', '项目总览'], ['management', '管理助手'], ['inbox', '待处理'], ['costs', '用量与成本'], ['new-task', '新建任务'], ['release', '发版本'], ['knowledge', '项目知识'], ['activity', '运行状态'], ['basic', '基本设置'], ['triggers', '监听与触发'], ['machine', '机器配置'], ['roles', '角色'], ['model', '模型'], ['schedules', '定时任务与通知'], ['external', '外部执行'], ['members', '成员']];
+const projectSections = [['overview', '项目总览'], ['management', '管理助手'], ['inbox', '待处理'], ['costs', '用量与成本'], ['new-task', '新建任务'], ['release', '发版本'], ['knowledge', '项目知识'], ['activity', '运行状态'], ['basic', '基本设置'], ['triggers', '监听与触发'], ['machine', '机器配置'], ['secrets', '环境与密钥'], ['roles', '角色'], ['model', '模型'], ['schedules', '定时任务与通知'], ['external', '外部执行'], ['members', '成员']];
 // Settings categories are shared by the secondary nav and the phone page picker.
 const projectSettingsSections = [
   ['basic', '基本设置', '项目概况、分支与启停'],
   ['triggers', '监听与触发', '项目事件来源与自动处理范围'],
   ['machine', '机器配置', '虚拟电脑与运行环境'],
+  ['secrets', '环境与密钥', '按环境分组管理运行变量与加密密钥'],
   ['roles', '角色', '角色分工与权限'],
   ['model', '模型', '项目默认模型'],
   ['schedules', '定时任务与通知', '项目定时任务与事件通知'],

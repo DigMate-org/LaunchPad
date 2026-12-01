@@ -40,7 +40,10 @@ if (arg === '--stdin') {
   request = JSON.parse(Buffer.from(arg, 'base64url').toString());
 }
 
-// An SSH grant is served only by the resident daemon's agent socket (runner/ssh-agent.mjs); a one-shot runner drops it.
-if (request && typeof request === 'object') delete request.ssh;
+// SSH (#1379) and secret (#1464) grants are served only by the resident daemon's broker sockets; a one-shot runner drops them.
+if (request && typeof request === 'object') {
+  delete request.ssh;
+  delete request.secrets;
+}
 const result = await executeRunnerRequest(request, { daemon: false });
 process.stdout.write(JSON.stringify(result));

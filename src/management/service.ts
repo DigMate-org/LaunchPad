@@ -17,6 +17,13 @@ import { updatePolicy } from '../app/management.js';
 import { autoMergePolicy } from '../github/merge-policy.js';
 import { resolveBotIdentity } from '../github/identity.js';
 import { projectCeiling } from '../projects/ceiling.js';
+import {
+  addProjectSecretVariables,
+  listProjectSecretEnvironments,
+  projectSecretsConsolePath,
+  sanitizeProjectSecretsAddArguments,
+} from '../projects/secrets.js';
+import { secretAccess } from '../projects/secret-access.js';
 import { TaskError } from '../agent/common.js';
 import { roleApi } from '../roles/api.js';
 import {
@@ -166,6 +173,7 @@ export class ManagementService {
       manager:managerPrompt(this.store,target.project_id).revision,labels:projectLabels(this.store,target.project_id),
       roles:this.store.get('SELECT value FROM settings WHERE key=?','roles:'+target.project_id),
       skills:this.store.hasTable('skills')?this.store.all('SELECT id,latest_version FROM skills WHERE repository_id=? ORDER BY id',target.project_id):[],
+      secrets:this.store.hasTable('project_secret_environments')?this.store.all('SELECT id,version FROM project_secret_environments WHERE repository_id=? ORDER BY id',target.project_id):[],
       sources:this.store.get('SELECT sha,files FROM repository_rule_sources WHERE repository_id=?',target.project_id),
       models:this.store.all(`SELECT id,version,model_name,api_url,api_key FROM models WHERE repository_id=? OR (repository_id IS NULL AND (models.restricted=0 OR EXISTS
         (SELECT 1 FROM model_projects WHERE model_id=models.id AND repository_id=?))) ORDER BY id`,target.project_id,target.project_id)});
@@ -186,6 +194,13 @@ export class ManagementService {
     return parameterHash({project:p,account:this.store.get('SELECT type,app_id,credentials FROM accounts WHERE id=?',p.account_id),
       installations:this.store.all('SELECT g.ref,g.revision,g.status,g.scope_pending,r.present FROM github_installations g JOIN installation_repositories r ON r.installation_ref=g.ref WHERE g.account_id=? AND r.repository_id=? ORDER BY g.ref',p.account_id,project),policy:this.policy(actor,project)});
   }
+  private assertHumanProjectSecretsActor(actor:ActorContext): void {
+    const principal=this.store.get('SELECT kind FROM principals WHERE id=?',actor.principal_id);
+    if(!principal||principal.kind!=='human')fail(403,'capability_forbidden');
+    if(this.store.hasTable('channel_service_bindings')&&this.store.get('SELECT 1 FROM channel_service_bindings WHERE principal_id=?',actor.principal_id)){
+      fail(403,'capability_forbidden');
+    }
+  }
   check(actor:ActorContext,command:Pick<ManagementCommand,'operation'|'target'|'arguments'>): void {
     const {operation,target}=command,capability=commands[operation]?.capability??(operation==='configuration.pr'?'config.write':undefined);
     if(!capability)fail(400,'invalid_management_arguments');
@@ -196,11 +211,13 @@ export class ManagementService {
       if(!this.computer)fail(503,'manager_not_configured');
       return;
     }
+    if(operation==='project_secrets.add')this.assertHumanProjectSecretsActor(actor);
     const project=this.scope(actor,target.project_id,capability);
     if(target.task_id&&!this.store.get('SELECT 1 FROM tasks WHERE id=? AND repository_id=?',target.task_id!,target.project_id))fail(404,'task_not_found');
     if(operation.startsWith('task.')&&operation!=='task.create'&&!target.task_id!)fail(400,'task_target_required');
     if(!operation.startsWith('task.')&&target.task_id)fail(400,'invalid_management_target');
     if(operation==='task.create'&&target.task_id!)fail(400,'invalid_management_target');
+    if(operation==='project_secrets.add')return;
     if(environmentOperations.has(operation)){
       if(!this.computer)fail(503,'manager_not_configured');
       if(operation==='environment.configure')authorizeComputerSpec(this.user(actor),command.arguments);
@@ -282,6 +299,19 @@ export class ManagementService {
       if(!target.project_id)fail(400,'project_target_required');
       if(typeof args.id!=='string'||!args.id)fail(400,'invalid_management_arguments');
       return traceClean({...listSkillVersions(this.store,target.project_id,args.id,{offset,limit}),project_id:target.project_id});
+    }
+    if(operation==='list_project_secrets'){
+      if(!target.project_id||target.project_id==='platform')fail(400,'project_target_required');
+      this.assertHumanProjectSecretsActor(actor);
+      const repo=this.scope(actor,target.project_id,'config.write');
+      const envFilter=typeof args.environment==='string'&&args.environment.trim()?args.environment.trim():undefined;
+      return traceClean({
+        project_id:repo.id,
+        project_name:repo.full_name,
+        revision:this.revision({project_id:repo.id}),
+        console_path:projectSecretsConsolePath(repo.id),
+        environments:listProjectSecretEnvironments(this.store,repo.id,{trusted:true,environment:envFilter}),
+      });
     }
     if(operation==='search_knowledge'){if(!target.project_id)fail(400,'project_target_required');if(!this.knowledgeSearch)fail(409,'knowledge_not_registered');return this.knowledgeSearch!(actor,target.project_id,args.query??'',offset,limit);}
     if(['read_knowledge','knowledge_versions'].includes(operation)){if(!target.project_id||typeof args.id!=='string')fail(400,'knowledge_target_required');if(!this.knowledgeRead)fail(409,'knowledge_not_registered');return this.knowledgeRead!(actor,target.project_id,args.id,args.revision,operation==='knowledge_versions',args.baseline);}
@@ -365,9 +395,12 @@ export class ManagementService {
       : input;
     validate(commandSchema,normalizedInput);const submitted=normalizedInput as unknown as ManagementCommand,entry=commands[submitted.operation]!;
     validate(entry.arguments,submitted.arguments);
+    if(submitted.operation==='project_secrets.add')this.assertHumanProjectSecretsActor(actor);
     if(!platformComputerOperations.has(submitted.operation))this.scope(actor,submitted.target.project_id,entry.capability);
     const hash=parameterHash(submitted);
-    const command={...submitted, arguments:configuredRedactor(this.store).clean(submitted.arguments)};
+    const cleanedArgs=configuredRedactor(this.store).clean(submitted.arguments);
+    const persistedArgs=submitted.operation==='project_secrets.add'?sanitizeProjectSecretsAddArguments(cleanedArgs):cleanedArgs;
+    const command={...submitted, arguments:persistedArgs};
     const previous=this.store.get('SELECT * FROM management_commands WHERE principal_id=? AND idempotency_key=?',actor.principal_id,command.idempotency_key);
     if(previous){if(previous.parameter_hash!==hash)fail(409,'idempotency_conflict');return this.receipt(previous);}
     const row=this.store.transaction(()=>{
@@ -379,7 +412,7 @@ export class ManagementService {
         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,id,actor.principal_id,tenantId,command.target.project_id,actor.channel,command.operation,JSON.stringify(command.target),JSON.stringify(command.arguments),command.expected_revision,command.idempotency_key,hash,actor.authorization_revision,this.fence(actor,command.target.project_id),command.source_conversation,command.source_message,'pending',current,time,time);
       return this.store.get('SELECT * FROM management_commands WHERE id=?',id)!;
     });
-    return this.execute(actor,row.id,command);
+    return this.execute(actor,row.id,command,submitted.operation==='project_secrets.add'?submitted:undefined);
   }
   private command(row:Row):ManagementCommand{return {operation:row.operation,target:JSON.parse(row.target),arguments:JSON.parse(row.arguments),expected_revision:row.expected_revision,idempotency_key:row.idempotency_key,source_conversation:row.source_conversation,source_message:row.source_message};}
   async resume(actor:ActorContext,id:string):Promise<Json>{
@@ -390,7 +423,7 @@ export class ManagementService {
     if(['pending','unknown','executing'].includes(row!.state))return this.execute(actor,id,this.command(row!));
     return this.receipt(row!);
   }
-  private async execute(actor:ActorContext,id:string,command:ManagementCommand):Promise<Json>{
+  private async execute(actor:ActorContext,id:string,command:ManagementCommand,rawCommand?:ManagementCommand):Promise<Json>{
     const extension=this.extensions.get(command.operation);
     try{
       const row=this.store.get('SELECT * FROM management_commands WHERE id=?',id)!;
@@ -472,6 +505,20 @@ export class ManagementService {
           result={...saved,version:stripSkillVersionContent(saved.version),effect:'future_tasks'} as unknown as Json;
         }else if(operation==='skill.delete'){
           result={...deleteProjectSkill(this.store,target.project_id,String(args.id),args.expected_version,user.id),effect:'future_tasks'} as unknown as Json;
+        }else if(operation==='project_secrets.add'){
+          if(!rawCommand)throw fail(409,'secret_command_not_resumable');
+          this.assertHumanProjectSecretsActor(actor);
+          const added=addProjectSecretVariables(this.store,target.project_id,rawCommand.arguments,user.id);
+          result={
+            ...added,
+            saved:true,
+            effective:true,
+            configuration_url:added.console_path,
+            notice:added.pending_variables.length
+              ? `环境 ${added.environment.name} 已更新；以下变量待人工补填：${added.pending_variables.join('、')}，请前往 ${added.console_path} 填写。`
+              : `环境 ${added.environment.name} 已保存并立即生效（管理页：${added.console_path}）。`,
+          } as unknown as Json;
+          this.store.afterCommit(()=>secretAccess.reconcile());
         }else if(operation.startsWith('task.')){
           const action=operation.slice(5),url=action==='create'?'/api/tasks':'/api/tasks/'+target.task_id+'/'+action;
           const body=action==='create'?{repository_id:target.project_id,...args}:action==='contract'?{...args,expected_revision:new TaskRecords(this.store).get(target.task_id!).revision}:args;

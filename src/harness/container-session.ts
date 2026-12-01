@@ -23,6 +23,7 @@ import { taskReadScopes } from '../tasks/management.js';
 import { COMPATIBLE_CLI_RANGES, DEFAULT_AGENT_TOOLS_ROOT, selectCompatibleCliVersion, type AgentToolCli } from './agent-tools.js';
 import type { HarnessModelSource } from './subscription.js';
 import { sshAccess, type SshGrantPayload } from '../projects/ssh-access.js';
+import { secretAccess, type SecretGrantPayload } from '../projects/secret-access.js';
 import { registerModelGatewaySession, type FileBackedModelProvider } from './model-gateway.js';
 import { LocalManager } from '../projects/local-manager.js';
 import { toHarnessSkillSetConfig } from '../roles/skill-store.js';
@@ -118,7 +119,7 @@ interface RunnerTransport {
   workspaceId: string;
   stateWorkspaceId: string;
   egress: boolean;
-  deliver: (request: Record<string, unknown>, extra?: { ssh?: SshGrantPayload }) => Promise<any>;
+  deliver: (request: Record<string, unknown>, extra?: { ssh?: SshGrantPayload; secrets?: SecretGrantPayload }) => Promise<any>;
   deliverCleanup: (request: Record<string, unknown>) => Promise<any>;
   reap: (instanceId: string, superseded: boolean) => Promise<void>;
 }
@@ -485,6 +486,24 @@ export async function withContainerHarnessSession<T, R>(
         },
       })
       : null;
+  const secretGrant = spec.roleRun && spec.task?.repository_id
+    ? secretAccess.issue({
+      store: spec.store, repository: String(spec.task.repository_id), task: String(spec.task.id), role: spec.roleRun.role,
+      trusted: spec.harnessAccess?.trustedCheckout === true, live: () => { runAccess.check(runAccess.token); return true; },
+    })
+    : spec.assistantSecrets
+      ? secretAccess.issueAssistant({
+        store: spec.store,
+        subject: spec.assistantSecrets.subject,
+        actorId: spec.assistantSecrets.actorId,
+        repository: spec.assistantSecrets.repository ?? null,
+        defaultProject: spec.assistantSecrets.defaultProject ?? null,
+        resolveProjects: spec.assistantSecrets.resolveProjects,
+        live: () => {
+          try { runAccess.check(runAccess.token); return spec.assistantSecrets!.live(); } catch { return false; }
+        },
+      })
+      : null;
   const githubApiUrl = spec.containerOptions?.githubApiUrl;
   const scopedReadTokens = new ScopedReadTokens(spec, 64);
   const readTokens = scopedReadTokens.available ? scopedReadTokens : null;
@@ -535,8 +554,14 @@ export async function withContainerHarnessSession<T, R>(
     egress: transport.egress,
     github_host: launch.githubHost ?? githubHostFromApiUrl(githubApiUrl),
     allow_http_git: Boolean(launch.allowHttpGit ?? spec.containerOptions?.allowHttpGit),
-    ...(launch.extraEnv || spec.containerOptions?.extraEnv
-      ? { extra_env: { ...(spec.containerOptions?.extraEnv ?? {}), ...(launch.extraEnv ?? {}) } }
+    ...(launch.extraEnv || spec.containerOptions?.extraEnv || (transport.kind === 'local' && secretGrant && modelGateway?.gatewayUrl)
+      ? { extra_env: {
+        ...(spec.containerOptions?.extraEnv ?? {}),
+        ...(launch.extraEnv ?? {}),
+        ...(transport.kind === 'local' && secretGrant && modelGateway?.gatewayUrl
+          ? { BOT_SECRET_GATEWAY_URL: modelGateway.gatewayUrl, BOT_SECRET_GRANT: secretGrant.payload.grant }
+          : {}),
+      } }
       : {}),
     mcp_tools: mcpTools,
   };
@@ -560,7 +585,11 @@ export async function withContainerHarnessSession<T, R>(
 
   let started: any;
   try {
-    started = await transport.deliver({ type: 'workspace_harness_start', instance_id: instanceId }, sshGrant ? { ssh: sshGrant.payload } : {});
+    const startGrants = {
+      ...(sshGrant ? { ssh: sshGrant.payload } : {}),
+      ...(transport.kind === 'workspace' && secretGrant ? { secrets: secretGrant.payload } : {}),
+    };
+    started = await transport.deliver({ type: 'workspace_harness_start', instance_id: instanceId }, startGrants);
     if (!started?.started) {
       if (started?.error === 'claude_local_config_missing' || started?.error === 'codex_local_config_missing') {
         const detail = started.error === 'claude_local_config_missing'
@@ -573,6 +602,7 @@ export async function withContainerHarnessSession<T, R>(
     }
   } catch (error) {
     sshGrant?.close();
+    secretGrant?.close();
     await Promise.allSettled([transport.reap(instanceId, false), modelGateway?.close(), dispatcher.close(), readTokens?.revoke()]);
     throw error;
   }
@@ -945,6 +975,7 @@ export async function withContainerHarnessSession<T, R>(
   } finally {
     stopPolling = true;
     sshGrant?.close();
+    secretGrant?.close();
     signal.removeEventListener('abort', onAbort);
     dispatcher.halt();
     notifyWake();

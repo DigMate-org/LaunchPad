@@ -24,6 +24,8 @@ import { refuseFull, volume as readVolume } from './disk.mjs';
 import { closeAllMailboxWatchers, watchMailbox } from './mailbox-watch.mjs';
 import { SshAgentBroker } from './ssh-agent.mjs';
 import { SSH_AGENT_TYPES, SSH_COMMAND_TYPES, validSshGrant } from './ssh-config.mjs';
+import { SecretBroker } from './secret-broker.mjs';
+import { SECRET_AGENT_TYPES, SECRET_COMMAND_TYPES, validSecretGrant } from './secret-config.mjs';
 import {
   DEFAULT_COMMAND_HEARTBEAT_MS,
   DEFAULT_LONG_POLL_WAIT_MS,
@@ -172,8 +174,8 @@ export async function startRunnerDaemon(options = {}) {
   }
   const heartbeatMs = Math.max(200, Number(options.heartbeatMs ?? process.env.BOT_RUNNER_HEARTBEAT_MS) || DEFAULT_COMMAND_HEARTBEAT_MS);
 
-  // The computer's SSH agent (#1379) sits next to runner.sock and is bound first, so a daemon that answers health serves
-  // both. options.ssh replaces its paths, upstream and process probes in tests; false turns it off.
+  // The computer's SSH agent (#1379) and SecretBroker (#1464) sit next to runner.sock and are bound first, so a daemon
+  // that answers health serves all of them. options.ssh / options.secrets replace their paths, upstream and probes in tests; false turns them off.
   const sshOptions = options.ssh === false ? null : (options.ssh ?? {});
   const sshSocket = sshOptions?.socketPath ?? (socketPath ? `${dirname(socketPath)}/ssh-agent.sock` : null);
   const sshBroker = sshSocket
@@ -182,36 +184,71 @@ export async function startRunnerDaemon(options = {}) {
       return null;
     })
     : null;
-  // A request may carry the run's SSH grant (manager/projects.mjs). It never reaches the runner operation: the daemon
-  // keeps it in memory and registers the process groups the operation starts with it.
+  const secretOptions = options.secrets === false ? null : (options.secrets ?? {});
+  const secretSocket = secretOptions?.socketPath ?? (socketPath ? `${dirname(socketPath)}/secret-agent.sock` : null);
+  const secretBroker = secretSocket
+    ? await new SecretBroker({ ...secretOptions, socketPath: secretSocket }).start().catch(error => {
+      console.error(`[secret-broker] not listening: ${String(error?.message || error).slice(0, 200)}`);
+      return null;
+    })
+    : null;
+  // A request may carry the run's SSH (#1379) and/or secret (#1464) grant (manager/projects.mjs). Neither reaches the
+  // runner operation: the daemon keeps them in memory and registers the process groups the operation starts with them.
   const takeSsh = input => {
-    if (!input || typeof input !== 'object' || !Object.hasOwn(input, 'ssh')) return { request: input, grant: null };
-    const { ssh, ...request } = input;
+    if (!input || typeof input !== 'object') return { request: input, grant: null, secretGrant: null };
+    const hasSsh = Object.hasOwn(input, 'ssh');
+    const hasSecrets = Object.hasOwn(input, 'secrets');
+    if (!hasSsh && !hasSecrets) return { request: input, grant: null, secretGrant: null };
+    const { ssh, secrets, ...request } = input;
     const kind = SSH_AGENT_TYPES.includes(request.type) ? 'agent' : SSH_COMMAND_TYPES.includes(request.type) ? 'command' : null;
+    const secretKind = SECRET_AGENT_TYPES.includes(request.type) ? 'agent' : SECRET_COMMAND_TYPES.includes(request.type) ? 'command' : null;
     let grant = null;
-    try { grant = kind && sshBroker ? validSshGrant(ssh) : null; } catch { grant = null; }
+    if (hasSsh) {
+      try { grant = kind && sshBroker ? validSshGrant(ssh) : null; } catch { grant = null; }
+    }
+    let secretGrant = null;
+    if (hasSecrets) {
+      try { secretGrant = secretKind && secretBroker ? validSecretGrant(secrets) : null; } catch { secretGrant = null; }
+    }
     // The task directory the operation runs in, as the manager validated it: it pins an agent to the task it serves.
     const workspace = /^[a-f0-9]{48}$/.test(request.workspace_id || '') ? request.workspace_id : null;
-    return { request, grant, kind, workspace, spawned: [] };
+    return { request, grant, kind, secretGrant, secretKind, workspace, spawned: [], secretSpawned: [] };
   };
   // onSpawn runs in the same turn that spawn() returns, after the child's setsid and exec: the registration is in
-  // place before this process can accept the child's first connection to the agent socket.
-  const sshHooks = (taken, onSpawn) => taken.grant ? {
-    onSpawn: pid => { onSpawn?.(pid); if (sshBroker.register(pid, taken.grant, taken.kind, taken.workspace)) taken.spawned.push(pid); },
+  // place before this process can accept the child's first connection to the agent/secret sockets.
+  const sshHooks = (taken, onSpawn) => (taken.grant || taken.secretGrant) ? {
+    onSpawn: pid => {
+      onSpawn?.(pid);
+      if (taken.grant && sshBroker?.register(pid, taken.grant, taken.kind, taken.workspace)) taken.spawned.push(pid);
+      if (taken.secretGrant && secretBroker?.register(pid, taken.secretGrant, taken.secretKind, taken.workspace)) taken.secretSpawned.push(pid);
+    },
     // The pid of a running session comes from a task-writable file: only an agent started for this workspace moves.
-    onAttach: pid => { if (taken.kind === 'agent') sshBroker.rearm(pid, taken.grant, taken.workspace); },
-    sshEnv: sshBroker.environment(),
+    onAttach: pid => {
+      if (taken.grant && taken.kind === 'agent') sshBroker?.rearm(pid, taken.grant, taken.workspace);
+      if (taken.secretGrant && taken.secretKind === 'agent') secretBroker?.rearm(pid, taken.secretGrant, taken.workspace);
+    },
+    sshEnv: {
+      ...(taken.grant && sshBroker ? sshBroker.environment() : {}),
+      ...(taken.secretGrant && secretBroker ? secretBroker.environment() : {}),
+    },
   } : (onSpawn ? { onSpawn } : {});
   // A finished command's group is released; agents and kept background services stay until their leader exits or a reap clears them.
   const releaseSsh = taken => {
     if (taken.grant && taken.kind === 'command' && taken.request.keep_background !== true) {
-      for (const pid of taken.spawned) sshBroker.release(pid);
+      for (const pid of taken.spawned) sshBroker?.release(pid);
     }
-    if (sshBroker && taken.request?.type === 'reap') {
-      if (!taken.request.workspace_id || taken.request.idle === true) sshBroker.clear();
-      else {
-        sshBroker.releaseWorkspace(taken.request.workspace_id, { keepAgents: taken.request.keep_agent === true });
-        sshBroker.sweep();
+    if (taken.secretGrant && taken.secretKind === 'command' && taken.request.keep_background !== true) {
+      for (const pid of taken.secretSpawned) secretBroker?.release(pid);
+    }
+    if (taken.request?.type === 'reap') {
+      if (!taken.request.workspace_id || taken.request.idle === true) {
+        sshBroker?.clear();
+        secretBroker?.clear();
+      } else {
+        sshBroker?.releaseWorkspace(taken.request.workspace_id, { keepAgents: taken.request.keep_agent === true });
+        sshBroker?.sweep();
+        secretBroker?.releaseWorkspace(taken.request.workspace_id, { keepAgents: taken.request.keep_agent === true });
+        secretBroker?.sweep();
       }
     }
   };
@@ -830,6 +867,7 @@ export async function startRunnerDaemon(options = {}) {
     wsClients.clear();
     closeAllMailboxWatchers();
     await sshBroker?.close().catch(() => {});
+    await secretBroker?.close().catch(() => {});
     await Promise.all(servers.map(srv => new Promise(resolveClose => {
       srv.closeIdleConnections?.();
       srv.close(() => resolveClose());
@@ -845,6 +883,7 @@ export async function startRunnerDaemon(options = {}) {
     tcp: boundTcp,
     token: authToken,
     ssh: sshBroker,
+    secrets: secretBroker,
     close,
   };
 }

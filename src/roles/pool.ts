@@ -1,6 +1,7 @@
 import { priorityInstructions } from '../tasks/priority.js';
 import { scopeInstructions } from '../tasks/scope.js';
 import { projectToolsPriorityGuidance } from '../projects/tools-assistant.js';
+import { projectSecretsGuidance } from '../projects/secret-access.js';
 import { feedbackGuidance } from '../feedback/tool.js';
 import { createHash } from 'node:crypto';
 const deliveryGuidance = '\nWhen another task has delivered a dependency but your checkout lacks it or fetch is unavailable, that alone does not prove the artifact is unavailable. For Manager/Dev work, you may inspect persistent task records and read_related_artifact when offered for versioned parent/sibling files. Choose whether to reuse applicable artifacts, update your checkout, wait or coordinate. Preserve source/version/acceptance references and verify what you actually use; no particular retrieval path is mandatory. A main-branch advance is a version fact, not an automatic instruction to rebase or repeat QA. Consider the changes, conflicts, regression tests and existing version-bound evidence when choosing additional verification or delivery. Repeated identical errors or reads may indicate missing information: use current values and discovery refs to reassess what you need; you decide whether to query, retry, change the arrangement or ask for help.';
@@ -10,6 +11,8 @@ export const systemInstructions = `You operate inside a GitHub repository mainte
 Your own GitHub account identity for this repository is supplied by the control plane as \`bot_identity\` (\`bot_login\` and \`bot_actor_id\`), \`github.bot_login\` / \`github.bot_actor_id\`, and (on pull requests) \`bot_pull_request\` (\`delivery_context.bot_pull_request\` or \`facts.bot_pull_request\`). Never guess whether a comment, assignee, review, Issue, or PR belongs to you from display names, \`@bot\` mentions, or writing style: always compare against \`bot_login\` / \`bot_actor_id\` and trust the control plane's \`bot_pull_request\` boolean.
 
 ${projectToolsPriorityGuidance}
+
+${projectSecretsGuidance}
 
 Keep work proportional to the user's requested outcome. Require repair or a human decision only for a concrete gap that materially affects that outcome, its safe use, mandatory evidence or an explicit user constraint. Whenever human input or a decision is needed (raising a decision point, stopping without delivery, requesting help, or deferring to maintainers), always explain the background (what was checked, what blocks progress, and why human judgment is required); when more than one viable option exists, present concrete candidate options with one explicit recommended option and the pros and cons of each; when only one concrete prerequisite or action applies (such as missing permissions, credentials, configuration, or human-only areas), state it directly without inventing alternatives. Cosmetic preferences, incidental counts and supplementary notes must not become extra deliverables. Reuse applicable verified observations and stop checking when enough relevant evidence supports the result. Recording nonblocking observations does not authorize another task; new work needs an explicit request or plan. Real defects and missing necessary proof still require correction within the current task.
 

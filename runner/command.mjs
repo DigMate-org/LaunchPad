@@ -17,12 +17,17 @@ const projectEnvironment = Object.fromEntries(String(process.env.BOT_PROJECT_ENV
   .filter(key => process.env[key] !== undefined).map(key => [key, process.env[key]]));
 // An assistant's HOME is persistent and has a size limit: package caches go to /tmp, which ends with the computer.
 const caches = assistant ? { XDG_CACHE_HOME:'/tmp/.cache', PIP_CACHE_DIR:'/tmp/.cache/pip', UV_CACHE_DIR:'/tmp/.cache/uv', npm_config_cache:'/tmp/.npm' } : {};
-// An agent process the daemon started with an SSH grant (#1379, #1434) passes the agent socket on to the commands it
-// runs. BOT_SSH_BROKER marks it, so a host's own SSH_AUTH_SOCK never leaks in.
+// An agent process the daemon started with an SSH (#1379, #1434) or secret (#1464) grant passes its broker sockets
+// on to the commands it runs. BOT_SSH_BROKER / BOT_SECRET_BROKER mark them, so host env never leaks in.
 const sshKeys = ['BOT_SSH_BROKER', 'SSH_AUTH_SOCK'];
 const inheritedSsh = process.env.BOT_SSH_BROKER === '1'
   ? Object.fromEntries(sshKeys.filter(key => process.env[key] !== undefined).map(key => [key, process.env[key]])) : {};
-export const environment = { LANG:'C.UTF-8', ...projectEnvironment, ...localEnvironment, ...caches, ...inheritedSsh,
+const secretBrokerKeys = ['BOT_SECRET_BROKER', 'BOT_SECRET_SOCK'];
+const inheritedSecretBroker = process.env.BOT_SECRET_BROKER === '1'
+  ? Object.fromEntries(secretBrokerKeys.filter(key => process.env[key] !== undefined).map(key => [key, process.env[key]])) : {};
+const inheritedLocalSecrets = local
+  ? Object.fromEntries(['BOT_SECRET_GATEWAY_URL', 'BOT_SECRET_GRANT'].filter(key => process.env[key] !== undefined).map(key => [key, process.env[key]])) : {};
+export const environment = { LANG:'C.UTF-8', ...projectEnvironment, ...localEnvironment, ...caches, ...inheritedSsh, ...inheritedSecretBroker, ...inheritedLocalSecrets,
   ...(process.env.BOT_BROWSER_EXECUTABLE ? { BOT_BROWSER_EXECUTABLE: process.env.BOT_BROWSER_EXECUTABLE } : {}),
   ...(/^[a-f0-9]{48}$/.test(process.env.BOT_OPERATION_ID || '') ? { BOT_OPERATION_ID: process.env.BOT_OPERATION_ID } : {}),
   PATH:`${local ? dirname(process.execPath) + ':' : ''}${userBins}:${preinstalledBins}:/usr/local/bin:/usr/bin:/bin${assistant ? '' : ':/opt/project-tools/bin'}`, HOME:home, TMPDIR:local ? workspaceRoot + '/tmp' : '/tmp',

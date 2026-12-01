@@ -52,8 +52,9 @@ function readRequestBody(req, limit = MAX_PROXY_REQUEST_BYTES) {
 
 /**
  * Node-local UDS passthrough gateway (`/run/model-gateway/gateway.sock`).
- * Containers authenticate with their short-lived `rrt_...` run token (model requests) or `rsg_...` SSH grant
- * (`/v1/ssh/{check,sign,tunnel}`), never seeing long-term API keys, SSH private keys or real SSH addresses.
+ * Containers authenticate with their short-lived `rrt_...` run token (model requests), `rsg_...` SSH grant
+ * (`/v1/ssh/{check,sign,tunnel}`), or `rsec_...` project secret grant (`/v1/secrets/{list,get,env,add}`),
+ * never seeing long-term API keys, project secrets at rest, SSH private keys or real SSH addresses.
  * Requests and `Upgrade: bot-ssh-tunnel` streams are relayed to the control plane over the active authenticated
  * node WS connection, with HTTPS streaming fallback (`/cluster/nodes/model-proxy`, `/cluster/nodes/ssh-tunnel`).
  */

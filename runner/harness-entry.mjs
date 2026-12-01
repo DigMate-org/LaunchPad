@@ -237,6 +237,14 @@ try {
     { mode: 0o700 },
   );
   await chmod(`${wrapperBinDir}/gh`, 0o700);
+  if (local) {
+    await writeFile(
+      `${wrapperBinDir}/bot-secret`,
+      `#!/bin/sh\nexec "${process.execPath}" "${runnerRoot}/bot-secret.mjs" "$@"\n`,
+      { mode: 0o700 },
+    );
+    await chmod(`${wrapperBinDir}/bot-secret`, 0o700);
+  }
 
   // Login shells restore the CLI's PATH (BOT_LOGIN_PATH below) after `/etc/profile` resets it; see login-profile.mjs.
   for (const [name, content] of [['.profile', loginProfile], ['.bash_profile', bashProfile]]) {

@@ -19,6 +19,7 @@ import { isCeiling, legacySwitchCeiling, projectCeiling, setCeiling, type Ceilin
 import { autoMergePolicy, isAutoMergePolicy } from '../github/merge-policy.js';
 import { saveLabels, validLabel } from '../rules/service.js';
 import { sshAccess } from '../projects/ssh-access.js';
+import { secretAccess } from '../projects/secret-access.js';
 
 export const publicUser = (row: Row) => ({ id: row.id, username: row.username, role: row.role, active: !!row.active });
 // A user created by signing in with GitHub has no local password: the column is NOT NULL, so it carries this sentinel
@@ -193,7 +194,7 @@ export async function management(store: Store, user: Actor, method: string, url:
         store.audit(user.id, 'user.updated', id);
         return { user: publicUser(store.get('SELECT * FROM users WHERE id=?', id)!) };
       });
-      if (!body.active) sshAccess.reconcile();
+      if (!body.active) { sshAccess.reconcile(); secretAccess.reconcile(); }
       return result;
     }
     // Deleting a user ends its sessions, drops its repository and organization grants and personal board, and frees the login name.
@@ -214,6 +215,7 @@ export async function management(store: Store, user: Actor, method: string, url:
         return { deleted: true, id, self: id === user.id };
       });
       sshAccess.reconcile();
+      secretAccess.reconcile();
       return result;
     }
   }
@@ -232,6 +234,7 @@ export async function management(store: Store, user: Actor, method: string, url:
         return { ok: true };
       });
       sshAccess.reconcile();
+      secretAccess.reconcile();
       return result;
     }
   }

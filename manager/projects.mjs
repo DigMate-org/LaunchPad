@@ -18,6 +18,7 @@ import { isCleanupCall, validateCall } from './project-runner-calls.mjs';
 import { sanitizeTrajectoryInput, sanitizeTrajectoryResult } from './trajectory-redaction.mjs';
 import { MAX_CLI_CONFIG_BYTES } from '../runner/cli-config.mjs';
 import { SSH_AGENT_TYPES, SSH_COMMAND_TYPES, SSH_CONFIG_NAME, SSH_KEYS_NAME, publicKeyLine, renderSshConfig, validSshGrant } from '../runner/ssh-config.mjs';
+import { SECRET_AGENT_TYPES, SECRET_COMMAND_TYPES, validSecretGrant } from '../runner/secret-config.mjs';
 import { PrecompiledImageBuilder, reservedEnv, normalizePackages, normalizeScript, computeImageKey } from './precompiled-images.mjs';
 
 export { validateCall };
@@ -909,6 +910,7 @@ export class Projects {
     await mkdir(info.dir, { recursive: true, mode: 0o770 });
     await chmod(info.dir, 0o770);
     await unlink(info.socketPath).catch(() => {});
+    await unlink(`${info.dir}/secret-agent.sock`).catch(() => {});
     // Drop any previous run's ssh_config / ssh-keys (including stale modes from before a manager upgrade) before boot.
     await unlink(`${info.dir}/${SSH_CONFIG_NAME}`).catch(error => { if (error?.code !== 'ENOENT') throw error; });
     await rm(`${info.dir}/${SSH_KEYS_NAME}`, { recursive: true, force: true });
@@ -1601,13 +1603,20 @@ export class Projects {
   }
   async operate(repo, action, input) {
     this.validate(repo);
-    // A run's SSH grant (#1379) rides next to a call that starts processes. It is not part of the operation: never
-    // recorded, hashed or replayed, and it reaches the computer only over the daemon's socket.
+    // A run's SSH (#1379) and secret (#1464) grants ride next to calls that start processes. They are not part of the
+    // operation: never recorded, hashed or replayed, and they reach the computer only over the daemon's socket.
     let ssh = null;
     if (input && typeof input === 'object' && Object.hasOwn(input, 'ssh')) {
       const { ssh: grant, ...rest } = input;
       if (action !== 'execute' || ![...SSH_COMMAND_TYPES, ...SSH_AGENT_TYPES].includes(rest.request?.type)) throw new ManagerError('invalid_ssh_grant', 400);
       try { ssh = validSshGrant(grant); } catch { throw new ManagerError('invalid_ssh_grant', 400); }
+      input = rest;
+    }
+    let secrets = null;
+    if (input && typeof input === 'object' && Object.hasOwn(input, 'secrets')) {
+      const { secrets: grant, ...rest } = input;
+      if (action !== 'execute' || ![...SECRET_COMMAND_TYPES, ...SECRET_AGENT_TYPES].includes(rest.request?.type)) throw new ManagerError('invalid_secret_grant', 400);
+      try { secrets = validSecretGrant(grant); } catch { throw new ManagerError('invalid_secret_grant', 400); }
       input = rest;
     }
     if (!['start', 'stop', 'reset', 'delete', 'execute', 'configure', 'refresh'].includes(action) || !/^[a-f0-9]{48}$/.test(input.operation_id || '') || !Number.isSafeInteger(input.generation)) throw new ManagerError('invalid_operation', 400);
@@ -1730,7 +1739,7 @@ export class Projects {
               timeout = command ? (limit === null ? 0 : limit + 60000) : ['workspace_restore','workspace_snapshot','workspace_finalize','workspace_blob','workspace_checkout','workspace_advance','workspace_worktree_create','workspace_worktree_bind','workspace_import_commits','workspace_verify_merge','workspace_git_inspect','workspace_git_export_pack','git_import','tasks_remove','worktrees_remove'].includes(call.type) ? 0 : ['tasks_list','worktrees_list'].includes(call.type) ? 300000 : 90000;
             const containerName = this.names(repo, project.generation).container;
             if (ssh) await this.writeSshConfig(containerName, ssh.targets);
-            result = await this.docker.runner(containerName, { ...request, operation_id: input.operation_id, ...(ssh ? { ssh } : {}) }, timeout);
+            result = await this.docker.runner(containerName, { ...request, operation_id: input.operation_id, ...(ssh ? { ssh } : {}), ...(secrets ? { secrets } : {}) }, timeout);
             if (['tasks_remove', 'worktrees_remove'].includes(call.type) && result.ok && result.result?.removed?.length) {
               // Exclude the pre-cleanup total until the next background check scans the volume.
               // A scan already in flight may have visited the deleted directories too.

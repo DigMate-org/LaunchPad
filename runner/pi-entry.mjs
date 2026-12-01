@@ -245,10 +245,12 @@ try{
       credentialHelper??=await startCredentialHelperServer({agentDir:dir,runToken:helperToken,addSecret:token=>secrets.add(token)});
       const bin=nativeDir+'/bin';await mkdir(bin,{recursive:true,mode:0o700});
       await writeFile(bin+'/gh',`#!/bin/sh\nexec "${process.execPath}" "${new URL('./gh-wrapper.mjs',import.meta.url).pathname}" "$@"\n`,{mode:0o700});
+      if(local)await writeFile(bin+'/bot-secret',`#!/bin/sh\nexec "${process.execPath}" "${new URL('./bot-secret.mjs',import.meta.url).pathname}" "$@"\n`,{mode:0o700});
       const githubHost=typeof config.github_host==='string'&&config.github_host?config.github_host:'github.com';
       const allowHttpGit=Boolean(local&&config.allow_http_git===true);
       const gitCredPath=new URL('./git-credential-bot.mjs',import.meta.url).pathname;
-      const bash=createBashTool(cwd,{spawnHook:ctx=>({...ctx,env:buildGitConfigEnv({...ctx.env,HOME:assistant?homeDirectory:nativeDir,PATH:bin+':'+(ctx.env.PATH??''),BOT_WRAPPER_BIN_DIR:bin,BOT_CREDENTIAL_HELPER_URL:credentialHelper.url,BOT_CREDENTIAL_HELPER_SECRET:credentialHelper.secret,BOT_GITHUB_HOST:githubHost,...(currentRunToken()?{BOT_RUN_TOKEN:currentRunToken()}:{}),...(allowHttpGit?{BOT_ALLOW_HTTP_GIT_CREDENTIAL:'true'}:{}),...(local&&process.env.BOT_REAL_GH_BIN?{BOT_REAL_GH_BIN:process.env.BOT_REAL_GH_BIN}:{})},gitCredPath,allowHttpGit)})});
+      const localSecretEnv=()=>{if(!local)return {};const gw=readGatewayOverride();return typeof gw?.secret_gateway_url==='string'&&typeof gw?.secret_grant==='string'?{BOT_SECRET_GATEWAY_URL:gw.secret_gateway_url,BOT_SECRET_GRANT:gw.secret_grant}:{};};
+      const bash=createBashTool(cwd,{spawnHook:ctx=>({...ctx,env:buildGitConfigEnv({...ctx.env,HOME:assistant?homeDirectory:nativeDir,PATH:bin+':'+(ctx.env.PATH??''),BOT_WRAPPER_BIN_DIR:bin,BOT_CREDENTIAL_HELPER_URL:credentialHelper.url,BOT_CREDENTIAL_HELPER_SECRET:credentialHelper.secret,BOT_GITHUB_HOST:githubHost,...(currentRunToken()?{BOT_RUN_TOKEN:currentRunToken()}:{}),...(allowHttpGit?{BOT_ALLOW_HTTP_GIT_CREDENTIAL:'true'}:{}),...(local&&process.env.BOT_REAL_GH_BIN?{BOT_REAL_GH_BIN:process.env.BOT_REAL_GH_BIN}:{}),...localSecretEnv()},gitCredPath,allowHttpGit)})});
       tools.push({...bash,label:'bash'});
     }
     const fileAccess=native?.fileTools??native?.workspace;
