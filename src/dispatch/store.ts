@@ -59,8 +59,13 @@ export function dispatchStorage(store: Store) {
   if (!cols.has('rule')) store.db.exec('ALTER TABLE dispatch_events ADD COLUMN rule TEXT');
   if (!cols.has('answer_round')) store.db.exec('ALTER TABLE dispatch_events ADD COLUMN answer_round INTEGER NOT NULL DEFAULT 0');
   if (!cols.has('thread_key')) store.db.exec('ALTER TABLE dispatch_events ADD COLUMN thread_key TEXT');
+  // A delivery's events: the webhook's fallback check asks whether its delivery already queued one, and the console's
+  // event list shows each delivery's events. Without this index the first read every event of the project (26 s in
+  // production) and the second scanned the whole table once per listed delivery (7.8 s each). repository_id makes it
+  // the only two-column match for the fallback check, so the planner cannot fall back to a project index.
   store.db.exec(`CREATE INDEX IF NOT EXISTS dispatch_events_thread ON dispatch_events(thread_key,state,created_at);
-    CREATE INDEX IF NOT EXISTS dispatch_events_filtered_created ON dispatch_events(state,created_at) WHERE state='filtered';`);
+    CREATE INDEX IF NOT EXISTS dispatch_events_filtered_created ON dispatch_events(state,created_at) WHERE state='filtered';
+    CREATE INDEX IF NOT EXISTS dispatch_events_delivery ON dispatch_events(delivery_id,repository_id);`);
 }
 
 export interface ThreadTurn {

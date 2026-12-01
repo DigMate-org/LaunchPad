@@ -36,6 +36,11 @@ export function metricsStorage(store: Store): void {
   nullableRepositoryLedger(store);
   if (!store.all('PRAGMA table_info(model_requests)').some(r => r.name === 'service_role_id')) store.db.exec('ALTER TABLE model_requests ADD COLUMN service_role_id TEXT');
   store.db.exec('CREATE INDEX IF NOT EXISTS model_request_service_role ON model_requests(service_role_id,requested_at) WHERE service_role_id IS NOT NULL');
+  // A model's connectivity is its project's latest finished request to it (modelConnectivity, for every model on the roles
+  // page and in get_effective_config). Through model_request_repo_date that read every request of the project since the
+  // model last changed whenever the model had not been used lately: 13–34 s per model in production. Created after
+  // nullableRepositoryLedger, so that a legacy ledger's rebuild does not build it twice.
+  store.db.exec('CREATE INDEX IF NOT EXISTS model_request_repo_model ON model_requests(repository_id,model_id,requested_at)');
 }
 
 /** Ledgers created before service roles have `repository_id TEXT NOT NULL`. SQLite cannot drop a NOT NULL constraint,

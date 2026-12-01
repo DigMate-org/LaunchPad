@@ -17,6 +17,9 @@ import { listBoardIssues, boardIssueDetail } from '../../../../dist/board/issues
 import { beginRun, endRun, traceEvent } from '../../../../dist/tasks/trace.js';
 import { TaskRecords } from '../../../../dist/tasks/service.js';
 import { readFileSync } from 'node:fs';
+import { createHmac } from 'node:crypto';
+import { modelConnectivity } from '../../../../dist/roles/backends.js';
+import { ingest } from '../../../../dist/app/webhook.js';
 
 // Production: latestRoleCandidate joined task_history on 'task_history:'||h.id, which cannot use the key, so every call
 // scanned the whole table (65 ms at 100k rows). The engine's task guard ran it several times a second per task, and with
@@ -533,4 +536,63 @@ test('repository task history pages read tasks_repo_created in order without a t
     assert.match(plan, /SEARCH tasks USING INDEX tasks_repo_created \(repository_id=\?\)/, `${entry.sql}\n${plan}`);
     assert.doesNotMatch(plan, /TEMP B-TREE/, `${entry.sql}\n${plan}`);
   }
+});
+
+// Production: a model's connectivity (the roles page, get_effective_config) read through model_request_repo_date
+// (repository_id=? AND requested_at>?) and checked every request of the project since the model changed for its model id:
+// 13–34 s per model that the project had not used lately.
+test("model connectivity seeks the project's latest finished request to that model", t => {
+  const store = new Store(':memory:', Buffer.alloc(32, 3)); t.after(() => store.close());
+  store.db.exec('PRAGMA foreign_keys=OFF');
+  const request = (id, repository, model, requestedAt, state, finishedAt = null, status = null) => store.run(
+    'INSERT INTO model_requests(id,repository_id,request_id,model_id,model_name,requested_at,finished_at,http_status,state) VALUES(?,?,?,?,?,?,?,?,?)',
+    id, repository, id, model, model, requestedAt, finishedAt, status, state);
+  request('before-change', '101', 'm1', '2026-11-02T00:00:00.000Z', 'succeeded', '2026-11-02T00:00:01.000Z', 200);
+  request('failed', '101', 'm1', '2026-11-10T10:00:00.000Z', 'failed', '2026-11-10T10:00:05.000Z', 502);
+  request('same-time', '101', 'm1', '2026-11-10T10:00:00.000Z', 'succeeded', '2026-11-10T10:00:09.000Z', 200);
+  request('pending', '101', 'm1', '2026-11-10T11:00:00.000Z', 'pending');
+  request('other-model', '101', 'm2', '2026-11-11T00:00:00.000Z', 'failed', '2026-11-11T00:00:01.000Z', 401);
+  request('other-project', '202', 'm1', '2026-11-12T00:00:00.000Z', 'failed', '2026-11-12T00:00:01.000Z', 401);
+  const seen = [], get = store.get.bind(store);
+  store.get = (sql, ...args) => { seen.push(sql); return get(sql, ...args); };
+  const status = modelConnectivity(store, '101', { id: 'm1', model_name: 'm1', updated_at: '2026-11-03T00:00:00.000Z', version: 1 });
+  store.get = get;
+  // The newest finished request of this model in this project; on equal times the later row.
+  assert.deepEqual([status.state, status.source, status.checked_at, status.http_status], ['ok', 'relay', '2026-11-10T10:00:09.000Z', 200]);
+  const [sql] = seen.filter(sql => /FROM model_requests/.test(sql));
+  const plan = store.all('EXPLAIN QUERY PLAN ' + sql).map(row => row.detail).join(' | ');
+  assert.match(plan, /SEARCH model_requests USING INDEX model_request_repo_model \(repository_id=\? AND model_id=\? AND requested_at>\?\)/, plan);
+  assert.doesNotMatch(plan, /TEMP B-TREE/, plan);
+});
+
+// Production: the webhook's subscription fallback asked whether its delivery had already queued a pending dispatch event
+// through dispatch_events_object (repository_id=?), reading every event of the project (26 s), and the console's event
+// list read each listed delivery's events by scanning dispatch_events (7.8 s per row).
+test("a delivery's dispatch events are read through dispatch_events_delivery", async t => {
+  const store = new Store(':memory:', Buffer.alloc(32, 3)); t.after(() => store.close());
+  store.db.exec('PRAGMA foreign_keys=OFF');
+  const now = new Date().toISOString();
+  store.run("INSERT INTO accounts(id,name,type,credentials,created_at) VALUES('acc','Account','bot_account','{}',?)", now);
+  store.run("INSERT INTO endpoints(id,account_id,secret) VALUES('ep','acc',?)", store.secrets.seal({ value: 'secret' }, 'endpoint:ep'));
+  store.run("INSERT INTO repositories(id,full_name,owner_id,account_id) VALUES('101','fixture/project-101','10','acc')");
+  store.run("INSERT INTO policies(repository_id) VALUES('101')");
+  // A waiting task's subscription that this workflow run does not match, so the delivery goes to the fallback check.
+  store.run(`INSERT INTO event_subscriptions(id,repository_id,task_id,events,hints,timeout_at,created_at,updated_at)
+    VALUES('sub','101','task','["workflow_run"]','{"workflow":"elsewhere"}',?,?,?)`, Date.now() + 600_000, now, now);
+  const raw = Buffer.from(JSON.stringify({ action: 'completed', repository: { id: 101, full_name: 'fixture/project-101', owner: { id: 10 } },
+    workflow_run: { id: 8802, name: 'Nightly E2E', path: '.github/workflows/e2e.yml', status: 'completed', conclusion: 'failure', head_sha: 'a'.repeat(40), head_branch: 'main' } }));
+  const signature = 'sha256=' + createHmac('sha256', 'secret').update(raw).digest('hex');
+  const seen = [], get = store.get.bind(store), all = store.all.bind(store);
+  store.get = (sql, ...args) => { seen.push(sql); return get(sql, ...args); };
+  store.all = (sql, ...args) => { seen.push(sql); return all(sql, ...args); };
+  const { status, response } = await ingest(store, 'acc', 'ep', { 'x-github-delivery': 'delivery-1', 'x-github-event': 'workflow_run', 'x-hub-signature-256': signature }, raw, true);
+  const { events } = queries(store, { id: 'admin', role: 'super_admin' }, new URL('http://local/api/events?limit=50'));
+  store.get = get; store.all = all;
+  assert.equal(status, 200);
+  assert.deepEqual(events.map(event => [event.id, event.dispatch.map(item => item.type)]), [[response.record_id, ['subscription.check']]]);
+  const plan = sql => all('EXPLAIN QUERY PLAN ' + sql).map(row => row.detail).join(' | ');
+  const [check] = seen.filter(sql => /FROM dispatch_events WHERE repository_id=\? AND delivery_id=\?/.test(sql));
+  assert.match(plan(check), /^SEARCH dispatch_events USING INDEX dispatch_events_delivery \(delivery_id=\? AND repository_id=\?\)$/, plan(check));
+  const [listed] = seen.filter(sql => /FROM dispatch_events\s+WHERE delivery_id=\?/.test(sql));
+  assert.match(plan(listed), /^SEARCH dispatch_events USING INDEX dispatch_events_delivery \(delivery_id=\?\)/, plan(listed));
 });
