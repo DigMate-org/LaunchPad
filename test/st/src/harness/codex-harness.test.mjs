@@ -85,6 +85,12 @@ function fixture(t, env = {}, config = {}) {
   };
 }
 const results = s => s.get("SELECT count(*) n FROM task_history WHERE type='role_result'").n;
+// Every runner operation (start, poll, stdin, interrupt, reap) is a node process of its own in these tests, so a run's
+// wall-clock length mostly measures process start-up and grows with machine load. Timing assertions below therefore
+// read the harness events' own timestamps, and wide limits only stand in for "never".
+const DEFAULT_CANCEL_GRACE_MS = 5000; // app-server.ts, when cancelGraceMs is not configured
+const TERMINAL_GRACE_MS = 15_000; // for cancels whose terminal does arrive: never waited out by a healthy run
+const HANG_MS = 120_000; // a stop that never ends fails the test instead of holding its set until the set limit
 
 test('Codex app-server: handshake, stdio MCP task tools, thread/turn binding, queryable native items, no private reasoning', async t => {
   const f = fixture(t, { FIXTURE_TOKEN: 'fixture-secret-171', FIXTURE_FRAGMENT: 'true' });
@@ -305,12 +311,11 @@ test('Codex cancel interrupts the turn, waits for the terminal receipt, then rec
     [{ FIXTURE_LATE: 'true' }, 'terminal'],
   ]) {
     await t.test(JSON.stringify(env), async t => {
-      // The fixture answers turn/interrupt and then completes the turn, so a terminal receipt has to cross one
-      // synchronous tools/call round trip. That round trip can outlast the 400 ms knob the rest of this file keeps
-      // (and the 4 s budget at the tool-refusal cases below depends on that knob staying small); only the cancel case
-      // gets a grace wide enough to measure what it is about, and a run that really ignores the interrupt still
-      // reports 'timeout'.
-      const f = fixture(t, env, { cancelGraceMs: 2000 });
+      // A terminal receipt has to cross several runner round trips (each one a node process here, and FIXTURE_LATE adds
+      // a tools/call), which under load outlast the file's 800 ms grace. The cases expecting it get a grace that only a
+      // missing terminal would use up; a run that really ignores the interrupt keeps the short grace and still reports
+      // 'timeout'.
+      const f = fixture(t, env, receipt === 'terminal' ? { cancelGraceMs: TERMINAL_GRACE_MS } : {});
       let cancel = false;
       const run = runRole({ ...f.spec, guard: async () => { if (cancel) throw new TaskError('task_cancelled', 'cancelled'); } }, 'dev', undefined, 'codex');
       // The prompt file is written before the start reply; wait until the client records its turn (or fallback to prompts.jsonl).
@@ -326,9 +331,22 @@ test('Codex cancel interrupts the turn, waits for the terminal receipt, then rec
   }
 });
 
+// A stop whose interrupt the server ignores: one interrupt, ended by the grace timer after the configured 800 ms rather
+// than the 5 s default. Both timestamps are taken in the harness around that wait, so process start-up and teardown do
+// not count.
+function graceStop(f) {
+  const rows = f.s.all("SELECT created_at,data FROM task_history WHERE type='harness_event' ORDER BY id").map(r => ({ at: Date.parse(r.created_at), ...JSON.parse(r.data) }));
+  const requested = rows.filter(e => e.phase === 'interrupt_requested'), receipts = rows.filter(e => e.phase === 'interrupt_receipt');
+  assert.equal(requested.length, 1);
+  assert.deepEqual(receipts.map(e => [e.turnId, e.receipt]), [[requested[0].turnId, 'timeout']], 'the interrupted turn was given up on at the grace timeout');
+  const waited = receipts[0].at - requested[0].at;
+  assert.ok(waited >= 750 && waited < DEFAULT_CANCEL_GRACE_MS, `the configured grace (800 ms) ended the wait, not the 5 s default: ${waited} ms`);
+}
+
 async function stopped(f) {
   const pid = Number(readFileSync(join(f.home, 'pid'), 'utf8'));
-  for (let i = 0; i < 60; i++) {
+  // The run already waited for the kill; the margin is for a busy machine.
+  for (const deadline = Date.now() + 10_000; Date.now() < deadline;) {
     try { process.kill(pid, 0); } catch { break; }
     await new Promise(r => setTimeout(r, 25));
   }
@@ -372,12 +390,10 @@ test('Codex container policy enables native workspace tools, verifies feature/sa
     [{ FIXTURE_WEB_SEARCH: 'true' }, 'codex_builtin_tool_refused', 'codex:webSearch'],
     [{ FIXTURE_SAME_CHUNK: 'true' }, 'codex_builtin_tool_refused', 'codex:dynamicToolCall'],
   ]) {
-    await t.test(code + ' ' + toolName + ' ' + Object.keys(env)[0], async t => {
-      const f = fixture(t, { ...env, FIXTURE_IGNORE_INTERRUPT: 'true' }), begun = Date.now();
+    await t.test(code + ' ' + toolName + ' ' + Object.keys(env)[0], { timeout: HANG_MS }, async t => {
+      const f = fixture(t, { ...env, FIXTURE_IGNORE_INTERRUPT: 'true' });
       await assert.rejects(runRole(f.spec, 'dev', undefined, 'codex'), { code });
-      const ended = Date.now();
-      const interruptedAt = Date.parse(f.s.all("SELECT created_at,data FROM task_history WHERE type='harness_event' ORDER BY id").filter(r => JSON.parse(r.data).phase === 'interrupt_requested').at(-1).created_at);
-      assert.ok(ended - interruptedAt < 3500 && ended - begun < 10000, 'stopped promptly within the grace window, not at the 15s run timeout');
+      graceStop(f);
       const denied = f.s.all("SELECT data FROM task_history WHERE type='capability_denied'").map(r => JSON.parse(r.data));
       assert.ok(denied.some(d => d.tool === toolName), toolName);
       assert.equal(f.lines('responses.jsonl').length, 0, 'no approval request was involved');
@@ -387,13 +403,10 @@ test('Codex container policy enables native workspace tools, verifies feature/sa
   }
 });
 
-test('Codex model reroute stops the run within the grace period even when the interrupt is ignored', async t => {
-  const f = fixture(t, { FIXTURE_REROUTE: 'true', FIXTURE_IGNORE_INTERRUPT: 'true' }), begun = Date.now();
+test('Codex model reroute stops the run within the grace period even when the interrupt is ignored', { timeout: HANG_MS }, async t => {
+  const f = fixture(t, { FIXTURE_REROUTE: 'true', FIXTURE_IGNORE_INTERRUPT: 'true' });
   await assert.rejects(runRole(f.spec, 'dev', undefined, 'codex'), { code: 'codex_model_rerouted' });
-  const ended = Date.now();
-  const interruptedAt = Date.parse(f.s.all("SELECT created_at,data FROM task_history WHERE type='harness_event' ORDER BY id").filter(r => JSON.parse(r.data).phase === 'interrupt_requested').at(-1).created_at);
-  assert.ok(ended - interruptedAt < 3500 && ended - begun < 10000, 'stopped promptly after interrupt_requested, not at the 15s run timeout');
-  assert.deepEqual(f.events().filter(e => e.phase === 'interrupt_receipt').map(e => e.receipt), ['timeout']);
+  graceStop(f);
   await stopped(f);
 });
 
@@ -501,7 +514,7 @@ test('The last known turn survives a reconciliation that found nothing, and a st
     assert.deepEqual(bound(f).reconciled, { turnId: c, recorded: 'startRequested', observed: 'interrupted' });
   });
   await t.test('only a standard turn/started, no usage, then a cancel', async t => {
-    const f = fixture(t, { FIXTURE_START_HANG: 'true' });
+    const f = fixture(t, { FIXTURE_START_HANG: 'true' }, { cancelGraceMs: TERMINAL_GRACE_MS });
     let cancel = false, seen = 0;
     const poll = setInterval(() => { if (existsSync(join(f.home, 'unanswered.jsonl')) && ++seen > 5) cancel = true; }, 20);
     await assert.rejects(runRole({ ...f.spec, guard: async () => { if (cancel) throw new TaskError('task_cancelled', 'cancelled'); } }, 'dev', undefined, 'codex'), { code: 'task_cancelled' });
@@ -778,6 +791,8 @@ test('legacy absolute Harness timeout no longer kills active execution; explicit
   const run = runRole({ ...f.spec, guard: async () => { if (cancel) throw new TaskError('task_cancelled', 'cancelled'); } }, 'dev', undefined, 'codex');
   const observed = run.finally(() => { settled = true; });
   observed.catch(() => {});
+  // Outlast the legacy 1 s timeout counted from the turn start; on a busy machine the start alone can take longer.
+  while (!settled && !f.events().some(e => e.type === 'turn' && e.phase === 'started')) await new Promise(r => setTimeout(r, 20));
   await new Promise(r => setTimeout(r, 1600));
   assert.equal(settled, false);
   assert.ok(f.events().some(e => e.stage === 'legacy_timeout_ignored'));
