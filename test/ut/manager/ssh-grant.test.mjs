@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { createHash, randomBytes } from 'node:crypto';
 import { once } from 'node:events';
 import { createServer } from 'node:http';
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync, existsSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -112,8 +112,11 @@ test('the manager forwards a run\'s SSH grant only to the daemon, writes address
   assert.match(config, /^ {2}Port 22$/m);
   assert.match(config, /^Host lab-board$/m);
   assert.doesNotMatch(config, /ClearAllForwardings/i);
+  assert.equal(statSync(computer).mode & 0o777, 0o750);
   assert.equal(statSync(join(computer, 'ssh_config')).mode & 0o777, 0o640);
+  assert.equal(statSync(join(computer, 'ssh-keys')).mode & 0o777, 0o750);
   assert.deepEqual(readdirSync(join(computer, 'ssh-keys')).sort(), [target.id + '.pub', labBoard.id + '.pub'].sort());
+  for (const id of [target.id, labBoard.id]) assert.equal(statSync(join(computer, 'ssh-keys', id + '.pub')).mode & 0o777, 0o640);
   assert.equal(readFileSync(join(computer, 'ssh-keys', target.id + '.pub'), 'utf8'), `ssh-ed25519 ${key} build-box\n`);
 
   // Neither the ledger, its trajectory files nor the runner journal keep the grant; a replay answers without it.
@@ -329,7 +332,9 @@ test('assistant computers seal /run/bot-runner, forward validated SSH grants, cl
   assert.match(config, /^Match originalhost acme__web--build-box exec /m);
   assert.match(config, /^ {2}HostName acme__web--build-box\.ssh\.bot\.invalid$/m);
   assert.equal(statSync(join(runnerDir, 'ssh_config')).mode & 0o777, 0o640);
+  assert.equal(statSync(join(runnerDir, 'ssh-keys')).mode & 0o777, 0o750);
   assert.deepEqual(readdirSync(join(runnerDir, 'ssh-keys')).sort(), [prefixedTarget.id + '.pub', labBoard.id + '.pub'].sort());
+  for (const id of [prefixedTarget.id, labBoard.id]) assert.equal(statSync(join(runnerDir, 'ssh-keys', id + '.pub')).mode & 0o777, 0o640);
   // Because keep_background=true, the broker still holds the command group until turn release reaps it.
   assert.ok(daemon.ssh.groups.size >= 1);
 
@@ -388,4 +393,59 @@ test('assistant computers seal /run/bot-runner, forward validated SSH grants, cl
   const failedRelease = await acCall('POST', `/v1/assistant-computers/${owner}/release`, { turn: 'turn-2', remove: false });
   assert.equal(failedRelease.state, 'removed');
   assistants.runnerSocket.clearSshConfig = origClear;
+});
+
+test('writeSshConfig and prepareRunnerSocketDir keep group-readable modes (0640/0750) under manager umask 0077', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'mgr-ssh-umask-')), sockets = join(dir, 'sockets');
+  mkdirSync(sockets, { recursive: true, mode: 0o770 });
+  const docker = new FakeDocker();
+  const projects = new Projects({ database: join(dir, 'manager.sqlite'), docker, deployment: 'sshumask', image: 'approved', runnerSockets: sockets });
+  const previousUmask = process.umask(0o077);
+  t.after(async () => {
+    process.umask(previousUmask);
+    await projects.shutdown();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  const cname = 'bot-assistant-umask-check';
+  const runnerDir = join(sockets, projects.runnerSocketKey(cname));
+  const keysDir = join(runnerDir, 'ssh-keys');
+  const configPath = join(runnerDir, 'ssh_config');
+
+  // Fresh write under process.umask(0o077) (production umask in manager/main.mjs & manager/node-agent.mjs):
+  // ssh_config and *.pub must be 0640 and ssh-keys + runnerDir must be 0750 so container uid 10001 (gid 10001) can read them.
+  await projects.writeSshConfig(cname, [target, labBoard]);
+  assert.equal(statSync(runnerDir).mode & 0o777, 0o750);
+  assert.equal(statSync(keysDir).mode & 0o777, 0o750);
+  assert.equal(statSync(configPath).mode & 0o777, 0o640);
+  for (const row of [target, labBoard]) {
+    assert.equal(statSync(join(keysDir, `${row.id}.pub`)).mode & 0o777, 0o640);
+  }
+
+  // Simulate pre-existing restrictive permissions left by an older manager run (0700 dirs, 0600 files), plus an in-flight .tmp file.
+  chmodSync(configPath, 0o600);
+  chmodSync(join(keysDir, `${target.id}.pub`), 0o600);
+  chmodSync(keysDir, 0o700);
+  chmodSync(runnerDir, 0o700);
+  writeFileSync(join(keysDir, 'inflight.pub.deadbeef.tmp'), 'tmp', { mode: 0o600 });
+
+  // Re-writing heals runnerDir, ssh-keys, ssh_config and remaining *.pub, removes stale labBoard.pub, and leaves concurrent .tmp intact.
+  await projects.writeSshConfig(cname, [target]);
+  assert.equal(statSync(runnerDir).mode & 0o777, 0o750);
+  assert.equal(statSync(keysDir).mode & 0o777, 0o750);
+  assert.equal(statSync(configPath).mode & 0o777, 0o640);
+  assert.equal(statSync(join(keysDir, `${target.id}.pub`)).mode & 0o777, 0o640);
+  assert.equal(existsSync(join(keysDir, `${labBoard.id}.pub`)), false);
+  assert.equal(existsSync(join(keysDir, 'inflight.pub.deadbeef.tmp')), true);
+
+  // prepareRunnerSocketDir on container start/restart clears stale ssh_config & ssh-keys even if they were 0600/0700.
+  chmodSync(configPath, 0o600);
+  chmodSync(keysDir, 0o700);
+  const prepared = await projects.prepareRunnerSocketDir({ dir: runnerDir, socketPath: join(runnerDir, 'runner.sock') });
+  assert.equal(statSync(runnerDir).mode & 0o777, 0o770);
+  assert.equal(statSync(join(runnerDir, '.token')).mode & 0o777, 0o640);
+  assert.equal(existsSync(configPath), false);
+  assert.equal(existsSync(keysDir), false);
+  await projects.sealRunnerSocketDir(prepared);
+  assert.equal(statSync(runnerDir).mode & 0o777, 0o750);
 });

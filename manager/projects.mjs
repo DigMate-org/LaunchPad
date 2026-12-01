@@ -909,6 +909,9 @@ export class Projects {
     await mkdir(info.dir, { recursive: true, mode: 0o770 });
     await chmod(info.dir, 0o770);
     await unlink(info.socketPath).catch(() => {});
+    // Drop any previous run's ssh_config / ssh-keys (including stale modes from before a manager upgrade) before boot.
+    await unlink(`${info.dir}/${SSH_CONFIG_NAME}`).catch(error => { if (error?.code !== 'ENOENT') throw error; });
+    await rm(`${info.dir}/${SSH_KEYS_NAME}`, { recursive: true, force: true });
     const token = randomBytes(32).toString('hex');
     const tokenPath = `${info.dir}/.token`;
     await writeFile(tokenPath, token + '\n', { mode: 0o640 });
@@ -924,19 +927,30 @@ export class Projects {
   // The computer's ssh_config and the public keys it names (#1379), written by the manager into the sealed runner
   // directory, so a task cannot change what another run's ssh reads. The images include it from /etc/ssh/ssh_config.d;
   // OpenSSH refuses an included file not owned by root or the caller, or writable by group or others: 0640 as root.
+  // Explicit chmod is required because manager/main.mjs and manager/node-agent.mjs run with process.umask(0o077),
+  // which otherwise strips group bits to 0600/0700 and blocks container uid 10001 (gid 10001) from reading ssh_config.
   async writeSshConfig(containerName, targets) {
     if (!this.runnerSocketsMount) return;
     const dir = `${this.runnerSocketsMount}/${this.runnerSocketKey(containerName)}`, keys = `${dir}/${SSH_KEYS_NAME}`;
     const replace = async (path, content) => {
       const temporary = `${path}.${randomBytes(6).toString('hex')}.tmp`;
-      await writeFile(temporary, content, { mode: 0o640 });
-      await rename(temporary, path).catch(async error => { await unlink(temporary).catch(() => {}); throw error; });
+      try {
+        await writeFile(temporary, content, { mode: 0o640 });
+        await chmod(temporary, 0o640);
+        await rename(temporary, path);
+      } catch (error) {
+        await unlink(temporary).catch(() => {});
+        throw error;
+      }
     };
+    await mkdir(dir, { recursive: true, mode: 0o750 });
+    await chmod(dir, 0o750);
     await mkdir(keys, { recursive: true, mode: 0o750 });
+    await chmod(keys, 0o750);
     const wanted = new Set(targets.map(row => `${row.id}.pub`));
     for (const row of targets) await replace(`${keys}/${row.id}.pub`, publicKeyLine(row));
     await replace(`${dir}/${SSH_CONFIG_NAME}`, renderSshConfig(targets));
-    for (const name of await readdir(keys).catch(() => [])) if (!wanted.has(name)) await unlink(`${keys}/${name}`).catch(() => {});
+    for (const name of await readdir(keys).catch(() => [])) if (name.endsWith('.pub') && !wanted.has(name)) await unlink(`${keys}/${name}`).catch(() => {});
   }
   async clearSshConfig(containerName) {
     if (!this.runnerSocketsMount) return;
