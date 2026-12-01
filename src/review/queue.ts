@@ -482,7 +482,8 @@ function labeledDevelopment(store: Store, repositoryId: string, payload: any, nu
  */
 function developmentOffer(store: Store, repositoryId: string, issue: any, number: number, delivery: string) {
   if (issue?.state !== 'open' || issue.pull_request) return null;
-  const review = store.get("SELECT id,result FROM tasks WHERE repository_id=? AND object_number=? AND status='succeeded' AND (kind='review.issue' OR (kind='task.request' AND json_extract(input,'$.delivery')='review')) ORDER BY created_at DESC LIMIT 1", repositoryId, number);
+  // `+created_at`: board_task_object for the Issue's tasks, not the repository's tasks in created order (#1457).
+  const review = store.get("SELECT id,result FROM tasks WHERE repository_id=? AND object_number=? AND status='succeeded' AND (kind='review.issue' OR (kind='task.request' AND json_extract(input,'$.delivery')='review')) ORDER BY +created_at DESC LIMIT 1", repositoryId, number);
   const result = review?.result ? JSON.parse(review.result) : null, assignees = assigneesOf(issue);
   if (!actionsDevelopmentAllowed(store, repositoryId, number)) return null;
   const option: CreateOption = { id: 'development', work: 'development.issue', title: `开发 Issue #${number}`,

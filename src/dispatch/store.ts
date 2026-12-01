@@ -599,6 +599,8 @@ export function continuations(store: Store, event: Record<string, any>): Continu
     ? rawActive.filter(t => t.kind !== 'task.request' || taskPermissions(store, t).writes.some((w: string) => w === 'pull_request' || w === 'actions_rerun'))
     : rawActive;
   const seenIds = new Set(active.map(t => String(t.id)));
+  // The linked object's tasks below sort by `+t.created_at`: without statistics SQLite would rather walk all the
+  // repository's tasks in tasks_repo_created order than sort the object's few tasks from board_task_object (#1457).
   if (objectType === 'pr') {
     const owned = store.hasTable('bot_pull_requests')
       ? store.get('SELECT source_task_id FROM bot_pull_requests WHERE repository_id=? AND number=?', repo, objectNumber)
@@ -624,7 +626,7 @@ export function continuations(store: Store, event: Record<string, any>): Continu
            AND (t.kind='development.issue' OR (t.kind='task.request' AND json_extract(t.input,'$.target.type')='issue'
              AND EXISTS (SELECT 1 FROM task_write_grants g WHERE g.task_id=t.id AND json_valid(g.writes) AND EXISTS (SELECT 1 FROM json_each(g.writes) WHERE value='pull_request'))))
            AND t.status IN (${activeStates.map(() => '?').join(',')})
-           ORDER BY t.created_at DESC,t.rowid DESC`,
+           ORDER BY +t.created_at DESC,t.rowid DESC`,
           repo, rootIssue, ...activeStates,
         );
         for (const row of linkedIssueDev) if (!seenIds.has(String(row.id))) { seenIds.add(String(row.id)); active.push(row); }
@@ -640,7 +642,7 @@ export function continuations(store: Store, event: Record<string, any>): Continu
          AND (t.kind='development.pr' OR (t.kind='task.request' AND json_extract(t.input,'$.target.type')='pr'
            AND EXISTS (SELECT 1 FROM task_write_grants g WHERE g.task_id=t.id AND json_valid(g.writes) AND EXISTS (SELECT 1 FROM json_each(g.writes) WHERE value='pull_request'))))
          AND t.status IN (${activeStates.map(() => '?').join(',')})
-         ORDER BY t.created_at DESC,t.rowid DESC`,
+         ORDER BY +t.created_at DESC,t.rowid DESC`,
         repo, ...botPrs, ...activeStates,
       );
       for (const row of linkedPrDev) if (!seenIds.has(String(row.id))) { seenIds.add(String(row.id)); active.push(row); }
@@ -712,12 +714,14 @@ export function dispatchContext(store: Store, event: Row): DispatchContext {
         ]),
       ]
     : [];
+  // `+created_at`: without statistics SQLite would rather walk all the repository's tasks in tasks_repo_created order than
+  // sort the objects' few tasks; this leaves it board_task_object (#1457).
   const related = relatedNumbers.length
     ? store.all(
         `SELECT id,kind,status,summary,error_code,created_at,updated_at,result FROM tasks
          WHERE repository_id=? AND object_number IN (${relatedNumbers.map(() => '?').join(',')})
          AND kind NOT IN ('release.observe','release.notes','actions.failures')
-         ORDER BY created_at DESC,rowid DESC LIMIT 8`,
+         ORDER BY +created_at DESC,rowid DESC LIMIT 8`,
         event.repository_id,
         ...relatedNumbers,
       ).map(task => {

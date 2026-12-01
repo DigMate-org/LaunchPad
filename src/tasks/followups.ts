@@ -58,9 +58,10 @@ export function objectFacts(s:Store,repo:string,target:ObjectRef){
  const pr=target.type==='pull_request',kinds=pr?['review.pr','workflow.pr','development.pr','task.request']:['review.issue','workflow.issue','development.issue','task.request'];
  const owned=!!s.get(pr?'SELECT 1 FROM bot_pull_requests WHERE repository_id=? AND number=?':'SELECT 1 FROM actions_failure_issues WHERE repository_id=? AND number=?',repo,target.number);
  // Only the parts that matter are extracted: a task input can be large, and this runs inside the acceptance transaction.
+ // `+created_at` keeps SQLite (no statistics) on board_task_object instead of the repository's tasks in created order (#1457).
  const rows=s.all(`SELECT json_extract(input,'$.object') object,json_extract(input,'$.pull_request') pull_request,json_extract(input,'$.issue') issue,
   json_extract(input,'$.comment') comment,json_extract(input,'$.review') review FROM tasks
-  WHERE repository_id=? AND object_number=? AND kind IN (?,?,?,?) AND json_valid(input) ORDER BY created_at DESC,id LIMIT 20`,repo,target.number,...kinds);
+  WHERE repository_id=? AND object_number=? AND kind IN (?,?,?,?) AND json_valid(input) ORDER BY +created_at DESC,id LIMIT 20`,repo,target.number,...kinds);
  const parse=(value:unknown)=>{try{return typeof value==='string'?JSON.parse(value):null;}catch{return null;}};
  let latest:any=null;const authored:string[]=[];
  for(const row of rows){
@@ -162,7 +163,8 @@ export function recordFollowupRelation(s:Store,parent:Row,candidate:Candidate,re
 export function followupTarget(s:Store,parent:Row,candidate:Candidate,residual:Residual,decision:FollowupDecision):Row|undefined{
  let target=decision.task_id?s.get('SELECT * FROM tasks WHERE id=? AND repository_id=?',decision.task_id,parent.repository_id):undefined;
  if(!target&&decision.issue_url)target=s.get(`SELECT t.* FROM tasks t JOIN task_relations r ON r.target_task_id=t.id WHERE t.repository_id=? AND r.issue_url=? AND t.status NOT IN ('completed','succeeded','pr_opened','cancelled','superseded') ORDER BY t.created_at,t.id LIMIT 1`,parent.repository_id,decision.issue_url);
- if(!target&&decision.issue_url){const number=Number(decision.issue_url.split('/').at(-1));target=s.get("SELECT * FROM tasks WHERE repository_id=? AND object_number=? AND (kind LIKE 'development.%' OR kind='task.request') AND status NOT IN ('completed','succeeded','pr_opened','cancelled','superseded') ORDER BY created_at,id LIMIT 1",parent.repository_id,number);}
+ // `+created_at`: board_task_object for the Issue's tasks, not the repository's tasks in created order (#1457).
+ if(!target&&decision.issue_url){const number=Number(decision.issue_url.split('/').at(-1));target=s.get("SELECT * FROM tasks WHERE repository_id=? AND object_number=? AND (kind LIKE 'development.%' OR kind='task.request') AND status NOT IN ('completed','succeeded','pr_opened','cancelled','superseded') ORDER BY +created_at,id LIMIT 1",parent.repository_id,number);}
  return target;
 }
 export const completedFollowupTarget=(target:Row)=>done.includes(target.status);

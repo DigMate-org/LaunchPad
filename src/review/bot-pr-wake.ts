@@ -3239,7 +3239,7 @@ interface LocalBotPrInspection {
   hasPriorObstacle: boolean;
 }
 
-function inspectLocalBotPrTasks(
+export function inspectLocalBotPrTasks(
   store: Store,
   repositoryId: string,
   verified: VerifiedBotPr,
@@ -3251,17 +3251,23 @@ function inspectLocalBotPrTasks(
   prevState: Row | undefined,
 ): LocalBotPrInspection {
   const redactor = registeredRedactor(store);
+  // The PR's own tasks and the task that opened it. Written as `object_number=? AND … OR id=?`, the number could not use
+  // an index and every task of the repository was read (#1457): each half now has its own index, and the union is the
+  // same set of rows, in the same order.
   const prTasks = store.all(
     `SELECT id,repository_id,kind,status,summary,head_sha,error_code,input,result,created_at,updated_at
      FROM tasks
-     WHERE repository_id=? AND (
-       (object_number=? AND (kind LIKE '%.pr' OR (kind='task.request' AND json_extract(input,'$.target.type')='pr')))
-       OR id=?
+     WHERE rowid IN (
+       SELECT rowid FROM tasks WHERE repository_id=? AND object_number=?
+         AND (kind LIKE '%.pr' OR (kind='task.request' AND json_extract(input,'$.target.type')='pr'))
+       UNION ALL
+       SELECT rowid FROM tasks WHERE id=? AND repository_id=?
      )
      ORDER BY updated_at DESC, rowid DESC LIMIT 10`,
     repositoryId,
     verified.number,
     String(verified.owned.source_task_id || ''),
+    repositoryId,
   );
   const issueActiveTasks = rootIssue
     ? store.all(

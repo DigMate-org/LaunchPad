@@ -7,7 +7,7 @@ import { materializeSkillSet, NATIVE_SKILL_HARNESSES, projectSkillMountReady, pr
 import { harnessAccess } from '../harness/access.js';
 import { covers, projectCeiling, withinCeiling } from '../projects/ceiling.js';
 import { githubReadScopes, githubWriteAllowed, permitsTool } from '../roles/permissions.js';
-import type { Store } from '../storage/database.js';
+import type { Row, Store } from '../storage/database.js';
 import { dispatchScope } from '../storage/trajectories.js';
 import { Redactor, TaskError } from '../agent/common.js';
 import { selectedModel } from '../agent/model.js';
@@ -155,6 +155,33 @@ const dispatchProjectTaskTools = {
 };
 
 const TERMINAL_TASK_STATUSES = new Set(['succeeded', 'pr_opened', 'completed', 'cancelled', 'superseded']);
+
+/**
+ * The rows of a dispatch `list_project_tasks` page, newest first. `status` is one status, or `active` for every
+ * non-terminal one; `objectNumber` an Issue or PR number.
+ */
+export function dispatchProjectTaskRows(store: Store, repositoryId: string, filter: { status?: string; objectNumber?: number }, limit: number, offset: number): Row[] {
+  const clauses = ['t.repository_id=?'];
+  const params: (string | number)[] = [repositoryId];
+  if (filter.status === 'active') clauses.push("t.status NOT IN ('succeeded','pr_opened','completed','cancelled','superseded')");
+  else if (filter.status !== undefined) { clauses.push('t.status=?'); params.push(filter.status); }
+  // A task.request for an Issue or a PR stores its number in object_number like every other task (TaskCommands.create),
+  // so the number needs no json_extract of each input. Without statistics SQLite would rather walk all the repository's
+  // tasks in tasks_repo_created order than sort an object's few tasks; `+t.created_at` leaves it board_task_object (#1457).
+  if (filter.objectNumber !== undefined) { clauses.push('t.object_number=?'); params.push(filter.objectNumber); }
+  return store.all(
+    `SELECT t.id,t.kind,t.status,t.phase,t.summary,t.object_number,t.input,t.created_at,t.updated_at,
+            r.revision
+     FROM tasks t
+     LEFT JOIN task_records r ON r.task_id=t.id
+     WHERE ${clauses.join(' AND ')}
+     ORDER BY ${filter.objectNumber !== undefined ? '+' : ''}t.created_at DESC,t.rowid DESC
+     LIMIT ? OFFSET ?`,
+    ...params,
+    limit,
+    offset,
+  );
+}
 
 const registerRule = fn(
   'register_rule',
@@ -336,36 +363,17 @@ export async function managerDecision(store: Store, context: DispatchContext, gi
     if (!Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(limit) || limit < 1 || limit > 50) {
       return { error: 'invalid_pagination' };
     }
-    const clauses = ['t.repository_id=?'];
-    const params: (string | number)[] = [repositoryId];
+    const filter: { status?: string; objectNumber?: number } = {};
     if (args.status !== undefined) {
       if (typeof args.status !== 'string' || !args.status.trim() || args.status.length > 64) return { error: 'invalid_arguments' };
-      const st = args.status.trim();
-      if (st === 'active') {
-        clauses.push("t.status NOT IN ('succeeded','pr_opened','completed','cancelled','superseded')");
-      } else {
-        clauses.push('t.status=?');
-        params.push(st);
-      }
+      filter.status = args.status.trim();
     }
     if (args.object_number !== undefined) {
       const num = Number(args.object_number);
       if (!Number.isSafeInteger(num) || num < 1) return { error: 'invalid_arguments' };
-      clauses.push("(t.object_number=? OR json_extract(t.input,'$.target.number')=?)");
-      params.push(num, num);
+      filter.objectNumber = num;
     }
-    const rows = store.all(
-      `SELECT t.id,t.kind,t.status,t.phase,t.summary,t.object_number,t.input,t.created_at,t.updated_at,
-              r.revision
-       FROM tasks t
-       LEFT JOIN task_records r ON r.task_id=t.id
-       WHERE ${clauses.join(' AND ')}
-       ORDER BY t.created_at DESC,t.rowid DESC
-       LIMIT ? OFFSET ?`,
-      ...params,
-      limit + 1,
-      offset,
-    );
+    const rows = dispatchProjectTaskRows(store, repositoryId, filter, limit + 1, offset);
     const hasBotPrTable = store.hasTable('bot_pull_requests');
     const page = rows.slice(0, limit).map(row => {
       let parsed: any = {};
