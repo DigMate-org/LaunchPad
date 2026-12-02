@@ -201,10 +201,11 @@ export function taskTrace(store:Store,taskId:string,url:URL,section:string,acces
   let sql='task_id=? AND id>?';const args:any[]=[taskId,after];
   for(const [param,col] of [['run_id','run_id'],['type','type']]){const v=url.searchParams.get(param!);if(v){sql+=` AND ${col}=?`;args.push(v);}}
   for(const field of ['revision','candidate_id']){const value=url.searchParams.get(field);if(value){const filter=field==='revision'?Number(value):value;if(field==='revision'&&(!Number.isSafeInteger(filter)||Number(filter)<1))fail(400,'invalid_task_revision');sql+=` AND (json_extract(data,'$.${field}')=? OR run_id IN(SELECT id FROM task_runs WHERE ${field}=? AND task_id=?)${field==='candidate_id'?" OR (type='candidate' AND json_extract(data,'$.id')=?)":''})`;args.push(filter,filter,taskId,...(field==='candidate_id'?[filter]:[]));}}
-  const rows=store.all(`SELECT id,task_id,type,created_at,run_id,actor,source_ref,caused_by,schema_version,length(data) AS body_chars,CASE WHEN length(data)<=8192 THEN data END AS data FROM task_history WHERE ${sql} ORDER BY id LIMIT ?`,...args,limit+1),more=rows.length>limit;rows.splice(limit);
+  const rows=store.all(`SELECT id,task_id,type,created_at,run_id,actor,source_ref,caused_by,schema_version,length(data) AS body_chars,CASE WHEN length(data)<=8192 OR type='candidate' AND length(data)<=65536 THEN data END AS data FROM task_history WHERE ${sql} ORDER BY id LIMIT ?`,...args,limit+1),more=rows.length>limit;rows.splice(limit);
   // A snapshot whose body is in a trajectory file counts the body it stands for: a small one is expanded and shown
-  // inline like before, a large one is left to the source view.
-  for(const r of rows){const bytes=r.data?historyRefBytes(store,r):null;if(bytes===null)continue;
+  // inline like before, a large one is left to the source view. A candidate keeps its large values as blobs (#1403):
+  // its row is read up to 64 KiB to count them; a longer row has not been migrated and holds its whole body.
+  for(const r of rows){const bytes=r.data?historyRefBytes(store,r):null;if(bytes===null){if(String(r.data??'').length>8192)r.data=null;continue;}
     if(bytes>65536){r.body_chars=bytes;r.data=null;continue;}
     try{const expanded=historyData(store,r);r.body_chars=expanded.length;if(expanded.length>8192)r.data=null;}catch{r.data=null;}}
   return {events:rows.map(r=>({...r,event_id:'task_history:'+r.id,data:r.data&&url.searchParams.get('include_data')==='1'?sourceView('task_history:'+r.id).data??{body_omitted:true,missing_reason:'role_private'}:{body_omitted:true,source:'task_history:'+r.id,characters:r.body_chars},caused_by:JSON.parse(r.caused_by)})),next_after:more?rows.at(-1)!.id:null,coverage:{legacy_run_links_may_be_missing:true}};

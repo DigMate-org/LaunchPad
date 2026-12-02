@@ -106,7 +106,7 @@ async function migrate(store, options = {}) {
   migration.start();
   for (let i = 0; i < 2000; i++) {
     const state = store.get('SELECT value FROM settings WHERE key=?', migrationKey);
-    if (state && ['task_tools', 'role_conversation_operations', 'model_requests', 'task_logs', 'task_history', 'task_history_candidates', 'task_history_copies'].every(name => JSON.parse(state.value).phases[name]?.finished_at) && JSON.parse(state.value).phases.tasks?.finished_at) break;
+    if (state && ['task_tools', 'role_conversation_operations', 'model_requests', 'task_logs', 'task_history', 'task_history_candidates', 'task_history_copies', 'task_records_bodies', 'task_history_candidate_bodies'].every(name => JSON.parse(state.value).phases[name]?.finished_at) && JSON.parse(state.value).phases.tasks?.finished_at) break;
     await new Promise(resolve => setTimeout(resolve, 10));
   }
   await migration.stop();
@@ -439,6 +439,44 @@ test('operation history copies become pointers to their task_tools rows and read
     assert.ok(matched.length, `prepared ${statement}`);
     for (const sql of matched) assert.match(fresh.all('EXPLAIN QUERY PLAN ' + sql).map(row => row.detail).join(' | '), plan, sql);
   }
+});
+
+// Phase 3b: a deployment that ran phase 3a keeps its candidates' file lists as blobs, but their claims, evidence results
+// and report text inline. Its 3a phases are finished at the end of the tables; the 3b phases move the rest.
+test('candidate bodies written before phase 3b move to blobs and read the same', async t => {
+  const store = open(t, database(t));
+  store.run("INSERT INTO accounts VALUES('a','Fixture','bot_account',NULL,'{}','2026-01-01')");
+  store.run("INSERT INTO repositories VALUES('101','fixture/project','10','a')");
+  const list = Array.from({ length: 60 }, (_, i) => ({ path: `src/module-${i}/file-${i}.ts`, sha: 'a'.repeat(40) })), big = label => label + ':' + 'x'.repeat(3000);
+  const candidate = id => ({ id, revision: 1, artifacts: [{ kind: 'report', reference: 'r', version: 'v', content: { summary: big('report ' + id), findings: [] } },
+    { kind: 'code', reference: 'task:' + id, version: 'b'.repeat(40), content: { files: store.trajectories.putBlob(list, '101'), local_sha: 'd'.repeat(40) } }],
+    evidence: [{ source: 'task_history:1', version: 'v', verified: true, result: { output: big('log ' + id) } }], claims: { summary: big('claims ' + id) }, created_at: 'now' });
+  for (const [task, text] of [['a', JSON.stringify(candidate('a'))], ['b', JSON.stringify(candidate('b'))], ['spaced', JSON.stringify(candidate('spaced'), null, 1)]]) {
+    store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,input) VALUES(?,'101','task.request','running','Fixture','{}')", task);
+    store.run('UPDATE task_records SET candidate=? WHERE task_id=?', text, task);
+    store.run("INSERT INTO task_history(task_id,type,data,created_at) VALUES(?,'candidate',?,'now')", task, text);
+  }
+  const done = table => ({ cursor: store.get(`SELECT max(rowid) n FROM ${table}`).n, migrated: 0, skipped: 0, failed: 0, bytes: 0, last_error: null, finished_at: '2026-12-01T15:21:56.012Z' });
+  store.run('INSERT OR REPLACE INTO settings(key,value) VALUES(?,?)', migrationKey, JSON.stringify({ started_at: '2026-12-01T15:00:00Z', updated_at: null, rate: 0,
+    phases: { task_records_files: done('task_records'), task_history_candidates: done('task_history') } }));
+  const records = new TaskRecords(store);
+  const view = () => ['a', 'b', 'spaced'].map(task => [records.get(task).candidate, JSON.stringify(resolvedTaskCandidate(store, records.get(task).candidate)),
+    store.all("SELECT * FROM task_history WHERE task_id=? AND type='candidate'", task).map(row => historyData(store, row)),
+    taskTrace(store, task, new URL(`http://local/api/tasks/${task}/events?type=candidate`), 'events').events.map(event => event.data.characters)]);
+  const before = view(), spaced = store.get("SELECT candidate FROM task_records WHERE task_id='spaced'").candidate;
+  await migrate(store);
+  assert.deepEqual(view(), before);
+  const phases = finished(store).phases;
+  assert.deepEqual([phases.task_records_bodies.migrated, phases.task_history_candidate_bodies.migrated, phases.task_records_bodies.failed, phases.task_history_candidate_bodies.failed], [2, 2, 0, 0]);
+  assert.deepEqual([phases.task_records_files.migrated, phases.task_history_candidates.migrated], [0, 0], 'the 3a phases had finished');
+  for (const task of ['a', 'b']) {
+    for (const text of [store.get('SELECT candidate FROM task_records WHERE task_id=?', task).candidate, store.get("SELECT data FROM task_history WHERE task_id=? AND type='candidate'", task).data]) {
+      const row = JSON.parse(text);
+      assert.ok(row.artifacts[0].content.summary.$blob && row.evidence[0].result.$blob && row.claims.summary.$blob && row.artifacts[1].content.files.$blob);
+      assert.ok(text.length < 1500, String(text.length));
+    }
+  }
+  assert.equal(store.get("SELECT candidate FROM task_records WHERE task_id='spaced'").candidate, spaced, 'a row that is not its own JSON text stays');
 });
 
 test('the migration reads tables by rowid ranges', t => {

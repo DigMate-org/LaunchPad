@@ -41,49 +41,95 @@ export const inputBlobHashes = (text: string): string[] => {
   return [...inputBlobKeys, ...inputBlobObjectKeys].map(key => stored?.[key]).filter(isBlobRef).map(ref => ref.$blob);
 };
 
-// A task_records candidate (#1403): the file lists of its code and files artifacts (artifacts[].content.files,
-// snapshot_files, skipped_files; about 1.1 MB per candidate in production) are stored as content-addressed blobs, and
-// every other field stays in the row, so readers of kind, reference, version, the shas or source_workspace_id read the
-// row as before. The task_history copy of a submitted candidate is stored the same way. Readers that need the files
-// themselves call resolvedTaskCandidate; the candidate id hashes the full artifacts and does not change.
+// A task_records candidate (#1403). Every value of it larger than 2 KiB is stored as a content-addressed blob, and the
+// row keeps a reference ({$blob, bytes}) where the value was, so readers of ids, kinds, references, versions, shas and
+// source_workspace_id read the row as before. Values are taken at fixed places ("slots"): each key of an artifact's
+// content (the content itself when it is not an object), each evidence result, and each key of the claims (the claims
+// themselves when not an object). The task_history copy of a submitted candidate is stored the same way and shares the
+// blobs. The candidate id hashes the full candidate and does not change.
+//
+// Two kinds of slots read back differently. The file lists of code and files artifacts (files, snapshot_files,
+// skipped_files; about 1 MB per candidate in production) stay references when the record is read: the few readers
+// that need them call resolvedTaskCandidate. Every other value (a "body": a report's text, an evidence result, the
+// claims) is read back with the record by candidateWithBodies, so readers see the candidate as it was submitted.
 const fileArtifact = (artifact: any) => (artifact?.kind === 'code' || artifact?.kind === 'files') && artifact.content && typeof artifact.content === 'object' && !Array.isArray(artifact.content);
+const plainObject = (value: unknown): value is Record<string, any> => !!value && typeof value === 'object' && !Array.isArray(value);
+const largeValue = (value: unknown) => value !== undefined && JSON.stringify(value).length > inputBlobBytes;
 
-/** A candidate with its large artifact file lists replaced by blob references; the same object when nothing is moved. */
-export function storedTaskCandidate<T>(store: Store, candidate: T, repositoryId: string): T {
-  const artifacts = (candidate as any)?.artifacts;
-  if (!Array.isArray(artifacts)) return candidate;
-  let moved = false;
-  const next = artifacts.map((artifact: any) => {
-    if (!fileArtifact(artifact)) return artifact;
-    let content: any = null;
-    for (const key of candidateBlobKeys) {
-      const value = artifact.content[key];
-      if (Array.isArray(value) && JSON.stringify(value).length > inputBlobBytes) (content ??= { ...artifact.content })[key] = store.trajectories.putBlob(value, repositoryId);
-    }
-    if (!content) return artifact;
-    moved = true;
-    return { ...artifact, content };
+/** A reference this module wrote into a candidate slot: exactly {$blob: <sha256>, bytes}. */
+const slotRef = (value: unknown): value is { $blob: string; bytes: number } =>
+  plainObject(value) && /^[a-f0-9]{64}$/.test(String(value.$blob)) && typeof value.bytes === 'number' && Object.keys(value).length === 2;
+
+/**
+ * The candidate with each slot's value replaced by what `map` returns for it (files: whether the slot is a file list);
+ * the same object when nothing changes. Keys keep their order, so a candidate read back serializes to the same text.
+ */
+function mapCandidateSlots<T>(candidate: T, map: (value: unknown, files: boolean) => unknown): T {
+  if (!plainObject(candidate)) return candidate;
+  let changed = false;
+  const slot = (value: unknown, files: boolean) => { const next = map(value, files); if (next !== value) changed = true; return next; };
+  const keys = (object: Record<string, any>, files: (key: string) => boolean) => {
+    let out: Record<string, any> | null = null;
+    for (const [key, value] of Object.entries(object)) { const next = slot(value, files(key)); if (next !== value) (out ??= { ...object })[key] = next; }
+    return out ?? object;
+  };
+  const next: Record<string, any> = { ...candidate };
+  if (Array.isArray(next.artifacts)) next.artifacts = next.artifacts.map((artifact: any) => {
+    if (!plainObject(artifact) || artifact.content === undefined) return artifact;
+    // A content kept whole as a blob is a reference, itself an object: it is one slot, not an object of slots.
+    const content = plainObject(artifact.content) && !slotRef(artifact.content)
+      ? keys(artifact.content, key => fileArtifact(artifact) && (candidateBlobKeys as readonly string[]).includes(key)) : slot(artifact.content, false);
+    return content === artifact.content ? artifact : { ...artifact, content };
   });
-  return moved ? { ...(candidate as any), artifacts: next } : candidate;
+  if (Array.isArray(next.evidence)) next.evidence = next.evidence.map((entry: any) => {
+    if (!plainObject(entry) || entry.result === undefined) return entry;
+    const result = slot(entry.result, false);
+    return result === entry.result ? entry : { ...entry, result };
+  });
+  if (plainObject(next.claims) && !slotRef(next.claims)) next.claims = keys(next.claims, () => false);
+  else if (next.claims !== undefined) next.claims = slot(next.claims, false);
+  return changed ? next as T : candidate;
 }
 
-/** A candidate with every file list it keeps as a blob read back, in place, so it reads (and hashes) like the original. */
+// A blob never changes once written (its name is its hash), and bodies are read with every record read: the values of
+// the most recently read ones are kept per store, and each reader gets its own copy.
+const bodyCache = new WeakMap<Store, Map<string, { value: unknown; bytes: number }>>();
+const bodyCacheBytes = 16 * 1024 * 1024;
+function slotValue(store: Store, ref: { $blob: string; bytes: number }): unknown {
+  let cache = bodyCache.get(store);
+  if (!cache) bodyCache.set(store, cache = new Map());
+  const hit = cache.get(ref.$blob);
+  if (hit) { cache.delete(ref.$blob); cache.set(ref.$blob, hit); return structuredClone(hit.value); }
+  const value = store.trajectories.getBlob(ref.$blob);
+  if (ref.bytes <= 256 * 1024) {
+    cache.set(ref.$blob, { value, bytes: ref.bytes });
+    let total = 0; for (const entry of cache.values()) total += entry.bytes;
+    for (const [hash, entry] of cache) { if (total <= bodyCacheBytes) break; cache.delete(hash); total -= entry.bytes; }
+    return structuredClone(value);
+  }
+  return value;
+}
+
+/** A candidate with every value over 2 KiB replaced by a blob reference; the same object when nothing is moved. */
+export function storedTaskCandidate<T>(store: Store, candidate: T, repositoryId: string): T {
+  return mapCandidateSlots(candidate, value => slotRef(value) || !largeValue(value) ? value : store.trajectories.putBlob(value, repositoryId));
+}
+
+/** A stored candidate with its bodies read back and its file lists left as references: what a task record holds. */
+export function candidateWithBodies<T>(store: Store, candidate: T): T {
+  return mapCandidateSlots(candidate, (value, files) => !files && slotRef(value) ? slotValue(store, value) : value);
+}
+
+/** A stored candidate with every value it keeps as a blob read back, so it reads (and hashes) like the original. */
 export function resolvedTaskCandidate<T>(store: Store, candidate: T): T {
-  const artifacts = (candidate as any)?.artifacts;
-  if (!Array.isArray(artifacts) || !artifacts.some((artifact: any) => fileArtifact(artifact) && candidateBlobKeys.some(key => isBlobRef(artifact.content[key])))) return candidate;
-  return { ...(candidate as any), artifacts: artifacts.map((artifact: any) => {
-    if (!fileArtifact(artifact) || !candidateBlobKeys.some(key => isBlobRef(artifact.content[key]))) return artifact;
-    const content = { ...artifact.content };
-    for (const key of candidateBlobKeys) if (isBlobRef(content[key])) content[key] = blobValue(store, content[key]);
-    return { ...artifact, content };
-  }) };
+  return mapCandidateSlots(candidate, value => slotRef(value) ? slotValue(store, value) : value);
 }
 
 /** The blobs a stored candidate refers to, and their total size. */
 export function taskCandidateBlobs(candidate: any): { hashes: string[]; bytes: number } {
-  const refs = (Array.isArray(candidate?.artifacts) ? candidate.artifacts : []).filter(fileArtifact)
-    .flatMap((artifact: any) => candidateBlobKeys.map(key => artifact.content[key]).filter(isBlobRef));
-  return { hashes: refs.map((ref: { $blob: string }) => ref.$blob), bytes: refs.reduce((sum: number, ref: { bytes: number }) => sum + Number(ref.bytes || 0), 0) };
+  const refs: { $blob: string; bytes: number }[] = [];
+  mapCandidateSlots(candidate, value => { if (slotRef(value)) refs.push(value); return value; });
+  return { hashes: refs.map(ref => ref.$blob), bytes: refs.reduce((sum, ref) => sum + Number(ref.bytes || 0), 0) };
 }
 
 /** A task input value that may be a blob reference. */

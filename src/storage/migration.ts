@@ -337,6 +337,11 @@ export class PayloadMigration {
       { name: 'task_history_copies', table: 'task_history',
         select: "id,task_id,type,source_ref,octet_length(data) AS data_bytes,CASE WHEN type='operation' AND octet_length(data)<=8192 THEN data END AS data",
         move: row => row.type === 'operation' ? this.operationCopy(row) : row.type === 'runtime_log' ? this.logCopy(row) : null },
+      // A candidate's other values over 2 KiB (claims, evidence results, report text) become blobs too (#1403, phase 3b).
+      // The phases above already walked these tables, and a cursor never goes back.
+      { name: 'task_records_bodies', table: 'task_records', maxRows: 4, move: row => this.candidateMove(row, 'task_records', 'candidate', 'task_id') },
+      { name: 'task_history_candidate_bodies', table: 'task_history', maxRows: 4, select: "id,task_id,type,CASE WHEN type='candidate' THEN data END AS data",
+        move: row => row.type === 'candidate' ? this.candidateMove(row, 'task_history', 'data', 'id') : null },
     ];
   }
   /**
@@ -361,13 +366,19 @@ export class PayloadMigration {
     if (!line || !this.store.get('SELECT 1 FROM task_logs WHERE id=? AND task_id=?', line, row.task_id)) return null;
     return { refs: [], bytes: Number(row.data_bytes ?? 0), apply: () => this.store.run("DELETE FROM task_history WHERE id=? AND type='runtime_log'", row.id) };
   }
-  /** A candidate column's move: its file lists become blobs, the row keeps the rest; a row changed meanwhile keeps its own. */
+  /**
+   * A candidate column's move: its values over 2 KiB become blobs, the row keeps the rest; a row changed meanwhile keeps
+   * its own. Only a row that is its candidate's own JSON text moves: read back, it then serializes to the same text, so a
+   * digest of a history row stays valid.
+   */
   private candidateMove(row: Row, table: 'task_records' | 'task_history', column: 'candidate' | 'data', key: 'task_id' | 'id'): Move | null {
     const raw = row[column] == null ? '' : String(row[column]);
     if (raw.length <= inputBlobBytes) return null;
     const repository = this.repository(String(row.task_id));
     if (!repository) return null;
-    const candidate = JSON.parse(raw), stored = storedTaskCandidate(this.store, candidate, repository);
+    const candidate = JSON.parse(raw);
+    if (JSON.stringify(candidate) !== raw) return null;
+    const stored = storedTaskCandidate(this.store, candidate, repository);
     if (stored === candidate) return null;
     const text = JSON.stringify(stored);
     return { refs: [], blobs: taskCandidateBlobs(stored).hashes, bytes: raw.length - text.length,
@@ -387,7 +398,7 @@ export const migratedPhases: [phase: string, table: string][] = [['task_runs', '
   ['tasks_context_files', 'tasks'], ['task_tools', 'task_tools'], ['role_conversation_operations', 'role_conversation_operations'],
   ['service_role_operations', 'service_role_operations'], ['model_requests', 'model_requests'], ['task_logs', 'task_logs'], ['tasks', 'tasks'],
   ['development_candidates', 'development_candidates'], ['task_history', 'task_history'], ['task_history_candidates', 'task_history'],
-  ['task_history_copies', 'task_history']];
+  ['task_history_copies', 'task_history'], ['task_records_bodies', 'task_records'], ['task_history_candidate_bodies', 'task_history']];
 
 /**
  * Progress per table (cursor, counts, bytes, last error, finished time), the rate, and the rows not examined yet per

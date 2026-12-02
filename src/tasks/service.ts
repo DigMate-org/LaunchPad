@@ -1,5 +1,5 @@
 import {traceClean} from './trace.js';
-import {historyData,storedTaskCandidate,unreadable} from '../storage/payloads.js';
+import {candidateWithBodies,historyData,resolvedTaskCandidate,storedTaskCandidate,unreadable} from '../storage/payloads.js';
 import {childTaskContext} from './children.js';
 import {captureTaskConfiguration} from './configuration.js';
 import {followupDecision,followupTarget,followupRefusal,recordFollowupRelation,completedFollowupTarget} from './followups.js';
@@ -87,7 +87,7 @@ export class TaskRecords {
     if (!r||!t) throw new Error('task_not_found');
     const relations=taskRelations(this.store,id),children=childTaskContext(this.store,id);
     return {children,contract:JSON.parse(r.contract) as Contract, revision:Number(r.revision), priority:{level:t.priority,sequence:t.queue_seq},relations:relations.items.map(link=>({...link,reason:link.reason.slice(0,1000),evidence:{excerpt:link.evidence.slice(0,1000),truncated:link.evidence.length>1000}})),relation_page:{total:relations.total,next_offset:relations.next_offset,url:'/api/tasks/'+id+'/relations'},progress:{status:t.status,phase:t.phase,attempt:t.attempt,completed:JSON.parse(r.completed),next_action:r.next_action,waiting_reason:/^(waiting_|retry_wait$|paused$|needs_replan$|needs_help$|failed$)/.test(t.status)?t.error_code:null,blocked_children:children.blocked},
-      selections:JSON.parse(r.selections),candidate:r.candidate?JSON.parse(r.candidate) as Candidate:null,acceptance:r.acceptance?JSON.parse(r.acceptance):null,pending:r.pending?JSON.parse(r.pending):null,rounds:Number(r.rounds),
+      selections:JSON.parse(r.selections),candidate:r.candidate?candidateWithBodies(this.store,JSON.parse(r.candidate)) as Candidate:null,acceptance:r.acceptance?JSON.parse(r.acceptance):null,pending:r.pending?JSON.parse(r.pending):null,rounds:Number(r.rounds),
       coordination:coordinationContext(this.store,id),retry_reports:retryContext(this.store,id),submission_reports:this.store.all("SELECT id,data FROM task_history WHERE task_id=? AND type='submission_retry_report' ORDER BY id DESC LIMIT 3",id).map(row=>({ref:'task_history:'+row.id,...JSON.parse(row.data)})),scope_differences:scopeDifferences(this.store,id),project:{repository_id:t.repository_id,context:this.project(t.repository_id)},followups:this.store.all('SELECT candidate_id,issue_key,task_id FROM task_followups WHERE parent_id=?',id)};
   }
   /** The record as an agent's task context. The candidate keeps its artifacts and evidence as references only: evidence
@@ -174,11 +174,11 @@ export class TaskRecords {
     if(!Array.isArray(artifacts)||!artifacts.length||artifacts.some(a=>!a||!a.kind||!a.reference||!a.version)||!Array.isArray(evidence)||evidence.some(e=>!e||!e.source||!e.version||typeof e.verified!=='boolean'))throw new Error('invalid_task_candidate');
     const executionRevision=this.store.get('SELECT revision FROM task_execution_configs WHERE task_id=?',id)?.revision??JSON.parse(this.store.get('SELECT input FROM tasks WHERE id=?',id)!.input||'{}').configuration_revision??1;
     const key=hash({revision:current.revision,execution_revision:executionRevision,artifacts,evidence,claims});
-    if(current.candidate?.id===key)return current.candidate;
+    if(current.candidate?.id===key)return resolvedTaskCandidate(this.store,current.candidate);
     if(['completed','succeeded','pr_opened'].includes(current.progress.status))throw new Error('task_already_delivered');
     const candidate={id:key,revision:current.revision,artifacts,evidence,claims,created_at:new Date().toISOString()};
-    // The row and its history copy keep the large file lists of code and files artifacts as blobs (#1403); the id
-    // above hashes the full artifacts, and the caller gets the candidate it submitted.
+    // The row and its history copy keep every value over 2 KiB as a blob (#1403); the id above hashes the full
+    // candidate, and the caller gets the candidate it submitted.
     const repository=String(this.store.get('SELECT repository_id FROM tasks WHERE id=?',id)!.repository_id),stored=storedTaskCandidate(this.store,candidate,repository);
     this.store.run('UPDATE task_records SET candidate=?,acceptance=NULL,pending=NULL WHERE task_id=?',JSON.stringify(stored),id);this.history(id,'candidate',stored);return candidate;
     });

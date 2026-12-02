@@ -8,6 +8,7 @@ import { resolvedTaskCandidate, taskCandidateBlobs } from './task-payload-blobs.
 export {
   blobValue,
   candidateBlobKeys,
+  candidateWithBodies,
   inputBlobBytes,
   inputBlobHashes,
   inputBlobKeys,
