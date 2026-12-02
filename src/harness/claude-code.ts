@@ -749,10 +749,14 @@ export async function runClaudeCode<T>(
           emit({ type: 'configuration', stage: 'legacy_timeout_ignored', configuredTimeoutMs: prepared.config.timeoutMs });
         }
 
+        // A run paused for maintenance (#1463) whose native session resumed continues it with a short message; its
+        // transcript holds the assignment and every recorded tool result.
         await session.writeStdin(
           JSON.stringify(
             claudeUserMessage(
-              spec.prompt + '\nRecovery: ' + recoveryMode + '. Inspect task records and unknown side effects before repeating operations.',
+              spec.resumeMessage && recoveryMode === 'native_resume'
+                ? spec.resumeMessage
+                : spec.prompt + '\nRecovery: ' + recoveryMode + '. Inspect task records and unknown side effects before repeating operations.',
               sid,
             ),
           ) + '\n',

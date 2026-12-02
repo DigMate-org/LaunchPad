@@ -7,6 +7,7 @@ import { dirname, join, resolve } from 'node:path';
 import { randomId } from '../core/security.js';
 import { HttpError } from '../core/security.js';
 import { stop, TaskError } from '../agent/common.js';
+import { pausedError } from '../maintenance/safe-shutdown.js';
 import type { AgentSpec } from '../agent/runtime.js';
 import type { RuntimeModel } from '../agent/model.js';
 import { ReadTokens } from '../agent/read-token.js';
@@ -448,6 +449,17 @@ export async function withContainerHarnessSession<T, R>(
       );
     }
   }
+  // Safe shutdown (#1463): the CLI's next model request is its safe point. The gateway holds it, the CLI is killed with
+  // its transcript (Claude Code) or rollout (Codex) up to its last tool result, and the run ends paused; the next run
+  // resumes the native session and sends a short continue message.
+  let paused: TaskError | null = null;
+  // A driver that waits on its own protocol (Codex) ends through its manual cancel, which closes the dialect with this
+  // reason and kills the CLI; the others see the reason when the poll loop stops.
+  const pause = (detail?: string) => {
+    paused ??= pausedError(detail); backgroundError ??= paused;
+    if (launch.manualCancel && !cancelSignaled) { cancelSignaled = true; dispatcher.halt(); launch.manualCancel(paused); }
+    notifyWake();
+  };
   const modelGateway = !localConfig ? await registerModelGatewaySession({
     store: spec.store,
     task: spec.task,
@@ -465,7 +477,10 @@ export async function withContainerHarnessSession<T, R>(
     signal,
     ...(launch.gatewayTiming ? { timing: launch.gatewayTiming } : {}),
     preferLoopback: transport.kind === 'local',
+    ...(spec.pause && !acp ? { pause: { requested: () => spec.pause!.requested(), parked: () => pause() } } : {}),
   }) : undefined;
+  // At the limit a CLI that only waits for its model reply pauses too: the reply is stopped before the CLI sees it.
+  const offLimit = !acp && modelGateway ? spec.pause?.onLimit(() => { if (modelGateway.freeze()) pause('Paused for maintenance while waiting for a model reply; the request is sent again after the update.'); }) : undefined;
 
   // The CLI and the commands it runs in the computer may use this role's SSH targets while the run token stands (#1379).
   // A local runner has no agent socket, so it gets none.
@@ -603,6 +618,7 @@ export async function withContainerHarnessSession<T, R>(
   } catch (error) {
     sshGrant?.close();
     secretGrant?.close();
+    offLimit?.();
     await Promise.allSettled([transport.reap(instanceId, false), modelGateway?.close(), dispatcher.close(), readTokens?.revoke()]);
     throw error;
   }
@@ -973,12 +989,15 @@ export async function withContainerHarnessSession<T, R>(
   try {
     return await drive(handle);
   } finally {
+    offLimit?.();
     stopPolling = true;
     sshGrant?.close();
     secretGrant?.close();
     signal.removeEventListener('abort', onAbort);
     dispatcher.halt();
     notifyWake();
+    // A paused CLI is killed while its request is still held, so it records no answer and no error for it (#1463).
+    if (paused) await interrupt('kill');
     await Promise.allSettled([
       pollLoop,
       modelGateway?.close(),

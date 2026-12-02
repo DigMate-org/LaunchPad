@@ -525,7 +525,10 @@ export async function runCodex<T>(
           for (let repair = 0; repair < 3; repair++) {
             await spec.guard();
             if (signal.aborted) throw signal.reason;
-            const body = (repair === 0 && opened.notice ? opened.notice + '\n\n' : '') + spec.prompt;
+            // A thread paused for maintenance (#1463) stopped at a held model request, so its rollout ends with its last
+            // tool result: it continues with a short message instead of the unconfirmed-turn notice and the full prompt.
+            const resumed = repair === 0 && !!spec.resumeMessage && opened.recovery === 'native_resume';
+            const body = resumed ? spec.resumeMessage! : (repair === 0 && opened.notice ? opened.notice + '\n\n' : '') + spec.prompt;
             const { text } = await dialect.turn(
               body +
                 (repair

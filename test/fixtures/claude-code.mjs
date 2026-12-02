@@ -81,6 +81,8 @@ for await (const line of createInterface({ input: process.stdin })) {
   const prompt = m.message.content[0].text;
   const parsedMode = /"fixture_mode":"([a-z0-9_-]+)"/.exec(prompt)?.[1];
   if (parsedMode) mode = parsedMode;
+  // A session paused for maintenance (#1463) is resumed with the platform's continue message instead of its input.
+  if (process.argv.includes('--resume') && /^The platform was updated while you worked/.test(prompt)) mode = 'resumed_after_pause';
 
   if (mode === 'malformed') { process.stdout.write('{no\n'); continue; }
   if (mode === 'invalid_utf8') { process.stdout.write(Buffer.from([0xff, 0x0a])); continue; }
@@ -266,6 +268,24 @@ for await (const line of createInterface({ input: process.stdin })) {
   }
 
   const taskRef = /"task_ref":"(task:[a-zA-Z0-9_-]+)"/.exec(prompt)?.[1] ?? 'task:t';
+  // Safe shutdown (#1463): the first turn runs a tool, then asks the model; the gateway holds that request and the
+  // control plane kills this process. The resumed session finishes without running the tool again.
+  if (mode === 'pause') {
+    await call('read_task_record', { ref: taskRef });
+    const held = await fetch(process.env.ANTHROPIC_BASE_URL + '/v1/messages', {
+      method: 'POST',
+      headers: { 'x-api-key': process.env.ANTHROPIC_API_KEY, 'content-type': 'application/json' },
+      body: JSON.stringify({ model: arg('--model'), max_tokens: 64, messages: [{ role: 'user', content: 'next step' }], tools: [] }),
+    });
+    writeFileSync(join(process.env.HOME, 'held-answer.txt'), String(held.status));
+    process.exit(5);
+  }
+  if (mode === 'resumed_after_pause') {
+    writeFileSync(join(process.env.HOME, 'resume-message.txt'), prompt);
+    await call('finish', { summary: 'finished after the update' });
+    send({ type: 'result', subtype: 'success', is_error: false, num_turns: 1, usage: { input_tokens: 5, output_tokens: 3 } });
+    continue;
+  }
 
   if (mode === 'native_workspace') {
     // Exercise native file edit, native shell command, model relay, and optional gh/git credential helpers inside <task_dir>/repo.

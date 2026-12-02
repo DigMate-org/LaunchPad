@@ -922,3 +922,29 @@ test('#1359 Claude Code loads pinned skills via --plugin-dir from skill-store an
   const bound = f.s.all("SELECT data FROM task_history WHERE type='harness_event'").map(r => JSON.parse(r.data)).find(e => e.type === 'session_bound');
   assert.deepEqual(bound.skills, ['bot:team-kit']);
 });
+
+// Safe shutdown (#1463): the CLI's tool call runs, its next model request is held at the gateway and never forwarded,
+// the CLI is killed with its session kept, and the next run resumes that session (`--resume`) with the continue message.
+test('a Claude Code run paused at its next model request resumes its native session with the continue message', async t => {
+  const { safeShutdown, maintenanceResumeMessage } = await import('../../../../dist/maintenance/safe-shutdown.js');
+  t.after(() => safeShutdown.reset());
+  const f = await claudeFixture(t, { mode: 'pause', respond: async (_req, res) => { res.writeHead(500); res.end('{}'); } });
+  const reads = () => f.s.get("SELECT count(*) n FROM task_history WHERE type='tool_started' AND json_extract(data,'$.name')='read_task_record'").n;
+  safeShutdown.begin({ waitMs: 60_000, by: 'test' });
+  await assert.rejects(runRole(f.spec, 'dev', undefined, 'claude_code'), error => error.code === 'maintenance_paused');
+  const state = f.state(), run = f.s.get("SELECT status,stop_reason FROM task_runs WHERE role='dev'");
+  assert.deepEqual([run.status, run.stop_reason], ['stopped', 'maintenance_paused']);
+  assert.equal(f.modelCalls, 0, 'the held request was never forwarded');
+  assert.equal(reads(), 1);
+  assert.ok(state.sessionId, 'the native session binding is kept');
+  assert.ok(!existsSync(join(f.cliHome(state), 'held-answer.txt')), 'the CLI was stopped before it saw any answer');
+
+  safeShutdown.reset();
+  const resumed = await runRole(f.spec, 'dev', undefined, 'claude_code');
+  assert.equal(resumed.result.summary, 'finished after the update');
+  assert.equal(f.state().sessionId, state.sessionId);
+  assert.equal(JSON.parse(readFileSync(join(f.cliHome(f.state()), 'launch.json'), 'utf8')).resumed, true);
+  assert.equal(readFileSync(join(f.cliHome(f.state()), 'resume-message.txt'), 'utf8'), maintenanceResumeMessage);
+  assert.equal(reads(), 1, 'no tool ran twice');
+  assert.equal(f.s.get("SELECT recovery_mode FROM task_runs WHERE role='dev' ORDER BY rowid DESC LIMIT 1").recovery_mode, 'native_resume');
+});

@@ -1018,3 +1018,36 @@ test('#1359 Codex mounts skill-store via skills/extraRoots/set, disables checkou
   leaky.spec.task = leaky.s.get("SELECT * FROM tasks WHERE id='t'");
   await assert.rejects(runRole(leaky.spec, 'dev', undefined, 'codex'), { code: 'harness_permission_mismatch' });
 });
+
+// Safe shutdown (#1463): Codex's tool call runs, its next model request is held at the gateway and never forwarded, the
+// app-server is killed with its thread kept, and the next run resumes the thread (`thread/resume`) with the continue
+// message instead of the unconfirmed-turn notice and the full prompt.
+test('a Codex run paused at its next model request resumes its thread with the continue message', async t => {
+  const { safeShutdown, maintenanceResumeMessage } = await import('../../../../dist/maintenance/safe-shutdown.js');
+  t.after(() => safeShutdown.reset());
+  // Model requests reach the gateway only through a configured provider; this one must never be called.
+  let upstreamCalls = 0;
+  const upstream = createServer((_req, res) => { upstreamCalls++; res.writeHead(500); res.end('{}'); });
+  upstream.listen(0, '127.0.0.1'); await once(upstream, 'listening'); t.after(() => upstream.close());
+  const f = fixture(t, { FIXTURE_PAUSE: 'true' }, { model: 'gpt-5-codex' });
+  const credFile = join(f.root, 'codex-upstream.key');
+  writeFileSync(credFile, 'codex-upstream-secret-1463', { mode: 0o600 });
+  f.configure({ FIXTURE_PAUSE: 'true' }, { model: 'gpt-5-codex', provider: { baseUrl: `http://127.0.0.1:${upstream.address().port}/v1`, credentialFile: credFile, interfaceType: 'openai-responses', authHeader: 'bearer' } });
+  const reads = () => f.s.get("SELECT count(*) n FROM task_history WHERE type='tool_started' AND json_extract(data,'$.name')='read_task_record'").n;
+  safeShutdown.begin({ waitMs: 60_000, by: 'test' });
+  await assert.rejects(runRole(f.spec, 'dev', undefined, 'codex'), error => error.code === 'maintenance_paused');
+  const thread = f.state().sessionId, run = f.s.get("SELECT status,stop_reason FROM task_runs WHERE role='dev'");
+  assert.deepEqual([run.status, run.stop_reason], ['stopped', 'maintenance_paused']);
+  assert.ok(thread, 'the thread binding is kept');
+  assert.equal(reads(), 1);
+  assert.ok(!existsSync(join(f.home, 'held-answer.txt')), 'the app-server was stopped before it saw any answer');
+  assert.equal(upstreamCalls, 0, 'the held request was never forwarded');
+
+  safeShutdown.reset();
+  const resumed = await runRole(f.spec, 'dev', undefined, 'codex');
+  assert.equal(resumed.result.summary, 'finished after the update');
+  assert.equal(f.state().sessionId, thread);
+  assert.equal(f.lines('thread-params.jsonl').at(-1).method, 'thread/resume');
+  assert.equal(f.lines('prompts.jsonl').at(-1).prompt, maintenanceResumeMessage);
+  assert.equal(reads(), 1, 'no tool ran twice');
+});

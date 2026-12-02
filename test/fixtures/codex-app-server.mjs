@@ -388,6 +388,23 @@ async function runTurn(turnId, prompt) {
     return;
   }
 
+  // Safe shutdown (#1463): the first turn runs a tool, then asks the model; the gateway holds that request and the control
+  // plane kills this process. The resumed thread gets the platform's continue message and finishes without the tool.
+  if (flag('PAUSE')) {
+    if (/^The platform was updated while you worked/.test(String(prompt))) {
+      await tool('finish', { summary: 'finished after the update' });
+      finish(turnId, 'completed');
+      return;
+    }
+    await tool('read_task_record', { ref: taskRef });
+    const held = await fetch(env.OPENAI_BASE_URL + '/responses', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer ' + env.OPENAI_API_KEY, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ model: thread.model, input: 'next step' }),
+    });
+    writeFileSync(join(home, 'held-answer.txt'), String(held.status));
+    process.exit(5);
+  }
   const tools = (await rpc('tools/list', {})).tools.map(t => t.name);
   if (flag('SKILL')) {
     if (tools.some(n => ['read_playbook', 'select_playbooks'].includes(n)) || /playbook_catalog|Discover optional playbooks/.test(String(prompt))) {

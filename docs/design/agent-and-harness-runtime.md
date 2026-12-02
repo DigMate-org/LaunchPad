@@ -115,6 +115,7 @@
 
 - **安全点在模型网关**：`registerModelGatewaySession` 的 `pause` 选项。暂停期间，可暂停运行的下一次主会话请求被扣住：不转发、不记模型请求，也不答复；`parked()` 让运行以 `maintenance_paused` 结束。Pi 子 Agent 的请求（`x-bot-subagent`）不是边界，照常转发，主会话在 `agent` 工具返回后的下一次请求处暂停。已在途的请求照常完成。
 - **先停进程再关网关**：`piAdapter` 收尾时，暂停的会话先经 runner 的 `workspace_agent_stop` 杀掉本工作区的 Pi 进程组（`state.json` 记为 `stopped`），再关闭网关会话、结束被扣住的请求，所以 Pi 不会为这次请求记下答复或错误。Pi SDK 每条会话记录都同步追加（`appendFileSync`），被扣住时所有工具结果都已在会话文件里。会话绑定（`harness_state`）保留，下一次运行照常重新打开。
+- **Claude Code 与 Codex**：两者的模型请求同样经这个网关（`withContainerHarnessSession` 注册的会话），安全点相同。被扣住后控制面经 `workspace_harness_interrupt`（`kill`）结束 CLI，再关闭网关会话；`harness_state` 里的会话绑定（Claude Code 的 `sessionId`、范围与 `inputHash`，Codex 的 thread）不清除。因为 `attempt` 和工作区都不变，下一次运行的范围、`inputHash` 和 cwd 与原来一致，照常走 `--resume <sid>` / `thread/resume`；恢复成功（`native_resume`）时发送 `resumeMessage` 作为这一轮的输入，取代完整提示词以及 Codex 对未确认回合的核对提示。第三方 CLI 的辅助请求（如 Claude Code 的子 Agent）无法区分，任何被扣住的请求都算安全点，即会话级恢复。iCode、WorkSwarm（ACP）不参与暂停。
 - **上限时的截断**：`ModelGatewaySessionHandle.freeze()` 停止转发还没写到终止事件的主会话响应，Agent 看不到它，也不会据此执行工具；截住时运行同样暂停，这次请求恢复后重发。响应已经完整送达（终止事件那一块已写出）时 `freeze()` 返回 false，运行此时在执行工具，不算暂停。
 - **续接**：`prepareRun` 发现同一角色实例的上一次运行以 `maintenance_paused` 结束时，给运行带上 `resumeMessage`（`maintenanceResumeMessage`），Pi 的配置里成为 `resume.message`；QA 在这种情况下也续接自己的会话（同一次评估，不重做已跑过的检查）。runner 重新打开会话（`native_resume`）后，先把最后一条助手消息里没有结果的控制面工具调用（即暂停时 Manager 在等的委派）经邮箱重新发出，用控制面的真实答复补上工具结果，再用这条简短消息代替完整提示词继续；会话文件丢失时按 `rebuilt_from_task_records` 用完整提示词重建。重新发出的 `delegate_role` 输入键不变，命中同一个 `paused` 委派，工作角色以同样方式续接自己的会话。
 
