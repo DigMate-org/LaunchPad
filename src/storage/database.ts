@@ -53,23 +53,23 @@ import { projectSecretsStorage } from '../projects/secrets.js';
 import { feedbackStorage } from '../feedback/storage.js';
 import { syncStorage } from '../sync/storage.js';
 import { clusterStorage } from '../cluster/storage.js';
+import { SlowSqlTracker, sqlFingerprint, type ReadStore, type Row, type SlowSqlOp, type SlowSqlSample } from './sql-telemetry.js';
+import { SqliteReadPool, type ReadPoolStatus } from './read-pool.js';
 
-export type Row = Record<string, any>;
-export interface StoreOptions { slowSqlMs?: number; log?: (line: string) => void; now?: () => number }
+export { sqlFingerprint, type ReadStore, type Row, type SlowSqlOp, type SlowSqlSample, type SlowSqlSummary } from './sql-telemetry.js';
+export type { ReadPoolStatus } from './read-pool.js';
+export interface StoreOptions {
+  slowSqlMs?: number;
+  log?: (line: string) => void;
+  now?: () => number;
+  wallClock?: () => number;
+  readWorkers?: number;
+  readWorkerScript?: URL;
+}
 // WAL files keep the largest size they ever reached; after a checkpoint resets the log, SQLite truncates it to this.
 // The manager's ledger uses the same limit (manager/projects.mjs).
 export const walSizeLimit = 512 * 1024 * 1024;
-/** SQL shape without parameter or literal values, for slow-statement logs. */
-export function sqlFingerprint(sql: string): string {
-  const normalized = sql
-    .replace(/--[^\r\n]*|\/\*[\s\S]*?(?:\*\/|$)|[xX]'(?:''|[^'])*'?|'(?:''|[^'])*'?|"(?:""|[^"])*"?|\b(?:0[xX][0-9a-fA-F]+|\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)\b/g,
-      token => (token.startsWith('--') || token.startsWith('/*') ? ' ' : '?'))
-    .replace(/\s+/g, ' ')
-    .replace(/(?:\?\s*,\s*){2,}\?/g, '?,?...')
-    .trim();
-  return normalized.length > 240 ? normalized.slice(0, 240) + '...' : normalized;
-}
-export class Store {
+export class Store implements ReadStore {
   readonly db: DatabaseSync;
   readonly secrets: SecretBox;
   /** Database file path, or ':memory:'. Evidence directories live beside a file store. */
@@ -90,13 +90,20 @@ export class Store {
   readonly skillStoreDir: string;
   // Free space of the disk the database is on (#671); null for an in-memory store.
   readonly disk: DiskGuard | null;
+  // Rolling per-hour slow SQL summaries covering both main-thread queries and read-only worker queries (#1402).
+  readonly slowSql: SlowSqlTracker;
+  // Strictly read-only SQLite worker pool for heavy WAL reads; null for ':memory:' stores or when disabled (#1402).
+  readonly readPool: SqliteReadPool | null;
   private readonly authorizationGuard = new AsyncLocalStorage<() => void>();
   private transactionDepth = 0;
   private transactionStatements = 0;
   private transactionSlowReported = false;
   private commitHooks: (() => void)[][] = [];
+  private closed = false;
+  private lastOptimizeAt: string | null = null;
   constructor(path: string, key: Buffer, private readonly options: StoreOptions = {}) {
     this.path = path;
+    this.slowSql = new SlowSqlTracker({ thresholdMs: options.slowSqlMs ?? 100 });
     if (path !== ':memory:') mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
     this.db = new DatabaseSync(path);
     const empty = !this.db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' LIMIT 1").get();
@@ -128,6 +135,15 @@ export class Store {
     } else this.initialize();
     this.trajectories.results.migrateLegacy();
     this.trajectories.results.sweep();
+    this.readPool = path !== ':memory:' && options.readWorkers !== 0
+      ? new SqliteReadPool({
+          dbPath: path,
+          size: options.readWorkers ?? 2,
+          slowSqlMs: options.slowSqlMs ?? 100,
+          workerScript: options.readWorkerScript,
+          onSlowSql: sample => this.recordWorkerSlowSql(sample),
+        })
+      : null;
   }
   private initialize(): void {
     this.db.exec(`
@@ -424,9 +440,15 @@ export class Store {
     });
   }
   private get now() { return this.options.now ?? (() => performance.now()); }
-  private logSlow(ms: number, op: string, detail: string | (() => string)) {
+  private get wallClock() { return this.options.wallClock ?? Date.now; }
+  private recordWorkerSlowSql(sample: SlowSqlSample): void {
+    this.slowSql.record({ ...sample, source: 'worker', at: Number.isFinite(sample.at) ? sample.at : this.wallClock() });
+    (this.options.log ?? console.warn)(`[slow-sql] ${Math.round(sample.ms)} ms [worker] ${sample.op} ${sample.fingerprint}`);
+  }
+  private logSlow(ms: number, op: SlowSqlOp, detail: string | (() => string)) {
     if (ms < (this.options.slowSqlMs ?? 100)) return false;
     const text = typeof detail === 'function' ? detail() : detail;
+    this.slowSql.record({ source: 'main', op, ms, fingerprint: text, at: this.wallClock() });
     (this.options.log ?? console.warn)(`[slow-sql] ${Math.round(ms)} ms ${op} ${text}`);
     return true;
   }
@@ -436,6 +458,80 @@ export class Store {
     try { return fn(); }
     finally {
       if (this.logSlow(this.now() - started, op, () => sqlFingerprint(sql)) && this.transactionDepth) this.transactionSlowReported = true;
+    }
+  }
+  /** True when read-only worker offloading is active, safe outside open main-thread transactions, and not test-spied. */
+  canUseReadPool(): boolean {
+    return Boolean(
+      this.readPool
+      && !this.closed
+      && !this.readPool.isClosed
+      && this.transactionDepth === 0
+      && !Object.hasOwn(this, 'all')
+      && !Object.hasOwn(this, 'get'),
+    );
+  }
+  readPoolStatus(): ReadPoolStatus & { last_optimize_at: string | null } {
+    if (!this.readPool) {
+      return {
+        enabled: false,
+        mode: 'main_thread_fallback',
+        pool_size: 0,
+        spawned_workers: 0,
+        active_jobs: 0,
+        queued_jobs: 0,
+        completed_jobs: 0,
+        failed_jobs: 0,
+        restarts: 0,
+        last_optimize_at: this.lastOptimizeAt,
+      };
+    }
+    return { ...this.readPool.status(), last_optimize_at: this.lastOptimizeAt };
+  }
+  /**
+   * Consistent read-only snapshot (`BEGIN DEFERRED`) without acquiring SQLite's database-wide write lock.
+   * Inside an existing main-thread write transaction, simply runs within that transaction's snapshot.
+   */
+  readTransaction<T>(fn: () => T): T {
+    if (this.transactionDepth > 0) return fn();
+    const txStarted = this.now();
+    this.db.exec('BEGIN DEFERRED');
+    this.transactionDepth = 1;
+    this.transactionStatements = 0;
+    this.transactionSlowReported = false;
+    try {
+      const result = fn();
+      this.db.exec('COMMIT');
+      return result;
+    } catch (error) {
+      try { this.db.exec('ROLLBACK'); } catch {}
+      throw error;
+    } finally {
+      const statements = this.transactionStatements, childReported = this.transactionSlowReported;
+      this.transactionDepth = 0;
+      this.transactionStatements = 0;
+      this.transactionSlowReported = false;
+      if (!childReported) this.logSlow(this.now() - txStarted, 'transaction', () => `(${statements ? `${statements} statements, ` : ''}read snapshot)`);
+    }
+  }
+  /**
+   * Bounded single-writer statistics maintenance (`PRAGMA analysis_limit` + `PRAGMA optimize`) to prevent query planner
+   * index regression without scanning massive tables. Safe to call periodically on idle timers.
+   */
+  optimize(analysisLimit = 400): { ok: boolean; duration_ms: number; at: string; error?: string } {
+    const at = new Date(this.wallClock()).toISOString();
+    if (this.closed || this.transactionDepth > 0) return { ok: false, duration_ms: 0, at, error: 'busy_or_closed' };
+    const limit = Math.max(100, Math.min(2000, Math.floor(analysisLimit)));
+    const started = this.now();
+    try {
+      this.db.exec(`PRAGMA analysis_limit=${limit}; PRAGMA optimize; PRAGMA analysis_limit=0;`);
+      const durationMs = this.now() - started;
+      this.logSlow(durationMs, 'optimize', 'PRAGMA optimize');
+      this.lastOptimizeAt = at;
+      return { ok: true, duration_ms: Math.round(durationMs), at };
+    } catch (error) {
+      try { this.db.exec('PRAGMA analysis_limit=0;'); } catch {}
+      return { ok: false, duration_ms: Math.round(this.now() - started), at, error: error instanceof Error ? error.message : String(error) };
     }
   }
   get(sql: string, ...args: SQLInputValue[]): Row | undefined { return this.measure('get', sql, () => this.db.prepare(sql).get(...args)); }
@@ -511,5 +607,21 @@ export class Store {
   audit(user: string, action: string, resource: string, repo: string | null = null): void {
     this.run('INSERT INTO audit VALUES(?,?,?,?,?,?)', randomId(), user, repo, action, resource, new Date().toISOString());
   }
-  close(): void { this.trajectories.dispose(); this.db.close(); }
+  close(): void {
+    if (this.closed) return;
+    this.closed = true;
+    this.readPool?.closeSync();
+    this.trajectories.dispose();
+    this.db.close();
+  }
+  async closeAsync(): Promise<void> {
+    if (this.closed) {
+      await this.readPool?.close();
+      return;
+    }
+    this.closed = true;
+    await this.readPool?.close();
+    this.trajectories.dispose();
+    this.db.close();
+  }
 }

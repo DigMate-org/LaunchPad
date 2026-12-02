@@ -1,4 +1,5 @@
 import type { Store, Row } from '../storage/database.js';
+import type { ReadStore } from '../storage/sql-telemetry.js';
 import { fail, type Json } from '../core/security.js';
 import { scope, type Actor } from '../app/auth.js';
 import { GitHub } from '../github/client.js';
@@ -240,7 +241,7 @@ function issueNumberOfSourceTask(src: Row | undefined, expectedRepoId: string): 
   return null;
 }
 
-export function attachExternalLinks<T extends Record<string, any>>(store: Store, tasks: T[]): (T & { external: Json })[] {
+export function attachExternalLinks<T extends Record<string, any>>(store: ReadStore, tasks: T[]): (T & { external: Json })[] {
   if (!tasks.length) return [];
   const ids = tasks.map(t => String(t.id));
   const placeholders = ids.map(() => '?').join(',');

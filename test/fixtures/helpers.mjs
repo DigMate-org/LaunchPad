@@ -63,7 +63,7 @@ export async function harness(t, manager, options = {}) {
   };
   // A browser page may still hold open connections (including speculative ones without a request) when a test stops
   // its servers; close them instead of waiting for the browser to give them up.
-  h.stop = async () => { await h.external?.forwarder.close(); await new Promise(resolve => { server.close(resolve); server.closeAllConnections(); }); store.close(); };
+  h.stop = async () => { await h.external?.forwarder.close(); await new Promise(resolve => { server.close(resolve); server.closeAllConnections(); }); await store.closeAsync(); };
   h.client = () => fixtureClient(h);
   h.hook = fixtureHook(h);
   await h.start();

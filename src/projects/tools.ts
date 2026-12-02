@@ -4,6 +4,7 @@ import { chmod, lstat, mkdir, open, readdir, rename, rm } from 'node:fs/promises
 import type { IncomingMessage } from 'node:http';
 import { basename, join, resolve } from 'node:path';
 import type { Store } from '../storage/database.js';
+import type { ReadStore } from '../storage/sql-telemetry.js';
 import type { Actor } from '../app/auth.js';
 import { repository } from '../app/auth.js';
 import { configuredRedactor } from '../core/redaction.js';
@@ -38,14 +39,14 @@ export function validateProjectToolsQuotaGb(value: unknown): number {
   return value as number;
 }
 
-export function projectToolsQuotaGb(store: Store): number {
+export function projectToolsQuotaGb(store: ReadStore): number {
   const raw = Number(store.get('SELECT value FROM settings WHERE key=?', PROJECT_TOOLS_QUOTA_KEY)?.value);
   return Number.isSafeInteger(raw) && raw >= projectToolsQuotaBounds[0] && raw <= projectToolsQuotaBounds[1]
     ? raw
     : DEFAULT_PROJECT_TOOLS_QUOTA_GB;
 }
 
-export function projectToolsQuotaBytes(store: Store): number {
+export function projectToolsQuotaBytes(store: ReadStore): number {
   return projectToolsQuotaGb(store) * GIB;
 }
 

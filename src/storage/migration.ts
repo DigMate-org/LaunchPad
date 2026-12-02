@@ -1,4 +1,5 @@
 import type { Row, Store } from './database.js';
+import type { ReadStore } from './sql-telemetry.js';
 import { payloadHeader, segment, type RecordType, type TrajectoryScope } from './trajectories.js';
 import { candidateBlobKeys, inlineLogBytes, inlineSnapshotBytes, inputBlobBytes, inputBlobHashes, isBlobRef, legacySnapshot, logData, runSnapshotHeader, storedCandidate, storedInput, storedRunSnapshot, storedTaskCandidate, taskCandidateBlobs } from './payloads.js';
 import { diskFull } from './disk.js';
@@ -404,7 +405,7 @@ export const migratedPhases: [phase: string, table: string][] = [['task_runs', '
  * Progress per table (cursor, counts, bytes, last error, finished time), the rate, and the rows not examined yet per
  * table, estimated as max(rowid) minus the cursor: never counted, so reading it costs one index lookup per table.
  */
-export function migrationProgress(store: Store): MigrationState & { remaining: Record<string, number> } {
+export function migrationProgress(store: ReadStore): MigrationState & { remaining: Record<string, number> } {
   const state = readState(store), remaining: Record<string, number> = {};
   for (const [phase, table] of migratedPhases) {
     const last = store.hasTable(table) ? Number(store.get(`SELECT max(rowid) n FROM ${table}`)?.n ?? 0) : 0;
@@ -413,7 +414,7 @@ export function migrationProgress(store: Store): MigrationState & { remaining: R
   return { ...state, remaining };
 }
 
-function readState(store: Store): MigrationState {
+function readState(store: ReadStore): MigrationState {
   try { return JSON.parse(store.get('SELECT value FROM settings WHERE key=?', migrationKey)?.value ?? 'null') ?? fresh(); } catch { return fresh(); }
 }
 const fresh = (): MigrationState => ({ started_at: null, updated_at: null, rate: 0, phases: {} });

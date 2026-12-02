@@ -213,6 +213,7 @@
   "qa-rejection-reports": 1.093,
   "read-error-copy": 0.191,
   "read-error-copy-sweep": 0.119,
+  "read-pool": 15.0,
   "redaction": 3.546,
   "related-disclosure": 4.006,
   "release-observation": 8.067,

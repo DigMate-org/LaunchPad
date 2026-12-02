@@ -152,7 +152,7 @@ if (skillStoreRoot) {
   catch (error) { console.error('[skill-store] initializing service scope failed:', error); }
 }
 const migration = new PayloadMigration(store), storage = new StorageReport(store, manager, { git_cache: gitCache.root, public_boards: resolve(dirname(databasePath), 'public-boards'),
-  homes: process.env.BOT_ASSISTANT_HOMES || '/assistant-homes', tools: '/opt/agent-tools', project_tools: projectToolsRoot, ...(skillStoreRoot ? { skill_store: skillStoreRoot } : {}), machine: process.env.BOT_HOST_STORAGE_DIR }, vacuum, retention, workspaces);
+  homes: process.env.BOT_ASSISTANT_HOMES || '/assistant-homes', tools: '/opt/agent-tools', project_tools: projectToolsRoot, ...(skillStoreRoot ? { skill_store: skillStoreRoot } : {}), machine: process.env.BOT_HOST_STORAGE_DIR }, vacuum, retention, workspaces, stalls);
 const agentTools = new AgentToolManager({
   volumeRoot: process.env.BOT_AGENT_TOOLS_DIR || DEFAULT_AGENT_TOOLS_ROOT,
   protectedVersions: cli => activeCliVersions(store, cli),
@@ -218,7 +218,23 @@ server.listen(8791, '0.0.0.0', () => {
   }).catch(error => console.error('[memory] legacy migration failed:', error));
   void runLegacyMemoryMigration();
   storage.start();modelCatalog(store).start();vacuum.start();retention.start();agentToolsAuto.start();projectTools.start();
+  // Bounded SQLite planner statistics maintenance (#1402): runs on the single writer at safe idle intervals.
+  const runOptimize = () => {
+    if (stopping) return;
+    const outcome = store.optimize(400);
+    if (!outcome.ok && outcome.error !== 'busy_or_closed') console.warn('[sqlite] PRAGMA optimize failed:', outcome.error);
+  };
+  optimizeFirst = setTimeout(() => {
+    runOptimize();
+    if (!stopping) {
+      optimizeTimer = setInterval(runOptimize, 6 * 3600_000);
+      optimizeTimer.unref?.();
+    }
+  }, 15 * 60_000);
+  optimizeFirst.unref?.();
 });
+let optimizeFirst: ReturnType<typeof setTimeout> | undefined;
+let optimizeTimer: ReturnType<typeof setInterval> | undefined;
 // Bound HTTP draining and shutdown below compose.yaml stop_grace_period (100s) so deployments never hit Docker SIGKILL.
 // A plain stop first pauses running work at its safe points (#1463) for at most stopPauseMs, then shuts down as before;
 // a pause the deploy already ran is not repeated.
@@ -234,6 +250,7 @@ for (const signal of ['SIGTERM', 'SIGINT']) process.on(signal, () => {
 });
 function shutdown(forceExit: ReturnType<typeof setTimeout>) {
   safeShutdown.close();
+  clearTimeout(optimizeFirst); clearInterval(optimizeTimer);
   clearInterval(timer); clearInterval(syncTimer); clearInterval(trajectorySweep); void store.trajectories.stopSweep(); clearInterval(reclaimTimer); stalls.stop(); workspaces.close(); engine.obsolete.close();
   const forceConnections = setTimeout(() => server.closeAllConnections?.(), shutdownDrainMs);
   forceConnections.unref?.();
@@ -241,7 +258,7 @@ function shutdown(forceExit: ReturnType<typeof setTimeout>) {
     clearTimeout(forceConnections);
     const settled = await Promise.allSettled([modelGatewayServer?.close(), projectTools.stop(), agentToolsAuto.stop(), storage.stop(), githubRefresh.close(), modelCatalog(store).close(), installations.close(), engine.close(), external.forwarder.close(), releases.close(), boards.close(), actionsFailures.close(), migration.stop(), vacuum.stop(), retention.stop(), store.trajectories.stopSweep()]);
     for (const entry of settled) if (entry.status === 'rejected') console.error('[bot] shutdown step failed:', entry.reason);
-    try { store.close(); } catch (error) { console.error('[bot] store close failed:', error); }
+    try { await store.closeAsync(); } catch (error) { console.error('[bot] store close failed:', error); }
     clearTimeout(forceExit);
     process.exit(0);
   });

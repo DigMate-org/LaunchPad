@@ -1,4 +1,5 @@
 import type { Store, Row } from '../storage/database.js';
+import type { ReadStore } from '../storage/sql-telemetry.js';
 import type { Json } from '../core/security.js';
 import { roleKind } from './catalog.js';
 import { entryEnabled, roleConfiguration, type RoleConfiguration } from './definition.js';
@@ -32,7 +33,7 @@ export function attributeControllerQueuedRole(task: Row, config: RoleConfigurati
 }
 
 /** Resolves the exact role whose concurrency limit blocked a `status='retry_wait' & error_code='role_capacity'` task (#283). */
-export function attributeCapacityWaitingRole(store: Store, taskId: string, config: RoleConfiguration): string | null {
+export function attributeCapacityWaitingRole(store: ReadStore, taskId: string, config: RoleConfiguration): string | null {
   const enabled = new Set(config.roles.filter(r => r.enabled).map(r => r.role_id));
   const stoppedRun = store.get("SELECT role FROM task_runs WHERE task_id=? AND stop_reason='role_capacity' AND role IS NOT NULL ORDER BY rowid DESC LIMIT 1", taskId);
   if (stoppedRun?.role && enabled.has(String(stoppedRun.role))) return String(stoppedRun.role);
@@ -72,7 +73,7 @@ interface BuiltFlow {
   blocks: Record<string, any>[];
 }
 
-function developmentRequestIds(store: Store, tasks: Record<string, any>[]): Set<string> {
+function developmentRequestIds(store: ReadStore, tasks: Record<string, any>[]): Set<string> {
   const out = new Set<string>();
   const unresolved: string[] = [];
   for (const task of tasks) {
@@ -105,7 +106,7 @@ function developmentRequestIds(store: Store, tasks: Record<string, any>[]): Set<
 }
 
 function buildTaskFlow(
-  store: Store,
+  store: ReadStore,
   task: Record<string, any>,
   config: RoleConfiguration,
   runs: Row[],
@@ -416,7 +417,7 @@ function buildTaskFlow(
 }
 
 /** Batch-attaches `role_flow` onto a list of public task rows with zero N+1 queries. */
-export function attachTaskRoleFlows<T extends Record<string, any>>(store: Store, tasks: T[]): (T & { role_flow: Json })[] {
+export function attachTaskRoleFlows<T extends Record<string, any>>(store: ReadStore, tasks: T[]): (T & { role_flow: Json })[] {
   if (!tasks.length) return [];
   const ids = tasks.map(t => String(t.id));
   const placeholders = ids.map(() => '?').join(',');

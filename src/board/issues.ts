@@ -1,4 +1,5 @@
 import type { Store, Row } from '../storage/database.js';
+import type { ReadStore } from '../storage/sql-telemetry.js';
 import { type Actor, repository, scope } from '../app/auth.js';
 import { fail, type Json } from '../core/security.js';
 import { explainFailure } from '../agent/failures.js';
@@ -270,7 +271,7 @@ function groupObjectNumbersByRepo(objects: Row[]): Map<string, number[]> {
   return byRepo;
 }
 
-function loadContextMaps(store: Store, objects: Row[]) {
+function loadContextMaps(store: ReadStore, objects: Row[]) {
   const numbersByRepo = groupObjectNumbersByRepo(objects);
   const uniqueRepos = [...numbersByRepo.keys()];
   const ceilings = new Map<string, Ceiling>();
@@ -427,7 +428,23 @@ function loadContextMaps(store: Store, objects: Row[]) {
   return { ceilings, latestReview, latestDev, latestPr, latestReviewDispatch, latestIntakeDispatch, progressByTask };
 }
 
-export function listBoardIssues(store: Store, user: Actor, url: URL): Json {
+export interface BoardIssuesListQuery {
+  accessSql: string;
+  accessArgs: (string | number)[];
+  repoId: string;
+  statusFilter: string;
+  includeClosed: boolean;
+  q: string;
+  limit: number;
+  offset: number;
+}
+
+export interface BoardIssueDetailQuery {
+  repoId: string;
+  issueNumber: number;
+}
+
+function parseBoardIssuesList(store: Store, user: Actor, url: URL): BoardIssuesListQuery {
   const repoId = url.searchParams.get('repository_id')?.trim() || '';
   if (repoId) repository(store, user, repoId);
 
@@ -444,16 +461,19 @@ export function listBoardIssues(store: Store, user: Actor, url: URL): Json {
   if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100 || !Number.isSafeInteger(offset) || offset < 0 || offset > 100000) {
     fail(400, 'invalid_pagination');
   }
+  const access = scope(user, 'o.repository_id');
+  return { accessSql: access.sql, accessArgs: access.args, repoId, statusFilter, includeClosed, q, limit, offset };
+}
 
-  return store.transaction(() => {
-    const access = scope(user, 'o.repository_id');
-    const clauses: string[] = [access.sql, "o.object_type='issue'"];
-    const args: (string | number)[] = [...access.args];
-    if (repoId) { clauses.push('o.repository_id=?'); args.push(repoId); }
-    if (!includeClosed) clauses.push("coalesce(o.github_state,'open')<>'closed'");
-    if (q) {
-      const numMatch = /^#?([1-9]\d*)$/.exec(q);
-      const pattern = '%' + q.replace(/[\\%_]/g, '\\$&') + '%';
+export function queryBoardIssuesList(store: ReadStore, input: BoardIssuesListQuery): Json {
+  return store.readTransaction(() => {
+    const clauses: string[] = [input.accessSql, "o.object_type='issue'"];
+    const args: (string | number)[] = [...input.accessArgs];
+    if (input.repoId) { clauses.push('o.repository_id=?'); args.push(input.repoId); }
+    if (!input.includeClosed) clauses.push("coalesce(o.github_state,'open')<>'closed'");
+    if (input.q) {
+      const numMatch = /^#?([1-9]\d*)$/.exec(input.q);
+      const pattern = '%' + input.q.replace(/[\\%_]/g, '\\$&') + '%';
       if (numMatch && Number.isSafeInteger(Number(numMatch[1]))) {
         clauses.push("(o.object_number=? OR o.title LIKE ? ESCAPE '\\')");
         args.push(Number(numMatch[1]), pattern);
@@ -507,30 +527,37 @@ export function listBoardIssues(store: Store, user: Actor, url: URL): Json {
 
     derived.sort((a, b) => String(b.last_activity || '').localeCompare(String(a.last_activity || '')) || Number(b.number) - Number(a.number));
 
-    const filtered = statusFilter === 'all'
+    const filtered = input.statusFilter === 'all'
       ? derived
-      : statusFilter === 'needs_human'
+      : input.statusFilter === 'needs_human'
         ? derived.filter(item => needsHumanSet.has(item.status as IssueDevStatus))
-        : derived.filter(item => item.status === statusFilter);
+        : derived.filter(item => item.status === input.statusFilter);
 
-    const page = filtered.slice(offset, offset + limit);
+    const page = filtered.slice(input.offset, input.offset + input.limit);
     return {
       issues: page,
       counts,
       total: filtered.length,
-      has_more: offset + page.length < filtered.length,
-      limit,
-      offset,
+      has_more: input.offset + page.length < filtered.length,
+      limit: input.limit,
+      offset: input.offset,
       sampled_at: new Date().toISOString(),
     };
   });
 }
 
-export function boardIssueDetail(store: Store, user: Actor, repoId: string, issueNumber: number): Json {
-  if (!Number.isSafeInteger(issueNumber) || issueNumber < 1) fail(400, 'invalid_object_number');
-  repository(store, user, repoId);
+export function listBoardIssues(store: Store, user: Actor, url: URL): Json {
+  return queryBoardIssuesList(store, parseBoardIssuesList(store, user, url));
+}
 
-  return store.transaction(() => {
+export async function listBoardIssuesAsync(store: Store, user: Actor, url: URL): Promise<Json> {
+  const input = parseBoardIssuesList(store, user, url);
+  if (store.canUseReadPool()) return store.readPool!.run('board.issues.list', input, { priority: 'interactive' });
+  return queryBoardIssuesList(store, input);
+}
+
+export function queryBoardIssueDetail(store: ReadStore, { repoId, issueNumber }: BoardIssueDetailQuery): Json {
+  return store.readTransaction(() => {
     const obj = store.get(
       `SELECT o.repository_id, o.object_number, o.title, o.github_state, o.last_seen, r.full_name
        FROM board_objects o
@@ -565,11 +592,12 @@ export function boardIssueDetail(store: Store, user: Actor, repoId: string, issu
       AND (kind IN ('review.issue','development.issue','workflow.issue')
         OR (kind='task.request' AND (NOT json_valid(input) OR json_extract(input,'$.target.type') IS NULL OR json_extract(input,'$.target.type')='issue')))`;
     const tasksTotal = Number(store.get(`SELECT count(*) AS n FROM tasks WHERE ${taskWhere}`, repoId, issueNumber)?.n ?? 0);
+    // `+created_at`: keep SQLite on board_task_object(repository_id,object_number) instead of scanning tasks_repo_created (#1457).
     const tasks = store.all(
       `SELECT id, kind, status, summary, error_code, created_at, updated_at
        FROM tasks
        WHERE ${taskWhere}
-       ORDER BY created_at DESC, rowid DESC
+       ORDER BY +created_at DESC, rowid DESC
        LIMIT 20`,
       repoId, issueNumber,
     ).map(t => ({
@@ -625,4 +653,17 @@ export function boardIssueDetail(store: Store, user: Actor, repoId: string, issu
       thread_summary: thread.summary,
     };
   });
+}
+
+export function boardIssueDetail(store: Store, user: Actor, repoId: string, issueNumber: number): Json {
+  if (!Number.isSafeInteger(issueNumber) || issueNumber < 1) fail(400, 'invalid_object_number');
+  repository(store, user, repoId);
+  return queryBoardIssueDetail(store, { repoId, issueNumber });
+}
+
+export async function boardIssueDetailAsync(store: Store, user: Actor, repoId: string, issueNumber: number): Promise<Json> {
+  if (!Number.isSafeInteger(issueNumber) || issueNumber < 1) fail(400, 'invalid_object_number');
+  repository(store, user, repoId);
+  if (store.canUseReadPool()) return store.readPool!.run('board.issues.detail', { repoId, issueNumber }, { priority: 'interactive' });
+  return queryBoardIssueDetail(store, { repoId, issueNumber });
 }

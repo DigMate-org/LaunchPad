@@ -1,9 +1,10 @@
-import type { Row, Store } from '../storage/database.js';
+import type { Row } from '../storage/database.js';
+import type { ReadStore } from '../storage/sql-telemetry.js';
 import { roleConfiguration } from '../roles/definition.js';
 
 // A board or inbox page may mix projects. Resolve names from each visible task's effective project
 // configuration once per project, without sending the configuration itself to the browser.
-export function taskOriginsForDisplay(store: Store, taskIds: string[], includeParent = false) {
+export function taskOriginsForDisplay(store: ReadStore, taskIds: string[], includeParent = false) {
   const origins = new Map<string, Row>();
   if (!taskIds.length) return origins;
   const rows = store.all(`SELECT o.task_id, t.repository_id, o.source_kind, o.source_role, o.executor_role,

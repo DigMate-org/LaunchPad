@@ -1,4 +1,5 @@
 import type { Store, Row } from '../storage/database.js';
+import type { ReadStore } from '../storage/sql-telemetry.js';
 import { fail } from '../core/security.js';
 import { stop } from '../agent/common.js';
 
@@ -43,9 +44,9 @@ export function derivedCeiling(policy: Row | undefined): Ceiling {
   try { reply = JSON.parse(String(policy.work_settings ?? '{}'))?.reply?.enabled === true; } catch { reply = false; }
   return policy.review_enabled || policy.actions_failures_enabled || reply ? 'comment' : 'read';
 }
-const policyOf = (store: Store, repositoryId: string) => store.get('SELECT * FROM policies WHERE repository_id=?', repositoryId);
+const policyOf = (store: ReadStore, repositoryId: string) => store.get('SELECT * FROM policies WHERE repository_id=?', repositoryId);
 /** The project's ceiling now. */
-export function projectCeiling(store: Store, repositoryId: string, policy: Row | undefined = policyOf(store, repositoryId)): Ceiling {
+export function projectCeiling(store: ReadStore, repositoryId: string, policy: Row | undefined = policyOf(store, repositoryId)): Ceiling {
   return isCeiling(policy?.capability_ceiling) ? policy!.capability_ceiling : derivedCeiling(policy);
 }
 

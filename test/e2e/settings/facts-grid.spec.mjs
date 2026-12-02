@@ -49,6 +49,7 @@ test('390 下存储页的 facts 值列不被长标签挤掉', async ({ page }) =
     // The card that holds the long labels only exists in the storage page's detail list, so waiting for one of those
     // labels is what separates "the page is still loading" from "the value column is narrow".
     await expect(panel(page)).toContainText(longestLabel);
+    await expect(panel(page)).toContainText('运行阻塞与慢查询');
     await expect(panel(page).getByText('正在加载…')).toHaveCount(0);
     for (const [width, height] of viewports) {
       await page.setViewportSize({ width, height });

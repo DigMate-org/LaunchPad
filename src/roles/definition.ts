@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import type { Store } from '../storage/database.js';
+import type { ReadStore } from '../storage/sql-telemetry.js';
 import { fail } from '../core/security.js';
 import { stop, TaskError } from '../agent/common.js';
 import { selectedModel, visibleModel, openModel } from '../agent/model.js';
@@ -83,7 +84,7 @@ const definitionHash = ({ revision, ...rest }: RoleDefinitionV2) => short(rest);
  * time, so such a project follows built-in updates; a task keeps the copy it froze when it started. A role that has to
  * run on another backend says so here, never by whether the project saved a configuration.
  */
-export function defaultRoles(s?: Store): RoleDefinitionV2[] {
+export function defaultRoles(s?: ReadStore): RoleDefinitionV2[] {
   const defaultBundles = buildDefaultProjectBundles(s);
   const bundleById = new Map(defaultBundles.map(b => [b.id, b]));
   return rolePool.map(({ id }) => {
@@ -102,7 +103,7 @@ export function defaultRoles(s?: Store): RoleDefinitionV2[] {
 }
 /** A stored "follow the defaults" record: a revision and who set it, no roles. Reading it expands the current defaults. */
 const followsDefault = (value: any) => value?.schema === 2 && !Array.isArray(value.roles);
-function defaultConfiguration(s: Store | undefined, marker: { revision?: number; updated_at?: string; updated_by?: string }): RoleConfiguration {
+function defaultConfiguration(s: ReadStore | undefined, marker: { revision?: number; updated_at?: string; updated_by?: string }): RoleConfiguration {
   const defaultBundles = buildDefaultProjectBundles(s);
   return { schema: 2, revision: Number(marker.revision ?? 0), enabled: true, follows_default: true, controller: { role: 'manager', entries: managerEntries() },
     roles: defaultRoles(s),
@@ -600,7 +601,7 @@ export function actionsWriteFollowsIssues(s: Store) {
  * The project's role configuration. Without one of its own (no row, or a "follow the defaults" record) it is the current
  * recommended configuration. An explicit stored value is a saved, historical or task configuration, kept intact.
  */
-export function roleConfiguration(s: Store, repositoryId: string, stored?: any): RoleConfiguration {
+export function roleConfiguration(s: ReadStore, repositoryId: string, stored?: any): RoleConfiguration {
   if (stored === undefined) {
     const saved = s.get('SELECT value FROM settings WHERE key=?', 'roles:' + repositoryId);
     const config = roleConfiguration(s, repositoryId, saved ? JSON.parse(saved.value) : { schema: 2, revision: 0 });

@@ -44,3 +44,12 @@
 .storage-overrides :is(th,td):last-child{width:8rem}
 .storage-overrides input{box-sizing:border-box;width:100%;min-width:0;max-width:7rem}
 @media(max-width:620px){.storage-overrides.cost-table-scroll :is(th,td){padding:.4rem}.storage-overrides :is(th,td):last-child{width:6rem}}
+.storage-runtime-card h3{margin:var(--space-5) 0 var(--space-3);font-size:var(--font-size-3)}
+.storage-runtime-table th:first-child,.storage-runtime-table td:first-child{white-space:nowrap}
+.storage-sql-table td{vertical-align:top}
+.storage-sql-table th:last-child,.storage-sql-table td:last-child{text-align:left;font-variant-numeric:normal;white-space:normal;min-width:220px}
+.storage-sql-table th:nth-child(2),.storage-sql-table td:nth-child(2){text-align:left;font-variant-numeric:normal}
+.storage-sql-fingerprint{font-size:var(--font-size-1);overflow-wrap:anywhere;word-break:break-word;color:var(--color-text);background:var(--color-surface-alt);padding:2px var(--space-2);border-radius:var(--radius-1);display:inline-block;max-width:100%}
+.storage-sql-source{display:inline-block;padding:2px var(--space-3);border-radius:var(--radius-1);font-size:var(--font-size-1);font-weight:600;white-space:nowrap}
+.storage-sql-source-main{background:var(--color-warning-bg);color:var(--color-warning);border:1px solid var(--color-warning-border)}
+.storage-sql-source-worker{background:var(--color-info-bg);color:var(--color-info);border:1px solid var(--color-info-border)}

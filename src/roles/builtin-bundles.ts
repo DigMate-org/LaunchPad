@@ -3,6 +3,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { Store } from '../storage/database.js';
+import type { ReadStore } from '../storage/sql-telemetry.js';
 import { builtinSkillsRootPath, readBuiltinSkillDirectory } from './builtin-skills.js';
 import {
   builtinSkillId,
@@ -214,7 +215,7 @@ function buildBundleFromDisk(bundle: BuiltinBundleSpec, root?: string | URL): Re
  * Resolves one built-in bundle against the latest registered `builtin:<slug>` versions in `store`
  * (or against packaged disk `skills/` when `store` is omitted, producing the identical hash for fresh v1 installs).
  */
-export function resolveBuiltinBundle(store: Store | undefined, bundle: BuiltinBundleSpec, root?: string | URL): ResolvedBuiltinBundle {
+export function resolveBuiltinBundle(store: ReadStore | undefined, bundle: BuiltinBundleSpec, root?: string | URL): ResolvedBuiltinBundle {
   if (!store) {
     const useCache = root === undefined && !process.env.BOT_SKILLS_DIR?.trim();
     if (useCache) {
@@ -268,7 +269,7 @@ export function resolveBuiltinBundle(store: Store | undefined, bundle: BuiltinBu
 }
 
 /** Builds all built-in project bundles pinned to the latest built-in skill versions. */
-export function buildDefaultProjectBundles(store?: Store, root?: string | URL): ResolvedBuiltinBundle[] {
+export function buildDefaultProjectBundles(store?: ReadStore, root?: string | URL): ResolvedBuiltinBundle[] {
   return projectBuiltinBundles(root).map(bundle => resolveBuiltinBundle(store, bundle, root));
 }
 

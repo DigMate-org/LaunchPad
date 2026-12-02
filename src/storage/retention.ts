@@ -2,6 +2,7 @@ import {pruneDispatchFailures, pruneDispatchThreads} from '../dispatch/store.js'
 import { pruneConsolidationRuns } from '../memory/consolidation-storage.js';
 import { createHash } from 'node:crypto';
 import type { Row, Store } from './database.js';
+import type { ReadStore } from './sql-telemetry.js';
 import type { Manager } from '../projects/service.js';
 import { fail, type Json } from '../core/security.js';
 import { existsSync, readdirSync, rmSync, statSync } from 'node:fs';
@@ -50,7 +51,7 @@ const day = 24 * 3600_000;
 // Statuses after which a task's files are not read again by its own execution (src/projects/workspace-cleanup.ts).
 const ended = ['succeeded', 'pr_opened', 'completed', 'cancelled', 'superseded', 'failed'];
 
-export function retentionSettings(store: Store): RetentionSettings {
+export function retentionSettings(store: ReadStore): RetentionSettings {
   let saved: Partial<RetentionSettings> = {};
   try { saved = JSON.parse(store.get("SELECT value FROM settings WHERE key='storage_retention'")?.value ?? '{}'); } catch {}
   return { ...retentionDefaults, ...saved, trajectory_days_by_project: { ...saved.trajectory_days_by_project ?? {} } };

@@ -1,4 +1,5 @@
 import type { Store, Row } from '../storage/database.js';
+import type { ReadStore } from '../storage/sql-telemetry.js';
 import { randomId, HttpError, type Json } from '../core/security.js';
 import { TaskError } from '../agent/common.js';
 import { captureTaskConfiguration, taskPermissions } from '../tasks/configuration.js';
@@ -162,7 +163,7 @@ export function threadKey(store: Store, event: Record<string, any>): string {
   return `${repo}:event:${String(event.event_key ?? event.id)}`;
 }
 
-export function readDispatchThread(store: Store, key: string, repositoryId = ''): DispatchThread {
+export function readDispatchThread(store: ReadStore, key: string, repositoryId = ''): DispatchThread {
   if (!store.hasTable('dispatch_threads')) {
     return { thread_key: key, repository_id: repositoryId, object_type: 'event', object_number: null, messages: [], summary: null, active_task_id: null, updated_at: null };
   }

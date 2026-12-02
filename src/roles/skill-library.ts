@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { extname } from 'node:path';
 import { parse } from 'yaml';
 import type { Store, Row } from '../storage/database.js';
+import type { ReadStore } from '../storage/sql-telemetry.js';
 import { configuredRedactor } from '../core/redaction.js';
 import { fail, HttpError, type Json } from '../core/security.js';
 import { Redactor, TaskError } from '../agent/common.js';
@@ -699,7 +700,7 @@ export function syncBuiltinSkills(
   return { scanned, created, updated, unchanged, skills, errors };
 }
 
-function visibleSkillRow(store: Store, repositoryId: string, skillId: string): Row | undefined {
+function visibleSkillRow(store: ReadStore, repositoryId: string, skillId: string): Row | undefined {
   if (!SKILL_ID_PATTERN.test(skillId)) return undefined;
   return store.get(
     `SELECT * FROM skills WHERE id=? AND (scope_kind='builtin' OR (scope_kind='project' AND repository_id=?))`,
@@ -805,7 +806,7 @@ export function listSkillVersions(
  * Throws `404 skill_not_found` / `skill_version_not_found` on missing or cross-project references.
  */
 export function getSkillVersion(
-  store: Store,
+  store: ReadStore,
   repositoryId: string,
   skillId: string,
   version: number,

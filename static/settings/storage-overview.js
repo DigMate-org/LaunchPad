@@ -93,3 +93,95 @@ function storageProjects(view) {
   body.append(table.wrap); section.append(body);
   return section;
 }
+function storageDuration(ms) {
+  if (!Number.isFinite(ms)) return '—';
+  if (ms >= 1000) return (ms / 1000).toLocaleString('zh-CN', { maximumFractionDigits: 2 }) + ' 秒';
+  return Math.round(ms).toLocaleString('zh-CN') + ' ms';
+}
+function storageRuntimeCard(runtime, count, time) {
+  const section = settingsCard('运行阻塞与慢查询', 'h2');
+  section.classList.add('storage-runtime-card');
+  const pool = runtime?.worker_pool ?? null;
+  const stalls = runtime?.stalls ?? null;
+  const slowSql = runtime?.slow_sql ?? null;
+  const poolText = !pool
+    ? '未知'
+    : pool.mode === 'worker_pool'
+      ? `已启用（容量 ${count(pool.pool_size)}，已启动 ${count(pool.spawned_workers)}，在途 ${count(pool.active_jobs)}，排队 ${count(pool.queued_jobs)}，已完成 ${count(pool.completed_jobs)} 次${pool.restarts ? `，异常重启 ${count(pool.restarts)} 次` : ''}）`
+      : '主线程回退（内存库或未启用）';
+  const stallText = !stalls
+    ? '未接入监控'
+    : stalls.totals.stall_count > 0
+      ? `${count(stalls.totals.stall_count)} 次，累计 ${stalls.totals.blocked_seconds.toLocaleString('zh-CN', { maximumFractionDigits: 1 })} 秒（最大 ${storageDuration(stalls.totals.max_ms)}，P95 ${storageDuration(stalls.totals.p95_ms)}；慢请求 ${count(stalls.totals.slow_request_count)} 次）`
+      : `0 次（累计 0 秒；慢请求 ${count(stalls.totals.slow_request_count)} 次）`;
+  const laneText = lane => !lane
+    ? '未知'
+    : lane.count > 0
+      ? `${count(lane.count)} 次，累计 ${storageDuration(lane.total_ms)}（最大 ${storageDuration(lane.max_ms)}，P95 ${storageDuration(lane.p95_ms)}）`
+      : '0 次';
+  section.append(facts([
+    ['只读 SQLite 工作池', poolText],
+    ['24h 事件循环阻塞', stallText],
+    ['24h 主线程慢 SQL', laneText(slowSql?.totals?.main)],
+    ['24h Worker 慢 SQL', laneText(slowSql?.totals?.worker)],
+    ['最近统计信息优化', pool?.last_optimize_at ? time(pool.last_optimize_at) : '尚未运行'],
+  ]));
+
+  const stallHours = new Map((stalls?.hours ?? []).map(item => [item.hour, item]));
+  const sqlHours = new Map((slowSql?.hours ?? []).map(item => [item.hour, item]));
+  const mergedHours = [...new Set([...stallHours.keys(), ...sqlHours.keys()])].sort((a, b) => b.localeCompare(a)).slice(0, 24);
+  if (mergedHours.length) {
+    section.append(element('h3', '按小时汇总（最近 24 小时）'));
+    const hourlyTable = costTable(['时段', '阻塞次数', '累计阻塞', '最大 / P95', '慢请求', '主线程慢 SQL', 'Worker 慢 SQL']);
+    hourlyTable.wrap.classList.add('storage-runtime-table');
+    for (const hour of mergedHours) {
+      const s = stallHours.get(hour);
+      const q = sqlHours.get(hour);
+      const tr = document.createElement('tr');
+      for (const cell of [
+        time(hour),
+        s ? `${count(s.stall_count)} 次` : (stalls ? '0 次' : '—'),
+        s ? `${s.blocked_seconds.toLocaleString('zh-CN', { maximumFractionDigits: 1 })} 秒` : (stalls ? '0 秒' : '—'),
+        s && s.stall_count > 0 ? `${storageDuration(s.max_ms)} / ${storageDuration(s.p95_ms)}` : '—',
+        s ? `${count(s.slow_request_count)} 次` : (stalls ? '0 次' : '—'),
+        q && q.main.count > 0 ? `${count(q.main.count)} 次 · ${storageDuration(q.main.total_ms)}` : '0 次',
+        q && q.worker.count > 0 ? `${count(q.worker.count)} 次 · ${storageDuration(q.worker.total_ms)}` : '0 次',
+      ]) tr.append(element('td', cell));
+      hourlyTable.body.append(tr);
+    }
+    section.append(hourlyTable.wrap);
+  } else {
+    section.append(note('最近 24 小时内未记录事件循环阻塞或慢 SQL。'));
+  }
+
+  const topStatements = Array.isArray(slowSql?.top_statements) ? slowSql.top_statements : [];
+  if (topStatements.length) {
+    section.append(element('h3', '慢 SQL 语句 Top 10（按累计耗时）'));
+    const sqlTable = costTable(['来源', '操作', '次数', '累计耗时', '最大 / P95', 'SQL 指纹']);
+    sqlTable.wrap.classList.add('storage-sql-table');
+    for (const item of topStatements) {
+      const tr = document.createElement('tr');
+      const sourceTd = document.createElement('td');
+      const badge = element('span', item.source === 'worker' ? '只读 Worker' : '主线程', 'storage-sql-source ' + (item.source === 'worker' ? 'storage-sql-source-worker' : 'storage-sql-source-main'));
+      sourceTd.append(badge);
+      const fpTd = document.createElement('td');
+      fpTd.append(element('code', item.fingerprint || '(unknown)', 'storage-sql-fingerprint'));
+      tr.append(
+        sourceTd,
+        element('td', item.op || '—'),
+        element('td', `${count(item.count)} 次`),
+        element('td', storageDuration(item.total_ms)),
+        element('td', `${storageDuration(item.max_ms)} / ${storageDuration(item.p95_ms)}`),
+        fpTd,
+      );
+      sqlTable.body.append(tr);
+    }
+    section.append(sqlTable.wrap);
+  }
+
+  const windowHours = slowSql?.window_hours ?? stalls?.window_hours ?? 24;
+  const stallThreshold = stalls?.stall_threshold_ms ?? 2000;
+  const sqlThreshold = slowSql?.threshold_ms ?? 100;
+  section.append(note(`按整点滚动保留最近 ${count(windowHours)} 小时（阻塞阈值 ≥ ${storageDuration(stallThreshold)}，慢 SQL 阈值 ≥ ${storageDuration(sqlThreshold)}）。重型只读聚合与存储快照读取在独立只读 Worker 线程执行，仅记录脱敏 SQL 结构指纹，不包含参数值。`));
+  return section;
+}

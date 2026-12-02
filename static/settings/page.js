@@ -102,6 +102,7 @@ const settingsCards = {
         cards.push(cacheCard);
       }
     }
+    if (view.runtime) cards.push(storageRuntimeCard(view.runtime, count, time));
     const detailStart = cards.length;
     if (view.host) {
       const host = settingsCard('采集明细', 'h2'), known = view.host.known ?? {};

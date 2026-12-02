@@ -153,3 +153,93 @@ test('PayloadMigration logs slow synchronous read, verify and apply slice steps'
   assert.ok(taskToolLines.some(line => /^\[slow-migration\] task_tools apply \d+ ms \(1 rows\)$/.test(line)), taskToolLines.join('\n'));
   assert.ok(!lines.join('\n').includes('secret-path.txt'));
 });
+
+test('StallMonitor aggregates per-hour stall count, blocked seconds, max/p95, slow requests and prunes beyond 24h', () => {
+  const hour0 = Date.parse('2026-12-01T00:00:00.000Z');
+  const hourMs = 3_600_000;
+  let t = hour0;
+  const m2 = new StallMonitor({ stallMs: 2000, slowMs: 5000, windowHours: 24, now: () => t, log: () => {} });
+  // Calling check() before start() initializes lastTick instead of recording a Unix-epoch stall.
+  m2.check(hour0);
+  assert.equal(m2.summary(hour0).totals.stall_count, 0);
+  const pushStall = (atHourIndex, lateMs) => {
+    t = hour0 + atHourIndex * hourMs + 10_000;
+    m2.start(1000);
+    m2.stop();
+    t += 1000 + lateMs;
+    m2.check();
+  };
+  pushStall(0, 3000);
+  pushStall(1, 2500);
+  pushStall(1, 4000);
+  pushStall(1, 10_000);
+  t = hour0 + 1 * hourMs + 50_000;
+  const doneReq = m2.request('GET', '/api/costs?secret=abc');
+  t += 6000;
+  doneReq();
+
+  // At hour 24, the rolling 24h window spans hours 1..24, so hour 0 is evicted.
+  const atHour24 = m2.summary(hour0 + 24 * hourMs + 5000);
+  assert.equal(atHour24.window_hours, 24);
+  assert.equal(atHour24.hours.length, 1, 'hour 0 is evicted once current hour is 24 (rolling 24h covers hours 1..24)');
+  assert.equal(atHour24.hours[0].hour, new Date(hour0 + hourMs).toISOString());
+  assert.equal(atHour24.hours[0].stall_count, 3);
+  assert.equal(atHour24.hours[0].blocked_ms, 16_500);
+  assert.equal(atHour24.hours[0].blocked_seconds, 16.5);
+  assert.equal(atHour24.hours[0].max_ms, 10_000);
+  assert.equal(atHour24.hours[0].p95_ms, 10_000);
+  assert.equal(atHour24.hours[0].slow_request_count, 1);
+  assert.equal(atHour24.totals.stall_count, 3);
+  assert.equal(atHour24.totals.blocked_seconds, 16.5);
+  assert.equal(atHour24.totals.slow_request_count, 1);
+});
+
+test('Store.slowSql tracks per-hour main vs worker slow queries, Top N ranking and evicts stale hours without leaking literals', t => {
+  const hour0 = Date.parse('2026-12-01T00:00:00.000Z');
+  const hourMs = 3_600_000;
+  let perf = 0, step = 0, wall = hour0;
+  const store = new Store(':memory:', randomBytes(32), {
+    slowSqlMs: 100,
+    now: () => { const cur = perf; perf += step; return cur; },
+    wallClock: () => wall,
+    log: () => {},
+  });
+  t.after(() => store.close());
+
+  // Hour 0 slow main query (will be pruned when wall reaches hour 24).
+  wall = hour0 + 1000;
+  step = 180;
+  store.get("SELECT value FROM settings WHERE key=? AND value<>'old-secret'", 'k0');
+
+  // Hour 2 main queries (two slow hits on same fingerprint -> total 450 ms, max 300 ms).
+  wall = hour0 + 2 * hourMs + 500;
+  step = 150;
+  store.get("SELECT value FROM settings WHERE key=?", 'secret-param-1');
+  step = 300;
+  store.get("SELECT value FROM settings WHERE key=?", 'secret-param-2');
+
+  // Hour 2 worker slow SQL sample (total 600 ms -> ranks #1 above main statement).
+  store.slowSql.record({
+    source: 'worker',
+    op: 'all',
+    ms: 600,
+    fingerprint: 'SELECT sum(cost) FROM model_requests WHERE repository_id=?',
+    at: wall + 1000,
+  });
+
+  const summary = store.slowSql.summary(hour0 + 24 * hourMs + 1000, 10);
+  assert.equal(summary.hours.length, 1, 'hour 0 evicted from 24h rolling window');
+  assert.equal(summary.hours[0].hour, new Date(hour0 + 2 * hourMs).toISOString());
+  assert.equal(summary.totals.main.count, 2);
+  assert.equal(summary.totals.main.total_ms, 450);
+  assert.equal(summary.totals.main.max_ms, 300);
+  assert.equal(summary.totals.worker.count, 1);
+  assert.equal(summary.totals.worker.total_ms, 600);
+  assert.equal(summary.top_statements[0].source, 'worker');
+  assert.equal(summary.top_statements[0].total_ms, 600);
+  assert.equal(summary.top_statements[1].source, 'main');
+  assert.equal(summary.top_statements[1].count, 2);
+  assert.equal(summary.top_statements[1].total_ms, 450);
+  const serialized = JSON.stringify(summary);
+  assert.ok(!serialized.includes('secret-param-1') && !serialized.includes('old-secret'));
+});

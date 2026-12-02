@@ -1,4 +1,5 @@
 import { type Store, type Row } from '../storage/database.js';
+import type { ReadStore } from '../storage/sql-telemetry.js';
 import { type Manager } from './service.js';
 import { randomId, type Json } from '../core/security.js';
 import { FailureLog } from '../core/log.js';
@@ -32,7 +33,7 @@ export { noteTaskUsage, taskUsageBytes } from '../storage/disk.js';
 const hour = 3600_000, day = 24 * hour;
 export const workspaceRetention = { finishedMs: day, failedMs: 7 * day, unownedMs: day, quietMs: hour / 2 };
 /** The retention now in force: the saved storage settings, else the defaults above. */
-function retentionMs(store: Store) {
+function retentionMs(store: ReadStore) {
   const saved = retentionSettings(store);
   return { finishedMs: saved.workspace_finished_days * day, failedMs: saved.workspace_failed_days * day, unownedMs: saved.workspace_finished_days * day };
 }
@@ -83,7 +84,7 @@ interface Planned extends Listed { reason: string }
 interface PullRequests { closed: Set<number>; bySource: Map<string, number[]>; byIssue: Map<number, number[]> }
 const push = <K>(map: Map<K, number[]>, key: K, value: number) => map.set(key, [...map.get(key) ?? [], value]);
 
-function pullRequests(store: Store, repo: string): PullRequests {
+function pullRequests(store: ReadStore, repo: string): PullRequests {
   const closed = new Set(store.all("SELECT object_number FROM review_objects WHERE repository_id=? AND kind='review.pr' AND closed_at IS NOT NULL", repo).map(row => Number(row.object_number)));
   if (store.hasTable('bot_pr_states')) {
     for (const row of store.all("SELECT number FROM bot_pr_states WHERE repository_id=? AND lower(state)<>'open'", repo)) {
@@ -104,7 +105,7 @@ function pullRequests(store: Store, repo: string): PullRequests {
 }
 
 /** The listed directories that may go now, least recently active first, each with the rule that lets it go. */
-export function removableWorkspaces(store: Store, repo: string, entries: Listed[], now = Date.now(), prs = pullRequests(store, repo)): Planned[] {
+export function removableWorkspaces(store: ReadStore, repo: string, entries: Listed[], now = Date.now(), prs = pullRequests(store, repo)): Planned[] {
   const until = retention(store, repo, entries.map(entry => entry.name), prs), planned: Planned[] = [], { unownedMs } = retentionMs(store);
   for (const entry of entries) {
     const key = `${repo}:${entry.name}`;
@@ -115,12 +116,65 @@ export function removableWorkspaces(store: Store, repo: string, entries: Listed[
   return planned;
 }
 
+export interface WorkspaceSweepPlanInput {
+  repo: string;
+  entries: Listed[];
+  now: number;
+  worktrees: boolean;
+  fullListing: boolean;
+  goneBeforeIso: string;
+  /** Directories already known to be actively used or being removed in main-thread memory. */
+  skipNames?: string[];
+}
+
+export interface WorkspaceSweepPlanResult {
+  gone: string[];
+  planned: Planned[];
+}
+
+/**
+ * Pure read-only planning phase for `WorkspaceCleanup.pass()`.
+ * Runs safely in the read-only SQLite worker pool (no write locks, no main-thread blocking); the main thread
+ * applies live in-memory quiet/removing guards before issuing runner removals and committing short release rows.
+ */
+export function planWorkspaceSweep(store: ReadStore, input: WorkspaceSweepPlanInput): WorkspaceSweepPlanResult {
+  return store.readTransaction(() => {
+    let gone: string[] = [];
+    if (input.fullListing) {
+      const present = new Set(input.entries.map(entry => entry.name));
+      gone = store.all(
+        `SELECT DISTINCT workspace_id FROM task_workspaces WHERE repository_id=? AND released_at IS NULL AND created_at<? AND kind${input.worktrees ? '=' : '<>'}'worktree'`,
+        input.repo,
+        input.goneBeforeIso,
+      )
+        .map(row => String(row.workspace_id))
+        .filter(id => !present.has(id));
+    }
+    const skip = input.skipNames?.length ? new Set(input.skipNames) : null;
+    const eligible = input.entries.filter(
+      entry => (!skip || !skip.has(entry.name)) && input.now - entry.active_at >= workspaceRetention.quietMs,
+    );
+    if (!eligible.length) return { gone, planned: [] };
+    const prs = pullRequests(store, input.repo);
+    const until = retention(store, input.repo, eligible.map(entry => entry.name), prs);
+    const { unownedMs } = retentionMs(store);
+    const planned: Planned[] = [];
+    for (const entry of eligible) {
+      const [time, reason] = until(entry.name, entry.active_at);
+      if (reason === 'unowned' ? input.now - entry.active_at > unownedMs : input.now >= time) {
+        planned.push({ ...entry, reason });
+      }
+    }
+    return { gone, planned };
+  });
+}
+
 /**
  * The storage page's view of a computer's task directories (#671), from its last volume scan: how many and how much
  * belong to tasks still running or waiting (active), are kept for a pull request that is open, or wait for their
  * removal under the rules above (expiring, including directories no record names).
  */
-export function workspaceClasses(store: Store, repo: string, entries: { name: string; bytes: number }[]): Record<'active' | 'pull_request' | 'expiring', { count: number; bytes: number }> {
+export function workspaceClasses(store: ReadStore, repo: string, entries: { name: string; bytes: number }[]): Record<'active' | 'pull_request' | 'expiring', { count: number; bytes: number }> {
   const until = retention(store, repo, entries.map(entry => entry.name), pullRequests(store, repo));
   const classes = { active: { count: 0, bytes: 0 }, pull_request: { count: 0, bytes: 0 }, expiring: { count: 0, bytes: 0 } };
   for (const entry of entries) {
@@ -154,8 +208,8 @@ interface CachedTaskCandidate {
   artifactsLoaded: boolean;
   artifactWorkspaces: string[];
 }
-const taskRecordCaches = new WeakMap<Store, Map<string, CachedTaskCandidate>>();
-const taskRecordCache = (store: Store) => {
+const taskRecordCaches = new WeakMap<ReadStore, Map<string, CachedTaskCandidate>>();
+const taskRecordCache = (store: ReadStore) => {
   let cache = taskRecordCaches.get(store);
   if (!cache) taskRecordCaches.set(store, cache = new Map());
   return cache;
@@ -256,13 +310,13 @@ const candidateArtifactsOnlySafeSql = `SELECT r.task_id,
 FROM task_records r
 WHERE r.task_id IN (SELECT value FROM json_each(?))`;
 
-function queryTaskRecordsWithFallback(store: Store, fastSql: string, safeSql: string, ids: string[]): Row[] {
+function queryTaskRecordsWithFallback(store: ReadStore, fastSql: string, safeSql: string, ids: string[]): Row[] {
   const list = JSON.stringify(ids);
   try { return store.all(fastSql, list); }
   catch { return store.all(safeSql, list); }
 }
 
-function unfinishedWorkspacesState(store: Store, repo: string, unfinishedIds: string[]): UnfinishedState {
+function unfinishedWorkspacesState(store: ReadStore, repo: string, unfinishedIds: string[]): UnfinishedState {
   const keep = new Map<string, Set<string>>(), bindingTracked = new Map<string, Set<string>>(), roundCutoff = new Map<string, string | null>();
   if (!unfinishedIds.length) return { keep, bindingTracked, roundCutoff };
   const idList = JSON.stringify(unfinishedIds);
@@ -461,14 +515,14 @@ function unfinishedWorkspacesState(store: Store, repo: string, unfinishedIds: st
  */
 interface RoleCandidate { id: number; ws: unknown; wt: unknown; created_at: unknown }
 interface CandidateCache { readTo: number; primed: boolean; tasks: Map<string, Map<string, RoleCandidate>> }
-const candidateCaches = new WeakMap<Store, CandidateCache>();
+const candidateCaches = new WeakMap<ReadStore, CandidateCache>();
 const candidateColumns = `id,task_id,json_extract(data,'$.role') AS role,json_extract(data,'$.workspace_id') AS ws,json_extract(data,'$.worktree_id') AS wt,created_at`;
 const noteCandidate = (roles: Map<string, RoleCandidate>, row: Row) => {
   const role = String(row.role ?? ''), id = Number(row.id);
   if ((roles.get(role)?.id ?? -1) < id) roles.set(role, { id, ws: row.ws, wt: row.wt, created_at: row.created_at });
 };
 
-function roleCandidates(store: Store, ids: string[]): Map<string, Map<string, RoleCandidate>> {
+function roleCandidates(store: ReadStore, ids: string[]): Map<string, Map<string, RoleCandidate>> {
   const top = Number(store.get('SELECT max(id) AS id FROM task_history')?.id ?? 0);
   let cache = candidateCaches.get(store);
   if (!cache) candidateCaches.set(store, cache = { readTo: top, primed: false, tasks: new Map() });
@@ -524,7 +578,7 @@ export async function primeRoleCandidates(store: Store): Promise<void> {
  * so runaway tasks are immediately visible on the storage page.
  */
 export function unfinishedTaskWorkspaces(
-  store: Store,
+  store: ReadStore,
   repo: string,
   entries?: { name: string; bytes: number }[],
   limit = 50,
@@ -564,7 +618,7 @@ export function unfinishedTaskWorkspaces(
 
 // For the named directories: until when the tasks that use them need them, and why (Infinity keeps it; 'unowned' for a
 // directory no record names, whose time comes from its own activity).
-function retention(store: Store, repo: string, list: string[], prs: PullRequests): (name: string, activeAt: number) => [number, string] {
+function retention(store: ReadStore, repo: string, list: string[], prs: PullRequests): (name: string, activeAt: number) => [number, string] {
   const names = JSON.stringify(list), { finishedMs, failedMs, unownedMs } = retentionMs(store);
   const rows = store.all(`SELECT workspace_id,task_id,task_kind,object_number,kind,created_at FROM task_workspaces WHERE repository_id=? AND task_id<>''
     AND workspace_id IN (SELECT value FROM json_each(?))`, repo, names);
@@ -670,7 +724,7 @@ export class WorkspaceCleanup {
   private async sweep() {
     const total = { count: 0, bytes: 0, failed: 0 };
     await recoverRecords(this.store);
-    await primeRoleCandidates(this.store);
+    if (!this.store.canUseReadPool()) await primeRoleCandidates(this.store);
     for (const { id } of this.store.all('SELECT r.id FROM repositories r JOIN policies p ON p.repository_id=r.id ORDER BY r.id')) {
       if (this.closing) { total.failed++; break; }
       if (this.options.skip?.(id)) continue;
@@ -701,7 +755,8 @@ export class WorkspaceCleanup {
   private async project(repo: string) {
     const environment = await this.manager.call('GET', '/v1/projects/' + repo);
     if (!environment || !['ready', 'busy'].includes(environment.state)) return;
-    const prs = pullRequests(this.store, repo), tasks = await this.pass(repo, environment.generation, prs, false), worktrees = await this.pass(repo, environment.generation, prs, true);
+    const prs = this.store.canUseReadPool() ? null : pullRequests(this.store, repo);
+    const tasks = await this.pass(repo, environment.generation, prs, false), worktrees = await this.pass(repo, environment.generation, prs, true);
     const removed = tasks.removed + worktrees.removed, bytes = tasks.bytes + worktrees.bytes, skipped = tasks.skipped + worktrees.skipped;
     const reasons: Record<string, number> = {};
     for (const map of [tasks.reasons, worktrees.reasons]) for (const [reason, n] of Object.entries(map)) reasons[reason] = (reasons[reason] ?? 0) + n;
@@ -713,28 +768,75 @@ export class WorkspaceCleanup {
     this.store.run("INSERT INTO settings VALUES('workspace_cleanup',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", JSON.stringify(swept));
     return { removed, bytes };
   }
+  private activeInMemoryNames(repo: string, entries: Listed[], now: number): string[] {
+    const skip: string[] = [];
+    for (const entry of entries) {
+      const key = `${repo}:${entry.name}`;
+      if (removing.has(key) || now - (lastUse.get(key) ?? 0) < workspaceRetention.quietMs) skip.push(entry.name);
+    }
+    return skip;
+  }
   // One kind of directory on the computer: the task directories, or the shared worktrees (#769), each listed and removed
   // through its own runner calls. A worktree's rows (kind 'worktree') come from its bindings; the same retention applies.
-  private async pass(repo: string, generation: number, prs: PullRequests, worktrees: boolean): Promise<{ removed: number; bytes: number; skipped: number; total: number; reasons: Record<string, number> }> {
+  private async pass(repo: string, generation: number, prs: PullRequests | null, worktrees: boolean): Promise<{ removed: number; bytes: number; skipped: number; total: number; reasons: Record<string, number> }> {
     const listing = await this.runner(repo, generation, { type: worktrees ? 'worktrees_list' : 'tasks_list' }, 10 * 60_000);
     const entries: Listed[] = (Array.isArray(listing?.entries) ? listing.entries : [])
       .filter((entry: any) => workspaceId.test(String(entry?.name)) && Number.isSafeInteger(entry.active_at));
     const reasonCounts: Record<string, number> = {};
     const countReason = (reason: string) => { reasonCounts[reason] = (reasonCounts[reason] ?? 0) + 1; };
-    // With the whole directory listed, recorded workspaces it lacks are gone (removed by hand, or a reset started a new
-    // work volume). A record younger than an hour may be one whose directory the runner is creating right now.
-    if (listing?.total === entries.length) {
-      const present = new Set(entries.map(entry => entry.name)), before = new Date(Date.now() - hour).toISOString();
-      const gone = this.store.all(`SELECT DISTINCT workspace_id FROM task_workspaces WHERE repository_id=? AND released_at IS NULL AND created_at<? AND kind${worktrees ? '=' : '<>'}'worktree'`, repo, before)
-        .filter(row => !present.has(row.workspace_id)).map(row => ({ name: String(row.workspace_id), bytes: null, reason: 'missing' }));
-      if (gone.length) { this.release(repo, gone, worktrees); for (const item of gone) countReason(item.reason); }
+    const fullListing = listing?.total === entries.length;
+    const now = Date.now(), before = new Date(now - hour).toISOString();
+    let planned: Planned[];
+    if (this.store.canUseReadPool()) {
+      const plan = await this.store.readPool!.run('workspace.plan', {
+        repo,
+        entries,
+        now,
+        worktrees,
+        fullListing,
+        goneBeforeIso: before,
+        skipNames: this.activeInMemoryNames(repo, entries, now),
+      }, { priority: 'background' });
+      if (plan.gone.length) {
+        const gone = plan.gone.map((name: string) => ({ name, bytes: null, reason: 'missing' }));
+        this.release(repo, gone, worktrees);
+        for (const item of gone) countReason(item.reason);
+      }
+      planned = plan.planned;
+    } else {
+      // With the whole directory listed, recorded workspaces it lacks are gone (removed by hand, or a reset started a new
+      // work volume). A record younger than an hour may be one whose directory the runner is creating right now.
+      if (fullListing) {
+        const present = new Set(entries.map(entry => entry.name));
+        const gone = this.store.all(`SELECT DISTINCT workspace_id FROM task_workspaces WHERE repository_id=? AND released_at IS NULL AND created_at<? AND kind${worktrees ? '=' : '<>'}'worktree'`, repo, before)
+          .filter(row => !present.has(row.workspace_id)).map(row => ({ name: String(row.workspace_id), bytes: null, reason: 'missing' }));
+        if (gone.length) { this.release(repo, gone, worktrees); for (const item of gone) countReason(item.reason); }
+      }
+      planned = removableWorkspaces(this.store, repo, entries, now, prs ?? pullRequests(this.store, repo));
     }
-    const planned = removableWorkspaces(this.store, repo, entries, Date.now(), prs);
     let removed = 0, bytes = 0, skipped = 0;
     for (let index = 0; index < planned.length && !this.closing; index += sweepLimits.batch) {
       if (index) await new Promise(resolve => setTimeout(resolve, this.options.pauseMs ?? sweepLimits.pauseMs));
+      const slice = planned.slice(index, index + sweepLimits.batch);
+      const checkNow = Date.now();
       // Decided again right before sending: since the listing a task may have started using one of them.
-      const batch = removableWorkspaces(this.store, repo, planned.slice(index, index + sweepLimits.batch), Date.now(), prs);
+      let batch: Planned[];
+      if (this.store.canUseReadPool()) {
+        const rechecked = await this.store.readPool!.run('workspace.plan', {
+          repo,
+          entries: slice,
+          now: checkNow,
+          worktrees,
+          fullListing: false,
+          goneBeforeIso: before,
+          skipNames: this.activeInMemoryNames(repo, slice, checkNow),
+        }, { priority: 'background' });
+        // Re-check live main-thread in-memory activity after the async worker round-trip.
+        const stillLive = new Set(this.activeInMemoryNames(repo, rechecked.planned, Date.now()));
+        batch = rechecked.planned.filter((entry: Planned) => !stillLive.has(entry.name));
+      } else {
+        batch = removableWorkspaces(this.store, repo, slice, checkNow, prs ?? pullRequests(this.store, repo));
+      }
       if (!batch.length) continue;
       const keys = batch.map(entry => `${repo}:${entry.name}`); for (const key of keys) removing.add(key);
       let result: any;

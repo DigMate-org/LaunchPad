@@ -1,4 +1,5 @@
-import { existsSync, statSync } from 'node:fs';
+import { existsSync } from 'node:fs';
+import { stat } from 'node:fs/promises';
 import { execFile } from 'node:child_process';
 import { dirname, join } from 'node:path';
 import type { Store } from '../storage/database.js';
@@ -6,13 +7,15 @@ import type { Manager } from '../projects/service.js';
 import { scope, superAdmin, type Actor } from './auth.js';
 import { RetentionCleanup, retentionBounds, retentionDefaults, retentionSettings, saveRetention } from '../storage/retention.js';
 import { fail, HttpError, type Json } from '../core/security.js';
-import { migrationProgress } from '../storage/migration.js';
+import type { StallMonitor } from '../core/stalls.js';
 import { diskState, noteTaskUsage } from '../storage/disk.js';
 import { storageFootprint, type Footprint, type Category } from '../../manager/storage-footprint.mjs';
 import { machineSample, storageOverview, type MachineSample } from '../storage/overview.js';
 import { ManualReclaim } from '../storage/reclaim.js';
-import { primeRoleCandidates, unfinishedTaskWorkspaces, workspaceClasses } from '../projects/workspace-cleanup.js';
-import { projectToolsQuotaBytes } from '../projects/tools.js';
+import { primeRoleCandidates } from '../projects/workspace-cleanup.js';
+import { computeStorageDbSnapshot, type StorageComputerClassifyInput } from './storage-snapshot.js';
+
+export { databaseSize } from './storage-snapshot.js';
 
 // The storage page (#436, #671): every kind of storage the bot uses. Per project, what its trajectory files, records and
 // blobs take on the control plane, its runner-call files in the manager, and its project computer's work volume (task
@@ -60,7 +63,8 @@ export class StorageReport {
   private readonly extra: string[];
   private readonly paths: Record<string, string>;
   constructor(private readonly store: Store, private readonly manager?: Manager, paths: { git_cache?: string; public_boards?: string; homes?: string; tools?: string; project_tools?: string; skill_store?: string; machine?: string } = {},
-    private readonly vacuum?: { state(): unknown }, retention = new RetentionCleanup(store, manager), workspaces?: { run(): Promise<{ count: number; bytes: number; failed: number }> }) {
+    private readonly vacuum?: { state(): unknown }, retention = new RetentionCleanup(store, manager), workspaces?: { run(): Promise<{ count: number; bytes: number; failed: number }> },
+    private readonly stalls?: StallMonitor) {
     this.machineDirectory = paths.machine;
     this.extra = [paths.homes, paths.tools].filter((path): path is string => Boolean(path));
     this.reclaim = new ManualReclaim(store, retention, manager, workspaces, async () => {
@@ -89,11 +93,6 @@ export class StorageReport {
   refresh(): Promise<void> {
     return this.refreshing ??= (async () => {
       try {
-        const open: Record<string, Usage> = {};
-        for (const row of this.store.all('SELECT repository_id,path FROM trajectory_files WHERE closed_at IS NULL')) {
-          let bytes = 0; try { bytes = statSync(join(this.store.trajectories.root, String(row.path))).size; } catch {}
-          const entry = open[row.repository_id ?? ''] ??= { count: 0, bytes: 0 }; entry.count++; entry.bytes += bytes;
-        }
         // A read that fails keeps the numbers the manager gave last (#793): a timeout or a 5xx must not turn the project
         // computers, its database and disk figures and its alerts into "unknown" until it answers again.
         const previous = this.snapshot;
@@ -123,83 +122,102 @@ export class StorageReport {
           };
           this.directories = { at: Date.now(), values };
         }
+        // Identify which computers need workspace classification and which repositories already have fresh unfinished caches.
+        const managerComputers = !managerError && Array.isArray(manager?.computers) ? manager!.computers as Record<string, any>[] : [];
+        const scannedTasks = new Map<string, { scanned_at: string; tasks?: { name: string; bytes: number }[] }>();
+        const scannedTasksRecord: Record<string, { name: string; bytes: number }[]> = {};
+        const classify: StorageComputerClassifyInput[] = [];
+        for (const row of managerComputers) {
+          const repo = String(row.repository_id);
+          const tasks = Array.isArray(row.result?.tasks) ? row.result.tasks : undefined;
+          scannedTasks.set(repo, { scanned_at: String(row.scanned_at || ''), tasks });
+          if (tasks) scannedTasksRecord[repo] = tasks;
+          const prevClass = this.classified.get(repo);
+          if ((!prevClass || prevClass.scanned_at !== row.scanned_at) && Array.isArray(tasks)) {
+            classify.push({ repository_id: repo, tasks });
+          }
+        }
+        const nowMs = Date.now();
+        const cachedUnfinishedRepos: string[] = [];
+        for (const [repoId, cached] of this.unfinishedCache) {
+          const scanKey = scannedTasks.get(repoId)?.scanned_at ?? '';
+          if (cached.scanKey === scanKey && nowMs - cached.at < 60_000) cachedUnfinishedRepos.push(repoId);
+        }
+        const toolsFootprint = (this.footprint?.entries.find(row => row.label === 'project_tools')?.projects ?? {}) as Record<string, number>;
+        const snapshotInput = {
+          classify,
+          scanned_tasks: scannedTasksRecord,
+          cached_unfinished_repos: cachedUnfinishedRepos,
+          tools_footprint: toolsFootprint,
+        };
+        const dbSnapshot = this.store.canUseReadPool()
+          ? await this.store.readPool!.run('storage.refresh', snapshotInput, { priority: 'background' })
+          : await (async () => {
+              if (classify.length) await primeRoleCandidates(this.store);
+              return computeStorageDbSnapshot(this.store, snapshotInput);
+            })();
+
+        const open: Record<string, Usage> = {};
+        for (const row of dbSnapshot.open_files) {
+          let bytes = 0;
+          try { bytes = (await stat(join(this.store.trajectories.root, row.path))).size; } catch {}
+          const entry = open[row.repository_id] ??= { count: 0, bytes: 0 };
+          entry.count++;
+          entry.bytes += bytes;
+        }
+
         // A failed read keeps the computers of the last one; only a read that answered replaces them.
         const computers: Record<string, Json> = managerError ? { ...(previous?.computers ?? {}) } : {};
-        const scannedTasks = new Map<string, { scanned_at: string; tasks?: { name: string; bytes: number }[] }>();
-        if (!managerError) for (const row of (Array.isArray(manager?.computers) ? manager!.computers : []) as Record<string, any>[]) {
-          computers[String(row.repository_id)] = this.computer(row);
-          scannedTasks.set(String(row.repository_id), {
-            scanned_at: String(row.scanned_at || ''),
-            tasks: Array.isArray(row.result?.tasks) ? row.result.tasks : undefined,
-          });
+        if (!managerError) {
+          for (const row of managerComputers) {
+            const repo = String(row.repository_id), result = (row.result ?? {}) as Record<string, any>, { tasks, ...scan } = result;
+            let classes = this.classified.get(repo);
+            if (!classes || classes.scanned_at !== row.scanned_at) {
+              const value = Object.hasOwn(dbSnapshot.classified, repo) ? dbSnapshot.classified[repo]! : null;
+              if (Array.isArray(tasks)) {
+                try { noteTaskUsage(this.store, repo, tasks); }
+                catch (error) { console.error(`[storage] recording project ${repo} task usage failed:`, error); }
+              }
+              this.classified.set(repo, classes = { scanned_at: String(row.scanned_at), value });
+            }
+            computers[repo] = { ...scan, generation: row.generation, scanned_at: row.scanned_at, workspaces: classes.value };
+          }
         }
+
         const unfinished: Record<string, Json> = {};
-        // The role checkouts first, a task at a time, then one project at a time, yielding between them (#1398): a
-        // project's records take a few hundred ms in production.
-        await primeRoleCandidates(this.store);
-        for (const repoRow of this.store.all('SELECT id FROM repositories')) {
-          await new Promise(resolve => setImmediate(resolve));
-          const nowMs = Date.now();
-          const repoId = String(repoRow.id);
-          const scan = scannedTasks.get(repoId);
-          const scanKey = scan?.scanned_at ?? '';
+        const finishedAt = Date.now();
+        for (const repoId of dbSnapshot.repository_ids) {
+          const scanKey = scannedTasks.get(repoId)?.scanned_at ?? '';
           let cached = this.unfinishedCache.get(repoId);
-          if (!cached || cached.scanKey !== scanKey || nowMs - cached.at >= 60_000) {
-            const held = unfinishedTaskWorkspaces(this.store, repoId, scan?.tasks);
-            cached = { scanKey, at: nowMs, value: held.length ? (held as unknown as Json) : null };
+          if (Object.hasOwn(dbSnapshot.unfinished, repoId)) {
+            cached = { scanKey, at: finishedAt, value: dbSnapshot.unfinished[repoId]! };
             this.unfinishedCache.set(repoId, cached);
           }
-          if (cached.value) unfinished[repoId] = cached.value;
+          if (cached?.value) unfinished[repoId] = cached.value;
         }
-        const projectTools: Record<string, Json> = {};
-        const toolsFootprint = this.footprint?.entries.find(row => row.label === 'project_tools')?.projects ?? {};
-        const toolsQuotaBytes = projectToolsQuotaBytes(this.store);
-        if (this.store.hasTable('project_tool_state') && this.store.hasTable('project_tool_revisions')) {
-          for (const row of this.store.all(`
-            SELECT s.repository_id, s.active_revision,
-              (SELECT count(*) FROM project_tool_revisions r WHERE r.repository_id=s.repository_id AND r.status IN ('active','retained')) AS revisions_count,
-              coalesce((SELECT r.total_bytes FROM project_tool_revisions r WHERE r.repository_id=s.repository_id AND r.revision=s.active_revision), 0) AS logical_bytes
-            FROM project_tool_state s
-          `)) {
-            const rid = String(row.repository_id);
-            projectTools[rid] = {
-              active_revision: Number.isSafeInteger(row.active_revision) ? Number(row.active_revision) : null,
-              revisions_count: Number(row.revisions_count) || 0,
-              logical_bytes: Number(row.logical_bytes) || 0,
-              disk_bytes: typeof toolsFootprint[rid] === 'number' ? toolsFootprint[rid]! : null,
-              quota_bytes: toolsQuotaBytes,
-            };
-          }
-        }
-        for (const [rid, diskBytes] of Object.entries(toolsFootprint)) {
-          if (!Object.hasOwn(projectTools, rid) && typeof diskBytes === 'number') {
-            projectTools[rid] = { active_revision: null, revisions_count: 0, logical_bytes: 0, disk_bytes: diskBytes, quota_bytes: toolsQuotaBytes };
-          }
-        }
-        let cleanup: Record<string, Json> = {}, compaction: Json | null = null;
-        try { cleanup = JSON.parse(this.store.get("SELECT value FROM settings WHERE key='workspace_cleanup'")?.value ?? '{}'); } catch {}
-        try { compaction = JSON.parse(this.store.get("SELECT value FROM settings WHERE key='compaction'")?.value ?? 'null'); } catch {}
-        this.snapshot = { refreshed_at: new Date().toISOString(), open, manager, computers, cleanup, unfinished, project_tools: projectTools, manager_error: managerError, manager_read_at: managerReadAt,
-          control: { database: databaseSize(this.store.db), disk: this.disk(), migration: migrationProgress(this.store), directories: this.directories.values,
+
+        this.snapshot = {
+          refreshed_at: new Date().toISOString(),
+          open,
+          manager,
+          computers,
+          cleanup: dbSnapshot.cleanup,
+          unfinished,
+          project_tools: dbSnapshot.project_tools,
+          manager_error: managerError,
+          manager_read_at: managerReadAt,
+          control: {
+            database: dbSnapshot.database,
+            disk: this.disk(),
+            migration: dbSnapshot.migration,
+            directories: this.directories.values,
             // The compaction at the last start and the incremental vacuum since (#671).
-            compaction, vacuum: (this.vacuum?.state() ?? null) as Json | null } };
+            compaction: dbSnapshot.compaction,
+            vacuum: (this.vacuum?.state() ?? null) as Json | null,
+          },
+        };
       } finally { this.refreshing = undefined; }
     })();
-  }
-
-  // A computer's last volume scan without its per-directory list; its task directories counted by retention class, once
-  // per scan (classifying reads the records of up to 5000 directories), and the most one task took there, which sets the
-  // project's task-start floor (src/storage/disk.ts).
-  private computer(row: Record<string, any>): Json {
-    const repo = String(row.repository_id), result = (row.result ?? {}) as Record<string, any>, { tasks, ...scan } = result;
-    let classes = this.classified.get(repo);
-    if (!classes || classes.scanned_at !== row.scanned_at) {
-      let value: Json | null = null;
-      try { if (Array.isArray(tasks)) { value = workspaceClasses(this.store, repo, tasks) as unknown as Json; noteTaskUsage(this.store, repo, tasks); } }
-      catch (error) { console.error(`[storage] classifying project ${repo} workspaces failed:`, error); }
-      this.classified.set(repo, classes = { scanned_at: String(row.scanned_at), value });
-    }
-    return { ...scan, generation: row.generation, scanned_at: row.scanned_at, workspaces: classes.value };
   }
 
   /** The control plane's data disk now (one statfs, cached for a few seconds). */
@@ -298,6 +316,12 @@ export class StorageReport {
     const alerts = ([['control', control?.disk], ['manager', manager?.disk]] as [string, any][]).filter(([, disk]) => disk?.low)
       .map(([where, disk]) => ({ where, free_bytes: disk.free_bytes, total_bytes: disk.total_bytes, reserve_bytes: disk.reserve_bytes, stale: where === 'manager' && managerError !== null }));
     return { refreshed_at: snapshot?.refreshed_at ?? null, manager_read_at: managerReadAt, manager_error: managerError, projects: list, alerts, overview: storageOverview(list.filter(p => registered.has(p.repository_id)) as {repository_id: string | null; name: string}[], this.footprint, manager?.footprint, manager?.workspace_projects, this.machine && Date.now() - Date.parse(this.machine.measured_at) <= 15 * 60_000 ? this.machine : null), ...summary(list, control, manager, snapshot?.cleanup ?? {}),
+      runtime: {
+        sampled_at: new Date().toISOString(),
+        worker_pool: this.store.readPoolStatus(),
+        stalls: this.stalls?.summary() ?? null,
+        slow_sql: this.store.slowSql.summary(),
+      },
       totals: { control, manager: manager ? { database: manager.database ?? null, disk: manager.disk ?? null, migration: manager.migration ?? null, expiry: manager.expiry ?? null, docker: manager.docker ?? null,
         compaction: manager.compaction ?? null, vacuum: manager.vacuum ?? null, precompiled_images: manager.precompiled_images ?? null } : null } };
   }
@@ -353,14 +377,5 @@ function summary(projects: Record<string, any>[], control: Record<string, any> |
     { key: 'workspace_cleanup', at: latest, bytes: sweeps.reduce((total, sweep) => total + bytesOf(sweep.bytes), 0), count: sweeps.reduce((total, sweep) => total + bytesOf(sweep.removed), 0) },
   ];
   return { host: { disk: disk ?? null, used_bytes: used, known, known_bytes: knownBytes, unmeasured, other_bytes: null }, reclaimable, freed };
-}
-
-/** A database's size and free pages; PRAGMAs read the header, not the tables. */
-export function databaseSize(db: Store['db']): Json {
-  const value = (pragma: string) => Number(Object.values(db.prepare('PRAGMA ' + pragma).get() ?? {})[0] ?? 0);
-  const pageSize = value('page_size'), pages = value('page_count'), free = value('freelist_count');
-  const file = String((db.prepare('PRAGMA database_list').all() as { name: string; file: string }[]).find(row => row.name === 'main')?.file || '');
-  let wal = 0; if (file) try { wal = statSync(file + '-wal').size; } catch {}
-  return { bytes: pageSize * pages, pages, page_size: pageSize, free_pages: free, free_bytes: pageSize * free, wal_bytes: wal, auto_vacuum: value('auto_vacuum') };
 }
 

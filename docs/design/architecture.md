@@ -39,8 +39,9 @@ flowchart LR
 3. **确定性事务与幂等外发**：
    - Webhook 验签、归档、去重与事件/任务入队在 SQLite `BEGIN IMMEDIATE` 事务内原子提交。
    - 对 GitHub 与飞书的外部副作用均采用持久 Outbox + 稳定幂等键 + 未知结果对账（`unknown` 不盲目重发）。
-4. **单线程事件循环可观测性**：
-   - 控制面在单 Node 进程内运行 HTTP、调度与后台巡检，内置事件循环阻塞检测（`[stall]`）、慢请求（`[slow]`）、慢 SQL（`[slow-sql]` ≥ 100ms）与慢迁移日志（`[slow-migration]` ≥ 200ms），避免隐蔽性能退化。
+4. **主线程单写者与只读 SQLite Worker 卸载及可观测性**：
+   - 控制面遵循 SQLite 单写者模型：所有写事务继续留在主线程 `BEGIN IMMEDIATE` 短事务中执行（保留 `afterCommit`、`DiskGuard` 与审计不变量）；对文件型 WAL 数据库，控制面维护惰性启动的只读 `node:worker_threads` 工作池（`src/storage/read-pool.ts`、`src/storage/read-worker.ts`，底层以 `{ readOnly: true }` + `PRAGMA query_only=ON` 打开连接，`:memory:` 内存库自动回退主线程），将重型只读聚合与快照读取（成本统计 `/api/costs`、Issue/PR 进展看板 `/api/board/*`、任务聚合/审计列表 `/api/tasks` & `/api/audit`、存储快照刷新 `StorageReport.refresh()` 及工作区清理规划 `WorkspaceCleanup`）卸载至工作线程的 `BEGIN DEFERRED` 只读快照，避免长只读查询阻塞主线程 HTTP、健康探针、飞书长连接与模型流转发。
+   - 内置事件循环阻塞检测（`[stall]`）、慢请求（`[slow]`）、主线程与只读 Worker 双通道慢 SQL（`[slow-sql]` ≥ 100ms）与慢迁移日志（`[slow-migration]` ≥ 200ms），并按整点滚动维护近 24 小时阻塞次数/累计时长/最大与 P95 阻塞以及主线程/Worker 慢 SQL Top 10 指纹，通过 `/api/storage` 向超级管理员开放诊断视图。
 
 ## 3. 容器与网络隔离模型
 

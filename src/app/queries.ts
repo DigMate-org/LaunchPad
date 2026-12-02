@@ -17,15 +17,24 @@ import { redactEgress } from '../core/redaction.js';
 import { withTaskMetrics } from '../metrics/accounting.js';
 import { legacyTaskCategories } from '../projects/legacy-kinds.js';
 import { explainFailure } from '../agent/failures.js';
-import { taskGroupSQL } from './project-activity.js';
 import { rejectedArchiveState } from './delivery-audit.js';
 import { listBrowserEvidence } from '../browser/evidence.js';
-import { attachExternalLinks, parseTaskTargetMeta, taskTargetSelectSQL } from '../tasks/external-links.js';
-import { attachTaskRoleFlows, taskRoleTrace } from '../roles/flow.js';
+import { attachExternalLinks } from '../tasks/external-links.js';
+import { taskRoleTrace } from '../roles/flow.js';
 import { taskEventSubscriptionsDetail } from '../tasks/event-subscriptions.js';
+import {
+  faultDetail,
+  publicTask,
+  pushedSha,
+  readAuditList,
+  readTasksList,
+  repositoryName,
+  taskListGroups,
+  taskTargetMeta,
+  type AuditListQueryInput,
+  type TasksListQueryInput,
+} from './queries-read.js';
 
-const completedGroupSQL = "status IN ('succeeded','pr_opened','completed')";
-const taskListGroups: Record<string, string> = { ...taskGroupSQL, completed: completedGroupSQL };
 // The console exits and the outbound subscriber copy share one rule for a credential-named field (see core/redaction.ts).
 export { redactEgress } from '../core/redaction.js';
 // A webhook body is stored as the text the sender sent: only a body that actually carries a named key is re-encoded, so
@@ -48,14 +57,6 @@ function faultCause(log:Record<string,any>){
   if(!String(log.content).startsWith('{"type":"fault"'))return log;
   try{const value=JSON.parse(log.content);return {...log,cause:explainFailure(value.code,value.state,value.detail,value.retry_cycle_started_at)};}catch{return log;}
 }
-const safeResult = (raw: unknown) => {
-  if (!raw || typeof raw !== 'string') return null;
-  try { return JSON.parse(raw); } catch { return null; }
-};
-const publicTask=(row:Record<string,any>)=>({id:row.id,repository_id:row.repository_id,full_name:row.full_name,kind:row.kind,status:row.status,summary:row.summary,priority:row.priority,queue_seq:row.queue_seq,
-  object_number:row.object_number,target:parseTaskTargetMeta(row.target_meta),head_sha:row.head_sha,source_task_id:row.source_task_id,generation:row.generation,phase:row.phase,
-  error_code:row.error_code,error_cause:explainFailure(row.error_code,row.status,row.error_detail,row.retry_cycle_started_at),retry_count:row.retry_count,
-  retry_cycle_started_at:row.retry_cycle_started_at,next_run_at:row.next_run_at,pushed_sha:row.pushed_sha||null,attempt:row.attempt,result:safeResult(row.result),created_at:row.created_at,updated_at:row.updated_at});
 
 
 function detailState(store:Store,id:string){
@@ -67,11 +68,81 @@ function detailHistory(store:Store,id:string){
  const rows=store.all('SELECT id,type,created_at,run_id FROM task_history WHERE task_id=? ORDER BY id DESC LIMIT 51',id),more=rows.length>50;rows.splice(50);rows.reverse();
  return {history:rows.map(h=>({...h,event_id:'task_history:'+h.id,source_ref:'task_history:'+h.id})),history_page:{has_older:more,events_url:'/api/tasks/'+id+'/events',limit:50}};
 }
-const publicTaskColumns='id,repository_id,kind,status,summary,priority,queue_seq,object_number,head_sha,source_task_id,generation,phase,error_code,retry_count,retry_cycle_started_at,next_run_at,attempt,result,created_at,updated_at';
-const pushedSha="(SELECT json_extract(data,'$.remote_sha') FROM development_candidates WHERE task_id=tasks.id) AS pushed_sha";
-const repositoryName='(SELECT full_name FROM repositories WHERE id=tasks.repository_id) AS full_name';
-const taskTargetMeta=`${taskTargetSelectSQL()} AS target_meta`;
-const faultDetail="(SELECT json_extract(content,'$.detail') FROM task_logs WHERE task_id=tasks.id AND json_valid(content) AND json_extract(content,'$.type')='fault' AND json_extract(content,'$.code')=tasks.error_code ORDER BY rowid DESC LIMIT 1)";
+function parseTasksListQuery(store: Store, user: Actor, url: URL): TasksListQueryInput {
+  const repo = url.searchParams.get('repository_id');
+  if (repo) repository(store, user, repo);
+  const filter = scope(user, 'repository_id');
+  const clauses=[filter.sql],args:(string|number)[]=[...filter.args];
+  for(const [key,column] of [['repository_id','repository_id'],['account_id','account_id'],['owner_id','owner_id']]){
+    const value=url.searchParams.get(key!);if(value){clauses.push(key==='repository_id'?'repository_id=?':`repository_id IN (SELECT id FROM repositories WHERE ${column}=?)`);args.push(value);}
+  }
+  const repositoryScope = clauses.join(' AND '), repositoryArgs = [...args];
+  const trigger = url.searchParams.get('trigger');
+  if (trigger && trigger !== 'scheduled') fail(400, 'invalid_task_trigger');
+  // Both timers and run-now emit schedule.due. Start from matching events so the filtered
+  // counts and pages seek by task ID instead of walking all of the project's task rows.
+  const taskRows = trigger === 'scheduled'
+    ? `(SELECT DISTINCT link.task_id, event.repository_id AS trigger_repository_id FROM dispatch_events event
+      JOIN schedule_occurrences occurrence ON occurrence.id=CASE WHEN json_valid(event.facts) THEN json_extract(event.facts,'$.occurrence_id') END
+        AND occurrence.project_id=event.repository_id AND occurrence.source='timer'
+      JOIN task_events link ON link.event_id=event.id AND link.relation='created'
+      WHERE event.type='schedule.due' AND event.source='schedule' AND ${repositoryScope}) scheduled
+      CROSS JOIN tasks ON tasks.id=scheduled.task_id AND tasks.repository_id=scheduled.trigger_repository_id`
+    : 'tasks';
+  // Filter before pagination: an old blocked task must not disappear behind newer completed work.
+  const attention = url.searchParams.get('attention');
+  if (attention && attention !== '1') fail(400, 'invalid_attention_filter');
+  // Review and development tasks are listed on separate pages.
+  const priority=url.searchParams.get('priority');if(priority){if(!['P0','P1','P2','P3'].includes(priority))fail(400,'invalid_task_priority');clauses.push('priority=?');args.push(priority);}
+  const kind=url.searchParams.get('kind');if(kind){if(!['review','development'].includes(kind))fail(400,'invalid_task_kind');clauses.push('kind LIKE ?');args.push(kind+'.%');}
+  const workflow=url.searchParams.get('workflow');
+  if(workflow){
+    const selected=legacyTaskCategories.find(work=>work.id===workflow);
+    if(!selected)fail(400,'invalid_task_workflow');
+    if(workflow==='reply')clauses.push("kind LIKE 'workflow.%'");
+    else {clauses.push(`kind IN (${selected!.kinds.map(()=>'?').join(',')})`);args.push(...selected!.kinds);}
+  }
+  const group=url.searchParams.get('group');
+  if(group && group!=='all' && !Object.hasOwn(taskListGroups,group)) fail(400,'invalid_task_group');
+  if(attention && group && group!=='attention') fail(400,'conflicting_task_filters');
+  const summaryRequested=url.searchParams.get('summary');
+  if(summaryRequested && summaryRequested!=='1') fail(400,'invalid_task_summary');
+  const flowRequested=url.searchParams.get('flow');
+  if(flowRequested && flowRequested!=='1') fail(400,'invalid_task_flow');
+  const rawSearch=url.searchParams.get('q')?.trim().slice(0,200) ?? '';
+  if(rawSearch){
+    const escaped=rawSearch.replace(/[\\%_]/g,ch=>'\\'+ch);
+    const num=/^#?(\d+)$/.exec(rawSearch)?.[1] ?? null;
+    clauses.push(`(summary LIKE ? ESCAPE '\\' OR id LIKE ? ESCAPE '\\'${num ? " OR object_number=? OR (json_valid(result) AND json_extract(result,'$.pr_number')=?)" : ''})`);
+    args.push(`%${escaped}%`,`%${escaped}%`,...(num ? [Number(num),Number(num)] : []));
+  }
+  const selected=attention?'attention':group;
+  const limit=Math.min(100,Math.max(1,Number(url.searchParams.get('limit'))||50)),offset=Math.max(0,Number(url.searchParams.get('offset'))||0);
+  if(!Number.isSafeInteger(limit)||!Number.isSafeInteger(offset))fail(400,'invalid_pagination');
+  const listArgs = trigger === 'scheduled' ? [...repositoryArgs, ...args] : args;
+  return {
+    clauses,
+    listArgs,
+    repositoryScope,
+    repositoryArgs,
+    taskRows,
+    repo,
+    trigger,
+    rawSearch,
+    selected,
+    summaryRequested: Boolean(summaryRequested),
+    flowRequested: Boolean(flowRequested),
+    limit,
+    offset,
+    nowMs: Date.now(),
+  };
+}
+function parseAuditListQuery(store: Store, user: Actor, url: URL): AuditListQueryInput {
+  const repo = url.searchParams.get('repository_id');
+  if (repo) repository(store, user, repo);
+  const filter = scope(user, 'repository_id');
+  return { filterSql: filter.sql, filterArgs: filter.args, repo };
+}
 export function queries(store: Store, user: Actor, url: URL): Json | undefined {
   const path = url.pathname, repo = url.searchParams.get('repository_id');
   if (repo) repository(store, user, repo);
@@ -105,72 +176,7 @@ export function queries(store: Store, user: Actor, url: URL): Json | undefined {
       ...deliveryBodyView(store, row), response: redactEgress(JSON.parse(row.response)), ...deliveryResult(store,row), ...deliveryDiagnosis(store,row) } };
   }
   if (path === '/api/tasks') {
-    const clauses=[filter.sql],args:(string|number)[]=[...filter.args];
-    for(const [key,column] of [['repository_id','repository_id'],['account_id','account_id'],['owner_id','owner_id']]){
-      const value=url.searchParams.get(key!);if(value){clauses.push(key==='repository_id'?'repository_id=?':`repository_id IN (SELECT id FROM repositories WHERE ${column}=?)`);args.push(value);}
-    }
-    const repositoryScope = clauses.join(' AND '), repositoryArgs = [...args];
-    const trigger = url.searchParams.get('trigger');
-    if (trigger && trigger !== 'scheduled') fail(400, 'invalid_task_trigger');
-    // Both timers and run-now emit schedule.due. Start from matching events so the filtered
-    // counts and pages seek by task ID instead of walking all of the project's task rows.
-    const taskRows = trigger === 'scheduled'
-      ? `(SELECT DISTINCT link.task_id, event.repository_id AS trigger_repository_id FROM dispatch_events event
-        JOIN schedule_occurrences occurrence ON occurrence.id=CASE WHEN json_valid(event.facts) THEN json_extract(event.facts,'$.occurrence_id') END
-          AND occurrence.project_id=event.repository_id AND occurrence.source='timer'
-        JOIN task_events link ON link.event_id=event.id AND link.relation='created'
-        WHERE event.type='schedule.due' AND event.source='schedule' AND ${repositoryScope}) scheduled
-        CROSS JOIN tasks ON tasks.id=scheduled.task_id AND tasks.repository_id=scheduled.trigger_repository_id`
-      : 'tasks';
-    // Filter before pagination: an old blocked task must not disappear behind newer completed work.
-    const attention = url.searchParams.get('attention');
-    if (attention && attention !== '1') fail(400, 'invalid_attention_filter');
-    // Review and development tasks are listed on separate pages.
-    const priority=url.searchParams.get('priority');if(priority){if(!['P0','P1','P2','P3'].includes(priority))fail(400,'invalid_task_priority');clauses.push('priority=?');args.push(priority);}
-    const kind=url.searchParams.get('kind');if(kind){if(!['review','development'].includes(kind))fail(400,'invalid_task_kind');clauses.push('kind LIKE ?');args.push(kind+'.%');}
-    const workflow=url.searchParams.get('workflow');
-    if(workflow){
-      const selected=legacyTaskCategories.find(work=>work.id===workflow);
-      if(!selected)fail(400,'invalid_task_workflow');
-      if(workflow==='reply')clauses.push("kind LIKE 'workflow.%'");
-      else {clauses.push(`kind IN (${selected!.kinds.map(()=>'?').join(',')})`);args.push(...selected!.kinds);}
-    }
-    const group=url.searchParams.get('group');
-    if(group && group!=='all' && !Object.hasOwn(taskListGroups,group)) fail(400,'invalid_task_group');
-    if(attention && group && group!=='attention') fail(400,'conflicting_task_filters');
-    const summaryRequested=url.searchParams.get('summary');
-    if(summaryRequested && summaryRequested!=='1') fail(400,'invalid_task_summary');
-    const flowRequested=url.searchParams.get('flow');
-    if(flowRequested && flowRequested!=='1') fail(400,'invalid_task_flow');
-    const rawSearch=url.searchParams.get('q')?.trim().slice(0,200) ?? '';
-    if(rawSearch){
-      const escaped=rawSearch.replace(/[\\%_]/g,ch=>'\\'+ch);
-      const num=/^#?(\d+)$/.exec(rawSearch)?.[1] ?? null;
-      clauses.push(`(summary LIKE ? ESCAPE '\\' OR id LIKE ? ESCAPE '\\'${num ? " OR object_number=? OR (json_valid(result) AND json_extract(result,'$.pr_number')=?)" : ''})`);
-      args.push(`%${escaped}%`,`%${escaped}%`,...(num ? [Number(num),Number(num)] : []));
-    }
-    const selected=attention?'attention':group;
-    const limit=Math.min(100,Math.max(1,Number(url.searchParams.get('limit'))||50)),offset=Math.max(0,Number(url.searchParams.get('offset'))||0);
-    if(!Number.isSafeInteger(limit)||!Number.isSafeInteger(offset))fail(400,'invalid_pagination');
-    const listArgs = trigger === 'scheduled' ? [...repositoryArgs, ...args] : args;
-    const read=()=>{
-      // Count before status filtering and pagination; the transaction keeps counts and rows in one database snapshot.
-      const summary=summaryRequested ? { ...store.get(`SELECT COUNT(*) AS "all",${Object.entries(taskGroupSQL).map(([key,sql])=>`COALESCE(SUM(CASE WHEN ${sql} THEN 1 ELSE 0 END),0) AS ${key}`).join(',')}
-        FROM ${taskRows} WHERE ${clauses.join(' AND ')}`,...listArgs), sampled_at:new Date().toISOString() } : undefined;
-      // The task-view tab shows the project total even while the list counts reflect a trigger or search.
-      const projectTotal = summaryRequested && repo && (trigger || rawSearch)
-        ? Number(store.get(`SELECT COUNT(*) AS n FROM tasks WHERE ${repositoryScope}`, ...repositoryArgs)?.n ?? 0) : undefined;
-      const completedCount=flowRequested ? Number(store.get(`SELECT COUNT(*) AS n FROM ${taskRows} WHERE ${[...clauses,completedGroupSQL].join(' AND ')}`,...listArgs)?.n ?? 0) : undefined;
-      const selectedClauses=[...clauses];
-      if(selected && selected!=='all') selectedClauses.push(taskListGroups[selected]!);
-      const rows=store.all(`SELECT ${publicTaskColumns},${repositoryName},${pushedSha},${taskTargetMeta},CASE WHEN error_code='model_unavailable' THEN ${faultDetail} END AS error_detail FROM ${taskRows} WHERE ${selectedClauses.join(' AND ')} ORDER BY ${selected==='attention' ? 'updated_at ASC,id ASC' : 'created_at DESC,id DESC'} LIMIT ? OFFSET ?`,...listArgs,limit,offset);
-      const origins = taskOriginsForDisplay(store, rows.map(row => row.id), true);
-      const baseTasks = withTaskMetrics(store, rows.map(row => ({ ...publicTask(row), origin: origins.get(row.id) ?? null })));
-      const tasks=flowRequested ? attachTaskRoleFlows(store,attachExternalLinks(store,baseTasks)) : baseTasks;
-      return {tasks,execution_available:true,...(summary?{summary}:{}),...(completedCount!==undefined?{completed_count:completedCount}:{}),
-        ...(projectTotal!==undefined?{project_total:projectTotal}:{})};
-    };
-    return (summaryRequested || flowRequested)?store.transaction(read):read();
+    return readTasksList(store, parseTasksListQuery(store, user, url));
   }
   const relations=/^\/api\/tasks\/([^/]+)\/relations$/.exec(path);
   if(relations){const task=store.get(`SELECT id FROM tasks WHERE id=? AND ${filter.sql}`,relations[1]!,...filter.args);if(!task)fail(404,'task_not_found');const offset=Number(url.searchParams.get('offset')??0);if(!Number.isSafeInteger(offset)||offset<0)fail(400,'invalid_pagination');return taskRelations(store,task!.id,offset);}
@@ -226,9 +232,32 @@ export function queries(store: Store, user: Actor, url: URL): Json | undefined {
       // Why this development was allowed to start (#815); null when none was recorded.
       basis:taskBasis(store,row.id) };
   }
-  if (path === '/api/audit') return { audit: store.all(`SELECT * FROM audit WHERE ${filter.sql}${repo ? ' AND repository_id=?' : ''}
-    ORDER BY created_at DESC LIMIT 100`, ...filter.args, ...(repo ? [repo] : [])) };
+  if (path === '/api/audit') return readAuditList(store, { filterSql: filter.sql, filterArgs: filter.args, repo });
   return undefined;
+}
+
+/**
+ * Async wrapper for HTTP console reads: offloads heavy multi-table task list aggregations and audit scans
+ * to the read-only SQLite worker pool on file-backed WAL databases while keeping `:memory:` tests synchronous.
+ */
+export async function queriesAsync(store: Store, user: Actor, url: URL): Promise<Json | undefined> {
+  const path = url.pathname;
+  if (path === '/api/tasks') {
+    const input = parseTasksListQuery(store, user, url);
+    const heavy = input.summaryRequested || input.flowRequested || Boolean(input.rawSearch) || input.trigger === 'scheduled';
+    if (heavy && store.canUseReadPool()) {
+      return store.readPool!.run('queries.tasks', input, { priority: 'interactive' });
+    }
+    return readTasksList(store, input);
+  }
+  if (path === '/api/audit') {
+    const input = parseAuditListQuery(store, user, url);
+    if (store.canUseReadPool()) {
+      return store.readPool!.run('queries.audit', input, { priority: 'interactive' });
+    }
+    return readAuditList(store, input);
+  }
+  return queries(store, user, url);
 }
 
 /** A delivery's body for the console's detail view; a body file that cannot be read says why instead of failing the view. */

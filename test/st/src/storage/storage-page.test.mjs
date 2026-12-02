@@ -5,13 +5,15 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Store } from '../../../../dist/storage/database.js';
 import { StorageReport } from '../../../../dist/app/storage.js';
+import { StallMonitor } from '../../../../dist/core/stalls.js';
 import { runScope } from '../../../../dist/storage/trajectories.js';
 import { storedInput } from '../../../../dist/storage/payloads.js';
 import { harness, setup } from '../../../fixtures/helpers.mjs';
 
 function fixture(t) {
   const directory = mkdtempSync(join(tmpdir(), 'storage-page-')), store = new Store(join(directory, 'control.sqlite'), Buffer.alloc(32, 4));
-  t.after(() => { store.close(); rmSync(directory, { recursive: true, force: true }); });
+  const stalls = new StallMonitor({ log: () => {} });
+  t.after(async () => { stalls.stop(); await store.closeAsync(); rmSync(directory, { recursive: true, force: true }); });
   store.run("INSERT INTO accounts VALUES('a','Fixture','bot_account',NULL,'{}','2026-01-01')");
   for (const id of ['101', '102']) store.run('INSERT INTO repositories VALUES(?,?,?,?)', id, 'fixture/project-' + id, '10', 'a');
   // Two finished runs of project 101, one of 102, and one still being written; a blob of 101.
@@ -29,7 +31,7 @@ function fixture(t) {
     return { usage: [{ repository_id: '101', kind: 'files', count: 4, bytes: 4000 }, { repository_id: '101', kind: 'records:tool_result', count: 9, bytes: 3000 }, { repository_id: '202', kind: 'files', count: 1, bytes: 10 }, { repository_id: '101', kind: 'open', count: 1, bytes: 7 }],
       database: { bytes: 8192, free_pages: 1, free_bytes: 4096 }, disk: { free_bytes: 1, total_bytes: 2 }, migration: { phases: { operations: { migrated: 3 } }, remaining: { operations: 0 } } };
   } };
-  return { store, report: new StorageReport(store, manager) };
+  return { store, stalls, report: new StorageReport(store, manager, {}, undefined, undefined, undefined, stalls) };
 }
 const superAdmin = { id: 'admin', role: 'super_admin', repositories: [] }, projectAdmin = { id: 'p', role: 'project_admin', repositories: ['102'] };
 
@@ -50,6 +52,10 @@ test('each project lists its files, records by type and blobs; platform administ
   assert.ok(view.totals.control.disk.total_bytes > 0); assert.ok('task_tools' in view.totals.control.migration.remaining);
   assert.equal(view.totals.manager.database.bytes, 8192); assert.equal(view.totals.manager.migration.phases.operations.migrated, 3);
   assert.ok(view.refreshed_at);
+  assert.equal(view.runtime.worker_pool.mode, 'worker_pool');
+  assert.ok(view.runtime.worker_pool.completed_jobs >= 1, 'refresh offloads SQLite reads to the read-only worker pool');
+  assert.equal(view.runtime.stalls.window_hours, 24);
+  assert.equal(view.runtime.slow_sql.window_hours, 24);
   void store;
 });
 
@@ -57,6 +63,7 @@ test('project administrators see only their own projects and no platform totals'
   const { report } = fixture(t);
   const view = await report.api(projectAdmin, 'GET', '/api/storage');
   assert.deepEqual(view.projects.map(row => row.repository_id), ['102']); assert.equal(view.totals, undefined);
+  assert.equal(view.runtime, undefined, 'runtime stall/slow-sql diagnostics stay restricted to platform super admins');
   assert.equal(view.projects[0].files.count, 1);
   const none = await report.api({ id: 'n', role: 'project_admin', repositories: [] }, 'GET', '/api/storage');
   assert.deepEqual(none.projects, []);

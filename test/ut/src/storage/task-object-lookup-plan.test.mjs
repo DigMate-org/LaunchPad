@@ -6,6 +6,8 @@ import { dispatchContext } from '../../../../dist/dispatch/store.js';
 import { inspectLocalBotPrTasks } from '../../../../dist/review/bot-pr-wake.js';
 import { queueWebhook } from '../../../../dist/review/queue.js';
 import { followupTarget, objectFacts } from '../../../../dist/tasks/followups.js';
+import { boardIssueDetail } from '../../../../dist/board/issues.js';
+import { boardPrDetail } from '../../../../dist/board/prs.js';
 
 // Production (#1457, v0.4.16): the reads of an Issue's or a PR's tasks by its number walked every task of the
 // repository. Without statistics SQLite takes tasks_repo_created (repository_id,created_at DESC,id DESC), whose order
@@ -177,6 +179,28 @@ test('dispatch context, follow-ups and development offers read an object’s tas
   const reads = byNumber([...dispatch, ...followups, ...webhook]);
   // related, the Issue's continuations, its bot PR's developments, objectFacts, followupTarget and the development offer.
   assert.ok(reads.length >= 6, reads.map(({ sql }) => sql).join('\n'));
+  for (const statement of reads) {
+    assert.match(plan(statement), objectIndex, `${statement.sql}\n${plan(statement)}`);
+    assert.doesNotMatch(plan(statement), repositoryWalk, `${statement.sql}\n${plan(statement)}`);
+  }
+});
+
+test('boardIssueDetail and boardPrDetail read an object’s tasks through board_task_object instead of scanning tasks_repo_created', t => {
+  const { store, at, task, statements, plan, byNumber } = fixture(t);
+  store.transaction(() => {
+    store.run("INSERT INTO board_objects(repository_id,object_type,object_number,title,github_state,draft,last_seen) VALUES('r1','issue',4277,'Issue 4277','open',NULL,?)", at(1000));
+    store.run("INSERT INTO board_objects(repository_id,object_type,object_number,title,github_state,draft,last_seen) VALUES('r1','pr',4288,'PR 4288','open',0,?)", at(1001));
+    task('issue-4277-t1', { kind: 'review.issue', number: 4277, created: 1002 });
+    task('pr-4288-t1', { kind: 'review.pr', number: 4288, created: 1003 });
+  });
+  const admin = { id: 'admin', role: 'super_admin', repositories: [] };
+  const { result: issueRes, seen: issueSeen } = statements(() => boardIssueDetail(store, admin, 'r1', 4277));
+  const { result: prRes, seen: prSeen } = statements(() => boardPrDetail(store, admin, 'r1', 4288));
+  assert.equal(issueRes.tasks_total, 1);
+  assert.equal(prRes.tasks_total, 1);
+
+  const reads = byNumber([...issueSeen, ...prSeen]);
+  assert.ok(reads.length >= 4, `expected count and list queries for both issue and PR details, got ${reads.length}`);
   for (const statement of reads) {
     assert.match(plan(statement), objectIndex, `${statement.sql}\n${plan(statement)}`);
     assert.doesNotMatch(plan(statement), repositoryWalk, `${statement.sql}\n${plan(statement)}`);

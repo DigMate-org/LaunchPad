@@ -112,3 +112,83 @@ test('#1268 storage page shows unfinished tasks holding workspace directories', 
   const links = byTag(panel, 'a').map(a => a.getAttribute('href'));
   assert.ok(links.includes('#/tasks/179251c2abcd1234'), 'task link points to task detail page');
 });
+
+test('#1402 storage page renders hourly stall and slow-SQL diagnostics for super admin and distinguishes empty vs unattached', async () => {
+  // 1. Populated hourly stall + main/worker slow SQL view.
+  const populated = loadConsole(scripts, (method, path) => {
+    if (method === 'GET' && path === '/api/storage') return [200, {
+      refreshed_at: '2026-12-02T03:00:00.000Z',
+      alerts: [],
+      projects: [],
+      runtime: {
+        sampled_at: '2026-12-02T03:05:00.000Z',
+        worker_pool: {
+          enabled: true, mode: 'worker_pool', pool_size: 2, spawned_workers: 2,
+          active_jobs: 0, queued_jobs: 0, completed_jobs: 18, failed_jobs: 0, restarts: 0,
+          last_optimize_at: '2026-12-02T02:15:00.000Z',
+        },
+        stalls: {
+          window_hours: 24, stall_threshold_ms: 2000, slow_request_threshold_ms: 5000,
+          totals: { stall_count: 2, blocked_ms: 5500, blocked_seconds: 5.5, max_ms: 3500, p95_ms: 3500, slow_request_count: 1 },
+          hours: [{ hour: '2026-12-02T02:00:00.000Z', stall_count: 2, blocked_ms: 5500, blocked_seconds: 5.5, max_ms: 3500, p95_ms: 3500, slow_request_count: 1 }],
+        },
+        slow_sql: {
+          window_hours: 24, threshold_ms: 100,
+          totals: {
+            main: { count: 1, total_ms: 180, max_ms: 180, p95_ms: 180 },
+            worker: { count: 3, total_ms: 920, max_ms: 420, p95_ms: 420 },
+          },
+          hours: [{
+            hour: '2026-12-02T02:00:00.000Z',
+            main: { count: 1, total_ms: 180, max_ms: 180, p95_ms: 180 },
+            worker: { count: 3, total_ms: 920, max_ms: 420, p95_ms: 420 },
+            top_statements: [],
+          }],
+          top_statements: [
+            { fingerprint: 'SELECT sum(cost) FROM model_requests WHERE repository_id=?', source: 'worker', op: 'all', count: 3, total_ms: 920, max_ms: 420, p95_ms: 420 },
+            { fingerprint: 'SELECT * FROM tasks WHERE id=?', source: 'main', op: 'get', count: 1, total_ms: 180, max_ms: 180, p95_ms: 180 },
+          ],
+        },
+      },
+    }];
+    throw new Error('Unexpected request: ' + method + ' ' + path);
+  });
+  populated.run("me = { role: 'super_admin', repositories: [], csrf_token: 'csrf' }; location.hash = '#/settings/storage';");
+  await populated.run('renderSettings(renderVersion)');
+  const panel = populated.$('settings-panel'), shown = textOf(panel);
+  assert.match(shown, /运行阻塞与慢查询/);
+  assert.match(shown, /已启用（容量 2，已启动 2，在途 0，排队 0，已完成 18 次）/);
+  assert.match(shown, /2 次，累计 5\.5 秒/);
+  assert.match(shown, /按小时汇总（最近 24 小时）/);
+  assert.match(shown, /慢 SQL 语句 Top 10（按累计耗时）/);
+  assert.match(shown, /只读 Worker/);
+  assert.match(shown, /主线程/);
+  assert.match(shown, /SELECT sum\(cost\) FROM model_requests WHERE repository_id=\?/);
+
+  // 2. Empty state with unattached stall monitor distinguishes '未接入监控' from 0.
+  const quiet = loadConsole(scripts, (method, path) => {
+    if (method === 'GET' && path === '/api/storage') return [200, {
+      refreshed_at: '2026-12-02T03:00:00.000Z',
+      alerts: [],
+      projects: [],
+      runtime: {
+        sampled_at: '2026-12-02T03:05:00.000Z',
+        worker_pool: { enabled: false, mode: 'main_thread_fallback', pool_size: 0, spawned_workers: 0, active_jobs: 0, queued_jobs: 0, completed_jobs: 0, failed_jobs: 0, restarts: 0, last_optimize_at: null },
+        stalls: null,
+        slow_sql: { window_hours: 24, threshold_ms: 100, totals: { main: { count: 0, total_ms: 0, max_ms: 0, p95_ms: 0 }, worker: { count: 0, total_ms: 0, max_ms: 0, p95_ms: 0 } }, hours: [], top_statements: [] },
+      },
+    }];
+    throw new Error('Unexpected request: ' + method + ' ' + path);
+  });
+  quiet.run("me = { role: 'super_admin', repositories: [], csrf_token: 'csrf' }; location.hash = '#/settings/storage';");
+  await quiet.run('renderSettings(renderVersion)');
+  const quietText = textOf(quiet.$('settings-panel'));
+  assert.match(quietText, /主线程回退/);
+  assert.match(quietText, /未接入监控/);
+  assert.match(quietText, /最近 24 小时内未记录事件循环阻塞或慢 SQL/);
+
+  // 3. Project admin view without runtime omits the runtime card.
+  const projectPage = pageFor('project_admin');
+  await projectPage.run('renderSettings(renderVersion)');
+  assert.doesNotMatch(textOf(projectPage.$('settings-panel')), /运行阻塞与慢查询/);
+});

@@ -1,5 +1,6 @@
 import { catalogPricing, normalizeModelName } from '../models/catalog.js';
 import type { Store, Row } from '../storage/database.js';
+import type { ReadStore } from '../storage/sql-telemetry.js';
 import { fail, fields, object, randomId, digest, type Json } from '../core/security.js';
 
 export interface Pricing { currency: 'USD' | 'CNY'; input_per_million: number; output_per_million: number; cache_per_million: number; }
@@ -123,7 +124,7 @@ export function externalModelRecorder(store:Store,task:Row,runId:string,initialM
   };
   return {request,event};
 }
-export function withTaskMetrics<T extends Row>(store: Store, tasks: T[], now=Date.now()): (T & {metrics: Json})[] {
+export function withTaskMetrics<T extends Row>(store: ReadStore, tasks: T[], now=Date.now()): (T & {metrics: Json})[] {
   if (!tasks.length) return [];
   const ids=tasks.map(t=>String(t.id)),marks=ids.map(()=>'?').join(',');
   const clocks=new Map(store.all(`SELECT * FROM task_metrics WHERE task_id IN (${marks})`,...ids).map(r=>[r.task_id,r]));
