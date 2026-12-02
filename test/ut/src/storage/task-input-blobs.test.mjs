@@ -5,13 +5,17 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Store } from '../../../../dist/storage/database.js';
 import { PayloadMigration, migrationKey } from '../../../../dist/storage/migration.js';
-import { blobValue, storedInput, taskInput } from '../../../../dist/storage/payloads.js';
+import { blobValue, runSnapshot, storedInput, taskInput } from '../../../../dist/storage/payloads.js';
 import { objectFacts } from '../../../../dist/tasks/followups.js';
 import { scheduledIssueWrite } from '../../../../dist/tasks/schedule-write.js';
 import { softwareRequest, workflowChanges } from '../../../../dist/tasks/pull-request.js';
 import { executionBaseline } from '../../../../dist/agent/common.js';
 import { publicationScope } from '../../../../dist/github/publisher.js';
 import { waitForReviewSatisfied } from '../../../../dist/tasks/readiness.js';
+import { createMutationTracker, createProjectConsolidationExecutor } from '../../../../dist/memory/consolidation-tools.js';
+import { buildDeliveryContext, buildDeliveryHandoff } from '../../../../dist/tasks/delivery-context.js';
+import { TaskRecords } from '../../../../dist/tasks/service.js';
+import { beginRun, traceSource } from '../../../../dist/tasks/trace.js';
 
 // #1403, phase 3b: every top-level value of a task's input over 2 KiB is a blob. taskInput() reads them back; the file
 // lists and context files stay references for blobValue; the fields SQL and store-less readers read stay next to the
@@ -69,8 +73,70 @@ test('values over 2 KiB are blobs with the fields SQL reads beside them, and tas
   assert.deepEqual(storeless({ ...whole, id: 't' }), ['allow', true, 'c'.repeat(40), 't:round:2']);
   // With a store the changed files are read too: the workflow file is in the list kept as a blob.
   assert.equal(workflowChanges({ ...kept, input: JSON.stringify({ ...JSON.parse(kept.input), workflow_changes: undefined }) }, store), true);
-  store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,input) VALUES('review-task','101','review.pr','succeeded','Fixture','{}')");
-  assert.equal(waitForReviewSatisfied(store, kept), true);
+});
+
+test('project task contract reads large values from blob-backed input', async t => {
+  const store = fixture(t), value = input();
+  const { files, context_files, ...contractInput } = value;
+  const stored = storedInput(store, contractInput, '101');
+  assert.ok(JSON.parse(stored).request.$blob && JSON.parse(stored).comment.$blob);
+  store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,input) VALUES('t','101','task.request','queued','Fixture',?)", stored);
+  const execute = createProjectConsolidationExecutor({
+    store, repositoryId: '101', runId: 'fixture', guard: async () => {}, mutations: createMutationTracker(),
+  });
+  const read = await execute('read_project_task', { task_id: 't', section: 'contract' });
+  assert.deepEqual(read.input, contractInput);
+});
+
+test('delivery context and handoff read the same fallbacks with inline and blob-backed input', t => {
+  const store = fixture(t);
+  const candidate = { artifacts: [], claims: {} };
+  const task = { id: 't', repository_id: '101', kind: 'task.request', object_number: 12 };
+  const value = { request: long('goal'), delivery: 'pull_request', target: { type: 'pr', number: 12 },
+    bot_pr: pr(12, { base: { ref: 'release/next' } }), object: pr(12) };
+  const whole = { ...task, input: JSON.stringify(value) };
+  const kept = { ...task, input: storedInput(store, value, '101') };
+  const stored = JSON.parse(kept.input);
+  assert.ok(stored.bot_pr.$blob);
+  assert.equal(stored.bot_pr.base, undefined);
+  const context = buildDeliveryContext(store, whole), handoff = buildDeliveryHandoff(store, whole, candidate);
+  assert.equal(context.base_branch, 'release/next');
+  assert.match(context.pr_base_semantics, /release\/next/);
+  assert.equal(context.goal, value.request);
+  assert.equal(handoff.goal, value.request);
+  assert.deepEqual(buildDeliveryContext(store, kept), context);
+  assert.deepEqual(buildDeliveryHandoff(store, kept, candidate), handoff);
+
+  const authorFallback = { ...value, bot_pr: undefined, target_meta: { type: 'pr', number: 12, bot_actor_id: 9, details: long('target') } };
+  const authorTask = { ...task, input: storedInput(store, authorFallback, '101') };
+  assert.ok(JSON.parse(authorTask.input).object.$blob && JSON.parse(authorTask.input).target_meta.$blob);
+  assert.equal(buildDeliveryContext(store, authorTask).bot_pull_request, true);
+  assert.equal(buildDeliveryHandoff(store, authorTask, candidate).bot_pull_request, true);
+});
+
+test('review readiness reads the inline dependency without opening input blobs', t => {
+  const store = fixture(t), stored = storedInput(store, { wait_for_review: 'review-task', request: long('goal') }, '101');
+  const read = t.mock.method(store.trajectories, 'getBlob');
+  store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,input) VALUES('review-task','101','review.pr','queued','Fixture','{}')");
+  assert.equal(waitForReviewSatisfied(store, { input: stored }), false);
+  store.run("UPDATE tasks SET status='succeeded' WHERE id='review-task'");
+  assert.equal(waitForReviewSatisfied(store, { input: stored }), true);
+  assert.equal(read.mock.callCount(), 0);
+});
+
+test('run context trace resolves both copies of recovery from the captured input', t => {
+  const store = fixture(t), recovery = input().recovery;
+  const stored = storedInput(store, { recovery }, '101');
+  store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,input) VALUES('t','101','task.request','running','Fixture',?)", stored);
+  new TaskRecords(store).contract('t', { goal: 'Recover work', scope: [], criteria: [], endpoint: 'pull_request', source: 'request' });
+  const run = beginRun(store, { id: 't' }, 'execution', {});
+  const snapshot = store.get('SELECT context_snapshot FROM task_runs WHERE id=?', run.id).context_snapshot;
+  const captured = JSON.parse(runSnapshot(store, snapshot)).data;
+  assert.equal(captured.recovery.$blob, JSON.parse(stored).recovery.$blob);
+  assert.deepEqual(captured.recovery, captured.input.recovery);
+  const restored = traceSource(store, 't', `task_runs:${run.id}:context`).data;
+  assert.deepEqual(restored.input.recovery, recovery);
+  assert.deepEqual(restored.recovery, recovery);
 });
 
 test('objectFacts reads the authors of an object from inputs that keep it as a blob', t => {

@@ -128,7 +128,8 @@ export function beginRun(store:Store,task:Row,kind:string,config:any){return ato
   const candidate=JSON.parse(r.candidate||'null'),project=store.get('SELECT * FROM project_context WHERE repository_id=?',t.repository_id);
   const previous=store.get('SELECT id FROM task_runs WHERE task_id=? AND kind=? ORDER BY rowid DESC LIMIT 1',task.id,kind);
   const run={id:randomId(),task_id:task.id,kind,attempt:t.attempt,revision:r.revision,candidate_id:candidate?.id??null};
-  const contextSnapshot=traceSnapshot({context_files:task.trace_context??{},input_candidate:candidate,contract:JSON.parse(r.contract),input:JSON.parse(t.input||'{}'),project:project?{...project,facts:JSON.parse(project.facts)}:null,source_sha:executionBaseline(t),object_head_sha:t.head_sha,workspace_id:t.workspace_id,recovery:JSON.parse(t.input||'{}').recovery??null});
+  const input=JSON.parse(t.input||'{}');
+  const contextSnapshot=traceSnapshot({context_files:task.trace_context??{},input_candidate:candidate,contract:JSON.parse(r.contract),input,project:project?{...project,facts:JSON.parse(project.facts)}:null,source_sha:executionBaseline(t),object_head_sha:t.head_sha,workspace_id:t.workspace_id,recovery:input?.recovery??null});
   const configSnapshot=traceSnapshot({...configuredRedactor(store,t.repository_id).clean(config),execution_revision:store.get('SELECT revision FROM task_execution_configs WHERE task_id=?',task.id)?.revision??null,bot_version:botVersion,node_version:process.version,platform:process.platform,environment:store.get('SELECT generation,state,revision FROM project_environments WHERE repository_id=?',t.repository_id)??null});
   // The snapshots go to the run's trajectory file (#1403). A context unchanged since the task's latest run shares that
   // run's record; octet_length reads only the record header, so a latest run still holding its whole snapshot costs nothing.
@@ -177,7 +178,10 @@ export function traceSource(store:Store,taskId:string,source:string,access?:Memo
     // The context keeps the candidate as stored, file lists as blob references (#1403); a reader gets them back whole.
     const value=JSON.parse(snapshot);if(run[2]==='context'&&value?.data?.input_candidate)try{value.data.input_candidate=resolvedTaskCandidate(store,value.data.input_candidate);}catch(error){return unreadable(error);}
     // The input keeps its values over 2 KiB as blobs (#1403); a reader gets them back like the task's own readers do.
-    if(run[2]==='context'&&value?.data?.input&&typeof value.data.input==='object')try{value.data.input=taskInput(store,value.data.input);}catch(error){return unreadable(error);}
+    if(run[2]==='context'&&value?.data)try{
+      if(value.data.input&&typeof value.data.input==='object')value.data.input=taskInput(store,value.data.input);
+      if(Object.hasOwn(value.data,'recovery'))value.data.recovery=taskInput(store,{recovery:value.data.recovery}).recovery;
+    }catch(error){return unreadable(error);}
     return safe(value);}}
   const entity=/^(task_tools|task_logs|github_effects):/.test(source);if(entity){const row=store.get('SELECT id,data,run_id,type FROM task_history WHERE task_id=? AND source_ref=? ORDER BY id DESC LIMIT 1',taskId,source);if(row){permitRun(row.run_id);
     let data:string;try{data=historyData(store,row);}catch(error){return {...unreadable(error),source_event_id:'task_history:'+row.id};}

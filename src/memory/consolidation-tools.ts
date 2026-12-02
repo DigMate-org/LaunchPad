@@ -7,7 +7,7 @@ import { configuredRedactor } from '../core/redaction.js';
 import { fail, fields, HttpError, text, type Json } from '../core/security.js';
 import { TaskError } from '../agent/common.js';
 import { readToolResult } from '../agent/tool-results.js';
-import { loadDevelopmentCandidateMeta, logContent } from '../storage/payloads.js';
+import { loadDevelopmentCandidateMeta, logContent, taskInput } from '../storage/payloads.js';
 import { traceClean, traceSource } from '../tasks/trace.js';
 import { readDispatchThread } from '../dispatch/store.js';
 import {
@@ -378,12 +378,13 @@ function readOneTask(
 
   if (section === 'contract') {
     const candidate = loadDevelopmentCandidateMeta(store, taskId);
+    const inputValue = parseJsonSafe(task.input);
     return clean({
       task_id: taskId,
       revision: record?.revision ?? null,
       contract: parseJsonSafe(record?.contract),
       candidate,
-      input: parseJsonSafe(task.input),
+      input: inputValue === null ? null : taskInput(store, inputValue),
     });
   }
   if (section === 'result') {

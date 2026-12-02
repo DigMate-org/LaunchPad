@@ -1,5 +1,5 @@
 import type { Store, Row } from '../storage/database.js';
-import { blobValue } from '../storage/payloads.js';
+import { blobValue, taskInput } from '../storage/payloads.js';
 import { isBotPullRequest, resolveBotIdentity } from '../github/identity.js';
 import { changedWorkflowPaths, type CandidateFileEntry } from '../github/workflow-changes.js';
 import { effectiveWrites, grantedWrites } from './grants.js';
@@ -122,6 +122,7 @@ function safeParseJson(raw: unknown): any {
 
 /** Resolves the workspace's expected baseline commit SHA (local synthetic commit for snapshot checkouts, remote SHA for git worktrees). */
 export function resolveExpectedWorkspaceHead(task: Row, parsedInput?: any): string | null {
+  // Only the inline SHA fields are needed when the caller has not already read the input.
   const input = parsedInput ?? safeParseJson(task?.input);
   const candidate = input?.workspace_base_head_sha ?? input?.snapshot_sha ?? task?.head_sha;
   return isSha40(candidate) ? candidate.toLowerCase() : null;
@@ -184,7 +185,7 @@ function resolveTarget(task: Row, input: any): Record<string, unknown> | null {
 
 /** Deterministically builds structured delivery context shared across Task Manager, Dev, and Observer roles. */
 export function buildDeliveryContext(store: Store, task: Row): DeliveryContext {
-  const input = safeParseJson(task?.input);
+  const input = taskInput(store, safeParseJson(task?.input));
   let contract: any = input?.contract ?? null;
   try {
     contract = new TaskRecords(store).get(String(task.id)).contract ?? contract;
@@ -252,7 +253,7 @@ export function buildDeliveryHandoff(
   candidate: Candidate,
   liveHeadSha?: string | null,
 ): DeliveryHandoff {
-  const input = safeParseJson(task?.input);
+  const input = taskInput(store, safeParseJson(task?.input));
   let contract: any = input?.contract ?? null;
   try {
     contract = new TaskRecords(store).get(String(task.id)).contract ?? contract;

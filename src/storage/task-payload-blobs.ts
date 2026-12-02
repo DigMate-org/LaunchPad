@@ -20,8 +20,8 @@ export const isBlobRef = (value: unknown): value is { $blob: string; bytes: numb
 // the row keeps a reference in its place. Two kinds of values read back differently, as in a candidate: the file lists
 // and context files (inputBlobKeys, inputBlobObjectKeys; up to megabytes) stay references when the input is read, and
 // their readers call blobValue; every other value is read back by taskInput(), so readers see the input as written.
-// storedInput() is the only producer of the text written to tasks.input, and taskInput() the only reader that sees
-// values (#1403 review, F2).
+// storedInput() is the only producer of the text written to tasks.input. taskInput() resolves moved values for readers
+// that need them (#1403 review, F2). Readers of inline fields or summaries can parse the row directly.
 //
 // SQL reads a few small fields inside values that may move (the board, workspace cleanup, related deliveries, the
 // review readiness check), and so do the readers that have no store at hand. A reference keeps those fields next to
