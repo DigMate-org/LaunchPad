@@ -1,4 +1,5 @@
 import type { Store, Row } from '../storage/database.js';
+import { taskInput } from '../storage/payloads.js';
 import { type Json, randomId } from '../core/security.js';
 import { GitHub, revokeInstallationToken } from '../github/client.js';
 import { sha as digest } from '../agent/common.js';
@@ -2318,7 +2319,7 @@ export function botPrWakeRevisionFacts(store: Store, repositoryId: string, prNum
     let parsedResult: any = null;
     let parsedInput: any = null;
     try { parsedResult = t.result ? JSON.parse(String(t.result)) : null; } catch { parsedResult = null; }
-    try { parsedInput = t.input ? JSON.parse(String(t.input)) : null; } catch { parsedInput = null; }
+    try { parsedInput = t.input ? taskInput(store, t.input) : null; } catch { parsedInput = null; }
     const roleRow = store.hasTable('task_origins')
       ? store.get('SELECT executor_role FROM task_origins WHERE task_id=?', t.id)
       : undefined;
@@ -4323,7 +4324,7 @@ export function carryUnconsumedTaskUpdates(store: Store, taskId: string, current
   const task = store.get('SELECT * FROM tasks WHERE id=?', taskId);
   if (!task || String(task.kind).startsWith('review.')) return;
   let parsedInput: any = {};
-  try { parsedInput = JSON.parse(String(task.input || '{}')); } catch { parsedInput = {}; }
+  try { parsedInput = taskInput(store, task.input); } catch { parsedInput = {}; }
   const isDevTask = String(task.kind).startsWith('development.')
     || (task.kind === 'task.request' && taskPermissions(store, task).writes.some((w: string) => w === 'pull_request' || w === 'actions_rerun'));
   if (!isDevTask) return;

@@ -21,7 +21,7 @@ import { assertGrantable, grantedWrites, grantTaskWrites, projectRefusal, reques
 import { assertCeiling } from '../projects/ceiling.js';
 import { recordBasis, requestBasis } from '../dispatch/basis.js';
 import { cancelTaskEventSubscription } from './event-subscriptions.js';
-import { resolvedTaskCandidate } from '../storage/payloads.js';
+import { resolvedTaskCandidate, storedInput, taskInput } from '../storage/payloads.js';
 
 export interface NormalizedTaskTarget {
   type: 'issue' | 'pr' | 'branch' | 'commit';
@@ -77,7 +77,7 @@ export class TaskCommands {
       const version=row?JSON.parse(row.data):null;
       if(version?.purpose!=='current_main'||!/^([a-f0-9]{40})$/.test(version?.commit_sha??''))return {error:'integration_base_reference_required',discovery:{tool:'read_version_context',arguments:{}}};
       if(!['code','pull_request'].every(write=>taskPermissions(this.store,task!).writes.includes(write)))fail(403,'task_external_write_forbidden');
-      const result=JSON.parse(task!.result||'null'),saved=JSON.parse(task!.input||'{}');
+      const result=JSON.parse(task!.result||'null'),saved=taskInput(this.store, task!.input);
       requestIntegration(this.store,task!,version.commit_sha,'agent_requested:'+String(input.reason),saved.bot_pr??(result?.pr_number?(()=>{const owned=this.store.get('SELECT * FROM bot_pull_requests WHERE repository_id=? AND number=?',task!.repository_id,result.pr_number);if(!owned)fail(409,'integration_pr_unavailable');return {id:owned!.pr_id,number:result.pr_number,state:'open',draft:false,user:{id:owned!.author_id},head:{sha:result.sha,ref:owned!.branch,repo:{id:owned!.head_repository_id}},base:{ref:saved.base_branch}};})():undefined));
       traceEvent(this.store,task!.id,'integration_decision',{base_ref:input.base_ref,reason:input.reason,actor:caller?.role??user.id},null,caller?'role:'+caller.role:'user:'+user.id);this.hooks.tick?.();return {status:'integrating',task_id:task!.id};
     }
@@ -136,8 +136,8 @@ export class TaskCommands {
           // RoleDefinitionV2 rebinds the same instances on the next run, preserving their snapshot lineage.
           this.store.run("UPDATE role_instances SET session='[]',harness_state='{}' WHERE task_id=?",task.id);
           this.store.run("UPDATE task_records SET candidate=NULL,acceptance=NULL,pending=NULL,rounds=0 WHERE task_id=?",task.id);
-          const saved=JSON.parse(task.input||'{}');
-          this.store.run("UPDATE tasks SET input=?,status='queued',phase='prepare',workspace_id=NULL,generation=NULL,messages=NULL,result=NULL,model_started=0,publication_started=0,error_code=NULL,next_run_at=0,attempt=attempt+1 WHERE id=?",JSON.stringify({...saved,configuration_revision:previous+1}),task.id);
+          const saved=taskInput(this.store, task.input);
+          this.store.run("UPDATE tasks SET input=?,status='queued',phase='prepare',workspace_id=NULL,generation=NULL,messages=NULL,result=NULL,model_started=0,publication_started=0,error_code=NULL,next_run_at=0,attempt=attempt+1 WHERE id=?",storedInput(this.store,{...saved,configuration_revision:previous+1},String(task.repository_id)),task.id);
           records.history(task.id,'configuration_adopted',{previous_revision:previous,revision:previous+1,actor:user.id,previous_run:this.store.get('SELECT id FROM task_runs WHERE task_id=? ORDER BY rowid DESC LIMIT 1',task.id)?.id??null});
         }else{
           // Revoke the execution claim first. A late model/tool result cannot overwrite the intervention.
@@ -162,9 +162,9 @@ export class TaskCommands {
       const records=new TaskRecords(this.store),contract={...(input.contract as any),source:{type:'human_revision',actor:user.id},completeness:'explicit'};
       records.atomic(()=>{
         try{records.contract(task!.id,contract,Number(input.expected_revision));}catch(error){fail((error as Error).message==='task_revision_changed'?409:400,(error as Error).message);}
-        const saved=JSON.parse(task!.input);
+        const saved=taskInput(this.store, task!.input);
         // A generic task (#814) chooses its delivery again under the revised contract.
-        this.store.run("UPDATE tasks SET input=?,status='queued',phase='prepare',workspace_id=NULL,generation=NULL,messages=NULL,result=NULL,model_started=0,publication_started=0,error_code=NULL,next_run_at=0,attempt=attempt+1 WHERE id=?",JSON.stringify({...saved,contract,request:isRequestedTask(task!)?contract.goal:saved.request,...(genericTask(task!)?{delivery:null}:{})}),task!.id);
+        this.store.run("UPDATE tasks SET input=?,status='queued',phase='prepare',workspace_id=NULL,generation=NULL,messages=NULL,result=NULL,model_started=0,publication_started=0,error_code=NULL,next_run_at=0,attempt=attempt+1 WHERE id=?",storedInput(this.store,{...saved,contract,request:isRequestedTask(task!)?contract.goal:saved.request,...(genericTask(task!)?{delivery:null}:{})},String(task!.repository_id)),task!.id);
         this.store.run("DELETE FROM github_effects WHERE task_id=? AND state='pending'",task!.id);
         this.store.run('DELETE FROM development_candidates WHERE task_id=?',task!.id);
         traceEvent(this.store,task!.id,'intervention',{action:'contract_revision',before:new TaskRecords(this.store).get(task!.id).revision-1,after:contract,reason:'explicit user contract revision'},null,'user:'+user.id);
@@ -254,10 +254,10 @@ export class TaskCommands {
       this.store.transaction(()=>{createManagedTask(this.store,caller??operatorTaskCaller(this.store,user,String(input.repository_id)),requestedExecutor,executor=>{
         // A unified team task stores no executor_role (optional suggested_role is advisory only).
         const saved={generic:true,delivery:null,...(input.intent?{intent:input.intent}:{}),...(taskTarget?{target:taskTarget}:{}),...(suggestedRole&&team?{suggested_role:suggestedRole}:{}),...(executor&&!team?{executor_role:executor}:{})};
-        this.store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,input,unique_key,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)",id,input.repository_id as string,kind,input.execute===false?'paused':'queued',(input.request as string).slice(0,160),objectNumber,JSON.stringify({request:input.request,contract,...saved}),key,now,now);
+        this.store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,input,unique_key,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)",id,input.repository_id as string,kind,input.execute===false?'paused':'queued',(input.request as string).slice(0,160),objectNumber,storedInput(this.store,{request:input.request,contract,...saved},input.repository_id as string),key,now,now);
         try {new TaskRecords(this.store).contract(id,{...contract,source:{type:'request',actor:user.id},completeness:'explicit'});}catch{fail(400,'invalid_task_contract');}
         // Persist the authoritative validated contract for executor recovery.
-        this.store.run('UPDATE tasks SET input=? WHERE id=?',JSON.stringify({request:input.request,contract:new TaskRecords(this.store).get(id).contract,...saved}),id);
+        this.store.run('UPDATE tasks SET input=? WHERE id=?',storedInput(this.store,{request:input.request,contract:new TaskRecords(this.store).get(id).contract,...saved},input.repository_id as string),id);
         setGrant(this.store,{id,repository_id:input.repository_id},writes,caller?.role?'role:'+caller.role:'user:'+user.id,null);
         // A PR asked for by a person or a Feishu group keeps its basis (#815): the group's grant, or the person's own authority.
         if(writes.includes('pull_request')&&!caller){const basis=requestBasis(this.store,user.context?.principal_id);if(basis)recordBasis(this.store,id,basis);}

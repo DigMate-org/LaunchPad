@@ -16,30 +16,77 @@ export const inputBlobObjectKeys = ['context_files'] as const;
 export const isBlobRef = (value: unknown): value is { $blob: string; bytes: number } =>
   !!value && typeof value === 'object' && !Array.isArray(value) && typeof (value as { $blob?: unknown }).$blob === 'string';
 
+// A task's input (tasks.input, #1403). Every top-level value larger than 2 KiB is stored as a content-addressed blob and
+// the row keeps a reference in its place. Two kinds of values read back differently, as in a candidate: the file lists
+// and context files (inputBlobKeys, inputBlobObjectKeys; up to megabytes) stay references when the input is read, and
+// their readers call blobValue; every other value is read back by taskInput(), so readers see the input as written.
+// storedInput() is the only producer of the text written to tasks.input, and taskInput() the only reader that sees
+// values (#1403 review, F2).
+//
+// SQL reads a few small fields inside values that may move (the board, workspace cleanup, related deliveries, the
+// review readiness check), and so do the readers that have no store at hand. A reference keeps those fields next to
+// itself, in the value's own shape: {"$blob": …, "bytes": …, "head": {"ref": …}}, so json_extract(input,'$.bot_pr.head.ref')
+// reads the same before and after.
+const pullRequestFields = [['number'], ['title'], ['state'], ['draft'], ['merged'], ['html_url'], ['head', 'ref'], ['head', 'sha']];
+const inputSummaryPaths: Record<string, string[][]> = {
+  target: [['type'], ['number'], ['ref']],
+  object: pullRequestFields,
+  bot_pr: pullRequestFields,
+  pr: [['head', 'ref']],
+  contract: [['endpoint'], ['source', 'type'], ['source', 'file_issues']],
+  previous_result: [['finished_at']],
+  previous_delivery: [['finished_at']],
+  recovery: [['source_workspace_id']],
+  integration: [['source_workspace_id'], ['state']],
+  revision: [['source']],
+};
+const lazyInputKeys: readonly string[] = [...inputBlobKeys, ...inputBlobObjectKeys];
+
+/** A reference storedInput wrote: {$blob: <sha256>, bytes, ...the fields SQL reads}. */
+const inputRef = (value: unknown): value is { $blob: string; bytes: number } =>
+  !!value && typeof value === 'object' && !Array.isArray(value) && /^[a-f0-9]{64}$/.test(String((value as any).$blob)) && typeof (value as any).bytes === 'number';
+
+/** The small fields of a moved value that stay next to its reference, in the value's shape. */
+function inputSummary(key: string, value: unknown): Record<string, unknown> {
+  const out: Record<string, any> = {};
+  for (const path of inputSummaryPaths[key] ?? []) {
+    let at: any = value;
+    for (const part of path) at = at && typeof at === 'object' ? at[part] : undefined;
+    if (at === undefined || (at !== null && typeof at === 'object')) continue;
+    let into = out;
+    for (const part of path.slice(0, -1)) into = into[part] ??= {};
+    into[path.at(-1)!] = at;
+  }
+  return out;
+}
+
 /**
- * The JSON text a task's input is stored as: its large file lists and context files replaced by blob references.
- * Readers of those keys resolve them with blobValue; every other key, and code that copies the input forward, sees the
- * input as before. A value that already is a reference is kept as it is.
+ * The JSON text a task's input is stored as: every top-level value over 2 KiB replaced by a blob reference (with the
+ * fields SQL reads). A value that already is a reference is kept as it is.
  */
 export function storedInput(store: Store, input: Record<string, any>, repositoryId: string): string {
-  const stored = { ...input };
-  for (const key of inputBlobKeys) {
-    const value = stored[key];
-    if (Array.isArray(value) && JSON.stringify(value).length > inputBlobBytes) stored[key] = store.trajectories.putBlob(value, repositoryId);
+  let stored: Record<string, any> | null = null;
+  for (const [key, value] of Object.entries(input ?? {})) {
+    if (value === undefined || inputRef(value) || JSON.stringify(value).length <= inputBlobBytes) continue;
+    (stored ??= { ...input })[key] = { ...store.trajectories.putBlob(value, repositoryId), ...inputSummary(key, value) };
   }
-  for (const key of inputBlobObjectKeys) {
-    const value = stored[key];
-    if (value && typeof value === 'object' && !Array.isArray(value) && !isBlobRef(value) && JSON.stringify(value).length > inputBlobBytes)
-      stored[key] = store.trajectories.putBlob(value, repositoryId);
-  }
-  return JSON.stringify(stored);
+  return JSON.stringify(stored ?? input ?? {});
+}
+
+/**
+ * A task's input as written: the stored text (or an already parsed input) with every moved value read back except the
+ * file lists and context files, which stay references for blobValue. An empty or missing input is {}.
+ */
+export function taskInput(store: Store, text: unknown): Record<string, any> {
+  const input = typeof text === 'string' ? (text ? JSON.parse(text) : {}) : (text ?? {});
+  if (!input || typeof input !== 'object' || Array.isArray(input)) return input;
+  let out: Record<string, any> | null = null;
+  for (const [key, value] of Object.entries(input)) if (inputRef(value) && !lazyInputKeys.includes(key)) (out ??= { ...input })[key] = slotValue(store, value);
+  return out ?? input;
 }
 
 /** The blobs a stored task input refers to, for the background migration to read back. */
-export const inputBlobHashes = (text: string): string[] => {
-  const stored = JSON.parse(text);
-  return [...inputBlobKeys, ...inputBlobObjectKeys].map(key => stored?.[key]).filter(isBlobRef).map(ref => ref.$blob);
-};
+export const inputBlobHashes = (text: string): string[] => Object.values(JSON.parse(text) ?? {}).filter(inputRef).map(ref => ref.$blob);
 
 // A task_records candidate (#1403). Every value of it larger than 2 KiB is stored as a content-addressed blob, and the
 // row keeps a reference ({$blob, bytes}) where the value was, so readers of ids, kinds, references, versions, shas and

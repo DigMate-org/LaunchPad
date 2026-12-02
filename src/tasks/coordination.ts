@@ -1,4 +1,5 @@
 import type {Store,Row} from '../storage/database.js';
+import { storedInput, taskInput } from '../storage/payloads.js';
 import {fail,type Json} from '../core/security.js';
 import {scope,type Actor} from '../app/auth.js';
 import {traceEvent} from './trace.js';
@@ -23,7 +24,7 @@ const text=(v:any,max=8000)=>typeof v==='string'&&!!v.trim()&&v.length<=max;
 
 /** Only declared task dependencies are checked; no project inactivity polling. */
 export function coordinationDependencies(s:Store,id:string){
- const input=JSON.parse(s.get('SELECT input FROM tasks WHERE id=?',id)?.input||'{}');
+ const input=taskInput(s, s.get('SELECT input FROM tasks WHERE id=?',id)?.input);
  return (input.coordination_wait_for??[]).map((d:any)=>{
   const t=s.get('SELECT status FROM tasks WHERE id=?',d.task_id);
   const accepted=!!s.get("SELECT task_id FROM task_records WHERE task_id=? AND json_extract(acceptance,'$.outcome') IN ('pass','pass_with_issues') AND json_extract(acceptance,'$.candidate_id')=json_extract(candidate,'$.id') AND json_extract(acceptance,'$.revision')=revision",d.task_id);
@@ -35,11 +36,11 @@ export function coordinationDependencies(s:Store,id:string){
 export function waitForCoordinatedTasks(s:Store,task:Row,a:any){
  if(!a||!Array.isArray(a.task_ids)||!a.task_ids.length||a.task_ids.length>20||!['delivered','merged'].includes(a.condition)||!text(a.reason))return {error:'invalid_coordination_dependency'};
  for(const id of a.task_ids)if(typeof id!=='string'||id===task.id||!s.get('SELECT id FROM tasks WHERE id=? AND repository_id=?',id,task.repository_id))return {error:'coordination_task_out_of_scope'};
- const seen=new Set<string>(),walk=(id:string):boolean=>{if(id===task.id)return true;if(seen.has(id))return false;seen.add(id);const input=JSON.parse(s.get('SELECT input FROM tasks WHERE id=?',id)?.input||'{}');return (input.coordination_wait_for??[]).some((d:any)=>walk(d.task_id));};
+ const seen=new Set<string>(),walk=(id:string):boolean=>{if(id===task.id)return true;if(seen.has(id))return false;seen.add(id);const input=taskInput(s, s.get('SELECT input FROM tasks WHERE id=?',id)?.input);return (input.coordination_wait_for??[]).some((d:any)=>walk(d.task_id));};
  if(a.task_ids.some(walk))return {error:'coordination_dependency_cycle'};
- const input=JSON.parse(s.get('SELECT input FROM tasks WHERE id=?',task.id)!.input||'{}');
+ const input=taskInput(s, s.get('SELECT input FROM tasks WHERE id=?',task.id)!.input);
  new TaskRecords(s).atomic(()=>{
-  s.run('UPDATE tasks SET input=? WHERE id=?',JSON.stringify({...input,coordination_wait_for:[...new Set(a.task_ids)].map(task_id=>({task_id,condition:a.condition}))}),task.id);
+  s.run('UPDATE tasks SET input=? WHERE id=?',storedInput(s,{...input,coordination_wait_for:[...new Set(a.task_ids)].map(task_id=>({task_id,condition:a.condition}))},String(task.repository_id)),task.id);
   traceEvent(s,task.id,'coordination_dependency',{task_ids:a.task_ids,condition:a.condition,reason:a.reason},task.trace_run_id,'role:manager');
  });
  return {waiting:coordinationDependencies(s,task.id).some((d:any)=>!d.ready)};
@@ -115,15 +116,15 @@ export function resumeCoordinatedTasks(s:Store,active:(id:string)=>boolean){
   const dependencies=coordinationDependencies(s,t.id);
   if(dependencies.length){
    if(dependencies.some((d:any)=>!d.ready)&&!dependencies.some((d:any)=>d.blocked))continue;
-   const input=JSON.parse(t.input||'{}');
-   s.run('UPDATE tasks SET input=? WHERE id=?',JSON.stringify({...input,coordination_wait_for:[],coordination_dependency_result:dependencies}),t.id);
+   const input=taskInput(s, t.input);
+   s.run('UPDATE tasks SET input=? WHERE id=?',storedInput(s,{...input,coordination_wait_for:[],coordination_dependency_result:dependencies},String(t.repository_id)),t.id);
    s.run("UPDATE tasks SET status='queued',phase='model',error_code=NULL,next_run_at=0,attempt=attempt+1,updated_at=? WHERE id=?",new Date().toISOString(),t.id);
    traceEvent(s,t.id,'coordination_resumed',{reason:'Declared task dependencies resolved; resuming task under Manager'},null,'framework');
    continue;
   }
   // Pre-#1218 task left waiting on retired Task Coordinator advice: wake cleanly so upgrades never strand active work.
-  const input=JSON.parse(t.input||'{}');
-  if('coordination_update' in input){delete input.coordination_update;s.run('UPDATE tasks SET input=? WHERE id=?',JSON.stringify(input),t.id);}
+  const input=taskInput(s, t.input);
+  if('coordination_update' in input){delete input.coordination_update;s.run('UPDATE tasks SET input=? WHERE id=?',storedInput(s,input,String(t.repository_id)),t.id);}
   s.run("UPDATE tasks SET status='queued',phase='model',error_code=NULL,next_run_at=0,attempt=attempt+1,updated_at=? WHERE id=?",new Date().toISOString(),t.id);
   traceEvent(s,t.id,'coordination_resumed',{reason:'Task Coordinator retired; resuming task under Manager'},null,'framework');
  }

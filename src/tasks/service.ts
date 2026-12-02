@@ -1,5 +1,5 @@
 import {traceClean} from './trace.js';
-import {candidateWithBodies,historyData,resolvedTaskCandidate,storedTaskCandidate,unreadable} from '../storage/payloads.js';
+import { candidateWithBodies, historyData, resolvedTaskCandidate, storedInput, storedTaskCandidate, taskInput, unreadable } from '../storage/payloads.js';
 import {childTaskContext} from './children.js';
 import {captureTaskConfiguration} from './configuration.js';
 import {followupDecision,followupTarget,followupRefusal,recordFollowupRelation,completedFollowupTarget} from './followups.js';
@@ -172,7 +172,7 @@ export class TaskRecords {
     this.assertClaim(id,token);
     const current=this.get(id);
     if(!Array.isArray(artifacts)||!artifacts.length||artifacts.some(a=>!a||!a.kind||!a.reference||!a.version)||!Array.isArray(evidence)||evidence.some(e=>!e||!e.source||!e.version||typeof e.verified!=='boolean'))throw new Error('invalid_task_candidate');
-    const executionRevision=this.store.get('SELECT revision FROM task_execution_configs WHERE task_id=?',id)?.revision??JSON.parse(this.store.get('SELECT input FROM tasks WHERE id=?',id)!.input||'{}').configuration_revision??1;
+    const executionRevision=this.store.get('SELECT revision FROM task_execution_configs WHERE task_id=?',id)?.revision??taskInput(this.store, this.store.get('SELECT input FROM tasks WHERE id=?',id)!.input).configuration_revision??1;
     const key=hash({revision:current.revision,execution_revision:executionRevision,artifacts,evidence,claims});
     if(current.candidate?.id===key)return resolvedTaskCandidate(this.store,current.candidate);
     if(['completed','succeeded','pr_opened'].includes(current.progress.status))throw new Error('task_already_delivered');
@@ -229,7 +229,7 @@ export class TaskRecords {
           child=randomId();const now=new Date().toISOString();
           const input={request:residual.goal,contract:{goal:residual.goal,scope:current.contract.scope,criteria:residual.criteria,endpoint:'artifact',completeness:'inherited',source:{parent_task:id,parent_revision:current.revision,candidate_id:candidateId,residual:residual.key}},
             parent_task:id,residual,followup_plan:{...decision,...(target&&completedFollowupTarget(target)?{action:'recurrence'}:{})},authorization:'inherited; no additional publication or merge rights'};
-          this.store.run(`INSERT INTO tasks(id,repository_id,kind,status,summary,unique_key,input,source_task_id,created_at,updated_at,priority) VALUES(?,?,'task.request','queued',?,?,?,?,?,?,?)`,child,task.repository_id,residual.goal,`residual:${id}:${candidateId}:${residual.key}`,JSON.stringify(input),id,now,now,decision.priority);
+          this.store.run(`INSERT INTO tasks(id,repository_id,kind,status,summary,unique_key,input,source_task_id,created_at,updated_at,priority) VALUES(?,?,'task.request','queued',?,?,?,?,?,?,?)`,child,task.repository_id,residual.goal,`residual:${id}:${candidateId}:${residual.key}`,storedInput(this.store,input,String(task.repository_id)),id,now,now,decision.priority);
           this.store.run('UPDATE task_records SET contract=? WHERE task_id=?',JSON.stringify(input.contract),child);
           captureTaskConfiguration(this.store,child);
           const assessed=!String(followupPlan?.manager_ref).startsWith('framework:');

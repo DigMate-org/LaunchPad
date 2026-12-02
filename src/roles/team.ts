@@ -21,7 +21,7 @@ import { taskTools,taskRecordInstructions } from '../tasks/record-tools.js';
 import { publicationDecision } from '../tasks/publication.js';
 import { buildDeliveryContext,summarizeFileChanges,type ChangeSummary } from '../tasks/delivery-context.js';
 import { resolveBotIdentity } from '../github/identity.js';
-import { blobValue, resolvedTaskCandidate } from '../storage/payloads.js';
+import { blobValue, resolvedTaskCandidate, taskInput } from '../storage/payloads.js';
 import { runRole,roleConfig,roleInstance,type RoleRunOptions } from './run.js';
 import { findingsSchema,nominationSchema } from './catalog.js';
 import { UnsupportedCapabilityError } from './role-run.js';
@@ -80,7 +80,7 @@ export async function runTeam<T>(spec:AgentSpec<T>,environment:TeamEnvironment):
  const delegationProblem=(args:any):[string,any]|null=>!args||typeof args!=='object'||Object.keys(args).some(k=>!['role','purpose','refs'].includes(k))?['delegation_scope_invalid',{fields:args&&typeof args==='object'?Object.keys(args):null}]
   :!workers.includes(args.role)?['delegation_not_allowed',{requested_role:typeof args.role==='string'?args.role.slice(0,64):null}]:null;
  let executed:string|undefined;
- const parseTaskInput=()=>{try{return JSON.parse(String(s.get('SELECT input FROM tasks WHERE id=?',task.id)?.input??task.input??'{}'));}catch{return {};}};
+ const parseTaskInput=()=>{try{return taskInput(s,s.get('SELECT input FROM tasks WHERE id=?',task.id)?.input??task.input);}catch{return {};}};
  const deliveryContext=(()=>{try{const parsed=JSON.parse(spec.prompt);if(parsed?.delivery_context)return parsed.delivery_context;}catch{}return buildDeliveryContext(s,task);})();
  let latestCandidateChanges:ChangeSummary|undefined;
  const baselineSnapshotFiles=()=>{const inp=parseTaskInput();const files=blobValue(s,inp?.snapshot_files);return Array.isArray(files)?files:null;};
@@ -206,7 +206,7 @@ export async function runTeam<T>(spec:AgentSpec<T>,environment:TeamEnvironment):
   const source=nominationSource(s,task,args?.result_ref,controller);
   if(args.supporting_refs!==undefined&&(!Array.isArray(args.supporting_refs)||args.supporting_refs.length>20))throw new SubmissionError('role_nomination_invalid',{reason:'invalid_supporting_refs',expected:'An array of at most 20 references',submitted_ref:args.result_ref});
   const supporting=(args?.supporting_refs??[]).map((ref:unknown)=>nominationSource(s,task,ref,controller));
-  if(JSON.parse(task.input||'{}').integration&&source.own){const run=s.get("SELECT r.attempt FROM task_history h JOIN task_runs r ON r.id=h.run_id WHERE h.task_id=? AND 'task_history:'||h.id=?",task.id,args.result_ref);if(run?.attempt!==task.attempt)throw new SubmissionError('role_nomination_stale',{reason:'integration_attempt_mismatch',submitted_ref:args.result_ref,expected_attempt:task.attempt,observed_attempt:run?.attempt??null,discovery:{tool:'read_version_context',arguments:{}}});}
+  if(taskInput(s, task.input).integration&&source.own){const run=s.get("SELECT r.attempt FROM task_history h JOIN task_runs r ON r.id=h.run_id WHERE h.task_id=? AND 'task_history:'||h.id=?",task.id,args.result_ref);if(run?.attempt!==task.attempt)throw new SubmissionError('role_nomination_stale',{reason:'integration_attempt_mismatch',submitted_ref:args.result_ref,expected_attempt:task.attempt,observed_attempt:run?.attempt??null,discovery:{tool:'read_version_context',arguments:{}}});}
   const requestedDelivery=args?.delivery;
   const effective=generic?effectiveWrites(s,task,sourcePolicies(s,task)):[];
   const taskContract=records.get(task.id).contract;

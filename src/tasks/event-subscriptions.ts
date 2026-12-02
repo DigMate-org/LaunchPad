@@ -2,7 +2,7 @@ import type { Store, Row } from '../storage/database.js';
 import { randomId, type Json } from '../core/security.js';
 import { clip, stop } from '../agent/common.js';
 import { traceEvent } from './trace.js';
-import { insertTaskLog, storedInput } from '../storage/payloads.js';
+import { insertTaskLog, storedInput, taskInput } from '../storage/payloads.js';
 
 export type EventSubscriptionState = 'active' | 'matched' | 'timed_out' | 'cancelled';
 export type EventWakeReason = 'webhook_matched' | 'manager_assigned' | 'timeout' | 'operator_cancelled';
@@ -219,6 +219,7 @@ function parseRow(row: Row): EventSubscriptionView {
 
 function inferTaskObject(task: Row): { object_type: string | null; object_number: number | null; thread_key: string | null } {
   let parsedInput: any = {};
+  // Only the target is read: it stays readable in the row, as a value or as a blob reference's summary (#1403).
   try { parsedInput = JSON.parse(String(task.input || '{}')); } catch { parsedInput = {}; }
   const targetType = parsedInput?.target?.type === 'pr' || String(task.kind || '').endsWith('.pr')
     ? 'pr'
@@ -320,7 +321,7 @@ export function taskEventSubscriptionContext(store: Store, taskId: string): Reco
   const taskRow = store.get('SELECT input FROM tasks WHERE id=?', taskId);
   let wakeups: any[] = [];
   try {
-    const parsed = JSON.parse(String(taskRow?.input || '{}'));
+    const parsed = taskInput(store, taskRow?.input);
     if (Array.isArray(parsed.event_wakeups)) wakeups = parsed.event_wakeups;
   } catch {
     wakeups = [];
@@ -879,11 +880,10 @@ function wakeTaskFromSubscription(
   },
 ): boolean {
   let input: Record<string, any> = {};
-  try { input = JSON.parse(String(task.input || '{}')); } catch { input = {}; }
+  try { input = taskInput(store, task.input); } catch { input = {}; }
   const existingWakeups = Array.isArray(input.event_wakeups) ? input.event_wakeups : [];
   const nextWakeups = [...existingWakeups, wakeup].slice(-20);
-  const nextInput = storedInput(store, { ...input, event_wakeups: nextWakeups }, task.repository_id);
-  store.run('UPDATE tasks SET input=?,updated_at=? WHERE id=?', nextInput, wakeup.woken_at, task.id);
+  store.run('UPDATE tasks SET input=?,updated_at=? WHERE id=?', storedInput(store, { ...input, event_wakeups: nextWakeups }, task.repository_id), wakeup.woken_at, task.id);
 
   traceEvent(
     store,

@@ -1,4 +1,5 @@
 import { captureTaskConfiguration } from './configuration.js';
+import { storedInput } from '../storage/payloads.js';
 import { setGrant } from './grants.js';
 import { TaskRecords } from './service.js';
 import type { Store, Row } from '../storage/database.js';
@@ -74,7 +75,7 @@ export function enqueueEventTask(
   store.transaction(() => {
     store.run(
       `INSERT INTO tasks(id,repository_id,kind,status,summary,unique_key,input,object_number,head_sha,created_at,updated_at) VALUES(?,?,?,'queued',?,?,?,NULL,?,?,?)`,
-      id, repositoryId, kind, summary, unique, JSON.stringify(kind === 'task.request' ? { ...payload, contract } : payload), sha, now, now,
+      id, repositoryId, kind, summary, unique, storedInput(store,kind === 'task.request' ? { ...payload, contract } : payload,repositoryId), sha, now, now,
     );
     new TaskRecords(store).contract(id, contract as any);
     if (kind === 'task.request' && options.writes) {

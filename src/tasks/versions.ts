@@ -1,4 +1,5 @@
 import {publicationContext} from './publication.js';
+import { taskInput } from '../storage/payloads.js';
 import type {GitHub} from '../github/client.js';
 import type {Store,Row} from '../storage/database.js';
 import type {Workspace} from '../agent/workspace.js';
@@ -21,7 +22,7 @@ export function resolveVersion(s:Store,task:Row,ref:string){
 export async function versionTool(s:Store,task:Row,workspace:Workspace,name:string,args:any,remote?:()=>Promise<GitHub>){
  if(name==='read_publication_context')return publicationContext(s,task,args,remote);
  if(name==='read_version_context'){
-  const input=JSON.parse(s.get('SELECT input FROM tasks WHERE id=?',task.id)?.input||'{}');
+  const input=taskInput(s, s.get('SELECT input FROM tasks WHERE id=?',task.id)?.input);
   const row=s.get("SELECT data FROM task_history WHERE task_id=? AND type='artifact_checkpoint' ORDER BY id DESC LIMIT 1",task.id),checkpoint=row?JSON.parse(row.data):null;
   const saved=s.get('SELECT data FROM development_candidates WHERE task_id=?',task.id),candidate=checkpoint??(saved?JSON.parse(saved.data):null),publication=saved?JSON.parse(saved.data):null;
   // Reading the versions takes no worktree (#769): a task that holds none yet reports its planned commit instead of HEAD,

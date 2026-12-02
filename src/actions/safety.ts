@@ -1,4 +1,5 @@
 import type { Store } from '../storage/database.js';
+import { taskInput } from '../storage/payloads.js';
 import { covers, projectCeiling } from '../projects/ceiling.js';
 
 // Configuration errors that stop Actions failure handling until an App manager or installation owner acts.
@@ -19,7 +20,7 @@ export function actionsSourceIssue(store: Store, task: { repository_id: string; 
   if (task.kind.endsWith('.issue')) return store.get('SELECT number FROM actions_failure_issues WHERE repository_id=? AND number=?', task.repository_id, task.object_number)?.number ?? null;
   if (task.kind === 'task.request' && task.object_number != null) {
     try {
-      const target = typeof task.input === 'string' ? JSON.parse(task.input)?.target : null;
+      const target = typeof task.input === 'string' ? taskInput(store, task.input)?.target : null;
       if (target?.type === 'issue') return store.get('SELECT number FROM actions_failure_issues WHERE repository_id=? AND number=?', task.repository_id, task.object_number)?.number ?? null;
     } catch { /* ignore */ }
   }

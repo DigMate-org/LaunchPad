@@ -343,6 +343,15 @@ export class PayloadMigration {
       { name: 'task_records_bodies', table: 'task_records', maxRows: 4, move: row => this.candidateMove(row, 'task_records', 'candidate', 'task_id') },
       { name: 'task_history_candidate_bodies', table: 'task_history', maxRows: 4, select: "id,task_id,type,CASE WHEN type='candidate' THEN data END AS data",
         move: row => row.type === 'candidate' ? this.candidateMove(row, 'task_history', 'data', 'id') : null },
+      // Every other value of a task's input over 2 KiB (#1403, phase 3b): the request, the copies of the webhook payload,
+      // the previous result. The tasks phases above already walked the table.
+      { name: 'tasks_input_values', table: 'tasks', maxRows: 20, move: row => {
+        const raw = String(row.input || '');
+        if (raw.length <= inputBlobBytes) return null;
+        const input = JSON.parse(raw), text = storedInput(s, input, String(row.repository_id));
+        if (text === JSON.stringify(input)) return null;
+        return { refs: [], blobs: inputBlobHashes(text), bytes: raw.length - text.length, apply: () => s.run('UPDATE tasks SET input=? WHERE id=? AND input=?', text, row.id, raw) };
+      } },
     ];
   }
   /**
@@ -399,7 +408,8 @@ export const migratedPhases: [phase: string, table: string][] = [['task_runs', '
   ['tasks_context_files', 'tasks'], ['task_tools', 'task_tools'], ['role_conversation_operations', 'role_conversation_operations'],
   ['service_role_operations', 'service_role_operations'], ['model_requests', 'model_requests'], ['task_logs', 'task_logs'], ['tasks', 'tasks'],
   ['development_candidates', 'development_candidates'], ['task_history', 'task_history'], ['task_history_candidates', 'task_history'],
-  ['task_history_copies', 'task_history'], ['task_records_bodies', 'task_records'], ['task_history_candidate_bodies', 'task_history']];
+  ['task_history_copies', 'task_history'], ['task_records_bodies', 'task_records'], ['task_history_candidate_bodies', 'task_history'],
+  ['tasks_input_values', 'tasks']];
 
 /**
  * Progress per table (cursor, counts, bytes, last error, finished time), the rate, and the rows not examined yet per

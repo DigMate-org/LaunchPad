@@ -1,6 +1,6 @@
 import { integratedPublication } from './integration.js';
 import type { Store, Row } from '../storage/database.js';
-import { loadDevelopmentCandidate, stripPublishedCandidateBodies } from '../storage/payloads.js';
+import { blobValue, loadDevelopmentCandidate, stripPublishedCandidateBodies, taskInput } from '../storage/payloads.js';
 import { stop, sha, type Redactor } from '../agent/common.js';
 import { GitHub } from '../github/client.js';
 import { Publisher } from '../github/publisher.js';
@@ -27,11 +27,13 @@ export const workflowChanges = (
   store?: Store,
 ): boolean => {
   try {
-    const input = JSON.parse(String(task.input || '{}'));
+    // With a store, values kept as blobs (#1403) are read back; the changed files are a blob over 2 KiB.
+    const input = store ? taskInput(store, task.input) : JSON.parse(String(task.input || '{}'));
+    const files = store ? blobValue(store, input?.files) : input?.files;
     if (input?.workflow_changes) return true;
     // 1. Deterministic PR diff files recorded on the task (development.pr in engine.ts or PR target in request.ts).
     if (Array.isArray(input?.workflow_files) && input.workflow_files.some((p: unknown) => isWorkflowPath(p))) return true;
-    if (Array.isArray(input?.files) && input.files.some((f: any) => isWorkflowPath(f?.filename) || isWorkflowPath(f?.previous_filename))) return true;
+    if (Array.isArray(files) && files.some((f: any) => isWorkflowPath(f?.filename) || isWorkflowPath(f?.previous_filename))) return true;
     // 2. Deterministic parent/source task linkage for bot PR revisions (handles default goal "Revise bot PR #N: <title>").
     const repoId = task.repository_id != null ? String(task.repository_id) : '';
     const prNumber =
@@ -50,7 +52,7 @@ export const workflowChanges = (
           if (candidate && changedWorkflowPaths(candidate.files ?? [], candidate.snapshot_files ?? []).length) return true;
         } catch { /* ignore */ }
         const sourceTask = store.get('SELECT repository_id,kind,object_number,input,summary FROM tasks WHERE id=?', owned.source_task_id);
-        if (sourceTask && workflowChanges(sourceTask)) return true;
+        if (sourceTask && workflowChanges(sourceTask, store)) return true;
       }
     }
     // 3. Explicit task contract scope / request / goal / summary references.
@@ -180,7 +182,7 @@ export async function publishRequestPullRequest(store: Store, task: Row, redacto
   try {
     const candidate = loadDevelopmentCandidate(store, String(task.id))!;
     await github.connect(true, undefined, pullRequestPermissions(candidate));
-    const input = (() => { try { return JSON.parse(String(task.input || '{}')); } catch { return {}; } })();
+    const input = (() => { try { return taskInput(store, task.input); } catch { return {}; } })();
     const basis = taskBasis(store, String(task.id));
     if (basis?.kind === 'label' && input?.target?.type === 'issue' && Number.isSafeInteger(Number(input.target.number))) {
       const issueNumber = Number(input.target.number);

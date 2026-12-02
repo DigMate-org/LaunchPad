@@ -10,7 +10,7 @@ import { type Mirror } from './git-cache.js';
 import { open, rm } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { payloadHeader, TrajectoryError } from '../storage/trajectories.js';
-import { operationRequestText, operationResult } from '../storage/payloads.js';
+import { operationRequestText, operationResult, taskInput } from '../storage/payloads.js';
 import { useWorkspace, workspaceRemoving } from '../projects/workspace-cleanup.js';
 import { claimWorktree, decidePlan, movePlan, planWorktree, refuseWorktree, registerWorktree, releaseBinding, releaseWorktrees, reusableWorktrees, taskPlan, taskWorktree, worktreeRestored, type WorktreeMode } from '../projects/worktrees.js';
 import { sanitizeAgentPollTrajectory } from '../../runner/image-budget.mjs';
@@ -544,7 +544,7 @@ export class Workspace {
     if(!result.tree_sha||!Array.isArray(result.files))stop('candidate_unavailable','waiting_environment',`Could not finalize workspace: ${result.detail||'missing manifest'}`);
     const expectedHead=(()=>{
       try{
-        const parsed=this.task?.input?JSON.parse(String(this.task.input)):null;
+        const parsed=this.task?.input?taskInput(this.store, this.task.input):null;
         const candidate=parsed?.workspace_base_head_sha||parsed?.snapshot_sha||this.task?.head_sha;
         return typeof candidate==='string'&&/^[a-f0-9]{40}$/i.test(candidate)?candidate.toLowerCase():null;
       }catch{

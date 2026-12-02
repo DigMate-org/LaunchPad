@@ -1,4 +1,5 @@
 import type { Store, Row } from '../storage/database.js';
+import { taskInput as inputOf } from '../storage/payloads.js';
 import { stop, TaskError, type Redactor } from '../agent/common.js';
 import type { Workspace } from '../agent/workspace.js';
 import { GitHub } from '../github/client.js';
@@ -257,6 +258,7 @@ export function validateReviewDelivery(
     target = { type: 'issue', number: Number(args.issue_number) };
   } else {
     try {
+      // Only the target is read: it stays readable in the row (#1403).
       const taskInput = JSON.parse(String(task.input || '{}'));
       if ((taskInput.target?.type === 'pr' || taskInput.target?.type === 'issue') && Number.isSafeInteger(taskInput.target.number) && taskInput.target.number >= 1) {
         target = { type: taskInput.target.type, number: Number(taskInput.target.number) };
@@ -446,7 +448,7 @@ export async function publishReviewDelivery(
       task.object_number = normalized.target.number;
     }
 
-    const taskInput = (() => { try { return JSON.parse(String(task.input || '{}')); } catch { return {}; } })();
+    const taskInput = (() => { try { return inputOf(store, task.input); } catch { return {}; } })();
     const reviewedSha = normalized.target.type === 'pr' ? String(targetObj.head?.sha || task.head_sha || 'HEAD') : String(task.head_sha || 'HEAD');
     const setting = store.get('SELECT review_language FROM policies WHERE repository_id=?', task.repository_id)?.review_language;
     const language = reviewLanguage(setting, `${targetObj?.title ?? ''}\n${targetObj?.body ?? ''}\n${normalized.summary}`);
@@ -550,7 +552,7 @@ export async function publishReviewDelivery(
 /** Whether pull request #prNumber is this task's own bot pull request: adopted by it, opened by it or on a branch it pushed. */
 function ownsBotPullRequest(store: Store, task: Row, prNumber: number): boolean {
   const repoId = String(task.repository_id), taskId = String(task.id);
-  const taskInput = (() => { try { return JSON.parse(String(task.input || '{}')); } catch { return {}; } })();
+  const taskInput = (() => { try { return inputOf(store, task.input); } catch { return {}; } })();
   const adoptedPrNumber = Number.isSafeInteger(Number(taskInput?.bot_pr?.number)) ? Number(taskInput.bot_pr.number) : null;
   const prRow = store.hasTable('bot_pull_requests')
     ? store.get('SELECT source_task_id,branch FROM bot_pull_requests WHERE repository_id=? AND number=?', repoId, prNumber)
@@ -566,6 +568,7 @@ function ownsBotPullRequest(store: Store, task: Row, prNumber: number): boolean 
 
 /** The Issue or pull request a task works on, or null when it is bound to neither (a branch, a commit, nothing). */
 function taskObjectNumber(task: Row): number | null {
+  // Only the target is read: it stays readable in the row (#1403).
   const taskInput = (() => { try { return JSON.parse(String(task.input || '{}')); } catch { return {}; } })();
   if ((taskInput.target?.type === 'issue' || taskInput.target?.type === 'pr') && Number.isSafeInteger(taskInput.target.number) && taskInput.target.number >= 1)
     return Number(taskInput.target.number);
@@ -608,7 +611,7 @@ function checkScopedPullRequestWrite(
   const path = typeof args?.path === 'string' ? args.path.trim() : '';
   const repoId = String(task.repository_id);
   const taskId = String(task.id);
-  const taskInput = (() => { try { return JSON.parse(String(task.input || '{}')); } catch { return {}; } })();
+  const taskInput = (() => { try { return inputOf(store, task.input); } catch { return {}; } })();
   const adoptedBranch = typeof taskInput?.bot_pr?.head?.ref === 'string' ? taskInput.bot_pr.head.ref.trim() : null;
 
   if (method === 'POST' && path === '/pulls') {
@@ -761,7 +764,7 @@ export function grantedTaskWrite(
       ) {
         return { error: 'invalid_arguments', detail: 'rerun_failed_run requires job_ids, reason, and evidence log lines.' };
       }
-      const taskInput = (() => { try { return JSON.parse(String(task.input || '{}')); } catch { return {}; } })();
+      const taskInput = (() => { try { return inputOf(store, task.input); } catch { return {}; } })();
       const runId = args.run_id !== undefined ? Number(args.run_id) : Number(taskInput.run_id ?? 0);
       if (!Number.isSafeInteger(runId) || runId < 1) {
         return { error: 'invalid_arguments', detail: 'rerun_failed_run requires a positive integer run_id.' };

@@ -17,7 +17,7 @@ import { randomId } from '../core/security.js';
 export { acceptanceInstructions as acceptanceSystem } from '../roles/pool.js';
 import { acceptanceInstructions as acceptanceSystem } from '../roles/pool.js';
 import { acceptanceParticipation } from '../roles/participation.js';
-import { blobValue, isBlobRef, resolvedTaskCandidate } from '../storage/payloads.js';
+import { blobValue, isBlobRef, resolvedTaskCandidate, taskInput } from '../storage/payloads.js';
 
 const tool = (name: string, description: string, properties: any, required: string[]) => ({
   type: 'function',
@@ -79,7 +79,7 @@ export function shouldRunQa(store: Store, task: Row, candidate?: any): boolean {
     if (report?.delivery === 'review') return true;
     const isTestDiagnosis = (() => {
       try {
-        const parsed = JSON.parse(String(task.input || '{}'));
+        const parsed = taskInput(store, task.input);
         return parsed.executor_role === 'test' || parsed.suggested_role === 'test' || parsed.intent === 'test';
       } catch {
         return false;
@@ -210,7 +210,7 @@ async function evaluateCandidate(store: Store, task: Row, workspace: Workspace, 
   if (!candidate) throw new Error('acceptance_candidate_required');
   const related = relatedDeliveries(store, task), relatedIndex = relatedDeliveryIndex(related);
   const parentContext = related.find(r => r.description.relationship === 'parent');
-  const contextFiles = storedContextFileNames(store, JSON.parse(task.input || '{}'), parentContext ? JSON.parse(parentContext.row.input || '{}') : null);
+  const contextFiles = storedContextFileNames(store, taskInput(store, task.input), parentContext ? taskInput(store, parentContext.row.input) : null);
   if (parentContext) contextFiles.push('../context/parent-delivery.json', '../context/related-deliveries.json');
   const tools = [
     tool('read_evidence', 'Read a paginated original observation by offered source or task_history:<id> belonging to this task', { source: { type: 'string' }, offset: { type: 'integer' }, length: { type: 'integer' } }, ['source']),
@@ -256,7 +256,7 @@ async function evaluateCandidate(store: Store, task: Row, workspace: Workspace, 
   let verificationOutcome: string | undefined, verificationFault: string | undefined;
   const verification = workspace;
   try {
-    const sourceInput = JSON.parse(task.input || '{}');
+    const sourceInput = taskInput(store, task.input);
     if (!snapshot?.local_sha && task.workspace_id && sourceInput.snapshot_tree) {
       const source = await workspace.call(`accept:${evaluationId}:source`, { type: 'workspace_source', tree_sha: sourceInput.snapshot_tree });
       if (source.error) return stop('acceptance_snapshot_unavailable', 'waiting_environment', '无法确认检视报告所依据的原始源码快照。');

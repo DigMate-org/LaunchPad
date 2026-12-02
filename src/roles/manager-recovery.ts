@@ -2,6 +2,7 @@ import type {GitHub} from '../github/client.js';
 import {publicationContext,publicationDecision} from '../tasks/publication.js';
 import {versionTools} from '../tasks/versions.js';
 import type {Store,Row} from '../storage/database.js';
+import {storedInput,taskInput} from '../storage/payloads.js';
 import {Redactor,stop} from '../agent/common.js';
 import {TaskRecords} from '../tasks/service.js';
 import {traceEvent,traceSource} from '../tasks/trace.js';
@@ -10,7 +11,7 @@ import {runRole,roleConfig,roleExecutionModel,type RoleRunOptions} from './run.j
 
 /** A saved interruption returns to the existing controller, without requiring a working project computer. */
 export async function recoverWithManager(s:Store,task:Row,guard:()=>Promise<void>,redactor:Redactor,source?:()=>Promise<any>,prepare?:RoleRunOptions['prepare'],remote?:()=>Promise<GitHub>){
- const input=JSON.parse(s.get('SELECT input FROM tasks WHERE id=?',task.id)?.input||'{}');if(!input.manager_feedback)return;
+ const input=taskInput(s,s.get('SELECT input FROM tasks WHERE id=?',task.id)?.input);if(!input.manager_feedback)return;
  const controller=roleConfig(s,task).controller.role,records=new TaskRecords(s);
  const tool=(name:string,description:string,properties:any,required:string[]=[])=>({type:'function',function:{name,description,parameters:{type:'object',properties,required,additionalProperties:false}}});
  const tools=[...versionTools.filter(t=>t.function.name==='read_publication_context'),tool('read_task_record','Read this task durable evidence by ref.',{ref:{type:'string'}},['ref']),tool('read_task_history','Page retained history.',{offset:{type:'integer'},limit:{type:'integer'}}),tool('read_recovery_source','Read the current Issue/PR; this does not authorize any write.',{}),tool('finish_coordination','Choose resume, continue, wait, or needs_help. Resume may update the task goal/criteria after reading changed requirements. No publication or acceptance.',{action:{type:'string',enum:['resume','continue','wait','needs_help']},reason:{type:'string',description:'Why recovery takes this action. When action is needs_help, always explain the background and blocker; when more than one viable option exists, present concrete candidate options with one recommended option and each option\'s pros and cons, and for a single-path blocker state the required action directly without inventing alternatives.'},help_from:{type:'string',description:'For needs_help: who needs to decide or act (for example repository maintainer or project administrator).'},resume_condition:{type:'string',description:'For wait or needs_help: the concrete decision, change, or external condition needed to resume.'},delay_seconds:{type:'integer'},goal:{type:'string'},criteria:{type:'array',items:{type:'string'}}},['action','reason'])];
@@ -23,8 +24,8 @@ export async function recoverWithManager(s:Store,task:Row,guard:()=>Promise<void
  if(decision.action==='needs_help')return stop('manager_needs_help','needs_help',JSON.stringify(decision));
  if(decision.action!=='resume')return stop('manager_deferred','retry_wait',JSON.stringify(decision),Math.max(5,Math.min(86400,Number(decision.delay_seconds)||30))*1000);
  if(decision.goal){const old=records.get(task.id).contract;records.contract(task.id,{...old,goal:decision.goal,criteria:decision.criteria??old.criteria});}
- const latest=JSON.parse(s.get('SELECT input FROM tasks WHERE id=?',task.id)!.input);delete latest.manager_feedback;
+ const latest=taskInput(s,s.get('SELECT input FROM tasks WHERE id=?',task.id)!.input);delete latest.manager_feedback;
  if(input.manager_feedback.code==='issue_needs_replan'){delete latest.object_hash;delete latest.review;}
  const phase=['validate','acceptance'].includes(task.phase)?'prepare':task.phase;
- s.run('UPDATE tasks SET input=?,phase=? WHERE id=?',JSON.stringify(latest),phase,task.id);task.input=JSON.stringify(latest);task.phase=phase;
+ s.run('UPDATE tasks SET input=?,phase=? WHERE id=?',task.input=storedInput(s,latest,String(task.repository_id)),phase,task.id);task.phase=phase;
 }

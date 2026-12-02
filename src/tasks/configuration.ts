@@ -1,4 +1,5 @@
 import type { Store, Row } from '../storage/database.js';
+import { taskInput } from '../storage/payloads.js';
 import { selectedModel } from '../agent/model.js';
 import { stop, TaskError } from '../agent/common.js';
 import { covers, projectCeiling, withinCeiling } from '../projects/ceiling.js';
@@ -49,7 +50,7 @@ export function executionModel(store: Store, task: Row, _kind?: string) {
     store.run(
       'INSERT OR IGNORE INTO task_execution_configs VALUES(?,?,?,?)',
       task.id,
-      JSON.parse(task.input || '{}').configuration_revision ?? 1,
+      taskInput(store, task.input).configuration_revision ?? 1,
       JSON.stringify(config),
       new Date().toISOString(),
     );
@@ -135,7 +136,7 @@ function legacyKindWrites(kind: string, input: any): string[] {
  */
 export function taskPermissions(store: Store, task: Row): TaskPermissions {
   const ceiling = projectCeiling(store, task.repository_id);
-  const input = (() => { try { return JSON.parse(String(task.input || '{}')); } catch { return {}; } })();
+  const input = (() => { try { return taskInput(store, task.input); } catch { return {}; } })();
   const kind = String(task.kind ?? 'task.request');
   const adapter = typeof input?.event_adapter === 'string' ? String(input.event_adapter) : kind;
   const isEventAdapter = ['actions.failures', 'release.notes', 'release.observe'].includes(adapter);

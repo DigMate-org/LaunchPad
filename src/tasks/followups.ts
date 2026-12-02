@@ -1,4 +1,5 @@
 import type {Store,Row} from '../storage/database.js';
+import { taskInput } from '../storage/payloads.js';
 import type {Candidate,Verdict,Residual} from './service.js';
 import {runRole,roleConfig} from '../roles/run.js';
 import {roleBackendWorkspace} from '../roles/workspace.js';
@@ -40,6 +41,7 @@ export function changedObject(parent:Row,decision:Pick<FollowupDecision,'target'
  if(kind&&Number.isSafeInteger(parent.object_number)&&parent.object_number>0)return {type:kind[2]==='pr'?'pull_request':'issue',number:Number(parent.object_number)};
  if(parent.kind==='task.request'){
   try{
+   // Only the target and delivery are read: they stay readable in the row (#1403).
    const saved=JSON.parse(String(parent.input||'{}'));
    const target=saved.target;
    if(target&&(target.type==='pr'||target.type==='issue')&&Number.isSafeInteger(target.number)&&target.number>0&&saved.delivery==='review'){
@@ -65,7 +67,8 @@ export function objectFacts(s:Store,repo:string,target:ObjectRef){
  const parse=(value:unknown)=>{try{return typeof value==='string'?JSON.parse(value):null;}catch{return null;}};
  let latest:any=null;const authored:string[]=[];
  for(const row of rows){
-  const input={object:parse(row.object),pull_request:parse(row.pull_request),issue:parse(row.issue),comment:parse(row.comment),review:parse(row.review)};
+  // A value over 2 KiB is a blob reference in the row (#1403): read back like the task's own readers do.
+  const input=taskInput(s,{object:parse(row.object),pull_request:parse(row.pull_request),issue:parse(row.issue),comment:parse(row.comment),review:parse(row.review)});
   // The engine stores the object it read when preparing (object); webhook inputs carry the event's own copy (a comment
   // on a pull request names it as an issue).
   const object=input.object??(pr?input.pull_request??(input.issue?.pull_request?input.issue:null):input.issue);

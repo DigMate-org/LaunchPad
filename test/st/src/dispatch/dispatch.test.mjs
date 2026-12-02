@@ -1,4 +1,5 @@
 import {TaskError} from '../../../../dist/agent/common.js';
+import { taskInput } from '../../../../dist/storage/payloads.js';
 import {registerDispatchHook} from '../../../../dist/dispatch/store.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -85,7 +86,8 @@ test('dispatch preserves a long goal and all twelve long criteria in the task co
   assert.equal(created.length, 1);
   const task = tasks(f.h)[0], contract = new TaskRecords(f.h.store).get(task.id).contract;
   assert.equal(contract.goal, brief.goal); assert.deepEqual(contract.criteria, brief.criteria);
-  assert.deepEqual(JSON.parse(task.input).manager.brief, brief);
+  // A brief over 2 KiB is a blob in the row (#1403): the task reads it back through taskInput().
+  assert.deepEqual(taskInput(f.h.store, task.input).manager.brief, brief);
   assert.deepEqual(JSON.parse(events(f.h)[0].brief), brief);
 });
 

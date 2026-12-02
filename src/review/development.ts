@@ -1,4 +1,5 @@
 import type { Store, Row } from '../storage/database.js';
+import { taskInput } from '../storage/payloads.js';
 import type { GitHub } from '../github/client.js';
 import { randomId } from '../core/security.js';
 import { assertOwnedPR } from '../github/publisher.js';
@@ -71,10 +72,10 @@ export function queueDevelopment(context:DevelopmentContext,github:GitHub,task:R
     if(!filters['review.published.pr'])return;
     let owned:Row;try{owned=context.owned(github,task,input.object);}catch{return;}
     const source=context.store.get('SELECT * FROM tasks WHERE id=?',owned.source_task_id);
-    if(source&&(source.kind==='development.issue'||(source.kind==='task.request'&&JSON.parse(source.input||'{}')?.target?.type==='issue'))&&!actionsDevelopmentAllowed(context.store,task.repository_id,source.object_number))return;
+    if(source&&(source.kind==='development.issue'||(source.kind==='task.request'&&taskInput(context.store, source.input)?.target?.type==='issue'))&&!actionsDevelopmentAllowed(context.store,task.repository_id,source.object_number))return;
     const findings=(result.findings||[]).filter(actionableFinding);
     if(!findings.length)return;
-    const goal=source?developmentGoal(JSON.parse(source.input)):'';
+    const goal=source?developmentGoal(taskInput(context.store, source.input)):'';
     // The comments that started this review (or joined it) asked for what it found: a revision of them is counted for their
     // authors like a direct one, and the Manager sees how often the pull request was already revised (#1104).
     const asked=[input.trigger,...(input.merged_updates||[])].filter((t:any)=>t?.source&&t.reason!=='pushed'&&/^[1-9]\d*$/.test(String(t.source.id)))
@@ -115,7 +116,7 @@ export type DevelopmentOffer = (GoAhead | { label:null; labeled_by:null; assigne
  */
 export function developmentStopped(store:Store,task:Row,detail:string){
   const policy=store.get('SELECT enabled FROM policies WHERE repository_id=?',task.repository_id);if(!policy?.enabled)return;
-  const input=JSON.parse(task.input||'{}'),number=Number(task.object_number??input.target?.number),stopped=randomId().slice(0,16);
+  const input=taskInput(store, task.input),number=Number(task.object_number??input.target?.number),stopped=randomId().slice(0,16);
   const trigger={reason:'development_stopped',task_id:String(task.id),code:'development_not_approved',detail:detail.slice(0,600)};
   recordEvent(store,{repositoryId:task.repository_id,key:`${task.repository_id}:development.stopped:${task.id}:${stopped}`,type:'development.stopped',source:'control_plane',
     summary:`开发停下：Issue #${number} 不再满足开发条件`,object:{type:'issue',number},delivery:task.source_delivery_id??null,
@@ -132,7 +133,7 @@ export function developmentStopped(store:Store,task:Row,detail:string){
 export function carryRevisionRequests(store:Store,task:Row,covered:any[],head:string|null){
   if((task.kind!=='development.pr'&&task.kind!=='task.request')||!/^[a-f0-9]{40}$/.test(String(head||'')))return;
   const key=(r:any)=>`${r.type}:${r.id}`,done=new Set(covered.map(key));
-  const stored=JSON.parse(store.get('SELECT input FROM tasks WHERE id=?',task.id)?.input||'{}');
+  const stored=taskInput(store, store.get('SELECT input FROM tasks WHERE id=?',task.id)?.input);
   const open=((stored.revision?.requests||[]) as any[]).filter(r=>!done.has(key(r)));
   if(!open.length)return;
   const owned=store.hasTable('bot_pull_requests')

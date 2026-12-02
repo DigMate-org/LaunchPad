@@ -1,4 +1,5 @@
 import { captureTaskConfiguration } from '../tasks/configuration.js';
+import { storedInput } from '../storage/payloads.js';
 import { type Store } from '../storage/database.js';
 import { randomId, type Json } from '../core/security.js';
 import { sha as digest } from '../agent/common.js';
@@ -281,7 +282,7 @@ export function enqueue(store: Store, repositoryId: string, kind: string, number
   const key = enqueueKey(repositoryId, kind, number, head, input, commentId, updateId);
   const id = randomId(), now = new Date().toISOString();
   store.run(`INSERT INTO tasks(id,repository_id,kind,status,summary,unique_key,input,object_number,head_sha,source_task_id,source_delivery_id,created_at,updated_at)
-    VALUES(?,?,?,'queued',?,?,?,?,?,?,?,?,?)`, id, repositoryId, kind, `${kind} #${number}`, key, JSON.stringify(input), number, head, sourceTask, delivery, now, now);
+    VALUES(?,?,?,'queued',?,?,?,?,?,?,?,?,?)`, id, repositoryId, kind, `${kind} #${number}`, key, storedInput(store,input,repositoryId), number, head, sourceTask, delivery, now, now);
   captureTaskConfiguration(store,id);
   store.run('INSERT INTO task_logs(id,task_id,content,created_at) VALUES(?,?,?,?)',randomId(),id,
     JSON.stringify({type:'queued',repository_id:repositoryId,detail:`排队中，等待仓库 ${repositoryId} 的虚拟电脑空闲…`}),now);

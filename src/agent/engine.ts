@@ -23,7 +23,7 @@ import { assertManagedExecution } from '../tasks/management.js';
 import { TaskRecords } from '../tasks/service.js';
 import { evaluateDelivery, shouldRunQa, skipQa } from '../tasks/acceptance.js';
 import { type Store, type Row } from '../storage/database.js';
-import { insertTaskLog, logContent, storedInput } from '../storage/payloads.js';
+import { insertTaskLog, logContent, storedInput, taskInput } from '../storage/payloads.js';
 import { diskFull, floorBytes, taskUsageBytes } from '../storage/disk.js';
 import { type Manager } from '../projects/service.js';
 import { randomId, fail, HttpError, type Json } from '../core/security.js';
@@ -173,8 +173,8 @@ export class TaskEngine {
     // Recoverable parked tasks return facts to the Manager for replanning.
     for (const parked of this.store.all(`SELECT * FROM tasks WHERE ${engineKinds} AND status='needs_replan' AND error_code NOT IN ('development_not_approved','actions_development_not_approved')`)) {
       if (this.active.has(parked.id)) continue;
-      const input = JSON.parse(parked.input || '{}');
-      this.store.run("UPDATE tasks SET status='queued',phase='prepare',input=?,next_run_at=0 WHERE id=? AND status='needs_replan'", JSON.stringify({ ...input, manager_feedback: { code: parked.error_code, detail: 'Legacy parked task: review original records before deciding how to continue. Existing candidates and effects are retained.' } }), parked.id);
+      const input = taskInput(this.store, parked.input);
+      this.store.run("UPDATE tasks SET status='queued',phase='prepare',input=?,next_run_at=0 WHERE id=? AND status='needs_replan'", storedInput(this.store, { ...input, manager_feedback: { code: parked.error_code, detail: 'Legacy parked task: review original records before deciding how to continue. Existing candidates and effects are retained.' } }, parked.repository_id), parked.id);
       traceEvent(this.store, parked.id, 'manager_recovery_queued', { previous_status: 'needs_replan', code: parked.error_code }, null, 'framework');
     }
     this.sweepProgress();
@@ -380,11 +380,11 @@ export class TaskEngine {
         stop(installationWait, 'waiting_permission', '安装已失效或正在核实范围，任务等待安装同步。');
       }
       const actionsIssue = actionsSourceIssue(this.store, task as { repository_id: string; kind: string; object_number: number; input?: string });
-      const isDevTask = task.kind === 'task.development' || (task.kind === 'task.request' && (() => { try { return JSON.parse(task.input || '{}')?.intent === 'development'; } catch { return false; } })());
+      const isDevTask = task.kind === 'task.development' || (task.kind === 'task.request' && (() => { try { return taskInput(this.store, task.input)?.intent === 'development'; } catch { return false; } })());
       if (actionsIssue !== null && (!policy?.actions_failures_enabled || (isDevTask && !actionsDevelopmentAllowed(this.store, task.repository_id, actionsIssue)))) {
         stop('actions_development_disabled', 'cancelled');
       }
-      if (!policy?.actions_failures_enabled && requestMode && JSON.parse(current!.input || '{}').actions_failure) {
+      if (!policy?.actions_failures_enabled && requestMode && taskInput(this.store, current!.input).actions_failure) {
         stop('actions_failures_disabled', 'cancelled');
       }
       if (!policy?.enabled) stop('repository_policy_disabled', 'cancelled', `仓库 ${task.repository_id} 已停用。`);
@@ -393,10 +393,10 @@ export class TaskEngine {
       stopAboveCeiling(this.store, task.repository_id, taskRequiredCeiling(task), 'capability_ceiling_lowered', policy);
       if (task.kind === 'task.development') assertRequestPullRequest(this.store, task);
       // An event that moved on (a release no longer waiting) ends its task at once.
-      if (event) event.validate(this.store, current!, JSON.parse(current!.input || '{}'));
+      if (event) event.validate(this.store, current!, taskInput(this.store, current!.input));
       if (task.generation) {
         const environment = await this.manager.call('GET', '/v1/projects/' + task.repository_id);
-        const preparingContinuousRound = task.kind === 'task.request' && task.phase === 'prepare' && Number((() => { try { return JSON.parse(String(task.input || '{}')).round || 1; } catch { return 1; } })()) > 1;
+        const preparingContinuousRound = task.kind === 'task.request' && task.phase === 'prepare' && Number((() => { try { return taskInput(this.store, task.input).round || 1; } catch { return 1; } })()) > 1;
         if (!environment || (!preparingContinuousRound && environment.generation !== task.generation)) {
           stop('environment_generation_changed', 'waiting_environment', `项目电脑 generation 已变化：任务为 ${task.generation}，当前为 ${environment?.generation ?? '不存在'}。`);
         }
@@ -450,7 +450,7 @@ export class TaskEngine {
         guard,
         redactor,
         async () => (requestMode
-          ? { request: JSON.parse(task.input || '{}').request, contract: records.get(id).contract }
+          ? { request: taskInput(this.store, task.input).request, contract: records.get(id).contract }
           : { event_adapter: adapterId, contract: records.get(id).contract }),
         async (instance, resolved) => {
           if (!['pi', 'codex', 'claude_code'].includes(resolved.snapshot.harness.id)) return;
@@ -516,7 +516,7 @@ export class TaskEngine {
       const github = new GitHub(this.store, repo, redactor, guard, this.githubUrl);
       github.purpose = 'task';
       await github.connect(false, undefined, { contents: 'read', actions: 'read', checks: 'read', statuses: 'read', issues: 'write', pull_requests: 'read' });
-      let input = JSON.parse(task.input), result = task.result ? JSON.parse(task.result) : null;
+      let input = taskInput(this.store, task.input), result = task.result ? JSON.parse(task.result) : null;
       const validate = async () => {
         await guard();
         event!.validate(this.store, task, input);
@@ -533,7 +533,7 @@ export class TaskEngine {
           ...this.store.all("SELECT id,data FROM task_history WHERE task_id=? AND type IN ('memory_read','memory_search') AND run_id IN(SELECT id FROM task_runs WHERE task_id=? AND kind='execution' AND attempt=?) ORDER BY id", id, id, task.attempt).map(row => observation('task_history:' + row.id, sha(row.data), row.data)),
           ...this.store.all("SELECT id,data FROM task_history WHERE task_id=? AND type='role_result' AND json_extract(data,'$.role') NOT IN ('manager','qa') ORDER BY id", id).map(row => observation('task_history:' + row.id, sha(row.data), row.data)),
         ];
-        const inputNow = JSON.parse(task.input || '{}');
+        const inputNow = taskInput(this.store, task.input);
         const before = records.get(id);
         const contract = inputNow.contract || {
           goal: `${task.kind}: ${task.summary}`,
@@ -715,8 +715,8 @@ export class TaskEngine {
       }
       const limited = failure.code === 'github_rate_limited';
       if ((failure.state === 'needs_replan' || failure.code === 'manager_execution_stopped' || ['stage_budget_exhausted', 'role_budget_exhausted'].includes(failure.code)) && !['development_not_approved', 'actions_development_not_approved'].includes(failure.code)) {
-        const saved = JSON.parse(current?.input || '{}');
-        update({ input: JSON.stringify({ ...saved, manager_feedback: { code: failure.code, detail: redactor.text(String(failure.detail || '')), at: new Date().toISOString() } }) });
+        const saved = taskInput(this.store, current?.input);
+        update({ input: storedInput(this.store, { ...saved, manager_feedback: { code: failure.code, detail: redactor.text(String(failure.detail || '')), at: new Date().toISOString() } }, task.repository_id) });
       }
       const headMoved = failure.code === 'pull_request_head_changed' && failure.state === 'needs_replan' && current?.claim_token === token;
       if (headMoved && workspace && task.phase === 'model' && task.workspace_id) {
@@ -725,13 +725,13 @@ export class TaskEngine {
       if (current?.claim_token === token && (headMoved || (['branch_head_changed', 'branch_disappeared', 'publication_receipt_mismatch'].includes(failure.code) && failure.state === 'needs_replan'))) {
         const row = this.store.get('SELECT data FROM development_candidates WHERE task_id=?', id);
         const candidate = row ? JSON.parse(row.data) : null;
-        const saved = JSON.parse(this.store.get('SELECT input FROM tasks WHERE id=?', id)?.input || '{}');
+        const saved = taskInput(this.store, this.store.get('SELECT input FROM tasks WHERE id=?', id)?.input);
         const recovery = candidate?.local_sha
           ? { source_workspace_id: candidate.source_workspace_id ?? task.workspace_id, base_sha: candidate.base_sha, revision: records.get(id).revision, sha: candidate.local_sha, tree_sha: candidate.tree_sha, created_at: new Date().toISOString() }
           : saved.recovery;
         const discovery = { discovery: { tool: 'read_publication_context', arguments: {} } };
         update({
-          input: JSON.stringify({ ...saved, recovery, manager_feedback: { code: failure.code, detail: redactor.text(String(failure.detail || '')), ...discovery } }),
+          input: storedInput(this.store, { ...saved, recovery, manager_feedback: { code: failure.code, detail: redactor.text(String(failure.detail || '')), ...discovery } }, task.repository_id),
           phase: 'prepare',
           workspace_id: null,
           generation: null,

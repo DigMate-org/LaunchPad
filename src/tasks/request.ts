@@ -1,7 +1,7 @@
 import { RUNNER_TRANSFER_CHUNK_BYTES, commandTool, resolveCommandTimeout, runCommand } from '../agent/command.js';
 import { versionTools, versionTool } from './versions.js';
 import { applyIntegration, integratedPublication } from './integration.js';
-import { blobValue, loadDevelopmentCandidateMeta, resolvedTaskCandidate, saveDevelopmentCandidate, storedInput } from '../storage/payloads.js';
+import { blobValue, loadDevelopmentCandidateMeta, resolvedTaskCandidate, saveDevelopmentCandidate, storedInput, taskInput } from '../storage/payloads.js';
 import { sourceRef } from '../roles/role-run.js';
 import { assessRetryReport } from '../roles/retries.js';
 import { taskTraceAccess } from '../memory/access.js';
@@ -338,7 +338,7 @@ export async function runRequest(
   const ruleService = hooks?.rules ?? new RuleService(store, manager, githubUrl);
   const evaluate = hooks?.evaluate ?? evaluateDelivery;
   const records = new TaskRecords(store);
-  const input = JSON.parse(task.input);
+  const input = taskInput(store, task.input);
   const initialRevisionRequests = Array.isArray(input.revision?.requests) ? [...input.revision.requests] : [];
   const repo = store.get('SELECT * FROM repositories WHERE id=?', task.repository_id)!;
   const workspace = new Workspace(store, manager, task, redactor, guard, log);
@@ -495,7 +495,7 @@ export async function runRequest(
     const liveRow = store.get('SELECT input FROM tasks WHERE id=?', task.id);
     if (!liveRow?.input) return;
     try {
-      const live = JSON.parse(String(liveRow.input));
+      const live = taskInput(store, liveRow.input);
       for (const key of ['revision', 'revision_requests', 'merged_updates', 'wake_events', 'conflict_base_sha', 'conflict_base_ref', 'move_to_sha'] as const) {
         if (key === 'move_to_sha' && consumedMoveToSha !== null && live[key] === consumedMoveToSha) continue;
         if (live[key] !== undefined) input[key] = live[key];
@@ -616,7 +616,7 @@ export async function runRequest(
       prDiffFiles = files;
       await workspace.context({ 'files.json': JSON.stringify(files, null, 2) });
       if (held) worktreeMoved(store, String(task.repository_id), String(held.worktree_id), next, moved.tree_sha);
-      const latest = JSON.parse(store.get('SELECT input FROM tasks WHERE id=?', task.id)!.input || '{}');
+      const latest = taskInput(store, store.get('SELECT input FROM tasks WHERE id=?', task.id)!.input);
       Object.assign(input, latest, {
         snapshot_sha: next,
         workspace_base_head_sha: (moved as any).local_sha || next,
@@ -742,7 +742,7 @@ export async function runRequest(
             'comments.json': JSON.stringify(comments, null, 2),
             ...(isPr ? { 'reviews.json': JSON.stringify(reviews, null, 2), 'review_comments.json': JSON.stringify(reviewComments, null, 2) } : {}),
           });
-          const latest = JSON.parse(store.get('SELECT input FROM tasks WHERE id=?', task.id)!.input || '{}');
+          const latest = taskInput(store, store.get('SELECT input FROM tasks WHERE id=?', task.id)!.input);
           Object.assign(input, latest, { object, object_hash: sha(JSON.stringify([object.title, object.body])) });
           update({ input: storedInput(store, redactor.clean(input), task.repository_id) });
           if (updates.length) {
@@ -883,7 +883,7 @@ export async function runRequest(
           }
           if (!input.implementation_goal && !input.review?.implementation_goal && owned.source_task_id) {
             const sourceRow = store.get('SELECT input FROM tasks WHERE id=?', owned.source_task_id);
-            const sourceGoal = sourceRow ? developmentGoal(JSON.parse(sourceRow.input || '{}')) : '';
+            const sourceGoal = sourceRow ? developmentGoal(taskInput(store, sourceRow.input)) : '';
             if (sourceGoal) input.implementation_goal = sourceGoal;
           }
         }
@@ -1337,7 +1337,7 @@ export async function runRequest(
     const rulePolicy = taskConfiguration(store, task)?.policy ?? store.get('SELECT * FROM policies WHERE repository_id=?', task.repository_id) ?? {};
     const effectiveRules = resolveRules(rulePolicy, pinnedSkillSource, {}, projectLabels(store, task.repository_id));
     const projectInstructionBlocks = ruleBlocks(effectiveRules, false);
-    const contextFiles = { ...(parent ? blobValue(store, JSON.parse(parent.input || '{}').context_files) : {}), ...blobValue(store, input.context_files), ...targetContextFiles, ...inheritedContext, ...wakeupContextFile };
+    const contextFiles = { ...(parent ? blobValue(store, taskInput(store, parent.input).context_files) : {}), ...blobValue(store, input.context_files), ...targetContextFiles, ...inheritedContext, ...wakeupContextFile };
     const stagedContextFiles = { ...contextFiles, ...repoSkillContextFiles };
     if (Object.keys(stagedContextFiles).length) await workspace.context(stagedContextFiles);
     if (!validatedPhase) await validateTarget(undefined, task.phase !== 'publish');

@@ -1,4 +1,5 @@
 import { readFileSync } from 'node:fs';
+import { taskInput } from '../storage/payloads.js';
 import { resolve } from 'node:path';
 import type { Store, Row } from '../storage/database.js';
 import { stop } from '../agent/common.js';
@@ -85,7 +86,7 @@ registerEventWork('release.observe', {
     return observation;
   },
   ended(store, task, code, detail) {
-    const input = JSON.parse(task.input), row = store.get('SELECT * FROM project_releases WHERE id=?', input.release_id);
+    const input = taskInput(store, task.input), row = store.get('SELECT * FROM project_releases WHERE id=?', input.release_id);
     if (!row || JSON.parse(row.data).observation_task !== task.id) return;
     patch(store, row.id, { observation_task: null, observation_error: `${detail || '本次分析没有完成'}（${code}），Actions 状态不受影响。` });
   }

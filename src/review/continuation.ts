@@ -1,4 +1,5 @@
 import { type Store, type Row } from '../storage/database.js';
+import { storedInput, taskInput } from '../storage/payloads.js';
 import { randomId } from '../core/security.js';
 import { captureTaskConfiguration } from '../tasks/configuration.js';
 import { traceEvent } from '../tasks/trace.js';
@@ -123,7 +124,7 @@ export function continueDevelopmentTask(
     );
     if (!task) return false;
 
-    const input = (() => { try { return JSON.parse(String(task.input || '{}')); } catch { return {}; } })();
+    const input = (() => { try { return taskInput(store, task.input); } catch { return {}; } })();
     const done = Number(input.round || 1);
     const round = done + 1;
     const now = new Date().toISOString();
@@ -265,7 +266,7 @@ export function continueDevelopmentTask(
            error_code=NULL, retry_count=0, wait_count=0, retry_error_code=NULL, retry_cycle_started_at=NULL,
            claim_token=NULL, next_run_at=0, attempt=attempt+1, updated_at=?
        WHERE id=? AND status IN ('pr_opened','completed')`,
-      JSON.stringify(next),
+      storedInput(store, next, String(task.repository_id)),
       latestHead,
       maxCursor,
       now,
@@ -359,7 +360,7 @@ export function continueFinishedReview(store: Store, taskId: string): boolean {
     const task = store.get('SELECT * FROM tasks WHERE id=?', taskId)!, updates = continuationUpdates(store, task);
     // Only pushes of heads the review already read: they are answered, and need no round.
     if (!updates.length) { store.run('UPDATE tasks SET review_update_cursor=(SELECT max(id) FROM review_updates WHERE task_id=?) WHERE id=?', taskId, taskId); return false; }
-    const input = JSON.parse(task.input || '{}'), done = Number(input.round || 1), round = done + 1, now = new Date().toISOString();
+    const input = taskInput(store, task.input), done = Number(input.round || 1), round = done + 1, now = new Date().toISOString();
     const configuration = store.get('SELECT revision FROM task_execution_configs WHERE task_id=?', taskId)?.revision ?? input.configuration_revision ?? 1;
     const roundStartedHistoryId = Number(store.get('SELECT coalesce(max(id),0) AS m FROM task_history WHERE task_id=?', taskId)?.m ?? 0);
     // The round is shaped like a review the updates would have created: the latest update a person made is its trigger (the
@@ -375,7 +376,7 @@ export function continueFinishedReview(store: Store, taskId: string): boolean {
     // and a result of this round covers at least these (src/review/sessions.ts).
     store.run(`UPDATE tasks SET status='queued',phase='prepare',input=?,head_sha=coalesce(?,head_sha),workspace_id=NULL,generation=NULL,messages=NULL,result=NULL,model_started=0,publication_started=0,
       review_update_cursor=?,error_code=NULL,retry_count=0,wait_count=0,retry_error_code=NULL,retry_cycle_started_at=NULL,claim_token=NULL,next_run_at=0,attempt=attempt+1,updated_at=?
-      WHERE id=? AND status='succeeded'`, JSON.stringify(next), latestPushSha, next.round_update_cursor, now, taskId);
+      WHERE id=? AND status='succeeded'`, storedInput(store, next, String(task.repository_id)), latestPushSha, next.round_update_cursor, now, taskId);
     // As when a person adopts the current configuration: the previous round's delivery stays in the task history, the new
     // round submits and is accepted on its own under the configuration captured now. A role instance's Pi session is kept
     // (#1040): its next run reopens it with this round's update, under the current rules and in the current checkout. Other

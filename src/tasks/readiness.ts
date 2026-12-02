@@ -1,10 +1,11 @@
 import type { Row, Store } from '../storage/database.js';
+import { taskInput } from '../storage/payloads.js';
 
 const reviewDependencyFinished = new Set(['succeeded', 'pr_opened', 'completed', 'cancelled', 'superseded', 'failed', 'needs_replan','needs_help']);
 
 export function waitForReviewSatisfied(store: Store, task: Row): boolean {
   let dependency: unknown;
-  try { dependency = JSON.parse(task.input || '{}')?.wait_for_review; } catch { return true; }
+  try { dependency = taskInput(store, task.input)?.wait_for_review; } catch { return true; }
   return !dependency || reviewDependencyFinished.has(store.get('SELECT status FROM tasks WHERE id=?', dependency as string)?.status);
 }
 

@@ -1,4 +1,5 @@
 import { ResultSession, projectResultOwner, readToolResult } from '../agent/tool-results.js';
+import { taskInput } from '../storage/payloads.js';
 import { runDispatchHarness } from './harness.js';
 import type { Manager } from '../projects/service.js';
 import { resolveRoleBoundBundles, roleConfiguration, rolePrompt } from '../roles/definition.js';
@@ -377,7 +378,7 @@ export async function managerDecision(store: Store, context: DispatchContext, gi
     const hasBotPrTable = store.hasTable('bot_pull_requests');
     const page = rows.slice(0, limit).map(row => {
       let parsed: any = {};
-      try { parsed = JSON.parse(String(row.input || '{}')); } catch { parsed = {}; }
+      try { parsed = taskInput(store, row.input); } catch { parsed = {}; }
       const ownedPr = hasBotPrTable
         ? store.get('SELECT number FROM bot_pull_requests WHERE repository_id=? AND source_task_id=? ORDER BY number DESC LIMIT 1', repositoryId, row.id)
         : undefined;
@@ -407,7 +408,7 @@ export async function managerDecision(store: Store, context: DispatchContext, gi
     const taskRow = store.get('SELECT id,kind,object_number,input FROM tasks WHERE id=? AND repository_id=?', args.task_id, repositoryId);
     if (!taskRow) return base;
     let parsed: any = {};
-    try { parsed = JSON.parse(String(taskRow.input || '{}')); } catch { parsed = {}; }
+    try { parsed = taskInput(store, taskRow.input); } catch { parsed = {}; }
     const ownedPr = store.hasTable('bot_pull_requests')
       ? store.get('SELECT number FROM bot_pull_requests WHERE repository_id=? AND source_task_id=? ORDER BY number DESC LIMIT 1', repositoryId, taskRow.id)
       : undefined;

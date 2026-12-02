@@ -241,7 +241,7 @@ node scripts/install-acp-product.mjs select --product workswarm --version 0.2.9
   - 升级启动后控制面自动补齐 `task_runs` 的 `operation_id`、`(lease_scope, status)` 与 `role_instance_id` 索引，避免任务量增长后出现高频 `[slow-sql]` 全表扫描；
   - `development_candidates` 中超过 2 KiB 的文件列表（`files`、`snapshot_files`、`skipped_files`）自动去重外置到 `bot-data` 的共享 `blobs/` 目录，后台迁移会自动瘦身存量旧行，且 PR 发布确认后自动剥离内联 base64 正文（不影响其他任务共享的内容寻址 blob）；
   - 每次运行的上下文与配置快照超过 2 KiB 时写入运行轨迹文件，数据库只留表头和定位串；升级后后台迁移分批搬出存量旧行（存储页「历史数据迁移」中的 `task_runs` 行显示进度）。搬出的空间要等数据库压缩后才还给磁盘；
-  - 任务候选里超过 2 KiB 的值（代码/文件产物的文件清单、报告文本、证据结果、`claims`）和任务输入的 `context_files` 存为共享 `blobs/` 下的内容寻址文件，数据库只留引用和小字段；升级后后台迁移的 `task_records_files`、`tasks_context_files`、`task_history_candidates`、`task_records_bodies`、`task_history_candidate_bodies` 阶段分批搬出存量；
+  - 任务候选里超过 2 KiB 的值（代码/文件产物的文件清单、报告文本、证据结果、`claims`）和任务输入里超过 2 KiB 的值（`context_files`、需求原文、Webhook 正文里的 Issue/PR/评论副本、上一轮结果等）存为共享 `blobs/` 下的内容寻址文件，数据库只留引用和查询要读的小字段；升级后后台迁移的 `task_records_files`、`tasks_context_files`、`task_history_candidates`、`task_records_bodies`、`task_history_candidate_bodies`、`tasks_input_values` 阶段分批搬出存量；
   - 任务时间线里每次工具调用状态变化的 `operation` 记录只保存调用 id、当时的状态和是否已有结果，请求与结果从 `task_tools` 读取，不再在 `task_history` 里再存一份；#1266 之前复制进 `task_history` 的日志副本（`runtime_log` 行）在 `task_logs` 原日志行还在时删除，按日志 id 查看照常。升级后后台迁移的 `task_history_copies` 阶段分批瘦身存量，读到的内容与迁移前相同；
   - 被接受的 Webhook 正文超过 2 KiB 时每条存为 `bot-data` 下 `webhook-bodies/<项目>/` 中的一个文件，数据库只留哈希、大小、文件位置和事件列表要显示的几个字段；控制台事件详情、外部执行端拉取与转发读到的仍是收到的原文。存量旧行由后台迁移的 `deliveries` 阶段搬出；Webhook 正文保留天数到期时删除对应文件，删除项目时一并删除该项目的正文目录；
   - 验收预检自动按真实字节数跳过 >256 KiB 文件与二进制文件，`workspace_read` 对 >1 MiB 文件返回首尾预览与容器内可读路径（同时保留 manager 对 Docker API 的默认 4 MiB 响应上限保护）。

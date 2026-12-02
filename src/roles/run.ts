@@ -1,4 +1,5 @@
 import {harnessAccess} from '../harness/access.js';
+import { taskInput } from '../storage/payloads.js';
 import { configuredCommandTimeout, resolveCommandTimeout, retimeCommandTool } from '../agent/command.js';
 import { resultSpec, taskResultOwner } from '../agent/tool-results.js';
 import {TaskRecords} from '../tasks/service.js';
@@ -43,7 +44,7 @@ export const controlled=(store:Store,task:Row,entry:Entry)=>entryEnabled(roleCon
 type Resolved=ReturnType<typeof resolveRole>;
 function taskRepositorySkills(s:Store,task:Row):{sha:string|null;files:Record<string,string>}|null|undefined{
  try{
-  const input=task.input?JSON.parse(String(task.input)):null;
+  const input=task.input?taskInput(s, task.input):null;
   if(input&&Object.hasOwn(input,'repository_skill_bundle')){
    const ref=input.repository_skill_bundle;
    if(!ref)return null;
@@ -59,7 +60,7 @@ function taskRepositorySkills(s:Store,task:Row):{sha:string|null;files:Record<st
 export function taskCheckoutContext(s:Store,task:Row):{trustedCheckout:boolean;trustedAgentsMd:string|null;trustedClaudeMd:string|null}{
  const kind=String(task.kind??'');
  let input:any=null;
- try{input=task.input?JSON.parse(String(task.input)):null;}catch{}
+ try{input=task.input?taskInput(s, task.input):null;}catch{}
  const fixedRules=trustedTaskRuleFiles(s,task)?.files;
  const fixedAgents=fixedRules?.['AGENTS.md'];
  const fixedClaude=fixedRules?.['CLAUDE.md'];
@@ -594,7 +595,7 @@ export async function collectRoleRun<T>(handle:RoleRunHandle<T>){
   const reference=traceEvent(s,task.id,'role_result',{instance_id:p.instance.id,role:p.role,assignment_id:assignment??null,snapshot_id:p.resolved.id,candidate_version:assignment?s.get('SELECT candidate_version FROM role_assignments WHERE id=?',assignment)?.candidate_version??null:null,contract_revision:s.get('SELECT revision FROM task_records WHERE task_id=?',task.id)?.revision,result:p.spec.redactor.clean(result)},runId,'role:'+p.role,[p.inputRef]);
   let candidate:CandidateRef|null=null;
   if(b){
-   const source=JSON.parse(task.input??'{}'),mode=deliveryType(s,task.id);
+   const source=taskInput(s, task.input),mode=deliveryType(s,task.id);
    candidate=outputCandidate(p.resolved.snapshot.kind,snapshot?{...result as any,...snapshot,...(mode==='code'&&snapshot.tree_sha===source.snapshot_tree?{status:'no_changes'}:{})}:result,reference,b.ctx);
    validateCandidateRef(candidate);
    appendRunEvent(s,{run_id:b.run_id,lease_epoch:b.epoch,type:'ended',category:'completed',operation_id:'collect:'+b.run_id,data:{status:'completed',result_ref:reference,result_hash:contentHash(p.spec.redactor.clean(result)),candidate_ref:candidate,source_snapshot:snapshot?{commit_sha:snapshot.local_sha,tree_hash:snapshot.tree_sha}:null,input_candidate_ref:b.ctx.candidate_ref,usage:instanceUsage(s,String(p.instance.id))}});

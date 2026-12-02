@@ -1,4 +1,5 @@
 import type {Store,Row} from '../storage/database.js';
+import { taskInput } from '../storage/payloads.js';
 import type {GitHub} from '../github/client.js';
 import {traceEvent} from './trace.js';
 import {reviewUpdateFacts} from '../review/sessions.js';
@@ -24,7 +25,7 @@ export function publicationDecision(s:Store,task:Row,decision:'publish'|'defer'|
  const carried=clean(explicitCarried??(decision==='publish'?[]:pending));
  const covered=Number.isSafeInteger(data.covered_through)?data.covered_through:coverage==='available'?Number(facts.covered_through):null;
  let round=data.round===undefined?undefined:Number(data.round);
- if(round===undefined)try{round=Number(JSON.parse(task.input||'{}').round)||1;}catch{round=1;}
+ if(round===undefined)try{round=Number(taskInput(s, task.input).round)||1;}catch{round=1;}
  return traceEvent(s,task.id,'publication_decision',{decision,reason:data.reason??null,coverage,covered_through:covered,
   pending_updates:Number.isSafeInteger(data.pending_updates)?data.pending_updates:pendingKnown?pending.length:null,pending_update_ids:pending.slice(0,100),
   carried_updates:Number.isSafeInteger(data.carried_updates)?data.carried_updates:carriedKnown?carried.length:null,carried:carried.slice(0,100),carried_update_ids:carried.slice(0,100),

@@ -1,4 +1,5 @@
 import type {Store,Row} from '../storage/database.js';
+import { taskInput } from '../storage/payloads.js';
 import {explainFailure,type FailureCause} from '../agent/failures.js';
 import {traceEvent} from './trace.js';
 
@@ -93,7 +94,7 @@ export function childTaskContext(s:Store,parent:string,after?:number){
  const children=s.all(`SELECT t.id,t.summary,t.status,t.phase,t.error_code,t.input,t.result,r.revision,r.candidate,r.acceptance,r.completed,r.next_action
  FROM task_children c JOIN tasks t ON t.id=c.child_id JOIN task_records r ON r.task_id=t.id WHERE c.parent_id=? ORDER BY c.created_at,c.child_id`,parent).map(t=>{
   const candidate=JSON.parse(t.candidate||'null');
-  const childInput=JSON.parse(t.input||'{}');
+  const childInput=taskInput(s, t.input);
   const childResult=JSON.parse(t.result||'null');
   const target=childInput?.target_meta??childInput?.target??null;
   const baseBranch=typeof childInput?.base_branch==='string'&&childInput.base_branch.trim()?childInput.base_branch.trim():null;

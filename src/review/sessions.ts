@@ -1,4 +1,5 @@
 import { type Store, type Row } from '../storage/database.js';
+import { taskInput } from '../storage/payloads.js';
 
 /** Whether a reviewed Issue or pull request is closed, and since when; workspace cleanup reads it (src/projects/workspace-cleanup.ts). */
 export function reviewObjectState(store: Store, repository: string, kind: string, number: number, closed: boolean, now = Date.now()) {
@@ -51,7 +52,7 @@ const updatesAfter = (store: Store, taskId: string, through: number) =>
  */
 export function roundUpdatesAfter(store: Store, task: Row, through: number) {
   let heads: string[] = [];
-  try { const input = JSON.parse(task.input || '{}'); heads = Array.isArray(input.heads) ? input.heads.map(String) : []; } catch { heads = []; }
+  try { const input = taskInput(store, task.input); heads = Array.isArray(input.heads) ? input.heads.map(String) : []; } catch { heads = []; }
   if (task.head_sha) heads.push(String(task.head_sha));
   return updatesAfter(store, String(task.id), through).filter(update => update.data?.reason !== 'pushed' || !heads.includes(String(update.data.after)));
 }
@@ -82,7 +83,7 @@ export function reviewUpdateFacts(store: Store, task: Row, limit = 20) {
   const current = store.get('SELECT id,input,head_sha FROM tasks WHERE id=?', task.id) ?? task;
   // The same updates a publication would carry to the next round, so the Manager is never told of one that would be skipped.
   const through = resultCoverage(current, latest ? JSON.parse(latest.data).result : null), updates = roundUpdatesAfter(store, current, through);
-  const isPrTask = task.kind === 'review.pr' || (() => { try { return JSON.parse(String(current.input || '{}'))?.target?.type === 'pr'; } catch { return false; } })();
+  const isPrTask = task.kind === 'review.pr' || (() => { try { return taskInput(store, current.input)?.target?.type === 'pr'; } catch { return false; } })();
   return { result_ref: latest ? 'task_history:' + latest.id : null, covered_through: through, uncovered_count: updates.length,
     uncovered: updates.slice(-limit).map(updateFact),
     instruction: updates.length

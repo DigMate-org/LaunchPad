@@ -1,4 +1,5 @@
 import test from 'node:test';
+import { taskInput } from '../../../../dist/storage/payloads.js';
 import assert from 'node:assert/strict';
 import {harness,setup,account,repository} from '../../../fixtures/helpers.mjs';
 import {queueWebhook} from '../../../../dist/review/queue.js';
@@ -29,7 +30,7 @@ for(const status of ['queued','retry_wait','waiting_configuration','waiting_envi
   h.store.run('UPDATE tasks SET status=?,phase=? WHERE id=?',status,status==='running'?'prepare':'model',id);
   for(let n=0;n<26;n++)assert.equal(queueWebhook(h.store,'101','issue_comment',{action:'created',issue,sender:user,comment:{id:n+1,body:n%2?'plain '+n:'@bot update '+n}},'update-'+n),0);
   const task=h.store.get('SELECT * FROM tasks WHERE id=?',id);
-  assert.equal(task.status,status);assert.equal(JSON.parse(task.input).merged_updates.length,26);
+  assert.equal(task.status,status);assert.equal(taskInput(h.store,task.input).merged_updates.length,26);
   assert.equal(pendingReviewUpdates(h.store,task).length,26);
   assert.match(JSON.parse(pendingReviewUpdates(h.store,task).at(-1).data).comment.body,/25/);
   assert.equal(h.store.all("SELECT * FROM tasks WHERE kind='task.request'").length,1);
@@ -43,7 +44,7 @@ test('Issue updates join the Issue\'s active development before its review, all 
   h.store.run("UPDATE tasks SET status='running',phase='model' WHERE id=?",development);
   for(let n=0;n<26;n++)assert.equal(queueWebhook(h.store,'101','issue_comment',{action:'created',issue,sender:user,comment:{id:n+1,body:n%2?'plain '+n:'@bot update '+n}},'update-'+n),0);
   assert.equal(h.store.get('SELECT count(*) n FROM review_updates WHERE task_id=?',development).n,26);
-  assert.equal(JSON.parse(h.store.get('SELECT input FROM tasks WHERE id=?',development).input).merged_updates.length,26);
+  assert.equal(taskInput(h.store,h.store.get('SELECT input FROM tasks WHERE id=?',development).input).merged_updates.length,26);
   assert.equal(h.store.get('SELECT count(*) n FROM review_updates WHERE task_id=?',review).n,0);
   assert.equal(h.store.get('SELECT count(*) n FROM tasks').n,2);
 });

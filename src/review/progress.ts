@@ -1,4 +1,5 @@
 import type { Store, Row } from '../storage/database.js';
+import { taskInput as inputOf } from '../storage/payloads.js';
 import type { GitHub } from '../github/client.js';
 import { Redactor, sha, TaskError } from '../agent/common.js';
 import { configuredRedactor, publicText, registeredRedactor } from '../core/redaction.js';
@@ -114,7 +115,7 @@ export function reportMilestone(store: Store, taskId: string, args: any): { reco
  */
 export function startProgress(store: Store, task: Row, issue: any, options?: { baseBranch?: string; defaultBranch?: string }) {
   const now = new Date().toISOString(), id = String(task.id);
-  const parsedInput = (() => { try { return JSON.parse(task.input || '{}'); } catch { return {}; } })();
+  const parsedInput = (() => { try { return inputOf(store, task.input); } catch { return {}; } })();
   const redactor = configuredRedactor(store);
   const resolvedBaseBranch = String(options?.baseBranch || parsedInput.base_branch || '').trim();
   const resolvedDefaultBranch = String(options?.defaultBranch || parsedInput.default_branch || '').trim();
@@ -208,6 +209,7 @@ function controlStop(language: Language, status: string, code: string): { reason
 /** The status comment of a development, as it reads for the task's current state. */
 export function renderProgress(row: Row, task: Row, redactor: PublicationValues = new Redactor()): string {
   const language: Language = row.language === 'zh' ? 'zh' : 'en', w = words[language], m = JSON.parse(row.milestones || '{}'), now = state(task);
+  // Only the branch names are read: small values stay in the row (#1403).
   const taskInput = (() => { try { return JSON.parse(task.input || '{}'); } catch { return {}; } })();
   const colon = language === 'zh' ? '：' : ': ', field = (name: string, value: string) => `**${name}**${colon}${value}`;
   const bullets = (items: string[]) => items.map(item => `- ${item}`).join('\n');
@@ -297,7 +299,7 @@ async function settle(store: Store, taskId: string, client: GitHub | (() => Prom
   const now = state(task), number = Number(row.number);
   // Once a continuous multi-round task enters Round 2+ PR revisions, never mutate or regress the
   // original Issue's labels or status comment once PR opening has been settled (or while non-PR states run).
-  const inputRound = (() => { try { return Number(JSON.parse(String(task.input || '{}')).round || 1); } catch { return 1; } })();
+  const inputRound = (() => { try { return Number(inputOf(store, task.input).round || 1); } catch { return 1; } })();
   if (inputRound > 1 && (row.settled_status === 'pr_opened' || !now.pr)) return true;
   const supersededByNewer = hasNewerIssueProgress(store, row);
   const wanted = !now.pr && !now.stopped ? developingIssueLabel(String(row.label ?? '')) : null;

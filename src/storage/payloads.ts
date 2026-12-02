@@ -23,6 +23,7 @@ export {
   storedTaskCandidate,
   stripPublishedCandidateBodies,
   taskCandidateBlobs,
+  taskInput,
 } from './task-payload-blobs.js';
 
 // Readers of payloads that moved to trajectory files. A row written since #436 keeps a small header in its old column

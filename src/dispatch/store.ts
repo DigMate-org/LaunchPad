@@ -1,5 +1,6 @@
 import type { Store, Row } from '../storage/database.js';
 import type { ReadStore } from '../storage/sql-telemetry.js';
+import { storedInput, taskInput } from '../storage/payloads.js';
 import { randomId, HttpError, type Json } from '../core/security.js';
 import { TaskError } from '../agent/common.js';
 import { captureTaskConfiguration, taskPermissions } from '../tasks/configuration.js';
@@ -516,6 +517,7 @@ export function findResumableBotPrTask(store: Store, repo: string, prNumber: num
 
 function continuationObjectMeta(task: Row): { object_type: string | null; object_number: number | null } {
   let parsedInput: any = {};
+  // Only the target is read: it stays readable in the row, as a value or as a blob reference's summary (#1403).
   try { parsedInput = JSON.parse(String(task.input || '{}')); } catch { parsedInput = {}; }
   const inputType = parsedInput?.target?.type;
   const object_type = inputType === 'pr' || String(task.kind || '').endsWith('.pr')
@@ -809,7 +811,7 @@ export function findActiveObjectDevelopment(
       );
       if (sourceActive) {
         const isIssueSource = sourceActive.kind === 'development.issue'
-          || (() => { try { return JSON.parse(String(sourceActive.input || '{}'))?.target?.type === 'issue'; } catch { return false; } })();
+          || (() => { try { return taskInput(store, sourceActive.input)?.target?.type === 'issue'; } catch { return false; } })();
         return { id: String(sourceActive.id), status: String(sourceActive.status), code: isIssueSource ? 'development_active' : 'revision_active' };
       }
     } else {
@@ -1257,10 +1259,10 @@ function createGenericDispatchedTask(store: Store, event: Row, checked: Decision
   store.run(
     `INSERT INTO tasks(id,repository_id,kind,status,summary,unique_key,input,object_number,head_sha,source_delivery_id,created_at,updated_at)
      VALUES(?,?,'task.request','queued',?,?,?,?,?,?,?,?)`,
-    id, repo, goal.slice(0, 160), key, JSON.stringify(savedInput), objectNumber, headSha, event.delivery_id ?? null, now, now,
+    id, repo, goal.slice(0, 160), key, storedInput(store, savedInput, repo), objectNumber, headSha, event.delivery_id ?? null, now, now,
   );
   new TaskRecords(store).contract(id, contract as any);
-  store.run('UPDATE tasks SET input=? WHERE id=?', JSON.stringify({ ...savedInput, contract: new TaskRecords(store).get(id).contract }), id);
+  store.run('UPDATE tasks SET input=? WHERE id=?', storedInput(store, { ...savedInput, contract: new TaskRecords(store).get(id).contract }, repo), id);
   setGrant(store, { id, repository_id: repo }, writes, 'role:manager', null);
   captureTaskConfiguration(store, id);
   if (revisionRequests?.length && objectNumber) {
@@ -1305,9 +1307,9 @@ function createOptionTask(store: Store, event: Row, option: CreateOption, decisi
   };
   const id = randomId(), now = new Date().toISOString();
   store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,unique_key,input,created_at,updated_at) VALUES(?,?,'task.request','queued',?,?,?,?,?)",
-    id, repo, goal.slice(0, 160), key, JSON.stringify({ request: spec.request, contract, manager, ...issueFlag }), now, now);
+    id, repo, goal.slice(0, 160), key, storedInput(store, { request: spec.request, contract, manager, ...issueFlag }, repo), now, now);
   new TaskRecords(store).contract(id, contract as any);
-  store.run('UPDATE tasks SET input=? WHERE id=?', JSON.stringify({ request: spec.request, contract: new TaskRecords(store).get(id).contract, manager, ...issueFlag }), id);
+  store.run('UPDATE tasks SET input=? WHERE id=?', storedInput(store, { request: spec.request, contract: new TaskRecords(store).get(id).contract, manager, ...issueFlag }, repo), id);
   captureTaskConfiguration(store, id);
   if (spec.principal) store.run('INSERT INTO task_authorizations VALUES(?,?,?,?,?)', id, spec.principal.principal_id, spec.principal.tenant_id, repo, 'tasks.write');
   return id;
@@ -1326,7 +1328,7 @@ function join(store: Store, event: Row, taskId: string, decision: Decision, targ
   if (merge && !isSubscriptionContinuation) {
     const inserted = store.run('INSERT OR IGNORE INTO review_updates(task_id,event_key,data) VALUES(?,?,?)', taskId, merge.key, JSON.stringify({ ...merge.data, at: event.created_at ?? new Date().toISOString() }));
     if (inserted.changes) {
-      const input = JSON.parse(task.input || '{}');
+      const input = taskInput(store, task.input);
       const isDevWithPr = task.kind === 'development.pr' || task.kind === 'development.issue' || (task.kind === 'task.request' && (input.target?.type === 'pr' || input.target?.type === 'issue' || Boolean(input.bot_pr) || Boolean(input.pr_number)) && taskPermissions(store, task).writes.includes('pull_request'));
       const singleReq = isDevWithPr ? merge.data?.revision_request : null;
       const multiReqs = isDevWithPr && Array.isArray(merge.data?.revision_requests) ? merge.data.revision_requests : [];
@@ -1353,7 +1355,7 @@ function join(store: Store, event: Row, taskId: string, decision: Decision, targ
         const wakeEvents = merge.data?.wake_type
           ? { wake_events: [...(Array.isArray(input.wake_events) ? input.wake_events : []).slice(-19), merge.data] }
           : {};
-        store.run('UPDATE tasks SET input=? WHERE id=?', JSON.stringify({ ...input, ...revision, ...headMove, ...conflictBase, ...wakeEvents, merged_updates: [...(input.merged_updates || []), merge.trigger] }), taskId);
+        store.run('UPDATE tasks SET input=? WHERE id=?', storedInput(store, { ...input, ...revision, ...headMove, ...conflictBase, ...wakeEvents, merged_updates: [...(input.merged_updates || []), merge.trigger] }, String(task.repository_id)), taskId);
       }
     }
   }
@@ -1385,7 +1387,7 @@ function join(store: Store, event: Row, taskId: string, decision: Decision, targ
     }
   }
   const facts = JSON.parse(String(event.facts || '{}'));
-  const isIssueDev = task.kind === 'development.issue' || (task.kind === 'task.request' && JSON.parse(task.input || '{}')?.target?.type === 'issue');
+  const isIssueDev = task.kind === 'development.issue' || (task.kind === 'task.request' && taskInput(store, task.input)?.target?.type === 'issue');
   if (isIssueDev && task.status === 'waiting_permission' && task.error_code === 'development_not_approved' && event.type === 'issue.labeled' && facts.development?.label
     && store.run("UPDATE tasks SET status='queued',error_code=NULL,next_run_at=0,retry_count=0,wait_count=0,retry_error_code=NULL,retry_cycle_started_at=NULL WHERE id=? AND status='waiting_permission'", taskId).changes) {
     log(store, taskId, { type: 'resumed', reason: 'development_label_added', event_id: event.id, detail: `开发标签重新加上（${String(facts.label ?? facts.development.label)}），Manager 续接，开发继续。` });

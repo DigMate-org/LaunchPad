@@ -1,7 +1,7 @@
 import { publicContent, registeredRedactor } from '../core/redaction.js';
 import { publicationFact } from '../tasks/publication.js';
 import { type Store, type Row } from '../storage/database.js';
-import { saveDevelopmentCandidate } from '../storage/payloads.js';
+import { saveDevelopmentCandidate, taskInput } from '../storage/payloads.js';
 import { GitHub } from './client.js';
 import { blobSha, operationId, sha, stop, TaskError, treeSha } from '../agent/common.js';
 import { implementationText, reviewLanguage, reviewText, summaryComment, humanItems, markHuman, type HumanItem, type Place, type Prompted } from './text.js';
@@ -20,7 +20,7 @@ import { pushCandidateCommitViaGit } from './git-push.js';
  * counts the revisions not asked for by a request; it is informational since the revision budget was retired (#1104).
  */
 export function recordRevision(store:Store,task:Row,number:number,sha:string){
-  const requested=JSON.parse(task.input||'{}').revision?.source==='request';
+  const requested=taskInput(store, task.input).revision?.source==='request';
   store.run('UPDATE bot_pull_requests SET revisions=revisions+CASE WHEN sha<>? AND ? THEN 1 ELSE 0 END,sha=? WHERE repository_id=? AND number=?',sha,requested?0:1,sha,task.repository_id,number);
 }
 /** The key space of a task's GitHub writes: each later round of a review (#770) publishes anew, round 1 keeps the task's own. */
@@ -31,7 +31,7 @@ export class Publisher {
   private resolveTarget(override?: { type: 'issue' | 'pr'; number: number }): { type: 'issue' | 'pr'; number: number } {
     if (override && Number.isSafeInteger(override.number) && override.number > 0) return override;
     try {
-      const input = JSON.parse(String(this.task.input || '{}'));
+      const input = taskInput(this.store, this.task.input);
       if ((input.target?.type === 'issue' || input.target?.type === 'pr') && Number.isSafeInteger(input.target.number) && input.target.number > 0) {
         return { type: input.target.type, number: Number(input.target.number) };
       }
