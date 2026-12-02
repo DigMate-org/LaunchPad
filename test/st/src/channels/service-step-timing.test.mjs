@@ -8,7 +8,15 @@ const steps = async (f, chat, turn) => (await f.admin(`/api/channels/chats/${cha
 test('two calls of the same tool keep their own identity and duration (#1313)', async t => {
   const f = await channelFixture(t); await repositoryAssistant(f); const chat = await boundGroup(f);
   // The model calls the same tool twice in a row: nothing but a call id can tell the two calls apart.
-  scriptedModel(f, [['list_projects', {}], ['list_projects', {}], '两次范围都核对完了。']);
+  let nextModelRequestAt;
+  scriptedModel(f, [
+    ['list_projects', {}],
+    () => {
+      nextModelRequestAt = Date.now();
+      return ['list_projects', {}];
+    },
+    '两次范围都核对完了。',
+  ]);
   const receipt = await post(f.h, f.id, inGroup('连续核对两次项目范围。', 'ou_bob'));
   assert.equal((await finished(f.h, receipt.value.operation_id)).state, 'completed');
   const turn = f.h.store.get('SELECT * FROM channel_service_turns WHERE chat_id=?', chat.id);
@@ -21,10 +29,11 @@ test('two calls of the same tool keep their own identity and duration (#1313)', 
   const own = calls.map(c => f.h.store.get("SELECT started_at,(SELECT ended_at FROM channel_service_events WHERE call_id=? AND ended_at IS NOT NULL) ended_at FROM channel_service_events WHERE turn_id=? AND call_id=? AND type='tool_call'", c.call_id, turn.id, c.call_id));
   assert.ok(own.every(row => row.started_at !== null && row.ended_at !== null));
   assert.deepEqual(calls.map(c => c.duration_ms), own.map(row => row.ended_at - row.started_at));
-  // Nothing but the two calls happened in their window, so the durations cover it and never overlap.
-  const window = Math.max(...own.map(row => row.ended_at)) - Math.min(...own.map(row => row.started_at));
-  const total = calls.reduce((sum, c) => sum + c.duration_ms, 0);
-  assert.ok(total <= window && window - total < 200, `durations ${total} vs window ${window}`);
+  // The next model request carries the first result and asks for the second call.
+  // Its round trip belongs between the two measured tool durations.
+  assert.ok(Number.isInteger(nextModelRequestAt), 'the model was called again with the first tool result');
+  assert.ok(own[0].ended_at <= nextModelRequestAt, 'the first tool ended before the next model request');
+  assert.ok(nextModelRequestAt <= own[1].started_at, 'the second tool started after the next model request');
   assert.ok(!events.some(e => e.arguments || e.result || e.reasoning), 'identity and timing never carry tool content');
 });
 
