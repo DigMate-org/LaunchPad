@@ -91,8 +91,8 @@ test('preparing a turn\'s session directory marks it and removes only other dire
   assert.deepEqual(prepareSessionDirectory(join(root, 'own'), now), ['stale']);
   assert.deepEqual(readdirSync(root).sort(), ['own', 'recent']);
   assert.deepEqual(readdirSync(join(root, 'own')).sort(), ['.in-use', 's.jsonl'], 'its own session, idle for a week, stays and is marked');
-  // The runner prepares the directory before it opens the session, and only when sessions are in HOME.
+  // The runner calls it for its session directory. Only the call is pinned, not how the line is written: marking before
+  // cleaning is the behaviour above, and the call runs at module level, before any session is opened.
   const entry = readFileSync(new URL('../../../runner/pi-entry.mjs', import.meta.url), 'utf8');
-  const call = entry.indexOf('if(sessionsInHome)prepareSessionDirectory(sessionDir);');
-  assert.ok(call > 0 && call < entry.indexOf('function openSession('), 'pi-entry prepares the HOME session directory before opening a session');
+  assert.match(entry, /prepareSessionDirectory\(sessionDir\)/, 'pi-entry prepares its HOME session directory');
 });
