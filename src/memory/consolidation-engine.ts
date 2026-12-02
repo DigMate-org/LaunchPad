@@ -941,9 +941,24 @@ export class MemoryConsolidationService {
       instruction: 'Inspect all existing files under ~/memory/ and freely explore structured topic summaries (read_conversation_summary, filterable by time/participant/keyword), raw group messages (search_conversation_history / read_conversation_message), cached members, own tasks, and authorized project context using the offered tools. Consolidate durable group preferences and facts into ~/memory/, remove redundant or obsolete files, maintain ~/memory/INDEX.md, and call finish_consolidation when done.',
     });
 
+    let computer: ReturnType<AssistantComputerService['turn']> | undefined;
+    if (!this.deps.runner) {
+      if (!assistants.available()) return fail(503, 'assistant_computers_unavailable');
+      computer = assistants.turn({
+        owner,
+        turn: `consolidation:${run.id}`,
+        exclusive: true,
+        fence: () => channels.serviceBindings.fence(chatId),
+        facts,
+        check: guard,
+        commands: () => false,
+        eligible: () => { if (!channels.serviceBindings.reach(binding, ['tasks.read']).projects.length) fail(403, 'capability_forbidden'); },
+      });
+    }
+
     const baseExecute = createGroupConsolidationExecutor({
       store, manager, channels, chat, binding, fence: initialFence,
-      home: { homes, ownerId: ownerKey, generation: initialGeneration, directory: prepared.directory, mode: prepared.mode },
+      home: { homes, ownerId: ownerKey, generation: initialGeneration, directory: prepared.directory, mode: prepared.mode, ...(computer ? { computer } : {}) },
       guard, mutations,
     });
     const { system, tools, execute } = this.withFeedback({
@@ -964,17 +979,7 @@ export class MemoryConsolidationService {
       }
     }
 
-    if (!assistants.available()) return fail(503, 'assistant_computers_unavailable');
-    const computer = assistants.turn({
-      owner,
-      turn: `consolidation:${run.id}`,
-      fence: () => channels.serviceBindings.fence(chatId),
-      facts,
-      check: guard,
-      commands: () => false,
-      eligible: () => { if (!channels.serviceBindings.reach(binding, ['tasks.read']).projects.length) fail(403, 'capability_forbidden'); },
-    });
-
+    const activeComputer = computer!;
     const taskRow: Row = {
       id: `consolidation:${run.id}`,
       repository_id: billedRepo,
@@ -988,7 +993,7 @@ export class MemoryConsolidationService {
     const workspaceId = randomId();
     let workspace: Workspace | undefined;
     try {
-      workspace = await computer.sessionWorkspace(taskRow, workspaceId, redactor, () => {});
+      workspace = await activeComputer.sessionWorkspace(taskRow, workspaceId, redactor, () => {});
       return await this.runPiSession({
         run, model, system, prompt, tools, execute, guard, signal, redactor,
         workspace,
@@ -1001,7 +1006,7 @@ export class MemoryConsolidationService {
       });
     } finally {
       await workspace?.release(false).catch(() => {});
-      await computer.close(channels.serviceBindings.fence(chatId) !== initialFence).catch(() => {});
+      await activeComputer.close(channels.serviceBindings.fence(chatId) !== initialFence).catch(() => {});
       await homes.measure(ownerKey).catch(() => {});
     }
   }
@@ -1073,9 +1078,24 @@ export class MemoryConsolidationService {
       instruction: 'Inspect all existing files under ~/memory/ and freely explore all your Web management conversations, bound Feishu private chat history, own tasks, and authorized projects using the offered tools. Consolidate durable personal working preferences, recurring project context, and lessons into ~/memory/, remove redundant or obsolete files, maintain ~/memory/INDEX.md, and call finish_consolidation when done.',
     });
 
+    let computer: ReturnType<AssistantComputerService['turn']> | undefined;
+    if (!this.deps.runner) {
+      if (!assistants.available()) return fail(503, 'assistant_computers_unavailable');
+      computer = assistants.turn({
+        owner,
+        turn: `consolidation:${run.id}`,
+        exclusive: true,
+        fence: () => personFence(store, principalId, tenant),
+        facts,
+        check: guard,
+        commands: () => false,
+        eligible: () => { if (!isPersonalAssistantEligible(store, management, actor)) fail(403, 'capability_forbidden'); },
+      });
+    }
+
     const baseExecute = createPersonalConsolidationExecutor({
       store, manager, management, channels, actor, scopeId: run.scope_id, tenant,
-      home: { homes, ownerId: ownerKey, generation: initialGeneration, directory: prepared.directory, mode: prepared.mode },
+      home: { homes, ownerId: ownerKey, generation: initialGeneration, directory: prepared.directory, mode: prepared.mode, ...(computer ? { computer } : {}) },
       guard, mutations,
     });
     const { system, tools, execute } = this.withFeedback({
@@ -1096,17 +1116,7 @@ export class MemoryConsolidationService {
       }
     }
 
-    if (!assistants.available()) return fail(503, 'assistant_computers_unavailable');
-    const computer = assistants.turn({
-      owner,
-      turn: `consolidation:${run.id}`,
-      fence: () => personFence(store, principalId, tenant),
-      facts,
-      check: guard,
-      commands: () => false,
-      eligible: () => { if (!isPersonalAssistantEligible(store, management, actor)) fail(403, 'capability_forbidden'); },
-    });
-
+    const activeComputer = computer!;
     const taskRow: Row = {
       id: `consolidation:${run.id}`,
       repository_id: null,
@@ -1120,7 +1130,7 @@ export class MemoryConsolidationService {
     const workspaceId = randomId();
     let workspace: Workspace | undefined;
     try {
-      workspace = await computer.sessionWorkspace(taskRow, workspaceId, redactor, () => {});
+      workspace = await activeComputer.sessionWorkspace(taskRow, workspaceId, redactor, () => {});
       return await this.runPiSession({
         run, model, system, prompt, tools, execute, guard, signal, redactor,
         workspace,
@@ -1133,7 +1143,7 @@ export class MemoryConsolidationService {
       });
     } finally {
       await workspace?.release(false).catch(() => {});
-      await computer.close(personFence(store, principalId, tenant) !== initialFence).catch(() => {});
+      await activeComputer.close(personFence(store, principalId, tenant) !== initialFence).catch(() => {});
       await homes.measure(ownerKey).catch(() => {});
     }
   }

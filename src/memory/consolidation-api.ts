@@ -205,6 +205,7 @@ export class MemoryConsolidationApi {
     if (method === 'PUT') {
       if (!options.canWrite) return fail(403, 'capability_forbidden');
       if (prepared.mode === 'ro') return fail(409, 'assistant_home_read_only');
+      if (await this.assistants.hasActiveRwContainer(prepared.id)) return fail(409, 'assistant_computer_busy');
       fields(input, ['path', 'content']);
       const rel = normalizeAssistantMemoryPath(input.path, { allowBare: true });
       if (typeof input.content !== 'string') return fail(400, 'invalid_memory_content', 'content');
@@ -219,6 +220,7 @@ export class MemoryConsolidationApi {
     }
     if (method === 'DELETE') {
       if (!options.canWrite) return fail(403, 'capability_forbidden');
+      if (await this.assistants.hasActiveRwContainer(prepared.id)) return fail(409, 'assistant_computer_busy');
       fields(input, ['path']);
       const rel = normalizeAssistantMemoryPath(input.path, { allowBare: true });
       const removed = await homes.remove(prepared.directory, rel);

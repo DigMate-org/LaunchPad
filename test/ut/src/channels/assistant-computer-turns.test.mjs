@@ -1,9 +1,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { execFileSync } from 'node:child_process';
 import { Store } from '../../../../dist/storage/database.js';
-import { AssistantComputerService, ownerId } from '../../../../dist/service-roles/assistant-computers.js';
+import { Redactor } from '../../../../dist/agent/common.js';
+import { AssistantComputerService, assistantComputerTools, assistantSessionCwd, computerInstructions, ownerId } from '../../../../dist/service-roles/assistant-computers.js';
+import { assistantCommentMediaSchema } from '../../../../dist/github/pull-request-media.js';
+import { checkoutRepositoryTool } from '../../../../dist/service-roles/checkout.js';
+import { mediaTools } from '../../../../dist/channels/media.js';
 import { assistantManager } from '../../../fixtures/assistant-computer-fixture.mjs';
 
 const gib = 1024 ** 3;
@@ -264,7 +270,7 @@ test('a harness turn takes its computer early: the first use shares that take, a
   first.warm();
   // Wait for the control plane to record the active turn, not only the manager lease flipping to busy before the PUT reply lands.
   await until(() => f.service.active.has('turn-1') && f.computers.leases.get(f.owner)?.state === 'busy');
-  assert.deepEqual([created(f), f.computers.leases.get(f.owner).turn, f.computers.leases.get(f.owner).harness], [1, 'turn-1', true]);
+  assert.deepEqual([created(f), f.computers.view(f.computers.leases.get(f.owner)).turn, f.computers.leases.get(f.owner).harness], [1, 'turn-1', true]);
   first.warm(); await first.close();
   assert.deepEqual([puts, f.computers.leases.get(f.owner).state], [1, 'idle']);
   // A first use while the early take is under way shares it: one request, the idle container reused.
@@ -422,4 +428,254 @@ test('assistant command results are copied before turn release and remain readab
   assert.equal(result.error,undefined);assert.ok(result.file);assert.equal(result.output_file,undefined);await turn.close();
   const before=f.docker.runs.length;assert.equal((await session.read({file:result.file})).content,source.slice(0,(await session.read({file:result.file})).content.length));
   assert.equal(f.docker.runs.length,before);assert.equal(commands,1);assert.ok(pages>1);
+});
+
+test('concurrent same-owner turns share one container with isolated per-session cwd and non-blocking HOME deletion (#1491)', async t => {
+  const f = await fixture(t);
+  const owner = { kind: 'person', subject: 'alice', tenant: '' };
+  const ownerKey = ownerId(owner);
+  const makeTurn = (turnId, session, extra = {}) => f.service.turn({
+    owner,
+    turn: turnId,
+    session,
+    fence: () => 'e'.repeat(64),
+    check: () => {},
+    facts: () => ({ repositories: ['101'] }),
+    commands: () => true,
+    eligible: () => {},
+    notify: text => f.notices.push(text),
+    ...extra,
+  });
+
+  const t1 = makeTurn('turn-conv-1', 'management:conv-1');
+  const t2 = makeTurn('turn-conv-2', 'management:conv-2');
+  assert.equal(t1.defaultCwd, assistantSessionCwd('management:conv-1'));
+  assert.equal(t2.defaultCwd, assistantSessionCwd('management:conv-2'));
+  assert.notEqual(t1.defaultCwd, t2.defaultCwd);
+
+  // Both turns execute concurrently on the same owner's single container without owner_busy.
+  const [r1, r2] = await Promise.all([
+    t1.execute('run_command', { command: 'echo from-conv-1 > note.txt && pwd' }),
+    t2.execute('run_command', { command: 'echo from-conv-2 > note.txt && pwd' }),
+  ]);
+  assert.equal(created(f), 1, 'both concurrent sessions share a single container');
+  assert.equal(f.notices.length, 0, 'no owner_busy wait notice');
+  assert.equal(f.computers.leases.get(ownerKey).holders.size, 2);
+  assert.ok(r1.output.includes(t1.defaultCwd.slice('/workspace'.length)));
+  assert.ok(r2.output.includes(t2.defaultCwd.slice('/workspace'.length)));
+
+  // Relative file reads/writes stay isolated in each session's own directory, while explicit /workspace and ~/ stay shared.
+  assert.equal((await t1.execute('read_file', { path: 'note.txt' })).content, 'from-conv-1\n');
+  assert.equal((await t2.execute('read_file', { path: 'note.txt' })).content, 'from-conv-2\n');
+  assert.equal((await t1.execute('write_file', { path: '/workspace/shared.txt', content: 'shared-ok' })).written, true);
+  assert.equal((await t2.execute('read_file', { path: '/workspace/shared.txt' })).content, 'shared-ok');
+
+  // HOME writes and deletions while an rw container is busy route INSIDE the container (no host-vs-container mixed writes).
+  const runsBeforeHomeOps = f.docker.runs.length;
+  await t1.execute('write_file', { path: '~/memory/tmp.md', content: 'from-t1' });
+  const t3 = makeTurn('turn-conv-3', 'management:conv-3');
+  await t3.execute('write_file', { path: '~/memory/t3.md', content: 'from-t3' });
+  assert.equal((await t3.execute('delete_file', { path: '~/memory/tmp.md' })).deleted, true);
+  const homeRunnerOps = f.docker.runs.slice(runsBeforeHomeOps).map(r => [r.type, r.path]);
+  assert.ok(homeRunnerOps.some(([type, p]) => type === 'assistant_write' && p === '/home/assistant/memory/tmp.md'), JSON.stringify(homeRunnerOps));
+  assert.ok(homeRunnerOps.some(([type, p]) => type === 'assistant_write' && p === '/home/assistant/memory/t3.md'), JSON.stringify(homeRunnerOps));
+  assert.ok(homeRunnerOps.some(([type, p]) => type === 'assistant_delete' && p === '/home/assistant/memory/tmp.md'), JSON.stringify(homeRunnerOps));
+  // A non-command turn mutating HOME while another active rw container runs fails closed with assistant_computer_busy.
+  const nonCmdTurn = makeTurn('turn-no-cmd', 'management:no-cmd', { commands: () => false });
+  await assert.rejects(nonCmdTurn.execute('write_file', { path: '~/memory/blocked.md', content: 'x' }), { code: 'assistant_computer_busy' });
+  await assert.rejects(nonCmdTurn.execute('delete_file', { path: '~/memory/t3.md' }), { code: 'assistant_computer_busy' });
+  await nonCmdTurn.close();
+  await t3.close();
+
+  // Closing t1 keeps t2 alive and container busy; closing t2 transitions container to idle.
+  await t1.close();
+  assert.equal(f.computers.leases.get(ownerKey).state, 'busy');
+  assert.equal((await t2.execute('read_file', { path: 'note.txt' })).content, 'from-conv-2\n');
+  await t2.close();
+  assert.equal(f.computers.leases.get(ownerKey).state, 'idle');
+
+  // Exclusive turns (e.g. memory consolidation) queue cleanly with owner_exclusive while an interactive turn runs,
+  // and execute HOME memory operations inside the container once acquired.
+  const activeInteractive = makeTurn('turn-active', 'management:active');
+  await activeInteractive.execute('run_command', { command: 'true' });
+  const exclusiveNotices = [];
+  const exclusiveTurn = makeTurn('turn-consolidation', undefined, {
+    exclusive: true,
+    commands: () => false,
+    notify: text => exclusiveNotices.push(text),
+  });
+  const waitingExclusive = exclusiveTurn.sessionWorkspace({ id: 'consolidation:1', conversation_id: 'consolidation:1', attempt: 1 }, 'a'.repeat(48), new Redactor([]), () => {});
+  await new Promise(resolve => setTimeout(resolve, 150));
+  assert.deepEqual(exclusiveNotices, ['助手电脑正在执行记忆整理等独占任务，等当前任务结束后继续。']);
+  await activeInteractive.close();
+  const ws = await waitingExclusive;
+  const runsBeforeConsWrite = f.docker.runs.length;
+  const wrote = await exclusiveTurn.writeHomeMemoryText('~/memory/consolidated.md', '# Consolidated\n');
+  assert.equal(wrote.path, '~/memory/consolidated.md');
+  assert.equal((await exclusiveTurn.readHomeFile('memory/consolidated.md', 4096)).data.toString('utf8'), '# Consolidated\n');
+  assert.equal((await exclusiveTurn.listHomeFiles('memory', true)).entries.some(e => e.path === 'consolidated.md'), true);
+  assert.equal((await exclusiveTurn.deleteHomeFile('memory/consolidated.md')).deleted, true);
+  const consOps = f.docker.runs.slice(runsBeforeConsWrite).map(r => r.type);
+  assert.ok(consOps.includes('assistant_write') && consOps.includes('assistant_read') && consOps.includes('assistant_list') && consOps.includes('assistant_delete'), JSON.stringify(consOps));
+  await ws.release(false);
+  await exclusiveTurn.close();
+
+  // Incompatible home_mode (ro after over-limit flip while rw holder runs) queues with owner_incompatible without killing the live turn.
+  const liveRw = makeTurn('turn-rw-live', 'management:rw-live');
+  await liveRw.execute('run_command', { command: 'true' });
+  f.store.run('UPDATE assistant_homes SET over_limit=1 WHERE owner=?', ownerKey);
+  const incompatNotices = [];
+  const waitingRo = makeTurn('turn-ro-waiter', 'management:ro-waiter', { notify: text => incompatNotices.push(text) });
+  const roRun = waitingRo.execute('run_command', { command: 'echo ro-ready' });
+  await new Promise(resolve => setTimeout(resolve, 150));
+  assert.deepEqual(incompatNotices, ['助手电脑配置或挂载状态正在变更，等当前会话结束后继续。']);
+  // Live rw holder is completely undisturbed while ro waiter is queued.
+  assert.equal((await liveRw.execute('run_command', { command: 'echo still-alive' })).output, 'still-alive\n');
+  await liveRw.close();
+  assert.equal((await roRun).output, 'ro-ready\n');
+  await waitingRo.close();
+});
+
+test('runner assistant_write replaces files atomically on offset 0, supports multi-chunk append, and rejects symlinks (#1491)', async t => {
+  const { assistantFile } = await import('../../../../runner/assistant-files.mjs');
+  const root = mkdtempSync(join(tmpdir(), 'assistant-atomic-write-'));
+  const ws = join(root, 'workspace'), tmp = join(root, 'tmp'), home = join(root, 'home');
+  mkdirSync(ws); mkdirSync(tmp); mkdirSync(home);
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const opts = { workspaceRoot: ws, tmpRoot: tmp, homeRoot: home, volume: () => ({ full: false }) };
+
+  // Single-chunk atomic write + overwrite leaves no stray .write-* temp files.
+  const first = await assistantFile({ type: 'assistant_write', path: join(home, 'memory', 'note.md'), base64: Buffer.from('v1').toString('base64'), offset: 0 }, opts);
+  assert.deepEqual(first, { written: true, size: 2 });
+  const second = await assistantFile({ type: 'assistant_write', path: join(home, 'memory', 'note.md'), base64: Buffer.from('v2-longer').toString('base64'), offset: 0 }, opts);
+  assert.deepEqual(second, { written: true, size: 9 });
+  assert.equal(readFileSync(join(home, 'memory', 'note.md'), 'utf8'), 'v2-longer');
+  const listed = await assistantFile({ type: 'assistant_list', path: join(home, 'memory'), recursive: false }, opts);
+  assert.deepEqual(listed.entries.map(e => e.path), ['note.md']);
+
+  // Multi-chunk write (offset 0 atomic + offset > 0 append) preserves full content.
+  await assistantFile({ type: 'assistant_write', path: join(home, 'memory', 'chunked.md'), base64: Buffer.from('part1-').toString('base64'), offset: 0 }, opts);
+  await assistantFile({ type: 'assistant_write', path: join(home, 'memory', 'chunked.md'), base64: Buffer.from('part2').toString('base64'), offset: 6 }, opts);
+  assert.equal(readFileSync(join(home, 'memory', 'chunked.md'), 'utf8'), 'part1-part2');
+
+  // Symlink target is rejected fail-closed without touching link target.
+  const secret = join(root, 'outside.txt');
+  writeFileSync(secret, 'untouched');
+  symlinkSync(secret, join(home, 'memory', 'sym.md'));
+  await assert.rejects(
+    assistantFile({ type: 'assistant_write', path: join(home, 'memory', 'sym.md'), base64: Buffer.from('evil').toString('base64'), offset: 0 }, opts),
+    /regular_file_required/,
+  );
+  assert.equal(readFileSync(secret, 'utf8'), 'untouched');
+});
+
+test('model-visible assistant tool and prompt descriptions document per-session working directory under /workspace (#1491)', () => {
+  const byName = new Map(assistantComputerTools.map(tool => [tool.function.name, tool.function]));
+  const readPathDesc = byName.get('read_file').parameters.properties.path.description;
+  const runCmdDesc = byName.get('run_command').description;
+  const instructions = computerInstructions('is private to you');
+  const checkoutDesc = checkoutRepositoryTool.function.description;
+  const viewImgTool = mediaTools.find(t => t.function.name === 'view_workspace_image').function;
+
+  for (const [label, text] of [
+    ['read_file.path', readPathDesc],
+    ['run_command', runCmdDesc],
+    ['computerInstructions', instructions],
+    ['assistantCommentMediaSchema', assistantCommentMediaSchema.description],
+    ['checkout_repository', checkoutDesc],
+    ['view_workspace_image', viewImgTool.description],
+    ['view_workspace_image.path', viewImgTool.parameters.properties.path.description],
+  ]) {
+    assert.ok(!/working directory \/workspace(?=[),.;\s]|$)/.test(text), `${label} must not hardcode "working directory /workspace": ${text}`);
+    assert.ok(!/\/workspace-relative/.test(text), `${label} must not say "/workspace-relative": ${text}`);
+    assert.match(text, /session (?:working )?directory under \/workspace/i, `${label} must describe the session working directory under /workspace`);
+  }
+  assert.match(readPathDesc, /\/workspace\/sessions\/<hash>/);
+  assert.match(runCmdDesc, /\/workspace\/sessions\/<hash>/);
+  assert.match(instructions, /\/workspace\/sessions\/<hash>/);
+});
+
+test('runner executor isolates command cwd safely and scoped reap kills only the departing workspace processes (#1491)', t => {
+  const wsDir = mkdtempSync(join(tmpdir(), 'runner-multi-session-'));
+  const outsideDir = mkdtempSync(join(tmpdir(), 'runner-outside-'));
+  t.after(() => {
+    rmSync(wsDir, { recursive: true, force: true });
+    rmSync(outsideDir, { recursive: true, force: true });
+  });
+  mkdirSync(join(wsDir, 'sessions'), { recursive: true });
+  symlinkSync(outsideDir, join(wsDir, 'sessions', 'escape'));
+
+  const script = `
+    import assert from 'node:assert/strict';
+    import { executeRunnerRequest } from './runner/executor.mjs';
+    const wsA = 'a'.repeat(48), wsB = 'b'.repeat(48);
+    const alive = pid => { try { process.kill(pid, 0); return true; } catch { return false; } };
+    const waitDead = async pid => { for (let i = 0; i < 40 && alive(pid); i++) await new Promise(r => setTimeout(r, 50)); };
+
+    // 1. Safe session cwd creation & BOT_WORKSPACE_ID tagging
+    const resA = await executeRunnerRequest({
+      type: 'command',
+      operation_id: '1'.repeat(48),
+      workspace_id: wsA,
+      cwd: '/workspace/sessions/sess-a',
+      command: 'pwd && printf "%s" "$BOT_WORKSPACE_ID"',
+      timeout_ms: 10_000,
+    });
+    assert.equal(resA.ok, true, JSON.stringify(resA));
+    assert.match(resA.result.output, /\\/sessions\\/sess-a\\n/);
+    assert.ok(resA.result.output.endsWith(wsA));
+
+    // 2. Symlink escape in cwd is refused fail-closed
+    const bad = await executeRunnerRequest({
+      type: 'command',
+      operation_id: '2'.repeat(48),
+      workspace_id: wsA,
+      cwd: '/workspace/sessions/escape',
+      command: 'pwd',
+      timeout_ms: 10_000,
+    });
+    assert.equal(bad.ok, false);
+    assert.match(bad.detail || '', /invalid_path/);
+
+    // 3. Background processes of wsA and wsB run concurrently; scoped reap(wsA) kills ONLY wsA and preserves wsB
+    const bgA = await executeRunnerRequest({
+      type: 'command',
+      operation_id: '3'.repeat(48),
+      workspace_id: wsA,
+      cwd: '/workspace/sessions/sess-a',
+      command: 'sleep 60 </dev/null >/dev/null 2>&1 & echo $!',
+      timeout_ms: 10_000,
+      keep_background: true,
+    });
+    const bgB = await executeRunnerRequest({
+      type: 'command',
+      operation_id: '4'.repeat(48),
+      workspace_id: wsB,
+      cwd: '/workspace/sessions/sess-b',
+      command: 'sleep 60 </dev/null >/dev/null 2>&1 & echo $!',
+      timeout_ms: 10_000,
+      keep_background: true,
+    });
+    const pidA = Number(bgA.result.output.trim());
+    const pidB = Number(bgB.result.output.trim());
+    try {
+      assert.ok(pidA > 1 && alive(pidA), 'wsA background process should be alive');
+      assert.ok(pidB > 1 && alive(pidB), 'wsB background process should be alive');
+
+      const reapedA = await executeRunnerRequest({ type: 'reap', operation_id: '5'.repeat(48), workspace_id: wsA });
+      assert.equal(reapedA.ok, true, JSON.stringify(reapedA));
+      await waitDead(pidA);
+      assert.equal(alive(pidA), false, 'wsA background process must be terminated by scoped reap(wsA)');
+      assert.equal(alive(pidB), true, 'wsB background process must survive scoped reap(wsA)');
+    } finally {
+      await executeRunnerRequest({ type: 'reap', operation_id: '6'.repeat(48), workspace_id: wsB }).catch(() => {});
+      await waitDead(pidB);
+      assert.equal(alive(pidB), false, 'wsB background process must be terminated by scoped reap(wsB)');
+    }
+  `;
+  execFileSync(process.execPath, ['--input-type=module', '-e', script], {
+    env: { PATH: process.env.PATH, HOME: wsDir, BOT_LOCAL_EXECUTION: 'true', BOT_LOCAL_WORKSPACE: wsDir },
+    encoding: 'utf8',
+    timeout: 30_000,
+  });
 });

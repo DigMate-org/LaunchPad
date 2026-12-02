@@ -282,8 +282,14 @@ test('checkout_repository checks out default branch, PR ref, and PAT repo via Gi
   assert.equal(normalizeCheckoutDestination(undefined, 'acme/app-repo'), '/workspace/app-repo');
   assert.equal(normalizeCheckoutDestination('my-dir', 'acme/app-repo'), '/workspace/my-dir');
   assert.equal(normalizeCheckoutDestination('/tmp/build-dir', 'acme/app-repo'), '/tmp/build-dir');
+  // Session-scoped baseDir isolates default and relative destinations while preserving explicit /workspace and /tmp paths (#1491).
+  assert.equal(normalizeCheckoutDestination(undefined, 'acme/app-repo', '/workspace/sessions/0123456789abcdef'), '/workspace/sessions/0123456789abcdef/app-repo');
+  assert.equal(normalizeCheckoutDestination('my-dir', 'acme/app-repo', '/workspace/sessions/0123456789abcdef'), '/workspace/sessions/0123456789abcdef/my-dir');
+  assert.equal(normalizeCheckoutDestination('/workspace/shared-app', 'acme/app-repo', '/workspace/sessions/0123456789abcdef'), '/workspace/shared-app');
+  assert.equal(normalizeCheckoutDestination('/tmp/build-dir', 'acme/app-repo', '/workspace/sessions/0123456789abcdef'), '/tmp/build-dir');
   for (const bad of ['~', '~/repo', '/home/assistant/repo', '/workspace', '/tmp', '../escape', '/workspace/../etc/passwd', '/etc/app']) {
     assert.throws(() => normalizeCheckoutDestination(bad, 'acme/app-repo'), /invalid_destination/, bad);
+    assert.throws(() => normalizeCheckoutDestination(bad, 'acme/app-repo', '/workspace/sessions/0123456789abcdef'), /invalid_destination/, `session:${bad}`);
   }
 
   // Capture archives delivered to the assistant computer and verify contents + zero credential leakage.

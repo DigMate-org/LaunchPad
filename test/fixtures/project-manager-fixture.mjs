@@ -22,6 +22,7 @@ export async function managerFixture(t) {
     if (reclaim) return await projects.reclaimNotes(reclaim[1]);
     if (url.pathname === '/v1/projects') return projects.list();
     if (url.pathname === '/v1/defaults') return projects.defaultsView();
+    if (url.pathname === '/v1/assistant-computers') return { computers: [], waiting: 0, settings: {} };
     const match = /^\/v1\/projects\/(\d+)(?:\/([\w-]+)(?:\/([^/]+))?(?:\/(versions|restore|move))?)?$/.exec(url.pathname);
     if (!match) throw new Error('fixture_manager_route:'+path);
     const [,repo,action,rawName,operation] = match, name = rawName === undefined ? undefined : decodeURIComponent(rawName);

@@ -433,3 +433,69 @@ test('startup migration refreshes active_at for dormant pre-existing HOMEs so re
   const content = (await f.service.homes.read(f.service.homes.directory(groupOwner, rowAfter.generation), 'memory/migrated/' + listed.entries[0].path, 65536)).data.toString('utf8');
   assert.match(content, /长期保留的重要群记忆/);
 });
+
+test('two concurrent management assistant sessions of the same user share one computer with isolated session directories (#1491)', async t => {
+  const f = await fixture(t);
+  const convA = (await f.admin('/api/management/conversations', 'POST', { scope: 'platform' })).value.conversation.id;
+  const convB = (await f.admin('/api/management/conversations', 'POST', { scope: 'platform' })).value.conversation.id;
+  const adminPrincipal = f.h.store.get("SELECT id FROM principals WHERE kind='human' ORDER BY rowid LIMIT 1").id;
+  const adminOwner = ownerId({ kind: 'person', subject: adminPrincipal, tenant: '' });
+
+  // Synchronize both turns so convA and convB genuinely overlap while both hold the assistant computer.
+  let enteredSecondStep = 0;
+  let releaseBarrier;
+  const bothEntered = new Promise(resolve => { releaseBarrier = resolve; });
+  let releaseConvB;
+  const holdConvB = new Promise(resolve => { releaseConvB = resolve; });
+
+  f.modelState.respond = async (body, res) => {
+    const parsed = JSON.parse(body.messages[1].content);
+    const seen = observations(body);
+    if (parsed.request === '并发任务A') {
+      if (seen.length === 0) return call(res, 'run_command', { command: 'echo session-A > item.txt && pwd' });
+      if (seen.length === 1) {
+        if (++enteredSecondStep >= 2) releaseBarrier();
+        await bothEntered;
+        return call(res, 'read_file', { path: 'item.txt' });
+      }
+      return reply(res, { role: 'assistant', content: `A:${seen[0].output.trim()}|${seen[1].content.trim()}` });
+    }
+    if (parsed.request === '并发任务B') {
+      if (seen.length === 0) return call(res, 'run_command', { command: 'echo session-B > item.txt && pwd' });
+      if (seen.length === 1) {
+        if (++enteredSecondStep >= 2) releaseBarrier();
+        await bothEntered;
+        await holdConvB;
+        return call(res, 'read_file', { path: 'item.txt' });
+      }
+      return reply(res, { role: 'assistant', content: `B:${seen[0].output.trim()}|${seen[1].content.trim()}` });
+    }
+    return reply(res, { role: 'assistant', content: 'ok' });
+  };
+
+  const msgA = (await f.admin(`/api/management/conversations/${convA}/messages`, 'POST', { source_message: 'web-a', content: '并发任务A' })).value;
+  const msgB = (await f.admin(`/api/management/conversations/${convB}/messages`, 'POST', { source_message: 'web-b', content: '并发任务B' })).value;
+
+  // Wait for both sessions to hold the shared container simultaneously, then let A finish first while B stays active.
+  await bothEntered;
+  assert.equal(f.assistant.docker.created, 1, 'both concurrent management sessions share one container');
+  assert.equal(f.assistant.computers.leases.get(adminOwner)?.holders.size, 2);
+
+  const histA = await settled(f.admin, convA, msgA.id);
+  assert.equal(histA.messages[0].state, 'completed');
+  // While B is still held, the container remains busy (only A's holder was released).
+  await until(() => f.assistant.computers.leases.get(adminOwner)?.holders.size === 1);
+  assert.equal(f.assistant.computers.leases.get(adminOwner)?.state, 'busy');
+
+  releaseConvB();
+  const histB = await settled(f.admin, convB, msgB.id);
+  assert.equal(histB.messages[0].state, 'completed');
+  await until(() => f.assistant.computers.leases.get(adminOwner)?.state === 'idle');
+  assert.equal(f.assistant.docker.created, 1);
+
+  const textA = histA.events.find(e => e.type === 'reply').data.text;
+  const textB = histB.events.find(e => e.type === 'reply').data.text;
+  assert.match(textA, /\/sessions\/[a-f0-9]{16}\|session-A$/);
+  assert.match(textB, /\/sessions\/[a-f0-9]{16}\|session-B$/);
+  assert.notEqual(textA.split('|')[0].slice(2), textB.split('|')[0].slice(2), 'each session gets its own /workspace/sessions/<hash> cwd');
+});

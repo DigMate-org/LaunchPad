@@ -36,7 +36,7 @@ export const commentMediaSchema = {
 
 export const assistantCommentMediaSchema = {
   type: 'array', maxItems: maxFiles, uniqueItems: true, items: { type: 'string' },
-  description: 'Optional media sources explicitly selected to attach in Markdown body text (Issues, pull requests, comments, and reviews): authorized Feishu attachments as "resource:<resource_id>" (from list_message_resources) and/or assistant computer files as "workspace:<path>" (/workspace-relative, /workspace/..., /tmp/..., or ~/..., for example ffmpeg keyframes or resized screenshots). Reference images (PNG, JPEG, GIF, WebP; up to 5 MiB each) with ![Description](resource:<id>) or ![Description](workspace:<path>), and videos (MP4, WebM; up to 20 MiB each; 30 MiB total across up to 8 files) with [Description](resource:<id>) or [Description](workspace:<path>). Percent-encode spaces and parentheses in the link. Inspect files for secrets before publishing.',
+  description: 'Optional media sources explicitly selected to attach in Markdown body text (Issues, pull requests, comments, and reviews): authorized Feishu attachments as "resource:<resource_id>" (from list_message_resources) and/or assistant computer files as "workspace:<path>" (relative to your session working directory under /workspace, or an explicit /workspace/..., /tmp/..., or ~/... path, for example ffmpeg keyframes or resized screenshots). Reference images (PNG, JPEG, GIF, WebP; up to 5 MiB each) with ![Description](resource:<id>) or ![Description](workspace:<path>), and videos (MP4, WebM; up to 20 MiB each; 30 MiB total across up to 8 files) with [Description](resource:<id>) or [Description](workspace:<path>). Percent-encode spaces and parentheses in the link. Inspect files for secrets before publishing.',
 };
 
 const format = (path: string) => extname(path).slice(1).toLowerCase().replace(/^jpeg$/, 'jpg');
@@ -69,13 +69,16 @@ class MediaInputError extends TaskError {
  * Validates and canonicalizes an assistant computer media path (/workspace-relative, /workspace/..., /tmp/..., ~/...,
  * or /home/assistant/...). Strictly confined to assistant mode; task workspaces never call this.
  */
-export function normalizeAssistantMediaPath(raw: string): string {
+export function normalizeAssistantMediaPath(raw: string, baseDir = '/workspace'): string {
   if (typeof raw !== 'string' || !raw || raw.length > 1024 || /[\\\x00-\x1f\x7f]/.test(raw)) {
     throw new MediaInputError('Use a valid assistant computer media path under /workspace, /tmp or ~/.');
   }
   if (raw.startsWith(resourcePrefix) || raw.startsWith(mediaPrefix)) {
     throw new MediaInputError(`Invalid assistant workspace media path ${JSON.stringify(raw)}.`);
   }
+  const cleanBase = typeof baseDir === 'string' && (baseDir === '/workspace' || baseDir.startsWith('/workspace/'))
+    ? baseDir.replace(/\/+$/, '') || '/workspace'
+    : '/workspace';
   let root: string;
   let rest: string;
   if (raw.startsWith('/tmp/')) {
@@ -91,7 +94,7 @@ export function normalizeAssistantMediaPath(raw: string): string {
     root = '~/';
     rest = raw.slice('/home/assistant/'.length);
   } else if (!raw.startsWith('/') && raw !== '~' && !/^[a-z][a-z\d+.-]*:/i.test(raw)) {
-    root = '/workspace/';
+    root = cleanBase + '/';
     rest = raw;
   } else {
     throw new MediaInputError(`Assistant media path ${JSON.stringify(raw)} must be inside /workspace, /tmp or ~/.`);
@@ -118,7 +121,7 @@ function selectedTaskPaths(value: unknown): string[] {
   return value;
 }
 
-function selectedAssistantSources(value: unknown): string[] {
+function selectedAssistantSources(value: unknown, baseDir?: string): string[] {
   if (value === undefined) return [];
   if (!Array.isArray(value) || value.length > maxFiles)
     throw new MediaInputError(`Select up to ${maxFiles} distinct media sources in media.`);
@@ -137,7 +140,7 @@ function selectedAssistantSources(value: unknown): string[] {
       normalized = resourcePrefix + id;
     } else {
       const rawPath = item.startsWith(mediaPrefix) ? item.slice(mediaPrefix.length) : item;
-      const assistantPath = normalizeAssistantMediaPath(rawPath);
+      const assistantPath = normalizeAssistantMediaPath(rawPath, baseDir);
       const ext = format(assistantPath);
       if (ext && !hostedMediaType(ext)) {
         throw new MediaInputError(`Unsupported media format for ${JSON.stringify(item)}. Use PNG, JPEG, GIF, WebP, MP4 or WebM.`);
@@ -162,11 +165,11 @@ function knownSourceFormat(source: string, mode: MediaPlanMode): string | null {
 }
 
 /** Keep the source Markdown, including code and ordinary destinations. Ambiguous repeated source spans are refused. */
-export function planMarkdownMedia(texts: string[], value: unknown, options: { mode?: MediaPlanMode } = {}) {
+export function planMarkdownMedia(texts: string[], value: unknown, options: { mode?: MediaPlanMode; baseDir?: string } = {}) {
   const mode: MediaPlanMode = options.mode ?? 'task_workspace';
   if (!Array.isArray(texts) || texts.some(text => typeof text !== 'string'))
     throw new MediaInputError('Use Markdown strings for media references.');
-  const paths = mode === 'assistant' ? selectedAssistantSources(value) : selectedTaskPaths(value);
+  const paths = mode === 'assistant' ? selectedAssistantSources(value, options.baseDir) : selectedTaskPaths(value);
   type Reference = { path: string; destination: string; href: string; count: number; text: string; tokenType: 'image' | 'link' };
   type Edit = Reference & { start: number; raw: string };
   const linked = new Set<string>();
@@ -197,7 +200,7 @@ export function planMarkdownMedia(texts: string[], value: unknown, options: { mo
             throw new MediaInputError('A workspace: link contains invalid percent encoding.');
           }
           if (mode === 'assistant') {
-            try { path = mediaPrefix + normalizeAssistantMediaPath(decoded); }
+            try { path = mediaPrefix + normalizeAssistantMediaPath(decoded, options.baseDir); }
             catch (error) {
               if (!explicit) return;
               throw error;
@@ -387,7 +390,7 @@ export async function collectAssistantMedia(context: AssistantMediaContext, sour
       if (!context.computer || (context.canReadComputer && !context.canReadComputer())) {
         throw new MediaInputError('Assistant computer file reading is not available for workspace media in this conversation.');
       }
-      const assistantPath = normalizeAssistantMediaPath(source.slice(mediaPrefix.length));
+      const assistantPath = normalizeAssistantMediaPath(source.slice(mediaPrefix.length), context.computer.defaultCwd);
       const declared = format(assistantPath);
       if (declared && !hostedMediaType(declared)) {
         throw new MediaInputError(`Unsupported media format for ${JSON.stringify(source)}. Use PNG, JPEG, GIF, WebP, MP4 or WebM.`);

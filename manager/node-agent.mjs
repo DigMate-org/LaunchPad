@@ -906,7 +906,11 @@ export class NodeAgent extends EventEmitter {
         }
         await this._syncOptionalNamespace(() => this.sync.syncToolResults(computerResultOwner('assistant', owner)));
         if (Number.isSafeInteger(Number(input.home_generation))) {
-          await this._syncOptionalNamespace(() => this.sync.pullAssistantHome(owner, Number(input.home_generation)));
+          const activeLease = this.driver.assistants?.leases?.get?.(owner);
+          const sameActiveHome = activeLease?.state === 'busy' && activeLease.generation === Number(input.home_generation);
+          if (!sameActiveHome) {
+            await this._syncOptionalNamespace(() => this.sync.pullAssistantHome(owner, Number(input.home_generation)));
+          }
         }
       }
 
@@ -920,7 +924,7 @@ export class NodeAgent extends EventEmitter {
 
     if (this.sync) {
       const asstRelease = /^\/v1\/assistant-computers\/([a-f0-9]{32})\/release$/.exec(path);
-      if (asstRelease && method === 'POST' && Number.isSafeInteger(Number(result?.home_generation))) {
+      if (asstRelease && method === 'POST' && result?.state !== 'busy' && Number.isSafeInteger(Number(result?.home_generation))) {
         await this.sync.flushAssistantHome(asstRelease[1], Number(result.home_generation)).catch(() => {});
       }
     }

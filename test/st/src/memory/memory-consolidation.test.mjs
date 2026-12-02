@@ -14,7 +14,7 @@ import { ManagementAgent } from '../../../../dist/management/agent.js';
 import { RuleService } from '../../../../dist/rules/service.js';
 import { TaskCommands } from '../../../../dist/tasks/commands.js';
 import { ChannelService } from '../../../../dist/channels/service.js';
-import { AssistantComputerService } from '../../../../dist/service-roles/assistant-computers.js';
+import { AssistantComputerService, ownerId } from '../../../../dist/service-roles/assistant-computers.js';
 import { MemoryConsolidationService } from '../../../../dist/memory/consolidation-engine.js';
 import { getConsolidationState, listConsolidationRuns, personalScopeId } from '../../../../dist/memory/consolidation-storage.js';
 import { RetentionCleanup } from '../../../../dist/storage/retention.js';
@@ -347,7 +347,18 @@ test('console APIs enforce permissions, ~/memory/ redaction, retention pruning, 
   const mf = await managerFixture({ after: fn => t.after(fn) });
   t.after(() => rmSync(homesDir, { recursive: true, force: true }));
 
-  const h = await harness(t, mf.manager, {
+  let busyAssistantComputers = [];
+  let failAssistantList = false;
+  const wrappedManager = {
+    call: (method, path, input, timeout) => {
+      if (method === 'GET' && path === '/v1/assistant-computers') {
+        if (failAssistantList) return Promise.reject(new Error('manager_unreachable'));
+        return Promise.resolve({ computers: busyAssistantComputers });
+      }
+      return mf.manager.call(method, path, input, timeout);
+    },
+  };
+  const h = await harness(t, wrappedManager, {
     assistantHomes: homesDir,
     consolidation: { automatic: false },
   });
@@ -382,13 +393,45 @@ test('console APIs enforce permissions, ~/memory/ redaction, retention pruning, 
   const badSensitive = await admin('/api/identity/memory-files/content', 'PUT', { path: '.env', content: 'A=1' });
   assert.equal(badSensitive.status, 400);
 
-  // Deleting works
+  // Active rw assistant container fails closed console manual PUT/DELETE with 409 assistant_computer_busy
+  const adminPrincipal = h.store.get("SELECT id FROM principals WHERE kind='human' LIMIT 1").id;
+  const adminOwner = ownerId({ kind: 'person', subject: adminPrincipal, tenant: '' });
+  busyAssistantComputers = [{ owner: adminOwner, state: 'busy', home: { mode: 'rw' } }];
+  const busyPut = await admin('/api/identity/memory-files/content', 'PUT', { path: 'prefs/style.md', content: 'conflict' });
+  assert.equal(busyPut.status, 409);
+  assert.equal(busyPut.value.error, 'assistant_computer_busy');
+  const busyDel = await admin('/api/identity/memory-files/content', 'DELETE', { path: 'prefs/style.md' });
+  assert.equal(busyDel.status, 409);
+  assert.equal(busyDel.value.error, 'assistant_computer_busy');
+
+  // Even when assistant_homes.over_limit flipped to 1 (prepared.mode='ro'), DELETE MUST still fail closed if a sibling
+  // still holds the container mounted rw; once the container mounts ro (or exits), DELETE succeeds to recover quota.
+  h.store.run('UPDATE assistant_homes SET over_limit=1 WHERE owner=?', adminOwner);
+  const busyOverLimitDel = await admin('/api/identity/memory-files/content', 'DELETE', { path: 'prefs/style.md' });
+  assert.equal(busyOverLimitDel.status, 409);
+  assert.equal(busyOverLimitDel.value.error, 'assistant_computer_busy');
+  // Unreachable manager also fails closed on both PUT and DELETE (never assumes idle).
+  busyAssistantComputers = [];
+  failAssistantList = true;
+  const downDel = await admin('/api/identity/memory-files/content', 'DELETE', { path: 'prefs/style.md' });
+  assert.equal(downDel.status, 409);
+  assert.equal(downDel.value.error, 'assistant_computer_busy');
+  h.store.run('UPDATE assistant_homes SET over_limit=0 WHERE owner=?', adminOwner);
+  const downPut = await admin('/api/identity/memory-files/content', 'PUT', { path: 'prefs/style.md', content: 'while-down' });
+  assert.equal(downPut.status, 409);
+  assert.equal(downPut.value.error, 'assistant_computer_busy');
+  failAssistantList = false;
+
+  // Deleting works when over_limit=1 and the running container is mounted ro (quota recovery)
+  h.store.run('UPDATE assistant_homes SET over_limit=1 WHERE owner=?', adminOwner);
+  busyAssistantComputers = [{ owner: adminOwner, state: 'busy', home: { mode: 'ro' } }];
   const delMem = await admin('/api/identity/memory-files/content', 'DELETE', { path: 'prefs/style.md' });
   assert.equal(delMem.status, 200);
   assert.equal(delMem.value.deleted, true);
+  busyAssistantComputers = [];
+  h.store.run('UPDATE assistant_homes SET over_limit=0 WHERE owner=?', adminOwner);
 
   // 2. Group ~/memory/ + group consolidation settings + disable cascade cleanup
-  const adminPrincipal = h.store.get("SELECT id FROM principals WHERE kind='human' LIMIT 1").id;
   const { chatId } = seedFeishuGroup(h.store, adminPrincipal, '101', shared.id);
 
   const groupSettings = await admin(`/api/channels/chats/${chatId}/memory-consolidation`, 'PUT', {

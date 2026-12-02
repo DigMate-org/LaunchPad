@@ -96,6 +96,7 @@ export interface AssistantPlacementRecord {
   epoch: number;
   generation: number;
   turn: string | null;
+  turns: string[];
   state: 'acquiring' | 'busy' | 'idle' | 'migrating' | 'releasing';
   lease_expires_at: number;
   affinity_until: number;
@@ -164,13 +165,16 @@ function rowToBinding(row: Row): RepositoryNodeBinding {
   };
 }
 
-function rowToPlacement(row: Row): AssistantPlacementRecord {
+function rowToPlacement(row: Row, turns?: string[]): AssistantPlacementRecord {
+  const legacyTurn = row.turn ? String(row.turn) : null;
+  const activeTurns = turns !== undefined ? turns : legacyTurn ? [legacyTurn] : [];
   return {
     owner: String(row.owner),
     node_id: String(row.node_id),
     epoch: Number(row.epoch),
     generation: Number(row.generation),
-    turn: row.turn ? String(row.turn) : null,
+    turn: activeTurns[0] ?? legacyTurn,
+    turns: activeTurns,
     state: String(row.state) as AssistantPlacementRecord['state'],
     lease_expires_at: Number(row.lease_expires_at),
     affinity_until: Number(row.affinity_until),
@@ -258,6 +262,21 @@ export function clusterStorage(store: Store): void {
       updated_at TEXT NOT NULL
     );
     CREATE INDEX IF NOT EXISTS assistant_placements_node ON assistant_placements(node_id, state, lease_expires_at);
+
+    CREATE TABLE IF NOT EXISTS assistant_placement_turns(
+      owner TEXT NOT NULL REFERENCES assistant_placements(owner) ON DELETE CASCADE,
+      turn TEXT NOT NULL,
+      state TEXT NOT NULL CHECK(state IN ('acquiring','busy')),
+      lease_expires_at INTEGER NOT NULL,
+      updated_at TEXT NOT NULL,
+      PRIMARY KEY(owner, turn)
+    );
+    CREATE INDEX IF NOT EXISTS assistant_placement_turns_owner_exp ON assistant_placement_turns(owner, lease_expires_at);
+
+    INSERT OR IGNORE INTO assistant_placement_turns(owner, turn, state, lease_expires_at, updated_at)
+    SELECT owner, turn, state, lease_expires_at, updated_at
+    FROM assistant_placements
+    WHERE turn IS NOT NULL AND state IN ('acquiring','busy');
 
     CREATE TABLE IF NOT EXISTS environment_operation_nodes(
       operation_id TEXT PRIMARY KEY REFERENCES environment_operations(id) ON DELETE CASCADE,
@@ -1094,6 +1113,10 @@ export class ClusterStore {
         nowIso,
         nodeId,
       );
+      this.store.run(
+        'DELETE FROM assistant_placement_turns WHERE owner IN (SELECT owner FROM assistant_placements WHERE node_id=?)',
+        nodeId,
+      );
       this.store.run('DELETE FROM assistant_placements WHERE node_id=?', nodeId);
       this.store.audit(actor, 'cluster.node.revoked', nodeId);
     });
@@ -1427,23 +1450,52 @@ export class ClusterStore {
       }));
   }
 
-  // ---- Assistant Computer Single-Writer Placement (CAS) ----
+  // ---- Assistant Computer Placement & Multi-Turn Reference Counting (CAS) ----
+
+  private placementTurns(owner: string): string[] {
+    return this.store
+      .all('SELECT turn FROM assistant_placement_turns WHERE owner=? ORDER BY updated_at ASC, turn ASC', owner)
+      .map(r => String(r.turn));
+  }
 
   getAssistantPlacement(owner: string): AssistantPlacementRecord | null {
     const row = this.store.get('SELECT * FROM assistant_placements WHERE owner=?', owner);
-    return row ? rowToPlacement(row) : null;
+    if (!row) return null;
+    const turns = this.placementTurns(owner);
+    return rowToPlacement(row, turns);
   }
 
   listAssistantPlacements(nodeId?: string): AssistantPlacementRecord[] {
     const rows = nodeId
       ? this.store.all('SELECT * FROM assistant_placements WHERE node_id=? ORDER BY updated_at DESC', nodeId)
       : this.store.all('SELECT * FROM assistant_placements ORDER BY updated_at DESC');
-    return rows.map(rowToPlacement);
+    if (!rows.length) return [];
+    const byOwner = new Map<string, string[]>();
+    const turnRows = nodeId
+      ? this.store.all(
+          `SELECT t.owner, t.turn FROM assistant_placement_turns t
+           JOIN assistant_placements p ON p.owner=t.owner
+           WHERE p.node_id=?
+           ORDER BY t.updated_at ASC, t.turn ASC`,
+          nodeId,
+        )
+      : this.store.all('SELECT owner, turn FROM assistant_placement_turns ORDER BY updated_at ASC, turn ASC');
+    for (const r of turnRows) {
+      const owner = String(r.owner);
+      let list = byOwner.get(owner);
+      if (!list) {
+        list = [];
+        byOwner.set(owner, list);
+      }
+      list.push(String(r.turn));
+    }
+    return rows.map(row => rowToPlacement(row, byOwner.get(String(row.owner)) ?? []));
   }
 
   /**
    * Picks the best online, non-draining node for an assistant computer turn.
-   * Respects warm-session affinity to the current placement node when healthy and within `affinity_until`.
+   * Pins active (`busy` / `acquiring`) placements to their current online node so concurrent turns
+   * share one container without cross-node split-brain, and respects warm-session affinity while idle.
    */
   selectAssistantNode(
     owner: string,
@@ -1458,7 +1510,7 @@ export class ClusterStore {
     const existing = this.getAssistantPlacement(owner);
     if (existing) {
       const currentNode = nodes.find(n => n.id === existing.node_id);
-      if (currentNode && (existing.state === 'busy' || existing.affinity_until > now)) {
+      if (currentNode && (['busy', 'acquiring'].includes(existing.state) || existing.affinity_until > now)) {
         return { nodeId: currentNode.id, existing };
       }
     }
@@ -1490,13 +1542,15 @@ export class ClusterStore {
     affinityMs?: number;
     now?: number;
   }):
-    | { action: 'busy'; node_id: string; epoch: number; turn: string | null }
-    | { action: 'acquire'; node_id: string; epoch: number; reused_placement: boolean }
+    | { action: 'busy'; reason?: 'owner_busy' | 'owner_incompatible'; node_id: string; epoch: number; turn: string | null }
+    | { action: 'acquire'; node_id: string; epoch: number; reused_placement: boolean; prior_turns: string[] }
     | { action: 'migrate'; from_node_id: string; to_node_id: string; epoch: number; previous_generation: number; previous_lease_expired: boolean } {
     const now = input.now ?? this.now();
     const nowIso = new Date(now).toISOString();
     const leaseTtlMs = input.leaseTtlMs ?? DEFAULT_ASSISTANT_LEASE_TTL_MS;
     const affinityMs = input.affinityMs ?? DEFAULT_ASSISTANT_AFFINITY_MS;
+    const turnLeaseExpiresAt = now + leaseTtlMs;
+    const nextAffinityUntil = now + affinityMs;
 
     return this.store.transaction(() => {
       const existing = this.getAssistantPlacement(input.owner);
@@ -1508,31 +1562,114 @@ export class ClusterStore {
           input.targetNodeId,
           input.generation,
           input.turn,
-          now + leaseTtlMs,
-          now + affinityMs,
+          turnLeaseExpiresAt,
+          nextAffinityUntil,
           nowIso,
         );
-        return { action: 'acquire' as const, node_id: input.targetNodeId, epoch: 1, reused_placement: false };
+        this.store.run(
+          `INSERT INTO assistant_placement_turns(owner,turn,state,lease_expires_at,updated_at)
+           VALUES(?,?,'acquiring',?,?)`,
+          input.owner,
+          input.turn,
+          turnLeaseExpiresAt,
+          nowIso,
+        );
+        return { action: 'acquire' as const, node_id: input.targetNodeId, epoch: 1, reused_placement: false, prior_turns: [] as string[] };
       }
 
-      const activeLease = existing.lease_expires_at > now;
-      if (['busy', 'acquiring', 'migrating', 'releasing'].includes(existing.state) && activeLease) {
-        if (existing.turn === input.turn && existing.node_id === input.targetNodeId) {
+      // Migration and final remote flush-sync locks stay strictly exclusive until complete or expired.
+      if (['migrating', 'releasing'].includes(existing.state) && existing.lease_expires_at > now) {
+        return { action: 'busy' as const, reason: 'owner_busy' as const, node_id: existing.node_id, epoch: existing.epoch, turn: existing.turn };
+      }
+
+      // Prune expired turn leases for this owner before checking active holders.
+      this.store.run(
+        'DELETE FROM assistant_placement_turns WHERE owner=? AND lease_expires_at<=?',
+        input.owner,
+        now,
+      );
+      const liveTurns = this.store.all(
+        'SELECT turn, state, lease_expires_at FROM assistant_placement_turns WHERE owner=? ORDER BY updated_at ASC, turn ASC',
+        input.owner,
+      );
+
+      if (['busy', 'acquiring'].includes(existing.state) && liveTurns.length > 0) {
+        const priorTurns = liveTurns.map(r => String(r.turn)).filter(t => t !== input.turn);
+        const sameTurn = liveTurns.find(r => String(r.turn) === input.turn);
+        if (sameTurn) {
+          if (existing.node_id === input.targetNodeId && (liveTurns.length === 1 || existing.generation === input.generation)) {
+            this.store.run(
+              `UPDATE assistant_placement_turns SET lease_expires_at=?, updated_at=?
+               WHERE owner=? AND turn=?`,
+              turnLeaseExpiresAt,
+              nowIso,
+              input.owner,
+              input.turn,
+            );
+            const maxExp = Math.max(
+              turnLeaseExpiresAt,
+              ...liveTurns.filter(r => String(r.turn) !== input.turn).map(r => Number(r.lease_expires_at)),
+            );
+            this.store.run(
+              `UPDATE assistant_placements
+               SET generation=?, lease_expires_at=?, affinity_until=?, updated_at=?
+               WHERE owner=? AND epoch=?`,
+              input.generation,
+              maxExp,
+              Math.max(existing.affinity_until, nextAffinityUntil),
+              nowIso,
+              input.owner,
+              existing.epoch,
+            );
+            return { action: 'acquire' as const, node_id: existing.node_id, epoch: existing.epoch, reused_placement: true, prior_turns: priorTurns };
+          }
+          return {
+            action: 'busy' as const,
+            reason: existing.generation !== input.generation ? ('owner_incompatible' as const) : ('owner_busy' as const),
+            node_id: existing.node_id,
+            epoch: existing.epoch,
+            turn: existing.turn,
+          };
+        }
+
+        // Same-owner concurrent turn: reuse the active online node when HOME generation matches.
+        // Preserves single-writer HOME invariant (never splits across two nodes, never mixes generations,
+        // and never joins a draining/offline/revoked node while active turns hold an unexpired lease).
+        const existingNode = this.getNode(existing.node_id);
+        if (existing.generation === input.generation && existingNode?.status === 'online') {
           this.store.run(
-            `UPDATE assistant_placements SET generation=?, lease_expires_at=?, affinity_until=?, updated_at=?
+            `INSERT INTO assistant_placement_turns(owner,turn,state,lease_expires_at,updated_at)
+             VALUES(?,?,'acquiring',?,?)`,
+            input.owner,
+            input.turn,
+            turnLeaseExpiresAt,
+            nowIso,
+          );
+          const maxExp = Math.max(existing.lease_expires_at, turnLeaseExpiresAt);
+          this.store.run(
+            `UPDATE assistant_placements
+             SET turn=COALESCE(turn, ?), lease_expires_at=?, affinity_until=?, updated_at=?
              WHERE owner=? AND epoch=?`,
-            input.generation,
-            now + leaseTtlMs,
-            now + affinityMs,
+            input.turn,
+            maxExp,
+            Math.max(existing.affinity_until, nextAffinityUntil),
             nowIso,
             input.owner,
             existing.epoch,
           );
-          return { action: 'acquire' as const, node_id: existing.node_id, epoch: existing.epoch, reused_placement: true };
+          return { action: 'acquire' as const, node_id: existing.node_id, epoch: existing.epoch, reused_placement: true, prior_turns: priorTurns };
         }
-        return { action: 'busy' as const, node_id: existing.node_id, epoch: existing.epoch, turn: existing.turn };
+        return {
+          action: 'busy' as const,
+          reason: existing.generation !== input.generation ? ('owner_incompatible' as const) : ('owner_busy' as const),
+          node_id: existing.node_id,
+          epoch: existing.epoch,
+          turn: String(liveTurns[0]!.turn),
+        };
       }
 
+      // No live active turns remain (idle or all previous leases expired).
+      this.store.run('DELETE FROM assistant_placement_turns WHERE owner=?', input.owner);
       const nextEpoch = existing.epoch + 1;
       if (existing.node_id === input.targetNodeId) {
         const res = this.store.run(
@@ -1542,14 +1679,22 @@ export class ClusterStore {
           nextEpoch,
           input.generation,
           input.turn,
-          now + leaseTtlMs,
-          now + affinityMs,
+          turnLeaseExpiresAt,
+          nextAffinityUntil,
           nowIso,
           input.owner,
           existing.epoch,
         );
         if (Number(res.changes ?? 0) === 0) fail(409, 'assistant_placement_conflict');
-        return { action: 'acquire' as const, node_id: input.targetNodeId, epoch: nextEpoch, reused_placement: false };
+        this.store.run(
+          `INSERT INTO assistant_placement_turns(owner,turn,state,lease_expires_at,updated_at)
+           VALUES(?,?,'acquiring',?,?)`,
+          input.owner,
+          input.turn,
+          turnLeaseExpiresAt,
+          nowIso,
+        );
+        return { action: 'acquire' as const, node_id: input.targetNodeId, epoch: nextEpoch, reused_placement: false, prior_turns: [] as string[] };
       }
 
       // Cross-node migration: lock placement in 'migrating' with bumped epoch BEFORE stopping old container.
@@ -1559,7 +1704,7 @@ export class ClusterStore {
          WHERE owner=? AND epoch=?`,
         nextEpoch,
         input.turn,
-        now + leaseTtlMs,
+        turnLeaseExpiresAt,
         nowIso,
         input.owner,
         existing.epoch,
@@ -1571,7 +1716,7 @@ export class ClusterStore {
         to_node_id: input.targetNodeId,
         epoch: nextEpoch,
         previous_generation: existing.generation,
-        previous_lease_expired: !activeLease,
+        previous_lease_expired: existing.lease_expires_at <= now,
       };
     });
   }
@@ -1591,33 +1736,50 @@ export class ClusterStore {
     const leaseTtlMs = input.leaseTtlMs ?? DEFAULT_ASSISTANT_LEASE_TTL_MS;
     const affinityMs = input.affinityMs ?? DEFAULT_ASSISTANT_AFFINITY_MS;
     const nextEpoch = input.epoch + 1;
-    const res = this.store.run(
-      `UPDATE assistant_placements
-       SET node_id=?, epoch=?, generation=?, turn=?, state='acquiring', lease_expires_at=?, affinity_until=?, updated_at=?
-       WHERE owner=? AND epoch=? AND state='migrating'`,
-      input.toNodeId,
-      nextEpoch,
-      input.generation,
-      input.turn,
-      now + leaseTtlMs,
-      now + affinityMs,
-      nowIso,
-      input.owner,
-      input.epoch,
-    );
-    if (Number(res.changes ?? 0) === 0) fail(409, 'assistant_placement_conflict');
-    return nextEpoch;
+    const turnLeaseExpiresAt = now + leaseTtlMs;
+    return this.store.transaction(() => {
+      const res = this.store.run(
+        `UPDATE assistant_placements
+         SET node_id=?, epoch=?, generation=?, turn=?, state='acquiring', lease_expires_at=?, affinity_until=?, updated_at=?
+         WHERE owner=? AND epoch=? AND state='migrating'`,
+        input.toNodeId,
+        nextEpoch,
+        input.generation,
+        input.turn,
+        turnLeaseExpiresAt,
+        now + affinityMs,
+        nowIso,
+        input.owner,
+        input.epoch,
+      );
+      if (Number(res.changes ?? 0) === 0) fail(409, 'assistant_placement_conflict');
+      this.store.run('DELETE FROM assistant_placement_turns WHERE owner=?', input.owner);
+      this.store.run(
+        `INSERT INTO assistant_placement_turns(owner,turn,state,lease_expires_at,updated_at)
+         VALUES(?,?,'acquiring',?,?)`,
+        input.owner,
+        input.turn,
+        turnLeaseExpiresAt,
+        nowIso,
+      );
+      return nextEpoch;
+    });
   }
 
   casAbortAssistantMigration(owner: string, epoch: number): void {
     const nowIso = new Date(this.now()).toISOString();
-    this.store.run(
-      `UPDATE assistant_placements SET state='idle', turn=NULL, lease_expires_at=0, updated_at=?
-       WHERE owner=? AND epoch=? AND state='migrating'`,
-      nowIso,
-      owner,
-      epoch,
-    );
+    this.store.transaction(() => {
+      const res = this.store.run(
+        `UPDATE assistant_placements SET state='idle', turn=NULL, lease_expires_at=0, updated_at=?
+         WHERE owner=? AND epoch=? AND state='migrating'`,
+        nowIso,
+        owner,
+        epoch,
+      );
+      if (Number(res.changes ?? 0) > 0) {
+        this.store.run('DELETE FROM assistant_placement_turns WHERE owner=?', owner);
+      }
+    });
   }
 
   casActivateAssistantPlacement(input: {
@@ -1625,6 +1787,8 @@ export class ClusterStore {
     nodeId: string;
     epoch: number;
     turn: string;
+    /** Known pre-existing turns captured at reserve start to evict monotonically when a fence-change replaced the container. */
+    replacedTurns?: string[];
     leaseTtlMs?: number;
     affinityMs?: number;
     now?: number;
@@ -1633,17 +1797,137 @@ export class ClusterStore {
     const nowIso = new Date(now).toISOString();
     const leaseTtlMs = input.leaseTtlMs ?? DEFAULT_ASSISTANT_LEASE_TTL_MS;
     const affinityMs = input.affinityMs ?? DEFAULT_ASSISTANT_AFFINITY_MS;
+    const turnLeaseExpiresAt = now + leaseTtlMs;
+    return this.store.transaction(() => {
+      const existing = this.store.get(
+        `SELECT owner, turn, lease_expires_at, affinity_until FROM assistant_placements
+         WHERE owner=? AND node_id=? AND epoch=? AND state IN ('acquiring','busy')`,
+        input.owner,
+        input.nodeId,
+        input.epoch,
+      );
+      if (!existing) return false;
+      const staleSet = new Set((input.replacedTurns ?? []).filter(t => t && t !== input.turn));
+      for (const staleTurn of staleSet) {
+        this.store.run('DELETE FROM assistant_placement_turns WHERE owner=? AND turn=?', input.owner, staleTurn);
+      }
+      const turnRes = this.store.run(
+        `UPDATE assistant_placement_turns
+         SET state='busy', lease_expires_at=?, updated_at=?
+         WHERE owner=? AND turn=?`,
+        turnLeaseExpiresAt,
+        nowIso,
+        input.owner,
+        input.turn,
+      );
+      if (Number(turnRes.changes ?? 0) === 0) return false;
+      const maxRow = this.store.get(
+        'SELECT MAX(lease_expires_at) AS max_exp FROM assistant_placement_turns WHERE owner=?',
+        input.owner,
+      );
+      const maxExp = Math.max(turnLeaseExpiresAt, Number(maxRow?.max_exp ?? 0));
+      const existingTurn = existing.turn ? String(existing.turn) : null;
+      const nextLeadTurn = !existingTurn || staleSet.has(existingTurn) ? input.turn : existingTurn;
+      const res = this.store.run(
+        `UPDATE assistant_placements
+         SET state='busy', turn=?, lease_expires_at=?, affinity_until=?, updated_at=?
+         WHERE owner=? AND node_id=? AND epoch=? AND state IN ('acquiring','busy')`,
+        nextLeadTurn,
+        maxExp,
+        Math.max(Number(existing.affinity_until ?? 0), now + affinityMs),
+        nowIso,
+        input.owner,
+        input.nodeId,
+        input.epoch,
+      );
+      return Number(res.changes ?? 0) > 0;
+    });
+  }
+
+  /**
+   * Acquires an exclusive `releasing` lock (bumping epoch) BEFORE destroying an owner's container and flushing remote HOME,
+   * preventing concurrent turns from reserving or racing `flush-sync` during whole-container removal.
+   * Default TTL (180s) covers a full node release/delete (up to 90s) plus remote flush-sync (up to 60s) with safety margin.
+   */
+  casBeginAssistantRemoval(input: {
+    owner: string;
+    nodeId: string;
+    turn?: string | null;
+    lockTtlMs?: number;
+    /** Allows an administrative remove retry to take over a stale/failed `releasing` lock on the same node when no local removal is in flight. */
+    takeOverReleasing?: boolean;
+    now?: number;
+  }): { locked: boolean; epoch: number | null; generation: number | null } {
+    const now = input.now ?? this.now();
+    const nowIso = new Date(now).toISOString();
+    const lockExpiresAt = now + (input.lockTtlMs ?? 180_000);
+    return this.store.transaction(() => {
+      const existing = this.getAssistantPlacement(input.owner);
+      if (!existing || existing.node_id !== input.nodeId) {
+        return { locked: false, epoch: existing?.epoch ?? null, generation: existing?.generation ?? null };
+      }
+      const canTakeOverReleasing = input.takeOverReleasing === true && existing.state === 'releasing';
+      if (['migrating', 'releasing'].includes(existing.state) && existing.lease_expires_at > now && !canTakeOverReleasing) {
+        return { locked: false, epoch: existing.epoch, generation: existing.generation };
+      }
+      if (input.turn && ['idle', 'releasing', 'migrating'].includes(existing.state)) {
+        return { locked: false, epoch: existing.epoch, generation: existing.generation };
+      }
+      this.store.run('DELETE FROM assistant_placement_turns WHERE owner=? AND lease_expires_at<=?', input.owner, now);
+      if (input.turn) {
+        const hasTurn = this.store.get(
+          'SELECT 1 FROM assistant_placement_turns WHERE owner=? AND turn=?',
+          input.owner,
+          input.turn,
+        );
+        const liveTurns = this.store.all(
+          'SELECT turn FROM assistant_placement_turns WHERE owner=?',
+          input.owner,
+        );
+        if (!hasTurn && (liveTurns.length > 0 || (existing.turn && existing.turn !== input.turn))) {
+          return { locked: false, epoch: existing.epoch, generation: existing.generation };
+        }
+      }
+      const nextEpoch = existing.epoch + 1;
+      const res = this.store.run(
+        `UPDATE assistant_placements
+         SET epoch=?, state='releasing', turn=NULL, lease_expires_at=?, updated_at=?
+         WHERE owner=? AND node_id=? AND epoch=?`,
+        nextEpoch,
+        lockExpiresAt,
+        nowIso,
+        input.owner,
+        input.nodeId,
+        existing.epoch,
+      );
+      if (Number(res.changes ?? 0) === 0) {
+        return { locked: false, epoch: existing.epoch, generation: existing.generation };
+      }
+      this.store.run('DELETE FROM assistant_placement_turns WHERE owner=?', input.owner);
+      return { locked: true, epoch: nextEpoch, generation: existing.generation };
+    });
+  }
+
+  /** Refreshes the lease expiry of an owned `releasing` lock (e.g. before remote flush-sync or after an unconfirmed removal failure). */
+  casExtendAssistantReleasing(input: {
+    owner: string;
+    nodeId: string;
+    epoch: number;
+    lockTtlMs?: number;
+    now?: number;
+  }): boolean {
+    const now = input.now ?? this.now();
+    const nowIso = new Date(now).toISOString();
+    const lockExpiresAt = now + (input.lockTtlMs ?? 90_000);
     const res = this.store.run(
       `UPDATE assistant_placements
-       SET state='busy', lease_expires_at=?, affinity_until=?, updated_at=?
-       WHERE owner=? AND node_id=? AND epoch=? AND turn=? AND state IN ('acquiring','busy')`,
-      now + leaseTtlMs,
-      now + affinityMs,
+       SET lease_expires_at=?, updated_at=?
+       WHERE owner=? AND node_id=? AND epoch=? AND state='releasing'`,
+      lockExpiresAt,
       nowIso,
       input.owner,
       input.nodeId,
       input.epoch,
-      input.turn,
     );
     return Number(res.changes ?? 0) > 0;
   }
@@ -1664,28 +1948,294 @@ export class ClusterStore {
       if (
         !existing ||
         existing.node_id !== input.nodeId ||
-        existing.turn !== input.turn ||
         existing.state !== 'busy' ||
         (input.epoch !== undefined && existing.epoch !== input.epoch)
       ) {
         return { renewed: false, epoch: existing?.epoch ?? null, lease_expires_at: null };
       }
-      const res = this.store.run(
-        `UPDATE assistant_placements SET lease_expires_at=?, updated_at=?
-         WHERE owner=? AND node_id=? AND epoch=? AND turn=? AND state='busy'`,
+      const turnRes = this.store.run(
+        `UPDATE assistant_placement_turns SET lease_expires_at=?, updated_at=?
+         WHERE owner=? AND turn=? AND state='busy'`,
         leaseExpiresAt,
+        nowIso,
+        input.owner,
+        input.turn,
+      );
+      if (Number(turnRes.changes ?? 0) === 0) {
+        return { renewed: false, epoch: existing.epoch, lease_expires_at: null };
+      }
+      const maxRow = this.store.get(
+        'SELECT MAX(lease_expires_at) AS max_exp FROM assistant_placement_turns WHERE owner=?',
+        input.owner,
+      );
+      const maxExp = Math.max(leaseExpiresAt, Number(maxRow?.max_exp ?? 0));
+      this.store.run(
+        `UPDATE assistant_placements SET lease_expires_at=?, updated_at=?
+         WHERE owner=? AND node_id=? AND epoch=? AND state='busy'`,
+        maxExp,
         nowIso,
         input.owner,
         input.nodeId,
         existing.epoch,
-        input.turn,
       );
       return {
-        renewed: Number(res.changes ?? 0) > 0,
+        renewed: true,
         epoch: existing.epoch,
         lease_expires_at: leaseExpiresAt,
       };
     });
+  }
+
+  casReleaseAssistantTurn(input: {
+    owner: string;
+    nodeId: string;
+    turn?: string | null;
+    epoch?: number;
+    remove?: boolean;
+    /** Set true only when the node actually destroyed the whole container (e.g. security fence revocation). */
+    removeAll?: boolean;
+    holdReleasing?: boolean;
+    affinityMs?: number;
+    now?: number;
+  }): {
+    released: boolean;
+    remaining: number;
+    state: AssistantPlacementRecord['state'] | 'removed';
+    epoch: number | null;
+    generation: number | null;
+  } {
+    const now = input.now ?? this.now();
+    const nowIso = new Date(now).toISOString();
+    const affinityUntil = now + (input.affinityMs ?? DEFAULT_ASSISTANT_AFFINITY_MS);
+    return this.store.transaction(() => {
+      const existing = this.getAssistantPlacement(input.owner);
+      if (!existing || existing.node_id !== input.nodeId) {
+        return {
+          released: false,
+          remaining: 0,
+          state: existing?.state ?? 'removed',
+          epoch: existing?.epoch ?? null,
+          generation: existing?.generation ?? null,
+        };
+      }
+      if (input.epoch !== undefined && existing.epoch !== input.epoch) {
+        return {
+          released: false,
+          remaining: existing.turns.length,
+          state: existing.state,
+          epoch: existing.epoch,
+          generation: existing.generation,
+        };
+      }
+      // Exclusive lock states (`releasing` and `migrating`) are finalized strictly by
+      // casFinishAssistantRelease / casCommitAssistantMigration / casAbortAssistantMigration;
+      // a normal turn release must never overwrite, re-epoch, or clear them.
+      if (existing.state === 'releasing' || existing.state === 'migrating') {
+        return {
+          released: false,
+          remaining: 0,
+          state: existing.state,
+          epoch: existing.epoch,
+          generation: existing.generation,
+        };
+      }
+      // An already-idle placement has no active turns: a late turn-scoped release must not
+      // bounce it back into `releasing` or trigger a duplicate flush-sync / deletion.
+      if (existing.state === 'idle' && input.turn) {
+        return {
+          released: false,
+          remaining: 0,
+          state: existing.state,
+          epoch: existing.epoch,
+          generation: existing.generation,
+        };
+      }
+      this.store.run(
+        'DELETE FROM assistant_placement_turns WHERE owner=? AND lease_expires_at<=?',
+        input.owner,
+        now,
+      );
+      if (input.remove && (input.removeAll || !input.turn)) {
+        if (input.turn) {
+          const hasTurn = this.store.get(
+            'SELECT 1 FROM assistant_placement_turns WHERE owner=? AND turn=?',
+            input.owner,
+            input.turn,
+          );
+          const liveTurns = this.store.all(
+            'SELECT turn FROM assistant_placement_turns WHERE owner=?',
+            input.owner,
+          );
+          if (!hasTurn && (liveTurns.length > 0 || (existing.turn && existing.turn !== input.turn))) {
+            return {
+              released: false,
+              remaining: liveTurns.length,
+              state: existing.state,
+              epoch: existing.epoch,
+              generation: existing.generation,
+            };
+          }
+        }
+        this.store.run('DELETE FROM assistant_placement_turns WHERE owner=?', input.owner);
+        const res = this.store.run(
+          'DELETE FROM assistant_placements WHERE owner=? AND node_id=? AND epoch=?',
+          input.owner,
+          input.nodeId,
+          existing.epoch,
+        );
+        return {
+          released: Number(res.changes ?? 0) > 0,
+          remaining: 0,
+          state: 'removed',
+          epoch: existing.epoch,
+          generation: existing.generation,
+        };
+      }
+
+      if (input.turn) {
+        const deleted = this.store.run(
+          'DELETE FROM assistant_placement_turns WHERE owner=? AND turn=?',
+          input.owner,
+          input.turn,
+        );
+        const remainingRows = this.store.all(
+          'SELECT turn, state, lease_expires_at FROM assistant_placement_turns WHERE owner=? ORDER BY updated_at ASC, turn ASC',
+          input.owner,
+        );
+        if (Number(deleted.changes ?? 0) === 0 && (remainingRows.length > 0 || (existing.turn && existing.turn !== input.turn))) {
+          return {
+            released: false,
+            remaining: remainingRows.length,
+            state: existing.state,
+            epoch: existing.epoch,
+            generation: existing.generation,
+          };
+        }
+        if (remainingRows.length > 0) {
+          const nextState: 'busy' | 'acquiring' = remainingRows.some(r => String(r.state) === 'busy') ? 'busy' : 'acquiring';
+          const maxExp = Math.max(...remainingRows.map(r => Number(r.lease_expires_at)));
+          this.store.run(
+            `UPDATE assistant_placements
+             SET state=?, turn=?, lease_expires_at=?, updated_at=?
+             WHERE owner=? AND node_id=? AND epoch=?`,
+            nextState,
+            String(remainingRows[0]!.turn),
+            maxExp,
+            nowIso,
+            input.owner,
+            input.nodeId,
+            existing.epoch,
+          );
+          return {
+            released: true,
+            remaining: remainingRows.length,
+            state: nextState,
+            epoch: existing.epoch,
+            generation: existing.generation,
+          };
+        }
+      } else {
+        this.store.run('DELETE FROM assistant_placement_turns WHERE owner=?', input.owner);
+      }
+
+      if (input.holdReleasing) {
+        const nextEpoch = existing.epoch + 1;
+        const res = this.store.run(
+          `UPDATE assistant_placements
+           SET epoch=?, state='releasing', turn=NULL, lease_expires_at=?, affinity_until=?, updated_at=?
+           WHERE owner=? AND node_id=? AND epoch=?`,
+          nextEpoch,
+          now + 90_000,
+          affinityUntil,
+          nowIso,
+          input.owner,
+          input.nodeId,
+          existing.epoch,
+        );
+        return {
+          released: Number(res.changes ?? 0) > 0,
+          remaining: 0,
+          state: 'releasing',
+          epoch: nextEpoch,
+          generation: existing.generation,
+        };
+      }
+
+      if (input.remove) {
+        const res = this.store.run(
+          'DELETE FROM assistant_placements WHERE owner=? AND node_id=? AND epoch=?',
+          input.owner,
+          input.nodeId,
+          existing.epoch,
+        );
+        return {
+          released: Number(res.changes ?? 0) > 0,
+          remaining: 0,
+          state: 'removed',
+          epoch: existing.epoch,
+          generation: existing.generation,
+        };
+      }
+
+      const res = this.store.run(
+        `UPDATE assistant_placements
+         SET state='idle', turn=NULL, lease_expires_at=0, affinity_until=?, updated_at=?
+         WHERE owner=? AND node_id=? AND epoch=?`,
+        affinityUntil,
+        nowIso,
+        input.owner,
+        input.nodeId,
+        existing.epoch,
+      );
+      return {
+        released: Number(res.changes ?? 0) > 0,
+        remaining: 0,
+        state: 'idle',
+        epoch: existing.epoch,
+        generation: existing.generation,
+      };
+    });
+  }
+
+  casFinishAssistantRelease(input: {
+    owner: string;
+    nodeId: string;
+    epoch: number;
+    /** When true, deletes the placement row upon releasing the exclusive `releasing` lock instead of transitioning to idle. */
+    remove?: boolean;
+    affinityMs?: number;
+    now?: number;
+  }): boolean {
+    const now = input.now ?? this.now();
+    const nowIso = new Date(now).toISOString();
+    const affinityUntil = now + (input.affinityMs ?? DEFAULT_ASSISTANT_AFFINITY_MS);
+    if (input.remove) {
+      return this.store.transaction(() => {
+        const res = this.store.run(
+          `DELETE FROM assistant_placements
+           WHERE owner=? AND node_id=? AND epoch=? AND state='releasing'`,
+          input.owner,
+          input.nodeId,
+          input.epoch,
+        );
+        if (Number(res.changes ?? 0) > 0) {
+          this.store.run('DELETE FROM assistant_placement_turns WHERE owner=?', input.owner);
+          return true;
+        }
+        return false;
+      });
+    }
+    const res = this.store.run(
+      `UPDATE assistant_placements
+       SET state='idle', turn=NULL, lease_expires_at=0, affinity_until=?, updated_at=?
+       WHERE owner=? AND node_id=? AND epoch=? AND state='releasing'`,
+      affinityUntil,
+      nowIso,
+      input.owner,
+      input.nodeId,
+      input.epoch,
+    );
+    return Number(res.changes ?? 0) > 0;
   }
 
   casReleaseAssistantPlacement(input: {
@@ -1697,43 +2247,21 @@ export class ClusterStore {
     affinityMs?: number;
     now?: number;
   }): boolean {
-    const now = input.now ?? this.now();
-    const nowIso = new Date(now).toISOString();
-    const affinityUntil = now + (input.affinityMs ?? DEFAULT_ASSISTANT_AFFINITY_MS);
-    return this.store.transaction(() => {
-      const existing = this.getAssistantPlacement(input.owner);
-      if (!existing || existing.node_id !== input.nodeId) return false;
-      if (input.turn && existing.turn && existing.turn !== input.turn) return false;
-      if (input.epoch !== undefined && existing.epoch !== input.epoch) return false;
-      if (input.remove) {
-        const res = this.store.run(
-          'DELETE FROM assistant_placements WHERE owner=? AND node_id=? AND epoch=?',
-          input.owner,
-          input.nodeId,
-          existing.epoch,
-        );
-        return Number(res.changes ?? 0) > 0;
-      }
-      const res = this.store.run(
-        `UPDATE assistant_placements
-         SET state='idle', turn=NULL, lease_expires_at=0, affinity_until=?, updated_at=?
-         WHERE owner=? AND node_id=? AND epoch=?`,
-        affinityUntil,
-        nowIso,
-        input.owner,
-        input.nodeId,
-        existing.epoch,
-      );
-      return Number(res.changes ?? 0) > 0;
-    });
+    return this.casReleaseAssistantTurn(input).released;
   }
 
   deleteAssistantPlacement(owner: string, expectedNodeId?: string): void {
-    if (expectedNodeId) {
-      this.store.run('DELETE FROM assistant_placements WHERE owner=? AND node_id=?', owner, expectedNodeId);
-    } else {
-      this.store.run('DELETE FROM assistant_placements WHERE owner=?', owner);
-    }
+    this.store.transaction(() => {
+      if (expectedNodeId) {
+        const res = this.store.run('DELETE FROM assistant_placements WHERE owner=? AND node_id=?', owner, expectedNodeId);
+        if (Number(res.changes ?? 0) > 0) {
+          this.store.run('DELETE FROM assistant_placement_turns WHERE owner=?', owner);
+        }
+      } else {
+        this.store.run('DELETE FROM assistant_placement_turns WHERE owner=?', owner);
+        this.store.run('DELETE FROM assistant_placements WHERE owner=?', owner);
+      }
+    });
   }
 }
 

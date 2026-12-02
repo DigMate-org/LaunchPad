@@ -1,4 +1,4 @@
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { lstat } from 'node:fs/promises';
 import { ManagerError } from './docker.mjs';
 import { CONSERVATIVE_FALLBACK_CPUS, CONSERVATIVE_FALLBACK_MEMORY_MB, clampMemoryToHost, hostMemoryCap, resourceBounds, validResource } from './computer-resources.mjs';
@@ -7,16 +7,27 @@ import { SSH_AGENT_TYPES, SSH_COMMAND_TYPES, validSshGrant } from '../runner/ssh
 import { SECRET_AGENT_TYPES, SECRET_COMMAND_TYPES, validSecretGrant } from '../runner/secret-config.mjs';
 
 /**
- * Assistant computers (#457): one short-lived container per conversation owner (a group, or a person's private chats and
- * console conversations), created by the trusted manager beside the other containers. The control plane decides the owner,
- * its authorization fence and its HOME generation; the model never names a container, volume or path.
+ * Assistant computers (#457, #1491): one short-lived container per conversation owner (a group, or a person's private
+ * chats and console conversations), created by the trusted manager beside the other containers. The control plane
+ * decides the owner, its authorization fence and its HOME generation; the model never names a container, volume or path.
  *
  * Lifecycle of an owner's lease, in memory only (a manager restart removes every assistant container):
- * - acquire: the turn that first needs the computer marks it busy, reusing an idle container of the same fence, HOME
- *   generation, HOME mode and resources that has not outlived max_lifetime; anything else is removed and created again;
- * - renew: the control plane renews a busy lease while its turn runs (model thinking included); a command in flight
- *   counts as use too. A busy lease that stops being renewed belongs to a stopped control plane and is removed;
- * - release: the turn ended; its processes end, the container stays and its idle timer starts;
+ * - acquire: multiple concurrent turns of the same owner share one container (tracked in lease.holders, up to
+ *   maxHoldersPerOwner) as long as fence, HOME generation, HOME mode, harness and exclusive requirements are compatible;
+ *   an idle container is reused when all config (resources, image, env, project_tools, egress, lifetime) still matches.
+ *   While active holders exist, non-security incompatibilities (HOME generation, HOME mode, harness upgrade, exclusive
+ *   overlap, or tainted pending cleanup) never discard the running container and instead queue the newcomer
+ *   (`owner_incompatible` / `owner_exclusive`); a changed authorization `fence` is the sole documented security
+ *   exception that replaces the container immediately;
+ * - renew: the control plane renews each active turn's holder while it runs (model thinking included); an in-flight
+ *   operation counts as use too. An individual holder that stops renewing is evicted via scoped reap; if all holders
+ *   are abandoned the container is removed;
+ * - release: when other holders remain active, only the departing turn's unshared workspace_ids are reaped and SSH
+ *   config is narrowed to the remaining holders' union; if a scoped cleanup fails while sibling holders remain live,
+ *   only the departing holder is detached and the lease is marked tainted (`needsDiscardOnIdle`) so the container is
+ *   discarded fail-closed once the last active holder finishes (never killing live siblings mid-turn). When the last
+ *   holder releases cleanly, all container processes are reaped, the journal and SSH config are cleared, and the idle
+ *   timer starts;
  * - idle for idle_minutes, idle past max_lifetime, a changed fence or an explicit removal: removed at once (SIGKILL).
  * Capacity is max_containers: an idle container used longest ago gives way, otherwise new owners wait in arrival order.
  *
@@ -28,6 +39,8 @@ import { SECRET_AGENT_TYPES, SECRET_COMMAND_TYPES, validSecretGrant } from '../r
  */
 const mib = 1024 * 1024, ownerPattern = /^[a-f0-9]{32}$/, idPattern = /^[a-f0-9]{48}$/, turnPattern = /^[A-Za-z0-9_-]{1,64}$/;
 export const assistantHome = '/home/assistant';
+// Maximum concurrent turns sharing a single owner's assistant computer container (#1491).
+export const maxHoldersPerOwner = 8;
 // Timers and capacity, then each computer's resources and egress: the project computers' resources in the same bounds,
 // plus the working directory limit. /workspace and /tmp are ephemeral disk-backed Docker volumes so large checkouts and
 // builds (default 20 GiB) do not consume the container's 16 GiB RAM limit (#1279).
@@ -42,11 +55,11 @@ const resourcesOf = settings => Object.fromEntries(resourceKeys.map(key => [key,
 export const abandonAfterMs = 120_000;
 // A waiting owner keeps its place while it asks again within this time; the control plane retries every 2 s.
 const ticketMs = 15_000;
-// Runner operations an assistant computer accepts: a shell command in /workspace, file access below HOME, /workspace and /tmp,
-// and control-plane staged repository archive extraction into /workspace or /tmp.
+// Runner operations an assistant computer accepts: a shell command in /workspace (or a session subdir), file access
+// below HOME, /workspace and /tmp, and control-plane staged repository archive extraction into /workspace or /tmp.
 const types = ['command', 'assistant_list', 'assistant_read', 'assistant_write', 'assistant_delete', 'assistant_archive_stage', 'assistant_archive_extract', 'assistant_archive_pack', 'assistant_archive_read', 'assistant_archive_cleanup'];
 const keys = {
-  command: ['command', 'timeout_ms', 'keep_background'],
+  command: ['command', 'timeout_ms', 'keep_background', 'workspace_id', 'cwd'],
   assistant_list: ['path', 'recursive'],
   assistant_read: ['path', 'offset', 'limit'],
   assistant_write: ['path', 'base64', 'offset'],
@@ -58,11 +71,29 @@ const keys = {
   assistant_archive_cleanup: ['pack_id'],
 };
 
+function validCommandCwd(value) {
+  if (typeof value !== 'string' || !value || value.length > 4096 || value.includes('\0') || value.includes('\\')) return false;
+  if (value === '/workspace') return true;
+  if (!value.startsWith('/workspace/')) return false;
+  const segments = value.slice('/workspace/'.length).split('/');
+  return segments.length > 0 && segments.every(seg => seg && seg !== '.' && seg !== '..' && seg !== '.runner-journal' && seg !== '.bot-bg');
+}
+
+function defaultHolderWorkspaceId(owner, turn) {
+  return createHash('sha256').update(`assistant-holder:${owner}:${turn}`).digest('hex').slice(0, 48);
+}
+
+function makeHolder(turn, workspaceId, now, harness, exclusive = false) {
+  return { turn, workspace_id: workspaceId, workspace_ids: new Set([workspaceId]), renewed: now, inflight: 0, harness, exclusive, sshTargets: [] };
+}
+
 function validateCall(call, harness = false) {
   if(harness&&(call?.type==='workspace_init'||call?.type==='reap'||call?.type?.startsWith('workspace_agent_')||call?.type?.startsWith('workspace_harness_'))){validateProjectCall(call);return;}
   if (!call || typeof call !== 'object' || !types.includes(call.type) || Object.keys(call).some(k => k !== 'type' && !keys[call.type].includes(k))) throw new ManagerError('invalid_runner_request', 400);
   if (call.timeout_ms != null && !(Number.isSafeInteger(call.timeout_ms) && call.timeout_ms > 0)) throw new ManagerError('invalid_runner_request', 400);
   if (call.keep_background !== undefined && typeof call.keep_background !== 'boolean') throw new ManagerError('invalid_runner_request', 400);
+  if (call.type === 'command' && call.workspace_id !== undefined && !idPattern.test(call.workspace_id || '')) throw new ManagerError('invalid_runner_request', 400);
+  if (call.type === 'command' && call.cwd !== undefined && !validCommandCwd(call.cwd)) throw new ManagerError('invalid_runner_request', 400);
   if (['assistant_list', 'assistant_read', 'assistant_write', 'assistant_delete', 'assistant_archive_pack'].includes(call.type) && (typeof call.path !== 'string' || !call.path || call.path.length > 4096 || call.path.includes('\0'))) throw new ManagerError('invalid_runner_request', 400);
   if (call.type === 'assistant_list' && call.recursive !== undefined && typeof call.recursive !== 'boolean') throw new ManagerError('invalid_runner_request', 400);
   if (['assistant_archive_stage', 'assistant_archive_extract'].includes(call.type) && !idPattern.test(call.stage_id || '')) throw new ManagerError('invalid_runner_request', 400);
@@ -115,11 +146,12 @@ export function validateAssistantSettings(input, host = null) {
 
 export class AssistantComputers {
   /** homes: where the HOME volume is mounted in the manager (read-only), to find its name and check a generation exists. */
-  constructor({ docker, db, deployment, image, homes = '/assistant-homes', agentTools, modelGateway = null, runnerSocket = null, projectToolsMount = null, projectToolsVolume = null, skillStoreMount = null, skillStoreVolume = null, resultMount, globalEnvironment = null, disk = null, allocatedMemoryMb = null }) {
+  constructor({ docker, db, deployment, image, homes = '/assistant-homes', agentTools, modelGateway = null, runnerSocket = null, projectToolsMount = null, projectToolsVolume = null, skillStoreMount = null, skillStoreVolume = null, resultMount, globalEnvironment = null, disk = null, allocatedMemoryMb = null, maxHoldersPerOwner: holderLimit = maxHoldersPerOwner }) {
     this.docker = docker; this.db = db; this.deployment = deployment; this.image = image; this.homes = homes; this.agentTools=agentTools; this.modelGateway = modelGateway; this.runnerSocket = runnerSocket; this.projectToolsMount = projectToolsMount; this.projectToolsVolume = projectToolsVolume; this.skillStoreMount = skillStoreMount; this.skillStoreVolume = skillStoreVolume; this.resultMount=resultMount;
     this.globalEnvironment = globalEnvironment; this.disk = disk; this.allocatedMemoryMb = allocatedMemoryMb; this.lastHost = null;
-    // owner -> lease; owner -> pending removal; owner -> serialized operations; waiting: owners queued for capacity.
-    this.leases = new Map(); this.removing = new Map(); this.locks = new Map(); this.waiting = [];
+    this.maxHoldersPerOwner = Number.isSafeInteger(holderLimit) && holderLimit >= 1 ? holderLimit : maxHoldersPerOwner;
+    // owner -> lease; owner -> pending removal; owner -> serialized operations; owner -> serialized SSH config sync; waiting: owners queued for capacity.
+    this.leases = new Map(); this.removing = new Map(); this.locks = new Map(); this.sshLocks = new Map(); this.waiting = [];
     this.db.exec('CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY,value TEXT NOT NULL)');
     // Saving used to store every key, defaults included, so a saved idle time of 5 minutes is the old default rather than a
     // choice: once, it follows the new default (#1254). A value saved from now on is kept as given.
@@ -276,6 +308,69 @@ export class AssistantComputers {
     await this.docker.request('DELETE', `/networks/${name}`).catch(error => logFailure(`assistant egress network ${name} removal failed`, error));
   }
   lock(owner, fn) { const previous = this.locks.get(owner) || Promise.resolve(), next = previous.then(fn, fn); const tail = next.catch(() => {}); this.locks.set(owner, tail); tail.then(() => { if (this.locks.get(owner) === tail) this.locks.delete(owner); }); return next; }
+  sshLock(owner, fn) { const previous = this.sshLocks.get(owner) || Promise.resolve(), next = previous.then(fn, fn); const tail = next.catch(() => {}); this.sshLocks.set(owner, tail); tail.then(() => { if (this.sshLocks.get(owner) === tail) this.sshLocks.delete(owner); }); return next; }
+  mergedSshTargets(lease) {
+    const byId = new Map();
+    const byAlias = new Map();
+    for (const holder of lease.holders.values()) {
+      for (const row of holder.sshTargets ?? []) {
+        if (byAlias.has(row.alias) && byAlias.get(row.alias) !== row.id) {
+          byId.delete(byAlias.get(row.alias));
+        }
+        byId.set(row.id, row);
+        byAlias.set(row.alias, row.id);
+      }
+    }
+    return [...byId.values()].sort((a, b) => a.alias.localeCompare(b.alias) || a.id.localeCompare(b.id));
+  }
+  async syncSshConfig(lease) {
+    if (!this.runnerSocket?.writeSshConfig && !this.runnerSocket?.clearSshConfig) return;
+    return this.sshLock(lease.owner, async () => {
+      if (lease.removed || this.leases.get(lease.owner) !== lease) return;
+      const containerName = this.name(lease.owner);
+      const targets = this.mergedSshTargets(lease);
+      if (targets.length) {
+        await this.runnerSocket?.writeSshConfig?.(containerName, targets);
+        lease.sshConfigured = true;
+      } else {
+        await this.runnerSocket?.clearSshConfig?.(containerName);
+        lease.sshConfigured = false;
+      }
+    });
+  }
+  async reapHolders(lease, removedHolders) {
+    const activeWorkspaces = new Set();
+    for (const holder of lease.holders.values()) {
+      for (const wsId of holder.workspace_ids) activeWorkspaces.add(wsId);
+    }
+    const reapWorkspaces = new Set();
+    let hadSsh = false;
+    for (const holder of removedHolders) {
+      if (holder.sshTargets?.length) hadSsh = true;
+      for (const wsId of holder.workspace_ids) {
+        if (!activeWorkspaces.has(wsId)) reapWorkspaces.add(wsId);
+      }
+    }
+    let clean = true;
+    for (const workspaceId of reapWorkspaces) {
+      const reaped = await this.docker.runner(this.name(lease.owner), { operation_id: randomBytes(24).toString('hex'), type: 'reap', workspace_id: workspaceId }).catch(error => ({ ok: false, error }));
+      if (!reaped?.ok) {
+        clean = false;
+        lease.needsDiscardOnIdle = true;
+        logFailure(`assistant computer ${lease.owner} scoped reap (${workspaceId}) failed; deferring container discard until remaining holders finish`, reaped?.error || 'no detail');
+      }
+    }
+    if ((hadSsh || lease.sshConfigured) && (this.runnerSocket?.writeSshConfig || this.runnerSocket?.clearSshConfig)) {
+      try {
+        await this.syncSshConfig(lease);
+      } catch (error) {
+        clean = false;
+        lease.needsDiscardOnIdle = true;
+        logFailure(`assistant computer ${lease.owner} ssh config sync failed; deferring container discard until remaining holders finish`, error);
+      }
+    }
+    return clean;
+  }
   async volume() {
     if (this.volumeName) return this.volumeName;
     const name = await this.docker.volumeName(this.homes).catch(() => null);
@@ -293,8 +388,33 @@ export class AssistantComputers {
     return [{ Type: 'volume', Source: volume, Target: '/opt/bot-skills', ReadOnly: true, VolumeOptions: { NoCopy: true, Subpath: 'service' } }];
   }
   view(lease) {
-    return { owner: lease.owner, state: lease.state, turn: lease.turn, fence: lease.fence, home: { generation: lease.generation, mode: lease.mode },
-      resources: lease.resources, egress: lease.egress, image: lease.image, project_tools: lease.projectTools ?? [], created_at: lease.created, used_at: lease.used, renewed_at: lease.renewed, running_operations: lease.inflight };
+    const holders = [...lease.holders.values()];
+    const renewedAt = holders.length ? Math.max(...holders.map(h => h.renewed)) : lease.renewed;
+    const runningOperations = holders.reduce((sum, h) => sum + h.inflight, 0);
+    return {
+      owner: lease.owner,
+      state: lease.state,
+      turn: holders.length ? holders[0].turn : null,
+      turns: holders.map(h => h.turn),
+      holder_count: holders.length,
+      holders: holders.map(h => ({
+        turn: h.turn,
+        workspace_id: h.workspace_id,
+        renewed_at: h.renewed,
+        running_operations: h.inflight,
+        harness: h.harness,
+      })),
+      fence: lease.fence,
+      home: { generation: lease.generation, mode: lease.mode },
+      resources: lease.resources,
+      egress: lease.egress,
+      image: lease.image,
+      project_tools: lease.projectTools ?? [],
+      created_at: lease.created,
+      used_at: lease.used,
+      renewed_at: renewedAt,
+      running_operations: runningOperations,
+    };
   }
   list() { return { computers: [...this.leases.values()].filter(l => l.state !== 'creating').map(l => this.view(l)), waiting: this.waiting.length, settings: this.settings() }; }
   /** Inspected facts of the owner's container, for the control plane's own policy check and for tests. */
@@ -337,13 +457,18 @@ export class AssistantComputers {
   }
   /**
    * The turn's computer, created when needed. Answers { state: 'ready', ... } or, without taking anything,
-   * { state: 'queued', reason: 'capacity' | 'owner_busy', position } for the caller to ask again.
+   * { state: 'queued', reason: 'capacity' | 'owner_busy' | 'owner_incompatible' | 'owner_exclusive', position }
+   * for the caller to ask again.
    */
   async acquire(owner, input) {
     this.validate(owner);
     if (input?.harness !== undefined && typeof input.harness !== 'boolean') throw new ManagerError('invalid_assistant_request', 400);
-    if (!input || typeof input !== 'object' || Object.keys(input).some(k => !['turn', 'fence', 'home_generation', 'home_mode', 'harness', 'project_tools'].includes(k))) throw new ManagerError('invalid_assistant_request', 400);
+    if (input?.exclusive !== undefined && typeof input.exclusive !== 'boolean') throw new ManagerError('invalid_assistant_request', 400);
+    if (input?.workspace_id !== undefined && !idPattern.test(input.workspace_id || '')) throw new ManagerError('invalid_assistant_request', 400);
+    if (!input || typeof input !== 'object' || Object.keys(input).some(k => !['turn', 'fence', 'home_generation', 'home_mode', 'harness', 'exclusive', 'project_tools', 'workspace_id'].includes(k))) throw new ManagerError('invalid_assistant_request', 400);
     const { turn, fence, home_generation: generation, home_mode: mode } = input;
+    const wantExclusive = input.exclusive === true;
+    const holderWorkspaceId = input.workspace_id || defaultHolderWorkspaceId(owner, turn);
     const projectTools = normalizeAssistantProjectTools(input.project_tools);
     const projectToolsSignature = JSON.stringify(projectTools);
     if (!turnPattern.test(turn || '') || !/^[a-f0-9]{16,128}$/.test(fence || '') || !Number.isSafeInteger(generation) || generation < 1 || !['rw', 'ro'].includes(mode)) throw new ManagerError('invalid_assistant_request', 400);
@@ -378,36 +503,88 @@ export class AssistantComputers {
       const env = globalEnv.env, envSignature = JSON.stringify(Object.entries(env).sort());
       const wantSkills = (await this.serviceSkillsMount()).length > 0;
       let lease = this.leases.get(owner);
-      if (lease?.state === 'busy' && lease.turn !== turn) {
-        // Another turn of the same owner (a private chat and a console conversation of one person) holds it: wait for it,
-        // unless that turn's control plane stopped renewing it.
-        if (lease.inflight || now - lease.renewed < abandonAfterMs) return { state: 'queued', reason: 'owner_busy', position: 1 };
-        this.discard(lease, 'abandoned'); lease = undefined;
+      if (lease?.state === 'busy') {
+        const abandoned = [...lease.holders.values()].filter(h => h.turn !== turn && !h.inflight && now - h.renewed >= abandonAfterMs);
+        if (abandoned.length) {
+          if (abandoned.length === lease.holders.size) {
+            this.discard(lease, 'abandoned');
+            lease = undefined;
+          } else {
+            for (const h of abandoned) lease.holders.delete(h.turn);
+            lease.exclusive = [...lease.holders.values()].some(h => h.exclusive);
+            await this.reapHolders(lease, abandoned);
+          }
+        }
       }
-      if (lease) {
-        // The turn already holding it (a retried request) keeps it through new resources and past its lifetime: both apply
-        // between turns. A changed fence, HOME generation or mode never keeps it.
-        const held = lease.state === 'busy' && lease.turn === turn;
-        const current = lease.fence === fence && lease.generation === generation && lease.mode === mode && (!input.harness || lease.harness)
-          && (held || (lease.image === targetImage && (lease.envSignature ?? '[]') === envSignature
-            && (lease.projectToolsSignature ?? '[]') === projectToolsSignature
-            && (lease.skillsMounted ?? false) === wantSkills
-            && lease.egress === settings.egress && JSON.stringify(lease.resources) === JSON.stringify(effectiveResources) && now - lease.created < settings.max_lifetime_minutes * 60_000));
+      if (lease?.state === 'busy') {
+        const existingHolder = lease.holders.get(turn);
+        // Security fence change (authorization revocation/change) is the sole exception that immediately discards
+        // an active container; non-security mismatches never kill live sibling sessions.
+        if (lease.fence === fence) {
+          const running = (await this.inspect(owner).catch(() => null))?.State?.Running === true;
+          if (running) {
+            if (existingHolder) {
+              const compatible = lease.generation === generation && lease.mode === mode
+                && (!input.harness || lease.harness)
+                && (!wantExclusive || (lease.exclusive && lease.holders.size === 1));
+              if (compatible) {
+                existingHolder.renewed = now;
+                existingHolder.workspace_ids.add(holderWorkspaceId);
+                if (input.workspace_id) existingHolder.workspace_id = input.workspace_id;
+                if (input.harness === true) existingHolder.harness = true;
+                lease.renewed = now;
+                return { state: 'ready', reused: false, computer: this.view(lease) };
+              }
+              if (lease.holders.size > 1) {
+                return { state: 'queued', reason: wantExclusive ? 'owner_exclusive' : 'owner_incompatible', position: 1 };
+              }
+            } else {
+              // While active holders exist, incompatible mount/harness/taint or exclusive requests queue cleanly
+              // instead of discarding the shared container; ordinary config/image/resource changes apply once idle.
+              if (lease.needsDiscardOnIdle || lease.generation !== generation || lease.mode !== mode) {
+                return { state: 'queued', reason: 'owner_incompatible', position: 1 };
+              }
+              if (lease.exclusive || wantExclusive) {
+                return { state: 'queued', reason: 'owner_exclusive', position: 1 };
+              }
+              if (input.harness === true && !lease.harness) {
+                return { state: 'queued', reason: 'owner_incompatible', position: 1 };
+              }
+              if (lease.holders.size >= this.maxHoldersPerOwner) {
+                return { state: 'queued', reason: 'owner_busy', position: 1 };
+              }
+              lease.holders.set(turn, makeHolder(turn, holderWorkspaceId, now, input.harness === true, false));
+              lease.renewed = now;
+              return { state: 'ready', reused: true, computer: this.view(lease) };
+            }
+          }
+        }
+        this.discard(lease, 'replaced');
+      } else if (lease) {
+        const current = !lease.needsDiscardOnIdle && lease.fence === fence && lease.generation === generation && lease.mode === mode && (!input.harness || lease.harness)
+          && lease.image === targetImage && (lease.envSignature ?? '[]') === envSignature
+          && (lease.projectToolsSignature ?? '[]') === projectToolsSignature
+          && (lease.skillsMounted ?? false) === wantSkills
+          && lease.egress === settings.egress && JSON.stringify(lease.resources) === JSON.stringify(effectiveResources) && now - lease.created < settings.max_lifetime_minutes * 60_000;
         const running = current && (await this.inspect(owner).catch(() => null))?.State?.Running === true;
         if (running) {
-          const reused = lease.state === 'idle';
           let clean = true;
-          if (reused && this.runnerSocket?.clearSshConfig) {
+          if (this.runnerSocket?.clearSshConfig) {
             try {
-              await this.runnerSocket.clearSshConfig(this.name(owner));
+              await this.sshLock(owner, () => this.runnerSocket.clearSshConfig(this.name(owner)));
+              lease.sshConfigured = false;
             } catch (error) {
               logFailure(`assistant computer ${owner} reused ssh config clear failed, replaced`, error);
               clean = false;
             }
           }
           if (clean) {
-            lease.state = 'busy'; lease.turn = turn; lease.renewed = now;
-            return { state: 'ready', reused, computer: this.view(lease) };
+            lease.state = 'busy';
+            lease.exclusive = wantExclusive;
+            lease.holders.clear();
+            lease.holders.set(turn, makeHolder(turn, holderWorkspaceId, now, input.harness === true, wantExclusive));
+            lease.renewed = now;
+            return { state: 'ready', reused: true, computer: this.view(lease) };
           }
         }
         // A changed fence, HOME generation or mode, other resources or image, or a container past its lifetime: replaced,
@@ -449,7 +626,8 @@ export class AssistantComputers {
         }
       }
       this.waiting = this.waiting.filter(t => t.owner !== owner);
-      lease = { owner, turn, fence, generation, mode, harness:input.harness===true, resources: effectiveResources, egress: settings.egress, image: targetImage, env, envSignature, projectTools, projectToolsSignature, state: 'creating', created: now, used: now, renewed: now, inflight: 0 };
+      const holders = new Map([[turn, makeHolder(turn, holderWorkspaceId, now, input.harness === true, wantExclusive)]]);
+      lease = { owner, holders, fence, generation, mode, harness: input.harness === true, exclusive: wantExclusive, needsDiscardOnIdle: false, resources: effectiveResources, egress: settings.egress, image: targetImage, env, envSignature, projectTools, projectToolsSignature, sshConfigured: false, state: 'creating', created: now, used: now, renewed: now };
       this.leases.set(owner, lease);
       try {
         await this.create(lease);
@@ -464,7 +642,10 @@ export class AssistantComputers {
       // Removed while it was being created (a changed fence, a reconcile): its removal may have run before the container
       // existed, so it is removed again now.
       if (lease.removed) { await this.discard(lease, lease.removed); throw new ManagerError('assistant_computer_released', 410); }
-      lease.state = 'busy'; lease.created = lease.used = lease.renewed = Date.now();
+      const readyAt = Date.now();
+      lease.state = 'busy'; lease.created = lease.used = lease.renewed = readyAt;
+      const initialHolder = lease.holders.get(turn);
+      if (initialHolder) initialHolder.renewed = readyAt;
       return { state: 'ready', reused: false, computer: this.view(lease) };
     });
   }
@@ -551,14 +732,18 @@ export class AssistantComputers {
   held(owner, turn) {
     const lease = this.leases.get(owner);
     if (!lease) throw new ManagerError('assistant_computer_released', 410);
-    if (lease.state !== 'busy' || lease.turn !== turn) throw new ManagerError('assistant_computer_not_acquired', 409);
-    return lease;
+    const holder = lease.state === 'busy' ? lease.holders.get(turn) : null;
+    if (!holder) throw new ManagerError('assistant_computer_not_acquired', 409);
+    return { lease, holder };
   }
   renew(owner, input) {
     this.validate(owner);
     if (!input || Object.keys(input).some(k => k !== 'turn') || !turnPattern.test(input.turn || '')) throw new ManagerError('invalid_assistant_request', 400);
-    const lease = this.held(owner, input.turn); lease.renewed = Date.now();
-    return { state: 'busy', renewed_at: lease.renewed };
+    const { lease, holder } = this.held(owner, input.turn);
+    const now = Date.now();
+    holder.renewed = now;
+    lease.renewed = now;
+    return { state: 'busy', renewed_at: holder.renewed };
   }
   /** One runner operation of the turn holding the computer. A command never outlives the removal of its container. */
   async output(owner,input) {
@@ -587,47 +772,74 @@ export class AssistantComputers {
       input = rest;
     }
     if (!input || Object.keys(input).some(k => !['turn', 'operation_id', 'request'].includes(k)) || !turnPattern.test(input.turn || '') || !idPattern.test(input.operation_id || '')) throw new ManagerError('invalid_operation', 400);
-    const lease = this.held(owner, input.turn);
+    const { lease, holder } = this.held(owner, input.turn);
     validateCall(input.request, lease.harness);
     const writing = ['command', 'assistant_write', 'assistant_archive_stage', 'assistant_archive_extract'].includes(input.request.type);
     if (writing && this.disk?.check()?.low) throw new ManagerError('disk_full', 507);
     const command = input.request.type === 'command';
+    let runnerRequest = input.request;
+    if (command) {
+      const wsId = input.request.workspace_id || holder.workspace_id;
+      holder.workspace_ids.add(wsId);
+      runnerRequest = { ...input.request, workspace_id: wsId };
+    } else if (typeof input.request.workspace_id === 'string' && idPattern.test(input.request.workspace_id)) {
+      holder.workspace_ids.add(input.request.workspace_id);
+    }
     const timeoutMs = command
       ? (input.request.timeout_ms ?? 10_000) + 30_000
       : input.request.type === 'assistant_archive_extract' ? 180_000 : 90_000;
-    lease.inflight++; lease.renewed = Date.now();
+    holder.inflight++; holder.renewed = Date.now(); lease.renewed = holder.renewed;
     try {
       const containerName = this.name(owner);
-      if (ssh) await this.runnerSocket?.writeSshConfig?.(containerName, ssh.targets);
-      return await this.docker.runner(containerName, { ...input.request, operation_id: input.operation_id, ...(ssh ? { ssh } : {}), ...(secrets ? { secrets } : {}) }, timeoutMs);
+      if (ssh) {
+        holder.sshTargets = ssh.targets;
+        await this.syncSshConfig(lease);
+      }
+      return await this.docker.runner(containerName, { ...runnerRequest, operation_id: input.operation_id, ...(ssh ? { ssh } : {}), ...(secrets ? { secrets } : {}) }, timeoutMs);
     } catch (error) {
       if (lease.removed) throw new ManagerError('assistant_computer_released', 410);
       throw error;
-    } finally { lease.inflight--; lease.renewed = Date.now(); }
+    } finally { holder.inflight = Math.max(0, holder.inflight - 1); holder.renewed = Date.now(); lease.renewed = holder.renewed; }
   }
-  /** The turn ended: every process it started ends, and the idle timer starts. remove (a changed fence) removes it at once. */
+  /**
+   * A turn ended. When other concurrent holders remain active on this container, only this turn's unshared
+   * workspace_ids are reaped and SSH config is narrowed to the remaining holders. Only when the last active
+   * holder releases does the container run a full catch-all reap, clear journal + SSH config, and become idle.
+   */
   async release(owner, input) {
     this.validate(owner);
     if (!input || Object.keys(input).some(k => !['turn', 'remove'].includes(k)) || !turnPattern.test(input.turn || '') || input.remove !== undefined && typeof input.remove !== 'boolean') throw new ManagerError('invalid_assistant_request', 400);
     return this.lock(owner, async () => {
       const lease = this.leases.get(owner);
-      if (!lease || lease.turn !== input.turn || lease.state !== 'busy') return { state: lease ? lease.state : 'removed', released: false };
+      if (!lease || lease.state !== 'busy' || !lease.holders.has(input.turn)) return { state: lease ? lease.state : 'removed', released: false };
       if (input.remove) { await this.discard(lease, 'released'); return { state: 'removed', released: true }; }
-      // Without a workspace id the runner ends every process except init, the idle keeper and itself.
+      const departing = lease.holders.get(input.turn);
+      lease.holders.delete(input.turn);
+      lease.exclusive = [...lease.holders.values()].some(h => h.exclusive);
+      if (lease.holders.size > 0) {
+        await this.reapHolders(lease, [departing]);
+        return { state: 'busy', released: true };
+      }
+      if (lease.needsDiscardOnIdle) {
+        await this.discard(lease, 'cleanup_tainted');
+        return { state: 'removed', released: true };
+      }
+      // Last active holder released: without a workspace id the runner ends every process except init, the idle keeper and itself.
       const reaped = await this.docker.runner(this.name(owner), { operation_id: randomBytes(24).toString('hex'), type: 'reap' }).catch(error => ({ ok: false, error }));
       if (!reaped?.ok) { logFailure(`assistant computer ${owner} reap failed, removed`, reaped?.error || 'no detail'); await this.discard(lease, 'reap_failed'); return { state: 'removed', released: true }; }
-      // The runner journal only serves retries within a turn; clearing it keeps the tmpfs for the next turn's work.
+      // The runner journal only serves retries within a turn; clearing it keeps the workspace for the next turn's work.
       await this.docker.runner(this.name(owner), { operation_id: randomBytes(24).toString('hex'), type: 'journal_clear' }).catch(error => logFailure(`assistant computer ${owner} journal clear failed`, error));
       if (this.runnerSocket?.clearSshConfig) {
         try {
-          await this.runnerSocket.clearSshConfig(this.name(owner));
+          await this.sshLock(owner, () => this.runnerSocket.clearSshConfig(this.name(owner)));
+          lease.sshConfigured = false;
         } catch (error) {
           logFailure(`assistant computer ${owner} ssh config clear failed, removed`, error);
           await this.discard(lease, 'ssh_clear_failed');
           return { state: 'removed', released: true };
         }
       }
-      lease.state = 'idle'; lease.turn = null; lease.used = Date.now();
+      lease.state = 'idle'; lease.used = Date.now(); lease.renewed = lease.used;
       return { state: 'idle', released: true };
     });
   }
@@ -648,25 +860,79 @@ export class AssistantComputers {
     }
     return { owner, state: 'removed' };
   }
-  /** After a control plane restart: only the turns it still runs keep their computers. */
+  /** After a control plane restart: only the turns it still runs keep their computers/holders. */
   async reconcile(input) {
     if (!input || Object.keys(input).some(k => k !== 'turns') || !Array.isArray(input.turns) || input.turns.length > 10_000 || input.turns.some(t => !turnPattern.test(t || ''))) throw new ManagerError('invalid_assistant_request', 400);
     // A lease being created for a turn that is not kept is removed too; its acquire removes the container once it exists.
-    const keep = new Set(input.turns), removed = [...this.leases.values()].filter(l => !(['busy', 'creating'].includes(l.state) && keep.has(l.turn)));
-    await Promise.all(removed.map(lease => this.discard(lease, 'reconciled')));
-    return { removed: removed.length };
+    const keep = new Set(input.turns);
+    const toDiscard = [];
+    const toPrune = [];
+    for (const lease of this.leases.values()) {
+      if (lease.state === 'creating') {
+        if (![...lease.holders.keys()].some(t => keep.has(t))) toDiscard.push(lease);
+        continue;
+      }
+      if (lease.state !== 'busy') {
+        toDiscard.push(lease);
+        continue;
+      }
+      const alive = [...lease.holders.keys()].filter(t => keep.has(t));
+      if (!alive.length) toDiscard.push(lease);
+      else if (alive.length < lease.holders.size) toPrune.push(lease);
+    }
+    let removed = toDiscard.length;
+    await Promise.all([
+      ...toDiscard.map(lease => this.discard(lease, 'reconciled')),
+      ...toPrune.map(lease => this.lock(lease.owner, async () => {
+        if (this.leases.get(lease.owner) !== lease || lease.state !== 'busy') return;
+        const dead = [...lease.holders.values()].filter(h => !keep.has(h.turn));
+        if (!dead.length) return;
+        if (dead.length === lease.holders.size) {
+          await this.discard(lease, 'reconciled');
+          removed++;
+          return;
+        }
+        for (const h of dead) lease.holders.delete(h.turn);
+        lease.exclusive = [...lease.holders.values()].some(h => h.exclusive);
+        await this.reapHolders(lease, dead);
+      })),
+    ]);
+    return { removed };
   }
-  /** Every few seconds: idle timers, abandoned turns and containers idle past their lifetime. */
+  /** Every few seconds: idle timers, abandoned holders/turns and containers idle past their lifetime. */
   async check() {
     const now = Date.now(), { idle_minutes: idle, max_lifetime_minutes: lifetime } = this.settings();
     this.waiting = this.waiting.filter(t => now - t.seen < ticketMs);
     const expired = [];
+    const toPrune = [];
     for (const lease of this.leases.values()) {
-      if (lease.state === 'idle' && (now - lease.used >= idle * 60_000 || now - lease.created >= lifetime * 60_000)) expired.push([lease, now - lease.used >= idle * 60_000 ? 'idle' : 'lifetime']);
-      else if (lease.state === 'busy' && !lease.inflight && now - lease.renewed >= abandonAfterMs) expired.push([lease, 'abandoned']);
+      if (lease.state === 'idle' && (lease.needsDiscardOnIdle || now - lease.used >= idle * 60_000 || now - lease.created >= lifetime * 60_000)) {
+        expired.push([lease, lease.needsDiscardOnIdle ? 'cleanup_tainted' : now - lease.used >= idle * 60_000 ? 'idle' : 'lifetime']);
+      } else if (lease.state === 'busy') {
+        const abandoned = [...lease.holders.values()].filter(h => !h.inflight && now - h.renewed >= abandonAfterMs);
+        if (abandoned.length && abandoned.length === lease.holders.size) expired.push([lease, 'abandoned']);
+        else if (abandoned.length) toPrune.push(lease);
+      }
     }
-    await Promise.all(expired.map(([lease, reason]) => this.discard(lease, reason)));
-    return expired.length;
+    let discarded = expired.length;
+    await Promise.all([
+      ...expired.map(([lease, reason]) => this.discard(lease, reason)),
+      ...toPrune.map(lease => this.lock(lease.owner, async () => {
+        if (this.leases.get(lease.owner) !== lease || lease.state !== 'busy') return;
+        const checkNow = Date.now();
+        const abandoned = [...lease.holders.values()].filter(h => !h.inflight && checkNow - h.renewed >= abandonAfterMs);
+        if (!abandoned.length) return;
+        if (abandoned.length === lease.holders.size) {
+          await this.discard(lease, 'abandoned');
+          discarded++;
+          return;
+        }
+        for (const h of abandoned) lease.holders.delete(h.turn);
+        lease.exclusive = [...lease.holders.values()].some(h => h.exclusive);
+        await this.reapHolders(lease, abandoned);
+      })),
+    ]);
+    return discarded;
   }
   /** On start: assistant containers and their ephemeral scratch volumes of this deployment are left from before and removed, never reused. */
   async recover() {

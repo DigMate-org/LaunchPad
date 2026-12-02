@@ -393,6 +393,87 @@ test('assistant computers seal /run/bot-runner, forward validated SSH grants, cl
   const failedRelease = await acCall('POST', `/v1/assistant-computers/${owner}/release`, { turn: 'turn-2', remove: false });
   assert.equal(failedRelease.state, 'removed');
   assistants.runnerSocket.clearSshConfig = origClear;
+
+  // Concurrent multi-holder SSH union: turn-a (target A) and turn-b (target B) share ssh_config union;
+  // releasing turn-a reaps only turn-a's workspace broker grant and shrinks ssh_config to target B only.
+  const wsA = opId(), wsB = opId();
+  const grantA = 'rsg_' + randomBytes(32).toString('base64url');
+  const grantB = 'rsg_' + randomBytes(32).toString('base64url');
+  const sshA = { grant: grantA, targets: [prefixedTarget], allowed: [prefixedTarget.id] };
+  const sshB = { grant: grantB, targets: [labBoard], allowed: [labBoard.id] };
+  const acqA = await acCall('PUT', `/v1/assistant-computers/${owner}`, { turn: 'turn-a', workspace_id: wsA, fence, home_generation: 1, home_mode: 'rw', harness: true });
+  const acqB = await acCall('PUT', `/v1/assistant-computers/${owner}`, { turn: 'turn-b', workspace_id: wsB, fence, home_generation: 1, home_mode: 'rw', harness: true });
+  assert.deepEqual([acqA.state, acqB.state, acqB.reused], ['ready', 'ready', true]);
+  const runA = await acCall('POST', `/v1/assistant-computers/${owner}/execute`, {
+    turn: 'turn-a', operation_id: opId(), request: { type: 'command', command: `${process.execPath} ${gate} check ${daemon.ssh.socketPath} ${prefixedTarget.id} && echo ok-a`, timeout_ms: 20_000, keep_background: true }, ssh: sshA,
+  });
+  assert.match(runA.result.output, /^ok-a$/m);
+  // Keep turn-b's command leader process actively running while turn-a releases so broker sweep sees a live sibling group.
+  const bReadyFile = join(dir, 'turn-b-ready');
+  const bStopFile = join(dir, 'turn-b-stop');
+  const runBPromise = acCall('POST', `/v1/assistant-computers/${owner}/execute`, {
+    turn: 'turn-b',
+    operation_id: opId(),
+    request: {
+      type: 'command',
+      command: `${process.execPath} ${gate} check ${daemon.ssh.socketPath} ${labBoard.id} && touch ${JSON.stringify(bReadyFile)} && while [ ! -f ${JSON.stringify(bStopFile)} ]; do sleep 0.05; done && ${process.execPath} ${gate} check ${daemon.ssh.socketPath} ${labBoard.id} && echo ok-b`,
+      timeout_ms: 20_000,
+    },
+    ssh: sshB,
+  });
+  for (let i = 0; i < 200 && !existsSync(bReadyFile); i++) await new Promise(r => setTimeout(r, 25));
+  assert.equal(existsSync(bReadyFile), true, 'turn-b should start and pass initial ssh check');
+  const unionConfig = readFileSync(join(runnerDir, 'ssh_config'), 'utf8');
+  assert.match(unionConfig, /Match originalhost acme__web--build-box exec /);
+  assert.match(unionConfig, /Match originalhost lab-board exec /);
+  assert.deepEqual(readdirSync(join(runnerDir, 'ssh-keys')).sort(), [prefixedTarget.id + '.pub', labBoard.id + '.pub'].sort());
+  assert.equal(daemon.ssh.groups.size, 2);
+
+  // Release turn-a while turn-b stays active: scoped reap clears only wsA, ssh_config shrinks to labBoard only,
+  // and turn-b's live command still passes its second ssh check and finishes cleanly.
+  const relA = await acCall('POST', `/v1/assistant-computers/${owner}/release`, { turn: 'turn-a', remove: false });
+  assert.deepEqual(relA, { state: 'busy', released: true });
+  assert.equal(daemon.ssh.groups.size, 1);
+  const narrowedConfig = readFileSync(join(runnerDir, 'ssh_config'), 'utf8');
+  assert.doesNotMatch(narrowedConfig, /acme__web--build-box/);
+  assert.match(narrowedConfig, /Match originalhost lab-board exec /);
+  assert.deepEqual(readdirSync(join(runnerDir, 'ssh-keys')), [labBoard.id + '.pub']);
+
+  writeFileSync(bStopFile, 'go');
+  const runB = await runBPromise;
+  assert.equal(runB.ok, true, JSON.stringify(runB));
+  assert.match(runB.result.output, /^ok-b$/m);
+
+  // Register a kept background group on turn-b and join a non-SSH turn-c; releasing turn-b clears both wsB and ssh_config.
+  const bgReadyFile = join(dir, 'bg-b.ready');
+  const bgB = await acCall('POST', `/v1/assistant-computers/${owner}/execute`, {
+    turn: 'turn-b',
+    operation_id: opId(),
+    request: {
+      type: 'command',
+      command: `${process.execPath} ${gate} check ${daemon.ssh.socketPath} ${labBoard.id} && touch ${JSON.stringify(bgReadyFile)} && sleep 30`,
+      timeout_ms: 20_000,
+      keep_background: true,
+    },
+    ssh: sshB,
+  });
+  assert.equal(bgB.ok, true, JSON.stringify(bgB));
+  for (let i = 0; i < 200 && !existsSync(bgReadyFile); i++) await new Promise(r => setTimeout(r, 25));
+  assert.equal(existsSync(bgReadyFile), true, 'turn-b background command should pass ssh check and stay alive');
+  assert.ok(daemon.ssh.groups.size >= 1);
+
+  // Join a third non-SSH turn-c, then release turn-b: remaining union is empty so ssh_config is cleared immediately.
+  const acqC = await acCall('PUT', `/v1/assistant-computers/${owner}`, { turn: 'turn-c', fence, home_generation: 1, home_mode: 'rw', harness: true });
+  assert.equal(acqC.state, 'ready');
+  const relB = await acCall('POST', `/v1/assistant-computers/${owner}/release`, { turn: 'turn-b', remove: false });
+  assert.deepEqual(relB, { state: 'busy', released: true });
+  assert.equal(daemon.ssh.groups.size, 0);
+  assert.equal(existsSync(join(runnerDir, 'ssh_config')), false);
+  assert.equal(existsSync(join(runnerDir, 'ssh-keys')), false);
+
+  // Releasing final turn-c transitions to idle cleanly.
+  const relC = await acCall('POST', `/v1/assistant-computers/${owner}/release`, { turn: 'turn-c', remove: false });
+  assert.deepEqual(relC, { state: 'idle', released: true });
 });
 
 test('writeSshConfig and prepareRunnerSocketDir keep group-readable modes (0640/0750) under manager umask 0077', async t => {

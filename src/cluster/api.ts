@@ -25,6 +25,7 @@ function nodeView(cluster: ClusterManager, node: ComputeNodeRecord): Json {
     generation: p.generation,
     epoch: p.epoch,
     turn: p.turn,
+    turns: p.turns,
   }));
   const work = cluster.activeWorkOnNode(node.id);
   const sshTargets = node.driver === 'relay' && cluster.store.hasTable('ssh_targets')

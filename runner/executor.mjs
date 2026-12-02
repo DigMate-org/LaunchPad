@@ -1,4 +1,4 @@
-import { mkdir, readFile, writeFile, realpath, readdir, rename, open, unlink, readlink, rm } from 'node:fs/promises';
+import { mkdir, readFile, writeFile, realpath, readdir, rename, open, unlink, readlink, rm, lstat } from 'node:fs/promises';
 import { constants } from 'node:fs';
 import { resolve, dirname, sep } from 'node:path';
 import { execFile } from 'node:child_process';
@@ -70,6 +70,48 @@ export function healthResult(daemon = false) {
     : { ready: true, runner_version: 1 };
 }
 
+async function resolveCommandCwd(rawCwd) {
+  if (rawCwd === undefined || rawCwd === null || rawCwd === '') return workspace;
+  if (typeof rawCwd !== 'string' || rawCwd.length > 4096 || rawCwd.includes('\0') || rawCwd.includes('\\')) {
+    throw new Error('invalid_path');
+  }
+  let rel = '';
+  if (rawCwd === '/workspace' || rawCwd === workspace) {
+    rel = '';
+  } else if (rawCwd.startsWith('/workspace/')) {
+    rel = rawCwd.slice('/workspace/'.length);
+  } else if (workspace !== '/workspace' && rawCwd.startsWith(workspace + '/')) {
+    rel = rawCwd.slice(workspace.length + 1);
+  } else {
+    throw new Error('invalid_path');
+  }
+  const realWorkspace = await realpath(workspace);
+  if (!rel) return realWorkspace;
+  const segments = rel.split('/');
+  if (!segments.length || segments.some(seg => !seg || seg === '.' || seg === '..' || seg === '.runner-journal' || seg === '.bot-bg')) {
+    throw new Error('invalid_path');
+  }
+  let current = realWorkspace;
+  for (const seg of segments) {
+    current = resolve(current, seg);
+    let info = await lstat(current).catch(err => (err?.code === 'ENOENT' ? null : Promise.reject(err)));
+    if (!info) {
+      try {
+        await mkdir(current, { mode: 0o700 });
+      } catch (err) {
+        if (err?.code !== 'EEXIST') throw err;
+      }
+      info = await lstat(current);
+    }
+    if (info.isSymbolicLink() || !info.isDirectory()) throw new Error('invalid_path');
+  }
+  const realTarget = await realpath(current);
+  if (realTarget !== realWorkspace && !realTarget.startsWith(realWorkspace + sep)) {
+    throw new Error('invalid_path');
+  }
+  return realTarget;
+}
+
 async function executeInner(input, options = {}) {
   const outputFile = `${journal}/${input.operation_id}.out`;
   if (input.type.startsWith('workspace_')) {
@@ -104,10 +146,13 @@ async function executeInner(input, options = {}) {
     } finally { await handle.close(); }
   }
   if (input.type !== 'command') throw new Error('invalid_command');
-  return command(input.command, workspace, input.timeout_ms, {
+  if (input.workspace_id !== undefined && !idPattern.test(input.workspace_id || '')) throw new Error('invalid_workspace_id');
+  const cwd = await resolveCommandCwd(input.cwd);
+  return command(input.command, cwd, input.timeout_ms, {
     outputFile,
     keepBackground: input.keep_background === true,
     operationId: input.operation_id,
+    ...(input.workspace_id ? { workspaceId: input.workspace_id } : {}),
     onOutput: options.onOutput,
     onSpawn: options.onSpawn,
     sshEnv: options.sshEnv,
@@ -337,7 +382,9 @@ export async function executeRunnerRequest(request, options = {}) {
             error: 'runner_operation_failed',
             ...(/^(?:workspace|assistant)_/.test(request.type)
               ? { detail: `${request.type}${request.path ? ' ' + request.path : ''}: ${String(error?.message || 'operation failed').slice(0, 8000)}` }
-              : {}),
+              : (error?.message === 'invalid_path' || error?.message === 'invalid_workspace_id')
+                ? { detail: String(error.message) }
+                : {}),
           };
       }
       await saveJournalRecord(request.operation_id, { state: 'completed', result });

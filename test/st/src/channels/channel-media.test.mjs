@@ -814,7 +814,7 @@ test('detectedMime identifies MP4/WebM (excluding AVIF/HEIC/MOV/M4A/3GP) and Fei
     if (obs.length === 2) {
       // Simulate extracting PNG keyframes into /tmp, /workspace, and ~/ plus a symlink trap.
       return call(res, 'run_command', {
-        command: `node -e "const fs=require('fs'),p=require('path'); if(fs.readFileSync('dm.mp4').subarray(4,8).toString('latin1')!=='ftyp') process.exit(2); const buf=Buffer.from('${png.toString('base64')}','base64'); fs.writeFileSync('../tmp/keyframe.png',buf); fs.mkdirSync('frames',{recursive:true}); fs.writeFileSync('frames/crop.png',buf); fs.writeFileSync(p.join(process.env.HOME,'saved.png'),buf); fs.symlinkSync('keyframe.png','../tmp/link.png')"`,
+        command: `node -e "const fs=require('fs'),p=require('path'); if(fs.readFileSync('dm.mp4').subarray(4,8).toString('latin1')!=='ftyp') process.exit(2); const buf=Buffer.from('${png.toString('base64')}','base64'); const tmpDir=p.resolve(process.cwd().replace(/\\/workspace(?:\\/.*)?$/,''),'tmp'); fs.writeFileSync(p.join(tmpDir,'keyframe.png'),buf); fs.mkdirSync('frames',{recursive:true}); fs.writeFileSync('frames/crop.png',buf); fs.writeFileSync(p.join(process.env.HOME,'saved.png'),buf); fs.symlinkSync('keyframe.png',p.join(tmpDir,'link.png'))"`,
       });
     }
     if (obs.length === 3) {

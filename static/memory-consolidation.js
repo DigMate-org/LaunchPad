@@ -16,6 +16,7 @@ const consolidationErrorLabels = {
   channel_service_scope_paused: '群聊助手范围内暂无可访问的已启用仓库。',
   assistant_computers_unavailable: '未挂载助手 HOME 卷或无法连接 manager，无法访问 ~/memory/。',
   assistant_home_read_only: '助手 HOME 已超出容量上限，当前仅允许查看或删除文件。',
+  assistant_computer_busy: '当前助手会话正在运行，请等待会话结束后再保存或删除记忆文件。',
   memory_path_forbidden: '路径必须位于 ~/memory/ 目录内，且不能指向目录本身或越界路径。',
   memory_sensitive_path: '不允许将敏感凭据或密钥文件名写入 ~/memory/。',
   invalid_memory_path: '记忆文件路径格式无效。',

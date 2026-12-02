@@ -145,7 +145,7 @@ test('ClusterStore assistant single-writer CAS fence, warm affinity, and safe cr
   assert.equal(res1.node_id, 'node-a');
   assert.equal(cs.casActivateAssistantPlacement({ owner, nodeId: 'node-a', epoch: res1.epoch, turn: 'turn-1', leaseTtlMs: 60_000, now }), true);
 
-  // Concurrent second turn for the same owner is rejected as busy (single-writer / owner_busy invariant!)
+  // Concurrent second turn for the same owner with matching generation routes to the same online node (no owner_busy, no migration)
   const concurrent = cs.casReserveAssistantPlacement({
     owner,
     generation: 1,
@@ -154,8 +154,24 @@ test('ClusterStore assistant single-writer CAS fence, warm affinity, and safe cr
     leaseTtlMs: 60_000,
     now,
   });
-  assert.equal(concurrent.action, 'busy');
-  assert.equal(concurrent.turn, 'turn-1');
+  assert.equal(concurrent.action, 'acquire');
+  assert.equal(concurrent.node_id, 'node-a');
+  assert.equal(concurrent.epoch, res1.epoch);
+  assert.equal(concurrent.reused_placement, true);
+  assert.equal(cs.casActivateAssistantPlacement({ owner, nodeId: 'node-a', epoch: concurrent.epoch, turn: 'turn-2', leaseTtlMs: 60_000, now }), true);
+  assert.deepEqual(cs.getAssistantPlacement(owner)?.turns, ['turn-1', 'turn-2']);
+
+  // Generation mismatch while another turn holds an active lease stays fail-closed busy with owner_incompatible (no mixed-generation sharing)
+  const genMismatch = cs.casReserveAssistantPlacement({
+    owner,
+    generation: 2,
+    turn: 'turn-gen2',
+    targetNodeId: 'node-a',
+    leaseTtlMs: 60_000,
+    now,
+  });
+  assert.equal(genMismatch.action, 'busy');
+  assert.equal(genMismatch.reason, 'owner_incompatible');
 
   // Same-turn idempotent retry reuses the lease
   const retry = cs.casReserveAssistantPlacement({
@@ -169,13 +185,65 @@ test('ClusterStore assistant single-writer CAS fence, warm affinity, and safe cr
   assert.equal(retry.action, 'acquire');
   assert.equal(retry.reused_placement, true);
 
-  // Renew enforces turn & node CAS
+  // Renew enforces turn & node CAS independently for each active turn
   assert.equal(cs.casRenewAssistantPlacement({ owner, nodeId: 'node-a', turn: 'wrong-turn', now }).renewed, false);
   assert.equal(cs.casRenewAssistantPlacement({ owner, nodeId: 'node-b', turn: 'turn-1', now }).renewed, false);
   assert.equal(cs.casRenewAssistantPlacement({ owner, nodeId: 'node-a', turn: 'turn-1', leaseTtlMs: 60_000, now }).renewed, true);
+  assert.equal(cs.casRenewAssistantPlacement({ owner, nodeId: 'node-a', turn: 'turn-2', leaseTtlMs: 60_000, now }).renewed, true);
 
-  // Release leaves idle placement with warm affinity window
-  assert.equal(cs.casReleaseAssistantPlacement({ owner, nodeId: 'node-a', turn: 'turn-1', affinityMs: 300_000, now }), true);
+  // Releasing turn-1 with remove=true (WITHOUT removeAll) while turn-2 is active removes ONLY turn-1 and preserves sibling turn-2
+  const partialRemove = cs.casReleaseAssistantTurn({ owner, nodeId: 'node-a', turn: 'turn-1', remove: true, affinityMs: 300_000, now });
+  assert.deepEqual([partialRemove.released, partialRemove.remaining, partialRemove.state], [true, 1, 'busy']);
+  assert.deepEqual(cs.getAssistantPlacement(owner)?.turns, ['turn-2']);
+  // A stale turn requesting remove=true never deletes another active turn's placement
+  const staleRemove = cs.casReleaseAssistantTurn({ owner, nodeId: 'node-a', turn: 'turn-1', remove: true, removeAll: true, now });
+  assert.deepEqual([staleRemove.released, staleRemove.remaining, staleRemove.state], [false, 1, 'busy']);
+  assert.deepEqual(cs.getAssistantPlacement(owner)?.turns, ['turn-2']);
+  // Explicit whole-container replacement (replacedTurns captured at reserve start) evicts ONLY prior turns,
+  // preserving a brand-new sibling turn that joined after the snapshot before activation completed!
+  const fenceTakeover = cs.casReserveAssistantPlacement({ owner, generation: 1, turn: 'turn-fence', targetNodeId: 'node-a', leaseTtlMs: 60_000, now });
+  assert.equal(fenceTakeover.action, 'acquire');
+  assert.deepEqual(fenceTakeover.prior_turns, ['turn-2']);
+  // Turn 'turn-new-sibling' joins AFTER turn-fence reserved (and before turn-fence activates).
+  const lateSibling = cs.casReserveAssistantPlacement({ owner, generation: 1, turn: 'turn-new-sibling', targetNodeId: 'node-a', leaseTtlMs: 60_000, now });
+  assert.equal(lateSibling.action, 'acquire');
+  assert.equal(cs.casActivateAssistantPlacement({ owner, nodeId: 'node-a', epoch: lateSibling.epoch, turn: 'turn-new-sibling', leaseTtlMs: 60_000, now }), true);
+  // turn-fence activates with replacedTurns=fenceTakeover.prior_turns -> removes stale 'turn-2' ONLY, preserving 'turn-new-sibling'!
+  assert.equal(cs.casActivateAssistantPlacement({ owner, nodeId: 'node-a', epoch: fenceTakeover.epoch, turn: 'turn-fence', replacedTurns: fenceTakeover.prior_turns, leaseTtlMs: 60_000, now }), true);
+  assert.deepEqual(cs.getAssistantPlacement(owner)?.turns.sort(), ['turn-fence', 'turn-new-sibling']);
+  // Release both and re-seed turn-2 for subsequent drain/release checks
+  assert.deepEqual(cs.casReleaseAssistantTurn({ owner, nodeId: 'node-a', turn: 'turn-new-sibling', affinityMs: 300_000, now }).remaining, 1);
+  const readd = cs.casReserveAssistantPlacement({ owner, generation: 1, turn: 'turn-2', targetNodeId: 'node-a', leaseTtlMs: 60_000, now });
+  assert.equal(readd.action, 'acquire');
+  assert.equal(cs.casActivateAssistantPlacement({ owner, nodeId: 'node-a', epoch: readd.epoch, turn: 'turn-2', leaseTtlMs: 60_000, now }), true);
+  assert.deepEqual(cs.casReleaseAssistantTurn({ owner, nodeId: 'node-a', turn: 'turn-fence', affinityMs: 300_000, now }).remaining, 1);
+
+  // If node-a drains while turn-2 still holds an unexpired lease, new turns stay fail-closed busy (never split-brain migrate)
+  cs.startDrain('node-a', { actor: 'admin' });
+  const blockedWhileDrainingBusy = cs.casReserveAssistantPlacement({
+    owner,
+    generation: 1,
+    turn: 'turn-while-draining',
+    targetNodeId: 'node-b',
+    leaseTtlMs: 60_000,
+    now,
+  });
+  assert.equal(blockedWhileDrainingBusy.action, 'busy');
+  // Restore node-a online briefly before final release to verify idle transition & warm affinity
+  cs.recordHeartbeat('node-a', { metrics: { memory_free_mb: 32000, busy_assistant_containers: 0 } });
+  store.run("UPDATE compute_nodes SET status='online', drain_requested_at=NULL WHERE id='node-a'");
+
+  // Releasing the last active turn (turn-2) leaves idle placement with warm affinity window
+  assert.equal(cs.casReleaseAssistantPlacement({ owner, nodeId: 'node-a', turn: 'turn-2', affinityMs: 300_000, now }), true);
+  assert.equal(cs.getAssistantPlacement(owner)?.state, 'idle');
+  assert.deepEqual(cs.getAssistantPlacement(owner)?.turns, []);
+  const idleEpoch = cs.getAssistantPlacement(owner)?.epoch;
+  // Late turn-scoped release or removal on an already-idle placement must be a pure no-op
+  const lateIdleRel = cs.casReleaseAssistantTurn({ owner, nodeId: 'node-a', turn: 'turn-stale', holdReleasing: true, now });
+  assert.deepEqual([lateIdleRel.released, lateIdleRel.state, lateIdleRel.epoch], [false, 'idle', idleEpoch]);
+  const lateIdleBegin = cs.casBeginAssistantRemoval({ owner, nodeId: 'node-a', turn: 'turn-stale', now });
+  assert.deepEqual([lateIdleBegin.locked, lateIdleBegin.epoch], [false, idleEpoch]);
+  assert.equal(cs.getAssistantPlacement(owner)?.state, 'idle');
   now += 30_000;
 
   // Even if node-b now has higher free memory, warm affinity keeps owner on node-a within affinity window
@@ -201,7 +269,7 @@ test('ClusterStore assistant single-writer CAS fence, warm affinity, and safe cr
   assert.equal(mig.from_node_id, 'node-a');
   assert.equal(mig.to_node_id, 'node-b');
 
-  // While migration is in progress, another turn sees busy (cannot double-write)
+  // While migration is in progress, another turn sees busy (cannot double-write) and normal release cannot clear migrating
   const blockedDuringMig = cs.casReserveAssistantPlacement({
     owner,
     generation: 1,
@@ -211,6 +279,9 @@ test('ClusterStore assistant single-writer CAS fence, warm affinity, and safe cr
     now,
   });
   assert.equal(blockedDuringMig.action, 'busy');
+  const relDuringMig = cs.casReleaseAssistantTurn({ owner, nodeId: 'node-a', turn: 'turn-2', holdReleasing: false, now });
+  assert.deepEqual([relDuringMig.released, relDuringMig.state, relDuringMig.epoch], [false, 'migrating', mig.epoch]);
+  assert.equal(cs.getAssistantPlacement(owner)?.state, 'migrating');
 
   // Commit migration switches placement atomically to node-b and bumps epoch; activate moves to busy
   const committedEpoch = cs.casCommitAssistantMigration({
@@ -226,6 +297,19 @@ test('ClusterStore assistant single-writer CAS fence, warm affinity, and safe cr
   assert.equal(cs.casActivateAssistantPlacement({ owner, nodeId: 'node-b', epoch: committedEpoch, turn: 'turn-3', leaseTtlMs: 60_000, now }), true);
   assert.equal(cs.getAssistantPlacement(owner)?.node_id, 'node-b');
   assert.equal(cs.getAssistantPlacement(owner)?.state, 'busy');
+
+  // While an exclusive `releasing` lock is held, normal casReleaseAssistantTurn (local OR remote holdReleasing)
+  // must NEVER overwrite state to idle or re-epoch the lock.
+  const remLock = cs.casBeginAssistantRemoval({ owner, nodeId: 'node-b', turn: 'turn-3', now });
+  assert.equal(remLock.locked, true);
+  const relLocalDuringLock = cs.casReleaseAssistantTurn({ owner, nodeId: 'node-b', turn: 'turn-sibling', remove: false, holdReleasing: false, now });
+  assert.deepEqual([relLocalDuringLock.released, relLocalDuringLock.state, relLocalDuringLock.epoch], [false, 'releasing', remLock.epoch]);
+  const relRemoteDuringLock = cs.casReleaseAssistantTurn({ owner, nodeId: 'node-b', turn: 'turn-sibling', remove: false, holdReleasing: true, now });
+  assert.deepEqual([relRemoteDuringLock.released, relRemoteDuringLock.state, relRemoteDuringLock.epoch], [false, 'releasing', remLock.epoch]);
+  assert.equal(cs.getAssistantPlacement(owner)?.state, 'releasing');
+  assert.equal(cs.getAssistantPlacement(owner)?.epoch, remLock.epoch);
+  assert.equal(cs.casFinishAssistantRelease({ owner, nodeId: 'node-b', epoch: remLock.epoch, remove: true, now }), true);
+  assert.equal(cs.getAssistantPlacement(owner), null);
 });
 
 test('isRepositoryNodeClaimable enforces all 5 binding states and node statuses', t => {
@@ -384,4 +468,249 @@ test('read-only project probes and environment saves skip unchanged SQLite write
   assert.equal(store.get("SELECT state FROM project_environments WHERE repository_id='101'").state, 'busy');
 
   store.run = origRun;
+});
+
+test('ClusterManager assistant release(remove:true) and fence-replacement activation are monotonic under concurrent acquires (#1491)', async t => {
+  const now = 1_700_000_000_000;
+  const store = tempStore(t);
+  const cs = new ClusterStore(store, () => now);
+  const owner = 'b'.repeat(32);
+
+  // Register a fake remote node online (local disabled by omitting localManager) so flush-sync & releasing lock are exercised.
+  const remoteNode = cs.createRemoteNode({ name: 'Remote Race Node', driver: 'docker', actor: 'admin' }).node;
+  cs.recordHeartbeat(remoteNode.id, { metrics: { memory_free_mb: 32000, busy_assistant_containers: 0 } });
+  store.run("UPDATE compute_nodes SET status='online' WHERE id=?", remoteNode.id);
+
+  let holdReleaseResolve = null;
+  let holdReleaseTurn = null;
+  let releaseReached = null;
+  let holdFlushResolve = null;
+  let flushReached = null;
+  let holdFenceActivateResolve = null;
+  let fencePutReturned = null;
+  let failNextRelease = false;
+  let failNextDelete = false;
+  let nodeCalls = [];
+  let containerTurns = [];
+
+  const cm = new ClusterManager({
+    store,
+    clusterStore: cs,
+    clock: () => now,
+  });
+  t.after(() => cm.close());
+  // Stub connected remote hub so we can deterministically interleave concurrent acquires during node RPCs & flush-sync.
+  cm.hub.isNodeConnected = id => id === remoteNode.id;
+  cm.hub.callNode = async (nodeId, method, path, body) => {
+    assert.equal(nodeId, remoteNode.id);
+    nodeCalls.push({ method, path, body });
+    if (method === 'PUT' && path === `/v1/assistant-computers/${owner}`) {
+      if (body.turn === 'turn-fence-new') {
+        // Fence change replaces old container; wait before returning so caller can interleave or pause right after snapshot.
+        containerTurns = ['turn-fence-new'];
+        const snapshot = { state: 'ready', reused: false, computer: { owner, state: 'busy', turns: ['turn-fence-new'] } };
+        fencePutReturned?.();
+        if (holdFenceActivateResolve) await holdFenceActivateResolve;
+        return snapshot;
+      }
+      if (!containerTurns.includes(body.turn)) containerTurns.push(body.turn);
+      return { state: 'ready', reused: containerTurns.length > 1, computer: { owner, state: 'busy', turns: [...containerTurns] } };
+    }
+    if (method === 'POST' && path === `/v1/assistant-computers/${owner}/release`) {
+      if (!holdReleaseTurn || body.turn === holdReleaseTurn) {
+        releaseReached?.();
+        if (holdReleaseResolve) await holdReleaseResolve;
+      }
+      if (failNextRelease && (!holdReleaseTurn || body.turn === holdReleaseTurn)) {
+        failNextRelease = false;
+        throw new Error('node_release_failed');
+      }
+      if (body.remove) {
+        containerTurns = [];
+        return { state: 'removed', released: true };
+      }
+      containerTurns = containerTurns.filter(x => x !== body.turn);
+      if (body.turn === 'turn-tainted') {
+        containerTurns = [];
+        return { state: 'removed', released: true };
+      }
+      return { state: containerTurns.length ? 'busy' : 'idle', released: true };
+    }
+    if (method === 'DELETE' && path === `/v1/assistant-computers/${owner}`) {
+      if (failNextDelete) {
+        failNextDelete = false;
+        throw new Error('node_delete_failed');
+      }
+      containerTurns = [];
+      return { owner, state: 'removed' };
+    }
+    if (method === 'POST' && path === `/v1/node/assistant-computers/${owner}/flush-sync`) {
+      flushReached?.();
+      if (holdFlushResolve) await holdFlushResolve;
+      return { ok: true };
+    }
+    if (method === 'POST' && path === `/v1/assistant-computers/${owner}/renew`) {
+      return { state: 'busy' };
+    }
+    return { ok: true };
+  };
+
+  // Race 1: Concurrent acquire by turn-b during an in-flight release(remove: true) + remote flush-sync.
+  const acqA = await cm.call('PUT', `/v1/assistant-computers/${owner}`, { turn: 'turn-a', fence: '1'.repeat(64), home_generation: 1, home_mode: 'rw' });
+  assert.equal(acqA.state, 'ready');
+  let unblockRelease; holdReleaseResolve = new Promise(r => { unblockRelease = r; });
+  const atRelease = new Promise(r => { releaseReached = r; });
+  let unblockFlush; holdFlushResolve = new Promise(r => { unblockFlush = r; });
+  const atFlush = new Promise(r => { flushReached = r; });
+
+  const relPromise = cm.call('POST', `/v1/assistant-computers/${owner}/release`, { turn: 'turn-a', remove: true });
+  await atRelease;
+  // Because casBeginAssistantRemoval locked `releasing` BEFORE the node call with TTL covering node timeout + 60s flush-sync,
+  // turn-b queues cleanly instead of joining and being wiped out.
+  const releasingSnap = cs.getAssistantPlacement(owner);
+  assert.equal(releasingSnap?.state, 'releasing');
+  assert.ok(releasingSnap.lease_expires_at >= now + 180_000, `removal lock TTL must cover release + flush-sync (${releasingSnap.lease_expires_at - now}ms)`);
+  const queuedDuringDestroy = await cm.call('PUT', `/v1/assistant-computers/${owner}`, { turn: 'turn-b', fence: '2'.repeat(64), home_generation: 1, home_mode: 'rw' });
+  assert.deepEqual(queuedDuringDestroy, { state: 'queued', reason: 'owner_busy', position: 1 });
+  unblockRelease();
+  await atFlush;
+  // Still locked in `releasing` during up-to-60s remote flush-sync -> turn-b still cannot race flush-sync!
+  const queuedDuringFlush = await cm.call('PUT', `/v1/assistant-computers/${owner}`, { turn: 'turn-b', fence: '2'.repeat(64), home_generation: 1, home_mode: 'rw' });
+  assert.deepEqual(queuedDuringFlush, { state: 'queued', reason: 'owner_busy', position: 1 });
+  unblockFlush();
+  holdReleaseResolve = null; holdFlushResolve = null; releaseReached = null; flushReached = null;
+  await relPromise;
+  assert.equal(cs.getAssistantPlacement(owner), null, 'placement cleanly removed once exclusive releasing + flush-sync finish');
+  // Now turn-b acquires and activates cleanly without interruption.
+  const acqB = await cm.call('PUT', `/v1/assistant-computers/${owner}`, { turn: 'turn-b', fence: '2'.repeat(64), home_generation: 1, home_mode: 'rw' });
+  assert.equal(acqB.state, 'ready');
+  assert.deepEqual(cs.getAssistantPlacement(owner)?.turns, ['turn-b']);
+
+  // Race 2: Concurrent acquire by turn-c joins the newly created container AFTER turn-fence-new's PUT snapshot
+  // but BEFORE turn-fence-new runs casActivateAssistantPlacement -> turn-fence-new evicts ONLY turn-b, preserving turn-c!
+  let unblockFence; holdFenceActivateResolve = new Promise(r => { unblockFence = r; });
+  const atFencePut = new Promise(r => { fencePutReturned = r; });
+  const fencePromise = cm.call('PUT', `/v1/assistant-computers/${owner}`, { turn: 'turn-fence-new', fence: '3'.repeat(64), home_generation: 1, home_mode: 'rw' });
+  await atFencePut;
+  // turn-c joins the same new container and activates BEFORE turn-fence-new's activation runs!
+  const acqC = await cm.call('PUT', `/v1/assistant-computers/${owner}`, { turn: 'turn-c', fence: '3'.repeat(64), home_generation: 1, home_mode: 'rw' });
+  assert.equal(acqC.state, 'ready');
+  unblockFence();
+  holdFenceActivateResolve = null; fencePutReturned = null;
+  const acqFence = await fencePromise;
+  assert.equal(acqFence.state, 'ready');
+  // Stale 'turn-b' was evicted monotonically, while BOTH 'turn-fence-new' and 'turn-c' survive and can renew!
+  assert.deepEqual(cs.getAssistantPlacement(owner)?.turns.sort(), ['turn-c', 'turn-fence-new']);
+  assert.equal((await cm.call('POST', `/v1/assistant-computers/${owner}/renew`, { turn: 'turn-c' })).state, 'busy');
+  assert.equal((await cm.call('POST', `/v1/assistant-computers/${owner}/renew`, { turn: 'turn-fence-new' })).state, 'busy');
+
+  // Race 3: Non-remove release where node returns state='removed' (tainted container) while a new turn joins before finally runs.
+  await cm.call('POST', `/v1/assistant-computers/${owner}/release`, { turn: 'turn-fence-new', remove: false });
+  await cm.call('POST', `/v1/assistant-computers/${owner}/release`, { turn: 'turn-c', remove: false });
+  await cm.call('PUT', `/v1/assistant-computers/${owner}`, { turn: 'turn-tainted', fence: '3'.repeat(64), home_generation: 1, home_mode: 'rw' });
+  let unblockTainted; holdReleaseResolve = new Promise(r => { unblockTainted = r; });
+  const atTaintedRel = new Promise(r => { releaseReached = r; });
+  const taintedRelPromise = cm.call('POST', `/v1/assistant-computers/${owner}/release`, { turn: 'turn-tainted', remove: false });
+  await atTaintedRel;
+  // New turn-survivor joins BEFORE turn-tainted's finally runs.
+  const acqSurvivor = await cm.call('PUT', `/v1/assistant-computers/${owner}`, { turn: 'turn-survivor', fence: '3'.repeat(64), home_generation: 1, home_mode: 'rw' });
+  assert.equal(acqSurvivor.state, 'ready');
+  unblockTainted();
+  holdReleaseResolve = null; releaseReached = null;
+  await taintedRelPromise;
+  // turn-tainted removed ONLY itself; turn-survivor remains live in assistant_placement_turns and can renew!
+  assert.deepEqual(cs.getAssistantPlacement(owner)?.turns, ['turn-survivor']);
+  assert.equal((await cm.call('POST', `/v1/assistant-computers/${owner}/renew`, { turn: 'turn-survivor' })).state, 'busy');
+
+  // Race 4: A stale turn sending release(remove: true) while turn-survivor holds the placement MUST NOT send a destructive RPC to the node.
+  const callsBeforeStale = nodeCalls.length;
+  const staleRes = await cm.call('POST', `/v1/assistant-computers/${owner}/release`, { turn: 'turn-stale-gone', remove: true });
+  assert.deepEqual(staleRes, { state: 'busy', released: false });
+  assert.equal(nodeCalls.length, callsBeforeStale, 'stale remove=true must not invoke node RPC');
+  assert.deepEqual(cs.getAssistantPlacement(owner)?.turns, ['turn-survivor']);
+
+  // Race 5: When release(remove: true) or DELETE fails on the node (removal NOT confirmed), placement stays tracked in `releasing`
+  // (never deleted while container may still run) and blocks concurrent acquire until a retry DELETE confirms removal.
+  failNextRelease = true;
+  await assert.rejects(cm.call('POST', `/v1/assistant-computers/${owner}/release`, { turn: 'turn-survivor', remove: true }), /node_release_failed/);
+  assert.equal(cs.getAssistantPlacement(owner)?.state, 'releasing', 'unconfirmed release failure must keep placement tracked in releasing');
+  assert.deepEqual(
+    await cm.call('PUT', `/v1/assistant-computers/${owner}`, { turn: 'turn-blocked', fence: '4'.repeat(64), home_generation: 1, home_mode: 'rw' }),
+    { state: 'queued', reason: 'owner_busy', position: 1 },
+  );
+  // First DELETE retry fails -> still stays tracked in releasing, never deletes placement.
+  failNextDelete = true;
+  await assert.rejects(cm.call('DELETE', `/v1/assistant-computers/${owner}`), /node_delete_failed/);
+  assert.equal(cs.getAssistantPlacement(owner)?.state, 'releasing', 'unconfirmed DELETE failure must keep placement tracked in releasing');
+  // Second DELETE retry succeeds -> confirms removal and cleanly deletes placement.
+  const deleted = await cm.call('DELETE', `/v1/assistant-computers/${owner}`);
+  assert.equal(deleted.state, 'removed');
+  assert.equal(cs.getAssistantPlacement(owner), null, 'confirmed DELETE retry deletes the placement cleanly');
+
+  // Race 6: Sibling turn B running normal release(remove: false) while turn A holds the exclusive `releasing` lock
+  // for release(remove: true) MUST NOT clear or re-epoch A's lock, trigger flush-sync, or flip placement to idle —
+  // both when A's node release fails (6a) and when A's node release succeeds (6b).
+  const acq6a1 = await cm.call('PUT', `/v1/assistant-computers/${owner}`, { turn: 'turn-6a-rem', fence: '5'.repeat(64), home_generation: 1, home_mode: 'rw' });
+  const acq6a2 = await cm.call('PUT', `/v1/assistant-computers/${owner}`, { turn: 'turn-6a-sib', fence: '5'.repeat(64), home_generation: 1, home_mode: 'rw' });
+  assert.equal(acq6a1.state, 'ready');
+  assert.equal(acq6a2.state, 'ready');
+  assert.deepEqual(cs.getAssistantPlacement(owner)?.turns.sort(), ['turn-6a-rem', 'turn-6a-sib']);
+
+  let unblock6a;
+  holdReleaseTurn = 'turn-6a-rem';
+  holdReleaseResolve = new Promise(r => { unblock6a = r; });
+  const at6aRelease = new Promise(r => { releaseReached = r; });
+  failNextRelease = true;
+  const rel6aPromise = cm.call('POST', `/v1/assistant-computers/${owner}/release`, { turn: 'turn-6a-rem', remove: true });
+  await at6aRelease;
+  const lock6a = cs.getAssistantPlacement(owner);
+  assert.equal(lock6a?.state, 'releasing');
+
+  const flushesBefore6aSib = nodeCalls.filter(c => c.path.endsWith('/flush-sync')).length;
+  // Sibling finishes normally while A's remove=true RPC is in flight -> must NOT flush or clear A's releasing lock!
+  await cm.call('POST', `/v1/assistant-computers/${owner}/release`, { turn: 'turn-6a-sib', remove: false });
+  assert.equal(nodeCalls.filter(c => c.path.endsWith('/flush-sync')).length, flushesBefore6aSib, 'sibling release during releasing lock must skip flush-sync');
+  const afterSib6a = cs.getAssistantPlacement(owner);
+  assert.equal(afterSib6a?.state, 'releasing', 'sibling normal release must not flip releasing lock to idle');
+  assert.equal(afterSib6a?.epoch, lock6a.epoch, 'sibling normal release must not re-epoch releasing lock');
+
+  // Now A's node release FAILS -> placement MUST remain tracked in releasing and still block new acquires!
+  unblock6a();
+  holdReleaseResolve = null; holdReleaseTurn = null; releaseReached = null;
+  await assert.rejects(rel6aPromise, /node_release_failed/);
+  assert.equal(cs.getAssistantPlacement(owner)?.state, 'releasing', 'failed removal keeps releasing tracking even after sibling normal release');
+  assert.deepEqual(
+    await cm.call('PUT', `/v1/assistant-computers/${owner}`, { turn: 'turn-6a-blocked', fence: '6'.repeat(64), home_generation: 1, home_mode: 'rw' }),
+    { state: 'queued', reason: 'owner_busy', position: 1 },
+  );
+  // Administrative DELETE clears the stuck removal cleanly.
+  assert.equal((await cm.call('DELETE', `/v1/assistant-computers/${owner}`)).state, 'removed');
+  assert.equal(cs.getAssistantPlacement(owner), null);
+
+  // Race 6b: Same interleaving when A's node release(remove: true) SUCCEEDS -> B does not preempt A's lock or flush-sync,
+  // and A completes its own flush-sync and deletes the placement cleanly.
+  assert.equal((await cm.call('PUT', `/v1/assistant-computers/${owner}`, { turn: 'turn-6b-rem', fence: '7'.repeat(64), home_generation: 1, home_mode: 'rw' })).state, 'ready');
+  assert.equal((await cm.call('PUT', `/v1/assistant-computers/${owner}`, { turn: 'turn-6b-sib', fence: '7'.repeat(64), home_generation: 1, home_mode: 'rw' })).state, 'ready');
+
+  let unblock6b;
+  holdReleaseTurn = 'turn-6b-rem';
+  holdReleaseResolve = new Promise(r => { unblock6b = r; });
+  const at6bRelease = new Promise(r => { releaseReached = r; });
+  const rel6bPromise = cm.call('POST', `/v1/assistant-computers/${owner}/release`, { turn: 'turn-6b-rem', remove: true });
+  await at6bRelease;
+  const lock6b = cs.getAssistantPlacement(owner);
+  assert.equal(lock6b?.state, 'releasing');
+
+  const flushesBefore6bSib = nodeCalls.filter(c => c.path.endsWith('/flush-sync')).length;
+  await cm.call('POST', `/v1/assistant-computers/${owner}/release`, { turn: 'turn-6b-sib', remove: false });
+  assert.equal(nodeCalls.filter(c => c.path.endsWith('/flush-sync')).length, flushesBefore6bSib, 'sibling release must not trigger flush-sync while remove=true holds releasing lock');
+  assert.equal(cs.getAssistantPlacement(owner)?.state, 'releasing');
+  assert.equal(cs.getAssistantPlacement(owner)?.epoch, lock6b.epoch);
+
+  unblock6b();
+  holdReleaseResolve = null; holdReleaseTurn = null; releaseReached = null;
+  const rel6bRes = await rel6bPromise;
+  assert.equal(rel6bRes.state, 'removed');
+  assert.equal(nodeCalls.filter(c => c.path.endsWith('/flush-sync')).length, flushesBefore6bSib + 1, 'removing turn performs exactly one flush-sync');
+  assert.equal(cs.getAssistantPlacement(owner), null, 'removing turn deletes placement cleanly after sibling normal release');
 });

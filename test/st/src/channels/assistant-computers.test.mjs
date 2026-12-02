@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { DatabaseSync } from 'node:sqlite';
-import { AssistantComputers, abandonAfterMs, assistantDefaults } from '../../../../manager/assistant-computers.mjs';
+import { AssistantComputers, abandonAfterMs, assistantDefaults, maxHoldersPerOwner } from '../../../../manager/assistant-computers.mjs';
 import { Projects } from '../../../../manager/projects.mjs';
 import { createManagerServer } from '../../../../manager/server.mjs';
 import { FakeDocker } from '../../../fixtures/fake-docker.mjs';
@@ -161,24 +161,134 @@ test('idle, lifetime and abandoned computers are removed; a busy one is never cu
   const created = f.docker.created;
   assert.equal((await f.acquire(busy, 'b2')).reused, false); assert.equal(f.docker.created, created + 1);
   // A turn whose control plane stopped renewing it is abandoned, unless one of its commands still runs.
-  f.computers.leases.get(running).renewed -= abandonAfterMs;
-  f.computers.leases.get(running).inflight = 1;
+  const runningHolder = f.computers.leases.get(running).holders.get('c');
+  runningHolder.renewed -= abandonAfterMs;
+  runningHolder.inflight = 1;
   assert.equal(await f.computers.check(), 0);
-  f.computers.leases.get(running).inflight = 0;
+  runningHolder.inflight = 0;
   assert.equal(await f.computers.check(), 1);
   assert.ok(!f.docker.containers.has(f.computers.name(running)));
   await assert.rejects(Promise.resolve().then(() => f.computers.renew(running, { turn: 'c' })), /assistant_computer_released/);
 });
 
-test('one turn per owner: another turn waits until it is released or abandoned', async t => {
-  const f = fixture(t), id = f.owner();
-  await f.acquire(id, 'console-turn');
-  assert.deepEqual(await f.acquire(id, 'feishu-turn'), { state: 'queued', reason: 'owner_busy', position: 1 });
-  f.computers.leases.get(id).renewed -= abandonAfterMs;
-  const taken = await f.acquire(id, 'feishu-turn');
-  assert.deepEqual([taken.state, taken.reused, taken.computer.turn], ['ready', false, 'feishu-turn']);
+test('same-owner concurrent turns share one container with scoped reap, per-holder timeout/reconcile, and concurrency cap (#1491)', async t => {
+  const f = fixture(t, { maxHoldersPerOwner: 3 }), id = f.owner();
+  const wsConsole = opId(), wsFeishu = opId(), wsTimer = opId();
+  assert.equal(maxHoldersPerOwner, 8);
+
+  // 1. Concurrent turns for the same owner join lease.holders on the same container without owner_busy.
+  const first = await f.acquire(id, 'console-turn', { workspace_id: wsConsole });
+  const createdAfterFirst = f.docker.created;
+  const second = await f.acquire(id, 'feishu-turn', { workspace_id: wsFeishu });
+  const third = await f.acquire(id, 'timer-turn', { workspace_id: wsTimer });
+  assert.deepEqual([first.state, first.reused, second.state, second.reused, third.state, third.reused], ['ready', false, 'ready', true, 'ready', true]);
+  assert.equal(f.docker.created, createdAfterFirst, 'concurrent turns reuse the existing container');
+  assert.deepEqual(third.computer.turns, ['console-turn', 'feishu-turn', 'timer-turn']);
+  assert.equal(third.computer.holder_count, 3);
+
+  // Exceeding per-owner concurrency cap queues with owner_busy without disturbing active holders.
+  assert.deepEqual(await f.acquire(id, 'fourth-turn'), { state: 'queued', reason: 'owner_busy', position: 1 });
+  // Non-harness container queues concurrent harness=true turn with owner_incompatible rather than killing active holders.
+  await f.computers.release(id, { turn: 'timer-turn' });
+  assert.deepEqual(await f.acquire(id, 'harness-turn', { harness: true }), { state: 'queued', reason: 'owner_incompatible', position: 1 });
+  // Existing holder retrying with harness=true while a sibling is live also queues with owner_incompatible (never discards).
+  assert.deepEqual(await f.acquire(id, 'console-turn', { harness: true }), { state: 'queued', reason: 'owner_incompatible', position: 1 });
+  // Incompatible home_mode (ro vs rw) or home_generation (2 vs 1) while holders are active queues cleanly without killing live siblings.
+  assert.deepEqual(await f.acquire(id, 'ro-turn', { home_mode: 'ro' }), { state: 'queued', reason: 'owner_incompatible', position: 1 });
+  f.home(id, 2);
+  assert.deepEqual(await f.acquire(id, 'gen2-turn', { home_generation: 2 }), { state: 'queued', reason: 'owner_incompatible', position: 1 });
+  // Exclusive request (e.g. memory consolidation) queues with owner_exclusive while interactive holders are active.
+  assert.deepEqual(await f.acquire(id, 'consolidation-turn', { exclusive: true }), { state: 'queued', reason: 'owner_exclusive', position: 1 });
+  assert.equal(f.docker.created, createdAfterFirst, 'incompatible or exclusive newcomers must never discard active sibling container');
+  assert.deepEqual([...f.computers.leases.get(id).holders.keys()], ['console-turn', 'feishu-turn']);
+
+  // Command execution tags holder workspace_id and validates cwd under /workspace.
+  const cmd1 = await f.computers.execute(id, { turn: 'console-turn', operation_id: opId(), request: { type: 'command', command: 'pwd', cwd: '/workspace/sessions/aaaaaaaaaaaaaaaa' } });
+  assert.equal(cmd1.ok, true);
+  assert.equal(f.docker.runs.at(-1).workspace_id, wsConsole);
+  assert.equal(f.docker.runs.at(-1).cwd, '/workspace/sessions/aaaaaaaaaaaaaaaa');
+  await assert.rejects(f.computers.execute(id, { turn: 'console-turn', operation_id: opId(), request: { type: 'command', command: 'pwd', cwd: '/workspace/../etc' } }), /invalid_runner_request/);
+  await assert.rejects(f.computers.execute(id, { turn: 'console-turn', operation_id: opId(), request: { type: 'command', command: 'pwd', cwd: '/workspace/.runner-journal' } }), /invalid_runner_request/);
+  await assert.rejects(f.computers.execute(id, { turn: 'console-turn', operation_id: opId(), request: { type: 'command', command: 'pwd', cwd: '/home/assistant' } }), /invalid_runner_request/);
+
+  // 2. Releasing one concurrent holder performs ONLY scoped reap (no unscoped reap, no journal_clear) and keeps container busy.
+  const runsBeforePartial = f.docker.runs.length;
+  assert.deepEqual(await f.computers.release(id, { turn: 'console-turn' }), { state: 'busy', released: true });
+  const partialRuns = f.docker.runs.slice(runsBeforePartial);
+  assert.deepEqual(partialRuns.map(r => [r.type, r.workspace_id ?? null]), [['reap', wsConsole]]);
   await assert.rejects(f.computers.execute(id, { turn: 'console-turn', operation_id: opId(), request: { type: 'command', command: 'true' } }), /assistant_computer_not_acquired/);
   assert.deepEqual(await f.computers.release(id, { turn: 'console-turn' }), { state: 'busy', released: false });
+  // Surviving holder continues executing and renewing normally.
+  assert.equal(f.computers.renew(id, { turn: 'feishu-turn' }).state, 'busy');
+  assert.equal((await f.computers.execute(id, { turn: 'feishu-turn', operation_id: opId(), request: { type: 'command', command: 'true' } })).ok, true);
+
+  // 3. Ordinary config changes (resources/egress) while busy are deferred; new concurrent holder still joins safely.
+  await f.computers.setSettings({ cpus: 2, egress: false });
+  const joinedWhileSettingsChanged = await f.acquire(id, 'cron-turn', { workspace_id: opId() });
+  assert.deepEqual([joinedWhileSettingsChanged.state, joinedWhileSettingsChanged.reused, joinedWhileSettingsChanged.computer.egress], ['ready', true, true]);
+  assert.equal(f.docker.created, createdAfterFirst);
+
+  // 4. Individual abandoned holder eviction in check() reaps only the dead holder, preserving live sibling.
+  const cronWs = f.computers.leases.get(id).holders.get('cron-turn').workspace_id;
+  f.computers.leases.get(id).holders.get('cron-turn').renewed -= abandonAfterMs;
+  const runsBeforeCheck = f.docker.runs.length;
+  assert.equal(await f.computers.check(), 0, 'container stays alive when another holder is active');
+  assert.deepEqual(f.docker.runs.slice(runsBeforeCheck).map(r => [r.type, r.workspace_id ?? null]), [['reap', cronWs]]);
+  assert.deepEqual([...f.computers.leases.get(id).holders.keys()], ['feishu-turn']);
+
+  // 5. Partial dead-holder eviction in reconcile({ turns }) removes only dead holders and keeps live ones.
+  const wsLive = opId();
+  await f.acquire(id, 'live-turn', { workspace_id: wsLive });
+  const runsBeforeReconcile = f.docker.runs.length;
+  assert.deepEqual(await f.computers.reconcile({ turns: ['live-turn'] }), { removed: 0 });
+  assert.deepEqual(f.docker.runs.slice(runsBeforeReconcile).map(r => [r.type, r.workspace_id ?? null]), [['reap', wsFeishu]]);
+  assert.deepEqual([...f.computers.leases.get(id).holders.keys()], ['live-turn']);
+
+  // 6. Releasing the LAST active holder runs unscoped catch-all reap + journal_clear and transitions to idle.
+  const runsBeforeFinal = f.docker.runs.length;
+  assert.deepEqual(await f.computers.release(id, { turn: 'live-turn' }), { state: 'idle', released: true });
+  assert.deepEqual(f.docker.runs.slice(runsBeforeFinal).map(r => [r.type, r.workspace_id ?? null]), [['reap', null], ['journal_clear', null]]);
+
+  // Now that container is idle, the deferred settings change (cpus=2, egress=false) takes effect on next acquire.
+  const afterIdle = await f.acquire(id, 'next-turn', { exclusive: true });
+  assert.deepEqual([afterIdle.reused, afterIdle.computer.egress, afterIdle.computer.resources.cpus], [false, false, 2]);
+  assert.equal(f.docker.created, createdAfterFirst + 1);
+  // While an exclusive holder owns the container, an incoming interactive turn queues with owner_exclusive (never discards).
+  assert.deepEqual(await f.acquire(id, 'interactive-waiter'), { state: 'queued', reason: 'owner_exclusive', position: 1 });
+  assert.equal(f.docker.created, createdAfterFirst + 1);
+
+  // 7. Security exception: a changed authorization fence while busy immediately replaces the container (never shared across fences).
+  const fenceReplaced = await f.acquire(id, 'new-fence-turn', { fence: 'e'.repeat(64) });
+  assert.deepEqual([fenceReplaced.state, fenceReplaced.reused, fenceReplaced.computer.turns], ['ready', false, ['new-fence-turn']]);
+  assert.equal(f.docker.created, createdAfterFirst + 2);
+
+  // 8. Scoped cleanup failure on a departing holder must NOT kill live sibling holders; container taints and discards once last holder releases.
+  const wsSiblingA = opId(), wsSiblingB = opId();
+  const baseFence = 'e'.repeat(64);
+  await f.computers.release(id, { turn: 'new-fence-turn' });
+  await f.acquire(id, 'sib-a', { fence: baseFence, workspace_id: wsSiblingA });
+  await f.acquire(id, 'sib-b', { fence: baseFence, workspace_id: wsSiblingB });
+  const origRunner = f.docker.runner.bind(f.docker);
+  f.docker.runner = async (cname, req) => {
+    if (req.type === 'reap' && req.workspace_id === wsSiblingA) return { ok: false, error: 'reap_incomplete' };
+    return origRunner(cname, req);
+  };
+  assert.deepEqual(await f.computers.release(id, { turn: 'sib-a' }), { state: 'busy', released: true });
+  assert.deepEqual([...f.computers.leases.get(id).holders.keys()], ['sib-b'], 'live sibling survives scoped reap failure');
+  assert.equal(f.computers.leases.get(id).needsDiscardOnIdle, true);
+  assert.equal((await f.computers.execute(id, { turn: 'sib-b', operation_id: opId(), request: { type: 'command', command: 'true' } })).ok, true);
+  // Tainted container refuses new holders with owner_incompatible so it drains cleanly once live siblings end.
+  assert.deepEqual(await f.acquire(id, 'late-joiner', { fence: baseFence }), { state: 'queued', reason: 'owner_incompatible', position: 1 });
+  f.docker.runner = origRunner;
+  // Once the last active sibling releases, the tainted container is immediately discarded fail-closed instead of going idle.
+  assert.deepEqual(await f.computers.release(id, { turn: 'sib-b' }), { state: 'removed', released: true });
+  assert.ok(!f.computers.leases.has(id));
+
+  // 9. When ALL holders are abandoned, acquire replaces the container cleanly.
+  await f.acquire(id, 'stale-only', { fence: baseFence });
+  f.computers.leases.get(id).holders.get('stale-only').renewed -= abandonAfterMs;
+  const takenAfterAbandon = await f.acquire(id, 'fresh-turn', { fence: baseFence });
+  assert.deepEqual([takenAfterAbandon.state, takenAfterAbandon.reused, takenAfterAbandon.computer.turn], ['ready', false, 'fresh-turn']);
 });
 
 test('at capacity the idle computer used longest ago gives way; otherwise owners wait in arrival order', async t => {

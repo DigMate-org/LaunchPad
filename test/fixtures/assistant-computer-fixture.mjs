@@ -2,7 +2,7 @@
 // FakeDocker containers whose runner works on real directories (HOME is the owner's generation directory under `homes`,
 // /tmp and /workspace are directories of the fake container). Commands run on the host with that HOME and working directory.
 import { mkdtempSync, mkdirSync, rmSync } from 'node:fs';
-import { open, rm, unlink, lstat, realpath } from 'node:fs/promises';
+import { open, rm, unlink, lstat, realpath, rename } from 'node:fs/promises';
 import { constants } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve, dirname } from 'node:path';
@@ -38,11 +38,14 @@ export async function assistantManager(t) {
   docker.runner = async (name, input) => {
     docker.runs.push(input);
     if (input.type === 'health') { mkdirSync(join(containers, name, 'tmp'), { recursive: true }); mkdirSync(join(containers, name, 'workspace'), { recursive: true }); return { ok: true, result: { ready: true } }; }
-    if (['reap', 'journal_clear'].includes(input.type)) return { ok: true, result: {} };
+    if (['reap', 'journal_clear', 'workspace_init'].includes(input.type)) return { ok: true, result: {} };
     try {
       if (input.type === 'command') {
-        const { home } = place(name, '/home/assistant'); commands.push({ container: name, command: input.command, keep_background: input.keep_background === true });
-        const run = spawnSync('/bin/sh', ['-c', input.command], { cwd: join(containers, name, 'workspace'), env: { PATH: process.env.PATH, HOME: home }, encoding: 'utf8', timeout: input.timeout_ms });
+        const { home } = place(name, '/home/assistant');
+        const cwdTarget = input.cwd ? place(name, input.cwd, true).path : join(containers, name, 'workspace');
+        mkdirSync(cwdTarget, { recursive: true });
+        commands.push({ container: name, command: input.command, keep_background: input.keep_background === true, cwd: input.cwd ?? '/workspace', workspace_id: input.workspace_id ?? null });
+        const run = spawnSync('/bin/sh', ['-c', input.command], { cwd: cwdTarget, env: { PATH: process.env.PATH, HOME: home, ...(input.workspace_id ? { BOT_WORKSPACE_ID: input.workspace_id } : {}) }, encoding: 'utf8', timeout: input.timeout_ms });
         return { ok: true, result: { exit_code: run.status, output: (run.stdout || '') + (run.stderr || ''), timed_out: false, truncated: false, ...(input.keep_background === true ? { running: true } : {}) } };
       }
       if (input.type === 'assistant_list') {
@@ -59,7 +62,26 @@ export async function assistantManager(t) {
       if (target.readOnly) throw Object.assign(new Error('EROFS: read-only file system'), { code: 'EROFS' });
       if (input.type === 'assistant_write') {
         mkdirSync(dirname(target.path), { recursive: true });
-        const handle = await open(target.path, input.offset === 0 ? 'w' : 'r+'); try { await handle.write(Buffer.from(input.base64, 'base64'), 0, undefined, input.offset); } finally { await handle.close(); }
+        const existingInfo = await lstat(target.path).catch(() => null);
+        if (existingInfo && !existingInfo.isFile()) throw new Error('regular_file_required');
+        const payload = Buffer.from(input.base64, 'base64');
+        if (input.offset === 0) {
+          const tmpPath = join(dirname(target.path), `.write-${process.pid}-${Date.now()}-${randomBytes(6).toString('hex')}`);
+          const handle = await open(tmpPath, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o644);
+          let renamed = false;
+          try { await handle.write(payload, 0, payload.length, 0); } finally { await handle.close(); }
+          try {
+            const latestInfo = await lstat(target.path).catch(() => null);
+            if (latestInfo && !latestInfo.isFile()) throw new Error('regular_file_required');
+            await rename(tmpPath, target.path);
+            renamed = true;
+          } finally {
+            if (!renamed) await unlink(tmpPath).catch(() => {});
+          }
+        } else {
+          const handle = await open(target.path, constants.O_WRONLY | constants.O_NOFOLLOW);
+          try { await handle.write(payload, 0, payload.length, input.offset); } finally { await handle.close(); }
+        }
         return { ok: true, result: { written: true } };
       }
       if (input.type === 'assistant_delete') {

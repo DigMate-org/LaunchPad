@@ -26,6 +26,7 @@ import {
   assistantHome,
   isMemorySubpath,
   normalizeAssistantMemoryPath,
+  type AssistantComputer,
   type AssistantHomes,
 } from '../service-roles/assistant-computers.js';
 import { bindingScope } from '../channels/service-bindings.js';
@@ -927,6 +928,7 @@ export interface AssistantHomeAccessor {
   generation: number;
   directory: string;
   mode: 'rw' | 'ro';
+  computer?: AssistantComputer;
 }
 
 async function executeAssistantMemoryTool(
@@ -937,11 +939,14 @@ async function executeAssistantMemoryTool(
   name: string,
   args: Json,
 ): Promise<Json | undefined> {
+  const useContainer = () => Boolean(home.computer?.isHeld());
   if (name === 'list_files') {
     fields(args, ['path', 'recursive']);
     const rel = readHomeRelative(args.path, '~/memory');
     if (rel && SENSITIVE_HOME_READ.test(rel)) return { error: 'memory_sensitive_path' };
-    const listed = await home.homes.list(home.directory, rel, args.recursive !== false);
+    const listed = useContainer()
+      ? await home.computer!.listHomeFiles(rel, args.recursive !== false)
+      : await home.homes.list(home.directory, rel, args.recursive !== false);
     await guard();
     const safeEntries = (listed.entries || []).filter(entry => !SENSITIVE_HOME_READ.test(String(entry.path || '')));
     return { path: '~/' + (rel ?? ''), exists: listed.exists, entries: safeEntries, truncated: listed.truncated };
@@ -956,7 +961,9 @@ async function executeAssistantMemoryTool(
     if (!Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(limit) || limit < 1 || limit > MAX_RECORD_CHARS) {
       return { error: 'invalid_pagination' };
     }
-    const file = await home.homes.read(home.directory, rel, ASSISTANT_READ_LIMIT);
+    const file = useContainer()
+      ? await home.computer!.readHomeFile(rel, ASSISTANT_READ_LIMIT)
+      : await home.homes.read(home.directory, rel, ASSISTANT_READ_LIMIT);
     await guard();
     const full = configuredRedactor(store).text(file.data.toString('utf8'));
     return {
@@ -974,9 +981,13 @@ async function executeAssistantMemoryTool(
     if (home.mode === 'ro') return { error: 'assistant_home_read_only' };
     if (typeof args.content !== 'string') return { error: 'invalid_memory_content' };
     const normalized = normalizeAssistantMemoryPath(args.path);
-    const existed = await home.homes.read(home.directory, normalized, 1).then(() => true).catch(() => false);
+    const existed = useContainer()
+      ? await home.computer!.readHomeFile(normalized, 1).then(() => true).catch(() => false)
+      : await home.homes.read(home.directory, normalized, 1).then(() => true).catch(() => false);
     await guard();
-    const wrote = await home.homes.writeMemoryText(home.directory, normalized, args.content);
+    const wrote = useContainer()
+      ? await home.computer!.writeHomeMemoryText(normalized, args.content)
+      : await home.homes.writeMemoryText(home.directory, normalized, args.content);
     home.homes.touch(home.ownerId);
     await guard();
     mutations.recordChanged({ path: normalized.slice('memory/'.length), action: existed ? 'updated' : 'created' });
@@ -986,7 +997,9 @@ async function executeAssistantMemoryTool(
     fields(args, ['path']);
     const normalized = normalizeAssistantMemoryPath(args.path);
     await guard();
-    const removed = await home.homes.remove(home.directory, normalized);
+    const removed = useContainer()
+      ? await home.computer!.deleteHomeFile(normalized)
+      : await home.homes.remove(home.directory, normalized);
     home.homes.touch(home.ownerId);
     await guard();
     if (removed.deleted) {

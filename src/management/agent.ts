@@ -470,7 +470,7 @@ export class ManagementAgent {
       if(!commandSecretsGrant)commandSecretsGrant=secretAccess.issueAssistant({store:this.store,...managementSecretsProvider});
       return commandSecretsGrant?.payload??null;
     };
-    const computer=this.service.assistants?.turn({owner:{kind:'person',subject:actor.principal_id,tenant},turn:id,check:guard,
+    const computer=this.service.assistants?.turn({owner:{kind:'person',subject:actor.principal_id,tenant},turn:id,session:`management:${conversation}`,check:guard,
       fence:()=>personFence(this.store,actor.principal_id,tenant),facts:()=>({repositories:accessibleRepositories()}),commands:()=>true,
       ssh:commandSshPayload,
       secrets:commandSecretsPayload,
@@ -502,6 +502,7 @@ export class ManagementAgent {
         actor:{kind:'management',service_role_id:managementAssistant,conversation_id:conversation,source_message:String(input.source_message),principal_id:actor.principal_id},
         allowed:(resource,operation)=>githubWriteAllowed(permissions(),resource,operation),speaker:()=>actor.principal_id,
         mediaMode:'assistant',
+        mediaBaseDir:computer?.defaultCwd,
         collectMedia:sources=>collectAssistantMedia({
           store:this.store,
           repositoryId:String(repository.id),

@@ -57,6 +57,8 @@ export interface WriteContext {
   collectMedia?: (paths: string[]) => Promise<StoredMedia[] | undefined>;
   /** Caller media path policy; only service/management assistants may enable 'assistant' mode. */
   mediaMode?: MediaPlanMode;
+  /** Optional session base directory for resolving relative assistant media paths (e.g. /workspace/sessions/<hash>). */
+  mediaBaseDir?: string;
 }
 
 // One route: `shared` routes act on an Issue or a pull request by number (GitHub keeps both under /issues), `comment` routes on
@@ -330,7 +332,7 @@ export async function githubWrite(context: WriteContext, args: unknown): Promise
   let mediaPlan: ReturnType<typeof planMarkdownMedia> | null = null;
   if (input.media !== undefined || mediaTexts.some(text => text.includes('workspace:') || (mediaMode === 'assistant' && text.includes('resource:')))) {
     if (!entry.human) return refuse('github_write_media_unsupported_route', 'media can only be attached to routes with Markdown body text (Issues, pull requests, comments, and reviews).');
-    try { mediaPlan = planMarkdownMedia(mediaTexts, input.media, { mode: mediaMode }); }
+    try { mediaPlan = planMarkdownMedia(mediaTexts, input.media, { mode: mediaMode, baseDir: context.mediaBaseDir }); }
     catch (error) {
       if (error instanceof TaskError) return refuse(error.code, error.detail);
       throw error;

@@ -1,6 +1,6 @@
 import { open, mkdir, realpath, lstat, readdir, readlink, readFile, writeFile, rename, rm, unlink } from 'node:fs/promises';
 import { constants } from 'node:fs';
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { resolve, dirname, sep } from 'node:path';
@@ -311,13 +311,33 @@ export async function assistantFile(input, options = {}) {
         }
       }
     }
-    const handle = await open(located.path, constants.O_WRONLY | constants.O_CREAT | constants.O_NOFOLLOW | (input.offset === 0 ? constants.O_TRUNC : 0), 0o644);
-    try {
-      const info = await handle.stat();
-      if (!info.isFile()) throw new Error('regular_file_required');
-      if (info.size !== input.offset) throw new Error('offset_mismatch');
-      await handle.write(data, 0, data.length, input.offset);
-    } finally { await handle.close(); }
+    if (input.offset === 0) {
+      // Atomic replacement on initial/single-chunk writes so concurrent readers never observe partial/truncated files.
+      const tmpPath = resolve(dirname(located.path), `.write-${process.pid}-${Date.now()}-${randomBytes(6).toString('hex')}`);
+      const handle = await open(tmpPath, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o644);
+      let renamed = false;
+      try {
+        await handle.write(data, 0, data.length, 0);
+      } finally {
+        await handle.close();
+      }
+      try {
+        const latestInfo = await lstat(located.path).catch(() => null);
+        if (latestInfo && !latestInfo.isFile()) throw new Error('regular_file_required');
+        await rename(tmpPath, located.path);
+        renamed = true;
+      } finally {
+        if (!renamed) await unlink(tmpPath).catch(() => {});
+      }
+    } else {
+      const handle = await open(located.path, constants.O_WRONLY | constants.O_NOFOLLOW, 0o644);
+      try {
+        const info = await handle.stat();
+        if (!info.isFile()) throw new Error('regular_file_required');
+        if (info.size !== input.offset) throw new Error('offset_mismatch');
+        await handle.write(data, 0, data.length, input.offset);
+      } finally { await handle.close(); }
+    }
     if (projectedRootBytes !== null) await writeCachedUsage(located.root, tmpRoot, projectedRootBytes);
     return { written: true, size: input.offset + data.length };
   }

@@ -435,19 +435,41 @@ test('assistant single-writer cross-node handoff (stop-old-before-start-new), UD
   assert.equal(acq1.node_id, 'node-a');
   assert.equal(readFileSync(join(nodeA.homesDir, owner, 'home-1', 'memory', 'memo.md'), 'utf8'), 'center-initial\n');
 
-  // Concurrent turn-2 gets owner_busy (single-writer guarantee)
-  const busy = await h.cluster.call('PUT', `/v1/assistant-computers/${owner}`, {
+  // Edit ~/memory on node-a during turn-1, then acquire concurrent turn-2 for the SAME owner:
+  // turn-2 routes to the same online node-a without owner_busy or migration, and MUST NOT overwrite live local ~/memory edits!
+  writeFileSync(join(nodeA.homesDir, owner, 'home-1', 'memory', 'memo.md'), 'turn1-live-edit\n');
+  const acq2 = await h.cluster.call('PUT', `/v1/assistant-computers/${owner}`, {
     turn: 'turn-2',
     fence: fenceHex,
     home_generation: 1,
     home_mode: 'rw',
   });
-  assert.equal(busy.state, 'queued');
-  assert.equal(busy.reason, 'owner_busy');
+  assert.equal(acq2.state, 'ready');
+  assert.equal(acq2.node_id, 'node-a');
+  assert.equal(acq2.reused, true);
+  assert.deepEqual(acq2.computer.turns, ['turn-1', 'turn-2']);
+  assert.equal(readFileSync(join(nodeA.homesDir, owner, 'home-1', 'memory', 'memo.md'), 'utf8'), 'turn1-live-edit\n');
 
-  // Edit ~/memory on node-a during turn-1, then release -> SyncClient flushes back to control plane!
+  // Reconcile fanout keeps ALL active concurrent turns on node-a (neither turn-1 nor turn-2 is evicted).
+  await h.cluster.call('POST', '/v1/assistant-computers/reconcile', { turns: ['turn-1', 'turn-2'] });
+  assert.deepEqual(
+    [...nodeA.agent.driver.assistants.leases.get(owner).holders.keys()].sort(),
+    ['turn-1', 'turn-2'],
+  );
+
+  // Release turn-1 while turn-2 is still active: container stays busy, NO premature remote flush-sync yet!
+  const rel1 = await h.cluster.call('POST', `/v1/assistant-computers/${owner}/release`, { turn: 'turn-1', remove: false });
+  assert.deepEqual(rel1, { state: 'busy', released: true });
+  assert.equal(h.cluster.clusterStore.getAssistantPlacement(owner)?.state, 'busy');
+  assert.deepEqual(h.cluster.clusterStore.getAssistantPlacement(owner)?.turns, ['turn-2']);
+  assert.equal(readFileSync(join(ownerMemoryCenter, 'memo.md'), 'utf8'), 'center-initial\n');
+
+  // Turn-2 updates ~/memory on node-a and releases (LAST active turn) -> SyncClient flushes back to control plane and transitions to idle!
   writeFileSync(join(nodeA.homesDir, owner, 'home-1', 'memory', 'memo.md'), 'updated-on-node-a\n');
-  await h.cluster.call('POST', `/v1/assistant-computers/${owner}/release`, { turn: 'turn-1', remove: false });
+  const rel2 = await h.cluster.call('POST', `/v1/assistant-computers/${owner}/release`, { turn: 'turn-2', remove: false });
+  assert.deepEqual(rel2, { state: 'idle', released: true });
+  assert.equal(h.cluster.clusterStore.getAssistantPlacement(owner)?.state, 'idle');
+  assert.deepEqual(h.cluster.clusterStore.getAssistantPlacement(owner)?.turns, []);
   assert.equal(readFileSync(join(ownerMemoryCenter, 'memo.md'), 'utf8'), 'updated-on-node-a\n');
 
   // 2. Drain node-a -> turn-3 MUST stop & delete old container on node-a BEFORE creating new container on node-b!
