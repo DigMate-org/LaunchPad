@@ -4,7 +4,7 @@ import http from 'node:http';
 import { createHash, randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, relative } from 'node:path';
 import { Docker } from '../../../manager/docker.mjs';
 import { Projects } from '../../../manager/projects.mjs';
 import { AssistantComputers, assistantHome } from '../../../manager/assistant-computers.mjs';
@@ -232,7 +232,8 @@ test('manager/server.mjs accepts >1.5 MiB execute payloads and proxies async /v1
 
   const { startRunnerDaemon } = await import('../../../runner/daemon.mjs');
   const daemonToken = hex(32);
-  const socketPath = join(sockDir, 'r.sock');
+  // Keep the Unix socket address short even when the test runner nests TMPDIR in a deep worktree.
+  const socketPath = relative(process.cwd(), join(sockDir, 'r.sock'));
   const daemon = await startRunnerDaemon({ socketPath, token: daemonToken, heartbeatMs: 150 });
 
   const docker = new FakeDocker();
