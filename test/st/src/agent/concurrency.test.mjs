@@ -8,6 +8,7 @@ import { harness, setup, account, repository, testPassword, pinLegacyTaskConfigu
 import { TaskEngine } from '../../../../dist/agent/engine.js';
 import { piRuntime } from '../../../../dist/agent/pi.js';
 import { treeSha } from '../../../../dist/agent/common.js';
+import { explainFailure } from '../../../../dist/agent/failures.js';
 import { Onboarding } from '../../../../dist/onboarding/service.js';
 import { loadConsole } from '../../../fixtures/console-page.mjs';
 
@@ -447,9 +448,13 @@ test('#476: a strictly higher priority task takes the slot of a running one in t
   // Its pinned execution configuration is not rewritten either.
   assert.deepEqual([config(), 'json'], [pinned, 'json']);
 
-  // A slot frees: the task that gave way continues at the attempt and workspace it kept.
+  // A slot frees: the task that gave way continues at the attempt and workspace it kept, and it no longer carries the
+  // preemption code — the console's fault row and error cause describe a waiting task, not a healthy running one.
   await f.finish(2); f.engine.tick(); await f.reached(1);
   assert.deepEqual([f.task(1).status, f.task(1).attempt, f.task(1).workspace_id], ['running', attempt, workspace]);
+  assert.equal(f.task(1).error_code, null);
+  // The console derives `error_cause` from the code, so a cleared code is what keeps the fault row off a running task.
+  assert.equal(explainFailure(f.task(1).error_code, f.task(1).status, f.task(1).error_detail, f.task(1).retry_cycle_started_at), null);
   await f.finish(1);
   assert.equal(f.task(1).status, 'succeeded');
 });

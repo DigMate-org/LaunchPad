@@ -53,6 +53,10 @@ test('a strictly higher priority task preempts one running task, which keeps its
  assert.deepEqual(JSON.parse(f.s.get("SELECT data FROM task_history WHERE task_id='solo' AND type='queue_preempted'").data),{priority:'P2',sequence:victim,by:'critical',by_priority:'P0'});
  // Freed slots go in order to the tasks that kept their place, ahead of the tasks that queued after them.
  release(f.s,'critical');assert.equal(claimQueuedTask(f.s,'r',kind,1).id,'solo');
+ // The preemption code describes the waiting task only: once it holds its own claim again the fault row and the console's
+ // error cause must not report a healthy running task as still preempted.
+ assert.equal(f.s.get("SELECT status FROM tasks WHERE id='solo'").status,'running');
+ assert.equal(f.s.get("SELECT error_code FROM tasks WHERE id='solo'").error_code,null);
  release(f.s,'solo');assert.equal(claimQueuedTask(f.s,'r',kind,1).id,'peer');
 });
 test('preemption leaves attempt, retry counters, workspace, generation and input untouched',t=>{
@@ -61,6 +65,9 @@ test('preemption leaves attempt, retry counters, workspace, generation and input
  f.create('critical','P0');assert.equal(claimQueuedTask(f.s,'r',kind,1,Date.now(),[],true).id,'critical');
  const row=f.s.get("SELECT * FROM tasks WHERE id='work'");assert.equal(row.attempt,3);assert.equal(row.retry_count,2);assert.equal(row.retry_cycle_started_at,1700000000000);assert.equal(row.workspace_id,'w-work');assert.equal(row.generation,4);assert.equal(row.input,'{"kept":true}');assert.equal(row.head_sha,'abc');assert.equal(row.error_code,'preempted_by_priority');
  release(f.s,'critical');assert.equal(claimQueuedTask(f.s,'r',kind,1).id,'work');assert.equal(f.s.get("SELECT workspace_id FROM tasks WHERE id='work'").workspace_id,'w-work');
+ // Resuming clears the preemption code; the counters and the workspace it kept are untouched.
+ assert.notEqual(f.s.get("SELECT 1 FROM tasks WHERE id='work' AND error_code IS NULL"),undefined);
+ assert.notEqual(f.s.get("SELECT 1 FROM tasks WHERE id='work' AND status='running' AND attempt=3 AND retry_count=2"),undefined);
 });
 test('preemption skips publish, merging, external or unknown backends and too short a running slice',t=>{
  const f=fixture(t);f.create('work','P2');claimQueuedTask(f.s,'r',kind,1);const run=running(f,'work');f.create('critical','P0');

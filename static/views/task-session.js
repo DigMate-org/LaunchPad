@@ -790,7 +790,7 @@ const ownershipErrors = { bot_pr_identity_changed: 'PR 身份改变，需要核�
 function liveText(task) {
   if (terminalStates.includes(task.status)) return null;
   if (task.status === 'queued') return task.error_code === 'preempted_by_priority'
-    ? `${preemptedMessage}（第 ${task.queue_seq ?? '—'} 位）；执行槽位空出后自动继续。`
+    ? `${preemptedMessage}（原排队序号 ${task.queue_seq ?? '—'}）；执行槽位空出后自动继续。`
     : '排队中，等待这个仓库的虚拟电脑空闲…';
   const next = task.error_cause?.attempt_retry && task.next_run_at ? `下次重试：${timestamp(task.next_run_at)}。` : '';
   if (task.status === 'waiting_configuration' && task.error_code === 'repository_has_no_commit') return emptyRepositoryMessage;

@@ -82,7 +82,9 @@ export function claimQueuedTask(s:Store,repo:string,kinds:string,limit:number,no
  }
  const token=randomId();s.run('DELETE FROM task_claims WHERE task_id=?',task.id);s.run('INSERT OR IGNORE INTO task_claims(task_id,repository_id,token,claimed_at) VALUES(?,?,?,?)',task.id,repo,token,new Date(now).toISOString());
  if(s.get('SELECT token FROM task_claims WHERE task_id=?',task.id)?.token!==token)return;
- s.run("UPDATE tasks SET claim_token=?,status='running',updated_at=? WHERE id=?",token,new Date(now).toISOString(),task.id);
+ // The preemption code belongs to the waiting state it explains: claiming the task again clears it, so a running task
+ // no longer reports the fault row and error cause of a task that gave up its slot (#476).
+ s.run("UPDATE tasks SET claim_token=?,status='running',error_code=CASE WHEN error_code=? THEN NULL ELSE error_code END,updated_at=? WHERE id=?",token,preemptedCode,new Date(now).toISOString(),task.id);
  traceEvent(s,task.id,'queue_claimed',{priority:task.priority,sequence:task.queue_seq},null,'scheduler');
  return {...task,claim_token:token,status:'running'};
  });
