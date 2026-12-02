@@ -21,22 +21,33 @@ function scopePickerButton(id) {
 function syncScopePicker() {
   if (!me) {
     closeScopePicker(false); scopePickerVisit = null; scopePickerSignature = ''; scopePickerRepositoriesOwner = null;
+    const emptyPrefix = t('scope.trigger', { name: '' });
+    const emptySignature = JSON.stringify(['empty', emptyPrefix]);
     for (const trigger of [$('console-project'), $('console-mobile-project')]) {
-      trigger.replaceChildren(element('span', t('scope.trigger', { name: '' }), 'sr-only')); trigger.dataset.projectId = ''; trigger.title = '';
+      if (trigger.dataset.renderSignature !== emptySignature) {
+        trigger.replaceChildren(element('span', emptyPrefix, 'sr-only'));
+        trigger.dataset.renderSignature = emptySignature;
+      }
+      trigger.dataset.projectId = ''; trigger.title = '';
     }
     $('console-scope-list').replaceChildren(); $('console-scope-footer').replaceChildren(); return;
   }
   const id = consoleScope(), repo = repositories.find(row => String(row.id) === id);
   const visit = JSON.stringify([me.id, repo?.id || null]);
   const recent = scopeRecentProjects(visit !== scopePickerVisit && repo ? String(repo.id) : null); scopePickerVisit = visit;
+  const prefixText = t('scope.trigger', { name: '' });
   for (const trigger of [$('console-project'), $('console-mobile-project')]) {
     const name = repo ? scopeRepository(repo) : t('nav.all_projects');
     const detail = repo ? scopeOrganization(repo) : t('scope.count', { count: repositories.length });
+    const markText = repo ? name[0].toUpperCase() : '⊞';
     trigger.title = repo?.full_name || name; trigger.dataset.projectId = repo ? String(repo.id) : '';
+    const renderSignature = JSON.stringify([prefixText, markText, name, detail]);
+    if (trigger.dataset.renderSignature === renderSignature) continue;
+    trigger.dataset.renderSignature = renderSignature;
     // #1060: name the trigger from its content, not from aria-label. The visible glyphs (mark, count/project and arrow)
     // have to appear in the accessible name (WCAG 2.5.3), so the only extra word is a hidden "切换项目：" prefix.
-    const prefix = element('span', t('scope.trigger', { name: '' }), 'sr-only');
-    const mark = element('span', repo ? name[0].toUpperCase() : '⊞', 'console-scope-mark'); mark.setAttribute('aria-hidden', 'true');
+    const prefix = element('span', prefixText, 'sr-only');
+    const mark = element('span', markText, 'console-scope-mark'); mark.setAttribute('aria-hidden', 'true');
     const text = element('span', '', 'console-scope-copy'); text.append(element('strong', name), element('small', detail));
     const arrow = element('span', '⌄', 'console-scope-arrow'); arrow.setAttribute('aria-hidden', 'true');
     trigger.replaceChildren(prefix, mark, text, arrow);
