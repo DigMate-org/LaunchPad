@@ -109,6 +109,19 @@ export function queries(store: Store, user: Actor, url: URL): Json | undefined {
     for(const [key,column] of [['repository_id','repository_id'],['account_id','account_id'],['owner_id','owner_id']]){
       const value=url.searchParams.get(key!);if(value){clauses.push(key==='repository_id'?'repository_id=?':`repository_id IN (SELECT id FROM repositories WHERE ${column}=?)`);args.push(value);}
     }
+    const repositoryScope = clauses.join(' AND '), repositoryArgs = [...args];
+    const trigger = url.searchParams.get('trigger');
+    if (trigger && trigger !== 'scheduled') fail(400, 'invalid_task_trigger');
+    // Both timers and run-now emit schedule.due. Start from matching events so the filtered
+    // counts and pages seek by task ID instead of walking all of the project's task rows.
+    const taskRows = trigger === 'scheduled'
+      ? `(SELECT DISTINCT link.task_id, event.repository_id AS trigger_repository_id FROM dispatch_events event
+        JOIN schedule_occurrences occurrence ON occurrence.id=CASE WHEN json_valid(event.facts) THEN json_extract(event.facts,'$.occurrence_id') END
+          AND occurrence.project_id=event.repository_id AND occurrence.source='timer'
+        JOIN task_events link ON link.event_id=event.id AND link.relation='created'
+        WHERE event.type='schedule.due' AND event.source='schedule' AND ${repositoryScope}) scheduled
+        CROSS JOIN tasks ON tasks.id=scheduled.task_id AND tasks.repository_id=scheduled.trigger_repository_id`
+      : 'tasks';
     // Filter before pagination: an old blocked task must not disappear behind newer completed work.
     const attention = url.searchParams.get('attention');
     if (attention && attention !== '1') fail(400, 'invalid_attention_filter');
@@ -139,18 +152,23 @@ export function queries(store: Store, user: Actor, url: URL): Json | undefined {
     const selected=attention?'attention':group;
     const limit=Math.min(100,Math.max(1,Number(url.searchParams.get('limit'))||50)),offset=Math.max(0,Number(url.searchParams.get('offset'))||0);
     if(!Number.isSafeInteger(limit)||!Number.isSafeInteger(offset))fail(400,'invalid_pagination');
+    const listArgs = trigger === 'scheduled' ? [...repositoryArgs, ...args] : args;
     const read=()=>{
       // Count before status filtering and pagination; the transaction keeps counts and rows in one database snapshot.
       const summary=summaryRequested ? { ...store.get(`SELECT COUNT(*) AS "all",${Object.entries(taskGroupSQL).map(([key,sql])=>`COALESCE(SUM(CASE WHEN ${sql} THEN 1 ELSE 0 END),0) AS ${key}`).join(',')}
-        FROM tasks WHERE ${clauses.join(' AND ')}`,...args), sampled_at:new Date().toISOString() } : undefined;
-      const completedCount=flowRequested ? Number(store.get(`SELECT COUNT(*) AS n FROM tasks WHERE ${[...clauses,completedGroupSQL].join(' AND ')}`,...args)?.n ?? 0) : undefined;
+        FROM ${taskRows} WHERE ${clauses.join(' AND ')}`,...listArgs), sampled_at:new Date().toISOString() } : undefined;
+      // The task-view tab shows the project total even while the list counts reflect a trigger or search.
+      const projectTotal = summaryRequested && repo && (trigger || rawSearch)
+        ? Number(store.get(`SELECT COUNT(*) AS n FROM tasks WHERE ${repositoryScope}`, ...repositoryArgs)?.n ?? 0) : undefined;
+      const completedCount=flowRequested ? Number(store.get(`SELECT COUNT(*) AS n FROM ${taskRows} WHERE ${[...clauses,completedGroupSQL].join(' AND ')}`,...listArgs)?.n ?? 0) : undefined;
       const selectedClauses=[...clauses];
       if(selected && selected!=='all') selectedClauses.push(taskListGroups[selected]!);
-      const rows=store.all(`SELECT ${publicTaskColumns},${repositoryName},${pushedSha},${taskTargetMeta},CASE WHEN error_code='model_unavailable' THEN ${faultDetail} END AS error_detail FROM tasks WHERE ${selectedClauses.join(' AND ')} ORDER BY ${selected==='attention' ? 'updated_at ASC,id ASC' : 'created_at DESC,id DESC'} LIMIT ? OFFSET ?`,...args,limit,offset);
+      const rows=store.all(`SELECT ${publicTaskColumns},${repositoryName},${pushedSha},${taskTargetMeta},CASE WHEN error_code='model_unavailable' THEN ${faultDetail} END AS error_detail FROM ${taskRows} WHERE ${selectedClauses.join(' AND ')} ORDER BY ${selected==='attention' ? 'updated_at ASC,id ASC' : 'created_at DESC,id DESC'} LIMIT ? OFFSET ?`,...listArgs,limit,offset);
       const origins = taskOriginsForDisplay(store, rows.map(row => row.id), true);
       const baseTasks = withTaskMetrics(store, rows.map(row => ({ ...publicTask(row), origin: origins.get(row.id) ?? null })));
       const tasks=flowRequested ? attachTaskRoleFlows(store,attachExternalLinks(store,baseTasks)) : baseTasks;
-      return {tasks,execution_available:true,...(summary?{summary}:{}),...(completedCount!==undefined?{completed_count:completedCount}:{})};
+      return {tasks,execution_available:true,...(summary?{summary}:{}),...(completedCount!==undefined?{completed_count:completedCount}:{}),
+        ...(projectTotal!==undefined?{project_total:projectTotal}:{})};
     };
     return (summaryRequested || flowRequested)?store.transaction(read):read();
   }

@@ -41,6 +41,8 @@ export function dispatchStorage(store: Store) {
       lease TEXT,lease_until INTEGER,next_run_at INTEGER NOT NULL DEFAULT 0,error TEXT,created_at TEXT NOT NULL,decided_at TEXT);
     CREATE INDEX IF NOT EXISTS dispatch_events_due ON dispatch_events(state,next_run_at);
     CREATE INDEX IF NOT EXISTS dispatch_events_repository ON dispatch_events(repository_id,created_at);
+    CREATE INDEX IF NOT EXISTS dispatch_events_schedule ON dispatch_events(repository_id)
+      WHERE type='schedule.due' AND source='schedule';
     CREATE INDEX IF NOT EXISTS dispatch_events_object ON dispatch_events(repository_id,object_type,object_number);
     CREATE TABLE IF NOT EXISTS dispatch_threads(thread_key TEXT PRIMARY KEY,repository_id TEXT NOT NULL,object_type TEXT NOT NULL,
       object_number INTEGER,messages TEXT NOT NULL DEFAULT '[]',summary TEXT,active_task_id TEXT,updated_at TEXT NOT NULL);

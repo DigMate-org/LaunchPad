@@ -47,6 +47,47 @@ test('user previews and creates a timezone-aware project scheduled task, then ex
     // The due task is handed to the project's Manager; its results stay in the project, never in a chat.
     expect(run.state).toBe('succeeded'); expect(JSON.parse(f.h.store.get("SELECT facts FROM dispatch_events WHERE type='schedule.due'").facts).instruction).toBe(plan.spec.parameters.instruction);
     expect(f.h.store.get('SELECT count(*) n FROM notification_outbox').n).toBe(0); expect(f.wire.sent.length).toBe(sends);
+    const store = f.h.store;
+    const taskFor = occurrenceId => JSON.parse(store.get('SELECT result FROM dispatch_events WHERE event_key=?', '101:schedule.due:' + occurrenceId).result).created[0];
+    const manual = taskFor(run.id);
+    store.run("UPDATE tasks SET status='completed' WHERE id=?", manual);
+    f.advance(store.get('SELECT next_at FROM schedules WHERE id=?', plan.id).next_at - f.now());
+    await f.worker.tick();
+    const timed = taskFor(store.get("SELECT id FROM schedule_occurrences WHERE source='timer'").id);
+    store.run("UPDATE tasks SET status='completed' WHERE id=?", timed);
+
+    await page.goto(f.h.admin + '/#/projects/101/overview');
+    await page.getByRole('link', { name: /^任务视图/ }).click();
+    const badge = page.getByRole('button', { name: '定时触发', exact: true });
+    const manualRow = page.locator(`.workbench-task-row[data-task-id="${manual}"]`);
+    const timedRow = page.locator(`.workbench-task-row[data-task-id="${timed}"]`);
+    await expect(manualRow).toBeVisible();
+    await expect(badge).toHaveAttribute('aria-pressed', 'false');
+    await badge.press('Enter');
+    await expect(badge).toHaveAttribute('aria-pressed', 'true');
+    await expect(timedRow).toBeVisible();
+    await expect(manualRow).toHaveCount(0);
+    await expect(page.locator('[data-task-group="completed"] strong')).toHaveText('1');
+    await expect(page.locator('[data-workbench-view="tasks"] .workbench-tab-count')).toHaveText('3');
+
+    const search = page.getByRole('searchbox', { name: '搜索任务' });
+    await search.fill('Nightly');
+    await expect(page).toHaveURL(/trigger=scheduled&q=Nightly$/);
+    await page.locator('[data-task-group="completed"]').click();
+    await expect(page).toHaveURL(/overview\/completed\?trigger=scheduled&q=Nightly$/);
+    await timedRow.locator('[data-attention-task]').click();
+    await expect(page).toHaveURL(new RegExp(`/#/tasks/${timed}$`));
+    await page.locator('#task-back-link').click();
+    await expect(page).toHaveURL(/overview\/completed\?trigger=scheduled&q=Nightly$/);
+    await expect(search).toHaveValue('Nightly');
+    await expect(timedRow.locator('[data-attention-task]')).toBeFocused();
+    await page.setViewportSize({ width: 390, height: 640 });
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+    await badge.click();
+    await expect(badge).toHaveAttribute('aria-pressed', 'false');
+    await expect(manualRow).toBeVisible();
+
+    await page.goto(f.h.admin + '/#/projects/101/schedules');
     await page.getByLabel('编辑计划', { exact: true }).selectOption(plan.id); await page.getByRole('button', { name: '暂停计划', exact: true }).click();
     await expect.poll(() => f.h.store.get('SELECT state FROM schedules').state).toBe('paused');
     await page.setViewportSize({ width: 390, height: 844 }); await page.getByLabel('编辑计划', { exact: true }).selectOption(plan.id);

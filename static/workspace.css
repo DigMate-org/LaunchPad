@@ -194,7 +194,8 @@ button.role-task-chip:hover {
   padding: 0;
   border: 0;
 }
-.workbench-filter-pill {
+.workbench-filter-pill,
+.workbench-filter-pill.quiet {
   display: inline-flex;
   align-items: center;
   gap: 6px;
@@ -209,7 +210,8 @@ button.role-task-chip:hover {
   white-space: nowrap;
 }
 .workbench-filter-pill strong { font-size: var(--font-size-1); font-weight: 700; }
-.workbench-filter-pill[aria-current=page] {
+.workbench-filter-pill[aria-current=page],
+.workbench-filter-pill[aria-pressed=true] {
   border-color: var(--color-brand);
   background: var(--color-brand-weak, #e0f2fe);
   color: var(--color-brand);

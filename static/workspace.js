@@ -539,14 +539,22 @@ function workspaceOverview() {
   const parsed = parseWorkbenchRoute(current.item);
   if (!parsed) return [pageNotFoundState(current.id)];
 
-  const id = current.id, owner = me.id, routeKey = location.hash;
-  const { view: viewMode, group, offset } = parsed;
+  const id = current.id, owner = me.id;
+  let routeKey = location.hash, { offset } = parsed;
+  const { view: viewMode, group } = parsed;
+  const taskParams = new URLSearchParams(routeKey.split('?')[1]);
+  const scheduledOnly = viewMode === 'tasks' && taskParams.get('trigger') === 'scheduled';
+  let searchQuery = viewMode === 'tasks' ? (taskParams.get('q') ?? '').trim().slice(0, 200) : '';
   const size = 10;
   const issueSize = 20;
   const prSize = 20;
-  const taskAddress = (key, next = 0) => key === 'all' && !next
-    ? `#/projects/${id}/overview/tasks`
-    : `#/projects/${id}/overview/${key}${next ? '.' + next : ''}`;
+  const taskAddress = (key, next = 0, scheduled = scheduledOnly) => {
+    const path = key === 'all' && !next ? 'tasks' : key + (next ? '.' + next : '');
+    const params = new URLSearchParams();
+    if (scheduled) params.set('trigger', 'scheduled');
+    if (searchQuery) params.set('q', searchQuery);
+    return `#/projects/${id}/overview/${path}${params.size ? '?' + params : ''}`;
+  };
   const issueAddress = (key, next = 0) => key === 'all' && !next
     ? `#/projects/${id}/overview/issues`
     : `#/projects/${id}/overview/issues.${key}${next ? '.' + next : ''}`;
@@ -621,17 +629,31 @@ function workspaceOverview() {
     numbers.set(key, count);
     metrics.append(a);
   }
+  const scheduledFilter = button('定时触发', () => {
+    location.hash = taskAddress(group, 0, !scheduledOnly);
+  }, 'quiet workbench-filter-pill');
+  scheduledFilter.setAttribute('aria-pressed', String(scheduledOnly));
+  metrics.append(scheduledFilter);
 
-  let searchQuery = '';
   let searchTimer = null;
   const searchInput = element('input', '', 'workbench-task-search');
   searchInput.type = 'search';
+  searchInput.value = searchQuery;
   searchInput.placeholder = '搜索任务简介、Issue 或 PR 编号…';
   searchInput.setAttribute('aria-label', '搜索任务');
   searchInput.addEventListener('input', () => {
     clearTimeout(searchTimer);
     searchTimer = setTimeout(() => {
-      searchQuery = searchInput.value.trim();
+      const query = searchInput.value.trim().slice(0, 200);
+      if (!alive() || query === searchQuery) return;
+      searchQuery = query;
+      offset = 0;
+      // Keep links and task-detail returns on the same query without remounting the search input.
+      routeKey = taskAddress(group);
+      history.replaceState(history.state, '', routeKey);
+      for (const link of metrics.querySelectorAll('[data-task-group]')) link.href = taskAddress(link.dataset.taskGroup);
+      paging.replaceChildren();
+      delete paging.dataset.pageKey;
       signature = '';
       void tasks();
     }, 180);
@@ -945,11 +967,12 @@ function workspaceOverview() {
         offset: viewMode === 'tasks' ? String(offset) : '0',
       });
       if (viewMode === 'tasks') params.set('flow', '1');
+      if (scheduledOnly) params.set('trigger', 'scheduled');
       if (viewMode === 'tasks' && searchQuery) params.set('q', searchQuery);
       const data = await api('/api/tasks?' + params);
       if (!alive() || req !== taskReqSeq) return;
       lastTasks = data.summary.sampled_at;
-      if (!searchQuery) taskTotalBadge.textContent = String(data.summary.all ?? '—');
+      taskTotalBadge.textContent = String(data.project_total ?? data.summary.all ?? '—');
       for (const [key, count] of numbers) {
         const val = key === 'completed' ? (data.completed_count ?? 0) : data.summary[key];
         count.textContent = String(val ?? 0);

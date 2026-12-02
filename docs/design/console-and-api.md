@@ -42,6 +42,8 @@
 | 角色意见箱 | `GET /api/feedback`、`GET/PATCH/DELETE /api/feedback/:id`、`GET/PUT /api/feedback/settings` | 仅超级管理员可访问（`superAdmin`）；分页筛选列表与待处理计数、校验 SHA-256 解压读取完整意见与服务端环境快照（损坏返回 `409 feedback_payload_corrupt`）、分诊状态/备注更新、索引与 `.json.gz` 文件联删及全局开关/单次上限配置（写操作均记审计日志）；不向任何 Agent/助手暴露读取或管理接口。 |
 | 外部执行与 Webhook | `/hooks/github/:account/:endpoint`、`/hooks/feishu/:connector`、`/external/token`、`/external/revoke`、`/external/events`、`/api/repositories/:id/external/*` | 验签入库、非对称 JWT/OIDC 凭据兑换与撤销、事件轮询、外部客户端与转发订阅管理。 |
 
+`GET /api/tasks?trigger=scheduled` 在现有授权范围内，沿 `task_events` 的 `created` 关系匹配 `schedule.due` 事件及其 `source='timer'` 的项目调度实例。查询先按项目索引定位调度事件，再按实例和事件关联查找任务，筛选先于计数和分页，无需回填历史记录。指定 `repository_id` 和 `summary=1` 时，触发或搜索筛选下的 `project_total` 提供任务视图标签使用的项目总数。
+
 ## 4. 模型供应商与接口协议（`src/app/models.ts`、`src/models/`）
 
 - **供应商分组**：供应商不是独立的表，而是同一范围（`models.repository_id`，`NULL` 为部署共享）内 `models.provider_name` 相同的模型。地址和密封的 Key 仍存在每个模型行上，由 `PATCH /api/models/:id/provider` 在一个事务里对全部成员统一更新；成员按 `provider_name` 确定，请求必须带上全部成员的 `versions` 防止并发覆盖。名称在同一范围内不区分大小写唯一（`409 provider_name_taken`），地址不参与分组，所以同一地址可以有多个供应商。

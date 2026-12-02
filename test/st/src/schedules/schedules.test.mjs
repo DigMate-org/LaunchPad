@@ -529,6 +529,66 @@ test('a due manager.check with an instruction starts once on the timer, and file
   assert.equal(f.h.store.get("SELECT count(*) n FROM tasks WHERE unique_key LIKE '101:task.request:%'").n, 1);
 });
 
+test('the task list filters timer-created tasks before counts and pagination', async t => {
+  const f = await fixture(t), store = f.h.store;
+  configureDispatch(context => scheduledCheckDecision(context) ?? ruleDecider(context));
+  t.after(() => configureDispatch(ruleDecider));
+  const plan = await f.create(f.plan({ workflow: 'manager.check', parameters: { instruction: 'Check Nightly results.' } }));
+  const dispatch = () => {
+    f.worker.produce();
+    const occurrence = f.worker.claimOccurrence();
+    assert.ok(occurrence);
+    f.worker.dispatch(occurrence);
+    return JSON.parse(store.get('SELECT result FROM dispatch_events WHERE event_key=?', '101:schedule.due:' + occurrence.id).result).created[0];
+  };
+
+  f.advance(60000);
+  const old = dispatch();
+  store.run("UPDATE tasks SET status='completed',created_at='2026-01-01T00:00:00Z' WHERE id=?", old);
+  assert.equal((await command(f, 'schedule.run-now', { id: plan.id, revision: plan.revision })).value.state, 'succeeded');
+  const manual = dispatch();
+  store.run("UPDATE tasks SET status='completed' WHERE id=?", manual);
+  f.advance(60000);
+  const recent = dispatch();
+
+  // A task with the same summary, even one later continued by this event, was not created by a timer.
+  store.run("INSERT INTO tasks(id,repository_id,kind,status,summary) VALUES('manual','101','task.request','completed','Check Nightly results.')");
+  const event = store.get("SELECT event_id FROM task_events WHERE task_id=? AND relation='created'", recent);
+  store.run("INSERT INTO task_events(task_id,event_id,relation,created_at) VALUES('manual',?,'continued','2026-02-01T00:00:00Z')", event.event_id);
+  // Actions' own schedule event describes the workflow run. A Feishu timer is attached to a conversation.
+  for (const id of ['github-schedule', 'feishu-schedule']) {
+    store.run("INSERT INTO tasks(id,repository_id,kind,status,summary) VALUES(?,'101','task.request','completed','Check Nightly results.')", id);
+  }
+  store.run(`INSERT INTO dispatch_events(id,repository_id,event_key,type,source,summary,facts,options,state,created_at)
+    VALUES('actions-event','101','actions-event','actions.run_failed','actions','Nightly failed',?,'[]','decided','2026-02-01T00:00:00Z')`,
+    JSON.stringify({ run: { event: 'schedule' } }));
+  store.run("INSERT INTO task_events VALUES('github-schedule','actions-event','created','2026-02-01T00:00:00Z')");
+  store.run(`INSERT INTO task_origins(task_id,source_kind,project_id,conversation_id,owner_key,config_revision,created_at)
+    VALUES('feishu-schedule','feishu','101','feishu-conversation','feishu-owner',0,'2026-02-01T00:00:00Z')`);
+  store.run(`INSERT INTO dispatch_events(id,repository_id,event_key,type,source,summary,facts,options,state,created_at)
+    VALUES('malformed','101','malformed','schedule.due','schedule','Unreadable occurrence','{','[]','decided','2026-02-01T00:00:00Z')`);
+
+  const path = '/api/tasks?repository_id=101&trigger=scheduled&summary=1&flow=1';
+  const first = await f.admin(path + '&limit=1');
+  assert.equal(first.status, 200);
+  assert.deepEqual(first.value.tasks.map(task => task.id), [recent]);
+  assert.equal(first.value.summary.all, 2);
+  assert.equal(first.value.summary.queued, 1);
+  assert.equal(first.value.completed_count, 1);
+  assert.equal(first.value.project_total, 7);
+  assert.deepEqual((await f.admin(path + '&limit=1&offset=1')).value.tasks.map(task => task.id), [old]);
+  assert.deepEqual((await f.admin(path + '&group=completed&q=Nightly')).value.tasks.map(task => task.id), [old]);
+  assert.equal((await f.admin(path + '&q=missing')).value.summary.all, 0);
+  assert.equal((await f.admin('/api/tasks?repository_id=101&summary=1')).value.summary.all, 7);
+  assert.equal((await f.admin('/api/tasks?trigger=unknown')).value.error, 'invalid_task_trigger');
+
+  const other = await f.member('other-project-task-filter', { repository_ids: ['102'] });
+  const scoped = await other.client('/api/tasks?trigger=scheduled&summary=1');
+  assert.equal(scoped.status, 200);
+  assert.equal(scoped.value.summary.all, 0);
+  assert.equal((await other.client(path)).status, 403);
+});
+
 test('a completed scheduled check no longer counts as busy, so the next due run starts (#905)', async t => {
   const f = await fixture(t);
   await f.admin('/api/repositories/101/policy', 'PATCH', { enabled: true });

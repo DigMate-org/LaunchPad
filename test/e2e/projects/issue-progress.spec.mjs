@@ -140,7 +140,12 @@ test('Issue Progress view displays clear auto-dev statuses, filters, expandable 
     await page.locator('[data-issue-group="needs_human"]').click();
     await expect(page).toHaveURL(/overview\/issues\.needs_human$/);
     await expect(page.locator('.workbench-issue-row')).toHaveCount(3);
-    await expect(page.locator('.workbench-issue-subpills')).toBeVisible();
+    const subPills = page.locator('.workbench-issue-subpills');
+    await expect(subPills).toBeVisible();
+    const needsInformation = subPills.getByRole('link', { name: /^需补充信息/ });
+    await expect(needsInformation).toHaveCSS('border-top-style', 'solid');
+    await expect(needsInformation).toHaveCSS('text-decoration-line', 'none');
+    const unselectedBackground = await needsInformation.evaluate(link => getComputedStyle(link).backgroundColor);
     await expect(page.locator('[data-issue-group="needs_information"] strong')).toHaveText('1');
     await expect(page.locator('[data-issue-group="human_decision_required"] strong')).toHaveText('1');
     await expect(page.locator('[data-issue-group="blocked"] strong')).toHaveText('1');
@@ -152,10 +157,17 @@ test('Issue Progress view displays clear auto-dev statuses, filters, expandable 
     await expect(page.locator('[data-issue-chain="104"]')).toContainText('检视 Issue #104');
 
     // Sub-filter to needs_information
-    await page.locator('[data-issue-group="needs_information"]').click();
+    await needsInformation.click();
     await expect(page).toHaveURL(/overview\/issues\.needs_information$/);
     await expect(page.locator('.workbench-issue-row')).toHaveCount(1);
     await expect(page.locator('[data-issue-number="103"]')).toBeVisible();
+    await expect(needsInformation).toHaveAttribute('aria-current', 'page');
+    await expect(needsInformation).not.toHaveCSS('background-color', unselectedBackground);
+    await page.setViewportSize({ width: 390, height: 640 });
+    await expect(needsInformation).toBeVisible();
+    await expect(needsInformation).not.toHaveCSS('background-color', unselectedBackground);
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+    await page.setViewportSize({ width: 1440, height: 900 });
 
     // Return to all, test search & include_closed
     await page.locator('[data-issue-group="all"]').click();
