@@ -31,7 +31,7 @@ test('the release and deploy jobs of the release workflow stop at a declared tim
 });
 
 test('the remote commands of the Deploy step are bounded on the server, and the bounds fit inside the step', () => {
-  const script = step.run, pull = /timeout -k (\d+)s (\d+)m docker compose pull\n/.exec(script), up = /timeout -k (\d+)s (\d+)m docker compose up -d --force-recreate\n/.exec(script);
+  const script = step.run, pull = /timeout -k (\d+)s (\d+)m docker compose pull\n/.exec(script), up = /timeout -k (\d+)s (\d+)m docker compose up -d --force-recreate[^\n]*\n/.exec(script);
   // A local timeout around ssh only kills the client; the bound belongs to the remote command so that the EXIT trap in
   // the script still prints the containers' state and the step's log says what timed out.
   assert.ok(pull, 'docker compose pull runs under a command-level timeout with a kill grace period inside the remote script');

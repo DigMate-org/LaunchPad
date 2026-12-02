@@ -25,7 +25,7 @@ try { docker('image', 'inspect', image); } catch { throw new Error(`Image ${imag
 
 const workflow = parse(readFileSync('.github/workflows/release.yml', 'utf8'));
 const step = workflow.jobs.deploy.steps.find(entry => entry.name === 'Deploy').run, start = step.indexOf("<<'SCRIPT'\n") + "<<'SCRIPT'\n".length;
-const remote = resolve(root, project + '.sh'); writeFileSync(remote, step.slice(start, step.lastIndexOf('SCRIPT')));
+const script = step.slice(start, step.lastIndexOf('SCRIPT'));
 
 // The safe-shutdown command the script runs as `node dist/safe-shutdown.js` in the bot (#1463): calls.log keeps every call,
 // exit holds the code a pause answers with; --cancel always succeeds.
@@ -47,8 +47,10 @@ const writeCompose = (missing = false) => writeFileSync(resolve(directory, 'comp
 const containers = () => docker('ps', '-a', '--filter', 'label=com.docker.compose.project=' + project, '--format', '{{.Names}}\t{{.ID}}').split('\n').filter(Boolean)
   .map(line => { const [name, id] = line.split('\t'); return { name, id }; });
 const temporary = name => new RegExp(`^[0-9a-f]{12}_${project}-`).test(name);
+// The server's bash reads the script from its stdin (`bash -s`), where a real `docker compose exec` could take the rest
+// of it (#1525).
 const deploy = (tag, label) => {
-  const result = spawnSync('bash', [remote, directory, tag], { encoding: 'utf8', timeout: 300_000 }), output = result.stdout + result.stderr;
+  const result = spawnSync('bash', ['-s', '--', directory, tag], { input: script, encoding: 'utf8', timeout: 300_000 }), output = result.stdout + result.stderr;
   writeFileSync(resolve(root, `${project}-${label}.log`), output);
   return { status: result.status, output };
 };

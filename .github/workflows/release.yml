@@ -218,6 +218,10 @@ jobs:
           remote "bash -s -- $dir $(printf %q "$TAG")" <<'SCRIPT'
           set -euo pipefail
           cd "$1"
+          # This script is the stdin of the bash running it, so a command that reads stdin takes the rest of the script, and
+          # bash then ends at the EOF with status 0, skipping the recreate (#1525). Every command that can read stdin gets
+          # </dev/null: `compose exec` forwards stdin into the container, and `compose up` reads the answers to its prompts
+          # from it (a volume whose configuration changed).
           recover_ingress() {
             for target in webhook tunnel; do
               for id in $(docker compose ps -a -q "$target" 2>/dev/null || true); do
@@ -235,7 +239,7 @@ jobs:
           lift_pause() {
             [ -n "$paused_bot" ] && [ "$(docker compose ps -q bot 2>/dev/null || true)" = "$paused_bot" ] || return 0
             echo "Lifting the safe shutdown of the bot container that was not replaced"
-            docker compose exec -T bot node dist/safe-shutdown.js --cancel || true
+            docker compose exec -T bot node dist/safe-shutdown.js --cancel </dev/null || true
           }
           # Whatever step fails, lift a pause left on the old bot, restore any recreated ingress containers left in created
           # state (avoiding HTTP 530), then show every container of the project, including stopped and never-started ones.
@@ -269,7 +273,7 @@ jobs:
           # tool call at the limit does not block the release: such work keeps the interrupted handling of a restart, and
           # the command names it as Actions warnings (exit 3).
           if bot_before=$(docker compose ps -q bot 2>/dev/null) && [ -n "$bot_before" ]; then
-            if timeout -k 30s 18m docker compose exec -T bot node dist/safe-shutdown.js --wait 15m --annotate; then
+            if timeout -k 30s 18m docker compose exec -T bot node dist/safe-shutdown.js --wait 15m --annotate </dev/null; then
               paused_bot=$bot_before
             else
               code=$?
@@ -282,7 +286,7 @@ jobs:
           # Recreate every service from this release's compose.yaml, so running this job again converges whatever an
           # interrupted deployment left. A release changes every image tag, so every container is recreated anyway and a
           # normal deployment is down no longer.
-          timeout -k 30s 35m docker compose up -d --force-recreate
+          timeout -k 30s 35m docker compose up -d --force-recreate </dev/null
           # The control-plane image's healthcheck turns healthy once the business listener (8791) answers. A start that
           # compacts control.sqlite first (#671, docs/deployment.md) listens only afterwards: wait while the container keeps
           # running, up to 85 minutes (1700 rounds of 3 seconds, plus two docker inspect calls each, so about 88
