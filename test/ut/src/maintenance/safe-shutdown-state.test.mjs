@@ -90,3 +90,17 @@ test('a process the deploy never replaced lifts its own pause after the release 
   assert.match(readPauseStatus(store).reason, /not_replaced/);
   assert.ok(requested_at <= finished);
 });
+
+test('a work source that fails counts as still working, so a broken report never reads as everything paused', t => {
+  const store = fixture(t), lines = [], pause = new SafeShutdown({ log: line => lines.push(line) }); t.after(() => pause.reset());
+  pause.attach(store, 60_000);
+  let broken = true;
+  pause.provide('engine', () => { if (broken) throw new Error('no such column: active_role'); return []; });
+  pause.begin({ waitMs: 60_000, by: 'test' });
+  const status = readPauseStatus(store);
+  assert.equal(status.state, 'pausing');
+  assert.deepEqual(status.working.map(w => [w.kind, w.id]), [['source_error', 'engine']]);
+  assert.match(lines.join('\n'), /work source engine failed: no such column: active_role/);
+  broken = false; pause.tick();
+  assert.equal(readPauseStatus(store).state, 'paused');
+});

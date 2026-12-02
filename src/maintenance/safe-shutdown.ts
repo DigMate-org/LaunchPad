@@ -11,8 +11,9 @@ import type { Store } from '../storage/database.js';
  * interrupted handling.
  *
  * The running control plane is the only writer of the status row (`safe_shutdown`). The deploy's CLI
- * (src/safe-shutdown.ts) and the admin API write requests into their own row (`safe_shutdown:request`), which the
- * control plane reads every second, so one process never overwrites what the other wrote.
+ * (src/safe-shutdown.ts) runs in another process and writes requests into their own row (`safe_shutdown:request`), which
+ * the control plane reads every second, so one process never overwrites what the other wrote. The admin API runs in the
+ * control plane itself and starts or lifts the pause directly.
  */
 export const maintenancePaused = 'maintenance_paused';
 export const statusKey = 'safe_shutdown', requestKey = 'safe_shutdown:request';
@@ -136,7 +137,11 @@ export class SafeShutdown {
     if (this.store) this.intake();
     const status = this.status;
     if (!status || !this.pausing) return;
-    const working = [...this.providers.values()].flatMap(work => { try { return work(); } catch { return []; } });
+    // A source that cannot say what it runs counts as still working: a broken report never reads as "everything paused".
+    const working = [...this.providers.entries()].flatMap(([name, work]) => {
+      try { return work(); }
+      catch (error) { this.log(`work source ${name} failed: ${(error as Error)?.message}`); return [{ kind: 'source_error', id: name, detail: String((error as Error)?.message ?? error).slice(0, 200) }]; }
+    });
     status.working = working;
     if (status.state === 'pausing') {
       if (!working.length) {

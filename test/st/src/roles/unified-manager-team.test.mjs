@@ -522,15 +522,16 @@ test('a review paused at the reviewer\'s model boundary continues after a restar
   const { safeShutdown } = await import('../../../../dist/maintenance/safe-shutdown.js');
   const { interruptRuns } = await import('../../../../dist/tasks/trace.js');
   t.after(() => safeShutdown.reset());
-  let paused = false;
+  let paused = false, seen = null;
   const f = await reviewEndpointE2EFixture(t, body => {
     const tools = (body.tools || []).map(x => x.function.name);
     const toolOutputs = body.messages.filter(m => m.role === 'tool').map(m => { try { return JSON.parse(m.content); } catch { return {}; } });
     if (tools.includes('submit_acceptance')) return call('submit_acceptance', { pass: true, issues: [] });
     if (tools.includes('submit_role_result')) {
       if (!toolOutputs.length) {
-        // The reviewer's first step reads its handoff; the update is requested while that tool call runs.
-        if (!paused) { paused = true; safeShutdown.begin({ waitMs: 60_000, by: 'test' }); }
+        // The reviewer's first step reads its handoff; the update is requested while that tool call runs. The pause
+        // reports the running task as work it waits for (the engine's own report, not a stand-in).
+        if (!paused) { paused = true; safeShutdown.begin({ waitMs: 60_000, by: 'test' }); seen = safeShutdown.current; }
         const ref = /task_history:\d+/.exec(JSON.stringify(body.messages))?.[0];
         return call('read_task_record', { ref });
       }
@@ -543,7 +544,17 @@ test('a review paused at the reviewer\'s model boundary continues after a restar
   const store = f.h.store, logs = () => JSON.stringify(store.all('SELECT content FROM task_logs WHERE task_id=?', f.taskId));
   const reads = () => store.get("SELECT count(*) n FROM task_history WHERE task_id=? AND type='role_record_read'", f.taskId).n;
 
-  let task = await f.run();
+  // Claimed by the engine itself, so the task is in its running work while it runs.
+  store.run("UPDATE tasks SET status='queued',claim_token=NULL,next_run_at=0 WHERE id=?", f.taskId);
+  f.engine.tick();
+  assert.ok(f.engine.active.has(f.taskId), 'the engine claimed the task');
+  await f.engine.active.get(f.taskId);
+  assert.equal(seen.state, 'pausing', 'the pause waits while the task runs');
+  assert.deepEqual(seen.working.filter(w => w.kind === 'task').map(w => w.id), [f.taskId]);
+  assert.match(seen.working.find(w => w.id === f.taskId).detail, /reviewer/, 'the report names the role working now');
+  safeShutdown.tick();
+  assert.equal(safeShutdown.current.state, 'paused', 'the pause completes once the run stopped at its boundary');
+  let task = store.get('SELECT * FROM tasks WHERE id=?', f.taskId);
   assert.deepEqual([task.status, task.error_code, task.attempt], ['queued', 'maintenance_paused', 1], logs());
   const workspace = task.workspace_id, phase = task.phase;
   assert.ok(workspace, 'the workspace is kept');

@@ -136,6 +136,8 @@ export class TaskEngine {
     this.obsolete = new ObsoleteSweep(store);
     this.botPrWake = new BotPrWakeScanner(store, githubUrl);
     this.dispatcher = new Dispatcher(store, (s, context) => managerDecision(s, context, githubUrl, manager), () => queueMicrotask(() => this.tick()));
+    // Safe shutdown (#1463): while paused nothing new starts here; the work still running is what the pause waits for.
+    this.unpause = [safeShutdown.provide('engine', () => this.pausingWork()), safeShutdown.onResume(() => queueMicrotask(() => this.tick()))];
   }
   // The running tasks of one repository, for callers that must wait until they have stopped.
   working(repositoryId: string): Promise<void>[] {
@@ -151,8 +153,6 @@ export class TaskEngine {
     const paused = Number(this.store.get(`SELECT count(*) n FROM tasks WHERE ${engineKinds} AND status='queued' AND error_code=?`, maintenancePaused)?.n ?? 0);
     if (paused) console.log(`[engine] ${paused} task(s) paused for maintenance continue now (#1463)`);
     onSubscriptionWake(() => this.tick());
-    // Safe shutdown (#1463): while paused nothing new starts here; the work still running is what the pause waits for.
-    this.unpause = [safeShutdown.provide('engine', () => this.pausingWork()), safeShutdown.onResume(() => queueMicrotask(() => this.tick()))];
     this.timer = setInterval(() => this.tick(), 1000);
     this.tick();
     this.dispatcher.start();
@@ -267,9 +267,11 @@ export class TaskEngine {
   // The engine's work a safe shutdown still waits for: running tasks (with what they are doing), merges and the sweep.
   private pausingWork(): WorkItem[] {
     const tasks = [...this.active.keys()].map(id => {
-      const task = this.store.get('SELECT kind,object_number,phase,active_role FROM tasks WHERE id=?', id), command = currentOperation(id)?.request;
+      // The role working now is the one with a running run; a task row keeps no such column.
+      const task = this.store.get('SELECT kind,object_number,phase FROM tasks WHERE id=?', id), command = currentOperation(id)?.request;
+      const role = this.store.get("SELECT role FROM task_runs WHERE task_id=? AND status='running' AND role IS NOT NULL ORDER BY rowid DESC LIMIT 1", id)?.role;
       return { kind: 'task', id, label: `${task?.kind ?? 'task'}${task?.object_number != null ? ' #' + task.object_number : ''}`,
-        detail: [task?.phase, task?.active_role, command?.type === 'workspace_command' || command?.type === 'command' ? 'running ' + String(command.command ?? '').slice(0, 80) : null].filter(Boolean).join(', ') };
+        detail: [task?.phase, role, command?.type === 'workspace_command' || command?.type === 'command' ? 'running ' + String(command.command ?? '').slice(0, 80) : null].filter(Boolean).join(', ') };
     });
     return [...tasks, ...[...this.merging.keys()].map(id => ({ kind: 'merge', id })), ...(this.progressSweep ? [{ kind: 'issue_progress', id: 'sweep' }] : [])];
   }
