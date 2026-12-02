@@ -354,24 +354,65 @@ async function renderFeishuBindingsPage(panel, current) {
 }
 
 async function renderFeishuGroupEditorView(panel, current, targetChatId, preloaded = null) {
-  if (!preloaded) panel.replaceChildren(consoleState('正在读取群绑定配置', '正在核对可配置的飞书群、仓库范围与可用模型。'));
-  let groupData = preloaded;
-  if (!groupData) {
-    try { groupData = await api('/api/channels/service-bindings'); }
-    catch (err) {
-      if (current()) {
-        const back = channelLink('#/identity/feishu', '← 返回飞书绑定', 'button-link quiet');
-        panel.replaceChildren(back, consoleState('飞书群绑定读取失败', readErrorText(err), { tone: 'error', retry: () => renderFeishuGroupEditorView(panel, current, targetChatId) }));
+  const back = channelLink('#/identity/feishu', '← 返回飞书绑定', 'button-link quiet');
+  const retry = () => renderFeishuGroupEditorView(panel, current, targetChatId);
+  panel.replaceChildren(back, consoleState('正在读取群绑定配置', '正在读取仓库范围与可用模型。', { tone: 'loading' }));
+  let groupData, chats = [], warnings = [];
+  try {
+    groupData = preloaded ?? await api('/api/channels/service-bindings');
+    if (!current()) return;
+    if (targetChatId) {
+      if (!groupData.bindings.some(b => b.chat_id === targetChatId)) {
+        panel.replaceChildren(back, consoleState('无法打开群绑定', '群绑定不存在，或你没有查看权限。'));
+        return;
       }
-      return;
+    } else {
+      panel.replaceChildren(back, consoleState('正在核验飞书群成员', '正在从飞书查找你可以绑定的群。', { tone: 'loading' }));
+      const errors = new Set();
+      let page, cursor = '';
+      do {
+        page = await api('/api/channels/service-bindings/candidates' + (cursor ? '?after=' + encodeURIComponent(cursor) : ''));
+        if (!current()) return;
+        chats.push(...page.chats);
+        for (const code of page.errors) errors.add(code);
+        cursor = page.next_after;
+      } while (cursor);
+      if (!chats.length) {
+        const hint = page.status === 'binding_required' ? '请先完成对应机器人的个人飞书绑定，再返回此页查找群。'
+          : page.status === 'scope_required' ? '请联系管理员，为你开通目标仓库或应用所属组织的配置权限。'
+          : '请确认你和机器人都已加入目标群。若刚加入，请稍后重新核验。';
+        panel.replaceChildren(back, consoleState(errors.size ? '暂时无法核验飞书群' : '尚无可绑定的群',
+          errors.size ? groupCandidateHints(errors).join(' ') : hint,
+          { tone: errors.size ? 'error' : '', retry, retryLabel: '重新核验群成员' }));
+        return;
+      }
+      warnings = groupCandidateHints(errors);
     }
+  } catch (err) {
+    if (current()) panel.replaceChildren(back, consoleState('飞书群绑定读取失败',
+      err.code === 'channel_candidate_check_busy' ? '正在核验其他请求，请稍后重试。' : readErrorText(err),
+      { tone: 'error', retry }));
+    return;
   }
-  if (!current()) return;
-  const editorCard = buildGroupBindingEditor(groupData, {
+  const editorCard = buildGroupBindingEditor({ ...groupData, chats }, {
     targetChatId,
     onClose: () => { location.hash = '#/identity/feishu'; },
   });
-  panel.replaceChildren(editorCard);
+  panel.replaceChildren(...(warnings.length ? [consoleState('部分飞书群暂时无法核验', warnings.join(' '),
+    { tone: 'error', retry, retryLabel: '重新核验群成员' })] : []), editorCard);
+}
+
+function groupCandidateHints(errors) {
+  const hints = [];
+  if (errors.has('channel_audience_permission_required'))
+    hints.push('请联系飞书应用管理员开通群成员读取权限并发布新版本，再重新核验。');
+  if (errors.has('channel_audience_unverified'))
+    hints.push('飞书未返回完整群成员列表。请联系群管理员检查成员可见范围。');
+  if (errors.has('channel_bot_not_in_chat'))
+    hints.push('请确认机器人仍在目标群。');
+  if ([...errors].some(code => !['channel_audience_permission_required', 'channel_audience_unverified', 'channel_bot_not_in_chat'].includes(code)))
+    hints.push('群成员信息暂时无法读取，请稍后重试；持续出现时请联系应用管理员。');
+  return hints;
 }
 
 const employeeErrors = { channel_employee_revalidation_required: '群成员正在重新核验，受保护动作暂时暂停。', channel_employee_member_required: '你或来源成员当前不在这个群中。',

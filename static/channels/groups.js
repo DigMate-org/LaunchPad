@@ -88,12 +88,28 @@ function buildGroupBindingEditor(data, { targetChatId = null, onClose = () => { 
   section.append(head,
     note('第一个配置的维护人成为该群助手负责人（需已绑定个人飞书、在该群中，并对所选仓库或组织有配置权限）；之后负责人、所属组织管理员和超级管理员均可在此修改仓库范围、权限、模型与提示词。'));
 
-  const chatOrganization = new Map([...data.chats.map(c => [c.id, c.organization || null]), ...data.bindings.map(b => [b.chat_id, b.chat.organization || null])]);
-  const profiles = new Map([...data.chats.map(c => [c.id, c]), ...data.bindings.map(b => [b.chat_id, b.chat])]);
-  const chatLabel = c => `${channelChatName(c)} · ${c.tenant_name || '企业名称暂未获取'} · ${c.app_name || '机器人名称暂未获取'} · ${c.chat_id}`;
+  const available = targetChatId ? data.bindings.filter(b => b.chat_id === targetChatId).map(b => b.chat) : data.chats;
+  const profiles = new Map(available.map(c => [c.id, c]));
+  // Native select menus can be wider than the field. Keep group names readable on narrow screens.
+  const shorten = (value, limit) => {
+    const characters = [...value];
+    return characters.length > limit ? characters.slice(0, limit - 1).join('') + '…' : value;
+  };
+  const shortName = c => shorten(c.display_name || c.chat_id || channelChatName(c), 16);
+  const chatLabel = c => available.some(other => other.id !== c.id && shortName(other) === shortName(c))
+    ? `${shorten(shortName(c), 10)} · ${(c.chat_id || c.id).slice(-8)}` : shortName(c);
   const chats = new Map([...profiles].map(([id, c]) => [id, chatLabel(c)]));
   const chat = channelSelect(form, '助手所在群', 'binding_chat', [...chats]);
-  const updateOption = selected => { const option = [...chat.options].find(o => o.value === selected.id); if (option) option.textContent = chatLabel(selected); };
+  const fullName = note(''); form.append(fullName);
+  const showFullName = c => {
+    fullName.textContent = c?.display_name || '';
+    fullName.hidden = !c?.display_name || shortName(c) === c.display_name;
+  };
+  const updateOption = selected => {
+    const option = [...chat.options].find(o => o.value === selected.id);
+    if (option) option.textContent = chatLabel(selected);
+    if (selected.id === chat.value) showFullName(selected);
+  };
   const request = renderVersion;
   for (const selected of profiles.values()) if (!selected.display_name && selected.can_refresh_name && channelNameAutoRead(selected)) {
     void channelNameRequest('/api/channels/chats/' + encodeURIComponent(selected.id) + '/name').then(result => {
@@ -104,6 +120,7 @@ function buildGroupBindingEditor(data, { targetChatId = null, onClose = () => { 
   const profile = element('div'); form.append(profile);
   const showProfile = () => {
     const selected = profiles.get(chat.value); profile.replaceChildren();
+    showFullName(selected);
     if (selected) profile.append(channelProfileDetails(selected, () => updateOption(selected)));
   };
   chat.addEventListener('change', showProfile);
@@ -553,7 +570,7 @@ function buildGroupBindingEditor(data, { targetChatId = null, onClose = () => { 
     updateSshTargets();
   };
   const fill = () => {
-    const current = data.bindings.find(b => b.chat_id === chat.value), organizationOnly = chatOrganization.get(chat.value) || null;
+    const current = data.bindings.find(b => b.chat_id === chat.value), organizationOnly = profiles.get(chat.value)?.organization || null;
     expected = current?.revision || 0;
     editorTitle.textContent = current ? `配置群聊助手 · ${channelChatName(current.chat)}` : '创建群绑定';
     for (const [id, control] of boxes) {
@@ -634,15 +651,9 @@ function buildGroupBindingEditor(data, { targetChatId = null, onClose = () => { 
     } catch (err) { status.textContent = bindingSaveError(err); save.disabled = false; }
   });
 
-  if (!chats.size) section.append(note('尚无可选择的群。请先完成个人绑定，在机器人已加入的目标群发一条消息，再刷新本页。'));
   if (!data.projects.length && !data.organizations.length) section.append(note('当前没有可配置的仓库。个人绑定不会增加项目权限。'));
   section.append(form, memoryWrap);
 
-  if (targetChatId && [...chat.options].some(o => o.value === targetChatId)) chat.value = targetChatId;
-  else if (!targetChatId) {
-    const unbound = data.chats.find(c => !data.bindings.some(b => b.chat_id === c.id && b.enabled));
-    if (unbound && [...chat.options].some(o => o.value === unbound.id)) chat.value = unbound.id;
-  }
   if (chats.size) fill();
   else { updateModelOptions({ autoSelectDefault: true }); updateSshTargets(); }
 

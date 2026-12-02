@@ -151,12 +151,18 @@ test('saving explains an app without the member scope, and a gateway page, inste
     const id = await connector(admin), principal = (await admin('/api/auth/me')).value.id;
     bindFixture(h, id, principal); const quiet = inGroup('', 'ou_alice'); quiet.event.message.mentions = []; quiet.event.message.content = JSON.stringify({ text: 'Group discussion' }); await post(h, id, quiet);
     // Feishu refuses the member lookup when the app holds none of the member-reading scopes.
-    wire.state.audience = () => Response.json({ code: 99991672, msg: 'Access denied.' }, { status: 400 });
+    const permissionDenied = () => Response.json({ code: 99991672, msg: 'Access denied.' }, { status: 400 });
+    wire.state.audience = permissionDenied;
     await page.setViewportSize({ width: 1440, height: 900 }); await page.goto(h.admin + '/#/identity/feishu/groups');
     await page.getByLabel('用户名', { exact: true }).fill('administrator'); await page.getByLabel('密码', { exact: true }).fill(password);
     await page.getByRole('button', { name: '登录', exact: true }).click();
+    await expect(page.getByRole('heading', { name: '暂时无法核验飞书群', exact: true })).toBeVisible();
+    await expect(page.getByLabel('助手所在群', { exact: true })).toHaveCount(0);
+    wire.state.audience = null;
+    await page.getByRole('button', { name: '重新核验群成员', exact: true }).click();
     await page.getByRole('checkbox', { name: 'fixture/project-101', exact: true }).check();
     const save = page.getByRole('button', { name: '保存群聊助手', exact: true }), alert = page.locator('form').filter({ has: save }).getByRole('alert');
+    wire.state.audience = permissionDenied;
     await save.click();
     await expect(alert).toHaveText('飞书应用还没有读取群成员的权限，无法核验你是否在群中。请超级管理员在「全局设置 → 飞书连接」查看缺少的权限，为应用开通 im:chat.members:read 并发布新版本后再保存。');
     // After the scope is granted, an entry proxy still answers once with its own page (Cloudflare replaces 502 bodies).

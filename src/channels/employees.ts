@@ -36,6 +36,21 @@ export class ChannelEmployees {
   }
   /** The principal's active Feishu identity for this chat's application. */
   feishuIdentity(chat: Row, principal: string, subject?: { actor: string; tenant: string }): Row { return this.binding(chat, principal, undefined, subject); }
+  private groupBindingIdentities(chat: Row, principal: string): Row[] {
+    return this.store.all(`SELECT external_actor,external_tenant FROM external_identities WHERE principal_id=? AND provider='feishu'
+      AND host='open.feishu.cn' AND connector=? AND status='active' AND (expires_at IS NULL OR expires_at>?)`,
+    principal, chat.connector_id + ':' + chat.app_id, Date.now());
+  }
+  assertGroupBindingIdentity(chat: Row, principal: string): void {
+    if (!this.groupBindingIdentities(chat, principal).length) fail(403, 'external_binding_required');
+  }
+  assertGroupBindingMember(chat: Row, principal: string): void {
+    const identities = this.groupBindingIdentities(chat, principal);
+    if (!identities.length) fail(403, 'external_binding_required');
+    const members = this.audience(chat);
+    if (!identities.some(i => members.some(m => m.id === i.external_actor && m.tenant === i.external_tenant)))
+      fail(403, 'channel_employee_member_required');
+  }
   private maintainer(grant: Row, chat: Row): Row {
     const actor = resolvePrincipalActor(this.store, grant.maintainer_id, null, grant.project_id, 'service');
     authorize(actor, 'config.write', { project_id: grant.project_id });
@@ -215,13 +230,6 @@ export class ChannelEmployees {
       binding.external_actor!==event.actor_id||binding.external_tenant!==event.actor_tenant||event.kind!=='message')fail(403,'channel_personal_source_mismatch');
     if(currentMessage)this.currentMessage(chat,event);
   }
-  /** Groups the actor can pick: an active chat of an enabled app where the actor's bound Feishu identity has spoken. */
-  selectableChats(actor: ActorContext): Row[] {
-    const identities = this.store.all("SELECT connector,external_actor,external_tenant FROM external_identities WHERE principal_id=? AND provider='feishu' AND host='open.feishu.cn' AND status='active' AND (expires_at IS NULL OR expires_at>?)", actor.principal_id, Date.now());
-    return this.store.all("SELECT h.id,h.chat_id,h.app_id,h.installation_tenant,c.app_name,NULLIF(c.owner_tenant,'') AS organization FROM channel_chats h JOIN channel_connectors c ON c.id=h.connector_id WHERE h.chat_type='group' AND h.state='active' AND c.enabled=1 AND h.app_id=c.app_id AND h.installation_tenant=c.installation_tenant")
-      .filter(chat => identities.some(i => String(i.connector).endsWith(':' + chat.app_id) && this.store.get('SELECT 1 FROM channel_messages WHERE chat_id=? AND sender_id=? AND sender_tenant=?', chat.id, i.external_actor, i.external_tenant)))
-      .map(chat => ({ ...chat, ...chatProfile(this.store, chat.id) }));
-  }
   /** Legacy employee grants the actor maintains. They no longer receive messages; they only authorize tasks they already created. */
   legacy(actor: ActorContext): Json[] {
     return this.store.all('SELECT * FROM channel_employee_grants WHERE maintainer_id=? ORDER BY created_at', actor.principal_id).map(g => ({ ...g, capabilities: JSON.parse(g.capabilities),
@@ -231,12 +239,11 @@ export class ChannelEmployees {
   }
   list(actor: ActorContext): Json {
     assertCurrent(actor);
-    const chats = this.selectableChats(actor);
     return { employees: this.store.all('SELECT * FROM channel_employee_grants WHERE maintainer_id=? ORDER BY created_at', actor.principal_id).map(g => {
       let state = g.enabled ? 'active' : 'disabled', error = null;
       if (g.enabled) try { this.assertGrant(g); } catch (e) { state = 'paused'; error = (e as any).code ?? 'channel_employee_unavailable'; }
       return { ...g, capabilities: JSON.parse(g.capabilities), state, error, conversation_id: g.chat_id };
-    }), chats,personal_chats:this.store.all('SELECT c.id,c.chat_id,c.app_id,c.connector_id,o.actor_id,o.actor_tenant FROM channel_chats c JOIN channel_personal_owners o ON o.chat_id=c.id WHERE o.principal_id=?',actor.principal_id)
+    }), personal_chats:this.store.all('SELECT c.id,c.chat_id,c.app_id,c.connector_id,o.actor_id,o.actor_tenant FROM channel_chats c JOIN channel_personal_owners o ON o.chat_id=c.id WHERE o.principal_id=?',actor.principal_id)
       .map(chat => ({ ...chat, ...chatProfile(this.store, chat.id) })),
       projects: listEffectiveProjectAccess(this.store, actor.principal_id).filter(p => p.can_configure), capability_options: capabilities };
   }

@@ -65,7 +65,7 @@ for (const width of [1440, 390]) {
       await expect(page.locator('#console-secondary-nav .project-nav [aria-current=page]')).toHaveText('飞书绑定');
       await page.getByRole('link', { name: '创建群绑定', exact: true }).click();
       await expect(page).toHaveURL(/#\/identity\/feishu\/groups\/new$/);
-      await expect(page.locator('#feishu-group-editor')).toBeVisible();
+      await expect(page.getByRole('heading', { name: '尚无可绑定的群', exact: true })).toBeVisible();
       expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
       expect(errors).toEqual([]);
     } finally { await f.close(); }

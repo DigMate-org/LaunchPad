@@ -1,6 +1,6 @@
 import { test, expect } from '@playwright/test';
 import { harness, setup, account, repository, testPassword } from '../../fixtures/helpers.mjs';
-import { transport, connector, bindFixture, inGroup, post } from '../../fixtures/channel-fixture.mjs';
+import { transport, connector, bindFixture, envelope, post } from '../../fixtures/channel-fixture.mjs';
 import { TaskEngine } from '../../../dist/agent/engine.js';
 
 // #849 / #1249: a project administrator configures a group binding's model and prompt directly on the group
@@ -19,8 +19,12 @@ for (const width of [1440, 390]) test(`a project administrator configures a grou
     // A project administrator of both repositories, bound to Feishu and in two groups; no super administrator from here on.
     const password = testPassword(), owner = (await admin('/api/users', 'POST', { username: 'project-owner', password, repository_ids: ['101', '102'] })).value.user;
     bindFixture(h, id, owner.id, 'ou_owner'); wire.state.members.push({ member_id_type: 'open_id', member_id: 'ou_owner', tenant_key: 'actor-tenant' });
-    const quiet = inGroup('', 'ou_owner'); quiet.event.message.mentions = []; quiet.event.message.content = JSON.stringify({ text: 'Group discussion' }); await post(h, id, quiet);
-    const quiet2 = inGroup('', 'ou_owner'); quiet2.event.message.chat_id = 'oc_group_2'; quiet2.event.message.mentions = []; quiet2.event.message.content = JSON.stringify({ text: 'Second group' }); await post(h, id, quiet2);
+    for (const chat_id of ['oc_group', 'oc_group_2']) {
+      const joined = envelope('', { header: { event_type: 'im.chat.member.bot.added_v1' } });
+      joined.event = { chat_id };
+      expect((await post(h, id, joined)).status).toBe(200);
+    }
+    expect(h.store.get('SELECT count(*) n FROM channel_messages').n).toBe(0);
     await page.setViewportSize({ width, height: 900 }); await page.goto(h.admin + '/#/identity/feishu');
     await page.getByLabel('用户名', { exact: true }).fill('project-owner'); await page.getByLabel('密码', { exact: true }).fill(password);
     await page.getByRole('button', { name: '登录', exact: true }).click();
@@ -28,6 +32,10 @@ for (const width of [1440, 390]) test(`a project administrator configures a grou
     await expect(page.locator('#feishu-group-bindings').getByRole('link', { name: 'fixture/project-101', exact: true })).toHaveCount(0);
     await page.getByRole('link', { name: '创建群绑定', exact: true }).click();
     await expect(page).toHaveURL(/#\/identity\/feishu\/groups\/new$/);
+    const groups = page.getByLabel('助手所在群', { exact: true });
+    await expect(groups.locator('option')).toHaveCount(2);
+    expect(new Set(await groups.locator('option').allTextContents()).size).toBe(2);
+    await expect(groups).toContainText('项目讨论群');
     await page.getByRole('checkbox', { name: 'fixture/project-101', exact: true }).check();
     // Single-repo scope offers project 101's own model and shared models.
     const modelSelect = page.getByLabel('助手模型', { exact: true });

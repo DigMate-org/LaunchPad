@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
 import { generateKeyPairSync } from 'node:crypto';
-import { channelFixture, envelope, inGroup, post, until, bindFixture, shareAssistantModel } from '../../../fixtures/channel-fixture.mjs';
+import { channelFixture, connector, envelope, inGroup, post, until, bindFixture, shareAssistantModel } from '../../../fixtures/channel-fixture.mjs';
 import { managerFixture } from '../../../fixtures/project-manager-fixture.mjs';
 import { repository } from '../../../fixtures/helpers.mjs';
 import { knowledgeActor } from '../../../fixtures/knowledge-fixture.mjs';
@@ -236,8 +236,7 @@ test('a group binding has an owner: other repository admins in the group cannot 
   assert.deepEqual(state(), { owner_id: 'owner', configured_by: 'owner', revision: 1, participation: 'mentions', enabled: 1 });
   const spoken = groupMessage('Just chatting', 'ou_intruder'); spoken.event.message.mentions = []; await post(h, f.id, spoken);
   const intruderView = (await bindings.list(intruder)).bindings.find(b => b.chat_id === chat.id);
-  assert.deepEqual([intruderView.can_manage, intruderView.can_view, intruderView.can_transfer, intruderView.owner_candidates], [false, false, false, undefined]);
-  const peerSpoken = groupMessage('Checking repo 101', 'ou_peer'); peerSpoken.event.message.mentions = []; await post(h, f.id, peerSpoken);
+  assert.equal(intruderView, undefined, 'an old message does not grant access to the binding');
   const peerView = (await bindings.list(peer)).bindings.find(b => b.chat_id === chat.id);
   assert.deepEqual([peerView.can_manage, peerView.can_view, peerView.can_transfer], [false, true, false]);
   // The owner edits from inside the group, never beyond their own repositories.
@@ -284,8 +283,86 @@ test('a group reached through an organization app can only be scoped to that org
   const bound = await f.bind({ scope: { kind: 'organization', organization: 'github.com:10' } });
   assert.equal(bound.status, 200, JSON.stringify(bound.value)); assert.equal(bound.value.chat.organization, 'github.com:10');
   const listed = (await f.admin('/api/channels/service-bindings')).value;
-  assert.deepEqual(listed.chats.map(c => c.organization), ['github.com:10']);
+  assert.deepEqual(listed.bindings.map(b => b.chat.organization), ['github.com:10']);
   assert.deepEqual(listed.projects.map(p => [p.id, p.organization]), [['101', 'github.com:10'], ['102', 'github.com:10'], ['201', 'github.com:20']]);
+});
+
+test('group candidates use current Feishu membership without a message and do not grant history or name updates', async t => {
+  const f = await fixture(t), { h, wire } = f;
+  const member = await f.member('silent-member', { repository_ids: ['101'] });
+  bindFixture(h, f.id, member.id, 'ou_silent', 'other-tenant');
+  bindFixture(h, f.id, member.id, 'ou_silent');
+  const join = async (id, chat, app = 'cli_fixture', tenant = 'install-tenant') => {
+    const event = envelope('', { header: { event_type: 'im.chat.member.bot.added_v1', app_id: app, tenant_key: tenant } });
+    event.event = { chat_id: chat };
+    assert.equal((await post(h, id, event)).status, 200);
+    return h.store.get('SELECT id FROM channel_chats WHERE chat_id=?', chat).id;
+  };
+  const silent = await join(f.id, 'oc_silent');
+  const other = await connector(f.admin, { app_id: 'cli_foreign', installation_tenant: 'foreign-tenant', owner_tenant: 'github.com:20' });
+  bindFixture(h, other, member.id, 'ou_silent', 'actor-tenant', 'cli_foreign');
+  await join(other, 'oc_foreign', 'cli_foreign', 'foreign-tenant');
+  const stale = groupMessage('A former member spoke here', 'ou_silent');
+  stale.event.message.mentions = [];
+  await post(h, f.id, stale);
+  assert.equal(h.store.get('SELECT count(*) n FROM channel_messages WHERE chat_id=?', silent).n, 0);
+  const base = '/api/channels/chats/' + silent, candidates = '/api/channels/service-bindings/candidates';
+  const check = () => member.client(candidates);
+  const save = () => member.client(base + '/service-binding', 'PUT', { enabled: true, expected_revision: 0,
+    model_id: null, scope: { kind: 'repositories', repositories: ['101'] } });
+  const grant = { member_id_type: 'open_id', member_id: 'ou_silent', tenant_key: 'actor-tenant' };
+  let present = true, available = true;
+  wire.state.audience = url => {
+    if (url.pathname.endsWith('/is_in_chat')) return Response.json({ code: 0, data: { is_in_chat: true } });
+    if (!available && url.pathname.includes('/oc_silent/')) return Response.json({ code: 99991672 }, { status: 400 });
+    return Response.json({ code: 0, data: { items: present && url.pathname.includes('/oc_silent/') ? [grant] : [], has_more: false } });
+  };
+  const before = wire.state.audienceRequests.length;
+  for (const path of ['/api/channels/service-bindings', '/api/channels/employees', '/api/channels/conversations'])
+    assert.equal((await member.client(path)).status, 200);
+  assert.equal(wire.state.audienceRequests.length, before);
+  let releaseName;
+  wire.state.chatGate = new Promise(resolve => { releaseName = resolve; });
+  const nameRequests = wire.state.chatRequests.length;
+  const checking = check();
+  try {
+    await until(() => wire.state.chatRequests.length > nameRequests);
+    const discussion = groupMessage('A different member is already discussing this', 'ou_bob', 'oc_silent');
+    discussion.event.message.mentions = [];
+    await post(h, f.id, discussion);
+  } finally {
+    releaseName();
+    wire.state.chatGate = null;
+  }
+  const discovered = await checking;
+  assert.equal(discovered.status, 200, JSON.stringify(discovered.value));
+  assert.deepEqual(discovered.value.chats.map(c => [c.id, c.display_name, c.can_refresh_name]), [[silent, '项目讨论群', false]]);
+  assert.ok(!wire.state.audienceRequests.some(url => url.includes('/oc_foreign/')));
+  const nameReads = wire.state.chatRequests.length;
+  assert.equal((await member.client(base + '/name', 'POST', {})).status, 403);
+  assert.equal(wire.state.chatRequests.length, nameReads);
+  for (const route of ['/messages', '/timeline', '/conversation'])
+    assert.equal((await member.client(base + route)).status, 403);
+  assert.equal((await member.client('/api/channels/chats/' + f.chat.id + '/name', 'POST', {})).status, 403);
+  const oldSave = await member.client('/api/channels/chats/' + f.chat.id + '/service-binding', 'PUT', {
+    enabled: true, expected_revision: 0, model_id: null, scope: { kind: 'repositories', repositories: ['101'] } });
+  assert.equal(oldSave.value.error, 'channel_employee_member_required');
+
+  available = false;
+  const blocked = (await check()).value;
+  assert.deepEqual(blocked.chats, []);
+  assert.deepEqual(blocked.errors, ['channel_audience_permission_required']);
+  available = true;
+  present = false;
+  assert.deepEqual((await check()).value.chats, []);
+  assert.equal((await save()).value.error, 'channel_employee_member_required');
+  present = true;
+  const saved = await save();
+  assert.equal(saved.status, 200, JSON.stringify(saved.value));
+  present = false;
+  const administrator = (await f.admin('/api/channels/service-bindings')).value.bindings.find(b => b.chat_id === silent);
+  assert.equal(administrator.can_manage, true);
+  assert.equal((await f.admin(base + '/service-binding', 'PUT', { enabled: false, expected_revision: 1 })).status, 200);
 });
 
 test('an app without a member-reading scope refuses the binding with an actionable 4xx code; other Feishu rejections stay upstream failures', async t => {

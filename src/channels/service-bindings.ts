@@ -1,5 +1,5 @@
 import type { Store, Row } from '../storage/database.js';
-import { activeScopes, assertCurrent, authorize, invalidate, invalidateIfLost, listEffectiveProjectAccess, narrowActor, resolvePrincipalActor, restrictActor, revision, type ActorContext } from '../identity/authorization.js';
+import { activeScopes, assertCurrent, authorize, holdsInTenant, invalidate, invalidateIfLost, listEffectiveProjectAccess, narrowActor, resolvePrincipalActor, restrictActor, revision, type ActorContext } from '../identity/authorization.js';
 import { digest, fail, fields, HttpError, object, randomId, text, type Json } from '../core/security.js';
 import { defaultGroupAssistantPrompt, defaultSharedModel, groupAssistant, managementAssistant, modelGaps, modelServes, repositoryAssistant, serviceHarnesses, serviceRole } from '../service-roles/roles.js';
 import { defaultServiceRoleBundleIds } from '../roles/builtin-bundles.js';
@@ -26,6 +26,7 @@ import { isVerifiedKeyTarget, resolveAssistantSshTargets, sshAccess, toAssistant
 export const bindingScope = (id: string) => 'binding:' + id;
 const participations = ['mentions', 'questions', 'all'];
 const sshTargetIdPattern = /^[a-f0-9]{48}$/;
+const candidateBatchSize = 4;
 const terminal = (error: unknown) => error instanceof HttpError && error.status < 500;
 /** Parses stored JSON array of SSH target IDs on a group binding, ignoring malformed or duplicate entries. */
 export function parseStoredSshTargetIds(raw: unknown): string[] {
@@ -271,6 +272,7 @@ export function bindingPermissions(binding: Row): RolePermissions {
 interface Reachable { id: string; full_name: string; private: boolean; enabled: boolean }
 
 export class ChannelServiceBindings {
+  private checkingCandidates = false;
   onDisabled?: (chatId: string) => void;
   constructor(readonly store: Store, readonly employees: ChannelEmployees) {}
   get(chat: string): Row | undefined { return this.store.get('SELECT * FROM channel_service_bindings WHERE chat_id=?', chat); }
@@ -631,15 +633,21 @@ export class ChannelServiceBindings {
     const modelId = resolveModel(previewScope);
     this.modelScope(modelId, previewScope);
     this.sshTargetIdsInput(actor, previewScope, input.ssh_target_ids, previous);
-    const identity = !previous || !this.governs(actor, previous) ? this.employees.feishuIdentity(chat, actor.principal_id) : undefined;
+    const needsMembership = !previous || !this.governs(actor, previous);
     // The audience lookup is a network call; the decision below reads the snapshot it stored, inside the transaction.
-    if (identity) await this.employees.verify(id, true);
+    if (needsMembership) {
+      this.employees.assertGroupBindingIdentity(chat, actor.principal_id);
+      await this.employees.verify(id, true);
+    }
     const saved = this.store.transaction(() => {
       assertCurrent(actor);
-      const current = this.employees.chat(id), scope = this.scopeInput(actor, input.scope, current);
+      const current = this.employees.chat(id);
+      if (current.chat_type !== 'group' || current.connector_id !== chat.connector_id || current.connector.revision !== chat.connector.revision)
+        fail(409, 'channel_configuration_changed');
+      const scope = this.scopeInput(actor, input.scope, current);
       const nextModel = resolveModel(scope);
       this.modelScope(nextModel, scope);
-      if (identity) this.employees.assertMember(current, identity.external_actor, identity.external_tenant);
+      if (needsMembership) this.employees.assertGroupBindingMember(current, actor.principal_id);
       const locked = this.get(id);
       if ((locked?.revision ?? 0) !== input.expected_revision) fail(409, 'channel_revision_conflict', 'expected_revision');
       if (locked && !this.manageable(actor, locked)) fail(403, 'channel_service_binding_forbidden');
@@ -757,10 +765,9 @@ export class ChannelServiceBindings {
   }
   list(actor: ActorContext): Json {
     assertCurrent(actor);
-    const chats = this.employees.selectableChats(actor);
     let platform = false; try { authorize(actor, 'platform.manage'); platform = true; } catch (error) { if (!terminal(error)) throw error; }
-    const bindings = this.store.all('SELECT * FROM channel_service_bindings ORDER BY created_at,id').filter(b => platform || chats.some(c => c.id === b.chat_id) ||
-      b.owner_id === actor.principal_id || b.configured_by === actor.principal_id || this.grants(b).some(g => g.grantor_id === actor.principal_id) || this.governs(actor, b));
+    const bindings = this.store.all('SELECT * FROM channel_service_bindings ORDER BY created_at,id').filter(b => platform ||
+      b.configured_by === actor.principal_id || this.grants(b).some(g => g.grantor_id === actor.principal_id) || this.canView(actor, b.chat_id));
     const projects = listEffectiveProjectAccess(this.store, actor.principal_id).filter(p => p.can_configure), configurable = new Set(projects.map(p => String(p.id)));
     const projectNameById = new Map(projects.map(p => [String(p.id), String(p.full_name)]));
     const organizations = this.store.all('SELECT * FROM tenants ORDER BY display_name').filter(t => {
@@ -800,9 +807,12 @@ export class ChannelServiceBindings {
       : [];
     const fallbackModel = defaultSharedModel(this.store);
     const defaultModelId = fallbackModel && models.some(m => m.id === fallbackModel) ? fallbackModel : null;
-    return { bindings: bindings.map(b => { const governs = this.governs(actor, b);
-      return { ...this.view(b), can_manage: governs || b.owner_id === actor.principal_id, can_view: platform || !!this.canView(actor, b.chat_id),
-        can_transfer: governs, ...(governs ? { owner_candidates: this.owners(b) } : {}) }; }), chats,
+    return { bindings: bindings.map(b => {
+      const governs = this.governs(actor, b), canView = platform || !!this.canView(actor, b.chat_id), view = this.view(b);
+      return { ...view, chat: { ...(view.chat as Json), ...(!canView ? { can_refresh_name: false } : {}) },
+        can_manage: governs || b.owner_id === actor.principal_id, can_view: canView,
+        can_transfer: governs, ...(governs ? { owner_candidates: this.owners(b) } : {}) };
+    }),
       models, default_model_id: defaultModelId, default_prompt: defaultGroupAssistantPrompt,
       skill_bundles: serviceSkillBundleCatalog() as unknown as Json,
       default_skill_bundle_ids: defaultServiceRoleBundleIds(groupAssistant),
@@ -814,6 +824,76 @@ export class ChannelServiceBindings {
       projects: projects
         .map(p => ({ id: p.id, full_name: p.full_name, organization: this.store.get('SELECT tenant_id FROM identity_projects WHERE project_id=?', p.id)?.tenant_id ?? null })),
       permission_items: groupPermissionItems.map(item => ({ id: item.id, name: item.name, modes: item.modes, group: item.group, detail: item.detail })), legacy_employees: this.employees.legacy(actor) };
+  }
+
+  /** The creation editor is the only caller. Each page bounds provider work across concurrent console requests. */
+  async candidates(actor: ActorContext, cursor: string): Promise<Json> {
+    const cursorPurpose = 'channel-binding-candidates:' + actor.principal_id;
+    let after = '';
+    if (cursor) {
+      try {
+        if (cursor.length > 512) fail(400, 'invalid_pagination');
+        after = String(this.store.secrets.open(cursor, cursorPurpose).after);
+      } catch { fail(400, 'invalid_pagination'); }
+      if (!/^[a-f0-9]{48}$/.test(after)) fail(400, 'invalid_pagination');
+    }
+    const connectors = this.store.all(`SELECT DISTINCT c.id,c.owner_tenant FROM channel_connectors c JOIN external_identities i
+      ON i.connector=c.id||':'||c.app_id WHERE c.provider='feishu' AND c.enabled=1 AND i.principal_id=? AND i.provider='feishu'
+      AND i.host='open.feishu.cn' AND i.status='active' AND (i.expires_at IS NULL OR i.expires_at>?)`, actor.principal_id, Date.now());
+    if (!connectors.length) return { chats: [], errors: [], status: 'binding_required', next_after: null };
+    const tenants = this.store.all('SELECT id FROM tenants').filter(t => holdsInTenant(actor, 'config.write', t.id)).map(t => t.id);
+    const eligible = connectors.filter(c => c.owner_tenant ? tenants.includes(c.owner_tenant) : tenants.length > 0);
+    if (!eligible.length) return { chats: [], errors: [], status: 'scope_required', next_after: null };
+    const rows = this.store.all(`SELECT h.id FROM channel_chats h JOIN channel_connectors c ON c.id=h.connector_id
+      WHERE h.id>? AND h.connector_id IN (SELECT value FROM json_each(?)) AND h.chat_type='group' AND h.state='active'
+      AND h.provider=c.provider AND h.app_id=c.app_id AND h.installation_tenant=c.installation_tenant
+      AND NOT EXISTS (SELECT 1 FROM channel_service_bindings b WHERE b.chat_id=h.id)
+      ORDER BY h.id LIMIT ?`, after, JSON.stringify(eligible.map(c => c.id)), candidateBatchSize + 1);
+    if (this.checkingCandidates) fail(429, 'channel_candidate_check_busy');
+    this.checkingCandidates = true;
+    try {
+      const errors = new Set<string>();
+      const page = rows.slice(0, candidateBatchSize);
+      const results = await Promise.allSettled(page.map(async ({ id }) => {
+        try {
+          const chat = this.employees.chat(id);
+          const guard = () => {
+            assertCurrent(actor);
+            const current = this.employees.chat(id);
+            if (this.get(id) || current.chat_type !== 'group' || current.connector_id !== chat.connector_id ||
+              current.connector.revision !== chat.connector.revision)
+              fail(409, 'channel_configuration_changed');
+            // The audience snapshot is invalidated by membership changes. Ordinary messages also bump the chat revision.
+            this.employees.assertGroupBindingMember(current, actor.principal_id);
+          };
+          this.employees.assertGroupBindingIdentity(chat, actor.principal_id);
+          await this.employees.verify(id, true);
+          guard();
+          // A newly discovered group may only have an ID. Read its label without granting the name refresh action.
+          const name = chat.display_name || await this.employees.adapter(chat.connector, guard).chatName(chat.chat_id).catch(() => '');
+          return { chat, name, guard };
+        } catch (error) {
+          if (!(error instanceof HttpError)) throw error;
+          if (error.code !== 'channel_employee_member_required') errors.add(error.code);
+          return null;
+        }
+      }));
+      assertCurrent(actor);
+      const chats = results.flatMap(result => {
+        if (result.status === 'rejected') throw result.reason;
+        if (!result.value) return [];
+        const { chat, name, guard } = result.value;
+        try { guard(); } catch (error) {
+          if (!(error instanceof HttpError)) throw error;
+          if (error.code !== 'channel_employee_member_required') errors.add(error.code);
+          return [];
+        }
+        return [{ id: chat.id, chat_id: chat.chat_id, organization: chat.connector.owner_tenant || null,
+          ...chatProfile(this.store, chat.id), display_name: name, can_refresh_name: false }];
+      });
+      const next = rows.length > page.length ? this.store.secrets.seal({ after: page.at(-1)!.id }, cursorPurpose) : null;
+      return { chats, errors: [...errors], status: 'checked', next_after: next };
+    } finally { this.checkingCandidates = false; }
   }
 }
 /** Only an authorization refusal means "no"; a changed authorization or a server fault still propagates. */

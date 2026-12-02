@@ -22,7 +22,7 @@ test('group names migrate, fill existing views and refresh without changing chat
   assert.equal(f.service.serviceBindings.get(chat.id).revision, 1);
   assert.equal((await f.admin('/api/channels/conversations')).value.conversations[0].display_name, '研发讨论群');
   const bindings = (await f.admin('/api/channels/service-bindings')).value;
-  assert.equal(bindings.bindings[0].chat.display_name, '研发讨论群'); assert.equal(bindings.chats[0].display_name, '研发讨论群');
+  assert.equal(bindings.bindings[0].chat.display_name, '研发讨论群');
   assert.equal((await f.admin(`/api/channels/chats/${chat.id}/timeline`)).value.chat.display_name, '研发讨论群');
   assert.doesNotMatch(JSON.stringify(named.value), /description|fixture-only-access-token/);
   for (const [code, name] of [[99991672, 'ignored'], [0, ''], [999, 'ignored']]) {
@@ -33,17 +33,21 @@ test('group names migrate, fill existing views and refresh without changing chat
 });
 
 test('group name refresh checks group visibility before provider access and again after asynchronous lookup', async t => {
-  const f = await channelFixture(t), chat = await boundGroup(f), reader = await f.member('name-reader', {});
+  const f = await channelFixture(t), chat = await boundGroup(f, ['101']), reader = await f.member('name-reader', {});
   const route = `/api/channels/chats/${chat.id}/name`, bound = f.wire.state.chatRequests.length;
   // The name binding read (#1360) stays whenever a later refresh is refused.
   f.wire.state.chatName = '改名后的群';
   assert.equal((await reader.client(route, 'POST', {})).status, 403); assert.equal(f.wire.state.chatRequests.length, bound);
   bindFixture(f.h, f.id, reader.id, 'ou_name_reader');
   const quiet = inGroup('pick this group', 'ou_name_reader'); quiet.event.message.mentions = []; await post(f.h, f.id, quiet);
+  assert.equal((await reader.client(route, 'POST', {})).status, 403); assert.equal(f.wire.state.chatRequests.length, bound);
+  assert.equal((await f.admin('/api/project-admin-assignments', 'PUT', { user_id: reader.id, repository_ids: ['101'], organization_ids: [] })).status, 200);
+  await reader.client('/api/auth/me');
   let release; f.wire.state.chatGate = new Promise(resolve => { release = resolve; });
   t.after(() => release());
   const pending = reader.client(route, 'POST', {}); await until(() => f.wire.state.chatRequests.length === bound + 1);
-  f.h.store.run("UPDATE external_identities SET status='revoked' WHERE principal_id=?", reader.id); release();
+  assert.equal((await f.admin('/api/project-admin-assignments', 'PUT', { user_id: reader.id, repository_ids: [], organization_ids: [] })).status, 200);
+  release();
   assert.equal((await pending).status, 403);
   assert.equal(f.h.store.get('SELECT display_name FROM channel_chats WHERE id=?', chat.id).display_name, '项目讨论群');
   f.wire.state.chatGate = new Promise(resolve => { release = resolve; });
@@ -316,14 +320,14 @@ test('the group bindings section does not name every group again on each redraw 
   assert.equal(f.h.store.get('SELECT display_name FROM channel_chats WHERE id=?', chat.id).display_name, '', 'the fixture chat starts without a name');
   const page = consoleAgainst(f), data = (await f.admin('/api/channels/service-bindings')).value;
   signInSandbox(page);
-  page.run(`var groupData = ${JSON.stringify(data)};`);
-  await page.run('buildGroupBindingEditor(groupData)');
+  page.run(`var groupData = ${JSON.stringify(data)}, options = { targetChatId: "${chat.id}" };`);
+  await page.run('buildGroupBindingEditor(groupData, options)');
   await settle(page);
   const attempts = nameLookups(page);
   assert.ok(attempts > 0, 'the group editor reads the missing name');
   await until(() => f.wire.state.chatRequests.length, count => count >= bound + 1);
   const requests = f.wire.state.chatRequests.length;
-  page.run('renderVersion++; buildGroupBindingEditor(groupData); buildGroupBindingsList(groupData)');
+  page.run('renderVersion++; buildGroupBindingEditor(groupData, options); buildGroupBindingsList(groupData)');
   await settle(page);
   assert.equal(nameLookups(page), attempts, 'and a redraw of the editor or list does not read any name again');
   assert.equal(f.wire.state.chatRequests.length, requests, 'so the provider is not asked again either');

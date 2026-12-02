@@ -34,7 +34,10 @@ for (const width of [1440, 390]) test(`Feishu names identify private chats and g
     await binding.getByRole('button', { name: '刷新群名称', exact: true }).click();
     await expect(binding).toContainText('保留上次读取的名称'); await expect(binding).toContainText(f.wire.state.chatName);
     await binding.getByRole('link', { name: '配置群聊助手', exact: true }).click();
-    await expect(page.getByLabel('助手所在群')).toContainText(`${f.wire.state.chatName} · 示例企业 · 研发助手`);
+    const editor = page.locator('#feishu-group-editor');
+    await expect(editor.getByLabel('助手所在群').locator('option:checked')).toContainText('…');
+    await expect(editor.getByText(f.wire.state.chatName, { exact: true }).last()).toBeVisible();
+    await expect(editor).toContainText('机器人：研发助手；所属企业：示例企业');
     await page.goto(f.h.admin + '/#/identity/feishu/conversations');
     const conversations = page.getByLabel('可查看的飞书会话');
     await expect(conversations.getByRole('link', { name: /私聊 · 张小明/ })).toBeVisible();

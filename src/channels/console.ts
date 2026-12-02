@@ -36,8 +36,7 @@ export class ChannelConsole {
       const current = this.service.employees.chat(id);
       if (current.connector_id !== chat.connector_id || current.connector.revision !== chat.connector.revision || current.revision !== chat.revision)
         fail(409, 'channel_configuration_changed');
-      // A group may be selectable before its first assistant binding; neither case grants access to other groups.
-      if (!this.service.employees.selectableChats(actor).some(c => c.id === id)) this.service.authorizeHistory(actor, id);
+      this.service.authorizeHistory(actor, id);
     };
     guard();
     const name = await this.service.adapter(chat.connector, guard).chatName(chat.chat_id);
