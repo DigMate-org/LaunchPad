@@ -1,4 +1,4 @@
-import { constants, readdirSync, rmSync, statSync, unlinkSync } from 'node:fs';
+import { constants, mkdirSync, readdirSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { access } from 'node:fs/promises';
 import { join } from 'node:path';
 
@@ -44,11 +44,26 @@ export function dropStaleSessionDirectories(root, current, maxAgeMs = sessionRet
   for (const entry of entries) {
     const dir = join(root, entry.name);
     if (!entry.isDirectory() || dir === current) continue;
-    // Pi appends to a session file without touching its directory: the newest file counts as the last use.
-    let used;
-    try { used = Math.max(statSync(dir).mtimeMs, ...readdirSync(dir).map(name => statSync(join(dir, name)).mtimeMs)); } catch { continue; }
-    if (now - used < maxAgeMs) continue;
+    const used = lastUse(dir);
+    if (used === null || now - used < maxAgeMs) continue;
+    // A turn of the same owner may have marked the directory in use since (markSessionDirectory): read it again right
+    // before removing, so a session reopened after a week is not removed under that turn.
+    if (lastUse(dir) !== used) continue;
     try { rmSync(dir, { recursive: true, force: true }); removed.push(entry.name); } catch { /* The next turn tries again. */ }
   }
   return removed;
+}
+
+/** The last use of a session directory: Pi appends to a session file without touching its directory, so the newest entry. */
+function lastUse(dir) {
+  try { return Math.max(statSync(dir).mtimeMs, ...readdirSync(dir).map(name => statSync(join(dir, name)).mtimeMs)); } catch { return null; }
+}
+
+/**
+ * Marks the turn's session directory in HOME as used now, before the turn cleans up and opens its session. Another turn
+ * of the same owner (they may run at the same time on one computer) then sees the directory as recent and keeps it, even
+ * when the session in it was idle for longer than the retention period.
+ */
+export function markSessionDirectory(dir, now = new Date()) {
+  try { mkdirSync(dir, { recursive: true }); writeFileSync(join(dir, '.in-use'), now.toISOString() + '\n'); } catch { /* A full HOME: the session file decides. */ }
 }

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { chmodSync, mkdirSync, mkdtempSync, readdirSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { dropOtherSessions, dropStaleSessionDirectories, piSessionDirectory, sessionRetentionMs } from '../../../runner/session-store.mjs';
+import { dropOtherSessions, dropStaleSessionDirectories, markSessionDirectory, piSessionDirectory, sessionRetentionMs } from '../../../runner/session-store.mjs';
 
 // #1463: an assistant computer keeps a conversation's Pi sessions in its persistent HOME, so a turn paused for an update
 // reopens its session on the next computer; a read-only HOME and every project computer keep them with the session state.
@@ -49,4 +49,19 @@ test('session directories in HOME that no turn used for a week are removed, the 
   assert.deepEqual(dropStaleSessionDirectories(root, current, sessionRetentionMs, now).sort(), ['stale', 'stale-empty']);
   assert.deepEqual(readdirSync(root).sort(), ['current', 'not-a-directory', 'recent-file'], 'the turn\'s own directory and one appended to recently stay');
   assert.deepEqual(dropStaleSessionDirectories(join(root, 'missing'), current), [], 'no session directory yet');
+});
+
+// Turns of one owner may run at the same time on one computer: a turn marks its own directory before it cleans up and
+// opens its session, so another turn's cleanup keeps a session that comes back after a week.
+test('a session directory a turn marked in use is kept by the cleanup of another turn', t => {
+  const root = mkdtempSync(join(tmpdir(), 'pi-sessions-')), now = Date.now(), old = (now - sessionRetentionMs - 60_000) / 1000;
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const reopened = join(root, 'reopened'), session = join(reopened, 'idle-for-a-week.jsonl');
+  mkdirSync(reopened); writeFileSync(session, '{}\n'); utimesSync(session, old, old); utimesSync(reopened, old, old);
+  markSessionDirectory(reopened, new Date(now));
+  assert.deepEqual(dropStaleSessionDirectories(root, join(root, 'other-turn'), sessionRetentionMs, now), [], 'the marked directory counts as used now');
+  assert.deepEqual(readdirSync(reopened).sort(), ['.in-use', 'idle-for-a-week.jsonl']);
+  assert.deepEqual(dropOtherSessions(reopened, session), [], 'the marker is no session file');
+  markSessionDirectory(join(root, 'new', 'key'));
+  assert.deepEqual(readdirSync(join(root, 'new', 'key')), ['.in-use'], 'a directory not created yet is created with its marker');
 });
