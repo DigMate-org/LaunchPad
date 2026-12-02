@@ -54,6 +54,7 @@ export function ledgerStorage(store: Store): void {
     CREATE TABLE IF NOT EXISTS channel_topic_summary_state(chat_id TEXT PRIMARY KEY REFERENCES channel_chats(id) ON DELETE CASCADE,
       authorization_fence TEXT NOT NULL DEFAULT '',covered_time INTEGER NOT NULL DEFAULT 0,
       covered_message_id TEXT NOT NULL DEFAULT '',dirty_from INTEGER,dirty_to INTEGER,
+      dirty_revision INTEGER NOT NULL DEFAULT 0,
       last_nightly_day TEXT,last_run_at INTEGER NOT NULL DEFAULT 0,last_trigger TEXT,
       last_status TEXT,last_error TEXT,attempts INTEGER NOT NULL DEFAULT 0,
       next_attempt INTEGER NOT NULL DEFAULT 0,updated_at INTEGER NOT NULL DEFAULT 0);
@@ -66,6 +67,7 @@ export function ledgerStorage(store: Store): void {
   if (!store.all('PRAGMA table_info(channel_chats)').some(c => c.name === 'type_verified')) store.db.exec('ALTER TABLE channel_chats ADD COLUMN type_verified INTEGER NOT NULL DEFAULT 0');
   if (!store.all('PRAGMA table_info(channel_chats)').some(c => c.name === 'display_name')) store.db.exec("ALTER TABLE channel_chats ADD COLUMN display_name TEXT NOT NULL DEFAULT ''");
   if (!store.all('PRAGMA table_info(channel_message_scopes)').some(c => c.name === 'fence')) store.db.exec('ALTER TABLE channel_message_scopes ADD COLUMN fence TEXT');
+  if (!store.all('PRAGMA table_info(channel_topic_summary_state)').some(c => c.name === 'dirty_revision')) store.db.exec('ALTER TABLE channel_topic_summary_state ADD COLUMN dirty_revision INTEGER NOT NULL DEFAULT 0');
   mediaStorage(store);
 }
 
@@ -94,19 +96,31 @@ export function markTopicSummariesDirty(
 ): number {
   let affected = 0;
   if (store.hasTable('channel_topic_summaries')) {
+    // Match the exact (created_at, message_id) interval used by Phase A refresh and Phase B coverage so a same-millisecond
+    // message outside [window_first_message_id, window_last_message_id] falls through to the state dirty range instead of
+    // marking a window that cannot include it.
     const windowSubquery = `SELECT DISTINCT window_id FROM channel_topic_summaries
       WHERE chat_id=? AND (
-        (start_time<=? AND end_time>=?)
-        OR (window_start_time>0 AND window_start_time<=? AND window_end_time>=?)
+        (window_start_time>0
+          AND (window_start_time<? OR (window_start_time=? AND (window_first_message_id='' OR window_first_message_id<=?)))
+          AND (window_end_time>? OR (window_end_time=? AND (window_last_message_id='' OR window_last_message_id>=?))))
+        OR (window_start_time=0
+          AND (start_time<? OR (start_time=? AND (first_message_id='' OR first_message_id<=?)))
+          AND (end_time>? OR (end_time=? AND (last_message_id='' OR last_message_id>=?))))
         OR first_message_id=? OR last_message_id=?
         OR window_first_message_id=? OR window_last_message_id=?
       )`;
-    const matchArgs = [chatId, createdAt, createdAt, createdAt, createdAt, messageId, messageId, messageId, messageId];
+    const matchArgs = [
+      chatId,
+      createdAt, createdAt, messageId, createdAt, createdAt, messageId,
+      createdAt, createdAt, messageId, createdAt, createdAt, messageId,
+      messageId, messageId, messageId, messageId,
+    ];
     if (reason === 'recalled') {
       // A recall dirties every shard in the same summarization window so no sibling shard can retain recalled text.
       affected = Number(store.run(
         `UPDATE channel_topic_summaries
-         SET needs_refresh=1, refresh_reason='recalled', dirty_at=?
+         SET needs_refresh=1, refresh_reason='recalled', dirty_at=max(coalesce(dirty_at, 0) + 1, ?)
          WHERE chat_id=? AND window_id IN (${windowSubquery})`,
         now, chatId, ...matchArgs,
       ).changes);
@@ -115,7 +129,7 @@ export function markTopicSummariesDirty(
         `UPDATE channel_topic_summaries
          SET needs_refresh=1,
              refresh_reason=CASE WHEN refresh_reason='recalled' THEN 'recalled' ELSE ? END,
-             dirty_at=?
+             dirty_at=max(coalesce(dirty_at, 0) + 1, ?)
          WHERE chat_id=? AND window_id IN (${windowSubquery})`,
         reason, now, chatId, ...matchArgs,
       ).changes);
@@ -126,6 +140,7 @@ export function markTopicSummariesDirty(
       `UPDATE channel_topic_summary_state
        SET dirty_from=CASE WHEN dirty_from IS NULL THEN ? ELSE min(dirty_from, ?) END,
            dirty_to=CASE WHEN dirty_to IS NULL THEN ? ELSE max(dirty_to, ?) END,
+           dirty_revision=dirty_revision+1,
            updated_at=?
        WHERE chat_id=? AND covered_time>=?`,
       createdAt, createdAt, createdAt, createdAt, now, chatId, createdAt,

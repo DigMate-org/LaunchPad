@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { channelFixture, boundGroup, repositoryAssistant, until } from '../../../fixtures/channel-fixture.mjs';
+import { channelFixture, boundGroup, repositoryAssistant, envelope, post, until } from '../../../fixtures/channel-fixture.mjs';
 import { replyChatCompletion } from '../../../fixtures/openai-sse.mjs';
 import { ChannelTopicSummarizer, queryTopicSummaries, recentTopicSummaryIndex } from '../../../../dist/channels/topic-summaries.js';
 import { MemoryConsolidationService } from '../../../../dist/memory/consolidation-engine.js';
@@ -530,4 +530,218 @@ test('corrupt sealed topic summary rows are isolated per row in queryTopicSummar
   const index = recentTopicSummaryIndex(f.h.store, chat.id, fence);
   assert.equal(index.length, 1);
   assert.equal(index[0].title, 'Healthy Topic');
+});
+
+test('app.uninstalled cancels in-flight topic summarization and blocks stale commit even if the app is immediately re-enabled (#1508)', async t => {
+  const f = await channelFixture(t);
+  await repositoryAssistant(f);
+  const chat = await boundGroup(f);
+  f.h.store.run('DELETE FROM channel_messages WHERE chat_id=?', chat.id);
+
+  const now = Date.parse('2026-06-02T06:00:00Z');
+  seedMsg(f.service, chat, 'u1', now - 45 * 60_000, 'Confidential pre-uninstall discussion');
+
+  // Verify both: (1) ChannelService.topicSummaries is cancelled directly on app.uninstalled, and
+  // (2) even a summarizer whose model call finishes after uninstall+reinstall cannot commit past checkHardSync().
+  let releaseServiceModel;
+  const serviceGate = new Promise(r => { releaseServiceModel = r; });
+  let releaseStandaloneModel;
+  const standaloneGate = new Promise(r => { releaseStandaloneModel = r; });
+  t.after(() => { releaseServiceModel?.(); releaseStandaloneModel?.(); });
+
+  let calls = 0;
+  f.modelState.respond = async (_body, res) => {
+    calls++;
+    const gate = calls === 1 ? serviceGate : standaloneGate;
+    await gate;
+    return sayJson(res, {
+      topics: [{ title: 'Should Never Commit', summary: 'Pre-uninstall text', key_points: [], decisions: [], open_questions: [], message_ids: ['u1'] }],
+    });
+  };
+
+  // Start service summarizer run and a second independent summarizer run to exercise checkHardSync() without direct abort.
+  const standalone = new ChannelTopicSummarizer(f.h.store, f.service.ledger, f.service.serviceBindings, f.service.members, {
+    clock: () => now,
+  });
+  t.after(async () => { standalone.close(); await standalone.drain(); });
+
+  const serviceTick = await f.service.topicSummaries.tick(now);
+  assert.equal(serviceTick.launched, 1);
+  await until(() => calls >= 1);
+
+  const standaloneTick = await standalone.tick(now);
+  assert.equal(standaloneTick.launched, 1);
+  await until(() => calls >= 2);
+
+  // Deliver app.uninstalled while both model requests are in flight.
+  const uninstall = await post(f.h, f.id, {
+    header: { ...envelope().header, event_type: 'app.uninstalled' },
+    event: {},
+  });
+  assert.equal(uninstall.status, 200);
+  assert.equal(f.h.store.get('SELECT enabled FROM channel_connectors WHERE id=?', f.id).enabled, 0);
+
+  // Simulate immediate app reinstall before the in-flight standalone response returns.
+  f.h.store.run('UPDATE channel_connectors SET enabled=1,revision=revision+1 WHERE id=?', f.id);
+
+  releaseServiceModel();
+  releaseStandaloneModel();
+  await f.service.topicSummaries.drain();
+  await standalone.drain();
+
+  assert.equal(f.h.store.get('SELECT count(*) n FROM channel_topic_summaries WHERE chat_id=?', chat.id).n, 0,
+    'in-flight summarizer runs must never commit rows after app.uninstalled');
+  assert.equal(f.h.store.get('SELECT count(*) n FROM channel_topic_summary_state WHERE chat_id=?', chat.id).n, 0,
+    'state row cleared on app.uninstalled must not be recreated by a stale run');
+});
+
+test('Phase B dirty_revision prevents silently dropping a concurrent backfill inserted inside an active dirty interval (#1508)', async t => {
+  const f = await channelFixture(t);
+  await repositoryAssistant(f);
+  const chat = await boundGroup(f);
+  f.h.store.run('DELETE FROM channel_messages WHERE chat_id=?', chat.id);
+  const fence = f.service.serviceBindings.fence(chat.id);
+  const now = Date.parse('2026-06-02T06:00:00Z');
+  const tailTime = now - 40 * 60_000;
+  seedMsg(f.service, chat, 'tail_m', tailTime, 'Tail message');
+
+  // Establish covered_time past the gap range.
+  const coveredPayload = f.h.store.secrets.seal({
+    title: 'Tail', summary: 'Tail summary', key_points: [], decisions: [], open_questions: [], participants: [], message_ids: ['tail_m'],
+  }, 'channel-topic-summary:' + chat.id + ':ts-tail-f7');
+  f.h.store.run(`INSERT INTO channel_topic_summaries(id,chat_id,window_id,authorization_fence,topic_date,start_time,end_time,first_message_id,last_message_id,window_start_time,window_end_time,window_first_message_id,window_last_message_id,message_count,needs_refresh,created_at,updated_at,payload)
+    VALUES('ts-tail-f7',?,'w-tail-f7',?,'2026-06-02',?,?, 'tail_m','tail_m',?,?, 'tail_m','tail_m',1,0,?,?,?)`,
+    chat.id, fence, tailTime, tailTime, tailTime, tailTime, now, now, coveredPayload);
+  f.h.store.run(`INSERT INTO channel_topic_summary_state(chat_id,authorization_fence,covered_time,covered_message_id,dirty_from,dirty_to,dirty_revision,last_run_at,updated_at)
+    VALUES(?,?,?,'tail_m',NULL,NULL,0,?,?)`, chat.id, fence, tailTime, now, now);
+
+  // Backfill boundary messages defining dirty_from..dirty_to.
+  const tStart = tailTime - 300_000;
+  const tMid = tailTime - 200_000;
+  const tEnd = tailTime - 100_000;
+  seedMsg(f.service, chat, 'gap_start', tStart, 'Gap start message');
+  seedMsg(f.service, chat, 'gap_end', tEnd, 'Gap end message');
+  const before = f.h.store.get('SELECT dirty_from,dirty_to,dirty_revision FROM channel_topic_summary_state WHERE chat_id=?', chat.id);
+  assert.deepEqual({ ...before }, { dirty_from: tStart, dirty_to: tEnd, dirty_revision: 2 });
+
+  // Case 1 (passed-scan backfill): batchMessages=1 commits [gap_start], then during [gap_end]'s LLM call
+  // a concurrent backfill inserts gap_mid_concurrent at tMid (strictly inside [tStart, tEnd], already passed by scan).
+  let injectedMid = false;
+  const batches = [];
+  f.modelState.respond = async (body, res) => {
+    const payload = JSON.parse(body.messages[1].content);
+    const ids = payload.messages.map(m => m.message_id);
+    batches.push(ids);
+    if (!injectedMid && ids.includes('gap_end')) {
+      injectedMid = true;
+      seedMsg(f.service, chat, 'gap_mid_concurrent', tMid, 'Backfilled strictly inside dirty interval after scan passed tMid');
+    }
+    return sayJson(res, {
+      topics: [{ title: `Batch ${ids.join(',')}`, summary: 'Summary', key_points: [], decisions: [], open_questions: [], message_ids: ids }],
+    });
+  };
+
+  const summarizer = new ChannelTopicSummarizer(f.h.store, f.service.ledger, f.service.serviceBindings, f.service.members, {
+    clock: () => now,
+    batchMessages: 1,
+  });
+  t.after(async () => { summarizer.close(); await summarizer.drain(); });
+
+  // First pass: commits [gap_start] and [gap_end], but dirty_revision bumped 2 -> 3 so dirty_from/dirty_to must NOT clear.
+  await summarizer.tick(now);
+  await summarizer.drain();
+  assert.deepEqual(batches, [['gap_start'], ['gap_end']]);
+  const afterFirst = f.h.store.get('SELECT dirty_from,dirty_to,dirty_revision FROM channel_topic_summary_state WHERE chat_id=?', chat.id);
+  assert.deepEqual({ ...afterFirst }, { dirty_from: tStart, dirty_to: tEnd, dirty_revision: 3 },
+    'concurrent in-interval backfill must prevent Phase B from clearing dirty_from/dirty_to');
+
+  // Second pass: skips covered [gap_start] & [gap_end], summarizes ONLY gap_mid_concurrent, then clears dirty_from/dirty_to.
+  await summarizer.tick(now + 1000);
+  await summarizer.drain();
+  assert.deepEqual(batches, [['gap_start'], ['gap_end'], ['gap_mid_concurrent']]);
+  const afterSecond = f.h.store.get('SELECT dirty_from,dirty_to FROM channel_topic_summary_state WHERE chat_id=?', chat.id);
+  assert.deepEqual({ ...afterSecond }, { dirty_from: null, dirty_to: null });
+
+  // Case 2 (in-window backfill): backfill lands strictly inside an in-flight multi-message window [tA, tC].
+  const tA = tailTime - 600_000, tB = tailTime - 550_000, tC = tailTime - 500_000;
+  seedMsg(f.service, chat, 'win_a', tA, 'Window A');
+  seedMsg(f.service, chat, 'win_c', tC, 'Window C');
+  let injectedInWindow = false;
+  const winBatches = [];
+  f.modelState.respond = async (body, res) => {
+    const payload = JSON.parse(body.messages[1].content);
+    const ids = payload.messages.map(m => m.message_id);
+    winBatches.push(ids);
+    if (!injectedInWindow) {
+      injectedInWindow = true;
+      seedMsg(f.service, chat, 'win_b', tB, 'Inserted inside in-flight [win_a, win_c] span');
+    }
+    return sayJson(res, {
+      topics: [{ title: `Win ${ids.join(',')}`, summary: 'Summary', key_points: [], decisions: [], open_questions: [], message_ids: ids }],
+    });
+  };
+  const summarizer2 = new ChannelTopicSummarizer(f.h.store, f.service.ledger, f.service.serviceBindings, f.service.members, {
+    clock: () => now + 2000,
+    batchMessages: 10,
+  });
+  t.after(async () => { summarizer2.close(); await summarizer2.drain(); });
+
+  await summarizer2.tick(now + 2000);
+  await summarizer2.drain();
+  assert.deepEqual(winBatches, [['win_a', 'win_c']]);
+  // Stale [win_a, win_c] commit was aborted so win_b is never falsely covered.
+  await summarizer2.tick(now + 3000);
+  await summarizer2.drain();
+  assert.deepEqual(winBatches, [['win_a', 'win_c'], ['win_a', 'win_b', 'win_c']]);
+  const afterThird = f.h.store.get('SELECT dirty_from,dirty_to FROM channel_topic_summary_state WHERE chat_id=?', chat.id);
+  assert.deepEqual({ ...afterThird }, { dirty_from: null, dirty_to: null });
+});
+
+test('same-millisecond boundary backfill outside a window ID interval routes to dirty range and gets summarized (#1508)', async t => {
+  const f = await channelFixture(t);
+  await repositoryAssistant(f);
+  const chat = await boundGroup(f);
+  f.h.store.run('DELETE FROM channel_messages WHERE chat_id=?', chat.id);
+  const now = Date.parse('2026-06-02T06:00:00Z');
+  const wStart = now - 50 * 60_000;
+  const wEnd = now - 40 * 60_000;
+
+  // Initial window has exact ID bounds [m_10, m_20] at [wStart, wEnd].
+  seedMsg(f.service, chat, 'm_10', wStart, 'Initial boundary start');
+  seedMsg(f.service, chat, 'm_20', wEnd, 'Initial boundary end');
+
+  const summarizedIds = new Set();
+  f.modelState.respond = async (body, res) => {
+    const payload = JSON.parse(body.messages[1].content);
+    const ids = payload.messages.map(m => m.message_id);
+    for (const id of ids) summarizedIds.add(id);
+    return sayJson(res, {
+      topics: [{ title: `Topic ${ids.join(',')}`, summary: 'Summary', key_points: [], decisions: [], open_questions: [], message_ids: ids }],
+    });
+  };
+
+  const summarizer = new ChannelTopicSummarizer(f.h.store, f.service.ledger, f.service.serviceBindings, f.service.members, {
+    clock: () => now,
+  });
+  t.after(async () => { summarizer.close(); await summarizer.drain(); });
+
+  await summarizer.tick(now);
+  await summarizer.drain();
+  assert.deepEqual([...summarizedIds].sort(), ['m_10', 'm_20']);
+
+  // Backfill two same-millisecond messages strictly outside the stored ID bounds:
+  // m_05 at wStart (< m_10) and m_25 at wEnd (> m_20).
+  seedMsg(f.service, chat, 'm_05', wStart, 'Same-ms earlier ID before window_first_message_id');
+  seedMsg(f.service, chat, 'm_25', wEnd, 'Same-ms later ID after window_last_message_id');
+
+  // Neither should have falsely dirtied the existing window [m_10, m_20]; m_05 must route to dirty_from/dirty_to,
+  // and m_25 is after (covered_time=wEnd, covered_message_id='m_20') so Phase C picks it up.
+  assert.equal(f.h.store.get('SELECT count(*) n FROM channel_topic_summaries WHERE chat_id=? AND needs_refresh=1', chat.id).n, 0);
+  const dirtyState = f.h.store.get('SELECT dirty_from,dirty_to FROM channel_topic_summary_state WHERE chat_id=?', chat.id);
+  assert.equal(dirtyState.dirty_from, wStart);
+
+  await summarizer.tick(now + 1000);
+  await summarizer.drain();
+  assert.ok(summarizedIds.has('m_05'), 'same-ms message before window_first_message_id must be summarized via Phase B');
+  assert.ok(summarizedIds.has('m_25'), 'same-ms message after window_last_message_id must be summarized via Phase C');
 });

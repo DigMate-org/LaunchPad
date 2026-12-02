@@ -486,6 +486,7 @@ export class ChannelService {
     // question or takes the message into a running turn, so the bot never marks people's conversation.
     const indicates = event.kind === 'message' && actionable && (event.chat_type !== 'group' || !!event.addressed);
     const id = randomId(); let state = actionable ? 'queued' : 'completed', merged: Row | undefined;
+    const cancelSummaryChats: string[] = [];
     this.store.transaction(() => {
       this.store.run('INSERT INTO channel_inbox(id,connector_id,event_id,dedup_key,payload,state,created_at) VALUES(?,?,?,?,?,?,?)',
         id, c.id, event.event_id, event.kind === 'message' ? 'message:' + event.message_id : event.kind + ':' + event.event_id,
@@ -494,6 +495,7 @@ export class ChannelService {
       if(chat){
         this.store.run('UPDATE channel_inbox SET chat_ref=? WHERE id=?',chat.id,id);
         if(assistantMessage(event)&&this.turnMessages.merge(chat.id,this.store.get('SELECT * FROM channel_inbox WHERE id=?',id)!,!!actionable)){state='merged';merged=chat;}
+        if (['bot_removed', 'chat_archived'].includes(event.kind)) cancelSummaryChats.push(String(chat.id));
       }
       // A merged message keeps its indicator until the turn's final answer is delivered (see ChannelReactions.wanted).
       if (indicates)
@@ -505,12 +507,15 @@ export class ChannelService {
       this.store.run('UPDATE channel_connectors SET last_received_at=?,last_error=NULL WHERE id=?', Date.now(), c.id);
       // Revocation and audience invalidation are cheap security facts, applied before acknowledgement.
       if (event.kind === 'uninstalled') {
+        for (const row of this.store.all('SELECT id FROM channel_chats WHERE connector_id=?', c.id)) cancelSummaryChats.push(String(row.id));
         this.store.run('UPDATE channel_connectors SET enabled=0,revision=revision+1 WHERE id=?', c.id);
+        this.store.run('UPDATE channel_chats SET context_revision=context_revision+1 WHERE connector_id=?', c.id);
         this.store.run("UPDATE channel_sync_jobs SET state='paused',lease_token=NULL,lease_until=0,last_error='app_uninstalled' WHERE chat_id IN (SELECT id FROM channel_chats WHERE connector_id=?)", c.id);
         clearConnectorTopicSummaries(this.store, c.id);
         this.members.forgetConnector(c.id);
       }
     });
+    for (const chatId of new Set(cancelSummaryChats)) this.topicSummaries.cancelChat(chatId);
     // The merged sender's name is looked up in the background, ready for the turn's next model step.
     if (merged) void this.members.resolve(merged, [{ id: event.actor_id, tenant: event.actor_tenant }], 0);
     return { operation_id: id, state };

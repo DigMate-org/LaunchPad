@@ -300,7 +300,7 @@ export class ChannelApi {
         // A store app must first save its callback configuration and receive an installation ticket.
         else if (!current || changedSource) bot = '';
       }
-      return store.transaction(() => {
+      const result = store.transaction(() => {
         guard();
         if (store.get('SELECT 1 FROM channel_connectors WHERE app_id=? AND installation_tenant=? AND id<>?', app, installation, id)) fail(409, 'channel_installation_conflict');
         if (input.credentials !== undefined) {
@@ -324,10 +324,16 @@ export class ChannelApi {
         }
         store.run('UPDATE channel_connectors SET app_name=?,tenant_name=?,app_name_source=? WHERE id=?', appName, tenantName, appNameSource, id);
         store.audit(actor.principal_id, 'channel.connector.updated', id);
-        const result = { operation_id: operation, state: 'succeeded', connector_id: id, revision: expected + 1 };
-        store.run('INSERT INTO channel_control_operations(id,project_id,receipt) VALUES(?,NULL,?)', operation, JSON.stringify(result));
-        return result;
+        const receipt = { operation_id: operation, state: 'succeeded', connector_id: id, revision: expected + 1 };
+        store.run('INSERT INTO channel_control_operations(id,project_id,receipt) VALUES(?,NULL,?)', operation, JSON.stringify(receipt));
+        return receipt;
       });
+      if (current && !enabled) {
+        for (const row of store.all('SELECT id FROM channel_chats WHERE connector_id=?', id)) {
+          this.service.topicSummaries.cancelChat(String(row.id));
+        }
+      }
+      return result;
     }
     if (match && !match[2] && method === 'DELETE') {
       fields(input, ['expected_revision']);
