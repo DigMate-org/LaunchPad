@@ -19,6 +19,9 @@ export interface RunningConsolidations {
   stopScope(scopeKind: 'project', scopeId: string): unknown;
   workingForProject(repositoryId: string): Promise<unknown>[];
 }
+export interface RunningWebhooks {
+  workingForProject(repositoryId: string): Promise<unknown>[];
+}
 const finished = "('succeeded','pr_opened','completed','cancelled','superseded','failed')";
 
 // Removes everything that belongs only to this repository, children before parents (no foreign key cascades on delete).
@@ -48,7 +51,9 @@ export function deleteProjectRecords(store: Store, id: string, options: { files?
     ...['role_assignments', 'role_instances', 'review_updates', 'task_logs', 'task_tools', 'github_effects', 'development_candidates', 'task_metrics'].map((table): [string, number] => [`DELETE FROM ${table} WHERE task_id IN (${tasks})`, 1]),
     [`DELETE FROM model_requests WHERE repository_id=? OR task_id IN (${tasks})`, 2],
     ['DELETE FROM task_claims WHERE repository_id=?', 1], ['DELETE FROM event_subscriptions WHERE repository_id=?', 1], ['DELETE FROM bot_branches WHERE repository_id=?', 1], ['DELETE FROM bot_pr_states WHERE repository_id=?', 1], ['DELETE FROM bot_pull_requests WHERE repository_id=?', 1], ['DELETE FROM bot_pr_requests WHERE repository_id=?', 1],
-    ['DELETE FROM tasks WHERE repository_id=?', 1], ['DELETE FROM automation_runs WHERE repository_id=?', 1], ['DELETE FROM deliveries WHERE repository_id=?', 1],
+    ['DELETE FROM tasks WHERE repository_id=?', 1], ['DELETE FROM automation_runs WHERE repository_id=?', 1],
+    [`DELETE FROM webhook_inbox WHERE repository_id=? OR delivery_record_id IN (${deliveries})`, 2],
+    ['DELETE FROM deliveries WHERE repository_id=?', 1],
     ['DELETE FROM environment_operations WHERE repository_id=?', 1], ['DELETE FROM project_environments WHERE repository_id=?', 1],
     ['DELETE FROM repository_node_bindings WHERE repository_id=?', 1], ['DELETE FROM repository_node_volumes WHERE repository_id=?', 1],
     ['DELETE FROM project_tool_revisions WHERE repository_id=?', 1], ['DELETE FROM project_tool_state WHERE repository_id=?', 1],
@@ -109,7 +114,7 @@ export function deleteProjectRecords(store: Store, id: string, options: { files?
 // Both project-removal endpoints share environment and record cleanup. Off-installation removal first checks GitHub.
 export class ProjectRemoval {
   constructor(readonly store: Store, readonly installations?: InstallationSync, readonly projects?: ProjectService, readonly engine?: RunningTasks,
-    readonly settleMs = 120_000, readonly projectTools?: ProjectToolsService, readonly consolidation?: RunningConsolidations) {}
+    readonly settleMs = 120_000, readonly projectTools?: ProjectToolsService, readonly consolidation?: RunningConsolidations, readonly webhooks?: RunningWebhooks) {}
   async api(user: Actor, method: string, url: URL, input: Json): Promise<Json | undefined> {
     // The legacy local removal endpoint must also remove the environment and notes, rather than only database rows.
     const local = /^\/api\/projects\/([1-9]\d*)$/.exec(url.pathname);
@@ -219,7 +224,7 @@ export class ProjectRemoval {
     } finally { this.projects?.endRemoval(id); }
   }
   private working(id: string): Promise<unknown>[] {
-    return [...(this.engine?.working(id) || []), ...(this.consolidation?.workingForProject(id) || [])];
+    return [...(this.engine?.working(id) || []), ...(this.consolidation?.workingForProject(id) || []), ...(this.webhooks?.workingForProject(id) || [])];
   }
   private async settled(id: string): Promise<boolean> {
     const work = this.working(id); if (!work.length) return true;

@@ -36,36 +36,46 @@ export function fixtureClient(h) {
   client.cookie = () => cookie; client.csrf = () => csrf;
   client.harness = h; return client;
 }
-export function fixtureHook(h) {
+export function fixtureHook(h, { wait = true } = {}) {
   // Webhook and JSON fixtures share one origin, so both must avoid leaving idle pooled sockets.
-  return async (endpoint, secret, delivery, payload, headers = {}) => {
+  // Production POST /hooks/github/... returns HTTP 200 immediately after writing webhook_inbox (#1402);
+  // fixtureHook waits for the background WebhookProcessor by default so downstream ST/E2E suites see settled state,
+  // while hookAsync / { wait: false } observes the immediate non-blocking HTTP acknowledgement.
+  return async (endpoint, secret, delivery, payload, headers = {}, options = {}) => {
     const raw = typeof payload === 'string' ? payload : JSON.stringify(payload);
     const r = await fetch(h.webhook + endpoint, { method: 'POST', headers: { Connection: 'close', 'X-GitHub-Delivery': delivery, 'X-GitHub-Event': 'issues',
       'X-Hub-Signature-256': 'sha256=' + createHmac('sha256', secret).update(raw).digest('hex'), ...headers }, body: raw });
-    return { status: r.status, value: await r.json() };
+    const value = await r.json();
+    const shouldWait = options.wait ?? wait;
+    if (shouldWait && r.status === 200 && value.queued && value.record_id && h.webhooks) {
+      const settled = await h.webhooks.waitFor(value.record_id);
+      if (settled.response) return { status: r.status, value: settled.response, accepted: value, inbox: settled };
+    }
+    return { status: r.status, value };
   };
 }
 export async function harness(t, manager, options = {}) {
   const directory = mkdtempSync(join(tmpdir(), 'test-')), database = join(directory, 'control.sqlite'), key = randomBytes(32);
-  let store, server, cluster;
+  let store, server, cluster, webhooks;
   const h = { directory, database, key };
   h.start = async () => {
     store = fixtureStore(database, key);
     h.projects = manager ? new ProjectService(store, manager) : undefined;
     const extra = typeof options === 'function' ? options(store) : options; h.external = extra.external;
     const { trustedProxies, security, ...rest } = extra;
-    ({ server, cluster } = createControlPlane({ store, staticDirectory: resolve('static'), maxBodyBytes: 2048, projects: h.projects, ...rest },
+    ({ server, cluster, webhooks } = createControlPlane({ store, staticDirectory: resolve('static'), maxBodyBytes: 2048, projects: h.projects, ...rest },
       security ?? (trustedProxies ? { trustedProxies } : {})));
     server.listen(0, '127.0.0.1'); await once(server, 'listening');
     // One listener serves the console and every delivery path; both names stay so tests read as the caller would use them.
     const base = `http://127.0.0.1:${server.address().port}`;
-    Object.assign(h, { store, cluster, admin: base, webhook: base });
+    Object.assign(h, { store, cluster, webhooks, admin: base, webhook: base });
   };
   // A browser page may still hold open connections (including speculative ones without a request) when a test stops
   // its servers; close them instead of waiting for the browser to give them up.
   h.stop = async () => { await h.external?.forwarder.close(); await new Promise(resolve => { server.close(resolve); server.closeAllConnections(); }); await store.closeAsync(); };
   h.client = () => fixtureClient(h);
-  h.hook = fixtureHook(h);
+  h.hook = fixtureHook(h, { wait: true });
+  h.hookAsync = fixtureHook(h, { wait: false });
   await h.start();
   if (t) t.after(async () => { await h.stop(); rmSync(directory, { recursive: true, force: true }); });
   return h;

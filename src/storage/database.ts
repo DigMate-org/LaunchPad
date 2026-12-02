@@ -17,6 +17,7 @@ import { chmodSync, mkdirSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { Trajectories, trajectoryStorage } from './trajectories.js';
 import { webhookBodyStorage } from './webhook-bodies.js';
+import { webhookInboxStorage } from '../app/webhook-processor.js';
 import { DiskGuard } from './disk.js';
 import { SecretBox, randomId } from '../core/security.js';
 import { externalStorage } from '../external/storage.js';
@@ -329,6 +330,8 @@ export class Store implements ReadStore {
       comment_id TEXT NOT NULL,updated_at TEXT NOT NULL,PRIMARY KEY(repository_id,object_number))`);
     // Body columns of deliveries before the board and schedule triggers that read them (#1403).
     webhookBodyStorage(this);
+    // Durable async processing queue for accepted GitHub webhooks (#1402).
+    webhookInboxStorage(this);
     actionsStorage(this);
     rateLimitStorage(this);
     externalStorage(this);

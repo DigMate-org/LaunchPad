@@ -36,8 +36,9 @@ flowchart LR
 2. **授权收敛与失败关闭**：
    - 任何外部输入（Issue/PR 文本、仓库文件、`.agents/skills/`、模型输出、飞书卡片参数）均视为不可信数据，不能扩大工具集、权限或改变平台规则。
    - 权限计算在控制面每次落库或外部写入前按实时授权、项目能力上限（`capability_ceiling`）、任务写授权（`task_write_grants`）与 GitHub App 安装范围取交集。
-3. **确定性事务与幂等外发**：
-   - Webhook 验签、归档、去重与事件/任务入队在 SQLite `BEGIN IMMEDIATE` 事务内原子提交。
+3. **短事务入站解耦与幂等外发**：
+   - **GitHub Webhook（`src/app/webhook.ts`、`src/app/webhook-processor.ts`）**：HTTP 入站路径（`acceptWebhook`）严守「零外网调用、单次短事务确认」——验签、大小与结构校验通过后，大正文先异步写盘，随后在单次 `BEGIN IMMEDIATE` 短事务内原子完成去重（`processed_deliveries`）、归档（`deliveries`）、即时失败关闭安全吊销（OAuth 吊销、成员移除、安装停用/删仓、仓库转私有）与持久化收件入队（`webhook_inbox`，按单调自增 `seq` 与 `queue_key` 建序）并立即返回 HTTP 200；耗时的 GitHub API 预检（如 PR 当前 head 拉取与 bot PR 唤醒预检）与下游状态扇出（看板、Actions、订阅匹配、任务/分派入队、外部转发与合入分支清理）由同进程异步消费者 `WebhookProcessor` 在请求路径之外按 `queue_key` 严格 FIFO 队头顺序消费、跨仓库有界并发：同仓更早投递处于重试退避时后续投递严格队头等待不超车、其他仓库零阻塞；瞬时错误（GitHub 5xx/429/408/流控、网络超时、句柄/内存不足、`SQLITE_BUSY`）永不转为终态 `failed`，始终保持 `pending` 持续退避重试并完整遵循 GitHub `Retry-After`（默认上限 24 小时，无 `Retry-After` 时指数退避封顶 15 分钟），仅永久不可恢复错误（无效 JSON、缺失/损坏正文、非瞬时 4xx）或意外非瞬时故障达上限后收敛为终态 `failed`；崩溃重启自动将遗留 `processing` 行复位 `pending` 续跑，并接入 `SafeShutdown` 暂停/恢复与项目删除等待链路。
+   - **飞书入站（`src/channels/service.ts`、`src/channels/storage.ts`）**：HTTP 与长连接接收同样坚持零外网调用短事务写入 `channel_inbox` 后立即确认，按 `(connector_id, event_id)` 与 `(connector_id, dedup_key)` 双唯一索引点查去重，并通过局部索引 `channel_inbox_active(created_at) WHERE state IN ('queued','submitted')` 消除后台轮询对历史收件表的全表扫描。
    - 对 GitHub 与飞书的外部副作用均采用持久 Outbox + 稳定幂等键 + 未知结果对账（`unknown` 不盲目重发）。
 4. **主线程单写者与只读 SQLite Worker 卸载及可观测性**：
    - 控制面遵循 SQLite 单写者模型：所有写事务继续留在主线程 `BEGIN IMMEDIATE` 短事务中执行（保留 `afterCommit`、`DiskGuard` 与审计不变量）；对文件型 WAL 数据库，控制面维护惰性启动的只读 `node:worker_threads` 工作池（`src/storage/read-pool.ts`、`src/storage/read-worker.ts`，底层以 `{ readOnly: true }` + `PRAGMA query_only=ON` 打开连接，`:memory:` 内存库自动回退主线程），将重型只读聚合与快照读取（成本统计 `/api/costs`、Issue/PR 进展看板 `/api/board/*`、任务聚合/审计列表 `/api/tasks` & `/api/audit`、存储快照刷新 `StorageReport.refresh()` 及工作区清理规划 `WorkspaceCleanup`）卸载至工作线程的 `BEGIN DEFERRED` 只读快照，避免长只读查询阻塞主线程 HTTP、健康探针、飞书长连接与模型流转发。

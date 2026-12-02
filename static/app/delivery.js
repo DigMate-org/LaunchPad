@@ -1,4 +1,4 @@
-function deliveryCaption(row){return {tasks_created:'已创建任务',draft:'因草稿跳过',not_trigger:'不是触发事件',duplicate:'重复，不重复建任务',review_disabled:'检视未开启，仅归档',project_disabled:'项目已禁用，仅归档',unregistered_repository:'仓库未启动，仅归档'}[row.processing_result]||row.processing_result||'已归档';}
+function deliveryCaption(row){return {tasks_created:'已创建任务',queued:'排队处理中',processing_failed:'处理失败',draft:'因草稿跳过',not_trigger:'不是触发事件',duplicate:'重复，不重复建任务',review_disabled:'检视未开启，仅归档',project_disabled:'项目已禁用，仅归档',unregistered_repository:'仓库未启动，仅归档'}[row.processing_result]||row.processing_result||'已归档';}
 // Why a body kept in its own file (#1403) cannot be shown in the raw section.
 const deliveryBodyErrors={
   delivery_body_missing:'正文文件已不存在，无法显示原始正文。',
@@ -9,17 +9,22 @@ const deliveryBodyErrors={
 // neutral wording, so duplicate/draft/disabled/untriggered rows never borrow the refusal styling of a bad signature.
 const deliveryOutcomes = {
   // The delivery detail keeps this archive wording. These are outcomes, not failures.
-  tasks_created:['已创建任务','success'], duplicate:['重复，不重复建任务','info'], draft:['因草稿跳过','info'], not_trigger:['不是触发事件',''],
+  tasks_created:['已创建任务','success'], queued:['排队处理中','info'], processing_failed:['处理失败','danger'], duplicate:['重复，不重复建任务','info'], draft:['因草稿跳过','info'], not_trigger:['不是触发事件',''],
   review_disabled:['检视未开启，仅归档',''], project_disabled:['项目已禁用，仅归档',''], unregistered_repository:['仓库未启动，仅归档',''],
   invalid_signature:['未处理：签名无效','danger'], invalid_payload:['未处理：正文无效','danger'], payload_too_large:['未处理：正文过大','danger'],
   unknown_endpoint:['未处理：入口不存在','danger'], missing_event_or_delivery:['未处理：投递信息不全','danger'] };
 const deliveryIgnoreReasons = {
+  queued:'通知已验签落库，正在后台异步处理。', processing_failed:'通知已验签落库，但后台异步处理失败。',
   duplicate:'不会再次创建任务：同一条通知已经处理过。', draft:'不会创建任务：这是草稿 Pull Request。',
   project_disabled:'不会创建任务：项目已停用，这条通知只保存下来。', review_disabled:'不会创建任务：检视功能未开启，这条通知只保存下来。',
   not_trigger:'不会创建任务：这类通知不会启动任务。', unregistered_repository:'不会创建任务：仓库尚未启动，这条通知只保存下来。',
   invalid_signature:'签名无效，未通过验签，未进入处理。', invalid_payload:'正文不是合法 JSON，未进入处理。',
   payload_too_large:'正文超过大小上限，未读取签名与入口。', unknown_endpoint:'账号下没有这个通知入口，未验签、未处理。',
   missing_event_or_delivery:'缺少事件名或投递编号，未进入处理。' };
+const deliveryDispatchEmptyReasons = {
+  queued: '尚未进入分派，等待后台异步处理完成。',
+  processing_failed: '后台处理失败，未进入任务分派。',
+};
 function deliveryOutcome(row){ const result=row.processing_result; return deliveryOutcomes[result]||[deliveryCaption(row),'']; }
 function dispatchCaption(event){ return event.state==='filtered'?'被过滤，没有交给 Manager':({create:'新建任务',continue:'续接任务',ignore:'不处理'})[event.decision]||event.decision||event.state||'待分派'; }
 function deliverySection(name,title,rows){ const section=element('section','','detail-section'); section.dataset.detailSection=name;
@@ -63,7 +68,7 @@ function deliveryDetail(value){
   if((event.dispatch||[]).length)for(const item of event.dispatch){
     const entry=element('div','','dispatch-entry'); entry.append(element('p',`${dispatchCaption(item)} · ${item.type||item.source||'事件'}`),
       element('p',item.reason?'原因：'+item.reason:'没有记录原因','muted'), element('p',timestamp(item.decided_at||item.created_at),'muted')); dispatch.append(entry); }
-  else dispatch.append(element('p',deliveryIgnoreReasons[event.processing_result]||'这条通知没有分派记录。','muted'));
+  else dispatch.append(element('p',deliveryDispatchEmptyReasons[event.processing_result]||deliveryIgnoreReasons[event.processing_result]||'这条通知没有分派记录。','muted'));
   nodes.push(dispatch);
   // The read path replaces the closed set of credential keys (token, secret, password, authorization, cookie,
   // private_key) at every depth of request_headers, payload and response, and a body it cannot filter comes back as a

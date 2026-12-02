@@ -110,9 +110,18 @@ test('PR conversation mentions read the current head with read-only permissions,
     const previous=pull;pull={...pull,...change};assert.equal((await send('skip-'+id,{...payload,comment:{...payload.comment,id}})).value.tasks_created,0);pull=previous;
   }
   const before=h.store.get('SELECT count(*) n FROM deliveries').n;failRead=true;
-  assert.equal((await send('retryable-read',{...payload,comment:{...payload.comment,id:405}})).status,503);
-  assert.equal(h.store.get('SELECT count(*) n FROM deliveries').n,before);
-  failRead=false;assert.equal((await send('retryable-read',{...payload,comment:{...payload.comment,id:405}})).value.tasks_created,0);
+  // #1402: inbound webhook acceptance returns HTTP 200 immediately and retries transient GitHub 5xx off-path via webhook_inbox.
+  const retryable=await send('retryable-read',{...payload,comment:{...payload.comment,id:405}});
+  assert.equal(retryable.status,200);
+  assert.equal(h.store.get('SELECT count(*) n FROM deliveries').n,before+1);
+  assert.equal(retryable.inbox.state,'pending');
+  assert.equal(retryable.inbox.attempts,1);
+  assert.equal(retryable.inbox.last_error,'github_http_500');
+  failRead=false;
+  const redelivery=await send('retryable-read',{...payload,comment:{...payload.comment,id:405}});
+  assert.equal(redelivery.value.duplicate,true);
+  await h.webhooks.drain(15000,Date.now()+60000);
+  assert.equal(h.store.get('SELECT state FROM webhook_inbox WHERE delivery_record_id=?',retryable.accepted.record_id).state,'completed');
   const concurrent=await Promise.all([send('concurrent',{...payload,comment:{...payload.comment,id:406}}),send('concurrent',{...payload,comment:{...payload.comment,id:406}})]);
   assert.equal(concurrent.reduce((sum,response)=>sum+response.value.tasks_created,0),0);
   assert.equal(concurrent.filter(response=>response.value.duplicate).length,1);
@@ -299,11 +308,19 @@ test('review queue is atomic with archive and deduplicates logical events across
   const h=await harness(t),{admin}=await setup(h),a=await account(admin);await repository(admin,a.id,'101');
   await admin('/api/repositories/101/policy','PATCH',{review_enabled:true});
   const payload={repository:{id:101},action:'opened',issue:{number:1,title:'Fix the bug',body:'Fix the bug'}};
-  h.store.db.exec("CREATE TRIGGER fail_task BEFORE INSERT ON tasks BEGIN SELECT RAISE(ABORT,'injected enqueue failure'); END");
-  assert.equal((await h.hook(a.path,a.secret,'queue-atomic',payload)).status,503);
+  // Phase A acceptance atomicity: a failure writing webhook_inbox rolls back deliveries + processed_deliveries and returns 503.
+  h.store.db.exec("CREATE TRIGGER fail_inbox BEFORE INSERT ON webhook_inbox BEGIN SELECT RAISE(ABORT,'injected inbox failure'); END");
+  assert.equal((await h.hook(a.path,a.secret,'queue-atomic-accept',payload)).status,503);
   assert.equal(h.store.get('SELECT count(*) n FROM deliveries').n,0);assert.equal(h.store.get('SELECT count(*) n FROM processed_deliveries').n,0);
+  h.store.db.exec('DROP TRIGGER fail_inbox');
+  // Phase B processing atomicity: a failure inserting tasks rolls back downstream writes and keeps webhook_inbox pending for retry.
+  h.store.db.exec("CREATE TRIGGER fail_task BEFORE INSERT ON tasks BEGIN SELECT RAISE(ABORT,'injected enqueue failure'); END");
+  const retryQueued=await h.hook(a.path,a.secret,'queue-atomic',payload);
+  assert.equal(retryQueued.status,200);assert.equal(retryQueued.inbox.state,'pending');assert.equal(h.store.get('SELECT count(*) n FROM tasks').n,0);
   h.store.db.exec('DROP TRIGGER fail_task');
-  assert.equal((await h.hook(a.path,a.secret,'queue-atomic',payload)).value.tasks_created,1);
+  await h.webhooks.drain(15000,Date.now()+60000);
+  assert.equal(h.store.get('SELECT state FROM webhook_inbox WHERE delivery_record_id=?',retryQueued.accepted.record_id).state,'completed');
+  assert.equal(h.store.get('SELECT count(*) n FROM tasks').n,1);
   assert.equal((await h.hook(a.path,a.secret,'other-delivery',payload)).value.tasks_created,0);
   assert.equal((await h.hook(a.path,a.secret,'edit',{...payload,action:'edited'})).value.tasks_created,0);
   assert.equal(h.store.get('SELECT count(*) n FROM tasks').n,1);

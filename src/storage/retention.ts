@@ -17,6 +17,7 @@ import { pruneExpiredFeedback, sweepOrphanFeedbackFiles } from '../feedback/stor
 import { pruneUnusedSkillSets } from '../roles/skill-store.js';
 import { pruneSyncData } from '../sync/storage.js';
 import { removeDeliveryBody } from './webhook-bodies.js';
+import { pruneWebhookInbox } from '../app/webhook-processor.js';
 
 // Cleanup by days (#671). One set of settings for what the bot keeps and for how long, saved in settings.storage_retention
 // by platform administrators (audited) and applied by a daily background job in bounded batches. A cleanup removes
@@ -229,8 +230,18 @@ export class RetentionCleanup {
       }
     } catch (error) { memoryConsolidationRuns.failed = 1; this.failure('memory_consolidation_runs', error); }
     const projectNotes = await this.projectNotesHistory(settings);
+    const webhookInbox = { count: 0, failed: 0 };
+    try {
+      const inboxBefore = this.now() - 30 * day;
+      while (!this.stopped) {
+        const removed = pruneWebhookInbox(this.store, inboxBefore, 500);
+        webhookInbox.count += removed;
+        if (removed < 500) break;
+        await this.pause(this.options.pauseMs ?? 20);
+      }
+    } catch (error) { webhookInbox.failed = 1; this.failure('webhook_inbox', error); }
     if (this.stopped) return {};
-    return this.record({ started_at: started, finished_at: new Date(this.now()).toISOString(), trajectories, deliveries, evidence, channel_resources: channelResources, channel_cards: channelCards, feedback, skill_store: skillStore, sync, commit_checks: commitChecks, event_subscriptions: eventSubscriptions, dispatch_failures:dispatchFailures, dispatch_threads:dispatchThreads, memory_consolidation_runs: memoryConsolidationRuns, project_notes: projectNotes, manager_window: manager, last_error: this.lastError });
+    return this.record({ started_at: started, finished_at: new Date(this.now()).toISOString(), trajectories, deliveries, evidence, channel_resources: channelResources, channel_cards: channelCards, feedback, skill_store: skillStore, sync, commit_checks: commitChecks, event_subscriptions: eventSubscriptions, dispatch_failures:dispatchFailures, dispatch_threads:dispatchThreads, memory_consolidation_runs: memoryConsolidationRuns, project_notes: projectNotes, webhook_inbox: webhookInbox, manager_window: manager, last_error: this.lastError });
   }
 
   private async projectNotesHistory(settings: RetentionSettings): Promise<Removed & { versions: number }> {
@@ -439,7 +450,18 @@ export class RetentionCleanup {
     const removed: Removed = { count: 0, bytes: 0, failed: 0 };
     if (days === null) return removed;
     const before = new Date(this.now() - days * day).toISOString();
-    const pending = () => new Set(this.store.all("SELECT DISTINCT source_id FROM external_deliveries WHERE state IN ('pending','retry','sending')").map(row => String(row.source_id)));
+    const pending = () => {
+      const waiting = new Set(this.store.all("SELECT DISTINCT source_id FROM external_deliveries WHERE state IN ('pending','retry','sending')").map(row => String(row.source_id)));
+      if (this.store.hasTable('webhook_inbox')) {
+        for (const row of this.store.all("SELECT delivery_record_id FROM webhook_inbox WHERE state='pending'")) {
+          waiting.add(String(row.delivery_record_id));
+        }
+        for (const row of this.store.all("SELECT delivery_record_id FROM webhook_inbox WHERE state='processing'")) {
+          waiting.add(String(row.delivery_record_id));
+        }
+      }
+      return waiting;
+    };
     const files: string[] = [];
     const clear = (rows: Row[], waiting: Set<string>, skipped: Set<string>) => {
       const now = new Date(this.now()).toISOString();

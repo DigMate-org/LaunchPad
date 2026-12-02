@@ -16,8 +16,8 @@ import { queriesAsync } from './app/queries.js';
 import { taskChecksApi } from './tasks/external-links.js';
 import { boardApi } from './board/api.js';
 import { costsApi } from './metrics/api.js';
-import { ingest } from './app/webhook.js';
-import { scheduleBotPrBranchCleanup } from './review/bot-pr-branch-cleanup.js';
+import { acceptWebhook } from './app/webhook.js';
+import { WebhookProcessor, type WebhookProcessorOptions } from './app/webhook-processor.js';
 import { type ProjectService } from './projects/service.js';
 import { type TaskEngine } from './agent/engine.js';
 import { ExternalService } from './external/service.js';
@@ -110,7 +110,10 @@ interface Options { store: Store; staticDirectory: string; secureCookies?: boole
   /** Optional distributed Linux Docker compute cluster router (#1380). */
   cluster?: ClusterManager;
   /** Optional directory holding pre-built `bot-ssh-relay` binaries (#1443). */
-  relayBinariesDir?: string; }
+  relayBinariesDir?: string;
+  /** Optional configuration for the async webhook_inbox consumer (#1402). */
+  webhooks?: Omit<WebhookProcessorOptions, 'githubUrl' | 'engine'> & { automatic?: boolean };
+  onWebhooks?: (processor: WebhookProcessor) => void; }
 async function body(req: IncomingMessage, limit: number): Promise<{ bytes: Buffer; complete: boolean }> {
   const chunks: Buffer[] = []; let size = 0, complete = true;
   for await (const chunk of req) {
@@ -235,7 +238,9 @@ export function createControlPlane(options: Options, security: { trustedProxies?
   const consolidationApi = new MemoryConsolidationApi(store, consolidation, sharedManagement, channels, assistants);
   channels.serviceBindings.onDisabled = chatId => { consolidation.stopScope('group_assistant', chatId); };
   options.onConsolidation?.(consolidation);
-  const removal = new ProjectRemoval(store, options.installations, options.projects, options.engine, 120_000, projectTools, consolidation);
+  const webhooks = new WebhookProcessor(store, { githubUrl: options.githubUrl, engine: options.engine, ...options.webhooks });
+  options.onWebhooks?.(webhooks);
+  const removal = new ProjectRemoval(store, options.installations, options.projects, options.engine, 120_000, projectTools, consolidation, webhooks);
   const storage = options.storage ?? new StorageReport(store, options.projects?.manager, {}, undefined, undefined, undefined, options.stalls);
   const releases = options.releases || new ReleaseService(store, options.githubUrl);
   const loginAttempts = new Map<string, { n: number; until: number }>();
@@ -315,25 +320,20 @@ export function createControlPlane(options: Options, security: { trustedProxies?
     const match = /^\/hooks\/github\/([a-f0-9]{48})\/([a-f0-9]{48})$/.exec(path);
     if (method === 'POST' && match) {
       const input = await body(req, options.maxBodyBytes ?? 2 * 1024 * 1024);
-      const result = await ingest(store, match[1]!, match[2]!, req.headers, input.bytes, input.complete, options.githubUrl);
+      const result = await acceptWebhook(store, match[1]!, match[2]!, req.headers, input.bytes, input.complete);
       respond(res, result.status, result.response);
-      // Installation changes are already recorded; full scope and member-cache refreshes follow outside the delivery path (#1158).
+      // Downstream processing (external GitHub preflight, task/dispatch fan-out, forwards, board queue, branch cleanup)
+      // runs asynchronously off the HTTP request path via webhook_inbox (#1402).
       if (result.status === 200) {
-        if ('branchCleanup' in result && result.branchCleanup) {
-          if (options.engine?.botPrWake) {
-            void options.engine.botPrWake.scheduleBranchCleanup(result.branchCleanup.repositoryId, result.branchCleanup.prNumber);
-          } else {
-            void scheduleBotPrBranchCleanup(store, result.branchCleanup.repositoryId, result.branchCleanup.prNumber, options.githubUrl);
-          }
-        }
-        const refs = 'memberSync' in result ? result.memberSync : [];
-        if ('sync' in result && result.sync && options.installations) {
+        if (result.queued && options.webhooks?.automatic !== false) webhooks.wake();
+        const refs = result.memberSync;
+        if (result.sync && options.installations) {
           void options.installations.sync(match[1]!).then(
             () => githubLogin.identity?.scheduleMemberSync(refs.length ? refs : undefined),
             () => { if (refs.length) githubLogin.identity?.scheduleMemberSync(refs); },
           );
         } else {
-          if ('sync' in result && result.sync) githubLogin.identity?.reconcileAllGrants();
+          if (result.sync) githubLogin.identity?.reconcileAllGrants();
           if (refs.length) githubLogin.identity?.scheduleMemberSync(refs);
         }
       }
@@ -659,13 +659,14 @@ export function createControlPlane(options: Options, security: { trustedProxies?
     });
     if (options.schedules?.automatic !== false) scheduler.start();
     if (options.consolidation?.automatic !== false) consolidation.start();
+    if (options.webhooks?.automatic !== false) webhooks.start();
     if (options.channels?.longConnections !== false) {
       channelConnections.reconcile();
       connectionTimer = setInterval(() => channelConnections.reconcile(), 1000); connectionTimer.unref();
     }
   });
   let drained:Promise<unknown>=Promise.resolve();
-  server.once('close',()=>{ closing = true; clearInterval(connectionTimer); unbindStoreClusterHub(store, cluster.hub); channels.close(); channelConnections.close(); githubLogin.identity?.close(); drained=Promise.allSettled([cluster.close(),channels.drain(),assistants.close(),projectTools.stop(),scheduler.close(),consolidation.stop(),managementApi.agent.close(),githubLogin.identity?.drain()]); });
+  server.once('close',()=>{ closing = true; clearInterval(connectionTimer); unbindStoreClusterHub(store, cluster.hub); channels.close(); channelConnections.close(); githubLogin.identity?.close(); drained=Promise.allSettled([cluster.close(),webhooks.close(),channels.drain(),assistants.close(),projectTools.stop(),scheduler.close(),consolidation.stop(),managementApi.agent.close(),githubLogin.identity?.drain()]); });
   const close=server.close.bind(server);
   // Close active cluster WebSocket/poll streams before net.Server.close(), because http.Server.closeAllConnections()
   // does not close upgraded sockets; and wait for every background consumer before invoking the caller's callback.
@@ -673,5 +674,5 @@ export function createControlPlane(options: Options, security: { trustedProxies?
     void cluster.hub.close();
     return close(error=>{void drained.then(()=>callback?.(error));});
   }) as typeof server.close;
-  return { server, sync, cluster };
+  return { server, sync, cluster, webhooks };
 }

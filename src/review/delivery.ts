@@ -20,7 +20,12 @@ export function deliveryResult(store:Store,row:any){
   if(row.duplicate)reason='duplicate';
   else if(row.status!=='accepted')reason=row.status;
   else if(!tasks.length&&row.event==='pull_request'&&payload.pull_request?.draft===true)reason='draft';
-  else if(!tasks.length&&row.repository_id){try{reason=JSON.parse(row.response).review_outcome||reason;}catch{}}
+  else if(!tasks.length&&row.repository_id){
+    try{
+      const parsed=JSON.parse(row.response);
+      reason=parsed.review_outcome||(parsed.queued===true?'queued':reason);
+    }catch{}
+  }
   else if(!row.repository_id)reason='unregistered_repository';
   return {full_name:fullName,processing_result:reason,tasks};
 }

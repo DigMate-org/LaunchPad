@@ -295,7 +295,8 @@ export class ChannelService {
     const c = this.store.get('SELECT * FROM channel_connectors WHERE id=? AND enabled=1', chat.connector_id);
     if (!c || message.sender_id === c.bot_open_id || !this.serviceBindings.active(chat.id)) return;
     const key = 'message:' + message.message_id;
-    if (this.store.get('SELECT 1 FROM channel_inbox WHERE dedup_key=? AND (connector_id=? OR chat_ref=?)', key, c.id, chat.id)) return;
+    if (this.store.get('SELECT 1 FROM channel_inbox WHERE connector_id=? AND dedup_key=?', c.id, key)
+      || this.store.get('SELECT 1 FROM channel_inbox WHERE chat_ref=? AND dedup_key=?', chat.id, key)) return;
     const event: ChannelEvent = { provider: 'feishu', connector_id: c.id, connector_revision: c.revision, app_id: chat.app_id, installation_tenant: chat.installation_tenant,
       actor_tenant: message.sender_tenant, actor_id: message.sender_id, chat_id: chat.chat_id, chat_type: 'group', message_id: message.message_id,
       event_id: 'recovered:' + message.message_id, thread_id: message.thread_id, parent_id: message.parent_id, root_id: message.root_id,
@@ -449,14 +450,18 @@ export class ChannelService {
       if (chat) this.catchUp(Date.now(), chat.id);
     } catch (failure) { console.error(`[channels] could not record the failed long-connection event on connector ${id}: ${errorCode(failure)}`); }
   }
+  private findInboxDuplicate(connectorId: string, eventId: string, dedupKey: string): Row | undefined {
+    return this.store.get('SELECT id,state FROM channel_inbox WHERE connector_id=? AND event_id=?', connectorId, eventId)
+      ?? this.store.get('SELECT id,state FROM channel_inbox WHERE connector_id=? AND dedup_key=?', connectorId, dedupKey);
+  }
   private accept(c: Row, data: Json): Json {
     const event = this.adapter(c).normalize(data);
     if (!event) return { state: 'ignored' };
     if (event.kind === 'card' && event.card_action?.card_id && event.card_action?.act) {
       return this.handleCardAction(c, event);
     }
-    const previous = this.store.get('SELECT id,state FROM channel_inbox WHERE connector_id=? AND (event_id=? OR dedup_key=?)', c.id, event.event_id,
-      event.kind === 'message' ? 'message:' + event.message_id : event.kind + ':' + event.event_id);
+    const dedupKey = event.kind === 'message' ? 'message:' + event.message_id : event.kind + ':' + event.event_id;
+    const previous = this.findInboxDuplicate(String(c.id), event.event_id, dedupKey);
     if (previous) return { operation_id: previous.id, state: previous.state, duplicate: true };
     if (!c.enabled) fail(403, 'channel_connector_inactive');
     // Reading is independent of speaking. A delayed message still belongs in the local ledger.
@@ -603,7 +608,7 @@ export class ChannelService {
     const action = event.card_action!;
     const cardRow = this.cards.get(action.card_id!, c.id);
     const toast = (type: 'info' | 'success' | 'warning' | 'error', content: string) => ({ toast: { type, content } });
-    const previous = this.store.get('SELECT id FROM channel_inbox WHERE connector_id=? AND (event_id=? OR dedup_key=?)', c.id, event.event_id, 'card:' + event.event_id);
+    const previous = this.findInboxDuplicate(String(c.id), event.event_id, 'card:' + event.event_id);
     if (previous) {
       // Idempotent retry recovery: if Feishu retried a view/page/filter callback because the initial synchronous
       // response timed out or dropped, re-return the currently persisted card state without advancing state again.

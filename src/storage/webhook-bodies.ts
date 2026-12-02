@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { mkdir as mkdirAsync, open as openAsync, rm as rmAsync } from 'node:fs/promises';
+import { mkdir as mkdirAsync, open as openAsync, readFile as readFileAsync, rm as rmAsync } from 'node:fs/promises';
 import { dirname, join, resolve, sep } from 'node:path';
 import type { Row, Store } from './database.js';
 import { addColumns, segment } from './trajectories.js';
@@ -87,6 +87,20 @@ export function deliveryBody(store: Store, row: Row): Buffer {
   if (!row.payload_ref) return Buffer.from((row.payload ?? new Uint8Array()) as Uint8Array);
   let data: Buffer;
   try { data = readFileSync(bodyPath(store, String(row.payload_ref))); }
+  catch (error) {
+    if (error instanceof DeliveryBodyError) throw error;
+    const code = (error as NodeJS.ErrnoException).code;
+    throw new DeliveryBodyError(code === 'ENOENT' || code === 'ENOTDIR' ? 'delivery_body_missing' : 'delivery_body_unreadable', String(row.payload_ref), { cause: error });
+  }
+  if (sha256(data) !== row.payload_sha256) throw new DeliveryBodyError('delivery_body_corrupt', String(row.payload_ref));
+  return data;
+}
+
+/** Async equivalent of deliveryBody() for background webhook consumers so large body reads stay off the event loop. */
+export async function readDeliveryBody(store: Store, row: Row): Promise<Buffer> {
+  if (!row.payload_ref) return Buffer.from((row.payload ?? new Uint8Array()) as Uint8Array);
+  let data: Buffer;
+  try { data = await readFileAsync(bodyPath(store, String(row.payload_ref))); }
   catch (error) {
     if (error instanceof DeliveryBodyError) throw error;
     const code = (error as NodeJS.ErrnoException).code;

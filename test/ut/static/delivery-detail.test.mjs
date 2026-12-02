@@ -20,3 +20,23 @@ test('the raw section says why a body file cannot be shown, and says nothing for
   assert.match(textOf(raw(event({ payload_unreadable: 'delivery_body_other' }))), /正文文件读取失败（delivery_body_other）/);
   assert.doesNotMatch(textOf(raw(event({ payload: '{"action":"opened"}' }))), /正文文件/);
 });
+
+test('#1402 delivery captions and outcomes distinguish queued and processing_failed states in Chinese', () => {
+  const page = loadConsole(scripts, async () => [200, {}]);
+  assert.deepEqual([...page.run(`deliveryOutcome(${JSON.stringify({ processing_result: 'queued' })})`)], ['排队处理中', 'info']);
+  assert.deepEqual([...page.run(`deliveryOutcome(${JSON.stringify({ processing_result: 'processing_failed' })})`)], ['处理失败', 'danger']);
+  const queuedNodes = page.run(`deliveryDetail(${JSON.stringify({ event: event({ processing_result: 'queued' }) })})`);
+  const queuedProcessing = textOf(queuedNodes.find(n => n.dataset?.detailSection === 'processing'));
+  const queuedDispatch = textOf(queuedNodes.find(n => n.dataset?.detailSection === 'dispatch'));
+  assert.match(queuedProcessing, /排队处理中/);
+  assert.match(queuedProcessing, /通知已验签落库，正在后台异步处理。/);
+  assert.match(queuedDispatch, /尚未进入分派/);
+  assert.doesNotMatch(queuedDispatch, /通知已验签落库，正在后台异步处理。/);
+  const failedNodes = page.run(`deliveryDetail(${JSON.stringify({ event: event({ processing_result: 'processing_failed' }) })})`);
+  const failedProcessing = textOf(failedNodes.find(n => n.dataset?.detailSection === 'processing'));
+  const failedDispatch = textOf(failedNodes.find(n => n.dataset?.detailSection === 'dispatch'));
+  assert.match(failedProcessing, /处理失败/);
+  assert.match(failedProcessing, /通知已验签落库，但后台异步处理失败。/);
+  assert.match(failedDispatch, /未进入任务分派/);
+  assert.doesNotMatch(failedDispatch, /通知已验签落库，但后台异步处理失败。/);
+});

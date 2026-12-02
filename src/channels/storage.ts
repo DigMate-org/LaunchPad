@@ -18,6 +18,7 @@ export function channelStorage(store: Store): void {
       dedup_key TEXT NOT NULL,payload TEXT NOT NULL,state TEXT NOT NULL,error TEXT,conversation_id TEXT,message_id TEXT,
       created_at INTEGER NOT NULL,UNIQUE(connector_id,event_id),UNIQUE(connector_id,dedup_key));
     CREATE INDEX IF NOT EXISTS channel_inbox_conversation ON channel_inbox(conversation_id);
+    CREATE INDEX IF NOT EXISTS channel_inbox_active ON channel_inbox(created_at) WHERE state IN ('queued','submitted');
     CREATE TABLE IF NOT EXISTS channel_reactions(source_event TEXT PRIMARY KEY REFERENCES channel_inbox(id),
       state TEXT NOT NULL,reaction_id TEXT,attempts INTEGER NOT NULL DEFAULT 0,next_attempt INTEGER NOT NULL DEFAULT 0,last_error TEXT);
     CREATE INDEX IF NOT EXISTS channel_reactions_pending ON channel_reactions(state,next_attempt);
