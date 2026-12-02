@@ -30,6 +30,8 @@ flowchart LR
 - **项目隔离只读工具卷（`project-tools`，`src/projects/tools.ts`、`src/projects/tools-archive.ts`）**：所有写入统一经控制面流式落盘至 `/project-tools/<repository_id>/staging-<id>/`（零整包内存缓冲防 OOM），接收流前校验文件系统安全预留（低于预留直接返回 `507 project_tools_disk_full`），支持单文件与纯 Node 流式/FD 解压 `.tar.gz`/`.zip`（拒绝路径穿越、`..`、绝对路径、硬链、设备/FIFO 及逃逸符号链接；增量 `merge` 模式先核验当前生效快照目录存在性，缺失时 fail-closed 返回 `409 project_tools_revision_missing_on_disk`，随后通过硬链接复用未改动文件且覆写前先 `unlink` 保护旧快照不可变），封存前强制校验单快照配额（默认 20 GiB，超管可在 1–200 GiB 调整；历史保留版本与活跃版本共享未改动硬链接）、常见凭据文件名（`.env`、`*.pem`、`*.key`、`id_rsa` 等）与 `configuredRedactor` 已登记密钥明文，校验通过后清理可能由崩溃遗留的同号未提交孤儿目录再原子 `rename` 为 `rev-<N>` 并提交 `project_tool_state` / `project_tool_revisions` 与 `audit`。GC 保留当前生效版本与最近 3 个历史版本，清理前调用 manager `GET /v1/project-tools/mounts` 核验（manager 不可达时失败关闭），绝不删除任意运行中项目电脑或助手电脑正在挂载的版本；删除项目时在事务与提交后清理数据库记录及 `/project-tools/<repository_id>/` 目录。`StorageReport` 在 `refresh()` 预计算每项目工具卷状态并通过 `storageFootprint(..., byProject: true)` 统计磁盘实际占用（硬链接只计一次、`view()` 零额外表扫描），纳入存储页项目占比与采集明细，且 `project-tools` 卷带 `department.bot.kind: project-tools` 标签避免在 `docker_volumes` 中重复计费。
 - **脱敏边界**：写入轨迹前剥离私有推理与已登记凭据原值（至少 8 字符，避免误伤普通文本），并对工具回执/事件/操作表剥离内联图片 base64；项目电脑操作的输入和工具回执由 `manager/trajectory-redaction.mjs` 在写入轨迹前处理；对外发布到 GitHub/飞书/公开看板额外执行令牌形态（含分段安装令牌、PEM/PGP 私钥块、Base64/URL 编码形态）白名单脱敏。
 
+- **分派载荷（`dispatch_events.options` / `merge`）**：选项和续接共用 `dispatchPayloads()`，读取历史内联值、同项目的 Webhook 投递引用或内容哈希。与投递原文相同的字段通过投递 id 读取，实时补充的字段及合成载荷按内容哈希复用。事件筛选、续接候选与关联查询仍读取 SQLite 的轻量字段。由分派产生的检视更新也引用同一个事件。
+
 ## 2. 数据库压缩、按天回收与剩余空间保护
 
 - **WAL 封顶与启动压缩（`manager/compaction.mjs`）**：两个 SQLite 连接均设 `PRAGMA journal_size_limit = 512 MiB`；启动前若空闲页 > 30% 且 > 1 GiB 且磁盘余量充足，自动执行 `VACUUM INTO` 切换为 `auto_vacuum = INCREMENTAL` 并做 `integrity_check` 原子替换；后续后台每 10 分钟分步 `incremental_vacuum` 无停机归还空间。

@@ -15,6 +15,7 @@ import { channelStorage } from '../../../../dist/channels/storage.js';
 import { ChannelTurnMessages } from '../../../../dist/channels/turn-messages.js';
 import { classifyProcessingError } from '../../../../dist/app/webhook-processor.js';
 import { DeliveryBodyError } from '../../../../dist/storage/webhook-bodies.js';
+import { dispatchPayloads } from '../../../../dist/storage/dispatch-payloads.js';
 import { TaskError } from '../../../../dist/agent/common.js';
 import { HttpError } from '../../../../dist/core/security.js';
 
@@ -56,7 +57,7 @@ test('#1402 GitHub webhook accepts HTTP 200 without awaiting slow GitHub preflig
   await once(github, 'listening');
   t.after(() => new Promise(resolve => { github.close(resolve); github.closeAllConnections?.(); }));
 
-  const h = await harness(t, undefined, { githubUrl: `http://127.0.0.1:${github.address().port}` });
+  const h = await harness(t, undefined, { githubUrl: `http://127.0.0.1:${github.address().port}`, maxBodyBytes: 64 * 1024 });
   const { admin } = await setup(h);
   const pem = generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey.export({ type: 'pkcs8', format: 'pem' });
   const a = await account(admin, { type: 'github_app', app_id: '1', private_key: pem, token: undefined });
@@ -66,14 +67,22 @@ test('#1402 GitHub webhook accepts HTTP 200 without awaiting slow GitHub preflig
   await admin('/api/repositories/202/policy', 'PATCH', { review_enabled: true });
 
   // Open PR #7 first and mark its review succeeded so the follow-up mention needs GET /pulls/7 preflight.
+  const openPayload = { repository: { id: 101 }, action: 'opened',
+    pull_request: { ...pull, body: 'Archived PR body. '.repeat(256), head: { sha: 'a'.repeat(40), ref: 'feat', repo: { id: 101 } } } };
   const openPr = await h.hook(
     a.path,
     a.secret,
     'pr-7-open',
-    { repository: { id: 101 }, action: 'opened', pull_request: { ...pull, head: { sha: 'a'.repeat(40), ref: 'feat', repo: { id: 101 } } } },
+    openPayload,
     { 'X-GitHub-Event': 'pull_request' },
   );
+  assert.equal(openPr.status, 200);
   assert.equal(openPr.value.tasks_created, 1);
+  const openedEvent = h.store.get("SELECT * FROM dispatch_events WHERE delivery_id=? AND type='pull_request.opened'", openPr.value.record_id);
+  const storedOption = JSON.parse(openedEvent.options).find(o => o.id === 'review');
+  assert.deepEqual(storedOption.spec.input_ref, { $dispatchDelivery: openPr.value.record_id });
+  assert.equal(storedOption.spec.input, undefined);
+  assert.deepEqual(dispatchPayloads(h.store, openedEvent).options().find(o => o.id === 'review').spec.input, openPayload);
   const openedTaskId = h.store.get("SELECT id FROM tasks WHERE repository_id='101'").id;
   h.store.run("UPDATE tasks SET status='succeeded' WHERE id=?", openedTaskId);
 
@@ -313,7 +322,7 @@ test('#1402 RetentionCleanup protects pending webhook_inbox delivery bodies, pru
   assert.ok(h.store.get("SELECT id FROM repositories WHERE id='101'"));
 });
 
-test('#1402 EXPLAIN QUERY PLAN verifies index usage on webhook_inbox and Feishu channel_inbox hot paths and zero-network Feishu accept', async t => {
+test('#1402 inbox hot paths use indexes and Feishu accepts while outbound APIs are blocked', async t => {
   const store = new Store(':memory:', randomBytes(32));
   t.after(() => store.close());
   channelStorage(store);
@@ -365,13 +374,13 @@ test('#1402 EXPLAIN QUERY PLAN verifies index usage on webhook_inbox and Feishu 
   try {
     f.wire.state.authGate = blockOutbound.promise;
     f.wire.state.profileGate = blockOutbound.promise;
-    const authBefore = f.wire.state.authStarted;
     const sentBefore = f.wire.sent.length;
-    const accepted = await postFeishu(f.h, f.id, envelope('测试快速入站确认'));
+    const accepted = await postFeishu(f.h, f.id, envelope('测试快速入站确认'), { signal: AbortSignal.timeout(5000) });
     assert.equal(accepted.status, 200);
     assert.ok(accepted.value.operation_id);
     assert.equal(f.wire.sent.length, sentBefore, 'Feishu inbound acceptance must acknowledge without sending outbound messages');
-    assert.equal(f.wire.state.authStarted, authBefore, 'Feishu inbound acceptance must not await outbound auth/API calls');
+    // The inbox consumer can start authentication before the client observes HTTP 200.
+    // The gate guarantees authentication has not returned when the delivery is acknowledged.
     // Duplicate delivery returns duplicate: true via indexed lookup.
     const data = envelope('重复投递测试');
     const first = await postFeishu(f.h, f.id, data);

@@ -5,6 +5,8 @@ import { candidateBlobKeys, inlineLogBytes, inlineSnapshotBytes, inputBlobBytes,
 import { diskFull } from './disk.js';
 import { deliveryBody, deliverySummary, inlineDeliveryBytes, removeDeliveryBody, syncDeliveryBody, writeDeliveryBodyUnsynced } from './webhook-bodies.js';
 import { createHash } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
+import { dispatchPayloads, hasInlineDispatchPayload, storeDispatchPayloads } from './dispatch-payloads.js';
 
 // Moves payloads written before #436 (run snapshots and webhook bodies: before #1403) out of SQLite rows into files,
 // in the background after the control plane listens; readiness never waits for it. Each table is walked in rowid order in
@@ -20,7 +22,7 @@ const sha256 = (text: string) => createHash('sha256').update(text).digest('hex')
  */
 const exhausted = (error: unknown): boolean => {
   const value = error as { code?: unknown; cause?: unknown } | null;
-  return ['EMFILE', 'ENFILE', 'ENOMEM'].includes(String(value?.code)) || (!!value?.cause && exhausted(value.cause));
+  return ['EMFILE', 'ENFILE', 'ENOMEM', 'EAGAIN'].includes(String(value?.code)) || (!!value?.cause && exhausted(value.cause));
 };
 export const migrationKey = 'trajectory_migration';
 
@@ -352,6 +354,23 @@ export class PayloadMigration {
         if (text === JSON.stringify(input)) return null;
         return { refs: [], blobs: inputBlobHashes(text), bytes: raw.length - text.length, apply: () => s.run('UPDATE tasks SET input=? WHERE id=? AND input=?', text, row.id, raw) };
       } },
+      { name: 'dispatch_event_payloads', table: 'dispatch_events', maxRows: 10, select: 'id,repository_id,delivery_id,options,merge', move: row => {
+        const payloads = dispatchPayloads(s, row);
+        const options = payloads.options(true), merge = payloads.merge(true);
+        if (!hasInlineDispatchPayload(options, merge)) return null;
+        const moved = storeDispatchPayloads(s, String(row.repository_id), row.delivery_id, options, merge);
+        return {
+          refs: [], blobs: moved.blobs,
+          verify: () => {
+            const restored = dispatchPayloads(s, { ...row, options: moved.options, merge: moved.merge });
+            if (!isDeepStrictEqual(payloads.options(), restored.options())) throw new Error('dispatch_options_readback_mismatch');
+            if (!isDeepStrictEqual(payloads.merge(), restored.merge())) throw new Error('dispatch_merge_readback_mismatch');
+          },
+          bytes: Buffer.byteLength(row.options) + Buffer.byteLength(row.merge ?? '') - Buffer.byteLength(moved.options) - Buffer.byteLength(moved.merge ?? ''),
+          apply: () => s.run('UPDATE dispatch_events SET options=?,merge=? WHERE id=? AND options=? AND merge IS ?',
+            moved.options, moved.merge, row.id, row.options, row.merge),
+        };
+      } },
     ];
   }
   /**
@@ -409,7 +428,7 @@ export const migratedPhases: [phase: string, table: string][] = [['task_runs', '
   ['service_role_operations', 'service_role_operations'], ['model_requests', 'model_requests'], ['task_logs', 'task_logs'], ['tasks', 'tasks'],
   ['development_candidates', 'development_candidates'], ['task_history', 'task_history'], ['task_history_candidates', 'task_history'],
   ['task_history_copies', 'task_history'], ['task_records_bodies', 'task_records'], ['task_history_candidate_bodies', 'task_history'],
-  ['tasks_input_values', 'tasks']];
+  ['tasks_input_values', 'tasks'], ['dispatch_event_payloads', 'dispatch_events']];
 
 /**
  * Progress per table (cursor, counts, bytes, last error, finished time), the rate, and the rows not examined yet per

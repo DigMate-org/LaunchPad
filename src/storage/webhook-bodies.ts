@@ -37,7 +37,7 @@ export function transientBodyError(error: unknown): boolean {
 
 /** Columns of a body kept outside the row; adding a column does not read the table's rows. */
 export function webhookBodyStorage(store: Store): void {
-  addColumns(store.db, 'deliveries', { payload_sha256: 'TEXT', payload_bytes: 'INTEGER', payload_removed_at: 'TEXT', payload_ref: 'TEXT', payload_summary: 'TEXT' });
+  addColumns(store.db, 'deliveries', { payload_sha256: 'TEXT', payload_bytes: 'INTEGER', payload_removed_at: 'TEXT', payload_ref: 'TEXT', payload_summary: 'TEXT', dispatch_payload_sha256: 'TEXT' });
 }
 
 export interface StoredBody { ref: string; sha256: string; bytes: number }

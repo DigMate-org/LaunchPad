@@ -1,6 +1,7 @@
 import type { Store, Row } from '../storage/database.js';
 import type { ReadStore } from '../storage/sql-telemetry.js';
 import { storedInput, taskInput } from '../storage/payloads.js';
+import { dispatchPayloads, dispatchUpdateRef, storeDispatchPayloads } from '../storage/dispatch-payloads.js';
 import { randomId, HttpError, type Json } from '../core/security.js';
 import { TaskError } from '../agent/common.js';
 import { captureTaskConfiguration, taskPermissions } from '../tasks/configuration.js';
@@ -340,6 +341,7 @@ export interface DispatchContext {
   facts: Json;
   options: CreateOption[];
   unavailable: UnavailableWork[];
+  defaultReviewOffered: boolean;
   continuations: ContinueOption[];
   related: Json[];
   subscriptions?: ReturnType<typeof activeRepositorySubscriptions>;
@@ -407,7 +409,7 @@ function optionOffered(store: Store, repositoryId: string, work: string, eventTy
  * Writes an event once. Returns the number of tasks created when tests decide immediately, otherwise 1 for a new event
  * and 0 for one already written.
  */
-export function recordEvent(store: Store, input: EventInput): number {
+export function recordEvent(store: Store, input: EventInput, archivedBody?: Json): number {
   const options = input.options;
   const offered = options.filter(option => optionOffered(store, input.repositoryId, option.work, input.type));
   if (!offered.length) {
@@ -439,13 +441,17 @@ export function recordEvent(store: Store, input: EventInput): number {
     facts: input.facts,
     id,
   });
-  const inserted = store.run(
-    `INSERT OR IGNORE INTO dispatch_events(id,repository_id,event_key,type,source,object_type,object_number,delivery_id,summary,facts,options,merge,thread_key,created_at)
-     VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-    id, input.repositoryId, input.key, input.type, input.source, input.object?.type ?? null, input.object?.number ?? null, input.delivery ?? null,
-    input.summary.slice(0, 300), JSON.stringify(input.facts), JSON.stringify(options), input.merge ? JSON.stringify(input.merge) : null, computedThreadKey, now,
-  );
-  if (!inserted.changes) return 0;
+  const inserted = store.transaction(() => {
+    if (store.get('SELECT 1 FROM dispatch_events WHERE event_key=?', input.key)) return false;
+    const stored = storeDispatchPayloads(store, input.repositoryId, input.delivery ?? null, options, input.merge ?? null, archivedBody);
+    return store.run(
+      `INSERT OR IGNORE INTO dispatch_events(id,repository_id,event_key,type,source,object_type,object_number,delivery_id,summary,facts,options,merge,thread_key,created_at)
+       VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+      id, input.repositoryId, input.key, input.type, input.source, input.object?.type ?? null, input.object?.number ?? null, input.delivery ?? null,
+      input.summary.slice(0, 300), JSON.stringify(input.facts), stored.options, stored.merge, computedThreadKey, now,
+    ).changes > 0;
+  });
+  if (!inserted) return 0;
   if (immediate) {
     const event = store.get('SELECT * FROM dispatch_events WHERE id=?', id)!;
     return applyDecision(store, event, immediate(dispatchContext(store, event)), null).created.length;
@@ -583,7 +589,7 @@ export function continuations(store: Store, event: Record<string, any>): Continu
         ...activeStates,
       )
     : [];
-  const merge = event.merge ? JSON.parse(String(event.merge)) : null;
+  const merge = dispatchPayloads(store, event).merge(true);
   const objectNumber = event.object_number ? Number(event.object_number) : 0;
   const objectType = event.object_type ? String(event.object_type) : (String(merge?.kinds?.[0] || '').endsWith('.pr') ? 'pr' : 'issue');
   const openBotPr = objectType === 'pr' && objectNumber > 0 && isBotPrOpen(store, repo, objectNumber);
@@ -700,9 +706,10 @@ export function continuations(store: Store, event: Record<string, any>): Continu
   return options;
 }
 
-export function dispatchContext(store: Store, event: Row): DispatchContext {
+export function dispatchContext(store: Store, event: Row, payloads = dispatchPayloads(store, event)): DispatchContext {
   const joinable = continuations(store, event), hasObjectContinuations = joinable.some(isObjectContinuation), options: CreateOption[] = [], unavailable: UnavailableWork[] = [];
-  for (const saved of JSON.parse(event.options) as CreateOption[]) {
+  const savedOptions = payloads.options();
+  for (const saved of savedOptions) {
     // Pending events from earlier versions keep their selection id and use the new task path.
     const option = event.type === 'actions.run_failed' && saved.work === 'actions.failures'
       ? { ...saved, work: 'task.request', spec: { type: 'generic' as const } }
@@ -752,6 +759,7 @@ export function dispatchContext(store: Store, event: Row): DispatchContext {
     facts,
     options,
     unavailable,
+    defaultReviewOffered: savedOptions.some(option => option.default && option.work.startsWith('review.') && !unavailable.some(work => work.id === option.id)),
     continuations: joinable,
     related,
     ...(subscriptions.length ? { subscriptions } : {}),
@@ -1163,7 +1171,7 @@ const log = (store: Store, taskId: string, value: Json) =>
   store.run('INSERT INTO task_logs(id,task_id,content,created_at) VALUES(?,?,?,?)', randomId(), taskId, JSON.stringify(value), new Date().toISOString());
 
 /** Creates a generic `task.request` task from a Manager event decision. */
-function createGenericDispatchedTask(store: Store, event: Row, checked: Decision, executor: string | null): string | null {
+function createGenericDispatchedTask(store: Store, event: Row, checked: Decision, executor: string | null, rawOptions: CreateOption[]): string | null {
   const repo = String(event.repository_id);
   const target = checked.target ?? undefined;
   const writes = checked.writes ?? [];
@@ -1179,7 +1187,6 @@ function createGenericDispatchedTask(store: Store, event: Row, checked: Decision
   const isReview = writes.includes('review') && !writes.includes('pull_request');
   const isPrDev = writes.includes('pull_request');
   const facts = (() => { try { return JSON.parse(String(event.facts || '{}')); } catch { return {}; } })();
-  const rawOptions = (() => { try { return JSON.parse(String(event.options || '[]')) as CreateOption[]; } catch { return []; } })();
   const hasPayload = (o: CreateOption) => o.spec && typeof o.spec === 'object' && 'input' in o.spec && typeof (o.spec as any).input === 'object' && !!(o.spec as any).input;
   const objectOption = rawOptions.find(o => hasPayload(o) && (checked.option_ids.includes(o.id) || checked.option_ids.includes(o.work)))
     ?? rawOptions.find(o => hasPayload(o) && (isReview ? o.id === 'review' || o.work.startsWith('review.') : isPrDev ? o.id === 'development' || o.work.startsWith('development.') : true))
@@ -1315,9 +1322,10 @@ function createOptionTask(store: Store, event: Row, option: CreateOption, decisi
   return id;
 }
 
-function join(store: Store, event: Row, taskId: string, decision: Decision, target?: ContinueOption) {
-  const merge = event.merge ? JSON.parse(event.merge) : null, task = store.get('SELECT * FROM tasks WHERE id=?', taskId)!;
+function join(store: Store, event: Row, taskId: string, decision: Decision, payloads: ReturnType<typeof dispatchPayloads>, target?: ContinueOption) {
+  const task = store.get('SELECT * FROM tasks WHERE id=?', taskId)!;
   const isSubscriptionContinuation = target?.match === 'subscription';
+  const merge = isSubscriptionContinuation ? null : payloads.merge();
   const isDormantDev = !isSubscriptionContinuation
     && task.kind === 'task.request'
     && ['pr_opened', 'completed'].includes(String(task.status))
@@ -1325,8 +1333,10 @@ function join(store: Store, event: Row, taskId: string, decision: Decision, targ
   let recordedRequests: any[] = [];
   // Cross-object subscription wakeups only resolve event_subscriptions + log the wakeup; never overwrite the subscribed
   // task's own PR/Issue merge state, head SHA target, revision requests, or bot_pr_requests with another object's event (#1409).
-  if (merge && !isSubscriptionContinuation) {
-    const inserted = store.run('INSERT OR IGNORE INTO review_updates(task_id,event_key,data) VALUES(?,?,?)', taskId, merge.key, JSON.stringify({ ...merge.data, at: event.created_at ?? new Date().toISOString() }));
+  if (merge) {
+    const wake = dispatchUpdateRef(store, String(event.id));
+    const update = { ...wake, at: event.created_at ?? new Date().toISOString() };
+    const inserted = store.run('INSERT OR IGNORE INTO review_updates(task_id,event_key,data) VALUES(?,?,?)', taskId, merge.key, JSON.stringify(update));
     if (inserted.changes) {
       const input = taskInput(store, task.input);
       const isDevWithPr = task.kind === 'development.pr' || task.kind === 'development.issue' || (task.kind === 'task.request' && (input.target?.type === 'pr' || input.target?.type === 'issue' || Boolean(input.bot_pr) || Boolean(input.pr_number)) && taskPermissions(store, task).writes.includes('pull_request'));
@@ -1353,7 +1363,7 @@ function join(store: Store, event: Row, taskId: string, decision: Decision, targ
           ? { conflict_base_sha: merge.data.base_sha, ...(typeof merge.data.base_ref === 'string' ? { conflict_base_ref: merge.data.base_ref } : {}) }
           : {};
         const wakeEvents = merge.data?.wake_type
-          ? { wake_events: [...(Array.isArray(input.wake_events) ? input.wake_events : []).slice(-19), merge.data] }
+          ? { wake_events: [...(Array.isArray(input.wake_events) ? input.wake_events : []).slice(-19), wake] }
           : {};
         store.run('UPDATE tasks SET input=? WHERE id=?', storedInput(store, { ...input, ...revision, ...headMove, ...conflictBase, ...wakeEvents, merged_updates: [...(input.merged_updates || []), merge.trigger] }, String(task.repository_id)), taskId);
       }
@@ -1406,11 +1416,12 @@ export function applyDecision(store: Store, event: Row, decision: Decision, leas
       if (!current || (lease ? current.state !== 'dispatching' || current.lease !== lease : current.state !== 'pending')) {
         throw new InvalidDecision('dispatch_lease_lost', 'The event was decided or claimed elsewhere.');
       }
-      const context = dispatchContext(store, current), checked = checkDecision(store, context, decision);
+      const payloads = dispatchPayloads(store, current);
+      const context = dispatchContext(store, current, payloads), checked = checkDecision(store, context, decision);
       if (decision.seen && context.continuations.some(option => !decision.seen!.includes(option.id))) {
         throw new InvalidDecision('dispatch_context_changed', 'A task the event could join appeared after the decision.');
       }
-      const options = JSON.parse(current.options) as CreateOption[];
+      const options = payloads.options();
       const created: string[] = [], continued: string[] = [], declined: string[] = [], now = new Date().toISOString();
       const caller = checked.decision === 'ignore' ? null : eventTaskCaller(store, String(current.repository_id), String(current.id));
       let continuedTarget: ContinueOption | null = null;
@@ -1446,7 +1457,7 @@ export function applyDecision(store: Store, event: Row, decision: Decision, leas
               declined.push('pull_request');
             } else {
               const task = createManagedTask(store, caller!, checked.role ?? null, executor =>
-                createGenericDispatchedTask(store, current, checked, executor)
+                createGenericDispatchedTask(store, current, checked, executor, options)
               );
               if (task) {
                 if (basis) recordBasis(store, task, basis);
@@ -1465,7 +1476,7 @@ export function applyDecision(store: Store, event: Row, decision: Decision, leas
         const target = context.continuations.find(option => option.id === checked.option_ids[0])!;
         continuedTarget = target;
         assertManagedTask(store, caller!, target.task_id, true);
-        join(store, current, target.task_id, checked, target);
+        join(store, current, target.task_id, checked, payloads, target);
         continued.push(target.task_id);
         store.run('INSERT OR IGNORE INTO task_events VALUES(?,?,?,?)', target.task_id, current.id, 'continued', now);
       }

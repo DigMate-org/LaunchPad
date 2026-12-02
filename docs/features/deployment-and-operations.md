@@ -244,6 +244,7 @@ node scripts/install-acp-product.mjs select --product workswarm --version 0.2.9
   - 任务候选里超过 2 KiB 的值（代码/文件产物的文件清单、报告文本、证据结果、`claims`）和任务输入里超过 2 KiB 的值（`context_files`、需求原文、Webhook 正文里的 Issue/PR/评论副本、上一轮结果等）存为共享 `blobs/` 下的内容寻址文件，数据库只留引用和查询要读的小字段；升级后后台迁移的 `task_records_files`、`tasks_context_files`、`task_history_candidates`、`task_records_bodies`、`task_history_candidate_bodies`、`tasks_input_values` 阶段分批搬出存量；
   - 任务时间线里每次工具调用状态变化的 `operation` 记录只保存调用 id、当时的状态和是否已有结果，请求与结果从 `task_tools` 读取，不再在 `task_history` 里再存一份；#1266 之前复制进 `task_history` 的日志副本（`runtime_log` 行）在 `task_logs` 原日志行还在时删除，按日志 id 查看照常。升级后后台迁移的 `task_history_copies` 阶段分批瘦身存量，读到的内容与迁移前相同；
   - 被接受的 Webhook 正文超过 2 KiB 时每条存为 `bot-data` 下 `webhook-bodies/<项目>/` 中的一个文件，数据库只留哈希、大小、文件位置和事件列表要显示的几个字段；控制台事件详情、外部执行端拉取与转发读到的仍是收到的原文。存量旧行由后台迁移的 `deliveries` 阶段搬出；Webhook 正文保留天数到期时删除对应文件，删除项目时一并删除该项目的正文目录；
+  - 分派选项和续接记录通过投递 id 或内容哈希取回载荷。升级后可在「历史数据迁移」查看 `dispatch_event_payloads` 阶段的进度。Webhook 正文按已配置的天数从投递归档到期，分派仍使用的字段由内容寻址存储保留，供在途任务及历史记录读取。
   - 验收预检自动按真实字节数跳过 >256 KiB 文件与二进制文件，`workspace_read` 对 >1 MiB 文件返回首尾预览与容器内可读路径（同时保留 manager 对 Docker API 的默认 4 MiB 响应上限保护）。
 - **孤儿笔记卷与 `/readyz` 自愈**：删除仓库后若遗留仍挂载 `-notes` 卷的本部署已停止孤儿容器，manager 会在 `reclaimNotes`、`reclaimStaleNotes`（重连/读笔记/重启前）及项目删除流程中按容器实际挂载自动清理这些已停止容器与对应代次网络/资源后再删除笔记卷，使 `/readyz` 自动恢复 200；若仍有运行中容器挂载该卷，会拒绝误删并返回 `409 notes_volume_in_use`（`/readyz` 保持告警直到人为处理或容器停止）。
 - **服务日志与健康检查**：

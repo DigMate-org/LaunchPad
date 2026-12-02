@@ -1,5 +1,6 @@
 import { type Store, type Row } from '../storage/database.js';
 import { taskInput } from '../storage/payloads.js';
+import { dispatchUpdateData } from '../storage/dispatch-payloads.js';
 
 /** Whether a reviewed Issue or pull request is closed, and since when; workspace cleanup reads it (src/projects/workspace-cleanup.ts). */
 export function reviewObjectState(store: Store, repository: string, kind: string, number: number, closed: boolean, now = Date.now()) {
@@ -44,7 +45,7 @@ export function resultCoverage(task: Row, result: any): number {
 
 /** The task's updates after `through`, oldest first. */
 const updatesAfter = (store: Store, taskId: string, through: number) =>
-  store.all('SELECT id,data FROM review_updates WHERE task_id=? AND id>? ORDER BY id', taskId, through).map(row => ({ id: Number(row.id), data: JSON.parse(row.data) }));
+  store.all('SELECT id,data FROM review_updates WHERE task_id=? AND id>? ORDER BY id', taskId, through).map(row => ({ id: Number(row.id), data: dispatchUpdateData(store, row.data) }));
 
 /**
  * The updates after `through` that a next round answers: all of them except a push to a head the review already read

@@ -5,6 +5,7 @@ import { acceptanceFixture } from '../../../fixtures/acceptance-fixture.mjs';
 import { emptyRepositoryFixture } from '../../../fixtures/empty-repository-helpers.mjs';
 import { TaskError } from '../../../../dist/agent/common.js';
 import { queueWebhook } from '../../../../dist/review/queue.js';
+import { dispatchUpdateData } from '../../../../dist/storage/dispatch-payloads.js';
 import { roleApi } from '../../../../dist/roles/api.js';
 import { harnesses } from '../../../../dist/roles/harness.js';
 import { captureTaskConfiguration } from '../../../../dist/tasks/configuration.js';
@@ -21,7 +22,10 @@ const hex = n => String(n).repeat(48);
 function comment(h, id, body) {
   assert.equal(queueWebhook(h.store, '101', 'issue_comment', { action: 'created', issue, sender: { login: 'maintainer', id: 7, type: 'User' },
     comment: { id, body, author_association: 'MEMBER', html_url: `https://github.invalid/issues/1#issuecomment-${id}`, user: { login: 'maintainer' } } }, 'comment-' + id), 0);
-  return Number(h.store.get("SELECT id FROM review_updates WHERE task_id=? AND json_extract(data,'$.source.id')=?", h.taskId, id).id);
+  const update = h.store.all('SELECT id,data FROM review_updates WHERE task_id=? ORDER BY id DESC', h.taskId)
+    .find(row => dispatchUpdateData(h.store, row.data).source?.id === id);
+  assert.ok(update, `comment ${id} joined the review`);
+  return Number(update.id);
 }
 const logs = (h, type) => h.store.all('SELECT content FROM task_logs WHERE task_id=? ORDER BY rowid', h.taskId).map(row => JSON.parse(row.content)).filter(value => value.type === type);
 const task = h => h.store.get('SELECT * FROM tasks WHERE id=?', h.taskId);

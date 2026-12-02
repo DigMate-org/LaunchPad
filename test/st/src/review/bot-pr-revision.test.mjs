@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { emptyRepositoryFixture } from '../../../fixtures/empty-repository-helpers.mjs';
 import { setGrant } from '../../../../dist/tasks/grants.js';
+import { dispatchPayloads } from '../../../../dist/storage/dispatch-payloads.js';
 
 // A revision of the bot's own pull request that people asked for (#1104), through the real engine: it carries their comments
 // instead of review findings, and answers them on the pull request even when it changes nothing.
@@ -92,6 +93,6 @@ test('a comment continued into a revision after it prepared goes back to the Man
   assert.ok(event, JSON.stringify(h.store.all('SELECT type,state FROM dispatch_events')));
   assert.equal(JSON.parse(event.facts).carried_from, h.taskId);
   assert.deepEqual(JSON.parse(event.facts).revisions, { for_requests: 0, for_this_author: 0 });
-  const [option] = JSON.parse(event.options);
+  const [option] = dispatchPayloads(h.store, event).options();
   assert.deepEqual([option.work, option.spec.head, option.spec.input.revision.requests.map(r => r.id)], ['development.pr', commit, ['302']]);
 });

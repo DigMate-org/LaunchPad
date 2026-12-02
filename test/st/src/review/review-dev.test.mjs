@@ -9,6 +9,7 @@ import { developmentReady, enqueue, queueWebhook } from '../../../../dist/review
 import { emptyRepositoryFixture } from '../../../fixtures/empty-repository-helpers.mjs';
 import { classificationLabels, repositoryLabels } from '../../../../dist/review/labels.js';
 import { TaskRecords } from '../../../../dist/tasks/service.js';
+import { dispatchUpdateData } from '../../../../dist/storage/dispatch-payloads.js';
 import { setGrant } from '../../../../dist/tasks/grants.js';
 import { ReadTokens } from '../../../../dist/agent/read-token.js';
 import { GitHub } from '../../../../dist/github/client.js';
@@ -36,7 +37,10 @@ test('Issue comment mentions join pending reviews, continue it after success and
   const send=(delivery,value=payload,event='issue_comment')=>h.hook(a.path,a.secret,delivery,value,{'X-GitHub-Event':event});
   assert.equal((await send('comment')).value.tasks_created,0);
   const task=h.store.get("SELECT * FROM tasks WHERE kind='task.request' AND object_number=1");
-  assert.equal(task.kind,'task.request');assert.equal(task.head_sha,null);assert.deepEqual(JSON.parse(h.store.get('SELECT data FROM review_updates WHERE task_id=?',task.id).data).comment,comment);
+  const update=h.store.get('SELECT data FROM review_updates WHERE task_id=?',task.id).data;
+  assert.equal(task.kind,'task.request');assert.equal(task.head_sha,null);
+  assert.equal(typeof JSON.parse(update).$dispatchMerge,'string');assert.equal(JSON.parse(update).comment,undefined);
+  assert.deepEqual(dispatchUpdateData(h.store,update).comment,comment);
   const replay=(await send('comment')).value;assert.equal(replay.duplicate,true);assert.equal(replay.tasks_created,0);
   assert.equal((await send('same-comment-new-delivery')).value.tasks_created,0);
   assert.equal(h.store.get('SELECT count(*) n FROM review_updates').n,1);
@@ -105,7 +109,7 @@ test('PR conversation mentions read the current head with read-only permissions,
   assert.equal(task.status,'queued');assert.equal(JSON.parse(task.input).round,2);assert.deepEqual(JSON.parse(task.input).comment,payload.comment);
   const count=requests.length;assert.equal((await send('pr-comment')).value.tasks_created,0);assert.equal(requests.length,count);
   assert.equal((await send('another-pr-comment',{...payload,comment:{...payload.comment,id:'401'}})).value.tasks_created,0);
-  assert.equal(JSON.parse(h.store.get('SELECT data FROM review_updates WHERE task_id=? ORDER BY id DESC',task.id).data).comment.id,'401');
+  assert.equal(dispatchUpdateData(h.store,h.store.get('SELECT data FROM review_updates WHERE task_id=? ORDER BY id DESC',task.id).data).comment.id,'401');
   for(const [id,change] of [[402,{draft:true}],[403,{state:'closed'}],[404,{head:{sha:'bad'}}]]){
     const previous=pull;pull={...pull,...change};assert.equal((await send('skip-'+id,{...payload,comment:{...payload.comment,id}})).value.tasks_created,0);pull=previous;
   }

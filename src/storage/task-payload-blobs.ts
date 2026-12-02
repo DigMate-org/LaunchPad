@@ -1,4 +1,5 @@
 import type { Store } from './database.js';
+import { resolvedDispatchUpdate, storedDispatchUpdate } from './dispatch-payloads.js';
 
 /** Task input keys whose large values (a pull request's changed files, the repository's file list) are stored as blobs. */
 export const inputBlobKeys = ['files', 'snapshot_files', 'skipped_files'] as const;
@@ -66,7 +67,10 @@ function inputSummary(key: string, value: unknown): Record<string, unknown> {
  */
 export function storedInput(store: Store, input: Record<string, any>, repositoryId: string): string {
   let stored: Record<string, any> | null = null;
-  for (const [key, value] of Object.entries(input ?? {})) {
+  for (const [key, original] of Object.entries(input ?? {})) {
+    const value = key === 'wake_events' && Array.isArray(original) ? original.map(storedDispatchUpdate)
+      : key === 'wake_event' ? storedDispatchUpdate(original) : original;
+    if (value !== original) (stored ??= { ...input })[key] = value;
     if (value === undefined || inputRef(value) || JSON.stringify(value).length <= inputBlobBytes) continue;
     (stored ??= { ...input })[key] = { ...store.trajectories.putBlob(value, repositoryId), ...inputSummary(key, value) };
   }
@@ -82,6 +86,10 @@ export function taskInput(store: Store, text: unknown): Record<string, any> {
   if (!input || typeof input !== 'object' || Array.isArray(input)) return input;
   let out: Record<string, any> | null = null;
   for (const [key, value] of Object.entries(input)) if (inputRef(value) && !lazyInputKeys.includes(key)) (out ??= { ...input })[key] = slotValue(store, value);
+  const wakeEvents = (out ?? input).wake_events, wakeEvent = (out ?? input).wake_event;
+  if (Array.isArray(wakeEvents)) (out ??= { ...input }).wake_events = wakeEvents.map(value => resolvedDispatchUpdate(store, value));
+  const resolved = resolvedDispatchUpdate(store, wakeEvent);
+  if (resolved !== wakeEvent) (out ??= { ...input }).wake_event = resolved;
   return out ?? input;
 }
 

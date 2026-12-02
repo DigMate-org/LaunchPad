@@ -504,7 +504,7 @@ export function queueWebhook(
   payload: Json,
   delivery: string,
   currentPullRequest?: Json,
-  botWakePreflight?: BotWakePreflight,
+  processing?: { botWakePreflight?: BotWakePreflight; archived: boolean },
 ): number {
   const policy = store.get('SELECT * FROM policies WHERE repository_id=?', repositoryId);
   const object = (event === 'issues' ? payload.issue : payload.pull_request) as Json | undefined;
@@ -532,9 +532,12 @@ export function queueWebhook(
   if (!policy?.enabled) return filtered('project_disabled', '项目已停用，事件不交给 Manager。');
   if (event === 'issues' && !policy.actions_failures_enabled && store.get('SELECT 1 FROM actions_failure_issues WHERE repository_id=? AND number=?', repositoryId, number))
     return filtered('actions_failures_disabled', '这是 Actions 失败提报的 Issue，项目关闭了 Actions 失败处理。');
-  const wakeInputs = botPrWakeEvents(store, repositoryId, event, payload, delivery, botWakePreflight);
+  // The inbox processor has already verified and decoded this delivery's archive.
+  const record = (input: EventInput) =>
+    recordEvent(store, input, processing?.archived && input.delivery === delivery && input.repositoryId === repositoryId ? payload : undefined);
+  const wakeInputs = botPrWakeEvents(store, repositoryId, event, payload, delivery, processing?.botWakePreflight);
   let wakeCreated = 0;
-  for (const w of wakeInputs) wakeCreated += recordEvent(store, w);
+  for (const w of wakeInputs) wakeCreated += record(w);
   const linkedInputs = linkedIssuePullRequestEvents(
     store,
     repositoryId,
@@ -544,13 +547,13 @@ export function queueWebhook(
     pr => Boolean(botPullRequest(store, repositoryId, pr, ['opened', 'ready_for_review'].includes(String(action))) || rolePublicationEcho(store, repositoryId, pr?.body)),
   );
   let linkedCreated = 0;
-  for (const l of linkedInputs) linkedCreated += recordEvent(store, l);
+  for (const l of linkedInputs) linkedCreated += record(l);
   const input = webhookEvent(store, repositoryId, event, payload, delivery, currentPullRequest, eventFilters(store, repositoryId, policy));
   if (isStopped(input)) {
     if (!wakeCreated && !linkedCreated) filtered(input.stopped.code, input.stopped.reason);
     return wakeCreated + linkedCreated;
   }
-  return wakeCreated + linkedCreated + (input ? recordEvent(store, input) : 0);
+  return wakeCreated + linkedCreated + (input ? record(input) : 0);
 }
 
 /** The record of a filtered event: only what a person did on an Issue or pull request (#815). */

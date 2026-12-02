@@ -2,6 +2,7 @@ import { RUNNER_TRANSFER_CHUNK_BYTES, commandTool, resolveCommandTimeout, runCom
 import { versionTools, versionTool } from './versions.js';
 import { applyIntegration, integratedPublication } from './integration.js';
 import { blobValue, loadDevelopmentCandidateMeta, resolvedTaskCandidate, saveDevelopmentCandidate, storedInput, taskInput } from '../storage/payloads.js';
+import { dispatchUpdateData } from '../storage/dispatch-payloads.js';
 import { sourceRef } from '../roles/role-run.js';
 import { assessRetryReport } from '../roles/retries.js';
 import { taskTraceAccess } from '../memory/access.js';
@@ -563,7 +564,7 @@ export async function runRequest(
       const previous = input.object ?? {};
       const changed = ['title', 'body'].filter(key => String(current[key] ?? '') !== String(previous[key] ?? ''));
       const known = store.all('SELECT data FROM review_updates WHERE task_id=?', task.id).some(row => {
-        const object = JSON.parse(row.data).object;
+        const object = dispatchUpdateData(store, row.data).object;
         return object && sha(JSON.stringify([object.title, object.body])) === hash;
       });
       if (!known) {
@@ -734,6 +735,7 @@ export async function runRequest(
           const object = await github.object(isPr ? 'review.pr' : 'review.issue', targetSpec.number!);
           await validateTarget(object, true);
           const updates = pendingReviewUpdates(store, task);
+          const updateData = updates.map(row => dispatchUpdateData(store, row.data));
           const comments = await github.pages(github.path(`/issues/${targetSpec.number}/comments`));
           const reviews = isPr ? await github.pages(github.path(`/pulls/${targetSpec.number}/reviews`)) : [];
           const reviewComments = isPr ? await github.pages(github.path(`/pulls/${targetSpec.number}/comments`)) : [];
@@ -749,9 +751,9 @@ export async function runRequest(
             store.run('UPDATE tasks SET review_update_cursor=? WHERE id=?', updates.at(-1)!.id, task.id);
             task.review_update_cursor = Math.max(Number(task.review_update_cursor || 0), Number(updates.at(-1)!.id));
           }
-          for (const row of updates) log(reviewUpdateLog(JSON.parse(row.data)));
+          for (const data of updateData) log(reviewUpdateLog(data));
           if (stage === 'start') return {};
-          return { messages: updateMessages(updates.map(u => JSON.parse(u.data)), object, String(task.head_sha || '')) };
+          return { messages: updateMessages(updateData, object, String(task.head_sha || '')) };
         },
       };
     }
@@ -1691,10 +1693,11 @@ export async function runRequest(
               syncConcurrentInput();
               const updates = pendingReviewUpdates(store, task);
               if (!updates.length) return {};
+              const pendingUpdates = updates.map(row => dispatchUpdateData(store, row.data));
               const maxId = Number(updates.at(-1)!.id);
               store.run('UPDATE tasks SET review_update_cursor=max(review_update_cursor,?) WHERE id=?', maxId, task.id);
               task.review_update_cursor = Math.max(Number(task.review_update_cursor || 0), maxId);
-              return { pending_updates: updates.map(u => JSON.parse(u.data)) };
+              return { pending_updates: pendingUpdates };
             })(),
             ...(input.revision_requests || input.revision?.requests?.length ? { revision_requests: input.revision_requests ?? input.revision?.requests } : {}),
             ...(() => {

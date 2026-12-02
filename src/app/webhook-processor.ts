@@ -374,7 +374,8 @@ export async function processWebhookDelivery(
           tasks_woken: subscriptionMatch.tasksWoken.length,
         });
       }
-      response.tasks_created = queueWebhook(store, ownerId, item.event, payload, item.delivery_record_id, currentPullRequest, botWakePreflight);
+      response.tasks_created = queueWebhook(store, ownerId, item.event, payload, item.delivery_record_id, currentPullRequest,
+        { botWakePreflight, archived: delivery.status === 'accepted' && delivery.repository_id === ownerId });
       if (
         policy?.enabled
         && !subscriptionMatch.matched.length

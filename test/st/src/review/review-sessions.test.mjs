@@ -1,5 +1,6 @@
 import test from 'node:test';
 import { taskInput } from '../../../../dist/storage/payloads.js';
+import { dispatchUpdateData } from '../../../../dist/storage/dispatch-payloads.js';
 import assert from 'node:assert/strict';
 import {harness,setup,account,repository} from '../../../fixtures/helpers.mjs';
 import {queueWebhook} from '../../../../dist/review/queue.js';
@@ -31,8 +32,9 @@ for(const status of ['queued','retry_wait','waiting_configuration','waiting_envi
   for(let n=0;n<26;n++)assert.equal(queueWebhook(h.store,'101','issue_comment',{action:'created',issue,sender:user,comment:{id:n+1,body:n%2?'plain '+n:'@bot update '+n}},'update-'+n),0);
   const task=h.store.get('SELECT * FROM tasks WHERE id=?',id);
   assert.equal(task.status,status);assert.equal(taskInput(h.store,task.input).merged_updates.length,26);
-  assert.equal(pendingReviewUpdates(h.store,task).length,26);
-  assert.match(JSON.parse(pendingReviewUpdates(h.store,task).at(-1).data).comment.body,/25/);
+  const updates=pendingReviewUpdates(h.store,task);
+  assert.equal(updates.length,26);
+  assert.match(dispatchUpdateData(h.store,updates.at(-1).data).comment.body,/25/);
   assert.equal(h.store.all("SELECT * FROM tasks WHERE kind='task.request'").length,1);
   const count=h.store.get('SELECT count(*) n FROM review_updates').n;
   queueWebhook(h.store,'101','issue_comment',{action:'created',issue,sender:user,comment:{id:27,body:'@bot done <!-- dept-bot:marker -->'}},'own-comment');
@@ -126,13 +128,13 @@ test('a new PR head joins the running review as an update, like discussion of an
   assert.equal(queueWebhook(h.store,'101','pull_request',{action:'synchronize',before:oldHead,pull_request:pr,sender:user},'push'),0);
   assert.equal(queueWebhook(h.store,'101','pull_request_review',{action:'submitted',pull_request:pr,sender:user,review:{body:'New head discussion',author_association:'MEMBER'}},'discussion'),0);
   assert.equal(h.store.get('SELECT count(*) n FROM tasks').n,1);
-  assert.deepEqual(pendingReviewUpdates(h.store,{id:old}).map(row=>JSON.parse(row.data)).map(({reason,before,after})=>({reason,before,after})),
+  assert.deepEqual(pendingReviewUpdates(h.store,{id:old}).map(row=>dispatchUpdateData(h.store,row.data)).map(({reason,before,after})=>({reason,before,after})),
     [{reason:'pushed',before:oldHead,after:head},{reason:'review_submitted',before:undefined,after:undefined}]);
   assert.deepEqual(JSON.parse(h.store.get('SELECT input FROM tasks WHERE id=?',old).input).merged_updates.map(update=>update.reason),['pushed','review_submitted']);
   // A review that has started publishing finishes on the head it reviewed; a push meanwhile still joins it, for its next round.
   h.store.run('UPDATE tasks SET publication_started=1 WHERE id=?',old);
   assert.equal(queueWebhook(h.store,'101','pull_request',{action:'synchronize',pull_request:{...pr,head:{sha:'c'.repeat(40)}},sender:user},'push-2'),0);
-  assert.equal(JSON.parse(pendingReviewUpdates(h.store,{id:old}).at(-1).data).after,'c'.repeat(40));
+  assert.equal(dispatchUpdateData(h.store,pendingReviewUpdates(h.store,{id:old}).at(-1).data).after,'c'.repeat(40));
   queueWebhook(h.store,'101','pull_request',{action:'converted_to_draft',pull_request:{...pr,draft:true},sender:user},'draft');
   assert.deepEqual(h.store.all('SELECT status,error_code FROM tasks').map(t=>[t.status,t.error_code]),[['cancelled','object_closed_or_draft']]);
   const dev=enqueueUnified(h.store,'101','development.issue',1,null,{});queueWebhook(h.store,'101','issues',{action:'closed',issue:{...issue,state:'closed'},sender:user},'close');

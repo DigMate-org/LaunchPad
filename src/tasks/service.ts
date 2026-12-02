@@ -1,5 +1,6 @@
 import {traceClean} from './trace.js';
 import { candidateWithBodies, historyData, resolvedTaskCandidate, storedInput, storedTaskCandidate, taskInput, unreadable } from '../storage/payloads.js';
+import { dispatchUpdateData } from '../storage/dispatch-payloads.js';
 import {childTaskContext} from './children.js';
 import {captureTaskConfiguration} from './configuration.js';
 import {followupDecision,followupTarget,followupRefusal,recordFollowupRelation,completedFollowupTarget} from './followups.js';
@@ -115,7 +116,7 @@ export class TaskRecords {
       // What a development took on while it ran (#815, #1167): edits of its Issue and the events (comments, check failures, conflicts)
       // the Manager continued it with.
       ...((String(task.kind).startsWith('development.')||String(task.kind)==='task.request')?{updates:this.store.all('SELECT id,data FROM review_updates WHERE task_id=? ORDER BY id DESC LIMIT 10',id).reverse().map(row=>{
-        const d=JSON.parse(row.data),clip=(value:unknown,limit:number)=>value==null?null:String(value).slice(0,limit);
+        const d=dispatchUpdateData(this.store,row.data),clip=(value:unknown,limit:number)=>value==null?null:String(value).slice(0,limit);
         return {reason:d.reason??null,actor:d.actor??null,changed:d.changed??null,url:d.url??null,title:clip(d.object?.title,300),
           ...(d.reason==='issue_edited'?{body_excerpt:clip(d.object?.body,1500)}:{}),...(d.comment?.body?{comment:clip(d.comment.body,1500)}:{}),
           ...(d.check?{check:{name:d.check.name??null,run_or_suite_id:d.check.run_or_suite_id??null,attempt:d.check.attempt??null,conclusion:d.check.conclusion??null,summary:clip(d.check.summary,600)}}:{}),

@@ -8,6 +8,7 @@ import { fail, fields, HttpError, text, type Json } from '../core/security.js';
 import { TaskError } from '../agent/common.js';
 import { readToolResult } from '../agent/tool-results.js';
 import { loadDevelopmentCandidateMeta, logContent, taskInput } from '../storage/payloads.js';
+import { resolvedDispatchUpdate } from '../storage/dispatch-payloads.js';
 import { traceClean, traceSource } from '../tasks/trace.js';
 import { readDispatchThread } from '../dispatch/store.js';
 import {
@@ -445,7 +446,7 @@ function readOneTask(
 
   const updates = store.hasTable('review_updates')
     ? store.all('SELECT id,event_key,data FROM review_updates WHERE task_id=? ORDER BY id ASC LIMIT 30', taskId)
-        .map(u => ({ id: u.id, event_key: u.event_key, data: parseJsonSafe(u.data, u.data) }))
+        .map(u => ({ id: u.id, event_key: u.event_key, data: resolvedDispatchUpdate(store, parseJsonSafe(u.data, u.data)) }))
     : [];
   const runsCount = Number(store.get('SELECT count(*) AS n FROM task_runs WHERE task_id=?', taskId)?.n ?? 0);
   const historyCount = Number(store.get('SELECT count(*) AS n FROM task_history WHERE task_id=?', taskId)?.n ?? 0);

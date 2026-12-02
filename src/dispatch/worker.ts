@@ -1,5 +1,6 @@
 import { traceClean } from '../tasks/trace.js';
 import type { Store, Row } from '../storage/database.js';
+import { dispatchPayloads } from '../storage/dispatch-payloads.js';
 import { randomId } from '../core/security.js';
 import { TaskError } from '../agent/common.js';
 import {
@@ -15,7 +16,6 @@ import {
   threadKey,
   type Decision,
   type DispatchContext,
-  type CreateOption,
   dispatchHook,
 } from './store.js';
 import { ruleDecision } from './rules.js';
@@ -171,7 +171,7 @@ export class Dispatcher {
         );
         if (report) this.store.audit('system', 'dispatch.retry_report', event.id, event.repository_id);
         if (terminal) {
-          for (const option of JSON.parse(current.options) as CreateOption[]) {
+          for (const option of dispatchPayloads(this.store, current).options(true)) {
             if (option.hook) dispatchHook(option.hook)?.declined(this.store, current, code, option.ref ?? null);
           }
         }
@@ -199,8 +199,7 @@ export function ruleDecider(context: DispatchContext): Decision {
   const updates = ['issue.updated', 'pull_request.updated', 'pull_request.synchronize', 'issue.mention', 'pull_request.mention', 'issue.labeled', 'pull_request.labeled'];
   const defaults = context.options.filter(option => option.default);
   const reviews = defaults.filter(option => option.work.startsWith('review.')), others = defaults.filter(option => !option.work.startsWith('review.'));
-  const reviewed = (JSON.parse(String(context.event.options || '[]')) as CreateOption[]).some(option => option.default && option.work.startsWith('review.') && !context.unavailable.some(work => work.id === option.id));
-  const joinable = context.continuations.filter(option => isObjectContinuation(option) && (option.status !== 'succeeded' || reviewed));
+  const joinable = context.continuations.filter(option => isObjectContinuation(option) && (option.status !== 'succeeded' || context.defaultReviewOffered));
   if (updates.includes(String(context.event.type)) && joinable.length && !others.length) {
     return { decision: 'continue', option_ids: [joinable[0]!.id], reason: 'rule: update joins the review', model: 'rule' };
   }

@@ -18,6 +18,7 @@ import { pruneUnusedSkillSets } from '../roles/skill-store.js';
 import { pruneSyncData } from '../sync/storage.js';
 import { removeDeliveryBody } from './webhook-bodies.js';
 import { pruneWebhookInbox } from '../app/webhook-processor.js';
+import { retainDispatchDelivery } from './dispatch-payloads.js';
 
 // Cleanup by days (#671). One set of settings for what the bot keeps and for how long, saved in settings.storage_retention
 // by platform administrators (audited) and applied by a daily background job in bounded batches. A cleanup removes
@@ -469,11 +470,12 @@ export class RetentionCleanup {
         if (waiting.has(String(row.id))) { skipped.add(String(row.id)); continue; }
         try {
           const body = row.payload_ref ? null : Buffer.from(row.payload as Uint8Array), bytes = body ? body.length : Number(row.payload_bytes ?? 0);
-          const changed = this.store.run("UPDATE deliveries SET payload=x'',payload_ref=NULL,payload_sha256=?,payload_bytes=?,payload_removed_at=? WHERE id=? AND payload_removed_at IS NULL",
-            body ? createHash('sha256').update(body).digest('hex') : row.payload_sha256, bytes, now, row.id).changes;
+          const dispatchRef = retainDispatchDelivery(this.store, row);
+          const changed = this.store.run("UPDATE deliveries SET payload=x'',payload_ref=NULL,payload_sha256=?,payload_bytes=?,payload_removed_at=?,dispatch_payload_sha256=? WHERE id=? AND payload_removed_at IS NULL",
+            body ? createHash('sha256').update(body).digest('hex') : row.payload_sha256, bytes, now, dispatchRef, row.id).changes;
           if (changed && row.payload_ref) files.push(String(row.payload_ref));
           skipped.delete(String(row.id)); removed.count++; removed.bytes += bytes;
-        } catch (error) { removed.failed++; this.failure(`delivery ${row.id}`, error); }
+        } catch (error) { skipped.add(String(row.id)); removed.failed++; this.failure(`delivery ${row.id}`, error); }
       }
     };
     // Files of bodies whose rows committed without them; one that cannot be removed is recorded and stays behind.
@@ -482,13 +484,13 @@ export class RetentionCleanup {
     };
     const saved = this.state(), skipped = new Set<string>((saved.deliveries_skipped as string[] | undefined) ?? []);
     if (skipped.size) {
-      const rows = this.store.all("SELECT id,payload,payload_ref,payload_sha256,payload_bytes FROM deliveries WHERE id IN (SELECT value FROM json_each(?)) AND payload_removed_at IS NULL", JSON.stringify([...skipped]));
+      const rows = this.store.all("SELECT id,repository_id,payload,payload_ref,payload_sha256,payload_bytes FROM deliveries WHERE id IN (SELECT value FROM json_each(?)) AND payload_removed_at IS NULL", JSON.stringify([...skipped]));
       const present = new Set(rows.map(row => String(row.id)));
       for (const id of [...skipped]) if (!present.has(id)) skipped.delete(id);
       this.store.transaction(() => { clear(rows, pending(), skipped); this.record({ deliveries_skipped: [...skipped] }); });
       unlink();
     }
-    const next = this.store.db.prepare('SELECT id,received_at,payload,payload_ref,payload_sha256,payload_bytes FROM deliveries WHERE received_at<? AND (received_at,id)>(?,?) ORDER BY received_at,id LIMIT ?');
+    const next = this.store.db.prepare('SELECT id,repository_id,received_at,payload,payload_ref,payload_sha256,payload_bytes FROM deliveries WHERE payload_removed_at IS NULL AND received_at<? AND (received_at,id)>(?,?) ORDER BY received_at,id LIMIT ?');
     let after = (saved.deliveries_after as [string, string] | undefined) ?? ['', ''];
     while (!this.stopped) {
       const batch = next.all(before, ...after, this.options.batch ?? 200) as Row[];

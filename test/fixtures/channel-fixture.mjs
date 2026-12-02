@@ -108,7 +108,7 @@ export function envelope(content = '查询 blocked 任务的进展', overrides =
   if (overrides.message) Object.assign(data.event.message, overrides.message);
   return data;
 }
-export async function post(h, id, data, { encrypted = false, headers = {}, timestamp = Math.floor(Date.now() / 1000) } = {}) {
+export async function post(h, id, data, { encrypted = false, headers = {}, timestamp = Math.floor(Date.now() / 1000), signal } = {}) {
   let raw = JSON.stringify(data);
   if (encrypted) {
     const iv = randomBytes(16), cipher = createCipheriv('aes-256-cbc', createHash('sha256').update(credentials.encrypt_key).digest(), iv);
@@ -116,7 +116,7 @@ export async function post(h, id, data, { encrypted = false, headers = {}, times
   }
   const nonce = randomId(), signature = createHash('sha256').update(String(timestamp) + nonce + credentials.encrypt_key + raw).digest('hex');
   const response = await fetch(h.webhook + '/hooks/feishu/' + id, { method: 'POST', headers: { 'Content-Type': 'application/json', Connection: 'close',
-    'X-Lark-Request-Timestamp': String(timestamp), 'X-Lark-Request-Nonce': nonce, 'X-Lark-Signature': signature, ...headers }, body: raw });
+    'X-Lark-Request-Timestamp': String(timestamp), 'X-Lark-Request-Nonce': nonce, 'X-Lark-Signature': signature, ...headers }, body: raw, signal });
   return { status: response.status, value: await response.json() };
 }
 export async function until(read, check = v => !!v, timeout = 10000) {
