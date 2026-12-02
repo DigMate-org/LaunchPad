@@ -727,7 +727,7 @@ export class ChannelServiceSessions {
     } catch (error) {
       const reason = controller.signal.aborted ? controller.signal.reason ?? error : error;
       // Safe shutdown (#1463): stopped at a safe point with its session saved; the same turn continues after the update.
-      if (isPaused(reason) && this.store.run("UPDATE channel_service_turns SET state='paused',error=?,updated_at=? WHERE id=? AND state='running'", reason.code, Date.now(), id).changes) { event('paused'); throw reason; }
+      if (isPaused(reason) && this.store.run("UPDATE channel_service_turns SET state='paused',error=?,updated_at=? WHERE id=? AND state='running'", reason.code, Date.now(), id).changes) { event('paused'); safeShutdown.noted({ kind: 'group_turn', id }); throw reason; }
       event(this.store.get('SELECT state FROM channel_service_turns WHERE id=?', id)?.state === 'stopped' ? 'stopped' : 'error');
       // The reason (for example a model that sent nothing for 90 seconds, retried five times) stays with the turn for the console.
       this.store.run("UPDATE channel_service_turns SET state='failed',error=?,error_detail=?,updated_at=? WHERE id=? AND state='running'",

@@ -1338,6 +1338,7 @@ test('a group turn paused for an update continues as the same turn and answers o
   const turn = await until(() => f.h.store.get("SELECT * FROM channel_service_turns WHERE state='paused'"));
   const inbox = await until(() => f.h.store.get("SELECT * FROM channel_inbox WHERE state='queued' AND error='maintenance_paused'"));
   assert.equal(inbox.id, turn.source_message);
+  assert.ok(safeShutdown.status.paused.some(p => p.kind === 'group_turn' && p.id === turn.id), 'the release report lists the paused turn');
   await new Promise(resolve => setTimeout(resolve, 300));
   assert.ok(!f.wire.sent.some(s => JSON.stringify(s.content).includes('未执行或无法展示') || JSON.stringify(s.content).includes('maintenance_paused')), 'no failure card');
   assert.equal(f.h.store.get("SELECT state FROM channel_inbox WHERE id=?", inbox.id).state, 'queued', 'the message waits while paused');

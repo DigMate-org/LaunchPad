@@ -721,7 +721,7 @@ export class ManagementAgent {
     }catch(error){
       const stopped=this.store.get('SELECT state FROM management_messages WHERE id=?',id)?.state==='stopped';
       // Safe shutdown (#1463): the turn stopped at a safe point with its session saved; it continues after the update.
-      if(!stopped&&isPaused(error)){this.store.run("UPDATE management_messages SET state='paused',updated_at=? WHERE id=?",now(),id);this.event(id,'paused',{});}
+      if(!stopped&&isPaused(error)){this.store.run("UPDATE management_messages SET state='paused',updated_at=? WHERE id=?",now(),id);this.event(id,'paused',{});safeShutdown.noted({kind:'management_turn',id});}
       else if(!stopped){
         const code=error instanceof HttpError||error instanceof TaskError?error.code:'management_agent_failed';
         // Service role configuration gaps are actionable by an administrator: say where to fix them.

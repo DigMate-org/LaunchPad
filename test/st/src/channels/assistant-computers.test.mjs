@@ -334,6 +334,15 @@ test('settings are bounded and resources apply from the next turn; removal durin
   await assert.rejects(f.acquire(other, 'late'), /assistant_computer_released/);
   await Promise.all([...f.computers.removing.values()]);
   assert.ok(!f.docker.containers.has(f.computers.name(other)));
+  // #1463: the reconcile kills the starting container, so its runner never becomes ready. That is still the release
+  // the control plane takes again once, not an unavailable computer.
+  const killed = f.owner();
+  f.docker.runner = async () => { await f.computers.reconcile({ turns: [] }); throw new ManagerError('runner_not_ready', 503); };
+  await assert.rejects(f.acquire(killed, 'resumed'), error => error.message === 'assistant_computer_released' && error.status === 410);
+  await Promise.all([...f.computers.removing.values()]);
+  assert.ok(!f.docker.containers.has(f.computers.name(killed)));
+  f.docker.runner = health;
+  assert.equal((await f.acquire(killed, 'resumed')).state, 'ready', 'taken again after the reconcile');
 });
 
 test('the manager API serves assistant computers to the control plane', async t => {

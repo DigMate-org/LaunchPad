@@ -453,6 +453,7 @@ test('a safe shutdown keeps console messages: one sent while paused waits, a run
   const pausedEvents=(await admin('/api/management/conversations/'+first+'/events')).value.events;
   assert.ok(pausedEvents.some(e=>e.type==='paused'));
   assert.ok(!pausedEvents.some(e=>e.type==='error'),'a pause is no failure');
+  assert.ok(safeShutdown.status.paused.some(p=>p.kind==='management_turn'&&p.id===running.id),'the release report lists the paused turn');
 
   safeShutdown.cancel('test');
   for(const [conversation,id] of [[first,running.id],[second,waiting.value.id]]){

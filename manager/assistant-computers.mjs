@@ -454,7 +454,11 @@ export class AssistantComputers {
       try {
         await this.create(lease);
       } catch (error) {
-        this.discard(lease, 'create_failed');
+        // A removal during creation (the first reconcile after a control-plane start) kills the starting container, so
+        // creation fails as well (runner_not_ready). That is the same release as below: the control plane takes it again once.
+        const removed = lease.removed;
+        this.discard(lease, removed || 'create_failed');
+        if (removed) throw new ManagerError('assistant_computer_released', 410);
         throw error instanceof ManagerError ? error : Object.assign(new ManagerError('assistant_computer_create_failed', 503), { detail: String(error?.message || error) });
       }
       // Removed while it was being created (a changed fence, a reconcile): its removal may have run before the container
