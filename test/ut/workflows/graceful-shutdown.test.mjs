@@ -111,5 +111,6 @@ test('release.yml Deploy failure trap restores canonical ingress containers left
 
   assert.match(script, /recover_ingress\(\)\s*\{[\s\S]*?for target in webhook tunnel;/, 'restores webhook before tunnel');
   assert.ok(script.includes('[ "$name" = "/$canonical" ] && [ "$state" = created ]'), 'only starts canonical containers stuck in created state');
-  assert.match(script, /trap 'status=\$\?; if \[ "\$status" -ne 0 \]; then recover_ingress \|\| true; docker compose ps -a \|\| true; fi' EXIT/, 'failure trap runs recover_ingress before printing docker compose ps -a');
+  // #1463: a failure first lifts a safe shutdown left on the old bot, then restores ingress, then prints the containers.
+  assert.match(script, /trap 'status=\$\?; if \[ "\$status" -ne 0 \]; then lift_pause \|\| true; recover_ingress \|\| true; docker compose ps -a \|\| true; fi' EXIT/, 'failure trap lifts the pause and runs recover_ingress before printing docker compose ps -a');
 });
