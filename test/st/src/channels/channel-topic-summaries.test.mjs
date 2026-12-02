@@ -405,3 +405,129 @@ test('hard boundaries (binding disable, scope reconfigure, connector delete) pur
   assert.equal((await f.admin('/api/channels/connectors/' + f.id, 'DELETE', { expected_revision: connRev })).status, 200);
   assert.deepEqual(counts(), { topics: 0, state: 0 });
 });
+
+test('cancelling a nightly tick run never triggers an unhandled promise rejection (#1508)', async t => {
+  const f = await channelFixture(t);
+  await repositoryAssistant(f);
+  const chat = await boundGroup(f);
+  f.h.store.run('DELETE FROM channel_messages WHERE chat_id=?', chat.id);
+
+  const nightlyNow = Date.parse('2026-06-01T19:00:00Z');
+  seedMsg(f.service, chat, 'night_cancel_1', nightlyNow - 5 * 60_000, 'Nightly active message');
+
+  const unhandled = [];
+  const onUnhandled = reason => { unhandled.push(reason); };
+  process.on('unhandledRejection', onUnhandled);
+  t.after(() => process.off('unhandledRejection', onUnhandled));
+
+  let started = false;
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  t.after(() => release());
+  f.modelState.respond = async (_body, res) => {
+    started = true;
+    await gate;
+    return sayJson(res, { topics: [] });
+  };
+
+  const summarizer = new ChannelTopicSummarizer(f.h.store, f.service.ledger, f.service.serviceBindings, f.service.members, {
+    clock: () => nightlyNow,
+  });
+  t.after(async () => { summarizer.close(); await summarizer.drain(); });
+
+  const tick = await summarizer.tick(nightlyNow);
+  assert.equal(tick.launched, 1);
+  await until(() => started);
+  // Cancel while the nightly background run is in flight -> must settle cleanly with zero unhandledRejection.
+  summarizer.cancelChat(chat.id);
+  release();
+  await summarizer.drain();
+  await new Promise(resolve => setTimeout(resolve, 30));
+  assert.deepEqual(unhandled, []);
+});
+
+test('backfill gap catch-up paginates >400 messages without silently dropping later messages (#1508)', async t => {
+  const f = await channelFixture(t);
+  await repositoryAssistant(f);
+  const chat = await boundGroup(f);
+  f.h.store.run('DELETE FROM channel_messages WHERE chat_id=?', chat.id);
+
+  const now = Date.parse('2026-06-02T06:00:00Z');
+  const fence = f.service.serviceBindings.fence(chat.id);
+  const tailTime = now - 3600_000;
+  // Seed already-covered tail state + one existing window at tailTime.
+  seedMsg(f.service, chat, 'tail_m', tailTime, 'Latest tail message');
+  const seal = f.h.store.secrets.seal({ title: 'Tail', summary: 'Tail', key_points: [], decisions: [], open_questions: [], participants: [], message_ids: ['tail_m'] }, 'channel-topic-summary:' + chat.id + ':ts-tail');
+  f.h.store.run(`INSERT INTO channel_topic_summaries(id,chat_id,window_id,authorization_fence,topic_date,start_time,end_time,first_message_id,last_message_id,window_start_time,window_end_time,window_first_message_id,window_last_message_id,message_count,needs_refresh,created_at,updated_at,payload)
+    VALUES('ts-tail',?,'w-tail',?,'2026-06-02',?,?,'tail_m','tail_m',?,?,'tail_m','tail_m',1,0,?,?,?)`,
+    chat.id, fence, tailTime, tailTime, tailTime, tailTime, now, now, seal);
+  f.h.store.run(`INSERT INTO channel_topic_summary_state(chat_id,authorization_fence,covered_time,covered_message_id,updated_at) VALUES(?,?,?,'tail_m',?)`,
+    chat.id, fence, tailTime, now);
+
+  // Backfill 460 older messages before tailTime -> records dirty_from..dirty_to outside existing windows.
+  const gapBase = tailTime - 10_000_000;
+  f.h.store.transaction(() => {
+    for (let i = 0; i < 460; i++) {
+      seedMsg(f.service, chat, 'gap_' + String(i).padStart(3, '0'), gapBase + i * 1000, 'Backfilled topic message ' + i);
+    }
+  });
+  const dirtyBefore = f.h.store.get('SELECT dirty_from,dirty_to FROM channel_topic_summary_state WHERE chat_id=?', chat.id);
+  assert.equal(dirtyBefore.dirty_from, gapBase);
+  assert.equal(dirtyBefore.dirty_to, gapBase + 459 * 1000);
+
+  const summarizedIds = new Set();
+  f.modelState.respond = async (body, res) => {
+    const payload = JSON.parse(body.messages[1].content);
+    const ids = payload.messages.map(m => m.message_id);
+    for (const id of ids) summarizedIds.add(id);
+    return sayJson(res, {
+      topics: [{ title: `Gap ${ids[0]}..${ids.at(-1)}`, summary: 'Backfill batch', key_points: [], decisions: [], open_questions: [], message_ids: ids }],
+    });
+  };
+
+  const summarizer = new ChannelTopicSummarizer(f.h.store, f.service.ledger, f.service.serviceBindings, f.service.members, {
+    clock: () => now,
+  });
+  t.after(async () => { summarizer.close(); await summarizer.drain(); });
+
+  await summarizer.tick(now);
+  await summarizer.drain();
+
+  assert.equal(summarizedIds.size, 460, 'every backfilled message beyond 400 must be summarized without silent drop');
+  assert.ok(summarizedIds.has('gap_000'));
+  assert.ok(summarizedIds.has('gap_459'));
+  const dirtyAfter = f.h.store.get('SELECT dirty_from,dirty_to FROM channel_topic_summary_state WHERE chat_id=?', chat.id);
+  assert.equal(dirtyAfter.dirty_from, null);
+  assert.equal(dirtyAfter.dirty_to, null);
+});
+
+test('corrupt sealed topic summary rows are isolated per row in queryTopicSummaries and recentTopicSummaryIndex (#1508)', async t => {
+  const f = await channelFixture(t);
+  await repositoryAssistant(f);
+  const chat = await boundGroup(f);
+  const fence = f.service.serviceBindings.fence(chat.id);
+  const now = Date.now();
+  const validPayload = f.h.store.secrets.seal({
+    title: 'Healthy Topic',
+    summary: 'Valid summary survives alongside a corrupt sibling row.',
+    key_points: ['ok'],
+    decisions: [],
+    open_questions: [],
+    participants: [{ id: 'ou_alice', tenant: 'actor-tenant' }],
+    message_ids: ['m1'],
+  }, 'channel-topic-summary:' + chat.id + ':ts-good');
+  f.h.store.run(`INSERT INTO channel_topic_summaries(id,chat_id,window_id,authorization_fence,topic_date,start_time,end_time,first_message_id,last_message_id,window_start_time,window_end_time,window_first_message_id,window_last_message_id,message_count,needs_refresh,created_at,updated_at,payload)
+    VALUES('ts-bad',?,'w-bad',?,'2026-06-02',200,250,'m2','m2',200,250,'m2','m2',1,0,?,?,'not-valid-sealed-ciphertext'),
+          ('ts-good',?,'w-good',?,'2026-06-01',100,150,'m1','m1',100,150,'m1','m1',1,0,?,?,?)`,
+    chat.id, fence, now, now,
+    chat.id, fence, now, now, validPayload);
+
+  const queried = queryTopicSummaries(f.h.store, chat.id, {}, { fence });
+  assert.equal(queried.topics.length, 1);
+  assert.equal(queried.topics[0].title, 'Healthy Topic');
+  assert.equal(queried.coverage.skipped_corrupt, 1);
+
+  const index = recentTopicSummaryIndex(f.h.store, chat.id, fence);
+  assert.equal(index.length, 1);
+  assert.equal(index[0].title, 'Healthy Topic');
+});

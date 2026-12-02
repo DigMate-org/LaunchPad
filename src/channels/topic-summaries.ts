@@ -214,6 +214,7 @@ export function queryTopicSummaries(
     : 0;
 
   const items: Json[] = [];
+  let skippedCorrupt = 0;
   let exhausted = !hasTable;
   if (hasTable) {
     const conditions = ['chat_id=?'];
@@ -259,7 +260,13 @@ export function queryTopicSummaries(
           if (items.length > limit) break;
           continue;
         }
-        const opened = store.secrets.open(row.payload, 'channel-topic-summary:' + chatId + ':' + row.id) as unknown as StoredTopicSummaryPayload;
+        let opened: StoredTopicSummaryPayload;
+        try {
+          opened = store.secrets.open(row.payload, 'channel-topic-summary:' + chatId + ':' + row.id) as unknown as StoredTopicSummaryPayload;
+        } catch {
+          skippedCorrupt++;
+          continue;
+        }
         const participants = enrichParticipants(Array.isArray(opened.participants) ? opened.participants : [], options.namer);
         if (participantNeedle) {
           const matched = participants.some(p =>
@@ -326,6 +333,7 @@ export function queryTopicSummaries(
     coverage: {
       total_topics: totalTopics,
       dirty_topics: dirtyTopics,
+      ...(skippedCorrupt > 0 ? { skipped_corrupt: skippedCorrupt } : {}),
       covered_through_time: validState ? Number(validState.covered_time) : 0,
       covered_through_message_id: validState ? String(validState.covered_message_id) : '',
       last_run_at: validState ? Number(validState.last_run_at) : 0,
@@ -356,7 +364,12 @@ export function recentTopicSummaryIndex(
   const entries: Json[] = [];
   let bytes = 2;
   for (const row of rows) {
-    const opened = store.secrets.open(row.payload, 'channel-topic-summary:' + chatId + ':' + row.id) as unknown as StoredTopicSummaryPayload;
+    let opened: StoredTopicSummaryPayload;
+    try {
+      opened = store.secrets.open(row.payload, 'channel-topic-summary:' + chatId + ':' + row.id) as unknown as StoredTopicSummaryPayload;
+    } catch {
+      continue;
+    }
     const participants = enrichParticipants(Array.isArray(opened.participants) ? opened.participants : [], options.namer)
       .slice(0, 8)
       .map(p => p.name || p.id)
@@ -675,7 +688,11 @@ export class ChannelTopicSummarizer {
         if (!isIdle && !isNightlyDue) { skipped++; continue; }
 
         const trigger: 'idle' | 'nightly' = isIdle ? 'idle' : 'nightly';
-        this.launch(chatId, trigger, { now, logicalDay: isNightlyDue ? logicalDay : undefined });
+        void this.launch(chatId, trigger, {
+          now,
+          logicalDay: isNightlyDue ? logicalDay : undefined,
+          rethrowControlStop: false,
+        }).catch(() => {});
         launched++;
       }
     } finally {
@@ -706,6 +723,7 @@ export class ChannelTopicSummarizer {
       externalSignal: options.signal,
       externalGuard: options.guard,
       ignoreBackoff: true,
+      rethrowControlStop: true,
     });
   }
 
@@ -718,6 +736,7 @@ export class ChannelTopicSummarizer {
       externalSignal?: AbortSignal;
       externalGuard?: () => Promise<void> | void;
       ignoreBackoff?: boolean;
+      rethrowControlStop?: boolean;
     },
   ): Promise<TopicCatchUpResult> {
     const controller = new AbortController();
@@ -740,6 +759,7 @@ export class ChannelTopicSummarizer {
       externalSignal?: AbortSignal;
       externalGuard?: () => Promise<void> | void;
       ignoreBackoff?: boolean;
+      rethrowControlStop?: boolean;
     },
   ): Promise<TopicCatchUpResult> {
     const chat = this.store.get("SELECT * FROM channel_chats WHERE id=? AND chat_type='group' AND state='active'", chatId);
@@ -865,50 +885,79 @@ export class ChannelTopicSummarizer {
         processedWindows++;
       }
 
-      // Phase B: backfill gaps outside existing windows (`dirty_from..dirty_to`).
+      // Phase B: backfill gaps outside existing windows (`dirty_from..dirty_to`), paginated so gaps >400 messages are never dropped.
       const stateAfterDirty = this.store.get('SELECT * FROM channel_topic_summary_state WHERE chat_id=?', chatId);
       if (!yielded && processedWindows < maxWindows && stateAfterDirty?.dirty_from !== null && stateAfterDirty?.dirty_to !== null) {
         const dirtyFrom = Number(stateAfterDirty!.dirty_from), dirtyTo = Number(stateAfterDirty!.dirty_to);
-        const gapCandidates = this.ledger.visibleInWindow(chatId, { fromTime: dirtyFrom, toTime: dirtyTo }, scopes, fence, 400);
         const existingWindows = this.store.all(
           `SELECT DISTINCT window_id,
                   CASE WHEN window_start_time>0 THEN window_start_time ELSE start_time END AS w_start,
-                  CASE WHEN window_end_time>0 THEN window_end_time ELSE end_time END AS w_end
+                  CASE WHEN window_end_time>0 THEN window_end_time ELSE end_time END AS w_end,
+                  window_first_message_id AS w_first_id,
+                  window_last_message_id AS w_last_id
            FROM channel_topic_summaries
            WHERE chat_id=? AND authorization_fence=?`,
           chatId, fence,
         );
-        const uncovered = gapCandidates.filter(m => {
-          const ts = Number(m.created_at);
-          return !existingWindows.some(w => Number(w.w_start) <= ts && ts <= Number(w.w_end));
+        const coveredByWindow = (ts: number, msgId: string) => existingWindows.some(w => {
+          const ws = Number(w.w_start), we = Number(w.w_end);
+          const wf = String(w.w_first_id || ''), wl = String(w.w_last_id || '');
+          const geStart = wf ? (ts > ws || (ts === ws && msgId >= wf)) : ts >= ws;
+          const leEnd = wl ? (ts < we || (ts === we && msgId <= wl)) : ts <= we;
+          return geStart && leEnd;
         });
-        let idx = 0;
-        let completedGap = true;
-        while (idx < uncovered.length) {
-          if (processedWindows >= maxWindows) { completedGap = false; break; }
-          if (trigger === 'idle' && this.isChatRunning(chatId)) { yielded = true; completedGap = false; break; }
-          await guard();
-          const slice = sliceWindowByBytes(uncovered.slice(idx, idx + this.batchMessages), this.batchBytes, timezone, namer);
-          if (!slice.raw.length) break;
-          const windowId = randomId();
-          const wStart = Number(slice.raw[0]!.created_at), wEnd = Number(slice.raw.at(-1)!.created_at);
-          const snapshotSourceVersion = this.ledger.sourceVersion(chatId);
-          const anchored = await this.summarizeWindow(chat, model, billedRepo, windowId, slice.raw, slice.formatted, timezone, namer, controller.signal, opts.externalSignal, guard);
-          const nowCommit = this.clock();
-          let abortedCommit = false;
-          this.store.transaction(() => {
-            checkHardSync();
-            if (this.mutatedInRange(chatId, snapshotSourceVersion, wStart, wEnd)) {
-              abortedCommit = true;
-              return;
-            }
-            topicsWritten += this.insertAnchoredTopics(chatId, windowId, fence, slice.raw, anchored, nowCommit);
-          });
-          if (abortedCommit) { completedGap = false; break; }
-          processedWindows++;
-          idx += slice.raw.length;
+        const gapPageLimit = 400;
+        let scanTime = dirtyFrom;
+        let scanAfterId: string | undefined;
+        let advancedFrom: number | null = null;
+        let gapExhausted = false;
+        let abortedGap = false;
+        while (!yielded && processedWindows < maxWindows) {
+          const pageRows = scanAfterId === undefined
+            ? this.ledger.visibleInWindow(chatId, { fromTime: scanTime, toTime: dirtyTo }, scopes, fence, gapPageLimit + 1)
+            : this.ledger.visibleAfter(chatId, { created_at: scanTime, message_id: scanAfterId }, scopes, fence, gapPageLimit + 1)
+                .filter(m => Number(m.created_at) <= dirtyTo);
+          const hasMoreInGap = pageRows.length > gapPageLimit;
+          const page = pageRows.slice(0, gapPageLimit);
+          if (!page.length) { gapExhausted = true; break; }
+          const uncovered = page.filter(m => !coveredByWindow(Number(m.created_at), String(m.message_id)));
+          let idx = 0;
+          let pageComplete = true;
+          while (idx < uncovered.length) {
+            if (processedWindows >= maxWindows) { pageComplete = false; break; }
+            if (trigger === 'idle' && this.isChatRunning(chatId)) { yielded = true; pageComplete = false; break; }
+            await guard();
+            const slice = sliceWindowByBytes(uncovered.slice(idx, idx + this.batchMessages), this.batchBytes, timezone, namer);
+            if (!slice.raw.length) break;
+            const windowId = randomId();
+            const wStart = Number(slice.raw[0]!.created_at), wEnd = Number(slice.raw.at(-1)!.created_at);
+            const wFirstId = String(slice.raw[0]!.message_id), wLastId = String(slice.raw.at(-1)!.message_id);
+            const snapshotSourceVersion = this.ledger.sourceVersion(chatId);
+            const anchored = await this.summarizeWindow(chat, model, billedRepo, windowId, slice.raw, slice.formatted, timezone, namer, controller.signal, opts.externalSignal, guard);
+            const nowCommit = this.clock();
+            let abortedCommit = false;
+            this.store.transaction(() => {
+              checkHardSync();
+              if (this.mutatedInRange(chatId, snapshotSourceVersion, wStart, wEnd)) {
+                abortedCommit = true;
+                return;
+              }
+              topicsWritten += this.insertAnchoredTopics(chatId, windowId, fence, slice.raw, anchored, nowCommit);
+            });
+            if (abortedCommit) { pageComplete = false; abortedGap = true; break; }
+            existingWindows.push({ window_id: windowId, w_start: wStart, w_end: wEnd, w_first_id: wFirstId, w_last_id: wLastId });
+            advancedFrom = wEnd;
+            processedWindows++;
+            idx += slice.raw.length;
+          }
+          if (!pageComplete) break;
+          const lastInPage = page.at(-1)!;
+          scanTime = Number(lastInPage.created_at);
+          scanAfterId = String(lastInPage.message_id);
+          advancedFrom = scanTime;
+          if (!hasMoreInGap) { gapExhausted = true; break; }
         }
-        if (completedGap) {
+        if (gapExhausted && !abortedGap) {
           this.store.transaction(() => {
             checkHardSync();
             this.store.run(
@@ -916,6 +965,16 @@ export class ChannelTopicSummarizer {
                SET dirty_from=NULL, dirty_to=NULL, updated_at=?
                WHERE chat_id=? AND authorization_fence=? AND dirty_from=? AND dirty_to=?`,
               this.clock(), chatId, fence, dirtyFrom, dirtyTo,
+            );
+          });
+        } else if (advancedFrom !== null && advancedFrom > dirtyFrom && !abortedGap) {
+          this.store.transaction(() => {
+            checkHardSync();
+            this.store.run(
+              `UPDATE channel_topic_summary_state
+               SET dirty_from=?, updated_at=?
+               WHERE chat_id=? AND authorization_fence=? AND dirty_from=? AND dirty_to>=?`,
+              Math.min(advancedFrom, dirtyTo), this.clock(), chatId, fence, dirtyFrom, dirtyTo,
             );
           });
         }
@@ -990,7 +1049,7 @@ export class ChannelTopicSummarizer {
           nowErr, trigger, code, nextAttempts, nowErr + backoff, nowErr, chatId, fence,
         );
       }
-      if (trigger === 'nightly' && isControlStop) throw error;
+      if (opts.rethrowControlStop && isControlStop) throw error;
       return { processed_windows: processedWindows, topics_written: topicsWritten, error: code };
     }
   }
