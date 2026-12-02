@@ -1,4 +1,4 @@
-import { constants, readdirSync, unlinkSync } from 'node:fs';
+import { constants, readdirSync, rmSync, statSync, unlinkSync } from 'node:fs';
 import { access } from 'node:fs/promises';
 import { join } from 'node:path';
 
@@ -25,6 +25,30 @@ export function dropOtherSessions(dir, keep = '') {
     const path = join(dir, entry.name);
     if (!entry.isFile() || !entry.name.endsWith('.jsonl') || path === keep) continue;
     try { unlinkSync(path); removed.push(entry.name); } catch { /* Another file stays; the next turn tries again. */ }
+  }
+  return removed;
+}
+
+/** How long a conversation's session directory in HOME stays after its last use (#1463). */
+export const sessionRetentionMs = 7 * 24 * 3600_000;
+
+/**
+ * Removes the session directories in HOME that no turn used for `maxAgeMs`. Their keys belong to conversations, fences or
+ * own tasks of the owner that no longer run, and HOME, with its soft size limit, is never cleared by a turn. A later turn
+ * of such a conversation finds no session and starts from the full prompt, as it did when sessions lived in /workspace.
+ */
+export function dropStaleSessionDirectories(root, current, maxAgeMs = sessionRetentionMs, now = Date.now()) {
+  let entries;
+  try { entries = readdirSync(root, { withFileTypes: true }); } catch { return []; }
+  const removed = [];
+  for (const entry of entries) {
+    const dir = join(root, entry.name);
+    if (!entry.isDirectory() || dir === current) continue;
+    // Pi appends to a session file without touching its directory: the newest file counts as the last use.
+    let used;
+    try { used = Math.max(statSync(dir).mtimeMs, ...readdirSync(dir).map(name => statSync(join(dir, name)).mtimeMs)); } catch { continue; }
+    if (now - used < maxAgeMs) continue;
+    try { rmSync(dir, { recursive: true, force: true }); removed.push(entry.name); } catch { /* The next turn tries again. */ }
   }
   return removed;
 }

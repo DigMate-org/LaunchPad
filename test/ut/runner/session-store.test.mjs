@@ -1,9 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { chmodSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { dropOtherSessions, piSessionDirectory } from '../../../runner/session-store.mjs';
+import { dropOtherSessions, dropStaleSessionDirectories, piSessionDirectory, sessionRetentionMs } from '../../../runner/session-store.mjs';
 
 // #1463: an assistant computer keeps a conversation's Pi sessions in its persistent HOME, so a turn paused for an update
 // reopens its session on the next computer; a read-only HOME and every project computer keep them with the session state.
@@ -29,4 +29,24 @@ test('a conversation\'s session directory in HOME keeps only the session the tur
   assert.deepEqual(readdirSync(dir).sort(), ['current.jsonl', 'nested.jsonl', 'notes.txt'], 'the kept session, other files and directories stay');
   assert.deepEqual(dropOtherSessions(dir).sort(), ['current.jsonl'], 'a new session starts in an empty directory');
   assert.deepEqual(dropOtherSessions(join(dir, 'missing')), [], 'a directory not created yet');
+});
+
+// Keys change with fences and own tasks, so HOME also drops the directories no turn used for the retention period.
+test('session directories in HOME that no turn used for a week are removed, the current one and recent ones stay', t => {
+  const root = mkdtempSync(join(tmpdir(), 'pi-sessions-')), now = Date.now(), old = (now - sessionRetentionMs - 60_000) / 1000;
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const dir = (name, fileAge) => {
+    const path = join(root, name); mkdirSync(path);
+    if (fileAge !== undefined) { writeFileSync(join(path, 's.jsonl'), '{}\n'); utimesSync(join(path, 's.jsonl'), fileAge, fileAge); }
+    utimesSync(path, old, old);
+    return path;
+  };
+  const current = dir('current', old);
+  dir('stale', old); dir('stale-empty');
+  dir('recent-file', now / 1000);
+  writeFileSync(join(root, 'not-a-directory'), '');
+  assert.equal(sessionRetentionMs, 7 * 24 * 3600_000);
+  assert.deepEqual(dropStaleSessionDirectories(root, current, sessionRetentionMs, now).sort(), ['stale', 'stale-empty']);
+  assert.deepEqual(readdirSync(root).sort(), ['current', 'not-a-directory', 'recent-file'], 'the turn\'s own directory and one appended to recently stay');
+  assert.deepEqual(dropStaleSessionDirectories(join(root, 'missing'), current), [], 'no session directory yet');
 });
