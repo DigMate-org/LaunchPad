@@ -31,6 +31,15 @@ body.management-page-mode { overflow: hidden; }
 .management-eyebrow { margin: 0 0 8px; color: var(--color-text-muted); font-size: var(--font-size-1); letter-spacing: .12em; }
 .management-welcome h3 { margin: 0 0 12px; color: var(--color-text); font-size: var(--font-size-hero); font-weight: 650; letter-spacing: -.03em; }
 .management-welcome > .muted { max-width: 400px; margin: 0; line-height: 1.8; font-size: var(--font-size-label); }
+.management-history-bar { display: flex; align-items: center; justify-content: center; flex-wrap: wrap; gap: var(--space-3); min-height: 36px; margin: 0 auto var(--space-5); padding: var(--space-1) var(--space-3); color: var(--color-text-muted); font-size: var(--font-size-1); line-height: var(--line-height-body); text-align: center; }
+.management-history-bar[data-state=error] { padding: var(--space-2) var(--space-4); border: 1px solid var(--color-danger-weak); border-radius: var(--radius-control); background: var(--color-danger-bg); }
+.management-history-bar[data-state=end]::before, .management-history-bar[data-state=end]::after { content: ''; flex: 1 1 24px; max-width: 96px; height: 1px; background: var(--color-border); }
+.management-history-text { display: inline-flex; align-items: center; gap: var(--space-2); margin: 0; overflow-wrap: anywhere; }
+.management-history-bar[data-state=loading] .management-history-text::before { content: ''; width: 12px; height: 12px; flex-shrink: 0; border: 2px solid var(--color-border); border-top-color: var(--color-brand); border-radius: 50%; animation: management-spin 1s linear infinite; }
+.management-history-bar[data-state=error] .management-history-text.view-error { padding: 0; background: transparent; color: var(--color-danger); }
+.management-window button.management-history-action { min-height: 32px; padding: var(--space-1) var(--space-4); border: 1px solid var(--color-border); border-radius: var(--radius-control); background: var(--color-surface); color: var(--color-text); font-size: var(--font-size-1); font-weight: 550; }
+.management-window button.management-history-action:hover:not(:disabled) { border-color: var(--color-brand); background: var(--color-brand-weak); color: var(--color-brand); }
+.management-turns { min-width: 0; }
 .management-turn + .management-turn { margin-top: 34px; }
 .management-user { width: fit-content; max-width: 88%; margin: 0 0 24px auto; padding: 12px 16px; border: 1px solid #deebea; border-radius: 16px 16px 4px 16px; background: #edf4f2; font-size: var(--font-size-2); overflow-wrap: anywhere; }
 .management-user strong { color: var(--color-text-muted); font-size: var(--font-size-1); }
@@ -150,7 +159,7 @@ body.management-page-mode { overflow: hidden; }
 .management-input-footer .actions { margin: 0; }
 .management-input-footer button { min-height: 34px; padding: 6px 16px; border-radius: 8px; font-size: var(--font-size-1); }
 .management-page :is(.management-status-bar,.management-input) { width: min(100%,960px); align-self: center; }
-.management-page :is(.management-turn,.management-welcome) { max-width: 872px; margin-left: auto; margin-right: auto; }
+.management-page :is(.management-turn,.management-welcome,.management-history-bar) { max-width: 872px; margin-left: auto; margin-right: auto; }
 .management-page .management-feed { padding: 36px 24px; }
 .management-page .management-welcome { padding-top: min(5vh,44px); }
 @keyframes management-pulse { 50% { opacity: .3; } }
@@ -178,6 +187,8 @@ body.management-page-mode { overflow: hidden; }
   .management-recommendation-list { grid-template-columns: minmax(0, 1fr); gap: var(--space-2); }
   .management-window button.management-recommendation { padding: var(--space-3) var(--space-4); }
   .management-window button.management-recommendation-chip { min-height: var(--control-min); padding: var(--space-2) var(--space-4); }
+  .management-history-bar { min-height: var(--control-min); margin-bottom: var(--space-4); }
+  .management-window button.management-history-action { min-height: var(--control-min); padding: var(--space-2) var(--space-4); }
   .management-assistant { gap: 8px; }
   .management-avatar { width: 24px; height: 24px; font-size: 17px; }
   .management-assistant-meta { gap: 6px; }

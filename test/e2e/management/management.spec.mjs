@@ -147,7 +147,7 @@ test('project chat links select the project, and a delayed old read cannot repla
     await expect(scope).toHaveAttribute('data-scope', 'project:101'); await expect(feed).toContainText('environment_not_ready');
     await message.fill('101 的草稿');
     let blocked; const arrived = new Promise(resolve => { blocked = resolve; }), gate = new Promise(resolve => { release = resolve; });
-    await page.route('**/conversations/' + conversation + '/events?after=*', async route => {
+    await page.route('**/conversations/' + conversation + '/events?*', async route => {
       const response = await route.fetch(); blocked(); await gate;
       try { await route.fulfill({ response }); } catch { /* Scope changes abort this obsolete read. */ }
     });

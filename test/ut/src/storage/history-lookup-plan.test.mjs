@@ -20,6 +20,12 @@ import { readFileSync } from 'node:fs';
 import { createHmac } from 'node:crypto';
 import { modelConnectivity } from '../../../../dist/roles/backends.js';
 import { ingest } from '../../../../dist/app/webhook.js';
+import { managementStorage } from '../../../../dist/management/storage.js';
+import { ManagementService } from '../../../../dist/management/service.js';
+import { ManagementAgent } from '../../../../dist/management/agent.js';
+import { RuleService } from '../../../../dist/rules/service.js';
+import { TaskCommands } from '../../../../dist/tasks/commands.js';
+import { resolvePrincipalActor } from '../../../../dist/identity/authorization.js';
 
 // Production: latestRoleCandidate joined task_history on 'task_history:'||h.id, which cannot use the key, so every call
 // scanned the whole table (65 ms at 100k rows). The engine's task guard ran it several times a second per task, and with
@@ -595,4 +601,75 @@ test("a delivery's dispatch events are read through dispatch_events_delivery", a
   assert.match(plan(check), /^SEARCH dispatch_events USING INDEX dispatch_events_delivery \(delivery_id=\? AND repository_id=\?\)$/, plan(check));
   const [listed] = seen.filter(sql => /FROM dispatch_events\s+WHERE delivery_id=\?/.test(sql));
   assert.match(plan(listed), /^SEARCH dispatch_events USING INDEX dispatch_events_delivery \(delivery_id=\?\)/, plan(listed));
+});
+
+test('management history pagination and stream polling use indexes without full scans or sorting messages', t => {
+  const store = new Store(':memory:', Buffer.alloc(32, 3)); t.after(() => store.close());
+  // Re-running managementStorage must stay idempotent and ensure the new indexes exist.
+  managementStorage(store);
+  const indexes = new Set(store.all("SELECT name FROM sqlite_master WHERE type='index'").map(r => r.name));
+  assert.ok(indexes.has('management_events_message_seq'));
+  assert.ok(indexes.has('management_messages_conv_rev'));
+  assert.ok(indexes.has('management_messages_active'));
+
+  const now = new Date().toISOString();
+  store.run("INSERT INTO users(id,username,password_hash,role,active) VALUES('u-plan','admin-plan','h','super_admin',1)");
+  const principalId = store.get("SELECT id FROM principals WHERE user_id='u-plan'")?.id
+    ?? (() => { store.run("INSERT INTO principals(id,kind,user_id,active,authorization_revision) VALUES('p-plan','human','u-plan',1,1)"); return 'p-plan'; })();
+  store.run("INSERT INTO management_conversations(id,principal_id,tenant_id,scope,created_at) VALUES('c-plan',?,'','platform',?)", principalId, now);
+  store.transaction(() => {
+    for (let i = 1; i <= 25; i++) {
+      const id = 'm-' + i;
+      store.run("INSERT INTO management_messages(id,conversation_id,source_message,input,state,authorization_revision,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)",
+        id, 'c-plan', 'src-' + i, JSON.stringify({ content: 'turn ' + i }), i === 25 ? 'running' : 'completed', 1, now, now);
+      store.run("INSERT INTO management_events(message_id,type,data,created_at) VALUES(?,?,?,?)", id, 'running', '{}', now);
+      store.run("INSERT INTO management_events(message_id,type,data,created_at) VALUES(?,?,?,?)", id, 'reply', JSON.stringify({ text: 'ok ' + i }), now);
+    }
+  });
+
+  const agent = new ManagementAgent(store, new ManagementService(store, new RuleService(store), new TaskCommands(store)));
+  const actor = resolvePrincipalActor(store, principalId, undefined, undefined, 'web');
+  const seen = [], get = store.get.bind(store), all = store.all.bind(store);
+  store.get = (sql, ...args) => { seen.push(sql); return get(sql, ...args); };
+  store.all = (sql, ...args) => { seen.push(sql); return all(sql, ...args); };
+
+  const first = agent.historyPage(actor, 'c-plan', { limit: 15 });
+  const older = agent.historyPage(actor, 'c-plan', { before: first.oldest_cursor, limit: 15 });
+  const poll = agent.streamPoll(actor, 'c-plan', first.latest_sequence);
+  store.get = get; store.all = all;
+
+  assert.equal(first.messages.length, 15);
+  assert.equal(first.has_older, true);
+  assert.equal(older.messages.length, 10);
+  assert.equal(older.has_older, false);
+  assert.equal(older.oldest_cursor, null);
+  assert.equal(poll.has_active, false, 'constructor marks stale running turns interrupted on startup');
+
+  const plan = sql => all('EXPLAIN QUERY PLAN ' + sql).map(row => row.detail).join(' | ');
+  const messagePages = seen.filter(sql => /SELECT m\.rowid AS _rowid,m\.\* FROM management_messages m/.test(sql));
+  assert.equal(messagePages.length, 2);
+  for (const sql of messagePages) {
+    const p = plan(sql);
+    assert.match(p, /SEARCH m USING INDEX management_messages_conv_rev/, p);
+    assert.doesNotMatch(p, /TEMP B-TREE/, p);
+  }
+  const eventPages = seen.filter(sql => /FROM management_events e\s+WHERE e\.message_id IN/.test(sql));
+  assert.equal(eventPages.length, 2);
+  for (const sql of eventPages) {
+    const p = plan(sql);
+    assert.match(p, /SEARCH e USING INDEX management_events_message_seq/, p);
+    assert.doesNotMatch(p, /\bSCAN e\b/, p);
+  }
+  const latestQueries = seen.filter(sql => /AS latest_sequence FROM/.test(sql));
+  assert.equal(latestQueries.length, 2);
+  for (const sql of latestQueries) {
+    const p = plan(sql);
+    assert.match(p, /SEARCH m USING INDEX management_messages_conv_rev/, p);
+    assert.match(p, /SEARCH e USING COVERING INDEX management_events_message_seq/, p);
+  }
+  const activeChecks = seen.filter(sql => /SELECT 1 FROM management_messages m WHERE m\.conversation_id=\?.*state IN \('pending','running','paused','queued'\)/.test(sql));
+  assert.equal(activeChecks.length, 1);
+  assert.match(plan(activeChecks[0]), /SEARCH m USING (?:COVERING )?INDEX management_messages_active/, plan(activeChecks[0]));
+  // streamPoll never fetches 100 history message rows.
+  assert.equal(seen.some(sql => /SELECT \* FROM management_messages/.test(sql)), false);
 });

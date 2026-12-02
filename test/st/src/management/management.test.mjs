@@ -463,3 +463,195 @@ test('a safe shutdown keeps console messages: one sent while paused waits, a run
   }
   assert.equal(h.store.get("SELECT count(*) n FROM management_messages WHERE state IN ('paused','queued')").n,0);
 });
+
+test('management conversation history supports reverse turn pagination past 100 turns, prunes superseded text deltas, respects authorization_revision fences, and keeps after/stream compatible', async t => {
+  const { h, admin, member } = await managementFixture(t);
+  const owner = await member('paged-owner', { repository_ids: ['101'] });
+  const other = await member('paged-other', { repository_ids: ['101'] });
+  const convId = (await owner.client('/api/management/conversations', 'POST', { scope: 'project:101' })).value.conversation.id;
+  const foreignConvId = (await other.client('/api/management/conversations', 'POST', { scope: 'project:101' })).value.conversation.id;
+  const principalId = h.store.get('SELECT id FROM principals WHERE user_id=?', owner.id).id;
+  const rev1 = h.store.get('SELECT authorization_revision FROM principals WHERE id=?', principalId).authorization_revision;
+  const baseTime = Date.parse('2026-11-20T00:00:00.000Z');
+
+  // Seed 125 messages in a single transaction to verify paging past the legacy 100-message cap.
+  h.store.transaction(() => {
+    const addMsg = (id, src, content, state, at, conv = convId, rev = rev1) => {
+      h.store.run('INSERT INTO management_messages(id,conversation_id,source_message,input,state,authorization_revision,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)',
+        id, conv, src, JSON.stringify({ content }), state, rev, at, at);
+    };
+    const addEv = (mid, type, data, at) => {
+      h.store.run('INSERT INTO management_events(message_id,type,data,created_at) VALUES(?,?,?,?)', mid, type, JSON.stringify(data), at);
+    };
+    // Foreign conversation row interleaved to guarantee cross-conversation isolation.
+    addMsg('foreign-m0', 'foreign-0', 'foreign secret', 'completed', new Date(baseTime).toISOString(), foreignConvId, 1);
+    addEv('foreign-m0', 'reply', { text: 'foreign reply' }, new Date(baseTime).toISOString());
+
+    for (let i = 1; i <= 125; i++) {
+      const id = `turn-${String(i).padStart(3, '0')}`;
+      const at = new Date(baseTime + i * 1000).toISOString();
+      if (i === 123) {
+        // Multi-step turn: intermediate prose before tool_call MUST survive (coalesced), while deltas before reply are skipped.
+        addMsg(id, `src-${i}`, `第 ${i} 轮提问`, 'completed', at);
+        addEv(id, 'running', {}, at);
+        addEv(id, 'model_start', { turn: 0 }, at);
+        addEv(id, 'text', { delta: '先检查', provisional: true }, at);
+        addEv(id, 'text', { delta: '任务状态。', provisional: true }, at);
+        addEv(id, 'tool_call', { call_id: 'c123', name: 'management_query', arguments: { operation: 'list_tasks' } }, at);
+        addEv(id, 'tool_result', { call_id: 'c123', name: 'management_query', result: { tasks: [] } }, at);
+        addEv(id, 'progress', { notice: 'compacted' }, at);
+        addEv(id, 'message', { text: '阶段进展 1', sequence: 1 }, at);
+        addEv(id, 'model_start', { turn: 1 }, at);
+        addEv(id, 'text', { delta: '失败的草稿', provisional: true }, at);
+        addEv(id, 'model_retry', { retry: 1, retries: 2, error: 'timeout', delay_ms: 100 }, at);
+        addEv(id, 'text', { delta: '最终', provisional: true }, at);
+        addEv(id, 'text', { delta: '回答 123', provisional: true }, at);
+        addEv(id, 'reply', { text: '最终回答 123' }, at);
+        addEv(id, 'done', { state: 'completed' }, at);
+      } else if (i === 124) {
+        // Stopped turn without reply: partial streamed text MUST be retained (coalesced).
+        addMsg(id, `src-${i}`, `第 ${i} 轮提问`, 'stopped', at);
+        addEv(id, 'running', {}, at);
+        addEv(id, 'model_start', { turn: 0 }, at);
+        addEv(id, 'text', { delta: '部分输出 A ', provisional: true }, at);
+        addEv(id, 'text', { delta: '部分输出 B', provisional: true }, at);
+        addEv(id, 'stopped', { notice: '已停止' }, at);
+      } else {
+        addMsg(id, `src-${i}`, `第 ${i} 轮提问`, 'completed', at);
+        addEv(id, 'running', {}, at);
+        addEv(id, 'model_start', { turn: 0 }, at);
+        addEv(id, 'text', { delta: `增量1-${i}`, provisional: true }, at);
+        addEv(id, 'text', { delta: `增量2-${i}`, provisional: true }, at);
+        addEv(id, 'reply', { text: `完整回答 ${i}` }, at);
+        addEv(id, 'done', { state: 'completed' }, at);
+      }
+    }
+  });
+
+  const maxSeq = h.store.get('SELECT max(e.sequence) AS s FROM management_events e JOIN management_messages m ON m.id=e.message_id WHERE m.conversation_id=?', convId).s;
+
+  // 1. Latest page (default limit=15 via ?limit=15) returns only turns 111..125 in chronological order and only their events.
+  const first = await owner.client(`/api/management/conversations/${convId}/events?limit=15`);
+  assert.equal(first.status, 200, JSON.stringify(first.value));
+  assert.equal(first.value.messages.length, 15);
+  assert.equal(first.value.messages[0].id, 'turn-111');
+  assert.equal(first.value.messages.at(-1).id, 'turn-125');
+  assert.equal(first.value.has_older, true);
+  assert.ok(Number.isSafeInteger(first.value.oldest_cursor) && first.value.oldest_cursor > 0);
+  assert.equal(first.value.latest_sequence, maxSeq);
+  const firstIds = new Set(first.value.messages.map(m => m.id));
+  assert.ok(first.value.events.every(e => firstIds.has(e.message_id)), 'events are strictly scoped to returned messages');
+
+  // Verify terminal delta pruning and preservation rules.
+  const turn125Events = first.value.events.filter(e => e.message_id === 'turn-125');
+  assert.deepEqual(turn125Events.map(e => e.type), ['running', 'model_start', 'reply', 'done'], 'superseded text deltas are skipped');
+  const turn123Events = first.value.events.filter(e => e.message_id === 'turn-123');
+  assert.deepEqual(turn123Events.map(e => e.type), ['running', 'model_start', 'text', 'tool_call', 'tool_result', 'progress', 'message', 'model_start', 'model_retry', 'reply', 'done']);
+  assert.equal(turn123Events.find(e => e.type === 'text').data.delta, '先检查任务状态。', 'intermediate prose before tool_call is coalesced and preserved');
+  const turn124Events = first.value.events.filter(e => e.message_id === 'turn-124');
+  assert.deepEqual(turn124Events.map(e => e.type), ['running', 'model_start', 'text', 'stopped']);
+  assert.equal(turn124Events.find(e => e.type === 'text').data.delta, '部分输出 A 部分输出 B', 'partial text on stopped turn without reply is preserved');
+
+  // 2. Walk backwards through ALL 125 messages using before & before_rowid, exceeding the old 100-message cap.
+  const collected = [...first.value.messages];
+  let cursor = first.value.oldest_cursor;
+  let useAlias = true;
+  while (cursor !== null) {
+    const param = useAlias ? 'before_rowid' : 'before';
+    useAlias = !useAlias;
+    const page = await owner.client(`/api/management/conversations/${convId}/events?${param}=${cursor}&limit=50`);
+    assert.equal(page.status, 200, JSON.stringify(page.value));
+    assert.ok(page.value.messages.length > 0 && page.value.messages.length <= 50);
+    const pageIds = new Set(page.value.messages.map(m => m.id));
+    assert.ok(page.value.events.every(e => pageIds.has(e.message_id)));
+    assert.ok(page.value.events.every(e => e.type !== 'text'), 'all earlier single-step completed turns skip streaming text deltas');
+    collected.unshift(...page.value.messages);
+    if (page.value.has_older) {
+      assert.ok(Number.isSafeInteger(page.value.oldest_cursor) && page.value.oldest_cursor < cursor);
+      cursor = page.value.oldest_cursor;
+    } else {
+      assert.equal(page.value.oldest_cursor, null);
+      cursor = null;
+    }
+  }
+  assert.equal(collected.length, 125);
+  assert.deepEqual(collected.map(m => m.id), Array.from({ length: 125 }, (_, i) => `turn-${String(i + 1).padStart(3, '0')}`));
+
+  // 3. Invalid pagination queries fail closed with 400 invalid_pagination.
+  for (const qs of ['limit=0', 'limit=51', 'limit=abc', 'before=0', 'before=-1', 'before=1.5', 'after=0&limit=15', 'after=0&before=10', 'before=10&before_rowid=10', 'stream=1&limit=15']) {
+    const bad = await owner.client(`/api/management/conversations/${convId}/events?${qs}`);
+    assert.equal(bad.status, 400, qs);
+    assert.equal(bad.value.error, 'invalid_pagination', qs);
+  }
+
+  // 4. Legacy ?after= and ?stream=1&after= stay backward compatible, and stream returns only events after latest_sequence.
+  const legacyAtTip = await owner.client(`/api/management/conversations/${convId}/events?after=${maxSeq}`);
+  assert.equal(legacyAtTip.status, 200);
+  assert.deepEqual(legacyAtTip.value.events, []);
+  assert.equal(legacyAtTip.value.has_more, false);
+  assert.equal(legacyAtTip.value.next_after, maxSeq);
+  h.store.run('INSERT INTO management_events(message_id,type,data,created_at) VALUES(?,?,?,?)',
+    'turn-125', 'progress', JSON.stringify({ notice: 'compacted' }), new Date(baseTime + 200_000).toISOString());
+  const streamRes = await fetch(`${h.admin}/api/management/conversations/${convId}/events?stream=1&after=${maxSeq}`, { headers: { Cookie: owner.client.cookie() } });
+  assert.equal(streamRes.status, 200);
+  const streamedLines = (await streamRes.text()).trim().split('\n').filter(Boolean).map(line => JSON.parse(line));
+  assert.equal(streamedLines.length, 1);
+  assert.equal(streamedLines[0].type, 'progress');
+  assert.ok(streamedLines[0].sequence > maxSeq);
+
+  // 5. Cross-principal and authorization_revision fence isolation.
+  assert.equal((await other.client(`/api/management/conversations/${convId}/events?limit=15`)).status, 404);
+  h.store.run('UPDATE principals SET authorization_revision=authorization_revision+1 WHERE id=?', principalId);
+  const afterFence = await owner.client(`/api/management/conversations/${convId}/events?limit=15`);
+  assert.equal(afterFence.status, 200);
+  assert.deepEqual(afterFence.value.messages, []);
+  assert.deepEqual(afterFence.value.events, []);
+  assert.equal(afterFence.value.has_older, false);
+  assert.equal(afterFence.value.oldest_cursor, null);
+  assert.equal(afterFence.value.latest_sequence, 0);
+  // Passing an old cursor from before the authorization revision must never bypass the fence.
+  const oldCursorProbe = await owner.client(`/api/management/conversations/${convId}/events?before=${first.value.oldest_cursor}&limit=15`);
+  assert.equal(oldCursorProbe.status, 200);
+  assert.deepEqual(oldCursorProbe.value.messages, []);
+  assert.deepEqual(oldCursorProbe.value.events, []);
+  assert.equal(oldCursorProbe.value.has_older, false);
+
+  // 6. Snapshot consistency: historyPage runs inside one store.transaction and never returns a latest_sequence ahead of returned events.
+  const snapConv = (await owner.client('/api/management/conversations', 'POST', { scope: 'project:101' })).value.conversation.id;
+  const rev2 = h.store.get('SELECT authorization_revision FROM principals WHERE id=?', principalId).authorization_revision;
+  const snapAt = new Date(baseTime + 500_000).toISOString();
+  h.store.run('INSERT INTO management_messages(id,conversation_id,source_message,input,state,authorization_revision,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)',
+    'snap-turn', snapConv, 'snap-1', JSON.stringify({ content: '流式快照测试' }), 'running', rev2, snapAt, snapAt);
+  h.store.run('INSERT INTO management_events(message_id,type,data,created_at) VALUES(?,?,?,?)', 'snap-turn', 'running', '{}', snapAt);
+  const seqBeforeReply = h.store.get("SELECT max(sequence) AS s FROM management_events WHERE message_id='snap-turn'").s;
+  const snapAgent = new ManagementAgent(h.store, service(h));
+  const snapActor = resolvePrincipalActor(h.store, principalId, undefined, undefined, 'web');
+  let txCount = 0, injected = false;
+  const origTx = h.store.transaction.bind(h.store), origAll = h.store.all.bind(h.store);
+  h.store.transaction = fn => { txCount++; return origTx(fn); };
+  // Inject a reply+done right after the page events query returns to prove latest_sequence never skips an unreturned event.
+  h.store.all = (sql, ...args) => {
+    const rows = origAll(sql, ...args);
+    if (!injected && /FROM management_events e\s+WHERE e\.message_id IN/.test(sql)) {
+      injected = true;
+      h.store.run('INSERT INTO management_events(message_id,type,data,created_at) VALUES(?,?,?,?)', 'snap-turn', 'reply', JSON.stringify({ text: '并发写入的回复' }), snapAt);
+      h.store.run('INSERT INTO management_events(message_id,type,data,created_at) VALUES(?,?,?,?)', 'snap-turn', 'done', JSON.stringify({ state: 'completed' }), snapAt);
+      h.store.run("UPDATE management_messages SET state='completed',updated_at=? WHERE id='snap-turn'", snapAt);
+    }
+    return rows;
+  };
+  let snapPage;
+  try {
+    snapPage = snapAgent.historyPage(snapActor, snapConv, { limit: 15 });
+  } finally {
+    h.store.transaction = origTx;
+    h.store.all = origAll;
+  }
+  assert.equal(txCount, 1, 'historyPage reads inside a single transaction');
+  assert.equal(injected, true);
+  assert.equal(snapPage.events.some(e => e.type === 'reply'), false, 'reply arrived after the events read');
+  assert.equal(snapPage.latest_sequence, seqBeforeReply, 'latest_sequence must not advance past returned events');
+  const followUp = await owner.client(`/api/management/conversations/${snapConv}/events?after=${snapPage.latest_sequence}`);
+  assert.equal(followUp.status, 200);
+  assert.ok(followUp.value.events.some(e => e.type === 'reply' && e.data.text === '并发写入的回复'), 'follow-up ?after= receives the interleaved reply');
+});

@@ -27,7 +27,26 @@ export class ManagementApi {
     const conversation=/^\/api\/management\/conversations\/([a-f0-9]+)(?:\/(messages|events)(?:\/([a-f0-9]+)\/(stop))?)?$/.exec(path);
     if(conversation){
       const id=conversation[1]!;
-      if(method==='GET')return this.agent.history(actor,id,Number(url.searchParams.get('after')??0));
+      if(method==='GET'){
+        const afterRaw=url.searchParams.get('after');
+        const beforeRaw=url.searchParams.get('before');
+        const beforeRowidRaw=url.searchParams.get('before_rowid');
+        const limitRaw=url.searchParams.get('limit');
+        if(beforeRaw!==null&&beforeRowidRaw!==null)fail(400,'invalid_pagination');
+        const cursorBeforeRaw=beforeRaw??beforeRowidRaw;
+        const parseNonNegInt=(raw:string|null):number|undefined=>{
+          if(raw===null)return undefined;
+          if(!/^\d+$/.test(raw))fail(400,'invalid_pagination');
+          const value=Number(raw);
+          if(!Number.isSafeInteger(value))fail(400,'invalid_pagination');
+          return value;
+        };
+        if(cursorBeforeRaw!==null||limitRaw!==null){
+          if(afterRaw!==null)fail(400,'invalid_pagination');
+          return this.agent.historyPage(actor,id,{before:parseNonNegInt(cursorBeforeRaw),limit:parseNonNegInt(limitRaw)});
+        }
+        return this.agent.history(actor,id,parseNonNegInt(afterRaw)??0);
+      }
       if(method==='POST'&&conversation[2]==='messages'){
         if(conversation[4]==='stop'){fields(input,[]);return this.agent.stop(actor,id,conversation[3]!);}
         return this.agent.send(actor,id,input);
@@ -46,17 +65,22 @@ export class ManagementApi {
   }
   async stream(actor:ActorContext,url:URL,res:ServerResponse):Promise<void>{
     const match=/^\/api\/management\/conversations\/([a-f0-9]+)\/events$/.exec(url.pathname);if(!match)fail(404,'not_found');
-    const id=match![1]!;let after=Number(url.searchParams.get('after')??0);
-    this.agent.history(actor,id,after);
+    if(url.searchParams.has('before')||url.searchParams.has('before_rowid')||url.searchParams.has('limit'))fail(400,'invalid_pagination');
+    const afterRaw=url.searchParams.get('after');
+    if(afterRaw!==null&&(!/^\d+$/.test(afterRaw)||!Number.isSafeInteger(Number(afterRaw))))fail(400,'invalid_pagination');
+    const id=match![1]!;let after=afterRaw===null?0:Number(afterRaw);
+    let page=this.agent.streamPoll(actor,id,after);
     res.writeHead(200,{'Content-Type':'application/x-ndjson; charset=utf-8','X-Accel-Buffering':'no'});
     const until=Date.now()+25000;
-    while(!res.destroyed&&Date.now()<until){
+    while(!res.destroyed){
+      for(const event of page.events){res.write(JSON.stringify(event)+'\n');after=Number(event.sequence);}
+      if(!page.has_more&&!page.title_pending&&!page.has_active)break;
+      if(Date.now()>=until)break;
+      if(!page.has_more)await new Promise(resolve=>setTimeout(resolve,200));
+      if(res.destroyed)break;
       assertCurrent(actor);
-      const page=this.agent.history(actor,id,after);
-      for(const event of page.events as Json[]){res.write(JSON.stringify(event)+'\n');after=Number(event.sequence);}
-      // A message kept by a safe shutdown (#1463) is still unfinished: the stream stays open for it as for a running one.
-      if(!page.has_more&&!page.title_pending&&!(page.messages as Json[]).some(m=>['pending','running','paused','queued'].includes(String(m.state))))break;
-      await new Promise(resolve=>setTimeout(resolve,200));
+      // A message kept by a safe shutdown (#1463) is still unfinished: streamPoll keeps has_active true for paused/queued too.
+      page=this.agent.streamPoll(actor,id,after);
     }res.end();
   }
   /** The Manager editor on the roles page uses exactly the same command handler and audit as the conversation. */

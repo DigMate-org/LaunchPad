@@ -42,6 +42,8 @@ async function renderManagement(panel, projectId = null, onActivity = () => {}, 
   });
   layout.append(sidebar, main); panel.append(layout);
   const feed = element('div', '', 'management-feed'); feed.setAttribute('aria-label', '管理会话记录'); feed.setAttribute('role', 'log'); feed.setAttribute('aria-live', 'polite');
+  const historyBar = element('div', '', 'management-history-bar'); historyBar.hidden = true;
+  const turnsList = element('div', '', 'management-turns');
   const welcome = element('div', '', 'management-welcome');
   const welcomeRecommendations = element('div', '', 'management-recommendations');
   welcomeRecommendations.dataset.testid = 'management-recommendations';
@@ -50,7 +52,7 @@ async function renderManagement(panel, projectId = null, onActivity = () => {}, 
   welcomeRecommendationList.setAttribute('aria-label', '推荐列表');
   welcomeRecommendations.append(element('p', '推荐列表', 'management-recommendations-label'), welcomeRecommendationList);
   welcome.append(element('span', '✦', 'management-welcome-icon'), element('p', '你的项目工作台', 'management-eyebrow'), element('h3', '一起推进下一步'), element('p', '查进展、找原因、调整配置。执行过程和结果都会在这里实时呈现。', 'muted'), welcomeRecommendations);
-  feed.append(welcome);
+  feed.append(historyBar, turnsList, welcome);
   const feedWrap = element('div', '', 'management-feed-wrap'), latest = button('↓ 回到最新消息', () => { flushMarkdown(true); scrollOutput(true); }, 'quiet management-latest');
   latest.addEventListener('pointerdown', event => event.preventDefault());
   latest.hidden = true; feedWrap.append(feed, latest); main.append(sessionToolbar, feedWrap);
@@ -71,8 +73,11 @@ async function renderManagement(panel, projectId = null, onActivity = () => {}, 
   send.type = 'submit'; send.disabled = true; stopButton.hidden = true;
   const footer = element('div', '', 'management-input-footer'), controls = element('div', '', 'actions');
   controls.append(stopButton, send); footer.append(element('span', '支持 Markdown · Ctrl / ⌘ + Enter 发送', 'muted'), controls); input.append(recommendationBar, message, footer); main.append(input);
-  let conversation = null, cursor = 0, active = null, reading = null, scopeGeneration = 0, streamController = null;
+  const HISTORY_PAGE_SIZE = 15, TOP_LOAD_THRESHOLD = 120;
+  let conversation = null, cursor = 0, active = null, reading = null, scopeGeneration = 0, streamController = null, olderController = null;
   let disposed = false, opening = false, submitting = false, historyReady = false, followOutput = true, unseenOutput = false, renderFrame = 0;
+  let loadedInitial = false, hasOlder = false, oldestCursor = null, loadingOlder = false, olderError = null, loadedOlderOnce = false, initialTurnCount = 0;
+  let lastScrollTop = 0, expectedScrollTop = null, historyBarKey = '';
   let dynamicRecommendations = null, sessionItems = [];
   const pendingMarkdown = new Set(), recommendationButtons = new Set();
   const drafts = new Map(), turns = new Map(), messages = new Map();
@@ -146,14 +151,81 @@ async function renderManagement(panel, projectId = null, onActivity = () => {}, 
     return selection && !selection.isCollapsed && (node.contains(selection.anchorNode) || node.contains(selection.focusNode));
   };
   const holdingReading = () => selectedWithin(feed) || document.activeElement === message && message.value.length > 0;
+  function setFeedScrollTop(nextTop) {
+    const before = feed.scrollTop;
+    feed.scrollTop = nextTop;
+    const after = feed.scrollTop;
+    lastScrollTop = after;
+    if (after !== before) expectedScrollTop = after;
+  }
+  function updateHistoryBar() {
+    if (!loadedInitial || !turns.size) {
+      if (historyBarKey === 'hidden') return;
+      historyBarKey = 'hidden';
+      historyBar.hidden = true; delete historyBar.dataset.state; historyBar.replaceChildren();
+      return;
+    }
+    if (loadingOlder) {
+      if (historyBarKey === 'loading') return;
+      historyBarKey = 'loading';
+      historyBar.hidden = false; historyBar.dataset.state = 'loading';
+      historyBar.replaceChildren(element('span', '正在加载更早记录…', 'management-history-text'));
+      return;
+    }
+    if (olderError) {
+      const reason = readErrorText(olderError), key = 'error:' + reason;
+      if (historyBarKey === key) return;
+      historyBarKey = key;
+      historyBar.hidden = false; historyBar.dataset.state = 'error';
+      const msg = element('span', '加载更早记录失败：' + reason, 'management-history-text view-error');
+      const retry = button('重试', () => { void loadOlderHistory(); }, 'quiet management-history-action');
+      historyBar.replaceChildren(msg, retry);
+      return;
+    }
+    if (hasOlder) {
+      if (historyBarKey === 'more') return;
+      historyBarKey = 'more';
+      historyBar.hidden = false; historyBar.dataset.state = 'more';
+      const more = button('加载更早记录', () => { void loadOlderHistory(); }, 'quiet management-history-action');
+      historyBar.replaceChildren(more);
+      return;
+    }
+    if (loadedOlderOnce || initialTurnCount > 0) {
+      if (historyBarKey === 'end') return;
+      historyBarKey = 'end';
+      historyBar.hidden = false; historyBar.dataset.state = 'end';
+      historyBar.replaceChildren(element('span', '已显示全部历史', 'management-history-text'));
+      return;
+    }
+    if (historyBarKey === 'hidden') return;
+    historyBarKey = 'hidden';
+    historyBar.hidden = true; delete historyBar.dataset.state; historyBar.replaceChildren();
+  }
   feed.addEventListener('scroll', () => {
-    followOutput = feed.scrollHeight - feed.scrollTop - feed.clientHeight < 64;
+    const currentTop = feed.scrollTop;
+    if (expectedScrollTop !== null && Math.abs(currentTop - expectedScrollTop) <= 1) {
+      expectedScrollTop = null;
+      lastScrollTop = currentTop;
+      followOutput = feed.scrollHeight - currentTop - feed.clientHeight < 64;
+      if (followOutput && !holdingReading()) { unseenOutput = false; latest.hidden = true; }
+      return;
+    }
+    expectedScrollTop = null;
+    const scrolledUp = currentTop < lastScrollTop;
+    lastScrollTop = currentTop;
+    followOutput = feed.scrollHeight - currentTop - feed.clientHeight < 64;
     if (followOutput && !holdingReading()) { unseenOutput = false; latest.hidden = true; }
+    if (loadedInitial && hasOlder && !loadingOlder && !olderError
+        && feed.scrollHeight > feed.clientHeight
+        && currentTop <= TOP_LOAD_THRESHOLD
+        && (scrolledUp || currentTop === 0)) {
+      void loadOlderHistory();
+    }
   });
   const scrollOutput = (force = false) => {
     if (force) followOutput = true;
     else if (holdingReading()) followOutput = false;
-    if (followOutput) { feed.scrollTop = feed.scrollHeight; unseenOutput = false; }
+    if (followOutput) { setFeedScrollTop(feed.scrollHeight); unseenOutput = false; }
     latest.hidden = !unseenOutput;
   };
   function flushMarkdown(force = false) {
@@ -165,7 +237,7 @@ async function renderManagement(panel, projectId = null, onActivity = () => {}, 
       renderManagementMarkdown(item.body, item.text); pendingMarkdown.delete(item); rendered = true;
     }
     if (rendered) unseenOutput = true;
-    if (!followOutput) feed.scrollTop = top;
+    if (!followOutput) setFeedScrollTop(top);
     scrollOutput();
   }
   const scheduleMarkdown = () => { if (!renderFrame) renderFrame = requestAnimationFrame(() => flushMarkdown()); };
@@ -194,7 +266,7 @@ async function renderManagement(panel, projectId = null, onActivity = () => {}, 
     pendingPreview = close; slot.replaceChildren(drawn.box); drawn.box.scrollIntoView({ block: 'nearest' });
     return drawn;
   }
-  const turn = id => {
+  const turn = (id, container = turnsList) => {
     if (turns.has(id)) return turns.get(id);
     welcome.hidden = true; syncRecommendationVisibility();
     const record = messages.get(id), item = element('article', '', 'management-turn'), request = record?.input;
@@ -220,7 +292,7 @@ async function renderManagement(panel, projectId = null, onActivity = () => {}, 
     meta.append(element('strong', '管理助手'), badge, elapsed, activity, copy, copyStatus);
     const progress = element('details', '', 'management-progress'), progressSummary = element('summary', '执行进展'), stepsBody = element('div', '', 'management-steps');
     progress.hidden = true; progress.open = true; progress.append(progressSummary, stepsBody);
-    const replies = element('div', '', 'management-replies'); content.append(meta, progress, replies); assistant.append(avatar, content); item.append(assistant); feed.append(item);
+    const replies = element('div', '', 'management-replies'); content.append(meta, progress, replies); assistant.append(avatar, content); item.append(assistant); container.append(item);
     const value = { item, replies, badge, elapsed, activity, lastActivity: NaN, copy, answers: [], progress, progressSummary, stepsBody, steps: [], notes: 0, provisional: null,
       state: record?.state ?? 'pending', stage: '正在连接助手', startedAt: record?.created_at ?? new Date().toISOString(), finishedAt: record?.updated_at, notice: null };
     turns.set(id, value); paintTurn(value); return value;
@@ -370,7 +442,7 @@ async function renderManagement(panel, projectId = null, onActivity = () => {}, 
       finally { view.busy = false; repaint(); }
     }
     repaint();
-    void refresh();
+    if (!['succeeded', 'failed', 'rejected'].includes(view.receipt.state)) void refresh();
     return view;
   }
   const output = (parent, label, value, receipt = false) => {
@@ -397,9 +469,9 @@ async function renderManagement(panel, projectId = null, onActivity = () => {}, 
     }
     parent.append(box); return box;
   };
-  function event(row) {
-    if (row.sequence <= cursor) return; cursor = row.sequence;
-    const data = row.data, currentTurn = turn(row.message_id), replies = currentTurn.replies, at = Date.parse(row.created_at);
+  function applyEvent(row, { historical = false, batchMarkdown = null, container = turnsList } = {}) {
+    const data = row.data, currentTurn = turn(row.message_id, container), replies = currentTurn.replies, at = Date.parse(row.created_at);
+    const writeMarkdown = item => { if (historical && batchMarkdown) batchMarkdown.add(item); else queueMarkdown(item); };
     if (Number.isFinite(at) && !(at <= currentTurn.lastActivity)) currentTurn.lastActivity = at;
     if (row.type === 'running' || row.type === 'model_start') {
       currentTurn.state = 'running'; currentTurn.stage = data.turn > 0 ? '正在整理结果' : '正在分析请求';
@@ -421,7 +493,7 @@ async function renderManagement(panel, projectId = null, onActivity = () => {}, 
       const receipt = data.result;
       const step = currentTurn.steps.find(item => data.call_id ? item.id === data.call_id : item.name === data.name && item.state === 'running') ?? toolStep(currentTurn, data, row.sequence);
       const ownStep = ['start_own_task', 'continue_own_task', 'list_own_tasks'].includes(step.name);
-      if (step.name === 'start_repository' && receipt?.state === 'started' && receipt.repository?.id) {
+      if (!historical && step.name === 'start_repository' && receipt?.state === 'started' && receipt.repository?.id) {
         if (!projects.some(p => String(p.id) === String(receipt.repository.id))) projects.push({ id: String(receipt.repository.id), full_name: receipt.repository.full_name, enabled: true, configuration_gaps: [] });
         const pendingIndex = pendingRepositories.findIndex(r => String(r.id) === String(receipt.repository.id));
         if (pendingIndex >= 0) pendingRepositories.splice(pendingIndex, 1);
@@ -434,27 +506,28 @@ async function renderManagement(panel, projectId = null, onActivity = () => {}, 
       if (receipt.operation) commandReceipt(replies, receipt, step, next => { setStepState(step, next.state); paintTurn(currentTurn); });
       else output(step.detail, ownStep ? '独立任务结果' : '查询事实', receipt, true);
       currentTurn.stage = '正在整理结果';
-      onActivity(!!active, true);
+      if (!historical) onActivity(!!active, true);
     } else if (row.type === 'reply') {
-      const item = answer(currentTurn); item.text = data.text; queueMarkdown(item); finishAnswer(currentTurn);
-      onActivity(!!active, true);
+      const item = answer(currentTurn); item.text = data.text; writeMarkdown(item); finishAnswer(currentTurn);
+      if (!historical) onActivity(!!active, true);
     } else if (row.type === 'message') {
       // A progress message the assistant sent while working (#435): its own labelled entry, in order, before the final answer.
       finishAnswer(currentTurn);
       const item = answer(currentTurn); item.node.classList.add('management-progress-message');
       item.node.prepend(element('span', '进展消息 ' + data.sequence, 'management-progress-label'));
-      item.text = data.text; queueMarkdown(item); finishAnswer(currentTurn);
-      currentTurn.stage = '已发送进展'; onActivity(!!active, true);
+      item.text = data.text; writeMarkdown(item); finishAnswer(currentTurn);
+      currentTurn.stage = '已发送进展'; if (!historical) onActivity(!!active, true);
     } else if (row.type === 'model_retry') {
       // The failed attempt's partial answer is not the answer: drop it, the retry writes a new one.
       if (currentTurn.provisional) {
         pendingMarkdown.delete(currentTurn.provisional);
+        batchMarkdown?.delete(currentTurn.provisional);
         currentTurn.provisional.node.remove(); currentTurn.provisional = null;
       }
       currentTurn.stage = `模型暂时没有响应，正在重试（第 ${data.retry}/${data.retries} 次）`;
     } else if (row.type === 'text') {
-      const item = answer(currentTurn); item.text += data.delta ?? ''; queueMarkdown(item);
-      currentTurn.stage = '正在回复'; showStatus('助手正在回复…');
+      const item = answer(currentTurn); item.text += data.delta ?? ''; writeMarkdown(item);
+      currentTurn.stage = '正在回复'; if (!historical) showStatus('助手正在回复…');
     } else if (row.type === 'tool_error') {
       const step = currentTurn.steps.find(item => data.call_id ? item.id === data.call_id : item.name === data.name && item.state === 'running') ?? toolStep(currentTurn, data, row.sequence);
       setStepState(step, currentTurn.state === 'stopped' ? 'interrupted' : 'failed');
@@ -467,9 +540,73 @@ async function renderManagement(panel, projectId = null, onActivity = () => {}, 
         currentTurn.notice = element('p', row.type === 'stopped' ? '已停止后续处理。已提交的操作仍保留结果，请在执行进展中核对。' : data.notice ? '这次处理未完成：' + data.notice : data.detail ? '这次处理未完成：' + data.detail + '（' + data.error + '）' : '这次处理未完成：' + data.error + '。可以检查管理助手的模型与权限配置后继续。', 'management-run-notice');
         replies.append(currentTurn.notice);
       }
-      onActivity(!!active, true);
+      if (!historical) onActivity(!!active, true);
     }
-    paintTurn(currentTurn); unseenOutput = true; scrollOutput();
+    paintTurn(currentTurn);
+  }
+  function event(row) {
+    if (row.sequence <= cursor) return; cursor = row.sequence;
+    applyEvent(row, { historical: false });
+    unseenOutput = true; scrollOutput();
+  }
+  // Renders a page of historical turns off-screen with synchronous Markdown so prepend can compensate scrollHeight accurately.
+  function renderHistoryBatch(pageMessages, pageEvents, { prepend = false } = {}) {
+    const batchNodes = [], batchMarkdown = new Set(), batchIds = new Set(), addedMessages = [];
+    const collector = { append(node) { batchNodes.push(node); } };
+    for (const msg of pageMessages || []) {
+      if (turns.has(msg.id)) continue;
+      messages.set(msg.id, msg);
+      batchIds.add(msg.id);
+      addedMessages.push(msg);
+      turn(msg.id, collector);
+    }
+    for (const row of pageEvents || []) {
+      if (!batchIds.has(row.message_id)) continue;
+      applyEvent(row, { historical: true, batchMarkdown, container: collector });
+    }
+    for (const msg of addedMessages) {
+      const value = turns.get(msg.id);
+      if (!value) continue;
+      if (!unfinished(msg.state)) finishTurn(value, msg.state, msg.updated_at);
+      else {
+        if (updating(msg.state)) value.state = msg.state;
+        paintTurn(value);
+      }
+    }
+    for (const item of batchMarkdown) renderManagementMarkdown(item.body, item.text);
+    batchMarkdown.clear();
+    if (!batchNodes.length) return 0;
+    if (prepend) turnsList.prepend(...batchNodes);
+    else turnsList.append(...batchNodes);
+    return batchNodes.length;
+  }
+  async function loadOlderHistory() {
+    if (!conversation || !loadedInitial || loadingOlder || !hasOlder || !oldestCursor || disposed) return;
+    const id = conversation, generation = scopeGeneration, before = oldestCursor;
+    loadingOlder = true; olderError = null; updateHistoryBar();
+    const controller = new AbortController();
+    olderController = controller;
+    try {
+      const page = await api(endpoint + '/conversations/' + id + '/events?before=' + encodeURIComponent(before) + '&limit=' + HISTORY_PAGE_SIZE, 'GET', undefined, { signal: controller.signal });
+      if (!alive(generation) || conversation !== id) return;
+      updateConversationItem(page.conversation);
+      const prevScrollHeight = feed.scrollHeight, prevScrollTop = feed.scrollTop;
+      renderHistoryBatch(page.messages, page.events, { prepend: true });
+      hasOlder = !!page.has_older;
+      oldestCursor = page.oldest_cursor ?? null;
+      loadedOlderOnce = true;
+      loadingOlder = false;
+      updateHistoryBar();
+      const delta = feed.scrollHeight - prevScrollHeight;
+      if (delta !== 0) setFeedScrollTop(Math.max(0, prevScrollTop + delta));
+    } catch (err) {
+      if (!alive(generation) || conversation !== id) return;
+      loadingOlder = false;
+      olderError = err;
+      updateHistoryBar();
+    } finally {
+      if (olderController === controller) olderController = null;
+    }
   }
   async function read() {
     if (reading || !conversation || disposed) return reading;
@@ -479,25 +616,53 @@ async function renderManagement(panel, projectId = null, onActivity = () => {}, 
       try {
         while (alive(generation) && conversation === id) {
           streamController = new AbortController();
-          const page = await api(endpoint + '/conversations/' + id + '/events?after=' + cursor, 'GET', undefined, { signal: streamController.signal });
-          if (!alive(generation) || conversation !== id) return;
-          updateConversationItem(page.conversation);
-          for (const message of page.messages) messages.set(message.id, message);
-          for (const row of page.events) event(row);
-          const pending = page.messages.find(message => unfinished(message.state));
-          // The idle controls can shrink the feed after the reader has already returned to the bottom.
-          const atLatest = followOutput && !unseenOutput && feed.scrollHeight - feed.scrollTop - feed.clientHeight <= 1;
-          active = pending?.id ?? null; historyReady = !page.has_more; updateBusy();
-          if (page.has_more) continue;
-          for (const message of page.messages) {
-            const value = turn(message.id);
-            if (!unfinished(message.state)) finishTurn(value, message.state, message.updated_at);
-            else if (updating(message.state)) { value.state = message.state; paintTurn(value); }
+          let pending = null, titlePending = false;
+          if (!loadedInitial) {
+            const page = await api(endpoint + '/conversations/' + id + '/events?limit=' + HISTORY_PAGE_SIZE, 'GET', undefined, { signal: streamController.signal });
+            if (!alive(generation) || conversation !== id) return;
+            updateConversationItem(page.conversation);
+            renderHistoryBatch(page.messages, page.events, { prepend: false });
+            const latestSeq = Number(page.latest_sequence ?? 0);
+            if (Number.isFinite(latestSeq) && latestSeq > cursor) cursor = latestSeq;
+            hasOlder = !!page.has_older;
+            oldestCursor = page.oldest_cursor ?? null;
+            initialTurnCount = turns.size;
+            loadedInitial = true;
+            updateHistoryBar();
+            pending = (page.messages || []).find(message => unfinished(message.state)) ?? null;
+            titlePending = !!page.title_pending;
+            active = pending?.id ?? null; historyReady = true; updateBusy();
+            if (pending) showStatus('处理中 · 可以继续写草稿，离开助手页后仍会继续');
+            else showStatus('就绪 · 操作结果可在执行进展中核对');
+            followOutput = true; unseenOutput = false; latest.hidden = true;
+            setFeedScrollTop(feed.scrollHeight);
+          } else {
+            const page = await api(endpoint + '/conversations/' + id + '/events?after=' + cursor, 'GET', undefined, { signal: streamController.signal });
+            if (!alive(generation) || conversation !== id) return;
+            updateConversationItem(page.conversation);
+            const pageMessages = page.messages || [];
+            const eventMessageIds = new Set((page.events || []).filter(row => row.sequence > cursor).map(row => row.message_id));
+            const relevantMessages = pageMessages.filter(msg =>
+              turns.has(msg.id) || eventMessageIds.has(msg.id) || unfinished(msg.state) || (!hasOlder && !turns.size));
+            for (const message of relevantMessages) messages.set(message.id, message);
+            for (const row of page.events || []) event(row);
+            pending = pageMessages.find(message => unfinished(message.state)) ?? null;
+            titlePending = !!page.title_pending;
+            // The idle controls can shrink the feed after the reader has already returned to the bottom.
+            const atLatest = followOutput && !unseenOutput && feed.scrollHeight - feed.scrollTop - feed.clientHeight <= 1;
+            active = pending?.id ?? null; historyReady = !page.has_more; updateBusy();
+            if (page.has_more) continue;
+            for (const message of relevantMessages) {
+              const value = turn(message.id);
+              if (!unfinished(message.state)) finishTurn(value, message.state, message.updated_at);
+              else if (updating(message.state)) { value.state = message.state; paintTurn(value); }
+            }
+            updateHistoryBar();
+            if (pending) showStatus('处理中 · 可以继续写草稿，离开助手页后仍会继续');
+            else showStatus('就绪 · 操作结果可在执行进展中核对');
+            if (atLatest) scrollOutput(true);
           }
-          if (pending) showStatus('处理中 · 可以继续写草稿，离开助手页后仍会继续');
-          else showStatus('就绪 · 操作结果可在执行进展中核对');
-          if (atLatest) scrollOutput(true);
-          if (!pending && !page.title_pending) break;
+          if (!pending && !titlePending) break;
           streamController = new AbortController();
           const response = await fetch(endpoint + '/conversations/' + id + '/events?stream=1&after=' + cursor, { signal: streamController.signal });
           if (!response.ok) throw new Error('读取运行流失败，请重新连接。');
@@ -561,8 +726,13 @@ async function renderManagement(panel, projectId = null, onActivity = () => {}, 
   }
   async function openConversation(create = false, selected = null) {
     if (conversation) drafts.set(conversation, message.value);
-    const generation = ++scopeGeneration; streamController?.abort(); conversation = null; active = null; submitting = false; historyReady = false; opening = true; dynamicRecommendations = null;
-    cursor = 0; turns.clear(); messages.clear(); pendingMarkdown.clear(); followOutput = true; unseenOutput = false; latest.hidden = true; reconnect.hidden = true; feed.replaceChildren(welcome); welcome.hidden = false; message.value = '';
+    const generation = ++scopeGeneration; streamController?.abort(); olderController?.abort(); olderController = null;
+    conversation = null; active = null; submitting = false; historyReady = false; opening = true; dynamicRecommendations = null;
+    loadedInitial = false; hasOlder = false; oldestCursor = null; loadingOlder = false; olderError = null; loadedOlderOnce = false; initialTurnCount = 0;
+    cursor = 0; lastScrollTop = 0; expectedScrollTop = null; historyBarKey = '';
+    turns.clear(); messages.clear(); pendingMarkdown.clear(); followOutput = true; unseenOutput = false; latest.hidden = true; reconnect.hidden = true;
+    historyBar.hidden = true; delete historyBar.dataset.state; historyBar.replaceChildren();
+    turnsList.replaceChildren(); welcome.hidden = false; message.value = '';
     syncRecommendations(); updateBusy();
     // The list on screen is the previous scope's (or the previous pick) until the new one arrives: none of it is current now.
     for (const choose of conversations.querySelectorAll('[aria-current]')) choose.removeAttribute('aria-current');
@@ -622,7 +792,7 @@ async function renderManagement(panel, projectId = null, onActivity = () => {}, 
         if (refreshed?.projects?.[0]) projects.push(refreshed.projects[0]);
       }
       if (!available(value)) {
-        scopeGeneration++; streamController?.abort(); send.disabled = true;
+        scopeGeneration++; streamController?.abort(); olderController?.abort(); olderController = null; send.disabled = true;
         showAccessError(Object.assign(new Error('当前账号无权管理这个项目。'), { code: 'scope_forbidden' })); return;
       }
       setSessionsOpen(false);
@@ -633,6 +803,6 @@ async function renderManagement(panel, projectId = null, onActivity = () => {}, 
     draft(text) { message.value = text; if (conversation) drafts.set(conversation, text); message.focus(); },
     setRecommendations(items) { syncRecommendations(items); },
     applyOnboarding() { return applyQueuedOnboarding(); },
-    dispose() { disposed = true; scopeGeneration++; streamController?.abort(); clearInterval(elapsedTimer); cancelAnimationFrame(renderFrame); document.removeEventListener('selectionchange', selectionChanged); pendingMarkdown.clear(); recommendationButtons.clear(); drafts.clear(); }
+    dispose() { disposed = true; scopeGeneration++; streamController?.abort(); olderController?.abort(); olderController = null; clearInterval(elapsedTimer); cancelAnimationFrame(renderFrame); document.removeEventListener('selectionchange', selectionChanged); pendingMarkdown.clear(); recommendationButtons.clear(); drafts.clear(); }
   };
 }

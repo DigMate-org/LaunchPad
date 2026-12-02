@@ -152,6 +152,77 @@ export class ManagementAgent {
     return {conversation_id:id,scope:row.scope,conversation,title_pending:this.titling.get(id)===scoped.authorization_revision,
       messages:messages.map(m=>({...m,input:JSON.parse(m.input)})),events:events.map(e=>({...e,data:JSON.parse(e.data)})),next_after:events.at(-1)?.sequence??after,has_more:events.length===100};
   }
+  /** Reverse-paged turn history (#1489): fetches only the requested page of messages and their events from one snapshot. */
+  historyPage(actor:ActorContext,id:string,options:{before?:number;limit?:number}={}):Json{
+    const {actor:scoped,row}=this.conversation(actor,id);
+    const limit=options.limit??15,before=options.before;
+    if(!Number.isSafeInteger(limit)||limit<1||limit>50)fail(400,'invalid_pagination');
+    if(before!==undefined&&(!Number.isSafeInteger(before)||before<1))fail(400,'invalid_pagination');
+    const [fence,revision]=this.fence(row,scoped);
+    return this.store.transaction(()=>{
+      const latestRow=this.store.get(
+        `SELECT coalesce(max(last_seq),0) AS latest_sequence FROM (
+           SELECT (SELECT e.sequence FROM management_events e WHERE e.message_id=m.id ORDER BY e.sequence DESC LIMIT 1) AS last_seq
+           FROM management_messages m WHERE m.conversation_id=?${fence}
+         )`,
+        id,...revision,
+      );
+      const rawMessages=this.store.all(
+        `SELECT m.rowid AS _rowid,m.* FROM management_messages m WHERE m.conversation_id=?${fence}${before!==undefined?' AND m.rowid<?':''}
+         ORDER BY m.rowid DESC LIMIT ?`,
+        id,...revision,...(before!==undefined?[before]:[]),limit+1,
+      );
+      const hasOlder=rawMessages.length>limit;
+      if(hasOlder)rawMessages.splice(limit);
+      rawMessages.reverse();
+      const oldestCursor=hasOlder&&rawMessages.length?Number(rawMessages[0]!._rowid):null;
+      const messageIds=rawMessages.map(m=>String(m.id));
+      const rawEvents=messageIds.length?this.store.all(
+        `SELECT e.sequence,e.message_id,e.type,e.data,e.created_at FROM management_events e
+         WHERE e.message_id IN (${messageIds.map(()=>'?').join(',')}) ORDER BY e.sequence`,
+        ...messageIds,
+      ):[];
+      // Never let latest_sequence advance past the events actually covered by this read snapshot.
+      const snapshotLatest=Number(latestRow?.latest_sequence??0);
+      const returnedLatest=rawEvents.length?Number(rawEvents.at(-1)!.sequence):0;
+      const latestSequence=Math.max(snapshotLatest,returnedLatest);
+      const events=pruneHistoryEvents(rawEvents);
+      const conversation=this.store.get(`SELECT ${conversationFields} FROM management_conversations c WHERE c.id=?`,...revision,...revision,id);
+      return {
+        conversation_id:id,
+        scope:row.scope,
+        conversation,
+        title_pending:this.titling.get(id)===scoped.authorization_revision,
+        messages:rawMessages.map(({_rowid,...m})=>({...m,input:JSON.parse(m.input)})),
+        events,
+        has_older:hasOlder,
+        oldest_cursor:oldestCursor,
+        latest_sequence:latestSequence,
+      };
+    });
+  }
+  /** Lightweight poll for NDJSON streaming (#1489): reads only new events and active status without scanning history messages. */
+  streamPoll(actor:ActorContext,id:string,after=0):{events:Json[];next_after:number;has_more:boolean;has_active:boolean;title_pending:boolean}{
+    const {actor:scoped,row}=this.conversation(actor,id);
+    if(!Number.isSafeInteger(after)||after<0)fail(400,'invalid_pagination');
+    const [fence,revision]=this.fence(row,scoped);
+    const events=this.store.all(
+      `SELECT e.* FROM management_events e JOIN management_messages m ON m.id=e.message_id
+       WHERE m.conversation_id=?${fence} AND e.sequence>? ORDER BY e.sequence LIMIT 100`,
+      id,...revision,after,
+    );
+    const hasActive=!!this.store.get(
+      `SELECT 1 FROM management_messages m WHERE m.conversation_id=?${fence} AND m.state IN ('pending','running','paused','queued') LIMIT 1`,
+      id,...revision,
+    );
+    return {
+      events:events.map(e=>({...e,data:JSON.parse(e.data)})),
+      next_after:events.at(-1)?.sequence??after,
+      has_more:events.length===100,
+      has_active:hasActive,
+      title_pending:this.titling.get(id)===scoped.authorization_revision,
+    };
+  }
   private async nameConversation(base:ActorContext,conversation:string,message:string,model:AgentModel):Promise<void>{
     const {row,actor}=this.conversation(base,conversation);
     const revision=actor.authorization_revision;
@@ -750,6 +821,51 @@ export class ManagementAgent {
 export function messageSourceKind(source:unknown):'web_console'|'feishu_private_chat'|'timer'{
   const value=String(source??'');
   return value.startsWith('feishu:')?'feishu_private_chat':value.startsWith('schedule:')?'timer':'web_console';
+}
+/**
+ * Compacts streaming `text` deltas per message for paged history reads (#1489):
+ * - Deltas superseded by `reply` or discarded by `model_retry` are dropped without parsing their JSON.
+ * - Intermediate prose before tool calls/progress messages and partial answers on stopped/failed/interrupted or
+ *   in-flight turns are coalesced into a single `text` event so nothing displayed to the reader is lost.
+ */
+function pruneHistoryEvents(rawEvents:Row[]):Json[]{
+  const byMessage=new Map<string,Row[]>();
+  for(const row of rawEvents){
+    const key=String(row.message_id);
+    let list=byMessage.get(key);
+    if(!list){list=[];byMessage.set(key,list);}
+    list.push(row);
+  }
+  const kept:Json[]=[];
+  const parseEvent=(row:Row):Json=>({sequence:row.sequence,message_id:row.message_id,type:row.type,data:JSON.parse(row.data),created_at:row.created_at});
+  for(const rows of byMessage.values()){
+    const pendingText:Row[]=[];
+    const flushText=()=>{
+      if(!pendingText.length)return;
+      if(pendingText.length===1)kept.push(parseEvent(pendingText[0]!));
+      else{
+        let delta='';
+        for(const row of pendingText){
+          const parsed=JSON.parse(row.data);
+          if(typeof parsed?.delta==='string')delta+=parsed.delta;
+        }
+        const last=pendingText.at(-1)!;
+        kept.push({sequence:last.sequence,message_id:last.message_id,type:'text',data:{delta,provisional:true},created_at:last.created_at});
+      }
+      pendingText.length=0;
+    };
+    for(const row of rows){
+      if(row.type==='text'){pendingText.push(row);continue;}
+      if(row.type==='reply'||row.type==='model_retry'){pendingText.length=0;kept.push(parseEvent(row));continue;}
+      if(row.type==='model_start'||row.type==='tool_call'||row.type==='message'||row.type==='paused'||row.type==='done'||row.type==='error'||row.type==='stopped'){
+        flushText();kept.push(parseEvent(row));continue;
+      }
+      kept.push(parseEvent(row));
+    }
+    flushText();
+  }
+  kept.sort((a,b)=>Number(a.sequence)-Number(b.sequence));
+  return kept;
 }
 /** A person's computer fence: their principal, the conversation's tenant and their current authorization revision. */
 export function personFence(store:Store,principal:string,tenant:string):string{return digest(JSON.stringify(['person',principal,tenant,revision(store,principal)]));}

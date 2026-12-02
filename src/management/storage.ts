@@ -23,8 +23,11 @@ export function managementStorage(store: Store): void {
       source_message TEXT NOT NULL,input TEXT NOT NULL,state TEXT NOT NULL,authorization_revision INTEGER NOT NULL,
       created_at TEXT NOT NULL,updated_at TEXT NOT NULL,UNIQUE(conversation_id,source_message));
     CREATE INDEX IF NOT EXISTS management_message_activity ON management_messages(conversation_id,authorization_revision,updated_at);
+    CREATE INDEX IF NOT EXISTS management_messages_conv_rev ON management_messages(conversation_id,authorization_revision);
+    CREATE INDEX IF NOT EXISTS management_messages_active ON management_messages(conversation_id,authorization_revision) WHERE state IN ('pending','running','paused','queued');
     CREATE TABLE IF NOT EXISTS management_events(sequence INTEGER PRIMARY KEY AUTOINCREMENT,message_id TEXT NOT NULL REFERENCES management_messages(id),
       type TEXT NOT NULL,data TEXT NOT NULL,created_at TEXT NOT NULL);
+    CREATE INDEX IF NOT EXISTS management_events_message_seq ON management_events(message_id,sequence);
     CREATE TABLE IF NOT EXISTS task_execution_configs(task_id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
       revision INTEGER NOT NULL,snapshot TEXT NOT NULL,created_at TEXT NOT NULL);
   `);

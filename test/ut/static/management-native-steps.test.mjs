@@ -40,7 +40,7 @@ async function replayedTurns(turns) {
   const console = loadConsole(['static/app.js', 'static/views.js', 'static/project.js', 'static/management.js'], (_, path) => {
     if (path === '/api/management/query') return [200, { projects: [{ id: '101', full_name: 'acme/alpha', enabled: true, configuration_gaps: [] }], pending_repositories: [] }];
     if (path === '/api/management/conversations') return [200, { conversations: [conversation] }];
-    if (path === '/api/management/conversations/c1/events?after=0') return [200, { conversation, messages, events, has_more: false, title_pending: false }];
+    if (path === '/api/management/conversations/c1/events?limit=15') return [200, { conversation, messages, events, has_older: false, oldest_cursor: null, latest_sequence: sequence, title_pending: false }];
     return [404, { error: 'not_found' }];
   });
   console.run(`me = { id: 'u1', csrf_token: 'csrf' }; var getSelection = () => null;
