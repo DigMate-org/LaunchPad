@@ -46,7 +46,7 @@ function modelCapabilitiesEditor(model, after) {
   mode.addEventListener('change', () => {sync(); if(mode.value === 'manual') void query();});
   search.addEventListener('input', () => void query()); sync();
   form.append(title, note(`当前：${match?.entry?.ref || ({ambiguous:'多个候选，请手动选择',disabled:'已取消匹配',unavailable:'目录不可用',missing:'指定条目已不存在'}[match?.state] || '未匹配')} · ${match?.fetched_at ? timeText(match.fetched_at) : '无快照'}`), field('目录匹配',mode), searchField,pick,results,
-    note('留空的能力值继承目录；没有匹配时使用 128000 上下文、8192 最大输出、非推理模型、默认允许尝试图像输入。保存只影响新请求，不改写历史。'));
+    note('留空的能力值继承目录；没有匹配时使用 128000 上下文、32768 最大输出、默认允许尝试图像输入（已知推理模型家族默认识别为推理模型，其余默认非推理模型）。保存只影响新请求，不改写历史。'));
   for (const [name, caption] of [['context_window','上下文窗口（token）'],['max_output_tokens','最大输出（token）']]) {
     const value = input(name, manual[name] ?? '', {type:'number',min:1,max:name === 'context_window'?32000000:16000000,step:1,placeholder:String(effective?.[name] ?? '')}); form.append(field(caption,value));
   }

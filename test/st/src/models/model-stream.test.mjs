@@ -28,7 +28,7 @@ async function fixture(t, { failures = 0 } = {}) {
     const body = JSON.parse(options.body);
     assert.equal(body.stream, true);
     assert.deepEqual(body.stream_options, { include_usage: true });
-    assert.equal(body.max_completion_tokens, 8192);
+    assert.equal(body.max_completion_tokens, 32768);
     assert.ok(!('max_tokens' in body));
     if (failures-- > 0) return new Response(JSON.stringify({ error: { message: 'busy' } }), { status: 503, headers: { 'Content-Type': 'application/json' } });
     signal = options.signal;

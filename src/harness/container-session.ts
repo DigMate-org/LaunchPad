@@ -25,6 +25,7 @@ import { COMPATIBLE_CLI_RANGES, DEFAULT_AGENT_TOOLS_ROOT, selectCompatibleCliVer
 import type { HarnessModelSource } from './subscription.js';
 import { sshAccess, type SshGrantPayload } from '../projects/ssh-access.js';
 import { secretAccess, type SecretGrantPayload } from '../projects/secret-access.js';
+import { DEFAULT_CONTEXT_WINDOW, DEFAULT_MAX_OUTPUT_TOKENS } from '../models/catalog.js';
 import { registerModelGatewaySession, type FileBackedModelProvider } from './model-gateway.js';
 import { LocalManager } from '../projects/local-manager.js';
 import { toHarnessSkillSetConfig } from '../roles/skill-store.js';
@@ -541,8 +542,11 @@ export async function withContainerHarnessSession<T, R>(
     ...(acp ? { acp_product: launch.acpProduct, acp_local_lease_ms: launch.acpLocalLeaseMs } : {}),
     ...(icode || workswarm ? { acp_model: {
       interface_type: launch.primaryModel?.protocol?.interface_type ?? 'openai-chat-completions',
-      context_window: launch.primaryModel?.capabilities?.context_window ?? 128000,
-      max_output_tokens: Math.min(spec.maxOutputTokens ?? 8192, launch.primaryModel?.capabilities?.max_output_tokens ?? 8192),
+      context_window: launch.primaryModel?.capabilities?.context_window ?? DEFAULT_CONTEXT_WINDOW,
+      max_output_tokens: (() => {
+        const modelMax = launch.primaryModel?.capabilities?.max_output_tokens ?? DEFAULT_MAX_OUTPUT_TOKENS;
+        return spec.maxOutputTokens !== undefined ? Math.min(spec.maxOutputTokens, modelMax) : modelMax;
+      })(),
       image_input: launch.primaryModel?.capabilities?.image_input ?? false,
     } } : {}),
     model_transport: localConfig ? 'local_config' : 'gateway',
@@ -560,7 +564,7 @@ export async function withContainerHarnessSession<T, R>(
     max_turns: spec.harnessAccess ? spec.harnessTurnLimit : launch.maxTurns ?? spec.maxTurns,
     execution_access: spec.harnessAccess,
     ...(skillSetConfig ? { skill_set: skillSetConfig } : {}),
-    max_output_tokens: launch.maxOutputTokens ?? spec.maxOutputTokens ?? 8192,
+    max_output_tokens: launch.maxOutputTokens ?? spec.maxOutputTokens ?? launch.primaryModel?.capabilities?.max_output_tokens ?? DEFAULT_MAX_OUTPUT_TOKENS,
     session_id: launch.sessionId ?? null,
     resume: Boolean(launch.resume),
     session_key: launch.sessionKey ?? spec.harnessSessionKey ?? 'default',

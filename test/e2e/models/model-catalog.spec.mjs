@@ -33,7 +33,7 @@ test('模型目录刷新、匹配与手动覆盖通过真实页面保存，失�
     await row.getByRole('button',{name:'能力与目录',exact:true}).click();dialog=page.locator('#model-capabilities');
     await page.setViewportSize({width:1440,height:900});
     await page.setViewportSize({width:390,height:844});expect(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth)).toBe(true);
-    await dialog.getByLabel('目录匹配',{exact:true}).selectOption('disabled');await dialog.getByRole('button',{name:'保存能力与目录',exact:true}).click();await expect(row).toContainText('最大输出 8192');await expect(row).toContainText('未定价');await expect(row).toContainText('图像输入（默认允许）');
+    await dialog.getByLabel('目录匹配',{exact:true}).selectOption('disabled');await dialog.getByRole('button',{name:'保存能力与目录',exact:true}).click();await expect(row).toContainText('最大输出 32768');await expect(row).toContainText('未定价');await expect(row).toContainText('图像输入（默认允许）');
     await row.getByRole('button',{name:'能力与目录',exact:true}).click();await page.locator('#model-capabilities').getByLabel('目录匹配',{exact:true}).selectOption('auto');await page.locator('#model-capabilities').getByRole('button',{name:'保存能力与目录',exact:true}).click();
     catalog.fetcher=async()=>{throw new Error('offline');};await page.getByRole('button',{name:'立即刷新目录',exact:true}).click();await expect(page.locator('.model-catalog-status')).toContainText('最近刷新失败');await expect(row).toContainText('最大输出 393216');
     await page.setViewportSize({width:1440,height:1000});await page.setViewportSize({width:390,height:844});

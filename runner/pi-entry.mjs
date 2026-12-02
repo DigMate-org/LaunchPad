@@ -6,7 +6,7 @@ import { localCommandResult, prepareLocalResults } from './tool-results.mjs';
 import {readFile,writeFile,rename,unlink,appendFile,mkdir} from 'node:fs/promises';
 import {piSessionDirectory,dropOtherSessions,prepareSessionDirectory} from './session-store.mjs';
 import {randomBytes} from 'node:crypto';
-import {createAgentSession,createExtensionRuntime,DefaultResourceLoader,createBashTool,createCodingTools,ModelRuntime,SessionManager,SettingsManager,estimateTokens} from '@earendil-works/pi-coding-agent';
+import {compact,createAgentSession,createExtensionRuntime,DefaultResourceLoader,createBashTool,createCodingTools,ModelRuntime,SessionManager,SettingsManager,estimateTokens} from '@earendil-works/pi-coding-agent';
 import {workspace as runnerWorkspace,notSelected} from './workspace.mjs';
 import {commandOptions} from './command-policy.mjs';
 import {startModelBridge} from './model-relay.mjs';
@@ -15,6 +15,7 @@ import {createRepositoryTool} from './repository-tool.mjs';
 import {createToolDispatch} from './tool-dispatch.mjs';
 import {createTokenExchange,createReadGrant} from './token-exchange.mjs';
 import {createToolResultGuard} from './repository-context.mjs';
+import {DEFAULT_MODEL_MAX_OUTPUT_TOKENS,computeCompactionSummaryReserve,installCompactionSafeguard} from './compaction-fallback.mjs';
 import {runSubagent} from './subagent.mjs';
 import {local,assistant,homeDirectory} from './paths.mjs';
 import {noSpace,toolDiskFull} from './disk.mjs';
@@ -48,10 +49,13 @@ const save=async value=>{value={...value,pid:process.pid,boot};await writeFile(d
 // reason a turn ended without its finishing call.
 let steps=0,session,nativeSessionId,recovery,finished,requestFailure,failureDetail,lastModelError,pendingImageRecovery=null;
 // reserve: tokens a later request needs beyond raw, such as a compaction summary.
-const modelCapabilities=config.model??{context_window:128000,max_output_tokens:8192,reasoning:false,image_input:true};
+const modelCapabilities=config.model??{context_window:128000,max_output_tokens:DEFAULT_MODEL_MAX_OUTPUT_TOKENS,reasoning:false,image_input:true};
 const modelSupportsImage=modelCapabilities.image_input!==false;
 const imageRequestLimit=Number.isSafeInteger(config.image_request_limit)&&config.image_request_limit>0?config.image_request_limit:IMAGE_REQUEST_LIMIT;
-const outputReserve=config.output_tokens??modelCapabilities.max_output_tokens;
+const rawOutputReserve=config.output_tokens??modelCapabilities.max_output_tokens;
+const outputReserve=Math.min(rawOutputReserve,Math.max(1,Math.floor(modelCapabilities.context_window/2)));
+const compactionSummaryReserve=computeCompactionSummaryReserve({contextWindow:modelCapabilities.context_window,outputReserve});
+let observedReasoning=Boolean(modelCapabilities.reasoning);
 const estimateRequestTokens=(raw,preAnalyzed)=>{
   let analysis=preAnalyzed;
   if(!analysis&&typeof raw==='string'&&(raw.includes('data:image/')||raw.includes('"type":"image"'))){
@@ -276,9 +280,19 @@ try{
     for(let i=0;i<tools.length;i++){const tool=tools[i];tools[i]={...tool,execute:async(...args)=>modelFacing(await tool.execute(...args))};}
     const {session:created}=await createAgentSession({cwd,agentDir:native?nativeDir:dir,modelRuntime:runtime,model:runtime.getModel(agent?subagentProviderId:providerId,modelId),resourceLoader:loader,
       tools:[...builtin,...tools.map(tool=>tool.name)],customTools:tools,sessionManager,settingsManager});
+    installCompactionSafeguard({
+      session:created,
+      settingsManager,
+      modelCapabilities,
+      outputReserve,
+      isReasoningObserved:()=>observedReasoning,
+      cleanText:value=>secrets.text(String(value??'')),
+      writeEvent:event=>writeEvent(agent?{...event,agent}:event),
+      compactFn:compact,
+    });
     // The control plane binds the task's role instance to this session and file; the next run opens them again.
     if(!agent)await writeEvent({type:'session_bound',session_id:sessionManager.getSessionId(),recoveryMode:mode,transcript:sessionManager.getSessionFile(),messages:created.messages.length,native_tools:builtin,resources:{skills:loader.getSkills().skills.map(s=>s.name),context_files:loader.getAgentsFiles().agentsFiles.map(f=>f.path)}});
-    guard.check=createToolResultGuard({getMessages:()=>created.messages,tooLarge:modelRequestTooLarge,preserve:(name,value)=>repositoryTool('store_tool_result',{name,value}),renderRequest:async messages=>{
+    guard.check=createToolResultGuard({getMessages:()=>created.messages,tooLarge:modelRequestTooLarge,compactionSummaryTokens:compactionSummaryReserve,preserve:(name,value)=>repositoryTool('store_tool_result',{name,value}),renderRequest:async messages=>{
       // Let the same SDK serialize the projected request, then stop before any HTTP request or accounting.
       let raw;
       const stream=runtime.streamSimple(created.agent.state.model,{messages:await created.agent.convertToLlm(messages),tools:created.agent.state.tools},{
@@ -329,7 +343,9 @@ try{
           if(!agent)pendingImageRecovery=null;
           lastSentImages=[];
         }
-        void writeEvent({type:'model',step:agent?++own:++steps,...(agent?{agent}:{}),reasoning:m.content.filter(c=>c.type==='thinking').map(c=>c.thinking).join(''),content:m.content.filter(c=>c.type==='text').map(c=>c.text).join(''),tool_calls:m.content.filter(c=>c.type==='toolCall').map(c=>({id:c.id,name:c.name,arguments:JSON.stringify(c.arguments)}))});
+        const thinking=m.content.filter(c=>c.type==='thinking').map(c=>c.thinking).join('');
+        if(thinking)observedReasoning=true;
+        void writeEvent({type:'model',step:agent?++own:++steps,...(agent?{agent}:{}),reasoning:thinking,content:m.content.filter(c=>c.type==='text').map(c=>c.text).join(''),tool_calls:m.content.filter(c=>c.type==='toolCall').map(c=>({id:c.id,name:c.name,arguments:JSON.stringify(c.arguments)}))});
       }
     });
     return created;

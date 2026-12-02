@@ -14,7 +14,38 @@ export interface CatalogEntry {
   interface_type?: ModelInterfaceType; auth_header?: ModelAuthHeader;
 }
 export interface CatalogStatus {revision:number;fetched_at:string|null;last_attempt_at:string|null;last_error:string|null;rejected:number;skipped:number;source:string;entries:number}
-const defaults: Capabilities = { context_window: 128000, max_output_tokens: 8192, reasoning: false, image_input: true };
+export const DEFAULT_CONTEXT_WINDOW = 128000;
+export const DEFAULT_MAX_OUTPUT_TOKENS = 32768;
+export const DEFAULT_MODEL_CAPABILITIES: Readonly<Capabilities> = {
+  context_window: DEFAULT_CONTEXT_WINDOW,
+  max_output_tokens: DEFAULT_MAX_OUTPUT_TOKENS,
+  reasoning: false,
+  image_input: true,
+};
+const defaults: Capabilities = { ...DEFAULT_MODEL_CAPABILITIES };
+/**
+ * Default max_output_tokens for models without a catalog or manual limit.
+ * Uses 32768 on standard >=64k windows so reasoning models are not truncated at 8192,
+ * while clamping to half of smaller manually configured context windows.
+ */
+export function defaultMaxOutputTokensForContext(contextWindow: number): number {
+  if (!Number.isSafeInteger(contextWindow) || contextWindow < 1) return DEFAULT_MAX_OUTPUT_TOKENS;
+  return Math.min(DEFAULT_MAX_OUTPUT_TOKENS, Math.max(1, Math.floor(contextWindow / 2)));
+}
+/**
+ * Recognizes well-known reasoning/thinking model families when a custom-named variant
+ * (for example `DeepSeek-V4.1-Flash-1017`) misses exact models.dev catalog matching.
+ * Never overrides explicit catalog entries, disabled catalog mode, or manual overrides.
+ */
+export function inferReasoningModelName(modelName: string): boolean {
+  const name = normalizeModelName(String(modelName ?? ''));
+  if (!name) return false;
+  if (/(?:^|[-_])(?:thinking|reasoner|reasoning)(?:$|[-_])/.test(name)) return true;
+  if (/^deepseek(?:[-_]|$)/.test(name) && /(?:^|[-_])(?:r1|v4(?:[-_]|$)|flash|reasoner|thinking)/.test(name)) return true;
+  if (/^o[134](?:$|[-_])/.test(name)) return true;
+  if (/^(?:qwq|qvq|glm-z1)(?:$|[-_])/.test(name)) return true;
+  return false;
+}
 const object = (v: unknown): v is Record<string, any> => !!v && typeof v === 'object' && !Array.isArray(v);
 const positive = (v: unknown, max: number) => Number.isSafeInteger(v) && Number(v) > 0 && Number(v) <= max;
 const id = (v: unknown, max = 512): v is string => typeof v === 'string' && !!v && v.length <= max && !/[\s\x00-\x1f]/.test(v);
@@ -171,7 +202,12 @@ export function modelCapabilities(store:Store,model:{id:string;api_url:string;mo
   const catalog=modelCatalog(store),match=catalog.match(model),saved=store.get('SELECT capabilities FROM model_catalog_overrides WHERE model_id=?',model.id);
   const manual=saved?JSON.parse(saved.capabilities):{};
   const fromCatalog=match.entry?entryCapabilities(match.entry):undefined;
-  return { ...defaults,...fromCatalog,...manual,source:Object.keys(manual).length?'manual':match.entry?'catalog':'default',catalog:match };
+  const inferredReasoning=!fromCatalog&&match.mode!=='disabled'&&inferReasoningModelName(model.model_name);
+  const contextWindow=manual.context_window??fromCatalog?.context_window??defaults.context_window;
+  const maxOutputTokens=manual.max_output_tokens??fromCatalog?.max_output_tokens??defaultMaxOutputTokensForContext(contextWindow);
+  const reasoning=manual.reasoning??fromCatalog?.reasoning??(inferredReasoning?true:defaults.reasoning);
+  const imageInput=manual.image_input??fromCatalog?.image_input??defaults.image_input;
+  return { context_window:contextWindow,max_output_tokens:maxOutputTokens,reasoning,image_input:imageInput,source:Object.keys(manual).length?'manual':match.entry?'catalog':'default',catalog:match };
 }
 export function catalogPricing(store:Store,model:{id?:string;api_url:string;model_name:string}) {
   const entry=modelCatalog(store).match(model).entry;if(!entry?.cost)return null;
@@ -232,7 +268,9 @@ export function saveModelMetadata(store:Store,modelId:string,input:Json) {
   }
   const identity=store.get('SELECT api_url,model_name FROM models WHERE id=?',modelId)!;
   const entry=mode==='manual'?catalog.snapshot().find(e=>e.ref===ref):mode==='disabled'?undefined:catalog.match(identity as any).entry;
-  if((capabilities.max_output_tokens??entry?.capabilities.max_output_tokens??defaults.max_output_tokens)>(capabilities.context_window??entry?.capabilities.context_window??defaults.context_window))fail(400,'invalid_model_capabilities','max_output_tokens');
+  const effectiveContextWindow=capabilities.context_window??entry?.capabilities.context_window??defaults.context_window;
+  const effectiveMaxOutput=capabilities.max_output_tokens??entry?.capabilities.max_output_tokens??defaultMaxOutputTokensForContext(effectiveContextWindow);
+  if(effectiveMaxOutput>effectiveContextWindow)fail(400,'invalid_model_capabilities','max_output_tokens');
   store.run(`INSERT INTO model_catalog_overrides(model_id,mode,catalog_ref,capabilities,interface_type,auth_header) VALUES(?,?,?,?,?,?)
     ON CONFLICT(model_id) DO UPDATE SET mode=excluded.mode,catalog_ref=excluded.catalog_ref,capabilities=excluded.capabilities,interface_type=excluded.interface_type,auth_header=excluded.auth_header`,
     modelId,mode,ref,JSON.stringify(capabilities),interfaceType,authHeader);

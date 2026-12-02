@@ -9,9 +9,14 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { Store } from '../../../../dist/storage/database.js';
 import { Redactor, TaskError } from '../../../../dist/agent/common.js';
 import { Workspace } from '../../../../dist/agent/workspace.js';
+import { createServer } from 'node:http';
+import { once } from 'node:events';
 import { withContainerHarnessSession } from '../../../../dist/harness/container-session.js';
-import { prepareClaudeCode } from '../../../../dist/harness/claude-code.js';
-import { prepareCodex } from '../../../../dist/harness/codex.js';
+import { prepareClaudeCode, runClaudeCode } from '../../../../dist/harness/claude-code.js';
+import { prepareCodex, runCodex } from '../../../../dist/harness/codex.js';
+import { saveModelMetadata } from '../../../../dist/models/catalog.js';
+import { openModel } from '../../../../dist/agent/model.js';
+import { LocalManager } from '../../../../dist/projects/local-manager.js';
 import { roleHarness } from '../../../../dist/roles/harness.js';
 import { createToolDispatch } from '../../../../runner/tool-dispatch.mjs';
 import { refuseFull } from '../../../../runner/disk.mjs';
@@ -932,4 +937,139 @@ writeFileSync(process.env.FIXTURE_LOGIN_MARKER, JSON.stringify({
     assert.equal(lines[2], wrapperGh, shell);
     assert.equal(lines[3], process.execPath, shell);
   }
+});
+
+test('claude_code and codex preserve model capabilities.max_output_tokens when spec.maxOutputTokens is unset', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'bot-harness-cap-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+
+  const seenRequests = [];
+  const upstream = createServer(async (req, res) => {
+    let raw = ''; for await (const chunk of req) raw += chunk;
+    const body = JSON.parse(raw);
+    seenRequests.push({ path: req.url, body });
+    if (req.url.endsWith('/messages')) {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ id: 'msg_1', type: 'message', role: 'assistant', model: body.model, content: [{ type: 'text', text: 'ok' }], stop_reason: 'end_turn', usage: { input_tokens: 10, output_tokens: 5 } }));
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ id: 'resp_1', status: 'completed', output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'ok' }] }], usage: { input_tokens: 10, output_tokens: 5 } }));
+  });
+  upstream.listen(0, '127.0.0.1');
+  await once(upstream, 'listening');
+  t.after(() => new Promise(resolve => { upstream.close(resolve); upstream.closeAllConnections(); }));
+
+  const store = new Store(':memory:', randomBytes(32));
+  t.after(() => store.close());
+  store.run("INSERT INTO accounts VALUES('a','a','github_app','1','{}','now')");
+  store.run("INSERT INTO repositories VALUES('101','fixture/cap','o','a')");
+  store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,input,attempt) VALUES('t1','101','task.request','running','cap test','{}',1)");
+  store.run(
+    'INSERT INTO models(id,repository_id,api_url,model_name,api_key,version,updated_at) VALUES(?,?,?,?,?,?,?)',
+    'm-claude', '101', `http://127.0.0.1:${upstream.address().port}/v1`, 'claude-sonnet-4-5-20250929', store.secrets.seal({ value: 'sk-claude-64k' }, 'model:m-claude'), 1, 'now',
+  );
+  saveModelMetadata(store, 'm-claude', { interface_type: 'anthropic-messages', capabilities: { context_window: 200000, max_output_tokens: 65536, reasoning: true } });
+  store.run(
+    'INSERT INTO models(id,repository_id,api_url,model_name,api_key,version,updated_at) VALUES(?,?,?,?,?,?,?)',
+    'm-codex', '101', `http://127.0.0.1:${upstream.address().port}/v1`, 'gpt-5-codex-64k', store.secrets.seal({ value: 'sk-codex-64k' }, 'model:m-codex'), 1, 'now',
+  );
+  saveModelMetadata(store, 'm-codex', { interface_type: 'openai-responses', capabilities: { context_window: 200000, max_output_tokens: 65536, reasoning: true } });
+  const manager = new LocalManager('101', join(root, 'ws'));
+  t.after(() => manager.recover());
+  const env = await manager.call('PUT', '/v1/projects/101');
+  const wsId = hex48();
+  store.run('UPDATE tasks SET workspace_id=?,generation=? WHERE id=?', wsId, env.generation, 't1');
+  const task = store.get("SELECT * FROM tasks WHERE id='t1'");
+  const workspace = new Workspace(store, manager, task, new Redactor(), async () => {}, () => {});
+  assert.equal((await workspace.call('init', { type: 'workspace_init' })).initialized, true);
+  const finishTool = { type: 'function', function: { name: 'finish', description: 'finish', parameters: { type: 'object', properties: { ok: { type: 'boolean' } } } } };
+
+  // 1. Claude Code (production platform-model path): verify CLAUDE_CODE_MAX_OUTPUT_TOKENS and gateway max_tokens both preserve 65536.
+  const claudeMarker = join(root, 'claude-cap.json');
+  const claudeCli = join(root, 'claude-cap-cli.mjs');
+  writeFileSync(claudeCli, `#!/usr/bin/env node
+import { createInterface } from 'node:readline';
+import { writeFileSync } from 'node:fs';
+if (process.argv.includes('--version')) { console.log('2.1.319 (Claude Code)'); process.exit(0); }
+const arg = k => process.argv.includes(k) ? process.argv[process.argv.indexOf(k) + 1] : undefined;
+const sid = arg('--resume') ?? arg('--session-id') ?? 's1';
+for await (const line of createInterface({ input: process.stdin })) {
+  if (!line.trim()) continue;
+  const m = JSON.parse(line);
+  if (m.type !== 'user') continue;
+  const r = await fetch(process.env.ANTHROPIC_BASE_URL + '/v1/messages', {
+    method: 'POST',
+    headers: { 'x-api-key': process.env.ANTHROPIC_API_KEY, 'content-type': 'application/json' },
+    body: JSON.stringify({ model: arg('--model'), max_tokens: Number(process.env.CLAUDE_CODE_MAX_OUTPUT_TOKENS), messages: [{ role: 'user', content: 'hi' }] }),
+  });
+  await r.text();
+  writeFileSync(process.env.FIXTURE_CAP_MARKER, JSON.stringify({ envMax: process.env.CLAUDE_CODE_MAX_OUTPUT_TOKENS, status: r.status }));
+  process.stdout.write(JSON.stringify({ session_id: sid, type: 'system', subtype: 'init', model: arg('--model'), tools: ['mcp__bot__finish'], mcp_servers: [{ name: 'bot', status: 'connected' }] }) + '\\n');
+  process.stdout.write(JSON.stringify({ session_id: sid, type: 'result', subtype: 'success', is_error: false, result: 'done', num_turns: 1 }) + '\\n');
+  process.exit(0);
+}
+`, { mode: 0o755 });
+
+  const claudeModel = openModel(store, store.get("SELECT * FROM models WHERE id='m-claude'"));
+  const claudeSpec = {
+    store, task, model: claudeModel, redactor: new Redactor(), guard: async () => {},
+    runAccess: makeRunAccess(),
+    roleWorkspace: workspace,
+    containerOptions: {
+      executableOverride: { executable: claudeCli, version: '2.1.319' },
+      extraEnv: { FIXTURE_CAP_MARKER: claudeMarker },
+    },
+    runContext: () => ({ run_id: 'run-cap-claude', execution_context: { kind: 'writer', role: 'dev' } }),
+    system: 'probe', prompt: 'probe', tools: [finishTool],
+    finish: { name: 'finish', validate: v => v },
+  };
+  claudeSpec.harnessPreparation = await prepareClaudeCode(claudeSpec);
+  await runClaudeCode(claudeSpec, new AbortController().signal, () => {}).catch(err => {
+    if (!['claude_result_missing', 'claude_submission_missing', 'role_submission_required', 'claude_process_exited'].includes(err?.code)) throw err;
+  });
+  const claudeObserved = JSON.parse(readFileSync(claudeMarker, 'utf8'));
+  assert.equal(claudeObserved.envMax, '65536', 'CLAUDE_CODE_MAX_OUTPUT_TOKENS preserves model capability 65536');
+  assert.equal(claudeObserved.status, 200);
+  const claudeUpstream = seenRequests.find(r => r.path.endsWith('/messages'));
+  assert.equal(claudeUpstream?.body?.max_tokens, 65536, 'gateway forwards max_tokens=65536 without clamping to 8192/32768');
+
+  // 2. Codex (production platform-model path): verify gateway forwards max_output_tokens=65536 without clamping when spec.maxOutputTokens is unset.
+  const codexCli = join(root, 'codex-cap-cli.mjs');
+  writeFileSync(codexCli, `#!/usr/bin/env node
+import { createInterface } from 'node:readline';
+if (process.argv.includes('--version')) { console.log('codex-cli 0.166.0'); process.exit(0); }
+for await (const line of createInterface({ input: process.stdin })) {
+  if (!line.trim()) continue;
+  const m = JSON.parse(line);
+  if (m.method === 'initialize') {
+    const r = await fetch(process.env.OPENAI_BASE_URL + '/responses', {
+      method: 'POST',
+      headers: { authorization: 'Bearer ' + process.env.OPENAI_API_KEY, 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'gpt-5-codex-64k', input: 'hi', max_output_tokens: 65536 }),
+    });
+    await r.text();
+    process.exit(0);
+  }
+}
+`, { mode: 0o755 });
+
+  const codexModel = openModel(store, store.get("SELECT * FROM models WHERE id='m-codex'"));
+  const codexSpec = {
+    store, task, model: codexModel, redactor: new Redactor(), guard: async () => {},
+    runAccess: makeRunAccess(),
+    roleWorkspace: workspace,
+    containerOptions: {
+      executableOverride: { executable: codexCli, version: '0.166.0' },
+    },
+    runContext: () => ({ run_id: 'run-cap-codex', execution_context: { kind: 'writer', role: 'dev' } }),
+    system: 'probe', prompt: 'probe', tools: [finishTool],
+    finish: { name: 'finish', validate: v => v },
+  };
+  codexSpec.harnessPreparation = await prepareCodex(codexSpec);
+  await runCodex(codexSpec, new AbortController().signal, () => {}).catch(err => {
+    if (!['codex_result_missing', 'codex_submission_missing', 'role_submission_required', 'codex_connection_lost'].includes(err?.code)) throw err;
+  });
+  const codexUpstream = seenRequests.find(r => r.path.endsWith('/responses'));
+  assert.equal(codexUpstream?.body?.max_output_tokens, 65536, 'Codex gateway forwards max_output_tokens=65536 without clamping');
 });

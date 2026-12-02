@@ -113,7 +113,7 @@ test('legacy task role instances and assignment foreign keys survive the nullabl
   store.run("DELETE FROM tasks WHERE id='old-task'");assert.equal(store.get('SELECT count(*) n FROM role_instances').n,0);assert.equal(store.get('SELECT count(*) n FROM role_assignments').n,0);
 });
 test('conversation limits honor configured values beyond the default reply limit and preserve default output',async t=>{
-  for(const budget of [undefined,{id:'bounded',max_turns:200,max_output_tokens:32768}]){
+  for(const budget of [undefined,{id:'bounded',max_turns:200,max_output_tokens:16384}]){
     const f=await fixture(t,'scripted',budget);
     f.source.compact={input:{messages:[]},commit(){}};
     let replies=0;
@@ -123,7 +123,7 @@ test('conversation limits honor configured values beyond the default reply limit
     });
     await f.conversations.run(f.source);
     assert.equal(f.requests.length,budget?27:2);
-    assert.ok(f.requests.every(body=>body.max_completion_tokens===(budget?32768:8192)));
+    assert.ok(f.requests.every(body=>body.max_completion_tokens===(budget?16384:32768)));
   }
 });
 

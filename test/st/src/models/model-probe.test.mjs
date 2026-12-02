@@ -221,7 +221,7 @@ test('with no repository at all a super administrator adds, tests and deletes a 
   assert.ok(!JSON.stringify([created.value, tested.value, h.store.all('SELECT * FROM audit')]).includes(key));
 });
 
-test('task model calls use the shared address rule and keep their single 8192 output limit', async t => {
+test('task model calls use the shared address rule and keep their single 32768 output limit', async t => {
   const h = await harness(t), { admin } = await setup(h), a = await account(admin), fake = await upstream(t); await repository(admin, a.id, '101');
   const model = (await admin('/api/models', 'POST', { repository_id: '101', api_url: fake.origin + '/v1/chat/completions/', api_key: 'task-fixture-key', model_name: 'fixture' })).value.model;
   await admin('/api/repositories/101/policy', 'PATCH', { model_id: model.id });
@@ -238,7 +238,7 @@ test('task model calls use the shared address rule and keep their single 8192 ou
     const res = await fetch(gateway.model_gateway_url + '/v1/chat/completions', {
       method: 'POST',
       headers: { 'content-type': 'application/json', authorization: 'Bearer ' + gateway.run_token },
-      body: JSON.stringify({ model: config.model_name, stream: false, messages: [{ role: 'user', content: 'hi' }], max_tokens: 16384 }),
+      body: JSON.stringify({ model: config.model_name, stream: false, messages: [{ role: 'user', content: 'hi' }], max_tokens: 65536 }),
     });
     assert.equal(res.status, 200);
     await res.text();
@@ -255,7 +255,7 @@ test('task model calls use the shared address rule and keep their single 8192 ou
     adapter: piAdapter({ store: h.store, taskId: task.id, task, guard, workspace, redactor, config: { system: 'Review', prompt: '{}', tools: [] }, offered: () => true, complete: s => s.result }),
   });
   const call = fake.requests.find(r => r.method === 'POST');
-  assert.equal(call.path, '/v1/chat/completions'); assert.equal(call.body.max_tokens, 8192); assert.ok(!('max_completion_tokens' in call.body));
+  assert.equal(call.path, '/v1/chat/completions'); assert.equal(call.body.max_tokens, 32768); assert.ok(!('max_completion_tokens' in call.body));
 });
 
 test('draft provider tests reuse only an authorized saved key, require a version and never save the draft',async t=>{

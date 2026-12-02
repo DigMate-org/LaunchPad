@@ -8,6 +8,7 @@ import { type Redactor, stop, TaskError } from './common.js';
 import { requestModel, modelOutputTokens, type AgentModel } from './gateway.js';
 import type { ModelDelta } from './model-stream.js';
 import type { PiRoleEnvironment } from './pi.js';
+import { DEFAULT_MAX_OUTPUT_TOKENS } from '../models/catalog.js';
 import { isPaused, maintenancePaused } from '../maintenance/safe-shutdown.js';
 
 export interface AgentServices {
@@ -203,7 +204,7 @@ export async function runAgent<T>(spec: AgentSpec<T>): Promise<T> {
   spec = { ...spec, maxOutputTokens: modelOutputTokens(model,spec.maxOutputTokens) };
   spec.redactor.add(model.key);
   const previousRun=spec.task.trace_run_id;
-  const run=beginRun(spec.store,spec.task,spec.roleRun?.role==='qa'||spec.requestPrefix?.startsWith('acceptance:')?'acceptance':'execution',{requestPrefix:spec.requestPrefix??null,system:spec.redactor.text(spec.system),prompt:spec.redactor.text(spec.prompt),model:spec.modelTrace??{id:model.id,name:model.model,version:model.version,url:model.url},tools,maxTurns:spec.maxTurns??16,maxOutputTokens:spec.maxOutputTokens??8192,modelAttempts:attempts,bot_version:process.env.BOT_VERSION||'unknown',policy:taskConfiguration(spec.store,spec.task)?.policy??spec.store.get('SELECT * FROM policies WHERE repository_id=?',spec.task.repository_id)});
+  const run=beginRun(spec.store,spec.task,spec.roleRun?.role==='qa'||spec.requestPrefix?.startsWith('acceptance:')?'acceptance':'execution',{requestPrefix:spec.requestPrefix??null,system:spec.redactor.text(spec.system),prompt:spec.redactor.text(spec.prompt),model:spec.modelTrace??{id:model.id,name:model.model,version:model.version,url:model.url},tools,maxTurns:spec.maxTurns??16,maxOutputTokens:spec.maxOutputTokens??DEFAULT_MAX_OUTPUT_TOKENS,modelAttempts:attempts,bot_version:process.env.BOT_VERSION||'unknown',policy:taskConfiguration(spec.store,spec.task)?.policy??spec.store.get('SELECT * FROM policies WHERE repository_id=?',spec.task.repository_id)});
   spec.task.trace_run_id=run?.id;
   const services: AgentServices = {
     model, outputTokens:spec.maxOutputTokens, guard: spec.guard,

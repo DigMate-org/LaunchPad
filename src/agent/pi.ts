@@ -10,7 +10,7 @@ import { deliverMailboxToolReply } from '../roles/task-tools.js';
 import { sshAccess, type AssistantSshProvider, type SshGrantPayload } from '../projects/ssh-access.js';
 import { secretAccess, type AssistantSecretProvider, type SecretGrantPayload } from '../projects/secret-access.js';
 import { registerModelGatewaySession } from '../harness/model-gateway.js';
-import type { ModelInterfaceType } from '../models/catalog.js';
+import { DEFAULT_CONTEXT_WINDOW, DEFAULT_MAX_OUTPUT_TOKENS, type ModelInterfaceType } from '../models/catalog.js';
 import { consumePendingTaskUpdates } from '../review/bot-pr-wake.js';
 import { RUNNER_TRANSFER_CHUNK_BYTES } from '../../runner/command-policy.mjs';
 import { isPaused, pausedError } from '../maintenance/safe-shutdown.js';
@@ -201,7 +201,7 @@ export function piAdapter<T>(session: PiSession<T>) {
     redactor.add(model.key);
     config.model = model.capabilities
       ? { context_window: model.capabilities.context_window, max_output_tokens: model.capabilities.max_output_tokens, reasoning: model.capabilities.reasoning, image_input: model.capabilities.image_input !== false }
-      : { context_window: 128000, max_output_tokens: 8192, reasoning: false, image_input: true };
+      : { context_window: DEFAULT_CONTEXT_WINDOW, max_output_tokens: DEFAULT_MAX_OUTPUT_TOKENS, reasoning: false, image_input: true };
     config.model_name = model.model;
     config.model_interface_type = model.protocol?.interface_type ?? 'openai-chat-completions';
     config.output_tokens = outputTokens ?? config.model.max_output_tokens;
@@ -293,7 +293,7 @@ export function piAdapter<T>(session: PiSession<T>) {
       maxRequestBytes: maxImageBytes,
       maxOutputTokens: outputTokens ?? config.model.max_output_tokens,
       signal,
-      beforeRequest: async ({ format, body, rawBytes, isSubagent }) => {
+      beforeRequest: async ({ format, body, rawBytes, isSubagent, isCompaction }) => {
         const hasImages = hasImageContent(body);
         const maxBytes = hasImages ? maxImageBytes : requestLimit;
         if (rawBytes > maxBytes || (hasImages && textRequestBytes(body) > requestLimit)) {
@@ -320,6 +320,13 @@ export function piAdapter<T>(session: PiSession<T>) {
           stop('execution_interrupted', 'waiting_environment', '旧执行会话仍包含不再获准的任务管理工具；保留任务记录并在新工作区恢复。');
         }
         await session.checkpoint?.();
+        if (isCompaction) {
+          if (session.maxRequests !== undefined && requests >= session.maxRequests) {
+            stop('agent_turn_limit', 'failed', `Pi 会话达到 ${session.maxRequests} 次模型请求上限。`);
+          }
+          store.run('UPDATE tasks SET model_started=1 WHERE id=?', taskId);
+          return;
+        }
         const turn = requests++;
         if (session.maxRequests !== undefined) {
           if (turn >= session.maxRequests) stop('agent_turn_limit', 'failed', `Pi 会话达到 ${session.maxRequests} 次模型请求上限。`);
@@ -352,11 +359,11 @@ export function piAdapter<T>(session: PiSession<T>) {
         store.run('UPDATE tasks SET model_started=1 WHERE id=?', taskId);
       },
       onTextDelta: service ? async delta => { await service.text(delta); } : undefined,
-      onResponseComplete: (_summary, tap, isSubagent) => {
+      onResponseComplete: (_summary, tap, isSubagent, isCompaction) => {
         gatewayFailure.current = null;
         const msg = tap.assistantMessage();
         session.inspect?.(msg);
-        if (service && !isSubagent) service.responded(Boolean(msg.tool_calls?.length));
+        if (service && !isSubagent && !isCompaction) service.responded(Boolean(msg.tool_calls?.length));
       },
       onUpstreamHttpError: (status, detail) => {
         const said = detail ? '：' + redactor.text(detail).replace(/\s+/g, ' ').trim().slice(0, 320) : '';

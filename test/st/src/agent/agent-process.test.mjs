@@ -158,7 +158,7 @@ test('a relayed model request carries exactly one output limit, the field the ru
   await admin('/api/repositories/101/policy','PATCH',{model_id:model.id});
   h.store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,claim_token) VALUES('limit','101','review.pr','running','pr',4,'claim')");
   // Inbound limit fields and the single field expected on the wire.
-  const shapes=[[{max_completion_tokens:16384,max_tokens:16384},'max_completion_tokens',8192],[{max_completion_tokens:1024},'max_completion_tokens',1024],[{max_tokens:1024},'max_tokens',1024],[{},'max_completion_tokens',8192]];
+  const shapes=[[{max_completion_tokens:65536,max_tokens:65536},'max_completion_tokens',32768],[{max_completion_tokens:1024},'max_completion_tokens',1024],[{max_tokens:1024},'max_tokens',1024],[{},'max_completion_tokens',32768]];
   let configBytes=[],config,gateway={};
   const workspace={log:()=>{},call:async(_key,input)=>{
     if(input.type==='workspace_agent_gateway'){gateway=JSON.parse(Buffer.from(input.base64,'base64').toString('utf8'));return {written:true};}

@@ -40,7 +40,7 @@ test('manual selection, disabling and partial capability overrides keep model id
   const model=store.get("SELECT * FROM models WHERE id='m'");assert.equal(modelCapabilities(store,model).max_output_tokens,393216);assert.equal(catalogPricing(store,model).input_per_million,0.15);
   saveModelMetadata(store,'m',{capabilities:{reasoning:false,max_output_tokens:12000}});assert.equal(modelCapabilities(store,model).context_window,1048576);assert.equal(modelCapabilities(store,model).reasoning,false);
   saveModelMetadata(store,'m',{catalog:{mode:'manual',ref:'proxy/deepseek/deepseek-flash'}});assert.equal(catalogPricing(store,model).input_per_million,1);
-  saveModelMetadata(store,'m',{catalog:{mode:'disabled'},capabilities:{}});assert.equal(modelCapabilities(store,model).max_output_tokens,8192);assert.equal(catalogPricing(store,model),null);
+  saveModelMetadata(store,'m',{catalog:{mode:'disabled'},capabilities:{}});assert.equal(modelCapabilities(store,model).max_output_tokens,32768);assert.equal(catalogPricing(store,model),null);
   saveModelMetadata(store,'m',{catalog:{mode:'auto'}});assert.equal(modelCapabilities(store,model).reasoning,true);assert.equal(store.get("SELECT version FROM models WHERE id='m'").version,1);
   assert.throws(()=>saveModelMetadata(store,'m',{capabilities:{context_window:1000,max_output_tokens:2000}}),{code:'invalid_model_capabilities'});
   assert.throws(()=>saveModelMetadata(store,'m',{capabilities:{context_window:-1}}),{code:'invalid_model_capabilities'});
@@ -161,4 +161,49 @@ test('modelProtocol resolves interface_type and auth_header from manual override
   assert.equal(modelProtocol(store,model).source,'catalog');
   assert.throws(()=>saveModelMetadata(store,'m',{interface_type:'unknown-wire'}),{code:'invalid_model_interface'});
   assert.throws(()=>saveModelMetadata(store,'m',{auth_header:'cookie'}),{code:'invalid_model_auth_header'});
+});
+
+test('unmatched models default to 32768 output tokens, infer known reasoning families without faking pricing, and honor overrides and disabled mode', async t => {
+  const store = storeFor(t); await install(store);
+  const insert = (id, name) => {
+    store.run("INSERT INTO models(id,repository_id,api_url,model_name,api_key,version,updated_at) VALUES(?,NULL,'https://relay.example/v1',?,NULL,1,'now')", id, name);
+    return store.get('SELECT * FROM models WHERE id=?', id);
+  };
+  const dsVariant = insert('m-ds-v4', 'DeepSeek-V4.1-Flash-1017');
+  const dsChat = insert('m-ds-chat', 'deepseek-chat');
+  const o3 = insert('m-o3', 'o3-mini-2025-01-31');
+  const qwq = insert('m-qwq', 'qwq-32b');
+  const customThink = insert('m-think', 'acme/custom-thinking-v2');
+  const plain = insert('m-plain', 'acme/custom-plain-v2');
+
+  const dsCaps = modelCapabilities(store, dsVariant);
+  assert.equal(dsCaps.max_output_tokens, 32768);
+  assert.equal(dsCaps.reasoning, true);
+  assert.equal(dsCaps.catalog.state, 'unmatched');
+  assert.equal(catalogPricing(store, dsVariant), null, 'heuristic capability inference must not invent pricing');
+
+  assert.equal(modelCapabilities(store, dsChat).reasoning, false);
+  assert.equal(modelCapabilities(store, dsChat).max_output_tokens, 32768);
+  assert.equal(modelCapabilities(store, o3).reasoning, true);
+  assert.equal(modelCapabilities(store, qwq).reasoning, true);
+  assert.equal(modelCapabilities(store, customThink).reasoning, true);
+  assert.equal(modelCapabilities(store, plain).reasoning, false);
+  assert.equal(modelCapabilities(store, plain).max_output_tokens, 32768);
+
+  // Manual overrides strictly win over default and heuristic inference.
+  saveModelMetadata(store, 'm-ds-v4', { capabilities: { reasoning: false, max_output_tokens: 4096 } });
+  assert.equal(modelCapabilities(store, dsVariant).reasoning, false);
+  assert.equal(modelCapabilities(store, dsVariant).max_output_tokens, 4096);
+
+  // Disabled catalog mode skips heuristic reasoning inference as well.
+  saveModelMetadata(store, 'm-ds-v4', { catalog: { mode: 'disabled' }, capabilities: {} });
+  assert.equal(modelCapabilities(store, dsVariant).reasoning, false);
+  assert.equal(modelCapabilities(store, dsVariant).max_output_tokens, 32768);
+
+  // Manually configuring a small context_window without max_output_tokens clamps the default safely.
+  saveModelMetadata(store, 'm-plain', { capabilities: { context_window: 16384 } });
+  assert.equal(modelCapabilities(store, plain).context_window, 16384);
+  assert.equal(modelCapabilities(store, plain).max_output_tokens, 8192);
+  // Explicit max_output_tokens exceeding context_window is still rejected.
+  assert.throws(() => saveModelMetadata(store, 'm-plain', { capabilities: { context_window: 16384, max_output_tokens: 20000 } }), { code: 'invalid_model_capabilities' });
 });

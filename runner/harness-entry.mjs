@@ -396,7 +396,7 @@ try {
       XDG_CONFIG_HOME: `${homeDir}/.config`,
       XDG_CACHE_HOME: `${homeDir}/.cache`,
       ...(!localConfig ? { ANTHROPIC_BASE_URL: relay.url, ANTHROPIC_API_KEY: runToken } : {}),
-      CLAUDE_CODE_MAX_OUTPUT_TOKENS: String(rawConfig.max_output_tokens || 8192),
+      CLAUDE_CODE_MAX_OUTPUT_TOKENS: String(rawConfig.max_output_tokens || 32768),
       MCP_TIMEOUT: '60000',
       MCP_TOOL_TIMEOUT: '3600000',
       CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT: '3600000',

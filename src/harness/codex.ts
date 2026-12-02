@@ -390,7 +390,7 @@ export async function runCodex<T>(
           model: prepared.model ?? 'gpt-5-codex',
         } : {}),
         maxTurns: spec.maxTurns,
-        maxOutputTokens: spec.maxOutputTokens ?? 8192,
+        ...(spec.maxOutputTokens !== undefined ? { maxOutputTokens: spec.maxOutputTokens } : {}),
         sessionKey,
         egress,
         ...(prepared.config?.stateDirectory ? { localWorkspaceRoot: prepared.config.stateDirectory } : {}),

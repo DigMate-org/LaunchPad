@@ -3,6 +3,16 @@ import type { Store, Row } from '../storage/database.js';
 import { beginModelRequest, finishModelRequest, pricingFor } from '../metrics/accounting.js';
 import { modelGaps } from '../service-roles/roles.js';
 import { scopeProjects } from '../channels/service-bindings.js';
+import { DEFAULT_MAX_OUTPUT_TOKENS } from '../models/catalog.js';
+import {
+  CACHE_TTL_MS,
+  effectiveOutputTokenCap,
+  GUESSED_CAP_CACHE_TTL_MS,
+  MAX_OUTPUT_LIMIT_DOWNGRADES,
+  outputLimitCacheKey,
+  parseOutputTokenLimitError,
+  recordDiscoveredOutputTokenCap,
+} from '../models/output-limit.js';
 import { errorBody, networkReason, type Redactor, stop, TaskError } from './common.js';
 import { modelEndpoints, selectedModel } from './model.js';
 import { modelIdleMs, readModelResponse, type ModelDelta } from './model-stream.js';
@@ -32,7 +42,7 @@ function consolidationGatewayModel(store: Store, task: Row, modelId: string, pro
 
 export type AgentModel = ReturnType<typeof selectedModel>;
 /** An explicit role allowance stays authoritative; otherwise use the selected model's metadata. */
-export const modelOutputTokens = (model: AgentModel, explicit?: number) => explicit ?? model.capabilities?.max_output_tokens ?? 8192;
+export const modelOutputTokens = (model: AgentModel, explicit?: number) => explicit ?? model.capabilities?.max_output_tokens ?? DEFAULT_MAX_OUTPUT_TOKENS;
 export interface ModelRequest {
   store: Store;
   task: Row;
@@ -86,8 +96,10 @@ export async function requestModel(input: ModelRequest): Promise<{ value: any; s
     return stop('model_request_invalid', undefined, hasImages
       ? `模型请求缺少 messages 数组，文本超过 2 MiB 上限，或含图请求内容超过 ${Math.round(imageRequestLimit / (1024 * 1024))} MiB 上限。`
       : '模型请求缺少 messages 数组，或请求内容超过 2 MiB 上限。');
-  const outputTokens=modelOutputTokens(model,input.maxOutputTokens);
-  if(!Number.isSafeInteger(outputTokens)||outputTokens<1||outputTokens>16000000||outputTokens>Math.max(32768,model.capabilities?.max_output_tokens??8192))return stop('agent_limits_invalid','waiting_configuration','模型输出预算配置无效。');
+  const configuredOutputTokens=modelOutputTokens(model,input.maxOutputTokens);
+  if(!Number.isSafeInteger(configuredOutputTokens)||configuredOutputTokens<1||configuredOutputTokens>16000000||configuredOutputTokens>Math.max(DEFAULT_MAX_OUTPUT_TOKENS,model.capabilities?.max_output_tokens??DEFAULT_MAX_OUTPUT_TOKENS))return stop('agent_limits_invalid','waiting_configuration','模型输出预算配置无效。');
+  const capKey=outputLimitCacheKey({id:model.id,version:model.version,url:model.url,model:model.model,configuredMaxOutputTokens:configuredOutputTokens});
+  let outputTokens=effectiveOutputTokenCap(capKey,configuredOutputTokens);
   const endpoint = modelEndpoints(model.url).chat_url;
   const target = `模型 ${model.model}（${(() => { try { return new URL(endpoint).host; } catch { return '地址无效'; } })()}）`;
   const { stream_options: _streamOptions, max_tokens: _maxTokens, max_completion_tokens: _maxCompletionTokens, ...requestBody } = body;
@@ -100,13 +112,15 @@ export async function requestModel(input: ModelRequest): Promise<{ value: any; s
   // since the previous one. The row keeps refs. Without a file to put them in, the row keeps snapshots as before.
   const scope=store.trajectories.scopeOf(task);
   const snapshot=(value:unknown,part:string)=>task.conversation_id?store.secrets.seal({snapshot:traceSnapshot(value)},'conversation-model-'+part+':'+requestLog):traceSnapshot(value);
+  const recordRequest=(value:Record<string,any>)=>{
+    if(scope)store.run('UPDATE model_requests SET run_id=?,request_ref=? WHERE id=?',task.trace_run_id??null,store.trajectories.appendModelRequest(scope,requestLog,value),requestLog);
+    else store.run('UPDATE model_requests SET run_id=?,request_snapshot=? WHERE id=?',task.trace_run_id??null,snapshot(value,'request'),requestLog);
+  };
   const respond=(value:unknown)=>{
     if(scope)store.run('UPDATE model_requests SET response_ref=? WHERE id=?',store.trajectories.appendModelResponse(scope,requestLog,value),requestLog);
     else store.run('UPDATE model_requests SET response_snapshot=? WHERE id=?',snapshot(value,'response'),requestLog);
   };
-  const captured=redactor.clean({ ...requestBody, model: model.model, [limit]: outputTokens, stream: true, stream_options: { include_usage: true } });
-  if(scope)store.run('UPDATE model_requests SET run_id=?,request_ref=? WHERE id=?',task.trace_run_id??null,store.trajectories.appendModelRequest(scope,requestLog,captured),requestLog);
-  else store.run('UPDATE model_requests SET run_id=?,request_snapshot=? WHERE id=?',task.trace_run_id??null,snapshot(captured,'request'),requestLog);
+  recordRequest(redactor.clean({ ...requestBody, model: model.model, [limit]: outputTokens, stream: true, stream_options: { include_usage: true } }));
   const controller = new AbortController();
   const abort=()=>controller.abort();
   input.executionSignal?.addEventListener('abort',abort,{once:true});
@@ -116,26 +130,57 @@ export async function requestModel(input: ModelRequest): Promise<{ value: any; s
   let idle = false, timer: ReturnType<typeof setTimeout> | undefined, response: Response | undefined, value: any, streamed = false;
   const reset = () => { clearTimeout(timer); timer = setTimeout(() => { idle = true; controller.abort(); }, modelIdleMs); };
   reset();
+  let discoveredCap: { cap: number; explicit: boolean } | null = null;
   try {
-    response = await fetch(endpoint, {
-      method: 'POST', redirect: 'error', signal: controller.signal,
-      headers: { Authorization: 'Bearer ' + model.key, 'Content-Type': 'application/json' },
-      body: JSON.stringify(redactor.clean({ ...requestBody, model: model.model, [limit]: outputTokens, stream: true, stream_options: { include_usage: true } }))
-    });
-    value = response.ok ? await readModelResponse(response, async delta => {
-      reset(); streamed = true;
-      try {
-        // Full guards can call the workspace manager. Check the first token and
-        // then at most once a second, while retaining per-token idle/progress updates.
-        const now = Date.now();
-        if (now - lastGuard >= 1000) { lastGuard = now; await input.guard?.(); }
-        await input.onToken?.(delta);
+    for (let downgrade = 0; ; downgrade++) {
+      idle = false;
+      streamed = false;
+      lastGuard = -Infinity;
+      reset();
+      const wireBody = redactor.clean({ ...requestBody, model: model.model, [limit]: outputTokens, stream: true, stream_options: { include_usage: true } });
+      if (downgrade > 0) recordRequest(wireBody);
+      response = await fetch(endpoint, {
+        method: 'POST', redirect: 'error', signal: controller.signal,
+        headers: { Authorization: 'Bearer ' + model.key, 'Content-Type': 'application/json' },
+        body: JSON.stringify(wireBody)
+      });
+      value = response.ok ? await readModelResponse(response, async delta => {
+        reset(); streamed = true;
+        try {
+          // Full guards can call the workspace manager. Check the first token and
+          // then at most once a second, while retaining per-token idle/progress updates.
+          const now = Date.now();
+          if (now - lastGuard >= 1000) { lastGuard = now; await input.guard?.(); }
+          await input.onToken?.(delta);
+        }
+        catch (error) { callbackFailed = true; throw error; }
+      }, async reason => {
+        try { await input.onFinish?.(reason); }
+        catch (error) { callbackFailed = true; throw error; }
+      }) : await errorBody(response);
+      if (response.ok) {
+        if (discoveredCap) {
+          recordDiscoveredOutputTokenCap(
+            capKey,
+            discoveredCap.cap,
+            Date.now(),
+            discoveredCap.explicit ? CACHE_TTL_MS : GUESSED_CAP_CACHE_TTL_MS,
+          );
+        }
+        break;
       }
-      catch (error) { callbackFailed = true; throw error; }
-    }, async reason => {
-      try { await input.onFinish?.(reason); }
-      catch (error) { callbackFailed = true; throw error; }
-    }) : await errorBody(response);
+      if ((response.status === 400 || response.status === 422) && downgrade < MAX_OUTPUT_LIMIT_DOWNGRADES && !controller.signal.aborted) {
+        const error = value?.error, found = [error?.message, error, value?.message, value?.detail, value?.msg].find(item => typeof item === 'string' && item.trim());
+        const next = parseOutputTokenLimitError(response.status, String(found ?? JSON.stringify(value ?? '')), outputTokens);
+        if (next && next.nextMaxOutputTokens < outputTokens) {
+          discoveredCap = { cap: next.nextMaxOutputTokens, explicit: next.providerCap !== null };
+          outputTokens = next.nextMaxOutputTokens;
+          try { await input.guard?.(); } catch (error) { callbackFailed = true; throw error; }
+          continue;
+        }
+      }
+      break;
+    }
   } catch (error) {
     // The reason stays with the request record, so a failure can be explained after the process that saw it is gone.
     const reason = callbackFailed ? undefined : error instanceof TaskError ? error.detail : idle ? `连续 ${modelIdleMs / 1000} 秒没有 token 输出` : networkReason(error, modelIdleMs);

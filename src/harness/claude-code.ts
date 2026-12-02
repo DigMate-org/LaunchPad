@@ -706,7 +706,7 @@ export async function runClaudeCode<T>(
         ...(prepared.model ? { model: prepared.model } : {}),
         systemPrompt,
         maxTurns: spec.harnessAccess ? spec.harnessTurnLimit : spec.maxTurns,
-        maxOutputTokens: spec.maxOutputTokens ?? 8192,
+        ...(spec.maxOutputTokens !== undefined ? { maxOutputTokens: spec.maxOutputTokens } : {}),
         sessionId: requestedSid,
         resume: Boolean(compatible),
         sessionKey,

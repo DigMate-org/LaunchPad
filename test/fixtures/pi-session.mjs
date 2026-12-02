@@ -7,6 +7,7 @@ import {appendFileSync} from 'node:fs';
 Object.assign(environment,{HOME:process.env.BOT_RUNNER_TEST_ROOT,TMPDIR:process.env.BOT_RUNNER_TEST_ROOT});
 export const workspace=request=>run(request,process.env.BOT_RUNNER_TEST_ROOT,undefined,process.env.BOT_RUNNER_TEST_ROOT+'/project-notes');
 export const createExtensionRuntime=()=>({});
+export async function compact(){throw new Error('compact not part of legacy fixture');}
 // streamSimple only serializes: the runner's tool result guard reads the payload and stops before any request.
 export const ModelRuntime={create:async()=>({getModel:()=>({}),streamSimple(_model,context,options){try{options?.onPayload?.(context);}catch{}return {result:async()=>({})};}})};
 export const estimateTokens=message=>Math.ceil(JSON.stringify(message).length/4);

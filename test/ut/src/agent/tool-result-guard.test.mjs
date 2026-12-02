@@ -53,3 +53,32 @@ test('sibling results, the system prompt and the compaction summary reserve coun
     assert.ok((await guard('1','run_command',output(limit-4*8192))).file);
   }
 });
+
+test('custom compactionSummaryTokens coordinates with larger output reserves and smaller context windows', async t => {
+  const { computeCompactionSummaryReserve } = await import('../../../../runner/compaction-fallback.mjs');
+  // Standard 128k context with 32768 output reserve keeps the full 16384 persisted summary reserve.
+  assert.equal(computeCompactionSummaryReserve({ contextWindow: 128000, outputReserve: 32768 }), 16384);
+  // Smaller 32k context with 16384 output reserve scales down the summary reserve to 25% of remaining input room (4096).
+  const smallReserve = computeCompactionSummaryReserve({ contextWindow: 32768, outputReserve: 16384 });
+  assert.equal(smallReserve, 4096);
+
+  const store = new Store(':memory:', Buffer.alloc(32, 2)); t.after(() => store.close());
+  const files = new ResultSession(store, store.trajectories.scopeOf({ id: 'turn2', conversation_id: 'chat2' }), () => 'computer', () => {});
+  const messages = [{ role: 'system', content: 'System.' }];
+  const smallTooLarge = (raw, reserve = 0) => Math.ceil(raw.length / 4) + 16384 + reserve > 32768;
+  const guard = createToolResultGuard({
+    getMessages: () => messages,
+    renderRequest: async projected => JSON.stringify(projected),
+    tooLarge: smallTooLarge,
+    compactionSummaryTokens: smallReserve,
+    preserve: async (name, value) => files.preserve(value, name),
+  });
+  messages.push({ role: 'assistant', content: [{ type: 'toolCall', id: '1', name: 'tool', arguments: {} }] });
+  // 8000 tokens fits under 32768 - 16384 - 4096 = 12288 tokens, whereas the old hardcoded 16384 reserve would reject it!
+  const fits = output(4 * 8000);
+  assert.deepEqual(await guard('1', 'run_command', fits), fits);
+  // 13000 tokens fits under 32768 - 16384 = 16384, but exceeds 12288 once smallReserve=4096 is accounted for, so it is preserved to a file handle.
+  messages.push({ role: 'assistant', content: [{ type: 'toolCall', id: '2', name: 'tool', arguments: {} }] });
+  guard.reset();
+  assert.ok((await guard('2', 'run_command', output(4 * 13000))).file);
+});

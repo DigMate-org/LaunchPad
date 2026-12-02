@@ -17,6 +17,7 @@ import { beginModelRequest, finishModelRequest, pricingFor, type Pricing } from 
 import { modelGaps } from '../service-roles/roles.js';
 import { scopeProjects } from '../channels/service-bindings.js';
 import {
+  DEFAULT_MAX_OUTPUT_TOKENS,
   entryCapabilities,
   inferCatalogEntryProtocol,
   modelCapabilities,
@@ -26,6 +27,16 @@ import {
   type ModelAuthHeader,
   type ModelInterfaceType,
 } from '../models/catalog.js';
+import {
+  CACHE_TTL_MS,
+  effectiveOutputTokenCap,
+  extractRequestOutputTokens,
+  GUESSED_CAP_CACHE_TTL_MS,
+  MAX_OUTPUT_LIMIT_DOWNGRADES,
+  outputLimitCacheKey,
+  parseOutputTokenLimitError,
+  recordDiscoveredOutputTokenCap,
+} from '../models/output-limit.js';
 import {
   accountingUsagePayload,
   endpointToFormat,
@@ -60,6 +71,7 @@ export interface GatewayPreRequestContext {
   rawBytes: number;
   headers: IncomingMessage['headers'];
   isSubagent: boolean;
+  isCompaction: boolean;
 }
 
 export interface GatewayPreRequestRejection {
@@ -86,7 +98,7 @@ export interface ModelGatewaySessionOptions {
   /** Optional real-time text delta observer for main-agent SSE streams (used by Pi service turns). */
   onTextDelta?: (delta: string) => void | Promise<void>;
   /** Optional post-response hook (used by Pi to screen denied tool calls across all protocols). */
-  onResponseComplete?: (summary: PassthroughResponseSummary, tap: PassthroughTap, isSubagent: boolean) => void;
+  onResponseComplete?: (summary: PassthroughResponseSummary, tap: PassthroughTap, isSubagent: boolean, isCompaction: boolean) => void;
   /** Optional hook when an upstream HTTP status should also raise a control-plane session fault (e.g. Pi 401/403). */
   onUpstreamHttpError?: (status: number, detail: string) => void;
   /** Optional hook when an upstream request fails with a transport or timeout error before completing. */
@@ -131,6 +143,7 @@ export interface ModelGatewayServerHandle {
 
 interface ResolvedTargetModel {
   id: string;
+  version: number;
   model: string;
   url: string;
   key: string;
@@ -544,7 +557,7 @@ function createRegisteredSession(options: ModelGatewaySessionOptions): Registere
         (interfaceType === 'anthropic-messages' || host === 'api.anthropic.com' || host.endsWith('.anthropic.com')
           ? 'x-api-key'
           : 'bearer');
-      const maxOut = explicitMaxTokens ?? entry?.capabilities.max_output_tokens ?? 8192;
+      const maxOut = explicitMaxTokens ?? entry?.capabilities.max_output_tokens ?? DEFAULT_MAX_OUTPUT_TOKENS;
       const pricing: Pricing | null =
         fileProvider.pricing !== undefined
           ? fileProvider.pricing
@@ -558,6 +571,7 @@ function createRegisteredSession(options: ModelGatewaySessionOptions): Registere
             : null;
       return {
         id: fileProvider.id ?? 'external:provider_requests',
+        version: 0,
         model: fileProvider.model,
         url: fileProvider.baseUrl,
         key,
@@ -583,9 +597,10 @@ function createRegisteredSession(options: ModelGatewaySessionOptions): Registere
       const opened = openModel(store, row);
       redactor.add(opened.key);
       const proto = opened.protocol ?? modelProtocol(store, row as any);
-      const maxOut = explicitMaxTokens ?? opened.capabilities?.max_output_tokens ?? 8192;
+      const maxOut = explicitMaxTokens ?? opened.capabilities?.max_output_tokens ?? DEFAULT_MAX_OUTPUT_TOKENS;
       return {
         id: opened.id,
+        version: opened.version,
         model: opened.model,
         url: opened.url,
         key: opened.key,
@@ -758,6 +773,7 @@ function createRegisteredSession(options: ModelGatewaySessionOptions): Registere
         }
 
         const isSubagent = req.headers['x-bot-subagent'] === '1';
+        const isCompaction = req.headers['x-bot-compaction'] === '1';
         // Safe shutdown (#1463): a main-session request while the run should pause is its boundary. A sub-agent's session
         // lives in memory, so its requests go on and the main session pauses after its tool returns. A frozen session
         // holds everything. The held request is never forwarded or recorded; it ends with the session, after the agent
@@ -778,6 +794,7 @@ function createRegisteredSession(options: ModelGatewaySessionOptions): Registere
               rawBytes,
               headers: req.headers,
               isSubagent,
+              isCompaction,
             });
             if (rejected) {
               sendJson(res, rejected.status, formatErrorPayload(endpoint, rejected.code, rejected.message));
@@ -845,11 +862,19 @@ function createRegisteredSession(options: ModelGatewaySessionOptions): Registere
           }
         }
 
-        const upstreamBody = redactor.clean(patchPassthroughRequest(
+        const capKey = outputLimitCacheKey({
+          id: target.id,
+          version: target.version,
+          url: target.url,
+          model: target.model,
+          configuredMaxOutputTokens: target.maxOutputTokens,
+        });
+        let effectiveMaxOutputTokens = effectiveOutputTokenCap(capKey, target.maxOutputTokens);
+        let upstreamBody = redactor.clean(patchPassthroughRequest(
           target.interfaceType,
           rawBody,
           target.model,
-          target.maxOutputTokens,
+          effectiveMaxOutputTokens,
           allowedTools ? { allowedTools } : undefined,
         ));
 
@@ -862,22 +887,24 @@ function createRegisteredSession(options: ModelGatewaySessionOptions): Registere
           { id: target.id, model: target.model, pricing: target.pricing },
         );
         const scope = store.trajectories.scopeOf(task);
-        const capturedRequest = redactor.clean(rawBody);
         const recordedRunId = task.trace_run_id ?? runId;
         store.run("DELETE FROM model_requests WHERE run_id=? AND accounting_source='codex_events'", recordedRunId);
-        if (scope) {
-          store.run(
-            'UPDATE model_requests SET run_id=?,request_ref=? WHERE id=?',
-            recordedRunId,
-            store.trajectories.appendModelRequest(scope, requestLogId, capturedRequest),
-            requestLogId,
-          );
-        } else {
-          const snap = task.conversation_id
-            ? store.secrets.seal({ snapshot: traceSnapshot(capturedRequest) }, 'conversation-model-request:' + requestLogId)
-            : traceSnapshot(capturedRequest);
-          store.run('UPDATE model_requests SET run_id=?,request_ref=NULL,request_snapshot=? WHERE id=?', recordedRunId, snap, requestLogId);
-        }
+        const recordRequestTrajectory = (capturedRequest: Record<string, any>) => {
+          if (scope) {
+            store.run(
+              'UPDATE model_requests SET run_id=?,request_ref=? WHERE id=?',
+              recordedRunId,
+              store.trajectories.appendModelRequest(scope, requestLogId!, capturedRequest),
+              requestLogId,
+            );
+          } else {
+            const snap = task.conversation_id
+              ? store.secrets.seal({ snapshot: traceSnapshot(capturedRequest) }, 'conversation-model-request:' + requestLogId)
+              : traceSnapshot(capturedRequest);
+            store.run('UPDATE model_requests SET run_id=?,request_ref=NULL,request_snapshot=? WHERE id=?', recordedRunId, snap, requestLogId);
+          }
+        };
+        recordRequestTrajectory(redactor.clean(rawBody));
 
         let wireUrl = resolveModelWireUrl(target.url, target.interfaceType);
         if (query && !wireUrl.includes('?')) {
@@ -905,22 +932,36 @@ function createRegisteredSession(options: ModelGatewaySessionOptions): Registere
           reqHeaders.Authorization = 'Bearer ' + target.key;
         }
 
-        armTimeout(timing.firstByteMs);
-        const pendingFetch = fetcher(wireUrl, {
-          method: 'POST',
-          headers: reqHeaders,
-          body: JSON.stringify(upstreamBody),
-          redirect: 'error',
-          signal: combinedSignal,
-        });
-        void pendingFetch.catch(() => {});
-        const upstream = await normalizeResponseFraming(await pendingFetch);
-        upstreamStatus = upstream.status;
-        armTimeout(timing.idleMs);
+        let upstream!: Response;
+        let discoveredCap: { cap: number; explicit: boolean } | null = null;
+        for (let downgrade = 0; ; downgrade++) {
+          armTimeout(timing.firstByteMs);
+          const pendingFetch = fetcher(wireUrl, {
+            method: 'POST',
+            headers: reqHeaders,
+            body: JSON.stringify(upstreamBody),
+            redirect: 'error',
+            signal: combinedSignal,
+          });
+          void pendingFetch.catch(() => {});
+          upstream = await normalizeResponseFraming(await pendingFetch);
+          upstreamStatus = upstream.status;
+          armTimeout(timing.idleMs);
 
-        await checkLiveAuthorization(presentedToken);
+          await checkLiveAuthorization(presentedToken);
 
-        if (!upstream.ok) {
+          if (upstream.ok) {
+            if (discoveredCap) {
+              recordDiscoveredOutputTokenCap(
+                capKey,
+                discoveredCap.cap,
+                Date.now(),
+                discoveredCap.explicit ? CACHE_TTL_MS : GUESSED_CAP_CACHE_TTL_MS,
+              );
+            }
+            break;
+          }
+
           const errChunks: Buffer[] = [];
           let errBytes = 0;
           if (upstream.body) {
@@ -933,6 +974,24 @@ function createRegisteredSession(options: ModelGatewaySessionOptions): Registere
           const rawErr = scrubSecrets(Buffer.concat(errChunks).toString('utf8'), redactor, secretToScrub);
           let parsedErr: any = null;
           try { parsedErr = JSON.parse(rawErr); } catch {}
+          const errDetail = extractUpstreamErrorMessage(parsedErr) || rawErr.slice(0, 1000);
+          if ((upstream.status === 400 || upstream.status === 422) && downgrade < MAX_OUTPUT_LIMIT_DOWNGRADES && !combinedSignal.aborted) {
+            const sentLimit = extractRequestOutputTokens(target.interfaceType, upstreamBody);
+            const next = sentLimit !== null ? parseOutputTokenLimitError(upstream.status, errDetail, sentLimit) : null;
+            if (next && next.nextMaxOutputTokens < sentLimit!) {
+              discoveredCap = { cap: next.nextMaxOutputTokens, explicit: next.providerCap !== null };
+              effectiveMaxOutputTokens = next.nextMaxOutputTokens;
+              upstreamBody = redactor.clean(patchPassthroughRequest(
+                target.interfaceType,
+                rawBody,
+                target.model,
+                effectiveMaxOutputTokens,
+                allowedTools ? { allowedTools } : undefined,
+              ));
+              recordRequestTrajectory(upstreamBody);
+              continue;
+            }
+          }
           recordResponseTrajectory(parsedErr ?? { status: upstream.status, error: rawErr.slice(0, 2000) });
           const rejectedClientUsage =
             upstream.status >= 400 && upstream.status < 500
@@ -957,7 +1016,7 @@ function createRegisteredSession(options: ModelGatewaySessionOptions): Registere
           target.interfaceType,
           upstreamIsSse,
           target.model,
-          onTextDelta && !isSubagent
+          onTextDelta && !isSubagent && !isCompaction
             ? delta => {
                 const cleaned = scrubSecrets(delta, redactor, secretToScrub);
                 if (cleaned) {
@@ -1078,7 +1137,7 @@ function createRegisteredSession(options: ModelGatewaySessionOptions): Registere
         recordResponseTrajectory(summary);
         finishModelRequest(store, requestLogId, accountingUsagePayload(finalUsage), upstream.status, 'received', true);
         try {
-          onResponseComplete?.(summary, tap, isSubagent);
+          onResponseComplete?.(summary, tap, isSubagent, isCompaction);
         } catch (inspectErr) {
           if (inspectErr instanceof TaskError) onSessionFault?.(inspectErr);
         }
