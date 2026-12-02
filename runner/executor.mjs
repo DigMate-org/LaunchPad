@@ -377,15 +377,22 @@ export async function executeRunnerRequest(request, options = {}) {
       } catch (error) {
         result = failedFull(request, error)
           ?? commandFailure(error)
-          ?? {
-            ok: false,
-            error: 'runner_operation_failed',
-            ...(/^(?:workspace|assistant)_/.test(request.type)
-              ? { detail: `${request.type}${request.path ? ' ' + request.path : ''}: ${String(error?.message || 'operation failed').slice(0, 8000)}` }
-              : (error?.message === 'invalid_path' || error?.message === 'invalid_workspace_id')
-                ? { detail: String(error.message) }
-                : {}),
-          };
+          ?? (typeof error?.runnerErrorCode === 'string' && error.runnerErrorCode
+            ? {
+                ok: false,
+                error: error.runnerErrorCode,
+                ...(typeof error.permanent === 'boolean' ? { permanent: error.permanent } : {}),
+                detail: `${request.type}${request.path ? ' ' + request.path : ''}: ${String(error?.message || error.runnerErrorCode).slice(0, 8000)}`,
+              }
+            : {
+                ok: false,
+                error: 'runner_operation_failed',
+                ...(/^(?:workspace|assistant)_/.test(request.type)
+                  ? { detail: `${request.type}${request.path ? ' ' + request.path : ''}: ${String(error?.message || 'operation failed').slice(0, 8000)}` }
+                  : (error?.message === 'invalid_path' || error?.message === 'invalid_workspace_id')
+                    ? { detail: String(error.message) }
+                    : {}),
+              });
       }
       await saveJournalRecord(request.operation_id, { state: 'completed', result });
       // Small output is in the journal JSON. A preview does not replace the complete output: retain its file for the

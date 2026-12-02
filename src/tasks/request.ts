@@ -45,7 +45,7 @@ import { traceEvent, traceSnapshot, retainedTextArtifact } from './trace.js';
 import { relatedDeliveryIndex, relatedDeliveries, relatedArtifactTool, readRelatedArtifact } from './related.js';
 import { observation, boundedCandidate } from './evidence.js';
 import { buildDeliveryContext, checkWorkspaceHeadDrift, resolveExpectedWorkspaceHead } from './delivery-context.js';
-import { checkpoint, restoreCheckpoint } from './checkpoint.js';
+import { checkpoint, restoreCheckpoint, restoreInheritedArtifact } from './checkpoint.js';
 import type { Store, Row } from '../storage/database.js';
 import type { Manager } from '../projects/service.js';
 import type { GitCache } from '../agent/git-cache.js';
@@ -1299,12 +1299,28 @@ export async function runRequest(
       prDiffFiles = await github.pages(github.path(`/pulls/${targetSpec.number}/files`)).catch(() => undefined);
     }
 
+    const syncRestoreInputFields = () => {
+      const liveRow = store.get('SELECT input FROM tasks WHERE id=?', task.id);
+      if (!liveRow?.input) return;
+      const live = taskInput(store, liveRow.input);
+      for (const key of ['recovery', 'integration', 'inherit_restore_failures', 'inherited_artifact_restored'] as const) {
+        if (live[key] === undefined) delete input[key];
+        else input[key] = live[key];
+      }
+      task.input = liveRow.input;
+    };
     if (parentSnapshot?.local_sha && !remoteParent && parent?.workspace_id) {
-      const inherited = await workspace.call('inherit:' + link!.candidate_id, { type: 'workspace_restore', source_workspace_id: parent.workspace_id, sha: parentSnapshot.local_sha, tree_sha: parentFiles!.version });
-      if (inherited.error) stop('checkpoint_unavailable', 'waiting_environment', '遗留任务暂时无法读取已验收的来源成果。');
-      records.history(task.id, 'inherited_artifact', { parent_task: parent.id, candidate_id: link!.candidate_id, source_tree: parentFiles!.version });
+      await restoreInheritedArtifact(store, task, workspace, {
+        parentTaskId: String(parent.id),
+        candidateId: String(link!.candidate_id),
+        sourceWorkspaceId: String(parent.workspace_id),
+        sha: String(parentSnapshot.local_sha),
+        treeSha: String(parentFiles!.version),
+      });
+      syncRestoreInputFields();
     }
-    await restoreCheckpoint(store, task, workspace, task.head_sha);
+    const checkpointRestore = await restoreCheckpoint(store, task, workspace, task.head_sha);
+    if (checkpointRestore.cleared || checkpointRestore.restored) syncRestoreInputFields();
     const subscriptionSnapshot = taskEventSubscriptionContext(store, String(task.id));
     const wakeupContextFile = Array.isArray(subscriptionSnapshot?.wakeups) && subscriptionSnapshot.wakeups.length
       ? { 'event-wakeups.json': JSON.stringify(subscriptionSnapshot, null, 2) }
@@ -2395,7 +2411,7 @@ export async function runRequest(
       break;
     }
   } catch (error) {
-    if (task.phase === 'model' && task.workspace_id && task.head_sha && (error as any).state !== 'waiting_environment') {
+    if (task.phase === 'model' && task.workspace_id && task.head_sha && (error as any).state !== 'waiting_environment' && (error as any).code !== 'inherited_artifact_unavailable') {
       try { await checkpoint(store, task, workspace); } catch (saved) { records.history(task.id, 'checkpoint_fault', { phase: 'failure_recovery', code: (saved as any).code || 'snapshot_failed' }); }
     }
     throw error;

@@ -13,6 +13,15 @@ import {clearStaleGitLocks,lockGraceMs} from './git-locks.mjs';
 import { Notes } from './notes.mjs';
 import { tasksDirectory, worktreesDirectory, workspaceRoot as projectRoot } from './paths.mjs';
 import { ArtifactArchiveError, extractArtifactZip, MAX_ARTIFACT_COMPRESSED_BYTES } from './artifact-zip.mjs';
+import { noSpace } from './disk.mjs';
+
+const TRANSIENT_FS_CODES = new Set(['EMFILE', 'ENFILE', 'ENOMEM', 'EAGAIN', 'EIO', 'EBUSY']);
+function structuredWorkspaceError(code, permanent, detail) {
+  const err = new Error(detail ? `${code}: ${detail}` : code);
+  err.runnerErrorCode = code;
+  err.permanent = permanent;
+  return err;
+}
 
 function safe(value){if(typeof value!=='string'||!value||value.length>1024||value.startsWith('/')||value.includes('\\')||value.includes('\0')||value.split('/').some(p=>!p||['.','..','.git'].includes(p.toLowerCase())))throw new Error('invalid_path');return value;}
 const id48=/^[a-f0-9]{48}$/,names=buffer=>buffer.toString('utf8').split('\0').filter(Boolean);
@@ -682,14 +691,42 @@ export async function workspace(input,workspaceRoot=tasksDirectory,gitRoot=store
     });
   }
   if(input.type==='workspace_restore'){
-    if(!/^[a-f0-9]{48}$/.test(input.source_workspace_id||'')||!/^[a-f0-9]{40}$/.test(input.sha||'')||!/^[a-f0-9]{40}$/.test(input.tree_sha||''))throw new Error('invalid_recovery_snapshot');
+    if(!/^[a-f0-9]{48}$/.test(input.source_workspace_id||'')||!/^[a-f0-9]{40}$/.test(input.sha||'')||!/^[a-f0-9]{40}$/.test(input.tree_sha||''))throw structuredWorkspaceError('invalid_recovery_snapshot',true);
     const source=`${workspaceRoot}/${input.source_workspace_id}/repo`;
-    await checkoutDirectory(source,worktreeRoot).catch(()=>{throw new Error('invalid_recovery_source');});
-    const unlocked=await unlock();
-    await git(['fetch','--no-tags','--',source,input.sha]);
-    const tree=(await git(['rev-parse',input.sha+'^{tree}'])).toString().trim();
-    if(tree!==input.tree_sha)throw new Error('recovery_snapshot_mismatch');
-    await git(['read-tree','--reset','-u',input.sha]);return {restored:true,tree_sha:tree,...unlocked};
+    await checkoutDirectory(source,worktreeRoot).catch(error=>{
+      if(TRANSIENT_FS_CODES.has(error?.code))throw error;
+      throw structuredWorkspaceError('invalid_recovery_source',true,String(error?.message||error?.code||'source workspace unavailable'));
+    });
+    let unlocked;
+    try{unlocked=await unlock();}catch(error){
+      const msg=String(error?.message||'');
+      if(msg.startsWith('git_worktree_busy:'))throw structuredWorkspaceError('git_worktree_busy',false,msg.slice('git_worktree_busy:'.length).trim());
+      throw error;
+    }
+    try{await git(['fetch','--no-tags','--',source,input.sha]);}catch(error){
+      if(noSpace(error))throw error;
+      const msg=String(error?.message||'');
+      if(/does not appear to be a git repository|not a git repository/i.test(msg))throw structuredWorkspaceError('invalid_recovery_source',true,msg);
+      if(/not our ref|couldn't find remote ref|unadvertised object|not a valid object name|\bbad object\b|invalid object/i.test(msg))throw structuredWorkspaceError('recovery_commit_missing',true,msg);
+      const sourceValid=await checkoutDirectory(source,worktreeRoot).then(()=>true,err=>TRANSIENT_FS_CODES.has(err?.code));
+      if(!sourceValid)throw structuredWorkspaceError('invalid_recovery_source',true,msg);
+      throw error;
+    }
+    let tree;
+    try{tree=(await git(['rev-parse',input.sha+'^{tree}'])).toString().trim();}catch(error){
+      if(noSpace(error))throw error;
+      const msg=String(error?.message||'');
+      if(/unknown revision|not a valid object name|ambiguous argument|\bbad object\b|invalid object/i.test(msg))throw structuredWorkspaceError('recovery_commit_missing',true,msg);
+      throw error;
+    }
+    if(tree!==input.tree_sha)throw structuredWorkspaceError('recovery_snapshot_mismatch',true,`expected ${input.tree_sha}, actual ${tree}`);
+    try{await git(['read-tree','--reset','-u',input.sha]);}catch(error){
+      if(noSpace(error))throw error;
+      const msg=String(error?.message||'');
+      if(/unable to read tree|missing blob|\bbad object\b|invalid object/i.test(msg))throw structuredWorkspaceError('recovery_commit_missing',true,msg);
+      throw error;
+    }
+    return {restored:true,tree_sha:tree,...unlocked};
   }
   if(input.type==='workspace_read'){
     const opts={maxBytes:input.max_bytes,skipBinary:input.skip_binary===true};

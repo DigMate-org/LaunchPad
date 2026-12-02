@@ -135,12 +135,12 @@ export class Workspace {
           if(code==='disk_full')return stop('disk_full','waiting_environment',`manager 的数据盘空间不足，调用未完成：${what}`);
           if(code==='operation_result_expired')return stop('operation_result_expired','waiting_environment',`manager 中这次调用的结果已过保留期被删除：${what}`);
           if(code==='invalid_runner_request')return stop('invalid_runner_request','failed',`Manager rejected runner request: ${what}`);
-          return stop('execution_interrupted','waiting_environment',`Runner request interrupted: ${what}`);
+          return stop('execution_interrupted','waiting_environment',`Runner request interrupted: ${what}${code?` (${code})`:''}`);
         }
       }
       finally{operations.delete(id);if(!operations.size&&inFlight.get(this.task.id)===operations)inFlight.delete(this.task.id);}
     }
-    let result=this.redactor.clean(response.ok?response.result:{error:response.error||'runner_operation_failed',...(response.detail?{detail:response.detail}:{}),...(Number.isSafeInteger(response.limit)?{limit:response.limit}:{}),...(Number.isSafeInteger(response.length)?{length:response.length}:{})});
+    let result=this.redactor.clean(response.ok?response.result:{error:response.error||'runner_operation_failed',...(typeof response.permanent==='boolean'?{permanent:response.permanent}:{}),...(response.detail?{detail:response.detail}:{}),...(Number.isSafeInteger(response.limit)?{limit:response.limit}:{}),...(Number.isSafeInteger(response.length)?{length:response.length}:{})});
     if(request.type==='workspace_command'&&scope)result=await commandResult(result,id,async offset=>this.manager.call('GET',`/v1/projects/${this.task.repository_id}/output/${id}?offset=${offset}`),
       new ResultSession(this.store,scope,()=>projectResultOwner(this.task.repository_id),this.guard));
     // A repeated call replays this result: it is on disk before the row points to it.
