@@ -236,7 +236,8 @@ export function createControlPlane(options: Options, security: { trustedProxies?
     runner: options.consolidation?.runner,
   });
   const consolidationApi = new MemoryConsolidationApi(store, consolidation, sharedManagement, channels, assistants);
-  channels.serviceBindings.onDisabled = chatId => { consolidation.stopScope('group_assistant', chatId); };
+  const prevOnDisabled = channels.serviceBindings.onDisabled;
+  channels.serviceBindings.onDisabled = chatId => { prevOnDisabled?.(chatId); consolidation.stopScope('group_assistant', chatId); };
   options.onConsolidation?.(consolidation);
   const webhooks = new WebhookProcessor(store, { githubUrl: options.githubUrl, engine: options.engine, ...options.webhooks });
   options.onWebhooks?.(webhooks);

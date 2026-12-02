@@ -893,8 +893,24 @@ export class MemoryConsolidationService {
     };
     await guard();
 
+    // Catch up structured topic summaries upstream so the nightly ~/memory/ pass can inspect up-to-date topics (#1508).
+    if (channels.topicSummaries) {
+      const catchUp = await channels.topicSummaries.catchUpForNightly(chatId, {
+        signal,
+        guard,
+        logicalDay: run.logical_day,
+      });
+      if (catchUp.error) {
+        console.warn(`[memory-consolidation] group ${chatId} topic summary catch-up warning: ${catchUp.error}`);
+      }
+      await guard();
+    }
+
     const state = getConsolidationState(store, 'group_assistant', chatId);
     const msgCount = Number(store.get('SELECT count(*) AS n FROM channel_messages WHERE chat_id=? AND deleted=0 AND sensitive=0 AND created_at>=?', chatId, Number(chat.retained_after ?? 0))?.n ?? 0);
+    const topicSummaryCount = store.hasTable('channel_topic_summaries')
+      ? Number(store.get('SELECT count(*) AS n FROM channel_topic_summaries WHERE chat_id=? AND authorization_fence=?', chatId, initialFence)?.n ?? 0)
+      : 0;
     const ownTaskCount = Number(store.get("SELECT count(*) AS n FROM service_role_own_tasks WHERE owner_kind='channel' AND owner_id=? AND service_role_id=? AND principal_id=? AND fence=?", chatId, binding.service_role_id, binding.principal_id, initialFence)?.n ?? 0);
     const listedMem = await homes.list(prepared.directory, 'memory', true).catch(() => ({ exists: false, entries: [], truncated: false }));
     const permissions = channels.serviceBindings.permissions(binding);
@@ -918,10 +934,11 @@ export class MemoryConsolidationService {
       overview: {
         existing_memory_files: listedMem.entries,
         total_visible_messages: msgCount,
+        total_topic_summaries: topicSummaryCount,
         total_own_tasks: ownTaskCount,
         reachable_projects: channels.serviceBindings.reach(binding).projects.map(p => p.full_name),
       },
-      instruction: 'Inspect all existing files under ~/memory/ and freely explore the full group conversation ledger, summary, cached members, own tasks, and authorized project context using the offered tools. Consolidate durable group preferences and facts into ~/memory/, remove redundant or obsolete files, maintain ~/memory/INDEX.md, and call finish_consolidation when done.',
+      instruction: 'Inspect all existing files under ~/memory/ and freely explore structured topic summaries (read_conversation_summary, filterable by time/participant/keyword), raw group messages (search_conversation_history / read_conversation_message), cached members, own tasks, and authorized project context using the offered tools. Consolidate durable group preferences and facts into ~/memory/, remove redundant or obsolete files, maintain ~/memory/INDEX.md, and call finish_consolidation when done.',
     });
 
     const baseExecute = createGroupConsolidationExecutor({

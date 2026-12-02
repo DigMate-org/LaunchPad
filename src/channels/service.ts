@@ -13,11 +13,12 @@ import { managementAssistant } from '../service-roles/roles.js';
 import { ChannelBindings, externalSubject } from './binding.js';
 import { FeishuAdapter, type ChannelFetch } from './feishu.js';
 import type { ChannelDelivery, ChannelEvent, StoredMessage } from './types.js';
-import { ChannelLedger } from './ledger.js';
+import { ChannelLedger, clearConnectorTopicSummaries } from './ledger.js';
 import { ChannelHistorySync } from './history-sync.js';
 import { ChannelEmployees } from './employees.js';
 import { bindingScope, ChannelServiceBindings } from './service-bindings.js';
 import { ChannelServiceSessions } from './service-session.js';
+import { ChannelTopicSummarizer } from './topic-summaries.js';
 import { ChannelSchedules } from './schedules.js';
 import { roleConfiguration } from '../roles/definition.js';
 import { assertManagedExecution, taskAuthorizationFence } from '../tasks/management.js';
@@ -55,7 +56,7 @@ const replyWindow = 300_000;
 // Catch-up for events the live connection lost (#1399): bound groups sync their recent history every minute, and at once after
 // the event loop was blocked long enough for a live event to be lost. Threads have no time bounds, so only those with a
 // message in the last quarter hour sync again.
-const catchUpEvery = 60_000, catchUpStall = 5_000, threadActivity = 15 * 60_000;
+const catchUpEvery = 60_000, catchUpStall = 5_000, threadActivity = 15 * 60_000, topicSummaryScanEvery = 60_000;
 // A message found by a sync is a missed one only between these ages: younger, its live event may still be on the way; older,
 // it is history that was never meant to be answered.
 const recoveryGrace = 30_000, recoveryHorizon = 3600_000;
@@ -71,6 +72,7 @@ export class ChannelService {
   readonly employees: ChannelEmployees;
   readonly serviceBindings: ChannelServiceBindings;
   readonly serviceSessions: ChannelServiceSessions;
+  readonly topicSummaries: ChannelTopicSummarizer;
   readonly reactions: ChannelReactions;
   readonly schedules: ChannelSchedules;
   readonly turnMessages: ChannelTurnMessages;
@@ -85,6 +87,7 @@ export class ChannelService {
   private syncTimer?: ReturnType<typeof setInterval>;
   private lastSyncTick = 0;
   private nextCatchUp = 0;
+  private nextTopicSummaryScan = 0;
   private busy = false;
   private stopped = false;
   constructor(readonly store: Store, readonly management: ManagementAgent, readonly options: ChannelOptions = {}) {
@@ -99,6 +102,10 @@ export class ChannelService {
     this.members = new ChannelMembers(store, (c, guard) => this.adapter(c, guard));
     this.cards = new ChannelInteractiveCards(store);
     this.serviceSessions.members = this.members;
+    this.topicSummaries = new ChannelTopicSummarizer(store, this.ledger, this.serviceBindings, this.members, {
+      isChatBusy: chatId => this.business.has(chatId),
+    });
+    this.serviceBindings.onDisabled = chatId => { this.topicSummaries.cancelChat(chatId); };
     management.incomingHistory = id => this.turnMessages.history(id);
     const senderName = (chat: Row) => { const name = this.members.namer(chat); return (event: ChannelEvent) => name({ id: event.actor_id, tenant: event.actor_tenant }); };
     this.serviceSessions.incomingMessages = (turn,id) => this.turnMessages.open(turn.chat,id,turn.chat.id,turn.source_message,{
@@ -261,6 +268,7 @@ export class ChannelService {
     this.timer = setInterval(() => { void this.tick(); }, 100); this.timer.unref();
     // The resync above covers start-up, so the first periodic catch-up is a full period away.
     this.lastSyncTick = Date.now(); this.nextCatchUp = this.lastSyncTick + catchUpEvery;
+    this.nextTopicSummaryScan = this.lastSyncTick + topicSummaryScanEvery;
     this.syncTimer = setInterval(() => this.syncTick(), 1000); this.syncTimer.unref();
   }
   /** The one-second background work. A tick that runs late shows the event loop was blocked, and live events may be lost. */
@@ -270,6 +278,10 @@ export class ChannelService {
       this.catchUp(now);
       // Messages sent while the loop was blocked are still too new to count as missed: look again once they are old enough.
       this.nextCatchUp = now + (stalled ? recoveryGrace : catchUpEvery);
+    }
+    if (now >= this.nextTopicSummaryScan) {
+      this.nextTopicSummaryScan = now + topicSummaryScanEvery;
+      void this.topicSummaries.tick(now).catch(() => {});
     }
     void this.historySync.tick().catch(() => {});
     void this.employees.tick().catch(() => {});
@@ -311,8 +323,8 @@ export class ChannelService {
     }
     console.warn(`[channels] missed message ${message.message_id} in chat ${chat.id} recovered by history sync ${Math.round(age / 1000)} s after it was sent: ${fresh ? 'answering it late' : 'too old to answer'}`);
   }
-  close(): void { this.stopped = true; this.schedules.close(); this.reactions.close(); this.serviceSessions.stop(); this.historySync.close(); this.employees.close(); clearInterval(this.timer); clearInterval(this.syncTimer); }
-  async drain():Promise<void>{await Promise.allSettled([...this.business.values(),this.reactions.drain(),this.schedules.drain()]);}
+  close(): void { this.stopped = true; this.topicSummaries.close(); this.schedules.close(); this.reactions.close(); this.serviceSessions.stop(); this.historySync.close(); this.employees.close(); clearInterval(this.timer); clearInterval(this.syncTimer); }
+  async drain():Promise<void>{await Promise.allSettled([...this.business.values(),this.topicSummaries.drain(),this.reactions.drain(),this.schedules.drain()]);}
   /** Console readers of a chat's local history: platform managers, its binding's managers, the personal owner or a legacy maintainer. */
   authorizeHistory(actor:ActorContext,id:string):void{
     if(this.serviceBindings.canView(actor,id))return;
@@ -495,7 +507,7 @@ export class ChannelService {
       if (event.kind === 'uninstalled') {
         this.store.run('UPDATE channel_connectors SET enabled=0,revision=revision+1 WHERE id=?', c.id);
         this.store.run("UPDATE channel_sync_jobs SET state='paused',lease_token=NULL,lease_until=0,last_error='app_uninstalled' WHERE chat_id IN (SELECT id FROM channel_chats WHERE connector_id=?)", c.id);
-        this.store.run('DELETE FROM channel_chat_summaries WHERE chat_id IN (SELECT id FROM channel_chats WHERE connector_id=?)', c.id);
+        clearConnectorTopicSummaries(this.store, c.id);
         this.members.forgetConnector(c.id);
       }
     });

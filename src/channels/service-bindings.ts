@@ -10,6 +10,7 @@ import type { ChannelEmployees } from './employees.js';
 import type { ChannelEvent } from './types.js';
 import { tenantName } from './applications.js';
 import { chatProfile } from './profiles.js';
+import { clearChatTopicSummaries } from './ledger.js';
 import { deleteConsolidationScope } from '../memory/consolidation-storage.js';
 import { isVerifiedKeyTarget, resolveAssistantSshTargets, sshAccess, toAssistantSshTarget, type ResolvedAssistantSshTarget } from '../projects/ssh-access.js';
 
@@ -673,7 +674,7 @@ export class ChannelServiceBindings {
         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,?,?,?)`, binding, id, groupAssistant, scope.kind, principal, actor.principal_id, actor.principal_id, participation, stored(items), nextModel, prompt, harness, storedSkillBundleIds, sshEnabled ? 1 : 0, storedSshTargetIds, next, time, time);
       invalidateIfLost(this.store, principal, before, 'channel_service_binding_configured');
       // Summaries and replies derived under the previous scope must not return into the new one.
-      this.store.run('DELETE FROM channel_chat_summaries WHERE chat_id=?', id);
+      clearChatTopicSummaries(this.store, id);
       this.store.audit(actor.principal_id, 'channel.service_binding.configured', binding);
       return this.view(this.get(id)!);
     });
@@ -705,7 +706,7 @@ export class ChannelServiceBindings {
       if (!this.store.run('UPDATE channel_service_bindings SET enabled=0,revision=revision+1,updated_at=? WHERE id=? AND revision=?', Date.now(), binding.id, expected).changes) fail(409, 'channel_revision_conflict', 'expected_revision');
       this.store.run('UPDATE principals SET active=0 WHERE id=?', binding.principal_id);
       invalidate(this.store, binding.principal_id, 'channel_service_binding_disabled');
-      this.store.run('DELETE FROM channel_chat_summaries WHERE chat_id=?', binding.chat_id);
+      clearChatTopicSummaries(this.store, String(binding.chat_id));
       deleteConsolidationScope(this.store, 'group_assistant', String(binding.chat_id));
       this.store.audit(actor.principal_id, 'channel.service_binding.disabled', binding.id);
       return this.view(this.get(binding.chat_id)!);

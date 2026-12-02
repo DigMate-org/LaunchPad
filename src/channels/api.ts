@@ -5,6 +5,7 @@ import { ChannelService } from './service.js';
 import { FEISHU_SCOPES, FeishuAdapter } from './feishu.js';
 import { applicationConsole, applicationOrganizations, applicationVisible, canAddApplication, canManageApplication, platformManager, tenantName } from './applications.js';
 import { ChannelConsole } from './console.js';
+import { clearChatTopicSummaries } from './ledger.js';
 import { deleteConsolidationScope } from '../memory/consolidation-storage.js';
 
 const applicationForbidden = () => fail(403, 'channel_application_forbidden');
@@ -359,7 +360,7 @@ export class ChannelApi {
           if (hasTable('channel_schedules'))
             store.run("UPDATE channel_schedules SET state='paused',reason='connector_deleted',revision=revision+1,updated_at=? WHERE chat_id=? AND state='active'", now, chatId);
           store.run("UPDATE channel_sync_jobs SET state='paused',lease_token=NULL,lease_until=0,last_error='connector_deleted' WHERE chat_id=?", chatId);
-          store.run('DELETE FROM channel_chat_summaries WHERE chat_id=?', chatId);
+          clearChatTopicSummaries(store, chatId);
           store.run("UPDATE channel_chats SET state=CASE WHEN state='active' THEN 'connector_deleted' ELSE state END,context_revision=context_revision+1 WHERE id=?", chatId);
         }
         const connectorKey = saved.id + ':' + saved.app_id;

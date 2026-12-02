@@ -495,10 +495,9 @@ test('each merged message allows one more progress message in the turn (#458)', 
   assert.equal(f.h.store.get('SELECT count(*) n FROM channel_service_turn_messages').n, 12);
 });
 
-for(const personal of [false,true])test(`${personal?'private':'group'} recalling an already injected supplemental message refreshes only the active input`,async t=>{
-  const f=personal?await channelFixture(t):await group(t),first=gate(t),allowFirst=gate(t),second=gate(t),allowSecond=gate(t);let calls=0;
-  const target=personal?f.service.management:f.service.serviceSessions;
-  target.own.invoke=async()=>({conclusion:'只读旁支已完成'});
+test('private recalling an already injected supplemental message refreshes only the active input',async t=>{
+  const f=await channelFixture(t),first=gate(t),allowFirst=gate(t),second=gate(t),allowSecond=gate(t);let calls=0;
+  f.service.management.own.invoke=async()=>({conclusion:'只读旁支已完成'});
   f.modelState.respond=async(body,res)=>{
     calls++;
     if(calls===1){first.release();await allowFirst.wait;return call(res,'start_own_task');}
@@ -506,11 +505,36 @@ for(const personal of [false,true])test(`${personal?'private':'group'} recalling
     assert.ok(!JSON.stringify(body).includes('supplement-to-recall'));
     assert.match(JSON.stringify(body),/recalled/);return say(res,'原问题正常完成');
   };
-  const initial=await post(f.h,f.id,personal?envelope('原问题'):inGroup('原问题'));await first.wait;
-  const event=personal?envelope('supplement-to-recall'):inGroup('supplement-to-recall'),extra=await post(f.h,f.id,event);
+  const initial=await post(f.h,f.id,envelope('原问题'));await first.wait;
+  const event=envelope('supplement-to-recall'),extra=await post(f.h,f.id,event);
   allowFirst.release();await second.wait;
   await post(f.h,f.id,{header:{...event.header,event_id:'recall-'+event.header.event_id,event_type:'im.message.recalled_v1'},
     event:{chat_id:event.event.message.chat_id,message_id:event.event.message.message_id,recall_time:String(Date.now())}});
   allowSecond.release();assert.equal((await done(f,initial)).state,'completed');assert.equal((await done(f,extra)).state,'completed');
   assert.equal(calls,3);assert.ok(!sent(f).some(text=>text.includes('依赖撤回补充的草稿')));
+});
+
+test('group recalling an already injected supplemental message marks it changed and steers recall notice without restarting the session (#1508)',async t=>{
+  const f=await group(t),first=gate(t),allowFirst=gate(t),second=gate(t),allowSecond=gate(t);let calls=0,thirdBody;
+  f.service.serviceSessions.own.invoke=async()=>({conclusion:'只读旁支已完成'});
+  f.modelState.respond=async(body,res)=>{
+    calls++;
+    if(calls===1){first.release();await allowFirst.wait;return call(res,'start_own_task');}
+    if(calls===2){assert.match(JSON.stringify(body),/supplement-to-recall/);second.release();await allowSecond.wait;return call(res,'start_own_task');}
+    thirdBody=body;
+    return say(res,'已感知撤回并完成原问题');
+  };
+  const initial=await post(f.h,f.id,inGroup('原问题'));await first.wait;
+  const event=inGroup('supplement-to-recall'),extra=await post(f.h,f.id,event);
+  allowFirst.release();await second.wait;
+  await post(f.h,f.id,{header:{...event.header,event_id:'recall-'+event.header.event_id,event_type:'im.message.recalled_v1'},
+    event:{chat_id:event.event.message.chat_id,message_id:event.event.message.message_id,recall_time:String(Date.now())}});
+  allowSecond.release();assert.equal((await done(f,initial)).state,'completed');assert.equal((await done(f,extra)).state,'completed');
+  assert.equal(calls,3);
+  const lastUser=thirdBody.messages.filter(m=>m.role==='user').at(-1);
+  const steered=JSON.parse(lastUser.content);
+  assert.ok(steered.source_updates_during_turn,'recall notice must be steered into the live group session');
+  assert.ok(steered.source_updates_during_turn.messages.some(m=>m.message_id===event.event.message.message_id&&m.change==='recalled'));
+  assert.equal(f.h.store.get('SELECT state FROM channel_turn_inputs WHERE source_event=?',extra.value.operation_id).state,'changed');
+  assert.equal(f.service.ledger.query(f.chat.id,{keyword:'supplement-to-recall'}).messages.length,0);
 });

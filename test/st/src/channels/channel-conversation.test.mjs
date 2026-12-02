@@ -138,7 +138,7 @@ test('other bots are recorded without replies and their messages reach the next 
   assert.equal(f.h.store.get('SELECT count(*) n FROM tasks').n,baseline);
 });
 
-test('more than 100 local messages retain old source retrieval and a rolling source summary; misses never fetch Feishu',async t=>{
+test('more than 100 local messages retain old source retrieval, expanded cold-start window and zero synchronous :summary blocking; misses never fetch Feishu (#1508)',async t=>{
   const f=await fixture(t),now=Date.now();
   // Seed history as a batch: hundreds of autocommits can starve the fixture's HTTP keep-alive timers.
   f.h.store.transaction(()=>{
@@ -146,7 +146,7 @@ test('more than 100 local messages retain old source retrieval and a rolling sou
   });
   let searched=false;
   f.modelState.respond=async(body,res)=>{
-    if(body.messages[0].content.startsWith('Summarize only'))return say(res,'A participant stated an amber deployment; confirm the original source. No inferred decision.');
+    assert.ok(!body.messages[0].content.startsWith('Summarize only'),'group replies must never block on synchronous :summary folding');
     const tools=body.messages.filter(m=>m.role==='tool');
     if(!tools.length)return respond(res,'search_conversation_history',{keyword:'amber deployment',limit:50});
     const source=JSON.parse(tools.at(-1).content);assert.equal(source.messages[0].message_id,'old-000');searched=true;
@@ -154,63 +154,42 @@ test('more than 100 local messages retain old source retrieval and a rolling sou
   };
   const receipt=await post(f.h,f.id,inGroup('Find the old deployment discussion','ou_bob'));
   assert.equal((await complete(f,receipt)).state,'completed');assert.ok(searched);
-  const summary=f.h.store.get('SELECT * FROM channel_chat_summaries WHERE chat_id=?',f.chat.id);assert.ok(summary);
-  assert.ok(JSON.parse(summary.sources).range_hash);assert.equal(summary.through_id,'old-099');
-  assert.match(JSON.parse(f.requests.at(-1).messages[1].content).summary.summary,/amber deployment/);
+  const firstPrompt=JSON.parse(f.requests[0].messages[1].content);
+  assert.equal(firstPrompt.session_mode,'cold_start');
+  assert.equal(firstPrompt.context.recent_messages.length,120);
+  assert.equal(f.h.store.get('SELECT count(*) n FROM channel_chat_summaries').n,0);
   const before=f.wire.state.historyRequests.length;assert.equal(f.service.ledger.query(f.chat.id,{keyword:'definitely-missing'}).messages.length,0);assert.equal(f.wire.state.historyRequests.length,before);
-  f.service.ledger.merge(f.chat,{message_id:'old-000',sender_id:'ou_bob',sender_tenant:'actor-tenant',sender_type:'user',message_type:'text',content:'',raw_content:'',created_at:now-86400000,updated_at:Date.now()+1,parent_id:'',root_id:'',thread_id:'thread-0',deleted:true},'live');
-  assert.equal(f.h.store.get('SELECT count(*) n FROM channel_chat_summaries').n,0);
 });
 
-const seed=(f,count)=>{const now=Date.now();for(let i=0;i<count;i++)f.service.ledger.merge(f.chat,{message_id:'seed-'+String(i).padStart(3,'0'),sender_id:'ou_alice',sender_tenant:'actor-tenant',sender_type:'user',message_type:'text',content:'Seeded discussion '+i,raw_content:'{}',created_at:now-86400000+i,updated_at:now-86400000+i,parent_id:'',root_id:'',thread_id:'',deleted:false},'history');};
-const isSummary=body=>body.messages[0].content.startsWith('Summarize only');
-
-test('a backfill arriving during a summary cannot be hidden behind its through boundary',async t=>{
-  const f=await fixture(t);seed(f,80);let summaries=0;
+test('group read_conversation_summary queries structured topic summaries with filters and withholds recalled-dirty shards (#1508)',async t=>{
+  const f=await fixture(t),now=Date.now(),fence=f.service.serviceBindings.fence(f.chat.id);
+  const t1=now-7200_000,t2=now-3600_000;
+  f.service.ledger.merge(f.chat,{message_id:'m-alpha',sender_id:'ou_alice',sender_tenant:'actor-tenant',sender_type:'user',message_type:'text',content:'Alpha canary plan',raw_content:'{}',created_at:t1,updated_at:t1,parent_id:'',root_id:'',thread_id:'',deleted:false},'history');
+  f.service.ledger.merge(f.chat,{message_id:'m-beta',sender_id:'ou_bob',sender_tenant:'actor-tenant',sender_type:'user',message_type:'text',content:'Beta rollback runbook',raw_content:'{}',created_at:t2,updated_at:t2,parent_id:'',root_id:'',thread_id:'',deleted:false},'history');
+  const seal=(id,payload)=>f.h.store.secrets.seal(payload,'channel-topic-summary:'+f.chat.id+':'+id);
+  f.h.store.run(`INSERT INTO channel_topic_summaries(id,chat_id,window_id,authorization_fence,topic_date,start_time,end_time,first_message_id,last_message_id,window_start_time,window_end_time,window_first_message_id,window_last_message_id,message_count,needs_refresh,created_at,updated_at,payload)
+    VALUES('ts-a',?,'w-a',?,'2026-06-01',?,?,'m-alpha','m-alpha',?,?,'m-alpha','m-alpha',1,0,?,?,?),
+          ('ts-b',?,'w-b',?,'2026-06-01',?,?,'m-beta','m-beta',?,?,'m-beta','m-beta',1,0,?,?,?)`,
+    f.chat.id,fence,t1,t1,t1,t1,now,now,seal('ts-a',{title:'Alpha Canary',summary:'Alice proposed alpha canary rollout.',key_points:['Start at 5%'],decisions:[],open_questions:[],participants:[{id:'ou_alice',tenant:'actor-tenant',name:'Alice'}],message_ids:['m-alpha']}),
+    f.chat.id,fence,t2,t2,t2,t2,now,now,seal('ts-b',{title:'Beta Rollback',summary:'Bob documented beta rollback steps.',key_points:['Check alerts'],decisions:['Keep standby'],open_questions:[],participants:[{id:'ou_bob',tenant:'actor-tenant',name:'Bob'}],message_ids:['m-beta']}));
+  let queried;
   f.modelState.respond=async(body,res)=>{
-    if(!isSummary(body))return say(res,'本轮继续回答');
-    if(++summaries===1) {
-      f.service.ledger.merge(f.chat,{message_id:'late-old',sender_id:'ou_alice',sender_tenant:'actor-tenant',sender_type:'user',message_type:'text',
-        content:'并发补读的旧消息',raw_content:'{}',created_at:1,updated_at:1,parent_id:'',root_id:'',thread_id:'',deleted:false},'history');
-      return say(res,'未包含补读消息的摘要');
-    }
-    assert.ok(body.messages[1].content.includes('并发补读的旧消息'));
-    return say(res,'已包含补读消息的摘要');
+    const tools=body.messages.filter(m=>m.role==='tool');
+    if(!tools.length)return respond(res,'read_conversation_summary',{keyword:'rollback',participant:'Bob'});
+    queried=JSON.parse(tools.at(-1).content);
+    return say(res,'已检索到 Beta Rollback 纪要。');
   };
-  assert.equal((await complete(f,await post(f.h,f.id,inGroup('先回答','ou_bob')))).state,'completed');
-  assert.equal(f.h.store.get('SELECT count(*) n FROM channel_chat_summaries').n,0);
-  assert.equal((await complete(f,await post(f.h,f.id,inGroup('再核对旧消息','ou_bob')))).state,'completed');
-  assert.equal(summaries,2);
-  assert.ok(f.h.store.get('SELECT * FROM channel_chat_summaries'));
-});
-
-test('a few messages beyond the recent window wait for a batch: no summary request, they stay in the prompt as they are',async t=>{
-  const f=await fixture(t);seed(f,50);
-  const receipt=await post(f.h,f.id,inGroup('What was discussed first?','ou_bob'));
+  const receipt=await post(f.h,f.id,inGroup('查一下 Bob 关于 rollback 的讨论纪要','ou_bob'));
   assert.equal((await complete(f,receipt)).state,'completed');
-  assert.ok(!f.requests.some(isSummary),'fewer than a batch of earlier messages is not summarized');
-  const context=JSON.parse(f.requests.at(-1).messages[1].content).context;
-  // Delivery may already have appended this turn's bot answer, which cannot have been in its own model input.
-  assert.equal(context.earlier_messages[0].message_id,'seed-000');assert.equal(context.earlier_messages.length+context.recent_messages.length,f.h.store.get("SELECT count(*) n FROM channel_messages WHERE chat_id=? AND sender_type='user'",f.chat.id).n);
-  assert.equal(f.h.store.get('SELECT count(*) n FROM channel_chat_summaries').n,0);
-});
-
-test('a summary the model cannot produce never fails the answer; the next turn folds the batch again',async t=>{
-  const f=await fixture(t);seed(f,80);
-  // A provider failure, then an answer without text (a reasoning model that spent its whole output budget), then a summary.
-  const outcomes=[res=>{res.statusCode=500;res.end('{"error":"fixture"}');},res=>answer(res,{role:'assistant',content:''}),res=>say(res,'Seeded discussion summarized.')];
-  f.modelState.respond=async(body,res)=>isSummary(body)?outcomes.shift()(res):say(res,'Recorded local answer');
-  for(const [n,text] of [[1,'First question'],[2,'Second question']]){
-    const receipt=await post(f.h,f.id,inGroup(text,'ou_bob'));const row=await complete(f,receipt);assert.equal(row.state,'completed',row.error);
-    const context=JSON.parse(f.requests.at(-1).messages[1].content).context;
-    assert.ok(context.unsummarized_earlier_messages>=20);assert.match(context.notice,/search_conversation_history/);assert.equal(context.earlier_messages,undefined);
-    assert.equal(f.h.store.get('SELECT count(*) n FROM channel_chat_summaries').n,0);
-    assert.equal(f.h.store.get('SELECT count(*) n FROM channel_service_turns WHERE state=?','completed').n,n);
-  }
-  const receipt=await post(f.h,f.id,inGroup('Third question','ou_bob'));assert.equal((await complete(f,receipt)).state,'completed');
-  const input=JSON.parse(f.requests.at(-1).messages[1].content);
-  assert.equal(input.summary.summary,'Seeded discussion summarized.');assert.equal(input.context.unsummarized_earlier_messages,undefined);
-  assert.equal(f.requests.filter(isSummary).length,3);
+  const cold=JSON.parse(f.requests[0].messages[1].content);
+  assert.equal(cold.context.topic_summaries_index.length,2);
+  assert.equal(queried.state,'available');
+  assert.equal(queried.topics.length,1);
+  assert.equal(queried.topics[0].title,'Beta Rollback');
+  // Recalling m-alpha marks only w-a dirty ('recalled'), withholding its stale text while keeping w-b intact.
+  f.service.ledger.merge(f.chat,{message_id:'m-alpha',sender_id:'ou_alice',sender_tenant:'actor-tenant',sender_type:'user',message_type:'text',content:'',raw_content:'',created_at:t1,updated_at:now+1,parent_id:'',root_id:'',thread_id:'',deleted:true},'live');
+  assert.deepEqual({...f.h.store.get("SELECT needs_refresh,refresh_reason FROM channel_topic_summaries WHERE id='ts-a'")},{needs_refresh:1,refresh_reason:'recalled'});
+  assert.equal(f.h.store.get("SELECT needs_refresh FROM channel_topic_summaries WHERE id='ts-b'").needs_refresh,0);
 });
 
 test('disabling the binding while a model is blocked rejects its late reply and no protected output is sent',async t=>{

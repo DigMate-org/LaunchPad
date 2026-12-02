@@ -49,7 +49,7 @@ export interface PiConversation { resume?: boolean; offset?: number; model?: Age
  */
 export interface PiServiceTurn {
   steer(): string[];
-  boundary(): Promise<{ messages?: string[] }>;
+  boundary(stage?: string, recovery?: string): Promise<{ prompt?: string; messages?: string[] }>;
   text(delta: string): Promise<void>;
   responded(toolCalls: boolean): void;
   retry(retry: { retry: number; retries: number; delay_ms: number; error: string }): Promise<void>;
@@ -564,7 +564,7 @@ export function piAdapter<T>(session: PiSession<T>) {
           const id = String(state.boundary.id);
           if (!/^[a-f0-9]{48}$/.test(id)) stop('model_request_invalid');
           const recovery = typeof state.boundary.recovery === 'string' ? state.boundary.recovery : undefined;
-          const reply = Buffer.from(JSON.stringify(redactor.clean(conversation ? await conversation.boundary(state.boundary.stage, recovery) : await service!.boundary())));
+          const reply = Buffer.from(JSON.stringify(redactor.clean(conversation ? await conversation.boundary(state.boundary.stage, recovery) : await service!.boundary(state.boundary.stage, recovery))));
           if (reply.length > 32 * 1024 * 1024) stop('agent_context_too_large');
           for (let at = 0; at < reply.length; at += RUNNER_TRANSFER_CHUNK_BYTES) {
             const sent = await workspace.call(`${key}:boundary:${id}:${at}`, { type: 'workspace_agent_boundary', request_id: id, base64: reply.subarray(at, at + RUNNER_TRANSFER_CHUNK_BYTES).toString('base64'), offset: at, final: at + RUNNER_TRANSFER_CHUNK_BYTES >= reply.length });

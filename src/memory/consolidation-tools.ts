@@ -28,6 +28,7 @@ import {
   type AssistantHomes,
 } from '../service-roles/assistant-computers.js';
 import { bindingScope } from '../channels/service-bindings.js';
+import { queryTopicSummaries } from '../channels/topic-summaries.js';
 import { managementAssistant } from '../service-roles/roles.js';
 import { permitsTool, type RolePermissions } from '../roles/permissions.js';
 import {
@@ -190,8 +191,14 @@ const ledgerHistoryTools = [
     offset: { type: 'integer', minimum: 0 },
     limit: { type: 'integer', minimum: 1, maximum: MAX_RECORD_CHARS },
   }, ['message_id']),
-  fn('read_conversation_summary', 'Read the current rolling summary of the Feishu chat when valid under the current authorization fence.', {
+  fn('read_conversation_summary', 'Query local structured topic summaries of the Feishu chat by optional time range, participant, or keyword (newest first, cursor-paginated). Summaries are derived navigation aids; verify facts against original messages.', {
     chat_id: { type: 'string', description: 'Optional chat id (for personal assistant with multiple bound private chats).' },
+    from: { anyOf: [{ type: 'integer', minimum: 0 }, { type: 'string', maxLength: 64 }], description: 'Optional lower time bound: epoch ms, local date YYYY-MM-DD, or ISO-8601 timestamp.' },
+    to: { anyOf: [{ type: 'integer', minimum: 0 }, { type: 'string', maxLength: 64 }], description: 'Optional upper time bound: epoch ms, local date YYYY-MM-DD, or ISO-8601 timestamp.' },
+    participant: { type: 'string', maxLength: 200, description: 'Optional participant open_id or display name substring.' },
+    keyword: { type: 'string', maxLength: 200, description: 'Optional case-insensitive keyword matching topic summary fields.' },
+    cursor: { type: 'string', maxLength: 512, description: 'Pagination cursor returned by a previous call.' },
+    limit: { type: 'integer', minimum: 1, maximum: 50, description: 'Maximum topics to return (default 15, max 50).' },
   }),
 ];
 
@@ -561,21 +568,26 @@ function readCleanLedgerMessage(
   };
 }
 
-function readChatSummary(store: Store, chatId: string, expectedFence?: string): Json {
-  const saved = store.get('SELECT * FROM channel_chat_summaries WHERE chat_id=?', chatId);
-  if (!saved) return { state: 'not_compacted' };
-  const sources = parseJsonSafe(saved.sources, {});
-  if (expectedFence !== undefined && sources?.authorization_fence !== expectedFence) {
-    return { state: 'not_compacted' };
-  }
-  const payload = store.secrets.open(saved.payload, 'channel-summary:' + chatId);
-  return configuredRedactor(store).clean(traceClean({
-    ...payload,
-    sources,
-    through_time: saved.through_time,
-    through_id: saved.through_id,
-    authority: 'derived; inspect original messages',
-  }));
+function readChatSummary(
+  store: Store,
+  chatId: string,
+  args: Json,
+  expectedFence?: string,
+  namer?: (person: { id: string; tenant: string }) => string | undefined,
+): Json {
+  return queryTopicSummaries(
+    store,
+    chatId,
+    {
+      from: args.from as number | string | undefined,
+      to: args.to as number | string | undefined,
+      participant: args.participant as string | undefined,
+      keyword: args.keyword as string | undefined,
+      cursor: args.cursor as string | undefined,
+      limit: args.limit as number | undefined,
+    },
+    { fence: expectedFence, namer },
+  );
 }
 
 export interface ProjectConsolidationToolDeps {
@@ -1032,8 +1044,8 @@ export function createGroupConsolidationExecutor(deps: GroupConsolidationToolDep
         return res;
       }
       if (name === 'read_conversation_summary') {
-        fields(args, ['chat_id']);
-        return readChatSummary(store, chat.id, fence);
+        fields(args, ['chat_id', 'from', 'to', 'participant', 'keyword', 'cursor', 'limit']);
+        return readChatSummary(store, chat.id, args, fence, channels.members?.namer(chat));
       }
       if (name === 'list_chat_members') {
         fields(args, ['query', 'offset', 'limit']);
@@ -1337,10 +1349,10 @@ export function createPersonalConsolidationExecutor(deps: PersonalConsolidationT
         return readCleanLedgerMessage(store, channels!, String(target.id), args);
       }
       if (name === 'read_conversation_summary') {
-        fields(args, ['chat_id']);
+        fields(args, ['chat_id', 'from', 'to', 'participant', 'keyword', 'cursor', 'limit']);
         const target = resolvePersonalChat(args.chat_id);
         if ('error' in target) return target as Json;
-        return readChatSummary(store, String(target.id));
+        return readChatSummary(store, String(target.id), args);
       }
       if (name === 'list_own_tasks') {
         fields(args, ['offset', 'limit']);

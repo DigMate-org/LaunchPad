@@ -214,9 +214,9 @@ test('a mention merged into a Pi group turn joins after the tool batch, refuses 
   assert.equal(view.silent, undefined); assert.match(view.reply, /最近一次失败是 lint/);
 });
 
-for (const personal of [false, true]) test(`an edit during a Pi ${personal ? 'private chat' : 'group'} turn starts it again from the current source; the late answer is never sent (#1253)`, { skip: piSkip, timeout: 120000 }, async t => {
-  const f = personal ? await channelFixture(t) : await piGroup(t);
-  if (personal) await piManagement(t, f);
+test('an edit during a Pi private chat turn starts it again from the current source; the late answer is never sent (#1253)', { skip: piSkip, timeout: 120000 }, async t => {
+  const f = await channelFixture(t);
+  await piManagement(t, f);
   const waiting = gate(t), release = gate(t), early = '引用 old-source-unique 的早期回答'; let calls = 0, last;
   f.modelState.respond = async (body, res) => {
     calls++;
@@ -224,7 +224,7 @@ for (const personal of [false, true]) test(`an edit during a Pi ${personal ? 'pr
     if (calls === 2) { waiting.release(); await release.wait; return say(res, '依赖旧正文的迟到回答'); }
     last = body; return say(res, '基于当前原文完成');
   };
-  const send = content => post(f.h, f.id, personal ? envelope(content) : inGroup(content));
+  const send = content => post(f.h, f.id, envelope(content));
   const first = await send('old-source-unique'); assert.equal((await done(f, first)).state, 'completed');
   const event = f.service.turnMessages.event(row(f, first));
   await until(() => sent(f).some(s => s.includes('old-source-unique')));
@@ -232,13 +232,113 @@ for (const personal of [false, true]) test(`an edit during a Pi ${personal ? 'pr
   f.service.ledger.accept({ ...event, content: 'new-source-unique', raw_content: JSON.stringify({ text: 'new-source-unique' }), updated_at: Date.now() + 1 });
   release.release(); assert.equal((await done(f, next)).state, 'completed');
   assert.equal(calls, 3);
-  // The new session starts from the edited source alone: neither the old text nor the answer written on it.
   const seen = JSON.stringify(last);
   assert.ok(!seen.includes('依赖旧正文的迟到回答')); assert.match(seen, /new-source-unique/); assert.match(seen, /edited/);
-  if (personal) assert.ok(!seen.includes('old-source-unique'), seen);
-  else assert.equal(JSON.parse(users(last)[0]).context.recent_messages.find(m => m.message_id === event.message_id).content, 'new-source-unique');
+  assert.ok(!seen.includes('old-source-unique'), seen);
   await until(() => sent(f).some(s => s.includes('基于当前原文完成')));
   assert.ok(!sent(f).some(s => s.includes('依赖旧正文的迟到回答')));
+});
+
+test('Pi group session feeds incrementally, survives roster changes and live edits via steer without resetting, falls back to cold start when .jsonl is missing, and resets on cleanup (#1508)', { skip: piSkip, timeout: 240000 }, async t => {
+  const f = await piGroup(t);
+  const bodies = [];
+  const latestSessionState = () => {
+    const rows = f.h.store.all('SELECT id,state FROM service_harness_sessions ORDER BY updated_at DESC');
+    return rows.length ? { id: rows[0].id, state: JSON.parse(rows[0].state) } : null;
+  };
+  let turnPhase = 1;
+  f.modelState.respond = async (body, res) => {
+    bodies.push(body);
+    if (turnPhase === 1) return say(res, '收到第一轮问题。');
+    if (turnPhase === 2) return say(res, '收到第二轮增量提问。');
+    if (turnPhase === 3) {
+      turnPhase = 3.5;
+      return call(res, 'list_projects', {});
+    }
+    if (turnPhase === 3.5) {
+      return say(res, '已根据增量编辑更新回答。');
+    }
+    if (turnPhase === 4) return say(res, '会话重建完成。');
+    return say(res, '清理后新会话已建立。');
+  };
+
+  // Turn 1: cold start
+  const first = await post(f.h, f.id, inGroup('第一轮唯一上下文 first-turn-token'));
+  assert.equal((await done(f, first)).state, 'completed');
+  const firstPrompt = JSON.parse(users(bodies[0])[0]);
+  assert.equal(firstPrompt.session_mode, 'cold_start');
+  assert.ok(Array.isArray(firstPrompt.context.recent_messages));
+  const s1 = latestSessionState();
+  assert.ok(s1?.state?.sessionId && s1?.state?.transcript && s1?.state?.cursor?.last_message_id);
+  const firstEvent = f.service.turnMessages.event(row(f, first));
+  const fence1 = f.service.serviceBindings.fence(f.chat.id);
+  const seal = f.h.store.secrets.seal({ title: 'Keep across roster', summary: 'Should survive roster change', key_points: [], decisions: [], open_questions: [], participants: [], message_ids: [firstEvent.message_id] }, 'channel-topic-summary:' + f.chat.id + ':ts-keep');
+  f.h.store.run(`INSERT INTO channel_topic_summaries(id,chat_id,window_id,authorization_fence,topic_date,start_time,end_time,first_message_id,last_message_id,window_start_time,window_end_time,window_first_message_id,window_last_message_id,message_count,needs_refresh,created_at,updated_at,payload)
+    VALUES('ts-keep',?,'w-keep',?,'2026-06-01',1,2,'m0','m0',1,2,'m0','m0',1,0,1,1,?)`, f.chat.id, fence1, seal);
+
+  // Roster change must NOT clear Pi session or topic summaries.
+  const roster = await post(f.h, f.id, { header: { ...envelope().header, event_type: 'im.chat.member.user.added_v1' }, event: { chat_id: 'oc_group' } });
+  assert.equal(roster.status, 200);
+  assert.equal(f.h.store.get('SELECT count(*) n FROM channel_topic_summaries WHERE chat_id=?', f.chat.id).n, 1);
+
+  // Turn 2: warm incremental resume on the SAME Pi sessionId
+  turnPhase = 2;
+  const second = await post(f.h, f.id, inGroup('第二轮增量提问 second-turn-token'));
+  assert.equal((await done(f, second)).state, 'completed');
+  const s2 = latestSessionState();
+  assert.equal(s2.state.sessionId, s1.state.sessionId, 'roster change and warm follow-up must keep the same Pi session');
+  const secondNewUserMsg = JSON.parse(users(bodies[1]).at(-1));
+  assert.equal(secondNewUserMsg.session_mode, 'incremental');
+  assert.equal(secondNewUserMsg.context.recent_messages, undefined, 'incremental turn must not resend full recent_messages');
+  assert.ok(Array.isArray(secondNewUserMsg.context.new_messages));
+  assert.ok(!secondNewUserMsg.context.new_messages.some(m => m.message_id === firstEvent.message_id), 'already-consumed message must not be re-fed');
+  assert.ok(secondNewUserMsg.context.new_messages.some(m => m.content.includes('second-turn-token')));
+
+  // Turn 3: edit earlier message during a tool call -> injected via steer without resetting Pi session
+  turnPhase = 3;
+  const origQuery = f.service.serviceBindings.reach.bind(f.service.serviceBindings);
+  let intercepted = false;
+  f.service.serviceBindings.reach = (...args) => {
+    const out = origQuery(...args);
+    if (!intercepted && turnPhase === 3.5) {
+      intercepted = true;
+      f.service.ledger.accept({ ...firstEvent, content: 'edited-first-msg-live', raw_content: JSON.stringify({ text: 'edited-first-msg-live' }), updated_at: Date.now() + 5 });
+    }
+    return out;
+  };
+  const third = await post(f.h, f.id, inGroup('第三轮执行工具并观察编辑'));
+  assert.equal((await done(f, third)).state, 'completed');
+  f.service.serviceBindings.reach = origQuery;
+  const s3 = latestSessionState();
+  assert.equal(s3.state.sessionId, s1.state.sessionId, 'live edit during group turn must NOT wipe or restart Pi session');
+  const steeredUsers = users(bodies.at(-1));
+  assert.ok(steeredUsers.some(u => u.includes('source_updates_during_turn') && u.includes('edited-first-msg-live')), 'live edit must be steered into the running Pi session');
+
+  // Turn 4: delete .jsonl on disk -> runner falls back to cold_start via boundary('start')
+  assert.ok(existsSync(s3.state.transcript), 'Pi session transcript should exist on disk');
+  rmSync(s3.state.transcript, { force: true });
+  turnPhase = 4;
+  const fourth = await post(f.h, f.id, inGroup('第四轮验证缺失文件冷启动回退'));
+  assert.equal((await done(f, fourth)).state, 'completed');
+  const s4 = latestSessionState();
+  assert.notEqual(s4.state.sessionId, s1.state.sessionId, 'missing .jsonl starts a new Pi session');
+  const coldFallbackPrompt = JSON.parse(users(bodies.at(-1))[0]);
+  assert.equal(coldFallbackPrompt.session_mode, 'cold_start');
+  assert.equal(coldFallbackPrompt.session_recovery, 'rebuilt_from_task_records');
+  assert.ok(Array.isArray(coldFallbackPrompt.context.recent_messages));
+  assert.ok(coldFallbackPrompt.context.topic_summaries_index?.some(item => item.title === 'Keep across roster'));
+
+  // Hard boundary: admin cleanup rotates fence, purges topic summaries, and forces a fresh Pi session
+  const chatRev = f.h.store.get('SELECT revision FROM channel_chats WHERE id=?', f.chat.id).revision;
+  f.service.ledger.cleanup(f.chat.id, Date.now() - 10, chatRev);
+  assert.equal(f.h.store.get('SELECT count(*) n FROM channel_topic_summaries WHERE chat_id=?', f.chat.id).n, 0);
+  await new Promise(r => setTimeout(r, 15));
+  turnPhase = 5;
+  const fifth = await post(f.h, f.id, inGroup('第五轮清理后新会话'));
+  assert.equal((await done(f, fifth)).state, 'completed');
+  const s5 = latestSessionState();
+  assert.notEqual(s5.id, s4.id, 'cleanup must rotate binding key and Pi session');
+  assert.notEqual(s5.state.sessionId, s4.state.sessionId);
 });
 
 test('a private timer on Pi with nothing to report ends silently; nothing is sent (#1253, #489)', { skip: piSkip, timeout: 120000 }, async t => {

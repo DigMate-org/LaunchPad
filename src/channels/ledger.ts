@@ -35,16 +35,151 @@ export function ledgerStorage(store: Store): void {
     CREATE TABLE IF NOT EXISTS channel_chat_summaries(chat_id TEXT PRIMARY KEY REFERENCES channel_chats(id),
       revision INTEGER NOT NULL,authorization_revision INTEGER NOT NULL,through_time INTEGER NOT NULL,
       through_id TEXT NOT NULL,sources TEXT NOT NULL,payload TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS channel_topic_summaries(id TEXT PRIMARY KEY,
+      chat_id TEXT NOT NULL REFERENCES channel_chats(id) ON DELETE CASCADE,
+      window_id TEXT NOT NULL,authorization_fence TEXT NOT NULL,topic_date TEXT NOT NULL,
+      start_time INTEGER NOT NULL,end_time INTEGER NOT NULL,
+      first_message_id TEXT NOT NULL,last_message_id TEXT NOT NULL,
+      window_start_time INTEGER NOT NULL DEFAULT 0,window_end_time INTEGER NOT NULL DEFAULT 0,
+      window_first_message_id TEXT NOT NULL DEFAULT '',window_last_message_id TEXT NOT NULL DEFAULT '',
+      message_count INTEGER NOT NULL DEFAULT 0,needs_refresh INTEGER NOT NULL DEFAULT 0,
+      refresh_reason TEXT,dirty_at INTEGER,created_at INTEGER NOT NULL,updated_at INTEGER NOT NULL,
+      payload TEXT NOT NULL);
+    CREATE INDEX IF NOT EXISTS channel_topic_summaries_chat_time
+      ON channel_topic_summaries(chat_id,end_time DESC,start_time DESC,id DESC);
+    CREATE INDEX IF NOT EXISTS channel_topic_summaries_chat_window
+      ON channel_topic_summaries(chat_id,window_id);
+    CREATE INDEX IF NOT EXISTS channel_topic_summaries_dirty
+      ON channel_topic_summaries(chat_id,needs_refresh,start_time) WHERE needs_refresh=1;
+    CREATE TABLE IF NOT EXISTS channel_topic_summary_state(chat_id TEXT PRIMARY KEY REFERENCES channel_chats(id) ON DELETE CASCADE,
+      authorization_fence TEXT NOT NULL DEFAULT '',covered_time INTEGER NOT NULL DEFAULT 0,
+      covered_message_id TEXT NOT NULL DEFAULT '',dirty_from INTEGER,dirty_to INTEGER,
+      last_nightly_day TEXT,last_run_at INTEGER NOT NULL DEFAULT 0,last_trigger TEXT,
+      last_status TEXT,last_error TEXT,attempts INTEGER NOT NULL DEFAULT 0,
+      next_attempt INTEGER NOT NULL DEFAULT 0,updated_at INTEGER NOT NULL DEFAULT 0);
     CREATE TABLE IF NOT EXISTS channel_message_scopes(chat_id TEXT NOT NULL,message_id TEXT NOT NULL,project_id TEXT NOT NULL,
       PRIMARY KEY(chat_id,message_id),FOREIGN KEY(chat_id,message_id) REFERENCES channel_messages(chat_id,message_id) ON DELETE CASCADE);
   `);
   // This revision fences authorization and explicit history erasure. Preserve its stored value and hash shape so existing
-  // private memory and own tasks keep their owners; edits, recalls, roster updates and backfill only invalidate summaries.
+  // private memory and own tasks keep their owners; edits, recalls, roster updates and backfill never rotate it.
   if (!store.all('PRAGMA table_info(channel_chats)').some(c => c.name === 'context_revision')) store.db.exec('ALTER TABLE channel_chats ADD COLUMN context_revision INTEGER NOT NULL DEFAULT 1');
   if (!store.all('PRAGMA table_info(channel_chats)').some(c => c.name === 'type_verified')) store.db.exec('ALTER TABLE channel_chats ADD COLUMN type_verified INTEGER NOT NULL DEFAULT 0');
   if (!store.all('PRAGMA table_info(channel_chats)').some(c => c.name === 'display_name')) store.db.exec("ALTER TABLE channel_chats ADD COLUMN display_name TEXT NOT NULL DEFAULT ''");
   if (!store.all('PRAGMA table_info(channel_message_scopes)').some(c => c.name === 'fence')) store.db.exec('ALTER TABLE channel_message_scopes ADD COLUMN fence TEXT');
   mediaStorage(store);
+}
+
+/** Hard-boundary purge of all derived summaries (both legacy rolling and structured topic summaries) for one chat. */
+export function clearChatTopicSummaries(store: Store, chatId: string): void {
+  if (store.hasTable('channel_chat_summaries')) store.run('DELETE FROM channel_chat_summaries WHERE chat_id=?', chatId);
+  if (store.hasTable('channel_topic_summaries')) store.run('DELETE FROM channel_topic_summaries WHERE chat_id=?', chatId);
+  if (store.hasTable('channel_topic_summary_state')) store.run('DELETE FROM channel_topic_summary_state WHERE chat_id=?', chatId);
+}
+
+/** Hard-boundary purge of all derived summaries belonging to a connector's chats. */
+export function clearConnectorTopicSummaries(store: Store, connectorId: string): void {
+  if (store.hasTable('channel_chat_summaries')) store.run('DELETE FROM channel_chat_summaries WHERE chat_id IN (SELECT id FROM channel_chats WHERE connector_id=?)', connectorId);
+  if (store.hasTable('channel_topic_summaries')) store.run('DELETE FROM channel_topic_summaries WHERE chat_id IN (SELECT id FROM channel_chats WHERE connector_id=?)', connectorId);
+  if (store.hasTable('channel_topic_summary_state')) store.run('DELETE FROM channel_topic_summary_state WHERE chat_id IN (SELECT id FROM channel_chats WHERE connector_id=?)', connectorId);
+}
+
+/** Marks only the topic summary shard(s) covering a changed or backfilled message for refresh, leaving other shards intact. */
+export function markTopicSummariesDirty(
+  store: Store,
+  chatId: string,
+  createdAt: number,
+  messageId: string,
+  reason: 'edited' | 'recalled' | 'backfill',
+  now = Date.now(),
+): number {
+  let affected = 0;
+  if (store.hasTable('channel_topic_summaries')) {
+    const windowSubquery = `SELECT DISTINCT window_id FROM channel_topic_summaries
+      WHERE chat_id=? AND (
+        (start_time<=? AND end_time>=?)
+        OR (window_start_time>0 AND window_start_time<=? AND window_end_time>=?)
+        OR first_message_id=? OR last_message_id=?
+        OR window_first_message_id=? OR window_last_message_id=?
+      )`;
+    const matchArgs = [chatId, createdAt, createdAt, createdAt, createdAt, messageId, messageId, messageId, messageId];
+    if (reason === 'recalled') {
+      // A recall dirties every shard in the same summarization window so no sibling shard can retain recalled text.
+      affected = Number(store.run(
+        `UPDATE channel_topic_summaries
+         SET needs_refresh=1, refresh_reason='recalled', dirty_at=?
+         WHERE chat_id=? AND window_id IN (${windowSubquery})`,
+        now, chatId, ...matchArgs,
+      ).changes);
+    } else {
+      affected = Number(store.run(
+        `UPDATE channel_topic_summaries
+         SET needs_refresh=1,
+             refresh_reason=CASE WHEN refresh_reason='recalled' THEN 'recalled' ELSE ? END,
+             dirty_at=?
+         WHERE chat_id=? AND window_id IN (${windowSubquery})`,
+        reason, now, chatId, ...matchArgs,
+      ).changes);
+    }
+  }
+  if ((reason === 'backfill' || reason === 'edited') && affected === 0 && store.hasTable('channel_topic_summary_state')) {
+    store.run(
+      `UPDATE channel_topic_summary_state
+       SET dirty_from=CASE WHEN dirty_from IS NULL THEN ? ELSE min(dirty_from, ?) END,
+           dirty_to=CASE WHEN dirty_to IS NULL THEN ? ELSE max(dirty_to, ?) END,
+           updated_at=?
+       WHERE chat_id=? AND covered_time>=?`,
+      createdAt, createdAt, createdAt, createdAt, now, chatId, createdAt,
+    );
+  }
+  return affected;
+}
+
+function canonicalizeJson(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(canonicalizeJson);
+  if (value && typeof value === 'object') {
+    const record = value as Record<string, unknown>;
+    const sorted: Record<string, unknown> = {};
+    for (const key of Object.keys(record).sort()) sorted[key] = canonicalizeJson(record[key]);
+    return sorted;
+  }
+  return value;
+}
+
+function normalizedRawContent(messageType: string, raw: unknown): string {
+  const value = String(raw ?? '');
+  try {
+    let parsed = JSON.parse(value);
+    // Feishu live events and history APIs may wrap/unwrap single-locale post payloads identically.
+    if (messageType === 'post' && parsed && typeof parsed === 'object' && !Array.isArray(parsed) && !Array.isArray((parsed as Record<string, unknown>).content)) {
+      const keys = Object.keys(parsed as Record<string, unknown>);
+      if (keys.length === 1 && Array.isArray((parsed as Record<string, any>)[keys[0]!]?.content)) {
+        parsed = (parsed as Record<string, any>)[keys[0]!];
+      }
+    }
+    return JSON.stringify(canonicalizeJson(parsed));
+  } catch {
+    return value;
+  }
+}
+
+function normalizedMentions(value: unknown): string {
+  if (!Array.isArray(value) || !value.length) return '[]';
+  return JSON.stringify(value.map((m: any) => ({
+    key: String(m?.key ?? ''),
+    actor_id: String(m?.actor_id ?? ''),
+    name: String(m?.name ?? ''),
+    is_self: Boolean(m?.is_self),
+  })));
+}
+
+function visibleContentSame(oldRow: Row, oldPayload: Json, nextData: StoredMessage, nextSensitive: boolean): boolean {
+  if (Boolean(oldRow.deleted) !== Boolean(nextData.deleted)) return false;
+  if (Boolean(oldRow.sensitive) !== nextSensitive) return false;
+  if (String(oldRow.message_type) !== String(nextData.message_type)) return false;
+  if (String(oldPayload.content ?? '') !== String(nextData.content ?? '')) return false;
+  if (normalizedMentions(oldPayload.mentions) !== normalizedMentions(nextData.mentions)) return false;
+  if (normalizedRawContent(String(oldRow.message_type), oldPayload.raw_content) !== normalizedRawContent(String(nextData.message_type), nextData.raw_content)) return false;
+  return true;
 }
 
 export interface MessageQuery {
@@ -96,12 +231,12 @@ export class ChannelLedger {
       this.store.run("UPDATE channel_chats SET state='active',revision=revision+1,context_revision=context_revision+1 WHERE id=?", chat.id);
       this.resync(chat.id);
     } else if (event.kind === 'audience_changed') {
+      // Roster changes do not erase topic summaries or Pi sessions (#1508); only advance chat revision.
       this.store.run('UPDATE channel_chats SET revision=revision+1 WHERE id=?', chat.id);
-      this.store.run('DELETE FROM channel_chat_summaries WHERE chat_id=?', chat.id);
     } else if (['bot_removed', 'chat_archived'].includes(event.kind)) {
       this.store.run('UPDATE channel_chats SET state=?,revision=revision+1,context_revision=context_revision+1 WHERE id=?', event.kind === 'chat_archived' ? 'archived' : 'removed', chat.id);
       this.store.run("UPDATE channel_sync_jobs SET state='paused',lease_token=NULL,lease_until=0,last_error=? WHERE chat_id=?", event.kind, chat.id);
-      this.store.run('DELETE FROM channel_chat_summaries WHERE chat_id=?', chat.id);
+      clearChatTopicSummaries(this.store, chat.id);
     } else if (event.kind === 'message' || event.kind === 'message_recalled') {
       this.merge(chat, { message_id: event.message_id, sender_id: event.actor_id, sender_tenant: event.actor_tenant,
         sender_type: event.sender_type ?? 'user', message_type: event.message_type ?? 'text', created_at: event.created_at,
@@ -126,7 +261,7 @@ export class ChannelLedger {
       const payload = this.store.secrets.open(old.payload, 'channel-message:' + chat.id + ':' + message.message_id);
       this.store.run(`UPDATE channel_messages SET sender_id=?,sender_tenant=?,sender_type=?,message_type=?,created_at=?,parent_id=?,root_id=?,thread_id=?,payload=? WHERE chat_id=? AND message_id=?`,
         ...Object.values(metadata), this.store.secrets.seal({ ...payload, ...metadata, content: '', command_text: '', raw_content: '', mentions: [], deleted: true }, 'channel-message:' + chat.id + ':' + message.message_id), chat.id, message.message_id);
-      this.store.run('DELETE FROM channel_chat_summaries WHERE chat_id=?', chat.id);
+      markTopicSummariesDirty(this.store, chat.id, metadata.created_at, message.message_id, 'recalled');
       this.store.run('UPDATE channel_chats SET revision=revision+1 WHERE id=?', chat.id);
       if (metadata.thread_id) this.schedule(chat, 'thread', metadata.thread_id);
       return true;
@@ -134,6 +269,33 @@ export class ChannelLedger {
     if (message.created_at < chat.retained_after && !message.deleted) return false;
     if (old && !message.deleted && (message.updated_at < old.updated_at || message.updated_at === old.updated_at && (source === 'history' || old.source === 'live'))) return false;
     const data = message.deleted ? { ...message, content: '', command_text: '', raw_content: '', mentions: [] } : { ...message, ...configuredRedactor(this.store).clean({ content:message.content, command_text:message.command_text, raw_content:message.raw_content }) };
+    const isSensitive = sensitive(data);
+    // Feishu history APIs return update_time slightly after create_time (130-200ms text, 2-3s images) for untouched
+    // messages (#1508). Compare real visible content before recording a source update or marking summaries dirty.
+    if (old && !data.deleted) {
+      const oldPayload = this.store.secrets.open(old.payload, 'channel-message:' + chat.id + ':' + message.message_id);
+      if (visibleContentSame(old, oldPayload, data, isSensitive)) {
+        const nextUpdatedAt = Math.max(data.updated_at, Number(old.updated_at));
+        const nextParent = data.parent_id || String(old.parent_id || '');
+        const nextRoot = data.root_id || String(old.root_id || '');
+        const nextThread = data.thread_id || String(old.thread_id || '');
+        const nextSenderId = String(old.sender_id || data.sender_id || '');
+        const nextSenderTenant = String(old.sender_tenant || data.sender_tenant || '');
+        const nextSenderType = old.sender_id ? String(old.sender_type) : data.sender_type;
+        if (nextUpdatedAt !== Number(old.updated_at) || nextParent !== String(old.parent_id) || nextRoot !== String(old.root_id)
+          || nextThread !== String(old.thread_id) || nextSenderId !== String(old.sender_id)
+          || nextSenderTenant !== String(old.sender_tenant) || nextSenderType !== String(old.sender_type)) {
+          const mergedPayload = { ...oldPayload, updated_at: nextUpdatedAt, parent_id: nextParent, root_id: nextRoot, thread_id: nextThread,
+            sender_id: nextSenderId, sender_tenant: nextSenderTenant, sender_type: nextSenderType };
+          this.store.run(`UPDATE channel_messages SET sender_id=?,sender_tenant=?,sender_type=?,updated_at=?,observed_at=?,parent_id=?,root_id=?,thread_id=?,payload=? WHERE chat_id=? AND message_id=?`,
+            nextSenderId, nextSenderTenant, nextSenderType, nextUpdatedAt, Date.now(), nextParent, nextRoot, nextThread,
+            this.store.secrets.seal(mergedPayload, 'channel-message:' + chat.id + ':' + message.message_id), chat.id, message.message_id);
+        }
+        if (nextThread) this.schedule(chat, 'thread', nextThread);
+        return false;
+      }
+    }
+    const effectiveCreatedAt = old && message.deleted ? Number(old.created_at) : Number(data.created_at);
     const sealed = this.store.secrets.seal(data, 'channel-message:' + chat.id + ':' + message.message_id);
     this.store.run(`INSERT INTO channel_messages VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
       ON CONFLICT(chat_id,message_id) DO UPDATE SET sender_id=excluded.sender_id,sender_tenant=excluded.sender_tenant,
@@ -142,16 +304,20 @@ export class ChannelLedger {
       thread_id=excluded.thread_id,deleted=excluded.deleted,sensitive=excluded.sensitive,payload=excluded.payload`,
       chat.id, data.message_id, old && message.deleted ? old.sender_id : data.sender_id,
       old && message.deleted ? old.sender_tenant : data.sender_tenant, old && message.deleted ? old.sender_type : data.sender_type,
-      old && message.deleted ? old.message_type : data.message_type, old && message.deleted ? old.created_at : data.created_at,
+      old && message.deleted ? old.message_type : data.message_type, effectiveCreatedAt,
       Math.max(data.updated_at, old?.updated_at ?? 0), Date.now(), source, data.parent_id || old?.parent_id || '',
-      data.root_id || old?.root_id || '', data.thread_id || old?.thread_id || '', Number(data.deleted), Number(sensitive(data)), sealed);
-    mergeResources(this.store, chat, data, sensitive(data));
+      data.root_id || old?.root_id || '', data.thread_id || old?.thread_id || '', Number(data.deleted), Number(isSensitive), sealed);
+    mergeResources(this.store, chat, data, isSensitive);
     if (data.deleted || old) {
       this.store.run(`INSERT INTO channel_source_updates VALUES(?,?,(SELECT revision+1 FROM channel_chats WHERE id=?),?)
         ON CONFLICT(chat_id,message_id) DO UPDATE SET revision=excluded.revision,observed_at=excluded.observed_at`, chat.id, data.message_id, chat.id, Date.now());
-    }
-    if (old || this.store.get('SELECT 1 FROM channel_chat_summaries WHERE chat_id=? AND through_time>=?', chat.id, data.created_at)) {
-      this.store.run('DELETE FROM channel_chat_summaries WHERE chat_id=?', chat.id);
+      markTopicSummariesDirty(this.store, chat.id, effectiveCreatedAt, data.message_id, data.deleted ? 'recalled' : 'edited');
+      if (old && Number(old.created_at) !== effectiveCreatedAt) {
+        markTopicSummariesDirty(this.store, chat.id, Number(old.created_at), data.message_id, data.deleted ? 'recalled' : 'edited');
+      }
+      if (this.store.hasTable('channel_chat_summaries')) this.store.run('DELETE FROM channel_chat_summaries WHERE chat_id=?', chat.id);
+    } else if (source === 'history') {
+      markTopicSummariesDirty(this.store, chat.id, effectiveCreatedAt, data.message_id, 'backfill');
     }
     this.store.run('UPDATE channel_chats SET revision=revision+1 WHERE id=?', chat.id);
     if (message.thread_id) this.schedule(chat, 'thread', message.thread_id);
@@ -228,7 +394,7 @@ export class ChannelLedger {
         id, before
       ).map(row => String(row.id));
       this.store.run('DELETE FROM channel_messages WHERE chat_id=? AND created_at<?', id, before);
-      this.store.run('DELETE FROM channel_chat_summaries WHERE chat_id=?', id);
+      clearChatTopicSummaries(this.store, id);
       this.store.run('UPDATE channel_chats SET retained_after=max(retained_after,?),revision=revision+1,context_revision=context_revision+1 WHERE id=?', before, id);
       // Inbox is an authorization receipt too. Keep trusted source IDs, erase the retained message body.
       const management=new Set<string>();
@@ -255,9 +421,11 @@ export class ChannelLedger {
         this.store.run("UPDATE role_conversation_turns SET reply=NULL,updated_at=CASE WHEN state='running' THEN ? ELSE updated_at END,state=CASE WHEN state='running' THEN 'interrupted' ELSE state END,error=CASE WHEN state='running' THEN 'conversation_history_cleaned' ELSE error END WHERE conversation_id=?",Date.now(),id);
         this.store.run('DELETE FROM role_conversation_events WHERE turn_id IN (SELECT id FROM role_conversation_turns WHERE conversation_id=?)',id);
         this.store.run('DELETE FROM role_conversation_operations WHERE turn_id IN (SELECT id FROM role_conversation_turns WHERE conversation_id=?)',id);
-        this.store.run('UPDATE model_requests SET request_snapshot=NULL,response_snapshot=NULL,request_ref=NULL,response_ref=NULL WHERE conversation_id=?',id);
-        removedConversations.add(id);
       }
+      if (this.store.hasTable('model_requests')) {
+        this.store.run('UPDATE model_requests SET request_snapshot=NULL,response_snapshot=NULL,request_ref=NULL,response_ref=NULL WHERE conversation_id=?', id);
+      }
+      removedConversations.add(id);
       for(const row of this.store.all('SELECT id,payload,state FROM channel_outbox WHERE connector_id=?',chat.connector_id)){
         const payload=this.store.secrets.open(row.payload,'channel-outbox:'+row.id) as any;
         if(payload.event?.chat_id===chat.chat_id&&payload.event?.app_id===chat.app_id&&payload.event?.installation_tenant===chat.installation_tenant&&
@@ -308,6 +476,46 @@ export class ChannelLedger {
           return { ...message, content: content.slice(0, 3000), truncated: content.length > 3000,
             ...(content.length > 3000 ? { notice: 'Read the current full message with read_message_text.' } : {}), change: row.deleted ? 'recalled' : 'edited' };
         }) };
+  }
+  /** Incremental source updates strictly newer than `afterRevision`, ordered chronologically for Pi session injection (#1508). */
+  sourceUpdatesSince(id: string, afterRevision: number, projects?: string[], fence?: string, limit = 40): {
+    revision: number;
+    through_revision: number;
+    has_more: boolean;
+    notice: string;
+    messages: Json[];
+  } {
+    const visible = this.visibility(projects, fence);
+    const currentRevision = this.sourceVersion(id);
+    const rows = this.store.all(
+      `SELECT channel_messages.*, u.revision AS update_revision
+       FROM channel_messages JOIN channel_source_updates u USING(chat_id,message_id)
+       WHERE chat_id=? AND u.revision>?${visible.sql}
+       ORDER BY u.revision ASC LIMIT ?`,
+      id, afterRevision, ...visible.args, limit + 1,
+    );
+    const hasMore = rows.length > limit;
+    const slice = rows.slice(0, limit);
+    const throughRevision = hasMore
+      ? Number(slice.at(-1)!.update_revision)
+      : Math.max(afterRevision, currentRevision);
+    return {
+      revision: currentRevision,
+      through_revision: throughRevision,
+      has_more: hasMore,
+      notice: 'Messages listed here were recalled or edited since your last turn. Do not quote or rely on their previous content. Recheck facts and existing write receipts before acting.',
+      messages: slice.map(row => {
+        const message = this.view(row), content = String(message.content ?? '');
+        return {
+          ...message,
+          content: content.slice(0, 3000),
+          truncated: content.length > 3000,
+          ...(content.length > 3000 ? { notice: 'Read the current full message with read_conversation_message.' } : {}),
+          change: row.deleted ? 'recalled' : 'edited',
+          update_revision: Number(row.update_revision),
+        };
+      }),
+    };
   }
   private visibility(projects?:string[],fence?:string):{sql:string;args:string[]} {
     return ledgerVisibility(projects, fence);
@@ -369,5 +577,79 @@ export class ChannelLedger {
       ...visible.args,
       Number(boundary.created_at), Number(boundary.created_at), String(boundary.message_id), Number(after?.created_at??-1),Number(after?.created_at??-1),String(after?.message_id??''))
       .map(row => this.view(row));
+  }
+  /** Chronological visible messages strictly after `(created_at, message_id)` for incremental Pi session feeding (#1508).
+   * When more than `limit` messages arrived since the cursor, returns the newest `limit` messages in chronological order
+   * along with the exact `omitted` count so the assistant always sees the latest context leading up to the current turn. */
+  after(
+    id: string,
+    cursor: { created_at: number; message_id: string },
+    projects?: string[],
+    fence?: string,
+    excludePending = false,
+    limit = 120,
+  ): { messages: Json[]; omitted: number } {
+    const visible = this.visibility(projects, fence);
+    const pending = excludePending ? this.pendingFilter() : '';
+    const where = `chat_id=?${visible.sql}${pending} AND (created_at>? OR (created_at=? AND message_id>?))`;
+    const args = [id, ...visible.args, cursor.created_at, cursor.created_at, cursor.message_id];
+    const rows = this.store.all(
+      `SELECT * FROM channel_messages WHERE ${where} ORDER BY created_at DESC, message_id DESC LIMIT ?`,
+      ...args, limit + 1,
+    );
+    if (rows.length <= limit) {
+      return { messages: rows.reverse().map(row => this.view(row)), omitted: 0 };
+    }
+    const total = Number(this.store.get(`SELECT count(*) AS n FROM channel_messages WHERE ${where}`, ...args)?.n ?? rows.length);
+    return {
+      messages: rows.slice(0, limit).reverse().map(row => this.view(row)),
+      omitted: Math.max(1, total - limit),
+    };
+  }
+  /** Non-deleted, non-sensitive visible messages strictly after `(created_at, message_id)` for topic summarization. */
+  visibleAfter(
+    id: string,
+    cursor: { created_at: number; message_id: string },
+    projects?: string[],
+    fence?: string,
+    limit = 200,
+  ): Json[] {
+    const visible = this.visibility(projects, fence);
+    return this.store.all(
+      `SELECT * FROM channel_messages
+       WHERE chat_id=? AND deleted=0 AND sensitive=0${visible.sql}
+         AND (created_at>? OR (created_at=? AND message_id>?))
+       ORDER BY created_at ASC, message_id ASC LIMIT ?`,
+      id, ...visible.args, cursor.created_at, cursor.created_at, cursor.message_id, limit,
+    ).map(row => this.view(row));
+  }
+  /** Non-deleted, non-sensitive visible messages inside an inclusive window for dirty-shard refresh or backfill catch-up. */
+  visibleInWindow(
+    id: string,
+    bounds: { fromTime: number; toTime: number; fromMessageId?: string; toMessageId?: string },
+    projects?: string[],
+    fence?: string,
+    limit = 400,
+  ): Json[] {
+    const visible = this.visibility(projects, fence);
+    const lowerSql = bounds.fromMessageId
+      ? '(created_at>? OR (created_at=? AND message_id>=?))'
+      : 'created_at>=?';
+    const lowerArgs = bounds.fromMessageId
+      ? [bounds.fromTime, bounds.fromTime, bounds.fromMessageId]
+      : [bounds.fromTime];
+    const upperSql = bounds.toMessageId
+      ? '(created_at<? OR (created_at=? AND message_id<=?))'
+      : 'created_at<=?';
+    const upperArgs = bounds.toMessageId
+      ? [bounds.toTime, bounds.toTime, bounds.toMessageId]
+      : [bounds.toTime];
+    return this.store.all(
+      `SELECT * FROM channel_messages
+       WHERE chat_id=? AND deleted=0 AND sensitive=0${visible.sql}
+         AND ${lowerSql} AND ${upperSql}
+       ORDER BY created_at ASC, message_id ASC LIMIT ?`,
+      id, ...visible.args, ...lowerArgs, ...upperArgs, limit,
+    ).map(row => this.view(row));
   }
 }

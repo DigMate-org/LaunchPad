@@ -51,6 +51,7 @@
   "channel-silent-turns": 4.041,
   "channel-stage-messages": 8.652,
   "channel-task-engine": 22.631,
+  "channel-topic-summaries": 12.0,
   "channel-turn-messages": 18.142,
   "channels": 25.019,
   "ci-change-skills": 2.769,

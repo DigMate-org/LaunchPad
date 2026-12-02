@@ -36,15 +36,23 @@ test('ledger has a stable installation/chat key across speakers, threads, projec
   assert.notEqual(ledger.chat(event({ installation_tenant: 'other' })).id, chat.id);
 });
 
-test('live edit and recall win over delayed history, recalls received before originals stay tombstoned and summaries are invalidated', t => {
+test('live edit and recall win over delayed history, recalls received before originals stay tombstoned and only affected topic shards are marked dirty', t => {
   const { store, ledger, chat } = fixture(t);
   ledger.merge(chat, message('m', 10), 'history');
   store.run('INSERT INTO channel_chat_summaries VALUES(?,1,1,10,?, ?,?)', chat.id, 'm', '[]', 'sealed-placeholder');
+  const seal = (id, title) => store.secrets.seal({ title, summary: title, key_points: [], decisions: [], open_questions: [], participants: [], message_ids: [] }, 'channel-topic-summary:' + chat.id + ':' + id);
+  store.run(`INSERT INTO channel_topic_summaries(id,chat_id,window_id,authorization_fence,topic_date,start_time,end_time,first_message_id,last_message_id,window_start_time,window_end_time,window_first_message_id,window_last_message_id,message_count,needs_refresh,created_at,updated_at,payload)
+    VALUES('s1',?,'w1','f1','2026-06-01',5,20,'m','m',5,20,'m','m',1,0,1,1,?),
+          ('s2',?,'w2','f1','2026-06-01',100,200,'m2','m2',100,200,'m2','m2',1,0,1,1,?)`, chat.id, seal('s1', 'window 1'), chat.id, seal('s2', 'window 2'));
   ledger.merge(chat, message('m', 10, { updated_at: 30, content: 'edited' }), 'live');
   assert.equal(store.get('SELECT count(*) n FROM channel_chat_summaries').n, 0);
+  assert.deepEqual({ ...store.get("SELECT needs_refresh,refresh_reason FROM channel_topic_summaries WHERE id='s1'") }, { needs_refresh: 1, refresh_reason: 'edited' });
+  assert.deepEqual({ ...store.get("SELECT needs_refresh,refresh_reason FROM channel_topic_summaries WHERE id='s2'") }, { needs_refresh: 0, refresh_reason: null });
   ledger.merge(chat, message('m', 10, { updated_at: 20, content: 'old' }), 'history');
   assert.equal(ledger.query(chat.id).messages[0].content, 'edited');
   ledger.merge(chat, message('m', 10, { updated_at: 40, deleted: true }), 'live');
+  assert.deepEqual({ ...store.get("SELECT needs_refresh,refresh_reason FROM channel_topic_summaries WHERE id='s1'") }, { needs_refresh: 1, refresh_reason: 'recalled' });
+  assert.deepEqual({ ...store.get("SELECT needs_refresh,refresh_reason FROM channel_topic_summaries WHERE id='s2'") }, { needs_refresh: 0, refresh_reason: null });
   ledger.merge(chat, message('m', 10, { updated_at: 90 }), 'history');
   ledger.merge(chat, message('not-yet-seen', 50, { deleted: true, sender_id: '', sender_tenant: '' }), 'live');
   ledger.merge(chat, message('not-yet-seen', 30, { sender_id: 'original-sender', thread_id: 'thread' }), 'history');
@@ -56,21 +64,62 @@ test('live edit and recall win over delayed history, recalls received before ori
   assert.equal(ledger.query(chat.id).messages[0].content, '[消息已撤回]');
 });
 
-test('edits, recalls, roster changes and backfill preserve the existing authorization revision',t=>{
+test('edits, recalls, roster changes and backfill preserve the existing authorization revision and scope topic summary invalidation',t=>{
   const {store,ledger,chat}=fixture(t);
   // An upgraded deployment may already have any revision; resetting it would orphan fence-keyed private resources.
   store.run('UPDATE channel_chats SET context_revision=37 WHERE id=?',chat.id);
   const revision=()=>store.get('SELECT context_revision FROM channel_chats WHERE id=?',chat.id).context_revision;
+  const seal=(id,title)=>store.secrets.seal({title,summary:title,key_points:[],decisions:[],open_questions:[],participants:[],message_ids:[]},'channel-topic-summary:'+chat.id+':'+id);
+  store.run(`INSERT INTO channel_topic_summaries(id,chat_id,window_id,authorization_fence,topic_date,start_time,end_time,first_message_id,last_message_id,window_start_time,window_end_time,window_first_message_id,window_last_message_id,message_count,needs_refresh,created_at,updated_at,payload)
+    VALUES('t1',?,'w1','f1','2026-06-01',10,100,'m1','m10',10,100,'m1','m10',2,0,1,1,?),
+          ('t2',?,'w2','f1','2026-06-01',200,300,'m20','m30',200,300,'m20','m30',2,0,1,1,?)`,chat.id,seal('t1','early'),chat.id,seal('t2','later'));
   ledger.merge(chat,message('original',10),'live');
   ledger.merge(chat,message('original',10,{updated_at:30,content:'edited'}),'live');assert.equal(revision(),37);
   ledger.merge(chat,message('original',10,{updated_at:40,deleted:true}),'live');assert.equal(revision(),37);
+  // Roster changes must not rotate context_revision or clear/dirty topic summaries (#1508).
   ledger.accept(event({kind:'audience_changed'}));assert.equal(revision(),37);
-  store.run('INSERT INTO channel_chat_summaries VALUES(?,37,1,100,?,?,?)',chat.id,'through','[]','sealed-placeholder');
+  assert.equal(store.get('SELECT count(*) n FROM channel_topic_summaries WHERE chat_id=?',chat.id).n,2);
+  assert.equal(store.get("SELECT needs_refresh FROM channel_topic_summaries WHERE id='t2'").needs_refresh,0);
+  // Reset t1 clean and check backfill dirties only t1, leaving t2 untouched.
+  store.run("UPDATE channel_topic_summaries SET needs_refresh=0,refresh_reason=NULL WHERE id='t1'");
   ledger.merge(chat,message('backfill',20),'history');assert.equal(revision(),37);
-  assert.equal(store.get('SELECT count(*) n FROM channel_chat_summaries').n,0);
+  assert.deepEqual({...store.get("SELECT needs_refresh,refresh_reason FROM channel_topic_summaries WHERE id='t1'")},{needs_refresh:1,refresh_reason:'backfill'});
+  assert.equal(store.get("SELECT needs_refresh FROM channel_topic_summaries WHERE id='t2'").needs_refresh,0);
   ledger.merge(chat,message('early-recall',90,{deleted:true,sender_id:'',sender_tenant:''}),'live');
   ledger.merge(chat,message('early-recall',50),'history');assert.equal(revision(),37);
+  // Hard boundary (bot_removed) rotates context_revision and purges all topic summaries.
   ledger.accept(event({kind:'bot_removed'}));assert.equal(revision(),38);
+  assert.equal(store.get('SELECT count(*) n FROM channel_topic_summaries WHERE chat_id=?',chat.id).n,0);
+});
+
+test('history catch-up update_time jitter on untouched text, image and post messages produces zero false-positive source updates (#1508)', t => {
+  const { store, ledger, chat } = fixture(t);
+  const seal = store.secrets.seal({ title: 'Active', summary: 'Active', key_points: [], decisions: [], open_questions: [], participants: [], message_ids: ['txt-1'] }, 'channel-topic-summary:' + chat.id + ':s1');
+  store.run(`INSERT INTO channel_topic_summaries(id,chat_id,window_id,authorization_fence,topic_date,start_time,end_time,first_message_id,last_message_id,window_start_time,window_end_time,window_first_message_id,window_last_message_id,message_count,needs_refresh,created_at,updated_at,payload)
+    VALUES('s1',?,'w1','f1','2026-06-01',1000,4000,'txt-1','post-1',1000,4000,'txt-1','post-1',3,0,1,1,?)`, chat.id, seal);
+  ledger.merge(chat, message('txt-1', 1000, { content: 'hello world', raw_content: JSON.stringify({ text: 'hello world', extra: 1 }) }), 'live');
+  ledger.merge(chat, message('img-1', 2000, { message_type: 'image', content: '[图片]', raw_content: JSON.stringify({ image_key: 'img_v3_123' }) }), 'live');
+  ledger.merge(chat, message('post-1', 3000, { message_type: 'post', content: 'Post Title\nPost Body', raw_content: JSON.stringify({ zh_cn: { title: 'Post Title', content: [[{ tag: 'text', text: 'Post Body' }]] } }) }), 'live');
+  const revBefore = store.get('SELECT revision FROM channel_chats WHERE id=?', chat.id).revision;
+  assert.equal(ledger.sourceVersion(chat.id), 0);
+
+  // Feishu history catch-up returns later update_time (+180ms text, +2500ms image) and unwrapped single-locale post JSON.
+  assert.equal(ledger.merge(chat, message('txt-1', 1000, { updated_at: 1180, content: 'hello world', raw_content: JSON.stringify({ extra: 1, text: 'hello world' }) }), 'history'), false);
+  assert.equal(ledger.merge(chat, message('img-1', 2000, { updated_at: 4500, message_type: 'image', content: '[图片]', raw_content: JSON.stringify({ image_key: 'img_v3_123' }) }), 'history'), false);
+  assert.equal(ledger.merge(chat, message('post-1', 3000, { updated_at: 3220, message_type: 'post', content: 'Post Title\nPost Body', raw_content: JSON.stringify({ title: 'Post Title', content: [[{ tag: 'text', text: 'Post Body' }]] }) }), 'history'), false);
+
+  assert.equal(ledger.sourceVersion(chat.id), 0);
+  assert.equal(store.get('SELECT count(*) n FROM channel_source_updates WHERE chat_id=?', chat.id).n, 0);
+  assert.equal(store.get('SELECT revision FROM channel_chats WHERE id=?', chat.id).revision, revBefore);
+  assert.equal(store.get("SELECT needs_refresh FROM channel_topic_summaries WHERE id='s1'").needs_refresh, 0);
+  // Metadata (updated_at) is still silently refreshed.
+  assert.equal(store.get("SELECT updated_at FROM channel_messages WHERE chat_id=? AND message_id='img-1'", chat.id).updated_at, 4500);
+
+  // Real visible content edit DOES record a source update and marks only the overlapping shard dirty.
+  assert.equal(ledger.merge(chat, message('txt-1', 1000, { updated_at: 5000, content: 'hello edited', raw_content: JSON.stringify({ text: 'hello edited' }) }), 'history'), true);
+  assert.ok(ledger.sourceVersion(chat.id) > 0);
+  assert.equal(store.get('SELECT count(*) n FROM channel_source_updates WHERE chat_id=?', chat.id).n, 1);
+  assert.deepEqual({ ...store.get("SELECT needs_refresh,refresh_reason FROM channel_topic_summaries WHERE id='s1'") }, { needs_refresh: 1, refresh_reason: 'edited' });
 });
 
 test('history walks every chat and thread page without replaying instructions; cursor and fixed boundary survive a worker restart', async t => {

@@ -22,7 +22,14 @@ const fn = (name: string, description: string, properties: any, required: string
 export const conversationHistoryTools = [
   fn('search_conversation_history', 'Search this conversation in the local sealed history only. Misses do not fetch anything. Follow next_cursor for older evidence and inspect coverage/gaps.',
     Object.fromEntries(['message_id','sender_id','reply_to','thread_id','keyword','cursor'].map(k => [k,{type:'string'}]).concat(['from','to','limit'].map(k => [k,{type:'integer'}])))),
-  fn('read_conversation_summary', 'Read the current local rolling summary, its source range and explicit limitations. A summary is a derived account, not authority or proof of a user decision.', {}),
+  fn('read_conversation_summary', 'Query local structured topic summaries for this conversation by optional time range, participant, or keyword (newest first, cursor-paginated). Topic summaries are derived navigation aids, not proof of facts or user decisions; verify details with search_conversation_history or read_conversation_message.', {
+    from: { anyOf: [{ type: 'integer', minimum: 0 }, { type: 'string', maxLength: 64 }], description: 'Optional lower time bound: epoch ms, local date YYYY-MM-DD, or ISO-8601 timestamp.' },
+    to: { anyOf: [{ type: 'integer', minimum: 0 }, { type: 'string', maxLength: 64 }], description: 'Optional upper time bound: epoch ms, local date YYYY-MM-DD, or ISO-8601 timestamp.' },
+    participant: { type: 'string', maxLength: 200, description: 'Optional participant open_id or display name substring.' },
+    keyword: { type: 'string', maxLength: 200, description: 'Optional case-insensitive keyword matching topic title, summary, key_points, decisions, or open_questions.' },
+    cursor: { type: 'string', maxLength: 512, description: 'Pagination cursor returned by a previous call.' },
+    limit: { type: 'integer', minimum: 1, maximum: 50, description: 'Maximum topics to return (default 15, max 50).' },
+  }),
   fn('read_conversation_message', 'Read a local original message in bounded chunks. Follow next_offset for the remaining content or resource references. This does not download attachments.',
     {message_id:{type:'string'},part:{type:'string',enum:['content','resources']},offset:{type:'integer',minimum:0},limit:{type:'integer',minimum:1,maximum:8000}},['message_id'])
 ];
@@ -36,7 +43,7 @@ export interface ConversationSource {
   /** A live authorization/content fence supplied by a trusted adapter, never a model argument. */
   fence: () => string; guard: () => void;
   context: () => Json; query: (args: Json) => Json; read?: (args: Json) => Json;
-  summary: () => Json; compact?: { input: Json; commit: (text: string) => void };
+  summary: (args?: Json) => Json; compact?: { input: Json; commit: (text: string) => void };
 }
 /** Shared non-task role entry. It uses the same role resolver, harnesses, tools, model ledger and budgets as tasks. */
 export class RoleConversations {
@@ -223,7 +230,7 @@ export class RoleConversations {
         }
         let result:any;
         if(name==='search_conversation_history'){fields(args,Object.keys(conversationHistoryTools[0]!.function.parameters.properties));result=source.query(args);}
-        else if(name==='read_conversation_summary'){fields(args,[]);result=source.summary();}
+        else if(name==='read_conversation_summary'){fields(args,['from','to','participant','keyword','cursor','limit']);result=source.summary(args);}
         else if(name==='read_conversation_message'){fields(args,['message_id','part','offset','limit']);if(!source.read)fail(409,'conversation_read_unavailable');result=source.read!(args);}
         else if(taskManagementTools.some(t=>t.function.name===name))result=this.tasks.tool(source.caller,name,args);
         else return fail(403,'conversation_tool_forbidden');

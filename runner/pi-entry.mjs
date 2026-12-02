@@ -350,11 +350,21 @@ try{
       const previous=await previousFinish?.(turn,signal);
       return finished?{action:'end'}:previous;
     };
-    // Queued before the prompt, they follow it as their own user messages in the first request.
-    for(const message of config.steer||[])await session.steer(message);
   }
   // Compaction is Pi's: it compacts the reopened session when a request needs it, never an empty one up front.
   let prompt=config.prompt;
+  if(serviceTurn){
+    // When a bound session file is missing or unreadable on disk (#1508), ask the control plane for a cold-start
+    // prompt + steering messages instead of feeding an incremental delta into a brand-new empty session.
+    if(config.native_session&&recovery!=='native_resume'){
+      const startReply=await boundary('start',{recovery});
+      if(typeof startReply.prompt==='string'&&startReply.prompt)prompt=startReply.prompt;
+      for(const message of startReply.messages||[])await session.steer(message);
+    }else{
+      // Queued before the prompt, they follow it as their own user messages in the first request.
+      for(const message of config.steer||[])await session.steer(message);
+    }
+  }
   // Safe shutdown (#1463): a session paused for maintenance stopped at a held model request, so every tool result is in
   // its file except those of control-plane calls it was waiting for (a delegation whose role paused with it). They are
   // sent again: the control plane resumes the same assignment and answers with its real result, which joins the session

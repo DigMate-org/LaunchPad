@@ -17,6 +17,20 @@ import {configuredRedactor} from '../core/redaction.js';
 import {progressText,serviceProgressReader,type ServiceProgress} from './service-progress.js';
 import {maintenanceResumeMessage,safeShutdown} from '../maintenance/safe-shutdown.js';
 
+/** Incremental session feeding hooks for persistent group Pi sessions (#1508):
+ * warm turns feed only messages and edit/recall notices since the persisted cursor, while missing session files
+ * fall back lazily to a full cold-start prompt at `boundary('start')`. */
+export interface ServiceTurnIncremental {
+ /** Build the turn prompt given persisted harness state (warm incremental when resuming, cold start otherwise). */
+ prompt: (state:Record<string,any>)=>string;
+ /** Rebuild a full cold-start prompt when a persisted Pi session file is missing on disk (`recovery !== 'native_resume'`). */
+ coldPrompt: (recovery?:string)=>string;
+ /** Incremental edit/recall notices observed since the prompt or previous steer (injected via Pi steer without wiping the session). */
+ steerNotices: ()=>string[];
+ /** Updated cursor to persist onto `service_harness_sessions.state` when the turn completes cleanly. */
+ cursor: (meta:{resumedNative:boolean})=>Record<string,any>;
+}
+
 /**
  * What a service assistant's turn does around its model requests, for a driver that declares `steered_turns` (Pi, #1253).
  * The other harnesses run their turn with a `finish` tool and ignore it.
@@ -31,6 +45,8 @@ export interface ServiceTurnControl {
  /** The request's source. When its version changes (an edit), the session ends and the turn starts again from prompt().
   * `seen` is the version the turn's prompt was built from. */
  source?: {version:()=>unknown;prompt:()=>string;seen:unknown};
+ /** Incremental session feeding + non-destructive edit/recall steer notices for persistent group Pi sessions (#1508). */
+ incremental?: ServiceTurnIncremental;
  /** Answers a stay_silent call (#489) when the turn offers that tool. A silent answer ends the turn without a reply. */
  silence?: (args:unknown)=>Json|Promise<Json>;
  /** The session's own work as it happens (#1296): native tool calls, model steps, compaction and restarts, bounded and
@@ -69,11 +85,30 @@ export async function serviceHarnessTurn(
   // Nothing done on the old source counts: no tool runs, no answer or silence is accepted (a response to an older projection
   // authorizes nothing). A silence already accepted stands: the turn ends right after it.
   let silenced=false;
+  let initialIncoming:string[]=[];
+  let usedColdFallback=false;
+  const resumingNative=Boolean(steered?.resume&&state.harness);
   const edited=()=>{if(steered?.source&&!Object.is(steered.source.version(),version))throw new TaskError(sourceEdited,'retry_wait');};
   const merge=():string[]=>{const added=steered?.incoming?.take(chatContextBytes);if(!added)return [];steered!.merged?.(added);return [JSON.stringify(added.content)];};
   const service:PiServiceTurn|undefined=steered&&{
-   steer:()=>{edited();return merge();},
-   boundary:async()=>{edited();steered.incoming?.resume();return {messages:merge()};},
+   steer:()=>{edited();const incoming=merge();initialIncoming=incoming;const notices=steered.incremental?steered.incremental.steerNotices():[];return [...incoming,...notices];},
+   boundary:async(stage?:string,recovery?:string)=>{
+    edited();
+    if(stage==='start'){
+     if(steered.incremental){
+      usedColdFallback=true;
+      const cold=steered.incremental.coldPrompt(recovery);
+      const more=merge();
+      const notices=steered.incremental.steerNotices();
+      return {prompt:cold,messages:[...initialIncoming,...more,...notices]};
+     }
+     return {messages:[...initialIncoming,...merge()]};
+    }
+    steered.incoming?.resume();
+    const incoming=merge();
+    const notices=steered.incremental?steered.incremental.steerNotices():[];
+    return {messages:[...incoming,...notices]};
+   },
    text:async delta=>{steered.incoming?.pause();await steered.text?.(delta);},
    // The answer closes merging, a response with tool calls opens it again for the next request.
    responded:toolCalls=>{if(toolCalls)steered.incoming?.resume();else steered.incoming?.pause();},
@@ -110,7 +145,15 @@ export async function serviceHarnessTurn(
    roleWorkspace:workspace,containerOptions:{...spec.containerOptions,manager:workspace.manager,egress},onHarnessEvent,
    harnessSessionKey:binding,
    harnessAccess:harnessAccess(JSON.parse(role.permissions??'{}'),egress,null,{read:!!spec.tools?.some(t=>t.function.name==='read_file'),write:!!spec.tools?.some(t=>t.function.name==='write_file'),commands:!!spec.tools?.some(t=>t.function.name==='run_command')}),
-   harnessState:{value:state,save:value=>save(steered?.source&&value.harness?{...value,source_version:version??null}:value)},
+   harnessState:{value:state,save:value=>{
+    if(steered?.source&&value.harness){save({...value,source_version:version??null});return;}
+    if(steered?.incremental&&value.harness){
+     const sameSession=Boolean(state.sessionId&&value.sessionId&&state.sessionId===value.sessionId);
+     save(sameSession&&state.cursor?{...value,cursor:state.cursor}:value);
+     return;
+    }
+    save(value);
+   }},
    runAccess:{token,check:presented=>{if(presented!==token)stop('run_token_invalid','failed');}},
    runContext:()=>({protocol:'bot.role-run/1',candidate_ref:null,task_id:null,conversation_id:binding,assignment_id:binding,run_id:String(spec.task.trace_run_id??spec.task.id),tenant_id:'service',project_id:'service',principal_ref:'service:'+role.id,source_ref:'conversation:'+binding,configuration_snapshot_ref:'service:'+role.revision,lease_epoch:1,contract_revision:0,policy_revision:'service:'+role.revision,role_revision:String(role.revision),harness_revision:driver.version,skill_revisions:spec.harnessSkillRevisions??[],...(spec.harnessSkillSet?{skill_set_hash:spec.harnessSkillSet.setHash}:{}),model_revision:String(spec.model?.version??1),budget:{policy_ref:'entry-default',accounting:'per_run',max_turns:null,max_output_tokens:null,max_total_tokens:null,max_model_requests:null,max_tool_calls:null,max_wall_ms:null,max_concurrency:1},execution_context:{role_instance_id:binding,role:String(role.id),kind:'controller',environment_profile:'assistant'}}),
    // Safe shutdown (#1463): a Pi turn pauses at its next model request; continued, it reopens its session with a short message.
@@ -121,9 +164,9 @@ export async function serviceHarnessTurn(
   if(driver.prepare)await driver.prepare(current);
   traceEvent(spec.store,spec.task.id,'harness_session',{binding,harness:driver.id,workspace_id:workspaceId,access:current.harnessAccess});
   const nativeServices:AgentServices={...services,request:(body,id,onToken,onFinish,options)=>services.request(body,id,onToken,onFinish,{...options,harnessTools:true})};
-  try{const text=await driver.adapter(current)(nativeServices);if(!silenced)edited();return text;}finally{await workspace.release(false);}
+  try{const text=await driver.adapter(current)(nativeServices);if(!silenced)edited();if(steered?.incremental&&state.harness)save({...state,cursor:steered.incremental.cursor({resumedNative:resumingNative&&!usedColdFallback})});return text;}finally{await workspace.release(false);}
  };
- let prompt=spec.prompt,version=steered?.source?.seen;
+ let prompt=steered?.incremental?steered.incremental.prompt(state):spec.prompt,version=steered?.source?.seen;
  for(;;){
   try{return await attempt(prompt,version);}
   catch(error){

@@ -6,6 +6,7 @@ import { roleTaskCaller, taskSourceGuard, type TaskCaller } from '../tasks/manag
 import type { FeishuAdapter } from './feishu.js';
 import type { ChannelEvent } from './types.js';
 import { chatProfile } from './profiles.js';
+import { clearChatTopicSummaries } from './ledger.js';
 
 const capabilities = ['tasks.read', 'tasks.manage_own', 'knowledge.read', 'knowledge.write'];
 const audienceTtl = 5 * 60_000;
@@ -64,7 +65,8 @@ export class ChannelEmployees {
   invalidate(chat: string, reason: string): void {
     this.store.run(`INSERT INTO channel_audiences(chat_id,last_error) VALUES(?,?) ON CONFLICT(chat_id)
       DO UPDATE SET revision=revision+1,verified_until=0,last_error=excluded.last_error`, chat, reason);
-    this.store.run('DELETE FROM channel_chat_summaries WHERE chat_id=?', chat);
+    // Group member join/leave refreshes the membership snapshot only; do not purge topic summaries (#1508).
+    if (reason !== 'audience_changed') clearChatTopicSummaries(this.store, chat);
   }
   private audience(chat: Row): { id: string; tenant: string }[] {
     const row = this.store.get('SELECT * FROM channel_audiences WHERE chat_id=?', chat.id);
@@ -114,7 +116,7 @@ export class ChannelEmployees {
         if (!this.store.run('UPDATE channel_employee_grants SET enabled=0,revision=revision+1 WHERE id=? AND revision=?', previous.id, Number(input.expected_revision)).changes) fail(409, 'channel_revision_conflict');
         this.store.run('UPDATE principals SET active=0 WHERE id=?', previous.principal_id);
         invalidate(this.store, previous.principal_id, 'channel_employee_disabled');
-        this.store.run('DELETE FROM channel_chat_summaries WHERE chat_id=?', id);
+        clearChatTopicSummaries(this.store, id);
         this.store.audit(actor.principal_id, 'channel.employee.disabled', previous.id, project);
       }); return { id: previous.id, revision: previous.revision + 1, enabled: false };
     }
@@ -140,7 +142,7 @@ export class ChannelEmployees {
       this.store.run(`INSERT INTO scoped_grants(id,principal_id,tenant_id,project_id,scope,role,capabilities,source,grantor_id,policy,evidence,verified_at)
         VALUES(?,?,?,?,'project','service',?,'explicit_delegation',?,'channel_employee',?,?)`, randomId(), grant.principal_id, tenant, project, grant.capabilities, actor.principal_id, 'channel:' + id, Date.now());
       invalidateIfLost(this.store, grant.principal_id, before, 'channel_employee_configured');
-      this.store.run('DELETE FROM channel_chat_summaries WHERE chat_id=?', id);
+      clearChatTopicSummaries(this.store, id);
       this.store.audit(actor.principal_id, 'channel.employee.configured', grant.id, project);
       return { id: grant.id, revision: grant.revision, enabled: true, conversation_id: id, principal_id: grant.principal_id };
     });
