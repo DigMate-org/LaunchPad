@@ -1,7 +1,7 @@
 import type { Store, Row } from '../storage/database.js';
 import type { ReadStore } from '../storage/sql-telemetry.js';
 import { storedInput, taskInput } from '../storage/payloads.js';
-import { dispatchPayloads, dispatchUpdateRef, storeDispatchPayloads } from '../storage/dispatch-payloads.js';
+import { dispatchPayloads, dispatchUpdateRef, insertReviewUpdate, storeDispatchPayloads } from '../storage/dispatch-payloads.js';
 import { randomId, HttpError, type Json } from '../core/security.js';
 import { TaskError } from '../agent/common.js';
 import { captureTaskConfiguration, taskPermissions } from '../tasks/configuration.js';
@@ -1336,7 +1336,7 @@ function join(store: Store, event: Row, taskId: string, decision: Decision, payl
   if (merge) {
     const wake = dispatchUpdateRef(store, String(event.id));
     const update = { ...wake, at: event.created_at ?? new Date().toISOString() };
-    const inserted = store.run('INSERT OR IGNORE INTO review_updates(task_id,event_key,data) VALUES(?,?,?)', taskId, merge.key, JSON.stringify(update));
+    const inserted = insertReviewUpdate(store, taskId, String(task.repository_id), merge.key, update);
     if (inserted.changes) {
       const input = taskInput(store, task.input);
       const isDevWithPr = task.kind === 'development.pr' || task.kind === 'development.issue' || (task.kind === 'task.request' && (input.target?.type === 'pr' || input.target?.type === 'issue' || Boolean(input.bot_pr) || Boolean(input.pr_number)) && taskPermissions(store, task).writes.includes('pull_request'));

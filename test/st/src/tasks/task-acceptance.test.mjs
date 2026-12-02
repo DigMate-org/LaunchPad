@@ -5,6 +5,7 @@ import { once } from 'node:events';
 import { harness, setup, account, repository } from '../../../fixtures/helpers.mjs';
 import { scriptedRoles } from '../../../fixtures/scripted-roles.mjs';
 import { TaskRecords } from '../../../../dist/tasks/service.js';
+import { historyData } from '../../../../dist/storage/payloads.js';
 import { evaluateDelivery, acceptanceContextFiles, shouldRunQa, deterministicCandidateIssues } from '../../../../dist/tasks/acceptance.js';
 import { Redactor } from '../../../../dist/agent/common.js';
 import { TaskEngine } from '../../../../dist/agent/engine.js';
@@ -46,7 +47,8 @@ test('QA receives the actual Issue source path and reads the original behind a d
  const paths=[];
  const result=await evaluateDelivery(f.h.store,f.task,{call:async(_key,r)=>{paths.push(r.path);return {content:JSON.stringify({body:'FR3: min>max yields [min,min]'})};}},new Redactor(),async()=>{},false);
  assert.equal(result.outcome,'return');assert.deepEqual(paths,['../context/object.json']);
- assert.equal(f.h.store.get("SELECT count(*) n FROM task_history WHERE type='acceptance_evidence' AND json_extract(data,'$.arguments.path')='../context/object.json'").n,1);
+ const evidence=f.h.store.all("SELECT type,data FROM task_history WHERE task_id=? AND type='acceptance_evidence'",f.task.id);
+ assert.equal(evidence.filter(row=>JSON.parse(historyData(f.h.store,row)).arguments?.path==='../context/object.json').length,1);
 });
 test('QA source paths support existing nested indexes and legacy/parent file maps without numeric filenames',()=>{
  assert.deepEqual(acceptanceContextFiles({context_files:{'request.md':'original'},context:{context_files:[{path:'../context/object.json'},'../context/comments.json']}},{context_files:{'parent.md':'source','object.json':'duplicate'}}),['../context/request.md','../context/object.json','../context/comments.json','../context/parent.md']);

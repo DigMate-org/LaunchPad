@@ -8,6 +8,7 @@ import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { workspace as runnerWorkspace } from '../../../../runner/workspace.mjs';
+import { historyData } from '../../../../dist/storage/payloads.js';
 import { Store } from '../../../../dist/storage/database.js';
 import { TaskRecords } from '../../../../dist/tasks/service.js';
 import { runRole, roleInstance } from '../../../../dist/roles/run.js';
@@ -318,7 +319,7 @@ test('a role run pins its snapshot; skills record provided and actually read ver
   assert.match(result.summary, /^checked [a-f0-9]{8}$/);
   const run = f.s.get("SELECT * FROM task_runs WHERE role='reviewer'"), snapshot = JSON.parse(f.s.get('SELECT snapshot FROM role_snapshots WHERE id=?', run.role_snapshot).snapshot);
   assert.equal(snapshot.model.id, 'm2'); assert.equal(snapshot.skills.id, 'review-kit');
-  const input = JSON.parse(f.s.get("SELECT data FROM task_history WHERE type='role_input'").data), read = JSON.parse(f.s.get("SELECT data FROM task_history WHERE type='skill_read'").data);
+  const input = JSON.parse(historyData(f.s, f.s.get("SELECT data FROM task_history WHERE type='role_input'"))), read = JSON.parse(f.s.get("SELECT data FROM task_history WHERE type='skill_read'").data);
   assert.deepEqual(input.skills.files, ['checklist.md']);
   assert.deepEqual([read.bundle.id, read.bundle.revision, read.path, read.sha256], ['review-kit', 1, 'checklist.md', snapshot.skills.files[0].sha256]);
   assert.equal(f.requests[0].model, 'reviewer-model');

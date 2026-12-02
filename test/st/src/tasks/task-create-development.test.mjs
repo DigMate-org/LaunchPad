@@ -2,6 +2,7 @@ import {digest} from '../../../../dist/core/security.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {Store} from '../../../../dist/storage/database.js';
+import {historyData} from '../../../../dist/storage/payloads.js';
 import {TaskCommands} from '../../../../dist/tasks/commands.js';
 import {TaskRecords} from '../../../../dist/tasks/service.js';
 import {roleTaskCaller,taskToolAllowed} from '../../../../dist/tasks/management.js';
@@ -72,5 +73,6 @@ test('a native Manager observes admission failure and finishes a coordination tu
  const task=s.get("SELECT * FROM tasks WHERE id='parent'");
  const result=await runRole({store:s,task,redactor:new Redactor(),guard:async()=>{},system:'Coordinate without accepting or publishing. Preserve the full parent goal.',prompt:'Use tool feedback to continue this coordination turn.',tools:[{type:'function',function:{name:'finish_coordination',description:'Return a coordination note, without completing the task.',parameters:{type:'object',properties:{action:{type:'string'},reason:{type:'string'}},required:['action','reason']}}}],execute:async()=>{throw Error('unexpected tool');},finish:{name:'finish_coordination',validate:x=>x}},'manager');
  assert.match(result.result.reason,/full parent goal/);assert.equal(requests,2);assert.equal(s.get('SELECT count(*) n FROM tasks').n,1);assert.equal(s.get('SELECT count(*) n FROM task_children').n,0);assert.equal(s.get("SELECT count(*) n FROM task_runs WHERE role='manager' AND status='fault'").n,0);assert.equal(s.get("SELECT status FROM tasks WHERE id='parent'").status,'running');
- assert.ok(s.get("SELECT id FROM task_history WHERE type='tool_observation' AND data LIKE '%invalid_task_endpoint%'"));
+ const observations=s.all("SELECT type,data FROM task_history WHERE task_id='parent' AND type='tool_observation'");
+ assert.ok(observations.some(row=>historyData(s,row).includes('invalid_task_endpoint')));
 });

@@ -51,11 +51,11 @@ export function readEvidence(store:Store,taskId:string,candidate:Candidate,args:
 /** Compact facts from previous attempts at this exact candidate; never model messages or prior opinions. */
 export function previousVerificationEvidence(store:Store,taskId:string,candidate:Candidate){
   return store.all(`SELECT h.id,h.data,h.created_at,s.data binding FROM task_history h JOIN task_history s
-    ON s.task_id=h.task_id AND s.type='acceptance_started' AND json_extract(s.data,'$.evaluation_id')=json_extract(h.data,'$.evaluation_id')
-    WHERE h.task_id=? AND h.type='acceptance_evidence' AND json_extract(h.data,'$.name') IN ('read_file','run_command','policy_validation','read_related_artifact') AND json_extract(s.data,'$.candidate_id')=? AND json_extract(s.data,'$.revision')=?
+    ON s.task_id=h.task_id AND s.type='acceptance_started' AND json_extract(s.data,'$.evaluation_id')=task_history_field(h.data,'evaluation_id')
+    WHERE h.task_id=? AND h.type='acceptance_evidence' AND task_history_field(h.data,'name') IN ('read_file','run_command','policy_validation','read_related_artifact') AND json_extract(s.data,'$.candidate_id')=? AND json_extract(s.data,'$.revision')=?
     ORDER BY h.id DESC LIMIT 60`,taskId,candidate.id,candidate.revision).reverse().map(row=>{
-      const data=JSON.parse(row.data),binding=JSON.parse(row.binding),result=data.result||{};
-      return {source:'task_history:'+row.id,digest:sha(row.data),observed_at:row.created_at,name:data.name,
+      const raw=historyData(store,row),data=JSON.parse(raw),binding=JSON.parse(row.binding),result=data.result||{};
+      return {source:'task_history:'+row.id,digest:sha(raw),observed_at:row.created_at,name:data.name,
         candidate_id:binding.candidate_id,revision:binding.revision,version:result.version||binding.source_tree||'unknown',
         arguments:{path:data.arguments?.path,command:String(data.arguments?.command||data.command||'').slice(0,200)},
         exit_code:result.exit_code,error:result.error,timed_out:result.timed_out,truncated:result.truncated,

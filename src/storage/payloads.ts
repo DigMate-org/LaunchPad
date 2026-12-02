@@ -4,6 +4,7 @@ import { parseRef, payloadHeader, TrajectoryError, type RecordType, type Traject
 import { currentRunTrace, traceSnapshot } from '../tasks/trace.js';
 import { randomId } from '../core/security.js';
 import { resolvedTaskCandidate, taskCandidateBlobs } from './task-payload-blobs.js';
+import { historyBody } from './history-bodies.js';
 
 export {
   blobValue,
@@ -117,14 +118,15 @@ function operationSnapshot(store: Store, call: { id: string; state: unknown; res
  * #1459 is rebuilt from its task_tools row.
  */
 export function historyData(store: Store, row: Row): string {
+  const raw = typeof row.data === 'string' ? historyBody(store, row.data) : row.data;
   // A submitted candidate keeps its file lists as blobs (#1403); it is read back whole, exactly as it was stored before.
   if (row.type === 'candidate') {
-    let stored: any; try { stored = JSON.parse(row.data); } catch { return row.data; }
+    let stored: any; try { stored = JSON.parse(raw); } catch { return raw; }
     const resolved = resolvedTaskCandidate(store, stored);
-    return resolved === stored ? row.data : JSON.stringify(resolved);
+    return resolved === stored ? raw : JSON.stringify(resolved);
   }
-  if (row.type !== 'operation' && row.type !== 'runtime_log') return row.data;
-  const stored = JSON.parse(row.data), data = stored?.data;
+  if (row.type !== 'operation' && row.type !== 'runtime_log') return raw;
+  const stored = JSON.parse(raw), data = stored?.data;
   const call = row.type === 'operation' ? operationHistoryCall(stored) : null;
   if (call) return operationSnapshot(store, call);
   // A snapshot the background migration moved to a file as it was.
@@ -135,7 +137,7 @@ export function historyData(store: Store, row: Row): string {
     return traceSnapshot({ operation_id: data.operation_id, state: data.state, request, result });
   }
   if (row.type === 'runtime_log' && typeof data?.content_ref === 'string') return traceSnapshot(JSON.parse(logContent(store, { content_ref: data.content_ref })));
-  return row.data;
+  return raw;
 }
 
 /**

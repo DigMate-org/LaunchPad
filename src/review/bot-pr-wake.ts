@@ -1,6 +1,6 @@
 import type { Store, Row } from '../storage/database.js';
 import { taskInput } from '../storage/payloads.js';
-import { resolvedDispatchUpdate } from '../storage/dispatch-payloads.js';
+import { dispatchUpdateData } from '../storage/dispatch-payloads.js';
 import { type Json, randomId } from '../core/security.js';
 import { GitHub, revokeInstallationToken } from '../github/client.js';
 import { sha as digest } from '../agent/common.js';
@@ -4309,11 +4309,7 @@ export function consumePendingTaskUpdates(store: Store, taskId: string): any[] {
   const cursor = Number(task.review_update_cursor || 0);
   const rows = store.all('SELECT id,data FROM review_updates WHERE task_id=? AND id>? ORDER BY id ASC', taskId, cursor);
   if (!rows.length) return [];
-  const updates = rows.map(r => {
-    let data: any;
-    try { data = JSON.parse(String(r.data)); } catch { data = { raw: String(r.data) }; }
-    return resolvedDispatchUpdate(store, data);
-  });
+  const updates = rows.map(r => dispatchUpdateData(store, r.data, raw => ({ raw })));
   const maxId = Number(rows.at(-1)!.id);
   store.run('UPDATE tasks SET review_update_cursor=max(review_update_cursor,?) WHERE id=?', maxId, taskId);
   return updates;
@@ -4336,7 +4332,10 @@ export function carryUnconsumedTaskUpdates(store: Store, taskId: string, current
   const cursor = Number(task.review_update_cursor || 0);
   const rows = store.all('SELECT id,event_key,data FROM review_updates WHERE task_id=? AND id>? ORDER BY id ASC', taskId, cursor);
   if (!rows.length) return;
-  const updates = rows.map(row => ({ id: row.id, event_key: row.event_key, data: resolvedDispatchUpdate(store, parseJsonObject(row.data)) }));
+  const updates = rows.map(row => {
+    const data = dispatchUpdateData(store, row.data, () => null);
+    return { id: row.id, event_key: row.event_key, data: data && typeof data === 'object' && !Array.isArray(data) ? data : null };
+  });
   const maxId = Number(rows.at(-1)!.id);
   store.run('UPDATE tasks SET review_update_cursor=max(review_update_cursor,?) WHERE id=?', maxId, taskId);
 

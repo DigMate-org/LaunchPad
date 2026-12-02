@@ -8,7 +8,8 @@ import { fail, fields, HttpError, text, type Json } from '../core/security.js';
 import { TaskError } from '../agent/common.js';
 import { readToolResult } from '../agent/tool-results.js';
 import { loadDevelopmentCandidateMeta, logContent, taskInput } from '../storage/payloads.js';
-import { resolvedDispatchUpdate } from '../storage/dispatch-payloads.js';
+import { dispatchUpdateData } from '../storage/dispatch-payloads.js';
+import { historyBodyCharactersSql, historyBodyNeedsSourceSql } from '../storage/history-bodies.js';
 import { traceClean, traceSource } from '../tasks/trace.js';
 import { readDispatchThread } from '../dispatch/store.js';
 import {
@@ -123,7 +124,7 @@ export const projectConsolidationTools = [
     offset: { type: 'integer', minimum: 0 },
     limit: { type: 'integer', minimum: 1, maximum: 100 },
   }, ['task_id']),
-  fn('list_task_records', 'List task_history event records of one project task (supports run_id, types filter, and id pagination) along with source_ref handles.', {
+  fn('list_task_records', 'List task history for one project task with optional run/type filters and ID pagination. For an event marked body_omitted, use its ref with read_task_record.', {
     task_id: { type: 'string' },
     run_id: { type: 'string' },
     types: { type: 'array', items: { type: 'string', maxLength: 64 }, maxItems: 32 },
@@ -447,7 +448,7 @@ function readOneTask(
 
   const updates = store.hasTable('review_updates')
     ? store.all('SELECT id,event_key,data FROM review_updates WHERE task_id=? ORDER BY id ASC LIMIT 30', taskId)
-        .map(u => ({ id: u.id, event_key: u.event_key, data: resolvedDispatchUpdate(store, parseJsonSafe(u.data, u.data)) }))
+        .map(u => ({ id: u.id, event_key: u.event_key, data: dispatchUpdateData(store, u.data, raw => raw) }))
     : [];
   const runsCount = Number(store.get('SELECT count(*) AS n FROM task_runs WHERE task_id=?', taskId)?.n ?? 0);
   const historyCount = Number(store.get('SELECT count(*) AS n FROM task_history WHERE task_id=?', taskId)?.n ?? 0);
@@ -780,7 +781,8 @@ export function createProjectConsolidationExecutor(deps: ProjectConsolidationToo
         }
         const total = Number(store.get(`SELECT count(*) AS n FROM task_history WHERE ${where.join(' AND ')}`, ...params)?.n ?? 0);
         const rows = store.all(
-          `SELECT id,type,run_id,actor,source_ref,created_at,length(data) AS body_chars,substr(data,1,400) AS preview
+          `SELECT id,type,run_id,actor,source_ref,created_at,${historyBodyCharactersSql} AS body_chars,
+             CASE WHEN ${historyBodyNeedsSourceSql} THEN NULL ELSE substr(data,1,400) END AS preview
            FROM task_history WHERE ${where.join(' AND ')} ORDER BY id ${descending ? 'DESC' : 'ASC'} LIMIT ?`,
           ...params, limit + 1,
         );
@@ -799,6 +801,7 @@ export function createProjectConsolidationExecutor(deps: ProjectConsolidationToo
             created_at: r.created_at,
             body_chars: Number(r.body_chars ?? 0),
             preview: cleanRedactor.text(String(r.preview ?? '')),
+            ...(r.preview === null ? { body_omitted: true } : {}),
           })),
           total,
           next_after: !descending && more && rows.length ? Number(rows.at(-1)!.id) : null,

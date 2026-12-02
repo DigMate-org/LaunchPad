@@ -1,6 +1,6 @@
 import { type Store, type Row } from '../storage/database.js';
 import { storedInput, taskInput } from '../storage/payloads.js';
-import { resolvedDispatchUpdate } from '../storage/dispatch-payloads.js';
+import { dispatchUpdateData } from '../storage/dispatch-payloads.js';
 import { randomId } from '../core/security.js';
 import { captureTaskConfiguration } from '../tasks/configuration.js';
 import { traceEvent } from '../tasks/trace.js';
@@ -147,7 +147,7 @@ export function continueDevelopmentTask(
     const updates = store.hasTable('review_updates')
       ? store.all('SELECT id,data FROM review_updates WHERE task_id=? AND id>? ORDER BY id ASC', taskId, cursor).map(row => ({
           id: Number(row.id),
-          data: resolvedDispatchUpdate(store, (() => { try { return JSON.parse(String(row.data || '{}')); } catch { return {}; } })()),
+          data: dispatchUpdateData(store, row.data || '{}', () => ({})),
         }))
       : [];
     const maxCursor = updates.length ? Math.max(...updates.map(u => u.id)) : cursor;

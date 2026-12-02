@@ -10,6 +10,7 @@ import { fileURLToPath } from 'node:url';
 import { createHash } from 'node:crypto';
 import { randomId, fail } from '../core/security.js';
 import { historyData, historyRefBytes, logContent, modelSnapshot, resolvedTaskCandidate, runSnapshot, storedRunSnapshot, taskInput, unreadable } from '../storage/payloads.js';
+import { historyBodyField, historyBodySize, writeHistoryBody } from '../storage/history-bodies.js';
 
 const botVersion=(()=>{try{return process.env.BOT_VERSION||execFileSync('git',['rev-parse','HEAD'],{cwd:fileURLToPath(new URL('../../',import.meta.url)),encoding:'utf8',stdio:['ignore','pipe','ignore']}).trim();}catch{return 'unknown';}})();
 const now=()=>new Date().toISOString();
@@ -50,6 +51,7 @@ export function traceSnapshot(value:any){
     ...(bytes<=2*1024*1024?{data:clean}:{preview:text.slice(0,64000),missing_reason:'capture_limit_exceeded'})});
 }
 export function traceStorage(store:Store){
+  store.db.function('task_history_field', { deterministic: true }, historyBodyField);
   store.db.function('trace_snapshot',(raw:any)=>{
     let value: unknown; try { value=JSON.parse(String(raw)); } catch { value=String(raw); }
     return traceSnapshot(configuredRedactor(store).clean(value));
@@ -73,7 +75,7 @@ export function traceStorage(store:Store){
     DROP TRIGGER IF EXISTS trace_history_scope;
     CREATE TRIGGER trace_history_scope AFTER INSERT ON task_history BEGIN
       UPDATE task_history SET run_id=CASE WHEN NEW.type IN ('acceptance','acceptance_staged','task_continued') THEN NEW.run_id ELSE coalesce(NEW.run_id,(SELECT id FROM task_runs WHERE task_id=NEW.task_id AND (status='running' OR kind=CASE WHEN NEW.type IN ('candidate','artifact_checkpoint','checkpoint') THEN 'execution' WHEN NEW.type LIKE 'acceptance%' THEN 'verification' ELSE 'none' END) ORDER BY rowid DESC LIMIT 1)) END,actor=CASE WHEN NEW.actor NOT IN ('framework','legacy_unknown') THEN NEW.actor WHEN NEW.type='execution_evidence' THEN 'executor' WHEN NEW.type LIKE 'acceptance%' THEN 'verifier' ELSE 'framework' END,source_ref=coalesce(NEW.source_ref,'task_history:'||NEW.id) WHERE id=NEW.id;
-      UPDATE task_runs SET candidate_id=json_extract(NEW.data,'$.id') WHERE id=(SELECT run_id FROM task_history WHERE id=NEW.id) AND NEW.type='candidate';
+      UPDATE task_runs SET candidate_id=task_history_field(NEW.data,'id') WHERE id=(SELECT run_id FROM task_history WHERE id=NEW.id) AND NEW.type='candidate';
     END;`);
   store.db.exec(`CREATE TRIGGER IF NOT EXISTS trace_audit_task AFTER INSERT ON audit WHEN EXISTS(SELECT 1 FROM tasks WHERE id=NEW.resource_id) BEGIN
     INSERT INTO task_history(task_id,type,data,created_at,actor,source_ref) VALUES(NEW.resource_id,'intervention',json_object('action',NEW.action,'resource_id',NEW.resource_id),NEW.created_at,'user:'||NEW.user_id,'audit:'||NEW.id);
@@ -103,7 +105,8 @@ export function traceStorage(store:Store){
   END;`);
 }
 export function traceEvent(store:Store,taskId:string,type:string,data:any,runId?:string|null,actor='framework',causedBy:string[]=[]){
-  data=configuredRedactor(store,store.get('SELECT repository_id FROM tasks WHERE id=?',taskId)?.repository_id).clean(data);
+  const repository=store.get('SELECT repository_id FROM tasks WHERE id=?',taskId)?.repository_id;
+  data=configuredRedactor(store,repository).clean(data);
   if(typeof taskId==='string'&&taskId.startsWith('dispatch:')){
     const [eventId,attempt]=taskId.slice(9).split(':');
     const event=store.get('SELECT * FROM dispatch_events WHERE id=?',eventId!);
@@ -120,7 +123,9 @@ export function traceEvent(store:Store,taskId:string,type:string,data:any,runId?
       store.secrets.seal({data:traceClean(data),actor,caused_by:causedBy},'conversation-event:'+taskId+':'+type),Date.now());
     return 'conversation_event:'+store.get('SELECT last_insert_rowid() id')!.id;
   }
-  const r=store.run('INSERT INTO task_history(task_id,type,data,created_at,run_id,actor,caused_by) VALUES(?,?,?,?,?,?,?)',taskId,type,JSON.stringify(traceClean(data)),now(),runId??null,actor,JSON.stringify(causedBy));return 'task_history:'+r.lastInsertRowid;
+  const r=writeHistoryBody(store,taskId,type,JSON.stringify(traceClean(data)),body=>
+    store.run('INSERT INTO task_history(task_id,type,data,created_at,run_id,actor,caused_by) VALUES(?,?,?,?,?,?,?)',taskId,type,body,now(),runId??null,actor,JSON.stringify(causedBy)),repository??'');
+  return 'task_history:'+r.lastInsertRowid;
 }
 export function beginRun(store:Store,task:Row,kind:string,config:any){return atomic(store,()=>{
   if(!task.id||!store.get('SELECT 1 FROM tasks WHERE id=?',task.id))return null;
@@ -206,12 +211,22 @@ export function taskTrace(store:Store,taskId:string,url:URL,section:string,acces
   if(!Number.isSafeInteger(limit)||limit<1||limit>100||!Number.isSafeInteger(after)||after<0)fail(400,'invalid_pagination');
   let sql='task_id=? AND id>?';const args:any[]=[taskId,after];
   for(const [param,col] of [['run_id','run_id'],['type','type']]){const v=url.searchParams.get(param!);if(v){sql+=` AND ${col}=?`;args.push(v);}}
-  for(const field of ['revision','candidate_id']){const value=url.searchParams.get(field);if(value){const filter=field==='revision'?Number(value):value;if(field==='revision'&&(!Number.isSafeInteger(filter)||Number(filter)<1))fail(400,'invalid_task_revision');sql+=` AND (json_extract(data,'$.${field}')=? OR run_id IN(SELECT id FROM task_runs WHERE ${field}=? AND task_id=?)${field==='candidate_id'?" OR (type='candidate' AND json_extract(data,'$.id')=?)":''})`;args.push(filter,filter,taskId,...(field==='candidate_id'?[filter]:[]));}}
+  for(const field of ['revision','candidate_id']){const value=url.searchParams.get(field);if(value){const filter=field==='revision'?Number(value):value;if(field==='revision'&&(!Number.isSafeInteger(filter)||Number(filter)<1))fail(400,'invalid_task_revision');sql+=` AND (task_history_field(data,'${field}')=? OR run_id IN(SELECT id FROM task_runs WHERE ${field}=? AND task_id=?)${field==='candidate_id'?" OR (type='candidate' AND task_history_field(data,'id')=?)":''})`;args.push(filter,filter,taskId,...(field==='candidate_id'?[filter]:[]));}}
   const rows=store.all(`SELECT id,task_id,type,created_at,run_id,actor,source_ref,caused_by,schema_version,length(data) AS body_chars,CASE WHEN length(data)<=8192 OR type='candidate' AND length(data)<=65536 THEN data END AS data FROM task_history WHERE ${sql} ORDER BY id LIMIT ?`,...args,limit+1),more=rows.length>limit;rows.splice(limit);
-  // A snapshot whose body is in a trajectory file counts the body it stands for: a small one is expanded and shown
-  // inline like before, a large one is left to the source view. A candidate keeps its large values as blobs (#1403):
-  // its row is read up to 64 KiB to count them; a longer row has not been migrated and holds its whole body.
-  for(const r of rows){const bytes=r.data?historyRefBytes(store,r):null;if(bytes===null){if(String(r.data??'').length>8192)r.data=null;continue;}
+  // Count the original body for referenced history. Larger bodies are left to the source view. For candidates, the
+  // header carries the original length and, when applicable, the nested blob estimate used for the 64 KiB read limit.
+  for(const r of rows){
+    if(!r.data)continue;
+    const size=historyBodySize(r.data);
+    if(size){
+      r.body_chars=size.characters;
+      if(size.candidateRefSize===undefined){
+        if((size.utf16??size.characters)>8192)r.data=null;
+        continue;
+      }
+    }
+    const bytes=size?.candidateRefSize??historyRefBytes(store,r);
+    if(bytes===null){if(r.data.length>8192)r.data=null;continue;}
     if(bytes>65536){r.body_chars=bytes;r.data=null;continue;}
     try{const expanded=historyData(store,r);r.body_chars=expanded.length;if(expanded.length>8192)r.data=null;}catch{r.data=null;}}
   return {events:rows.map(r=>({...r,event_id:'task_history:'+r.id,data:r.data&&url.searchParams.get('include_data')==='1'?sourceView('task_history:'+r.id).data??{body_omitted:true,missing_reason:'role_private'}:{body_omitted:true,source:'task_history:'+r.id,characters:r.body_chars},caused_by:JSON.parse(r.caused_by)})),next_after:more?rows.at(-1)!.id:null,coverage:{legacy_run_links_may_be_missing:true}};

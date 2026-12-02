@@ -8,6 +8,7 @@ import { mkdtempSync, mkdirSync, chmodSync, writeFileSync, rmSync, readFileSync,
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { Store } from '../../../../dist/storage/database.js';
+import { historyData } from '../../../../dist/storage/payloads.js';
 import { TaskRecords } from '../../../../dist/tasks/service.js';
 import { runRole, roleRuns } from '../../../../dist/roles/run.js';
 import { roleApi } from '../../../../dist/roles/api.js';
@@ -79,7 +80,7 @@ function fixture(t, env = {}, config = {}) {
     lines,
     state: role => JSON.parse(s.get('SELECT harness_state FROM role_instances WHERE role=?', role ?? 'dev').harness_state),
     events: () => s.all("SELECT data FROM task_history WHERE type='harness_event' ORDER BY id").map(r => JSON.parse(r.data)),
-    runEvents: () => s.all("SELECT data FROM task_history WHERE type='role_run_event' ORDER BY id").map(r => JSON.parse(r.data)),
+    runEvents: () => s.all("SELECT type,data FROM task_history WHERE type='role_run_event' ORDER BY id").map(r => JSON.parse(historyData(s, r))),
     get reads() { return s.get("SELECT count(*) n FROM task_history WHERE type='role_record_read' AND json_extract(data,'$.via')='gateway'").n; },
     reopen() { s.close(); s = new Store(file, key); return { ...spec, store: s, task: s.get("SELECT * FROM tasks WHERE id='t'") }; },
   };

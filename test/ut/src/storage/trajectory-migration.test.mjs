@@ -17,6 +17,10 @@ import { blobValue, logContent, modelSnapshot, operationRequestText, operationRe
 import { beginRun, taskTrace, traceSnapshot, traceSource } from '../../../../dist/tasks/trace.js';
 import { createHash } from 'node:crypto';
 import { withLegacyOperationHistory } from '../../../fixtures/legacy-operation-history.mjs';
+import { dispatchUpdateData, insertReviewUpdate } from '../../../../dist/storage/dispatch-payloads.js';
+import { historyBodyCharactersSql, historyBodyTypes } from '../../../../dist/storage/history-bodies.js';
+import { previousVerificationEvidence } from '../../../../dist/tasks/evidence.js';
+import { createMutationTracker, createProjectConsolidationExecutor } from '../../../../dist/memory/consolidation-tools.js';
 
 const key = Buffer.alloc(32, 9);
 function database(t) {
@@ -101,17 +105,100 @@ function view(store) {
   return out;
 }
 const finished = store => { const row = store.get('SELECT value FROM settings WHERE key=?', migrationKey); return row ? JSON.parse(row.value) : null; };
-async function migrate(store, options = {}) {
+async function migrate(store, options = {}, extraPhases = []) {
   const migration = new PayloadMigration(store, { idleMs: 60_000, pauseMs: 1, ...options });
   migration.start();
   for (let i = 0; i < 2000; i++) {
     const state = store.get('SELECT value FROM settings WHERE key=?', migrationKey);
-    if (state && ['task_tools', 'role_conversation_operations', 'model_requests', 'task_logs', 'task_history', 'task_history_candidates', 'task_history_copies', 'task_records_bodies', 'task_history_candidate_bodies'].every(name => JSON.parse(state.value).phases[name]?.finished_at) && JSON.parse(state.value).phases.tasks?.finished_at) break;
+    if (state && ['task_tools', 'role_conversation_operations', 'model_requests', 'task_logs', 'task_history', 'task_history_candidates', 'task_history_copies', 'task_records_bodies', 'task_history_candidate_bodies', 'tasks', ...extraPhases].every(name => JSON.parse(state.value).phases[name]?.finished_at)) break;
     await new Promise(resolve => setTimeout(resolve, 10));
   }
   await migration.stop();
   return migration;
 }
+
+test('large history and review bodies keep the same SQL metadata and read back byte-for-byte after migration', async t => {
+  const store = open(t, database(t));
+  store.run("INSERT INTO accounts VALUES('a','Fixture','bot_account',NULL,'{}','now')");
+  store.run("INSERT INTO repositories VALUES('101','fixture/project','10','a')");
+  store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,input) VALUES('body','101','task.request','running','Fixture','{}')");
+  const records = new TaskRecords(store);
+  records.history('body', 'acceptance_started', { evaluation_id: 'eval', candidate_id: 'candidate', revision: 2 });
+  const run = beginRun(store, { id: 'body' }, 'verification', {});
+  const large = '正文 😀 '.repeat(800);
+  const candidate = { id: 'candidate', revision: 2, evidence: [] };
+  const payloads = {
+    candidate: { ...candidate, summary: large },
+    role_input: { input: large, revision: 2 },
+    tool_observation: { name: 'read_file', call_id: 'call', observation: { data: { error: 'denied', content: large } } },
+    acceptance_evidence: { name: 'read_file', evaluation_id: 'eval', result: { content: large } },
+    role_run_event: { type: 'message', data: { text: large } },
+    artifact_content: { complete: true, data: { encoding: 'utf8', content: large, path: 'a.txt' } },
+  };
+  const legacyIds = historyBodyTypes.map(type => Number(store.run(
+    "INSERT INTO task_history(task_id,type,data,created_at,run_id) VALUES('body',?,?,'now',?)",
+    type, JSON.stringify(payloads[type], null, 1), run.id,
+  ).lastInsertRowid));
+  assert.equal(store.get('SELECT candidate_id FROM task_runs WHERE id=?', run.id).candidate_id, candidate.id);
+  for (const type of historyBodyTypes) {
+    records.history('body', type, payloads[type], run.id);
+    const row = store.get('SELECT type,data FROM task_history WHERE task_id=? AND type=? ORDER BY id DESC LIMIT 1', 'body', type);
+    assert.match(JSON.parse(row.data).$historyBody, /^[a-f0-9]{64}$/);
+    assert.ok(row.data.length < 512);
+    assert.deepEqual(JSON.parse(historyData(store, row)), payloads[type]);
+  }
+
+  const review = { reason: 'issue_edited', object: { number: 12, body: large }, at: 'now' };
+  store.run("INSERT INTO review_updates(task_id,event_key,data) VALUES('body','legacy',?)", JSON.stringify(review, null, 1));
+  const inserted = insertReviewUpdate(store, 'body', '101', 'new', review);
+  const reviewRow = store.get('SELECT data FROM review_updates WHERE id=?', inserted.lastInsertRowid);
+  assert.match(JSON.parse(reviewRow.data).$reviewBody, /^[a-f0-9]{64}$/);
+  assert.deepEqual(dispatchUpdateData(store, reviewRow.data), review);
+
+  const metadata = () => ({
+    history: store.all(
+      "SELECT id,type,run_id,created_at,actor,source_ref,caused_by," +
+      "task_history_field(data,'id') AS candidate,task_history_field(data,'revision') AS revision," +
+      "task_history_field(data,'name') AS name,task_history_field(data,'call_id') AS call_id," +
+      "task_history_field(data,'evaluation_id') AS evaluation_id," + historyBodyCharactersSql +
+      " AS characters FROM task_history WHERE task_id=? AND run_id=? ORDER BY id", 'body', run.id,
+    ),
+    updates: store.all('SELECT id,event_key FROM review_updates WHERE task_id=? AND id>? ORDER BY id', 'body', 0),
+  });
+  const history = () => legacyIds.map(id => historyData(store, store.get('SELECT type,data FROM task_history WHERE id=?', id)));
+  const updates = () => store.all('SELECT data FROM review_updates WHERE task_id=? ORDER BY id', 'body').map(row => dispatchUpdateData(store, row.data));
+  const evidence = () => previousVerificationEvidence(store, 'body', candidate);
+  const trace = () => taskTrace(store, 'body', new URL('http://local/?run_id=' + run.id), 'events');
+  const execute = createProjectConsolidationExecutor({
+    store, repositoryId: '101', runId: 'fixture', guard: async () => {}, mutations: createMutationTracker(),
+  });
+  const consolidation = () => execute('list_task_records', { task_id: 'body' });
+  const record = () => execute('read_task_record', { task_id: 'body', ref: 'task_history:' + legacyIds[0] });
+  const snapshot = async () => [metadata(), history(), updates(), evidence(), trace(), await consolidation(), await record()];
+  const before = await snapshot();
+  assert.equal(before[3].length, 2, 'the evidence join accepts inline and compact rows');
+  const listedLarge = before[5].events.filter(event => historyBodyTypes.includes(event.type));
+  assert.equal(listedLarge.length, 12);
+  for (const event of listedLarge) {
+    assert.equal(event.ref, 'task_history:' + event.id);
+    assert.equal(event.preview, '');
+    assert.equal(event.body_omitted, true);
+    assert.ok(event.body_chars > 2048);
+  }
+  const listedSmall = before[5].events.find(event => event.type === 'acceptance_started');
+  assert.match(listedSmall.preview, /"evaluation_id":"eval"/);
+  assert.equal(listedSmall.body_omitted, undefined);
+  assert.match(before[6].text, /正文 😀/);
+  assert.equal(before[6].next_offset, null);
+  const phases = ['task_history_large_bodies', 'review_update_bodies'];
+  await migrate(store, {}, phases);
+  assert.deepEqual(await snapshot(), before);
+  assert.deepEqual(phases.map(name => finished(store).phases[name].migrated), [6, 1]);
+  assert.deepEqual(phases.map(name => finished(store).phases[name].failed), [0, 0]);
+  for (const id of legacyIds) assert.ok(store.get('SELECT length(data) AS n FROM task_history WHERE id=?', id).n < 512);
+  await migrate(store, {}, phases);
+  assert.deepEqual(phases.map(name => finished(store).phases[name].migrated), [6, 1]);
+});
 
 test('migrated rows read the same as before; their payloads leave the rows', async t => {
   const store = open(t, database(t)); legacy(store);
@@ -451,7 +538,9 @@ test('candidate bodies written before phase 3b move to blobs and read the same',
   const candidate = id => ({ id, revision: 1, artifacts: [{ kind: 'report', reference: 'r', version: 'v', content: { summary: big('report ' + id), findings: [] } },
     { kind: 'code', reference: 'task:' + id, version: 'b'.repeat(40), content: { files: store.trajectories.putBlob(list, '101'), local_sha: 'd'.repeat(40) } }],
     evidence: [{ source: 'task_history:1', version: 'v', verified: true, result: { output: big('log ' + id) } }], claims: { summary: big('claims ' + id) }, created_at: 'now' });
-  for (const [task, text] of [['a', JSON.stringify(candidate('a'))], ['b', JSON.stringify(candidate('b'))], ['spaced', JSON.stringify(candidate('spaced'), null, 1)]]) {
+  const nested = candidate('nested');
+  nested.artifacts[1].content.files = store.trajectories.putBlob(Array.from({ length: 1200 }, (_, i) => ({ path: 'src/nested/' + i, sha: 'e'.repeat(40) })), '101');
+  for (const [task, text] of [['a', JSON.stringify(candidate('a'))], ['b', JSON.stringify(candidate('b'))], ['spaced', JSON.stringify(candidate('spaced'), null, 1)], ['nested', JSON.stringify(nested, null, 1)]]) {
     store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,input) VALUES(?,'101','task.request','running','Fixture','{}')", task);
     store.run('UPDATE task_records SET candidate=? WHERE task_id=?', text, task);
     store.run("INSERT INTO task_history(task_id,type,data,created_at) VALUES(?,'candidate',?,'now')", task, text);
@@ -460,13 +549,14 @@ test('candidate bodies written before phase 3b move to blobs and read the same',
   store.run('INSERT OR REPLACE INTO settings(key,value) VALUES(?,?)', migrationKey, JSON.stringify({ started_at: '2026-12-01T15:00:00Z', updated_at: null, rate: 0,
     phases: { task_records_files: done('task_records'), task_history_candidates: done('task_history') } }));
   const records = new TaskRecords(store);
-  const view = () => ['a', 'b', 'spaced'].map(task => [records.get(task).candidate, JSON.stringify(resolvedTaskCandidate(store, records.get(task).candidate)),
+  const view = () => ['a', 'b', 'spaced', 'nested'].map(task => [records.get(task).candidate, JSON.stringify(resolvedTaskCandidate(store, records.get(task).candidate)),
     store.all("SELECT * FROM task_history WHERE task_id=? AND type='candidate'", task).map(row => historyData(store, row)),
     taskTrace(store, task, new URL(`http://local/api/tasks/${task}/events?type=candidate`), 'events').events.map(event => event.data.characters)]);
   const before = view(), spaced = store.get("SELECT candidate FROM task_records WHERE task_id='spaced'").candidate;
-  await migrate(store);
+  await migrate(store, {}, ['task_history_large_bodies']);
   assert.deepEqual(view(), before);
   const phases = finished(store).phases;
+  assert.deepEqual([phases.task_history_large_bodies.migrated, phases.task_history_large_bodies.failed], [2, 0]);
   assert.deepEqual([phases.task_records_bodies.migrated, phases.task_history_candidate_bodies.migrated, phases.task_records_bodies.failed, phases.task_history_candidate_bodies.failed], [2, 2, 0, 0]);
   assert.deepEqual([phases.task_records_files.migrated, phases.task_history_candidates.migrated], [0, 0], 'the 3a phases had finished');
   for (const task of ['a', 'b']) {

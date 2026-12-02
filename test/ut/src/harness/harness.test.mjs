@@ -5,6 +5,7 @@ import {request as httpRequest} from 'node:http';
 import {roleApi} from '../../../../dist/roles/api.js';
 import {Store} from '../../../../dist/storage/database.js';import {TaskRecords} from '../../../../dist/tasks/service.js';import {runRole} from '../../../../dist/roles/run.js';import {Redactor,TaskError} from '../../../../dist/agent/common.js';import {managedSession} from '../../../../dist/harness/session.js';import {taskToolServer,createTaskToolDispatcher,handleMailboxToolRequest} from '../../../../dist/roles/task-tools.js';
 import { scriptedRoles } from '../../../fixtures/scripted-roles.mjs';
+import {historyData} from '../../../../dist/storage/payloads.js';
 const tool=name=>({type:'function',function:{name,description:name,parameters:{type:'object',properties:{},additionalProperties:true}}});
 function fixture(t,env={}){
  const root=mkdtempSync(join(tmpdir(),'bot-harness-')),key=randomBytes(32),file=join(root,'db'),codexHome=join(root,'codex-home'),sessions=join(root,'sessions');
@@ -141,5 +142,9 @@ test('a large gateway result is saved before MCP/mailbox tracing even when the r
   assert.ok(out.observation.file);assert.equal(out.observation.revision,'gateway-revision');assert.ok(Buffer.byteLength(JSON.stringify(out.observation))<256*1024);
   const page=await dispatcher.call(dispatcher.token,{id:'b'.repeat(48),name:'read_tool_result',arguments:{file:out.observation.file,length:65536},transport:'http'});
   assert.match(page.observation.content,/gateway-revision/);assert.equal(page.observation.eof,false);
-  const record=f.s.get("SELECT data FROM task_history WHERE type='tool_observation' ORDER BY id LIMIT 1");assert.ok(record);assert.ok(record.data.length<256*1024,'trace keeps the preview and handle');
+  const record=f.s.get("SELECT type,data FROM task_history WHERE type='tool_observation' ORDER BY id LIMIT 1");
+  assert.ok(record);
+  const body=historyData(f.s,record);
+  assert.ok(Buffer.byteLength(body)<256*1024,'trace keeps a bounded preview');
+  assert.equal(JSON.parse(body).observation.file,out.observation.file);
 });

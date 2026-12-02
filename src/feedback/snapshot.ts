@@ -7,6 +7,7 @@ import type { Json } from '../core/security.js';
 import { projectCeiling } from '../projects/ceiling.js';
 import type { RolePermissions } from '../roles/permissions.js';
 import type { FeedbackSourceKind } from './storage.js';
+import { historyData } from '../storage/payloads.js';
 
 const LAUNCHPAD_VERSION = (() => {
   try {
@@ -172,7 +173,7 @@ export function collectRunRecentTools(store: Store, taskId: string, runId?: stri
     if (out.length >= limit) break;
     if (String(row.type) !== 'tool_result') continue;
     try {
-      const outer = JSON.parse(String(row.data ?? '{}')) as { data?: Record<string, unknown> };
+      const outer = JSON.parse(historyData(store, row)) as { data?: Record<string, unknown> };
       const data = outer.data ?? {};
       const name = typeof data.name === 'string' ? data.name : null;
       if (!name) continue;

@@ -5,6 +5,8 @@ import { roleKind } from './catalog.js';
 import { entryEnabled, roleConfiguration, type RoleConfiguration } from './definition.js';
 import { memoryAuthorize, type MemoryAccess } from '../memory/access.js';
 import { traceClean } from '../tasks/trace.js';
+import { historyBodyCharactersSql } from '../storage/history-bodies.js';
+import { historyData, unreadable } from '../storage/payloads.js';
 
 /** Attributes a due `queued` task under controller or direct executor-role dispatch. */
 export function attributeControllerQueuedRole(task: Row, config: RoleConfiguration, origin?: Row | null): string | null {
@@ -520,10 +522,14 @@ function buildHistoryStepsForRun(
   const safe = (v: any) => traceClean(v);
   const steps: Json[] = [];
   const observationsByCall = new Map<string, { row: Row; data: any; oversize?: boolean }>();
+  const read = (row: Row) => {
+    if (!row.data) return null;
+    try { return parseJson(historyData(store, row)); } catch (error) { unreadable(error); return null; }
+  };
 
   for (const row of events) {
     if (row.type !== 'tool_observation') continue;
-    const data = parseJson(row.data);
+    const data = read(row);
     if (!data) {
       // A masked observation still proves the call finished, and its body is read on demand from its own source.
       const callId = row.oversize_call_id ? String(row.oversize_call_id) : '';
@@ -537,7 +543,8 @@ function buildHistoryStepsForRun(
   // would duplicate it; its model messages must still appear (#1207).
   const hasNativeTools = events.some(row => row.type === 'tool_started' && !!parseJson(row.data));
   for (const row of events) {
-    const data = parseJson(row.data);
+    if (row.type === 'tool_observation') continue;
+    const data = read(row);
     if (!data) {
       // A body over 64 KiB is not shipped with the task detail: keep a placeholder step that reads it on demand.
       const callId = row.oversize_call_id ? String(row.oversize_call_id) : '';
@@ -738,12 +745,11 @@ export function taskRoleTrace(store: Store, task: Record<string, any>, access?: 
           taskId,
         );
         const stepRows = store.all(
-          `SELECT id,task_id,type,run_id,created_at,CASE WHEN length(data)<=65536 THEN data END AS data,
-             CASE WHEN length(data)>65536 THEN json_extract(data,'$.call_id') END AS oversize_call_id,
-             CASE WHEN length(data)>65536 THEN json_extract(data,'$.name') END AS oversize_name,
-             CASE WHEN length(data)>65536 THEN COALESCE(json_extract(data,'$.observation.data.error'),
-               json_extract(data,'$.observation.error')) END AS oversize_error,
-             (SELECT m.model_name FROM model_requests m WHERE m.id=json_extract(task_history.data,'$.request_id')) AS model_name
+          `SELECT id,task_id,type,run_id,created_at,CASE WHEN (${historyBodyCharactersSql})<=65536 THEN data END AS data,
+             CASE WHEN (${historyBodyCharactersSql})>65536 THEN task_history_field(data,'call_id') END AS oversize_call_id,
+             CASE WHEN (${historyBodyCharactersSql})>65536 THEN task_history_field(data,'name') END AS oversize_name,
+             CASE WHEN (${historyBodyCharactersSql})>65536 THEN task_history_field(data,'observation_error') END AS oversize_error,
+             CASE WHEN type='model_request' THEN (SELECT m.model_name FROM model_requests m WHERE m.id=json_extract(task_history.data,'$.request_id')) END AS model_name
            FROM task_history WHERE task_id=?
            AND type IN ('tool_started','tool_observation','role_run_event','model_request')
            ORDER BY id DESC LIMIT 500`,

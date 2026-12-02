@@ -1,6 +1,7 @@
 import {traceClean} from './trace.js';
 import { candidateWithBodies, historyData, resolvedTaskCandidate, storedInput, storedTaskCandidate, taskInput, unreadable } from '../storage/payloads.js';
 import { dispatchUpdateData } from '../storage/dispatch-payloads.js';
+import { writeHistoryBody } from '../storage/history-bodies.js';
 import {childTaskContext} from './children.js';
 import {captureTaskConfiguration} from './configuration.js';
 import {followupDecision,followupTarget,followupRefusal,recordFollowupRelation,completedFollowupTarget} from './followups.js';
@@ -81,7 +82,8 @@ export class TaskRecords {
   history(id: string, type: string, data: unknown,runId?:string|null) {
     const value=data as any;
     const evaluated=(type==='acceptance'||type==='acceptance_staged')&&typeof value?.candidate_id==='string'&&Number.isSafeInteger(value?.revision)?this.store.get("SELECT h.id,h.run_id FROM task_history h JOIN task_runs r ON r.id=h.run_id WHERE h.task_id=? AND h.type='acceptance_evaluated' AND json_extract(h.data,'$.candidate_id')=? AND r.revision=? ORDER BY h.id DESC LIMIT 1",id,value.candidate_id,value.revision):undefined;
-    this.store.run('INSERT INTO task_history(task_id,type,data,created_at,run_id,caused_by) VALUES(?,?,?,?,?,?)',id,type,JSON.stringify(data),new Date().toISOString(),runId??evaluated?.run_id??null,JSON.stringify(evaluated?['task_history:'+evaluated.id]:[]));
+    writeHistoryBody(this.store,id,type,JSON.stringify(data),body=>
+      this.store.run('INSERT INTO task_history(task_id,type,data,created_at,run_id,caused_by) VALUES(?,?,?,?,?,?)',id,type,body,new Date().toISOString(),runId??evaluated?.run_id??null,JSON.stringify(evaluated?['task_history:'+evaluated.id]:[])));
   }
   get(id: string) {
     const r=this.store.get('SELECT * FROM task_records WHERE task_id=?',id),t=this.store.get('SELECT * FROM tasks WHERE id=?',id);

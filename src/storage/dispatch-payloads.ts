@@ -1,6 +1,7 @@
 import type { CreateOption, EventInput } from '../dispatch/store.js';
 import type { Row, Store } from './database.js';
 import { deliveryBody, transientBodyError } from './webhook-bodies.js';
+import { atomic, TrajectoryError } from './trajectories.js';
 
 type Merge = NonNullable<EventInput['merge']>;
 type ObjectValue = Record<string, any>;
@@ -178,4 +179,41 @@ export function resolvedDispatchUpdate(store: Store, value: any): any {
 }
 
 export const storedDispatchUpdate = (value: any): any => object(value) ? updateRefs.get(value) ?? value : value;
-export const dispatchUpdateData = (store: Store, text: unknown): any => resolvedDispatchUpdate(store, JSON.parse(String(text)));
+
+export const inlineReviewUpdateBytes = 2048;
+const reviewUpdateHash = (value: unknown) => object(value) && Object.keys(value).length === 1 && hash(value.$reviewBody) ? String(value.$reviewBody) : null;
+
+/** A review update may be either an older inline row, a dispatch merge reference or a standalone body. */
+export function dispatchUpdateData(store: Store, text: unknown, invalid?: (raw: string) => unknown): any {
+  let raw = String(text);
+  const parse = () => {
+    try { return JSON.parse(raw); } catch (error) { if (!invalid) throw error; return invalid(raw); }
+  };
+  let value = parse();
+  const ref = reviewUpdateHash(value);
+  if (ref) {
+    const stored = store.trajectories.getBlob(ref);
+    if (typeof stored !== 'string') throw new TrajectoryError('trajectory_corrupt', 'invalid review update body');
+    raw = stored;
+    value = parse();
+  }
+  return resolvedDispatchUpdate(store, value);
+}
+
+export function storeReviewUpdate(store: Store, repository: string, raw: string) {
+  if (!repository || Buffer.byteLength(raw) <= inlineReviewUpdateBytes) return { data: raw };
+  // Existing compact references are below the threshold. Leave any older padded form alone too.
+  let value: unknown;
+  try { value = JSON.parse(raw); } catch { /* Preserve the raw text for legacy fallback readers. */ }
+  if (reviewUpdateHash(value) || object(value) && typeof value.$dispatchMerge === 'string'
+    && Object.keys(value).every(key => key === '$dispatchMerge' || key === 'at')) return { data: raw };
+  const hash = store.trajectories.putBlob(raw, repository).$blob;
+  return { data: json({ $reviewBody: hash }), hash };
+}
+
+export function insertReviewUpdate(store: Store, taskId: string, repository: string, eventKey: string, value: unknown) {
+  const raw = json(value);
+  const insert = (data: string) => store.run('INSERT OR IGNORE INTO review_updates(task_id,event_key,data) VALUES(?,?,?)', taskId, eventKey, data);
+  if (!repository || Buffer.byteLength(raw) <= inlineReviewUpdateBytes) return insert(raw);
+  return atomic(store.db, () => insert(storeReviewUpdate(store, repository, raw).data));
+}

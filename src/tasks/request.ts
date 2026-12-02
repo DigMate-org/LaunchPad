@@ -2,7 +2,7 @@ import { RUNNER_TRANSFER_CHUNK_BYTES, commandTool, resolveCommandTimeout, runCom
 import { versionTools, versionTool } from './versions.js';
 import { applyIntegration, integratedPublication } from './integration.js';
 import { blobValue, loadDevelopmentCandidateMeta, resolvedTaskCandidate, saveDevelopmentCandidate, storedInput, taskInput } from '../storage/payloads.js';
-import { dispatchUpdateData } from '../storage/dispatch-payloads.js';
+import { dispatchUpdateData, insertReviewUpdate } from '../storage/dispatch-payloads.js';
 import { sourceRef } from '../roles/role-run.js';
 import { assessRetryReport } from '../roles/retries.js';
 import { taskTraceAccess } from '../memory/access.js';
@@ -568,18 +568,13 @@ export async function runRequest(
         return object && sha(JSON.stringify([object.title, object.body])) === hash;
       });
       if (!known) {
-        store.run(
-          'INSERT OR IGNORE INTO review_updates(task_id,event_key,data) VALUES(?,?,?)',
-          task.id,
-          `${task.id}:issue:${hash}`,
-          JSON.stringify({
-            reason: 'issue_edited',
-            changed,
-            object: { number: current.number, title: current.title, body: String(current.body ?? '').slice(0, 4000) },
-            url: current.html_url ?? null,
-            at: new Date().toISOString(),
-          }),
-        );
+        insertReviewUpdate(store, task.id, task.repository_id, `${task.id}:issue:${hash}`, {
+          reason: 'issue_edited',
+          changed,
+          object: { number: current.number, title: current.title, body: String(current.body ?? '').slice(0, 4000) },
+          url: current.html_url ?? null,
+          at: new Date().toISOString(),
+        });
       }
       input.object = current;
       input.object_hash = hash;
@@ -635,19 +630,14 @@ export async function runRequest(
       }
       records.atomic(() => {
         update({ input: storedInput(store, redactor.clean(input), task.repository_id), head_sha: next });
-        store.run(
-          'INSERT OR IGNORE INTO review_updates(task_id,event_key,data) VALUES(?,?,?)',
-          task.id,
-          `${task.id}:head:${heads.length}:${next}`,
-          JSON.stringify({
-            reason: 'pull_request_head_changed',
-            previous_head: previous,
-            current_head: next,
-            compare,
-            saved_changes: moved.saved ?? null,
-            at: new Date().toISOString(),
-          }),
-        );
+        insertReviewUpdate(store, task.id, task.repository_id, `${task.id}:head:${heads.length}:${next}`, {
+          reason: 'pull_request_head_changed',
+          previous_head: previous,
+          current_head: next,
+          compare,
+          saved_changes: moved.saved ?? null,
+          at: new Date().toISOString(),
+        });
       });
       log({ type: 'head_moved', previous_head: previous, current_head: next, saved_changes: moved.saved ?? null, detail: `PR #${number} 有了新提交 ${next.slice(0, 7)}，工作区已从 ${previous.slice(0, 7)} 原地移到新提交。` });
     };

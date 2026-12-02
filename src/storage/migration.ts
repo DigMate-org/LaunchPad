@@ -1,13 +1,14 @@
 import type { Row, Store } from './database.js';
 import type { ReadStore } from './sql-telemetry.js';
 import { payloadHeader, segment, type RecordType, type TrajectoryScope } from './trajectories.js';
-import { candidateBlobKeys, inlineLogBytes, inlineSnapshotBytes, inputBlobBytes, inputBlobHashes, isBlobRef, legacySnapshot, logData, runSnapshotHeader, storedCandidate, storedInput, storedRunSnapshot, storedTaskCandidate, taskCandidateBlobs } from './payloads.js';
+import { candidateBlobKeys, historyData, inlineLogBytes, inlineSnapshotBytes, inputBlobBytes, inputBlobHashes, isBlobRef, legacySnapshot, logData, runSnapshotHeader, storedCandidate, storedInput, storedRunSnapshot, storedTaskCandidate, taskCandidateBlobs } from './payloads.js';
 import { diskFull } from './disk.js';
 import { deliveryBody, deliverySummary, inlineDeliveryBytes, removeDeliveryBody, syncDeliveryBody, writeDeliveryBodyUnsynced } from './webhook-bodies.js';
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
-import { dispatchPayloads, hasInlineDispatchPayload, storeDispatchPayloads } from './dispatch-payloads.js';
+import { dispatchPayloads, dispatchUpdateData, hasInlineDispatchPayload, inlineReviewUpdateBytes, storeDispatchPayloads, storeReviewUpdate } from './dispatch-payloads.js';
 import { resolveExecutionConfig, storeExecutionConfig } from './execution-configs.js';
+import { historyBody, historyBodyTypesSql, inlineHistoryBytes, storeHistoryBody } from './history-bodies.js';
 
 // Moves payloads written before #436 (run snapshots and webhook bodies: before #1403) out of SQLite rows into files,
 // in the background after the control plane listens; readiness never waits for it. Each table is walked in rowid order in
@@ -387,6 +388,41 @@ export class PayloadMigration {
           apply: () => s.run('UPDATE task_execution_configs SET snapshot=? WHERE task_id=? AND snapshot=?', snapshot, row.task_id, raw),
         };
       } },
+      { name: 'task_history_large_bodies', table: 'task_history', maxRows: 2,
+        select: `id,task_id,type,CASE WHEN octet_length(data)>${inlineHistoryBytes} AND type IN (${historyBodyTypesSql}) THEN data END AS data`,
+        move: row => {
+          if (typeof row.data !== 'string') return null;
+          const repository = this.repository(String(row.task_id));
+          if (!repository) return null;
+          const raw = row.data, moved = storeHistoryBody(s, repository, row.type, raw);
+          if (!moved.hash) return null;
+          return {
+            refs: [], blobs: [moved.hash], bytes: Buffer.byteLength(raw) - Buffer.byteLength(moved.data),
+            verify: () => {
+              const compact = { ...row, data: moved.data };
+              if (historyBody(s, moved.data) !== raw || historyData(s, row) !== historyData(s, compact))
+                throw new Error('task_history_body_readback_mismatch');
+            },
+            apply: () => s.run('UPDATE task_history SET data=? WHERE id=? AND data=?', moved.data, row.id, raw),
+          };
+        } },
+      { name: 'review_update_bodies', table: 'review_updates', maxRows: 8,
+        select: `id,task_id,CASE WHEN octet_length(data)>${inlineReviewUpdateBytes} THEN data END AS data`,
+        move: row => {
+          if (typeof row.data !== 'string') return null;
+          const repository = this.repository(String(row.task_id));
+          if (!repository) return null;
+          const raw = row.data, moved = storeReviewUpdate(s, repository, raw);
+          if (!moved.hash) return null;
+          return {
+            refs: [], blobs: [moved.hash], bytes: Buffer.byteLength(raw) - Buffer.byteLength(moved.data),
+            verify: () => {
+              if (!isDeepStrictEqual(dispatchUpdateData(s, raw, text => text), dispatchUpdateData(s, moved.data, text => text)))
+                throw new Error('review_update_body_readback_mismatch');
+            },
+            apply: () => s.run('UPDATE review_updates SET data=? WHERE id=? AND data=?', moved.data, row.id, raw),
+          };
+        } },
     ];
   }
   /**
@@ -444,7 +480,8 @@ export const migratedPhases: [phase: string, table: string][] = [['task_runs', '
   ['service_role_operations', 'service_role_operations'], ['model_requests', 'model_requests'], ['task_logs', 'task_logs'], ['tasks', 'tasks'],
   ['development_candidates', 'development_candidates'], ['task_history', 'task_history'], ['task_history_candidates', 'task_history'],
   ['task_history_copies', 'task_history'], ['task_records_bodies', 'task_records'], ['task_history_candidate_bodies', 'task_history'],
-  ['tasks_input_values', 'tasks'], ['dispatch_event_payloads', 'dispatch_events'], ['task_execution_configs', 'task_execution_configs']];
+  ['tasks_input_values', 'tasks'], ['dispatch_event_payloads', 'dispatch_events'], ['task_execution_configs', 'task_execution_configs'],
+  ['task_history_large_bodies', 'task_history'], ['review_update_bodies', 'review_updates']];
 
 /**
  * Progress per table (cursor, counts, bytes, last error, finished time), the rate, and the rows not examined yet per

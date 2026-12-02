@@ -1,5 +1,6 @@
 import type {Store,Row} from '../storage/database.js';
 import { storedInput, taskInput } from '../storage/payloads.js';
+import { historyBody } from '../storage/history-bodies.js';
 import {fail,type Json} from '../core/security.js';
 import {scope,type Actor} from '../app/auth.js';
 import {traceEvent} from './trace.js';
@@ -92,7 +93,8 @@ export function readCoordinationEvidence(s:Store,ids:string[],a:any){
   const match=/^task_history:(\d+)$/.exec(a.ref);
   const row=match?s.get('SELECT id,type,data FROM task_history WHERE id=? AND task_id=?',Number(match[1]),a.task_id):null;
   if(!row)return {error:'coordination_evidence_not_found'};
-  return {ref:a.ref,type:row.type,content:row.data.slice(offset,offset+8000),offset,next_offset:offset+8000<row.data.length?offset+8000:null,total_chars:row.data.length};
+  const data=historyBody(s,row.data);
+  return {ref:a.ref,type:row.type,content:data.slice(offset,offset+8000),offset,next_offset:offset+8000<data.length?offset+8000:null,total_chars:data.length};
  }
  const rows=s.all('SELECT id,type,created_at FROM task_history WHERE task_id=? AND (? IS NULL OR type=?) ORDER BY id DESC LIMIT 11 OFFSET ?',a.task_id,a.type??null,a.type??null,offset);
  return {task:coordinationTaskSummary(s,a.task_id),events:rows.slice(0,10).map(r=>({...r,ref:'task_history:'+r.id})),next_offset:rows.length>10?offset+10:null};

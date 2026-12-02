@@ -8,6 +8,7 @@ import {taskConfiguration} from '../tasks/configuration.js';
 import {roleExecutionSystem,roleExecutionModel} from './run.js';
 import {roleConfiguration} from './definition.js';
 import {assertTaskRole} from '../tasks/management.js';
+import {historyData} from '../storage/payloads.js';
 
 export const firstReportMs=60*60_000,reportIntervalMs=20*60_000;
 export function longExecutionStorage(s:Store){s.db.exec(`CREATE TABLE IF NOT EXISTS long_execution_reports(
@@ -23,11 +24,11 @@ export function observeLongExecution(s:Store,task:Row,runId:string,now=Date.now(
   for(let due=firstReportMs;due<=threshold;due+=reportIntervalMs){
    if(s.get('SELECT 1 FROM long_execution_reports WHERE run_id=? AND threshold_ms=?',runId,due))continue;
    const latest=s.get("SELECT id,type,created_at FROM task_history WHERE task_id=? AND run_id=? AND type IN ('tool_started','tool_observation','execution_evidence','harness_event','model_request') ORDER BY id DESC LIMIT 1",task.id,runId);
-   const tools=s.all("SELECT id,type,data,created_at FROM task_history WHERE task_id=? AND run_id=? AND type IN ('tool_started','tool_observation') ORDER BY id DESC LIMIT 12",task.id,runId).map(r=>({ref:'task_history:'+r.id,type:r.type,at:r.created_at,data:JSON.parse(r.data)}));
+   const tools=s.all("SELECT id,type,created_at,task_history_field(data,'name') AS name,task_history_field(data,'call_id') AS call_id FROM task_history WHERE task_id=? AND run_id=? AND type IN ('tool_started','tool_observation') ORDER BY id DESC LIMIT 12",task.id,runId);
    const checkpoint=s.get("SELECT id,type FROM task_history WHERE task_id=? AND type IN ('artifact_checkpoint','checkpoint','role_run_checkpoint') ORDER BY id DESC LIMIT 1",task.id);
    const handoff=run.assignment_id?s.get("SELECT id FROM task_history WHERE task_id=? AND type='role_handoff' AND json_extract(data,'$.assignment_id')=? ORDER BY id DESC LIMIT 1",task.id,run.assignment_id):null;
    const ref=traceEvent(s,task.id,'long_execution_report',{run_id:runId,role:run.role,harness:run.harness,assignment_id:run.assignment_id,assignment_ref:handoff?'task_history:'+handoff.id:null,input_ref:handoff?'task_history:'+handoff.id:'task:'+task.id,elapsed_ms:elapsed,threshold_ms:due,
-    recent_activity:latest?{ref:'task_history:'+latest.id,type:latest.type,at:latest.created_at}:null,recent_tool_refs:tools.map(r=>({ref:r.ref,type:r.type,at:r.at,name:r.data.name,call_id:r.data.call_id??null})),
+    recent_activity:latest?{ref:'task_history:'+latest.id,type:latest.type,at:latest.created_at}:null,recent_tool_refs:tools.map(r=>({ref:'task_history:'+r.id,type:r.type,at:r.created_at,name:r.name,call_id:r.call_id??null})),
     checkpoint_ref:checkpoint?'task_history:'+checkpoint.id:null,instruction:'Still running. Tool starts without matching receipts may be in flight or unknown, not cancelled. Check source refs and versions; elapsed time alone does not prove a hang.'},runId,'framework');
    s.run('INSERT INTO long_execution_reports(run_id,threshold_ms,report_ref) VALUES(?,?,?)',runId,due,ref);
   }
@@ -58,7 +59,7 @@ export async function decideLongExecution(spec:AgentSpec<any>,report:Row,isCurre
   const match=/^task_history:(\d+)$/.exec(source);
   if(match&&reportData.recent_tool_refs?.some((r:any)=>r.ref===source)){
    const row=s.get("SELECT type,data FROM task_history WHERE task_id=? AND id=?",task.id,Number(match[1]));
-   const data=row&&JSON.parse(row.data);
+   const data=row&&JSON.parse(historyData(s,row));
    if(row&&['tool_started','tool_observation'].includes(row.type)&&['run_command','read_file','write_file'].includes(data?.name))return traceClean(data);
   }
   return traceSource(s,task.id,source,taskTraceAccess(s,{...task,active_role:controller}));

@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { Store } from '../../../../dist/storage/database.js';
+import { historyBody, inlineHistoryBytes } from '../../../../dist/storage/history-bodies.js';
 import { TaskRecords } from '../../../../dist/tasks/service.js';
 import { beginRun, traceSource } from '../../../../dist/tasks/trace.js';
 import { blobValue, candidateWithBodies, historyData, resolvedTaskCandidate, runSnapshot, storedInput, storedTaskCandidate } from '../../../../dist/storage/payloads.js';
@@ -122,14 +123,18 @@ test('claims, evidence results and report text over 2 KiB are blobs, and the rec
   assert.equal(records.get('t').candidate.claims.summary, submitted.claims.summary);
 });
 
-test('a stored candidate row over 8 KiB still lists the size of its whole body (#1462 review)', t => {
+test('a candidate history body over 8 KiB still lists its whole size when referenced', t => {
   const store = fixture(t), records = new TaskRecords(store);
   records.contract('t', { goal: 'Review', scope: ['report'], criteria: ['Reported'], endpoint: 'report', source: 'request' });
   // Many small evidence entries keep the row above 8 KiB after its large values moved.
   const evidence = Array.from({ length: 60 }, (_, i) => ({ source: 'task_history:' + i, version: 'v', verified: true, result: { exit_code: 0, command: 'npm test -- ' + 'x'.repeat(100) } }));
   const submitted = records.submit('t', [{ kind: 'code', reference: 'task:t:candidate', version: 'b'.repeat(40), content: { files: files(60), local_sha: 'd'.repeat(40) } }], evidence, { summary: 'done' });
-  const stored = store.get("SELECT length(data) n FROM task_history WHERE task_id='t' AND type='candidate'").n;
+  const row = store.get("SELECT type,data FROM task_history WHERE task_id='t' AND type='candidate'");
+  assert.match(JSON.parse(row.data).$historyBody, /^[a-f0-9]{64}$/);
+  assert.ok(Buffer.byteLength(row.data) <= inlineHistoryBytes);
+  const stored = historyBody(store, row.data).length;
   assert.ok(stored > 8192 && stored < 65536, String(stored));
+  assert.equal(historyData(store, row), JSON.stringify(submitted));
   const listed = taskTrace(store, 't', new URL('http://local/api/tasks/t/events?type=candidate'), 'events').events[0];
   assert.equal(listed.data.characters, JSON.stringify(submitted).length);
 });

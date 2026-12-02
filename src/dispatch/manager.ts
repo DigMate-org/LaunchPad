@@ -1,5 +1,6 @@
 import { ResultSession, projectResultOwner, readToolResult } from '../agent/tool-results.js';
 import { taskInput } from '../storage/payloads.js';
+import { insertReviewUpdate } from '../storage/dispatch-payloads.js';
 import { runDispatchHarness } from './harness.js';
 import type { Manager } from '../projects/service.js';
 import { resolveRoleBoundBundles, roleConfiguration, rolePrompt } from '../roles/definition.js';
@@ -466,19 +467,14 @@ export async function managerDecision(store: Store, context: DispatchContext, gi
           });
         }
         if (store.hasTable('review_updates')) {
-          store.run(
-            'INSERT OR IGNORE INTO review_updates(task_id,event_key,data) VALUES(?,?,?)',
-            taskId,
-            `manager_instruction:${event.id}:${randomId()}`,
-            JSON.stringify({
-              reason: 'supplemental_instruction',
-              actor: 'role:manager',
-              event_id: String(event.id),
-              instruction: cleanInstruction,
-              management_reason: cleanReason,
-              at: now,
-            }),
-          );
+          insertReviewUpdate(store, taskId, repositoryId, `manager_instruction:${event.id}:${randomId()}`, {
+            reason: 'supplemental_instruction',
+            actor: 'role:manager',
+            event_id: String(event.id),
+            instruction: cleanInstruction,
+            management_reason: cleanReason,
+            at: now,
+          });
         }
         traceEvent(store, taskId, 'intervention', { action, instruction: cleanInstruction, reason: cleanReason, event_id: String(event.id) }, null, 'role:manager');
         if (store.hasTable('task_logs')) {

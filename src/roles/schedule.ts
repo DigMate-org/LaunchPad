@@ -1,5 +1,6 @@
 import type { Store } from '../storage/database.js';
 import { eventHistory, historyOrder } from './role-run.js';
+import { historyData } from '../storage/payloads.js';
 import { contentHash, validateCandidateRef, type CandidateRef } from './protocol.js';
 import { roundHistoryFloor } from './nomination.js';
 
@@ -27,7 +28,7 @@ export function latestRoleCandidate(s: Store, taskId: string): CandidateRef | nu
     taskId,
     floor,
   );
-  return row ? JSON.parse(row.data).data.candidate_ref ?? null : null;
+  return row ? JSON.parse(historyData(s, row)).data.candidate_ref ?? null : null;
 }
 
 export function deliveryType(s: Store, taskId: string, candidate?: CandidateRef | null): 'code' | 'artifact' | 'no_changes' {

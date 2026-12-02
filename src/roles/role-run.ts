@@ -6,7 +6,7 @@ import { roleRunProtocol, validateRunContext, validateEvent, validateCandidateRe
   type Budget, type CandidateRef, type CapabilityName, type HarnessCapabilities, type RecoveryMode, type RunContext, type RunEvent } from './protocol.js';
 import type { RoleSnapshot } from './definition.js';
 import { roleCapacity } from './board.js';
-import { resolvedTaskCandidate } from '../storage/payloads.js';
+import { historyData, resolvedTaskCandidate } from '../storage/payloads.js';
 /**
  * Control-plane side of the RoleRun protocol. The rows it adds hang off the existing task_runs (one row per execution
  * attempt), role_instances and role_assignments; nothing here queues or completes tasks.
@@ -180,7 +180,7 @@ export const historyOrder = 'CAST(substr(e.history_ref,14) AS INTEGER)';
 export function runEvents(s: Store, runId: string, after = 0, limit = 100) {
   if (!Number.isSafeInteger(after) || after < 0 || !Number.isSafeInteger(limit) || limit < 1) throw new TaskError('role_run_cursor_invalid', 'failed');
   const rows = s.all(`SELECT e.seq,e.history_ref,h.data FROM role_run_events e JOIN task_history h ON h.task_id=e.task_id AND ${eventHistory} WHERE e.run_id=? AND e.seq>? ORDER BY e.seq LIMIT ?`, runId, after, Math.min(limit, 500));
-  const events = rows.map(r => ({ ...JSON.parse(String(r.data)), ref: r.history_ref }));
+  const events = rows.map(r => ({ ...JSON.parse(historyData(s, r)), ref: r.history_ref }));
   const last = Number(s.get('SELECT coalesce(max(seq),0) n FROM role_run_events WHERE run_id=?', runId)!.n);
   return { run_id: runId, events, next_cursor: events.length ? events.at(-1)!.seq : after, more: (events.at(-1)?.seq ?? after) < last, ended: !!s.get("SELECT 1 FROM role_run_events WHERE run_id=? AND type='ended'", runId) };
 }
@@ -399,7 +399,7 @@ export function sessionReference(s: Store, instanceId: string) {
 }
 /** Tool receipts of a run: observations the control plane recorded, and calls that started without a recorded result. */
 export function toolReceipts(s: Store, runId: string) {
-  const observed = s.all("SELECT id,caused_by,json_extract(data,'$.name') name FROM task_history WHERE run_id=? AND type='tool_observation' ORDER BY id", runId);
+  const observed = s.all("SELECT id,caused_by,task_history_field(data,'name') name FROM task_history WHERE run_id=? AND type='tool_observation' ORDER BY id", runId);
   const answered = new Set(observed.flatMap(r => JSON.parse(String(r.caused_by ?? '[]'))));
   const started = s.all("SELECT id,json_extract(data,'$.name') name,json_extract(data,'$.call_id') call_id FROM task_history WHERE run_id=? AND type='tool_started' ORDER BY id", runId);
   return { confirmed: observed.map(r => ({ ref: 'task_history:' + r.id, name: r.name })), unconfirmed: started.filter(r => !answered.has('task_history:' + r.id)).map(r => ({ ref: 'task_history:' + r.id, name: r.name, call_id: r.call_id ?? null })) };
