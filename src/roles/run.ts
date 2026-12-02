@@ -38,7 +38,7 @@ import { collectRunRecentTools, collectTaskRunMeta, collectTaskSkillsRead } from
 import type { Json } from '../core/security.js';
 import { maintenancePaused, maintenanceResumeMessage, safeShutdown } from '../maintenance/safe-shutdown.js';
 /** The project's role configuration in its V2 form (legacy configurations are presented as V2 with legacy:true). */
-export function roleConfig(store:AgentSpec<any>['store'],task:AgentSpec<any>['task']){return roleConfiguration(store,task.repository_id,taskConfiguration(store,task)?.roles);}
+export function roleConfig(store:AgentSpec<any>['store'],task:AgentSpec<any>['task']){return roleConfiguration(store,task.repository_id,taskConfiguration(store,task,['roles'])?.roles);}
 /** Whether this entry point runs under the project controller. */
 export const controlled=(store:Store,task:Row,entry:Entry)=>entryEnabled(roleConfig(store,task),entry);
 type Resolved=ReturnType<typeof resolveRole>;
@@ -78,8 +78,8 @@ export function taskCheckoutContext(s:Store,task:Row):{trustedCheckout:boolean;t
 }
 // Task defaults stay fixed; only an explicit role apply may move an existing instance to a newer V2 revision.
 function taskRole(s:Store,task:Row,role:string,harness?:string,pinned=false,override?:RoleConfiguration,model?:AgentSpec<any>['model'],entryExecutor=false){
- const fixed=taskConfiguration(s,task),instance=s.get('SELECT config_revision,pending_revision FROM role_instances WHERE task_id=? AND role=?',task.id,role);
- let config=override??(fixed?roleConfig(s,task):undefined);
+ const fixed=taskConfiguration(s,task,override?[]:['roles']),instance=s.get('SELECT config_revision,pending_revision FROM role_instances WHERE task_id=? AND role=?',task.id,role);
+ let config=override??(fixed?roleConfiguration(s,task.repository_id,fixed.roles):undefined);
  if(!override&&config&&instance){const revision=Math.max(Number(instance.config_revision??0),Number(instance.pending_revision??0));
   if(revision>config.revision)config=configurationRevision(s,task.repository_id,revision)??config;}
  const workflow=String(task.kind??'task.request');
@@ -192,7 +192,7 @@ async function prepareRun<T>(spec:AgentSpec<T>,role:string,assignment:string|und
  // The role's explicit model wins; otherwise the caller's pinned execution model, which follows the workflow/project order.
  // A driver with its own model or local project-computer config gets no project model at all.
  const localModelConfig=snapshot.harness.model_source==='local_config';
- const model=snapshot.model.source==='role'||driver.externalModel||localModelConfig?resolved.model:spec.model??(taskConfiguration(s,task)?executionModel(s,task,workflow):resolved.model);if(model.key)spec.redactor.add(model.key);
+ const model=snapshot.model.source==='role'||driver.externalModel||localModelConfig?resolved.model:spec.model??(taskConfiguration(s,task,[])?executionModel(s,task,workflow):resolved.model);if(model.key)spec.redactor.add(model.key);
  const env=await options.prepare?.(instance,resolved)||{};
  let released=false;const release=async()=>{if(released)return;released=true;await env.release?.();};
  try{

@@ -1,3 +1,5 @@
+import { taskConfiguration } from '../../../../dist/tasks/configuration.js';
+import { storeExecutionConfig } from '../../../../dist/storage/execution-configs.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
@@ -199,7 +201,7 @@ test('startup migration retires ACP bindings across role settings, role_instance
   first.run("INSERT INTO role_instances(id,task_id,role,definition,harness,updated_at,snapshot_id,config_revision,role_revision) VALUES('ri-1','t-frozen','dev','{\"id\":\"dev\",\"prompt\":\"p\",\"version\":\"v\"}','acp','now','snap-acp',2,1)");
   first.run(
     "INSERT INTO task_execution_configs(task_id,revision,snapshot,created_at) VALUES('t-frozen',1,?,'now')",
-    JSON.stringify({ roles: { schema: 2, revision: 2, enabled: true, controller: { role: 'manager', entries: { development: true, request: true, review: false, actions: false } }, skills: [], roles: [{ role_id: 'dev', kind: 'writer', enabled: true, name: 'dev', responsibility: '', persona_prompt: '', revision: 1, model_profile_ref: null, skill_bundle_ref: null, harness_ref: { id: 'acp', version: '1' }, permissions: { computer: 'allow' }, environment_profile_ref: { id: 'task-workspace', version: '1' }, budget_policy_ref: { id: 'entry-default', version: '1' }, output_schema_ref: { id: 'entry-delivery', version: '1' } }, { role_id: 'reviewer', kind: 'observer', enabled: true, name: 'reviewer', responsibility: '', persona_prompt: '', revision: 1, model_profile_ref: null, skill_bundle_ref: null, harness_ref: { id: 'codex', version: '1' }, permissions: { computer: 'deny' }, environment_profile_ref: { id: 'candidate-checkout', version: '1' }, budget_policy_ref: { id: 'entry-default', version: '1' }, output_schema_ref: { id: 'role-findings', version: '1' } }] } }),
+    storeExecutionConfig(first, '101', { roles: { schema: 2, revision: 2, enabled: true, controller: { role: 'manager', entries: { development: true, request: true, review: false, actions: false } }, skills: [], roles: [{ role_id: 'dev', kind: 'writer', enabled: true, name: 'dev', responsibility: '', persona_prompt: '', revision: 1, model_profile_ref: null, skill_bundle_ref: null, harness_ref: { id: 'acp', version: '1' }, permissions: { computer: 'allow' }, environment_profile_ref: { id: 'task-workspace', version: '1' }, budget_policy_ref: { id: 'entry-default', version: '1' }, output_schema_ref: { id: 'entry-delivery', version: '1' } }, { role_id: 'reviewer', kind: 'observer', enabled: true, name: 'reviewer', responsibility: '', persona_prompt: '', revision: 1, model_profile_ref: null, skill_bundle_ref: null, harness_ref: { id: 'codex', version: '1' }, permissions: { computer: 'deny' }, environment_profile_ref: { id: 'candidate-checkout', version: '1' }, budget_policy_ref: { id: 'entry-default', version: '1' }, output_schema_ref: { id: 'role-findings', version: '1' } }] } }).snapshot,
   );
   first.run("INSERT INTO tasks(id,repository_id,kind,status,summary,input,attempt,generation,workspace_id) VALUES('t-legacy','102','task.request','running','Legacy','{}',1,1,'ws2')");
   first.run(
@@ -217,11 +219,11 @@ test('startup migration retires ACP bindings across role settings, role_instance
   const migratedLegacy = JSON.parse(reopened.get("SELECT value FROM settings WHERE key='roles:102'").value);
   assert.deepEqual(migratedLegacy.harnesses, { dev: 'pi', reviewer: 'codex' });
   assert.equal(reopened.get("SELECT harness FROM role_instances WHERE id='ri-1'").harness, 'pi');
-  const frozenV2 = JSON.parse(reopened.get("SELECT snapshot FROM task_execution_configs WHERE task_id='t-frozen'").snapshot);
+  const frozenV2 = taskConfiguration(reopened, { id: 't-frozen' });
   assert.equal(frozenV2.roles.roles.find(r => r.role_id === 'dev').harness_ref.id, 'pi');
   assert.equal(frozenV2.roles.roles.find(r => r.role_id === 'reviewer').harness_ref.id, 'codex');
   assert.ok(frozenV2.roles.revision >= migratedRoles.revision);
-  const frozenLegacy = JSON.parse(reopened.get("SELECT snapshot FROM task_execution_configs WHERE task_id='t-legacy'").snapshot);
+  const frozenLegacy = taskConfiguration(reopened, { id: 't-legacy' });
   assert.deepEqual(frozenLegacy.roles.harnesses, { dev: 'pi', qa: 'process' });
   assert.match(explainFailure('cli_not_installed', 'waiting_environment').action, /POST \/api\/agent-tools\/install/);
 });

@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
-import type { Store } from '../storage/database.js';
+import type { Row, Store } from '../storage/database.js';
 import type { ReadStore } from '../storage/sql-telemetry.js';
+import { resolveExecutionConfig, storeExecutionConfig } from '../storage/execution-configs.js';
 import { fail } from '../core/security.js';
 import { stop, TaskError } from '../agent/common.js';
 import { selectedModel, visibleModel, openModel } from '../agent/model.js';
@@ -262,8 +263,9 @@ export function retireAcpTaskExecutionConfigs(s: Store) {
       if (changed) s.run('UPDATE settings SET value=? WHERE key=?', JSON.stringify({ ...stored, harnesses: harnessesMap }), row.key);
     }
 
-    for (const row of s.all("SELECT c.task_id,c.snapshot,t.repository_id FROM task_execution_configs c LEFT JOIN tasks t ON t.id=c.task_id WHERE c.snapshot LIKE '%acp%'")) {
+    for (const row of frozenRoleConfigs(s, 'c.snapshot LIKE ?', '%acp%')) {
       let snap: any; try { snap = JSON.parse(String(row.snapshot)); } catch { continue; }
+      resolveExecutionConfig(s, snap, ['roles']);
       if (!snap || typeof snap !== 'object' || !snap.roles || typeof snap.roles !== 'object') continue;
       let changed = false;
       if (snap.roles.schema === 2 && Array.isArray(snap.roles.roles)) {
@@ -290,7 +292,7 @@ export function retireAcpTaskExecutionConfigs(s: Store) {
         }
         if (changed) snap = { ...snap, roles: { ...snap.roles, harnesses: harnessesMap } };
       }
-      if (changed) s.run('UPDATE task_execution_configs SET snapshot=? WHERE task_id=?', JSON.stringify(snap), row.task_id);
+      if (changed) writeFrozenRoles(s, row, snap);
     }
 
     if (s.hasTable('role_instances')) {
@@ -299,6 +301,17 @@ export function retireAcpTaskExecutionConfigs(s: Store) {
 
     s.run('INSERT INTO settings VALUES(?,?) ON CONFLICT(key) DO NOTHING', marker, new Date().toISOString());
   });
+}
+
+// A compact row can name any backend in its role blob. Keep the text shortcut for legacy inline rows.
+function frozenRoleConfigs(s: Store, legacy: string, ...patterns: string[]) {
+  return s.all(`SELECT c.task_id,c.snapshot,t.repository_id FROM task_execution_configs c JOIN tasks t ON t.id=c.task_id
+    WHERE instr(c.snapshot, '"roles_ref":')>0 OR (${legacy})`, ...patterns);
+}
+
+function writeFrozenRoles(s: Store, row: Row, config: any) {
+  const { snapshot } = storeExecutionConfig(s, row.repository_id, config);
+  s.run('UPDATE task_execution_configs SET snapshot=? WHERE task_id=?', snapshot, row.task_id);
 }
 
 /**
@@ -395,8 +408,9 @@ export function retireNativeRoles(s: Store): { projects: number; roles: number; 
     s.audit('migration:1257', 'roles.native_retired', String(saved.revision), repositoryId);
   }
 
-  if (s.hasTable('task_execution_configs')) for (const row of s.all("SELECT c.task_id,c.snapshot,t.repository_id FROM task_execution_configs c LEFT JOIN tasks t ON t.id=c.task_id WHERE c.snapshot LIKE '%native%'")) {
+  if (s.hasTable('task_execution_configs')) for (const row of frozenRoleConfigs(s, 'c.snapshot LIKE ?', '%native%')) {
     let snap: any; try { snap = JSON.parse(String(row.snapshot)); } catch { continue; }
+    resolveExecutionConfig(s, snap, ['roles']);
     if (!snap?.roles || typeof snap.roles !== 'object') continue;
     let roles: any = null;
     if (snap.roles.schema === 2 && Array.isArray(snap.roles.roles)) {
@@ -408,7 +422,7 @@ export function retireNativeRoles(s: Store): { projects: number; roles: number; 
       if (map) roles = { ...snap.roles, harnesses: map };
     }
     if (!roles) continue;
-    s.run('UPDATE task_execution_configs SET snapshot=? WHERE task_id=?', JSON.stringify({ ...snap, roles }), row.task_id);
+    writeFrozenRoles(s, row, { ...snap, roles });
     counts.tasks++;
   }
 
@@ -469,8 +483,9 @@ export function moveRolesToPi(s: Store, actor: string, from: string[], moves: (r
     s.audit(actor, 'roles.moved_to_pi', String(saved.revision), repositoryId);
   }
 
-  if (s.hasTable('task_execution_configs')) for (const row of s.all(`SELECT c.task_id,c.snapshot,t.repository_id FROM task_execution_configs c LEFT JOIN tasks t ON t.id=c.task_id WHERE ${named('c.snapshot')}`, ...patterns)) {
+  if (s.hasTable('task_execution_configs')) for (const row of frozenRoleConfigs(s, named('c.snapshot'), ...patterns)) {
     let snap: any; try { snap = JSON.parse(String(row.snapshot)); } catch { continue; }
+    resolveExecutionConfig(s, snap, ['roles']);
     if (!snap?.roles || typeof snap.roles !== 'object') continue;
     let roles: any = null;
     if (snap.roles.schema === 2 && Array.isArray(snap.roles.roles)) {
@@ -483,7 +498,7 @@ export function moveRolesToPi(s: Store, actor: string, from: string[], moves: (r
       if (map) roles = { ...snap.roles, harnesses: map };
     }
     if (!roles) continue;
-    s.run('UPDATE task_execution_configs SET snapshot=? WHERE task_id=?', JSON.stringify({ ...snap, roles }), row.task_id);
+    writeFrozenRoles(s, row, { ...snap, roles });
     counts.tasks++;
   }
 
@@ -521,8 +536,9 @@ export function retireIsolatedEnvironmentProfiles(s: Store) {
       s.run('UPDATE settings SET value=? WHERE key=?', JSON.stringify(saved), row.key);
     }
     if (s.hasTable('task_execution_configs')) {
-      for (const row of s.all("SELECT task_id,snapshot FROM task_execution_configs WHERE snapshot LIKE '%isolated-%'")) {
+      for (const row of frozenRoleConfigs(s, 'c.snapshot LIKE ?', '%isolated-%')) {
         let snap: any; try { snap = JSON.parse(String(row.snapshot)); } catch { continue; }
+        resolveExecutionConfig(s, snap, ['roles']);
         if (snap?.roles?.schema !== 2 || !Array.isArray(snap.roles.roles)) continue;
         let changed = false;
         const roles = snap.roles.roles.map((role: any) => {
@@ -531,7 +547,7 @@ export function retireIsolatedEnvironmentProfiles(s: Store) {
           const kind: RoleKind = role.kind ?? roleKind(String(role.role_id ?? ''));
           return { ...role, environment_profile_ref: migrateEnvironmentRef(role.environment_profile_ref, kind), revision: Number(role.revision ?? 0) + 1 };
         });
-        if (changed) s.run('UPDATE task_execution_configs SET snapshot=? WHERE task_id=?', JSON.stringify({ ...snap, roles: { ...snap.roles, roles, revision: Number(snap.roles.revision ?? 0) + 1 } }), row.task_id);
+        if (changed) writeFrozenRoles(s, row, { ...snap, roles: { ...snap.roles, roles, revision: Number(snap.roles.revision ?? 0) + 1 } });
       }
     }
     s.run('INSERT INTO settings VALUES(?,?) ON CONFLICT(key) DO NOTHING', marker, new Date().toISOString());

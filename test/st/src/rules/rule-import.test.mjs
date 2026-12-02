@@ -1,3 +1,5 @@
+import { taskConfiguration } from '../../../../dist/tasks/configuration.js';
+import { storeExecutionConfig } from '../../../../dist/storage/execution-configs.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { harness, setup, account, repository } from '../../../fixtures/helpers.mjs';
@@ -35,7 +37,7 @@ test('labels.md, pr-review.md and computer.yaml become role configuration once, 
   // the repository's files at its start.
   store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,input,object_number) VALUES('prepared','101','review.pr','running','r','{}',7),('queued','101','review.pr','queued','q','{}',8),('done','101','review.pr','succeeded','d','{}',9)");
   const snapshot = files => JSON.stringify({ policy: { repository_id: '101', rule_overrides: '{}' }, ...(files ? { rule_files: files, rule_sha: sha } : {}) });
-  store.run("INSERT INTO task_execution_configs VALUES('prepared',1,?,'now'),('queued',1,?,'now'),('done',1,?,'now')", snapshot({ '.bot/guide.md': 'Frozen guide', '.agents/skills/ci/SKILL.md': '# CI\n' }), snapshot(), snapshot({ '.bot/guide.md': 'Old guide' }));
+  store.run("INSERT INTO task_execution_configs VALUES('prepared',1,?,'now'),('queued',1,?,'now'),('done',1,?,'now')", storeExecutionConfig(store, '101', JSON.parse(snapshot({ '.bot/guide.md': 'Frozen guide', '.agents/skills/ci/SKILL.md': '# CI\n' }))).snapshot, snapshot(), snapshot({ '.bot/guide.md': 'Old guide' }));
   const before = managerPrompt(store, '101').revision;
 
   new RuleService(store, manager);
@@ -61,7 +63,10 @@ test('labels.md, pr-review.md and computer.yaml become role configuration once, 
   assert.deepEqual(JSON.parse(store.get("SELECT files FROM repository_rule_sources WHERE repository_id='101'").files),
     { '.bot/rules/labels.md': '', '.bot/rules/pr-review.md': '', '.bot/computer.yaml': '', '.agents/skills/ci/SKILL.md': '# CI\n' });
   // Tasks under way keep their texts: the frozen guide, or the repository texts the queued one would have read.
-  const config = id => JSON.parse(store.get('SELECT snapshot FROM task_execution_configs WHERE task_id=?', id).snapshot);
+  const config = id => taskConfiguration(store, { id });
+  const prepared = store.get("SELECT snapshot FROM task_execution_configs WHERE task_id='prepared'").snapshot;
+  assert.doesNotMatch(prepared, /Frozen guide/);
+  assert.match(JSON.parse(prepared).policy.rule_overrides_ref, /^[a-f0-9]{64}$/);
   assert.deepEqual(JSON.parse(config('prepared').policy.rule_overrides), { '.bot/guide.md': 'Frozen guide' });
   assert.deepEqual(config('prepared').rule_files, { '.bot/guide.md': '', '.agents/skills/ci/SKILL.md': '# CI\n' });
   assert.equal(JSON.parse(config('queued').policy.rule_overrides)['.bot/rules/pr-review.md'], 'Repository PR review rule.\n');

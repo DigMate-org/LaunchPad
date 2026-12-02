@@ -805,7 +805,7 @@ export async function runRequest(
       let targetSha: string | undefined;
       let trustedSkillSha: string | null | undefined;
       let baseRefSha: string | undefined;
-      const capturedPolicy = taskConfiguration(store, task)?.policy ?? store.get('SELECT * FROM policies WHERE repository_id=?', task.repository_id);
+      const capturedPolicy = taskConfiguration(store, task, ['rule_overrides'])?.policy ?? store.get('SELECT * FROM policies WHERE repository_id=?', task.repository_id);
       const policyBase = String(capturedPolicy?.base_branch || '').trim();
       let baseBranch = github.defaultBranch;
       const mirrorRefs = new Set<string>([`refs/heads/${github.defaultBranch}`]);
@@ -1336,7 +1336,7 @@ export async function runRequest(
         ...(support_files ? { support_files } : {}),
       }),
     );
-    const rulePolicy = taskConfiguration(store, task)?.policy ?? store.get('SELECT * FROM policies WHERE repository_id=?', task.repository_id) ?? {};
+    const rulePolicy = taskConfiguration(store, task, ['rule_overrides'])?.policy ?? store.get('SELECT * FROM policies WHERE repository_id=?', task.repository_id) ?? {};
     const effectiveRules = resolveRules(rulePolicy, pinnedSkillSource, {}, projectLabels(store, task.repository_id));
     const projectInstructionBlocks = ruleBlocks(effectiveRules, false);
     const contextFiles = { ...(parent ? blobValue(store, taskInput(store, parent.input).context_files) : {}), ...blobValue(store, input.context_files), ...targetContextFiles, ...inheritedContext, ...wakeupContextFile };

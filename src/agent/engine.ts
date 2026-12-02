@@ -62,7 +62,7 @@ export { actionableFinding } from '../review/development.js';
 const terminal = ['succeeded', 'pr_opened', 'completed', 'cancelled', 'superseded'];
 // The policy a task resolves its rules with, read after the rule fetch: a project's pending .bot/ import (#935) runs in
 // that fetch and writes the imported texts into the project's policy and the snapshots of its unfinished tasks.
-const rulePolicy = (store: Store, task: Row) => taskConfiguration(store, task)?.policy ?? store.get('SELECT * FROM policies WHERE repository_id=?', task.repository_id)!;
+const rulePolicy = (store: Store, task: Row) => taskConfiguration(store, task, ['rule_overrides'])?.policy ?? store.get('SELECT * FROM policies WHERE repository_id=?', task.repository_id)!;
 const automaticRetry = new Set(['retry_wait', 'waiting_configuration', 'waiting_environment', 'waiting_pr_head']);
 const retryCycleMs = 8 * 60 * 60 * 1000;
 // How often tick() checkpoints running task clocks into task_metrics; a restart loses at most this much per running task.
@@ -570,7 +570,7 @@ export class TaskEngine {
         update({ generation: environment.generation, workspace_id: task.workspace_id || randomId() });
         await validate();
         const target = await event!.prepare(this.store, github, task, input, redactor);
-        const eventPolicy = taskConfiguration(this.store, task)?.policy ?? this.store.get('SELECT * FROM policies WHERE repository_id=?', task.repository_id);
+        const eventPolicy = taskConfiguration(this.store, task, [])?.policy ?? this.store.get('SELECT * FROM policies WHERE repository_id=?', task.repository_id);
         const configuredEventBase = String(eventPolicy?.base_branch || '').trim();
         let eventRuleBranch = configuredEventBase || github.defaultBranch;
         let ruleSha = (await github.ref(eventRuleBranch))?.object?.sha;

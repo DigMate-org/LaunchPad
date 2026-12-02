@@ -1,5 +1,6 @@
 import { parse } from 'yaml';
 import type { Store } from '../storage/database.js';
+import { resolveExecutionConfig, storeExecutionConfig } from '../storage/execution-configs.js';
 import { managerPrompt, saveManager } from '../dispatch/settings.js';
 import { computerKeys, declaredLabel, defaultLabels, defaults, retiredPath, type Labels } from './service.js';
 
@@ -170,10 +171,12 @@ function keepStartedTasks(store: Store, id: string, imported: Record<string, str
     WHERE t.repository_id=? AND t.status NOT IN (${terminal.map(() => '?').join(',')})`, id, ...terminal);
   for (const row of rows) {
     let config: any; try { config = JSON.parse(row.snapshot); } catch { continue; }
+    resolveExecutionConfig(store, config, ['rule_files', 'rule_overrides']);
     const texts = config.rule_files ? ruleTexts(config.rule_files) : imported;
     if (!config.policy || !Object.keys(texts).length) continue;
     config.policy = { ...config.policy, rule_overrides: JSON.stringify({ ...JSON.parse(config.policy.rule_overrides || '{}'), ...texts }) };
     if (config.rule_files) config.rule_files = Object.fromEntries(Object.entries(config.rule_files as Record<string, string>).map(([path, content]) => [path, retiredPath(path) ? '' : content]));
-    store.run('UPDATE task_execution_configs SET snapshot=? WHERE task_id=?', JSON.stringify(config), row.task_id);
+    const { snapshot } = storeExecutionConfig(store, id, config);
+    store.run('UPDATE task_execution_configs SET snapshot=? WHERE task_id=?', snapshot, row.task_id);
   }
 }

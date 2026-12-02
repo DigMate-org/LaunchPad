@@ -1,5 +1,7 @@
 import type { Store, Row } from '../storage/database.js';
 import { taskInput } from '../storage/payloads.js';
+import { resolveExecutionConfig, storeExecutionConfig, type ExecutionConfigSection } from '../storage/execution-configs.js';
+import { atomic as withSavepoint } from '../storage/trajectories.js';
 import { selectedModel } from '../agent/model.js';
 import { stop, TaskError } from '../agent/common.js';
 import { covers, projectCeiling, withinCeiling } from '../projects/ceiling.js';
@@ -17,9 +19,9 @@ export interface TaskPermissions {
 
 const fullGithubReads = ['contents', 'issues', 'pull_requests', 'actions', 'checks', 'statuses', 'metadata'];
 
-export function taskConfiguration(store: Store, task: Row): any | null {
+export function taskConfiguration(store: Store, task: Row, sections?: readonly ExecutionConfigSection[]): any | null {
   const row = store.get('SELECT snapshot FROM task_execution_configs WHERE task_id=?', task.id ?? '');
-  return row ? JSON.parse(row.snapshot) : null;
+  return row ? resolveExecutionConfig(store, JSON.parse(row.snapshot), sections) : null;
 }
 
 export function captureTaskConfiguration(store: Store, id: string): void {
@@ -35,7 +37,7 @@ export function captureTaskConfiguration(store: Store, id: string): void {
 /** Capture once per explicitly adopted execution revision. Credentials are sealed, and omitted from public snapshots. */
 export function executionModel(store: Store, task: Row, _kind?: string) {
   if (!task.id || !store.get('SELECT 1 FROM tasks WHERE id=?', task.id)) return selectedModel(store, task.repository_id);
-  let config = taskConfiguration(store, task);
+  let config = taskConfiguration(store, task, []);
   if (!config) {
     const model = selectedModel(store, task.repository_id);
     const { key, ...metadata } = model;
@@ -47,14 +49,17 @@ export function executionModel(store: Store, task: Row, _kind?: string) {
       model: metadata,
       credentials: store.secrets.seal({ value: key }, 'task-model:' + task.id),
     };
-    store.run(
-      'INSERT OR IGNORE INTO task_execution_configs VALUES(?,?,?,?)',
-      task.id,
-      taskInput(store, task.input).configuration_revision ?? 1,
-      JSON.stringify(config),
-      new Date().toISOString(),
-    );
-    config = taskConfiguration(store, task);
+    withSavepoint(store.db, () => {
+      const { snapshot } = storeExecutionConfig(store, String(task.repository_id), config);
+      store.run(
+        'INSERT OR IGNORE INTO task_execution_configs VALUES(?,?,?,?)',
+        task.id,
+        taskInput(store, task.input).configuration_revision ?? 1,
+        snapshot,
+        new Date().toISOString(),
+      );
+    });
+    config = taskConfiguration(store, task, []);
   }
   const current = store.get(
     `SELECT * FROM models WHERE id=? AND (repository_id=? OR (repository_id IS NULL AND (models.restricted=0 OR EXISTS
@@ -81,7 +86,7 @@ export function supplementalInstructions(store: Store, task: Row): string[] {
 }
 
 export function trustedTaskRuleFiles(store: Store, task: Row): { sha: string | null; files: Record<string, string> } | null {
-  const config = taskConfiguration(store, task);
+  const config = taskConfiguration(store, task, ['rule_files']);
   if (!config?.rule_files || config.rule_trusted !== true) return null;
   return { sha: config.rule_sha ?? null, files: config.rule_files };
 }
@@ -92,8 +97,12 @@ export function executionRuleFiles(
   files: Record<string, string>,
   sha: string,
 ): Record<string, string> {
-  const config = taskConfiguration(store, task);
+  const config = taskConfiguration(store, task, ['rule_files', 'rule_overrides']);
   if (!config) return files;
+  const save = () => withSavepoint(store.db, () => {
+    const { snapshot } = storeExecutionConfig(store, String(task.repository_id), config);
+    store.run('UPDATE task_execution_configs SET snapshot=? WHERE task_id=?', snapshot, task.id);
+  });
   if (config.rule_files && config.rule_trusted === true) {
     let updated = false;
     const next = { ...config.rule_files };
@@ -105,7 +114,7 @@ export function executionRuleFiles(
     }
     if (updated) {
       config.rule_files = next;
-      store.run('UPDATE task_execution_configs SET snapshot=? WHERE task_id=?', JSON.stringify(config), task.id);
+      save();
     }
     return config.rule_files;
   }
@@ -113,7 +122,7 @@ export function executionRuleFiles(
   config.rule_files = files;
   config.rule_sha = sha;
   config.rule_trusted = true;
-  store.run('UPDATE task_execution_configs SET snapshot=? WHERE task_id=?', JSON.stringify(config), task.id);
+  save();
   return files;
 }
 
@@ -157,7 +166,7 @@ export function taskPermissions(store: Store, task: Row): TaskPermissions {
   let base = kind === 'task.request' && !isEventAdapter
     ? (covers(ceiling, 'develop') ? ['code'] : [])
     : withinCeiling(ceiling, legacyKindWrites(kind, input));
-  const fixed = taskConfiguration(store, task)?.permissions?.writes;
+  const fixed = taskConfiguration(store, task, [])?.permissions?.writes;
   if (Array.isArray(fixed)) base = base.filter(w => fixed.includes(w));
   if (Array.isArray(input.manager?.writes)) {
     const managerSet = new Set(input.manager.writes as string[]);

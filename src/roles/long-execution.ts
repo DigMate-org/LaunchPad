@@ -49,7 +49,7 @@ export async function decideLongExecution(spec:AgentSpec<any>,report:Row,isCurre
  const s=spec.store,task=spec.task;let active=processing.get(s);if(!active){active=new Set();processing.set(s,active);}if(active.has(task.id))return;
  if(!isCurrent()||!s.get("SELECT id FROM task_runs WHERE id=? AND status='running'",report.run_id))return;
  active.add(task.id);s.run("UPDATE long_execution_reports SET state='running' WHERE run_id=? AND threshold_ms=?",report.run_id,report.threshold_ms);
- const controller=roleConfiguration(s,task.repository_id,taskConfiguration(s,task)?.roles).controller.role;
+ const controller=roleConfiguration(s,task.repository_id,taskConfiguration(s,task,['roles'])?.roles).controller.role;
  const guard=async()=>{await spec.guard();assertTaskRole(s,task,controller);if(!isCurrent())throw new Error('long_execution_already_ended');};
  // Manager may read the explicitly offered computer observations, not another role's transcript, model context
  // or private memory tools. Keep the canonical observation in place and apply the Manager's knowledge ACL.

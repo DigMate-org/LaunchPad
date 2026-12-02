@@ -656,10 +656,11 @@ function inTransaction(db: DatabaseSync): boolean {
   return state === undefined ? true : state;
 }
 
-function atomic(db: DatabaseSync, fn: () => void) {
+/** Composes with callers that already opened a SQLite transaction or savepoint. */
+export function atomic<T>(db: DatabaseSync, fn: () => T): T {
   const name = 'trajectory_' + randomBytes(6).toString('hex');
   db.exec('SAVEPOINT ' + name);
-  try { fn(); db.exec('RELEASE ' + name); }
+  try { const result = fn(); db.exec('RELEASE ' + name); return result; }
   catch (error) { db.exec('ROLLBACK TO ' + name); db.exec('RELEASE ' + name); throw error; }
 }
 

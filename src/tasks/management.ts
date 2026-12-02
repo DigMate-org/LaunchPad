@@ -258,8 +258,10 @@ export function taskRolePolicies(store:Store,task:Row):RolePermissions[]{
   if(!active){const run=store.get(`SELECT p.snapshot FROM task_runs r JOIN role_snapshots p ON p.id=r.role_snapshot
     WHERE r.task_id=? AND r.role=? AND r.status='succeeded' ORDER BY r.rowid DESC LIMIT 1`,task.id,role);
     const pinned=run&&JSON.parse(run.snapshot).capability?.permissions;if(pinned){result.push(pinned);completed=true;}}
-  const saved=taskConfiguration(store,task)?.roles?.roles?.find((item:any)=>item.role_id===role);
-  if(!active&&!completed&&saved?.permissions)result.push(saved.permissions);
+  if(!active&&!completed){
+    const saved=taskConfiguration(store,task,['roles'])?.roles?.roles?.find((item:any)=>item.role_id===role);
+    if(saved?.permissions)result.push(saved.permissions);
+  }
   return [...result,...sourcePolicies(store,task,origins,['role'])];
 }
 /**

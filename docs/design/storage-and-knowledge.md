@@ -32,6 +32,8 @@ flowchart LR
 
 - **分派载荷（`dispatch_events.options` / `merge`）**：选项和续接共用 `dispatchPayloads()`，读取历史内联值、同项目的 Webhook 投递引用或内容哈希。与投递原文相同的字段通过投递 id 读取，实时补充的字段及合成载荷按内容哈希复用。事件筛选、续接候选与关联查询仍读取 SQLite 的轻量字段。由分派产生的检视更新也引用同一个事件。
 
+- **任务执行配置（`task_execution_configs.snapshot`）**中的冻结仓库规则文件、角色配置和规则覆盖文本按内容哈希共享 blob。快照保留模型、权限、规则来源与信任标记等小字段。`taskConfiguration()` 按需还原两种存储形态。角色与旧规则迁移解析对应的冻结值，更新时保留其余引用。
+
 ## 2. 数据库压缩、按天回收与剩余空间保护
 
 - **WAL 封顶与启动压缩（`manager/compaction.mjs`）**：两个 SQLite 连接均设 `PRAGMA journal_size_limit = 512 MiB`；启动前若空闲页 > 30% 且 > 1 GiB 且磁盘余量充足，自动执行 `VACUUM INTO` 切换为 `auto_vacuum = INCREMENTAL` 并做 `integrity_check` 原子替换；后续后台每 10 分钟分步 `incremental_vacuum` 无停机归还空间。

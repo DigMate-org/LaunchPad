@@ -7,6 +7,7 @@ import { deliveryBody, deliverySummary, inlineDeliveryBytes, removeDeliveryBody,
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { dispatchPayloads, hasInlineDispatchPayload, storeDispatchPayloads } from './dispatch-payloads.js';
+import { resolveExecutionConfig, storeExecutionConfig } from './execution-configs.js';
 
 // Moves payloads written before #436 (run snapshots and webhook bodies: before #1403) out of SQLite rows into files,
 // in the background after the control plane listens; readiness never waits for it. Each table is walked in rowid order in
@@ -371,6 +372,21 @@ export class PayloadMigration {
             moved.options, moved.merge, row.id, row.options, row.merge),
         };
       } },
+      { name: 'task_execution_configs', table: 'task_execution_configs', maxRows: 10, select: 'task_id,snapshot', move: row => {
+        const raw = String(row.snapshot), config = JSON.parse(raw);
+        const repositoryId = this.repository(String(row.task_id));
+        if (!repositoryId) return null;
+        const { snapshot, blobs } = storeExecutionConfig(s, repositoryId, config);
+        if (!blobs.length) return null;
+        return {
+          refs: [], blobs, bytes: Buffer.byteLength(raw) - Buffer.byteLength(snapshot),
+          verify: () => {
+            if (!isDeepStrictEqual(resolveExecutionConfig(s, config), resolveExecutionConfig(s, JSON.parse(snapshot))))
+              throw new Error('execution_config_readback_mismatch');
+          },
+          apply: () => s.run('UPDATE task_execution_configs SET snapshot=? WHERE task_id=? AND snapshot=?', snapshot, row.task_id, raw),
+        };
+      } },
     ];
   }
   /**
@@ -428,7 +444,7 @@ export const migratedPhases: [phase: string, table: string][] = [['task_runs', '
   ['service_role_operations', 'service_role_operations'], ['model_requests', 'model_requests'], ['task_logs', 'task_logs'], ['tasks', 'tasks'],
   ['development_candidates', 'development_candidates'], ['task_history', 'task_history'], ['task_history_candidates', 'task_history'],
   ['task_history_copies', 'task_history'], ['task_records_bodies', 'task_records'], ['task_history_candidate_bodies', 'task_history'],
-  ['tasks_input_values', 'tasks'], ['dispatch_event_payloads', 'dispatch_events']];
+  ['tasks_input_values', 'tasks'], ['dispatch_event_payloads', 'dispatch_events'], ['task_execution_configs', 'task_execution_configs']];
 
 /**
  * Progress per table (cursor, counts, bytes, last error, finished time), the rate, and the rows not examined yet per

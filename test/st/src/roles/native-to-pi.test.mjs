@@ -1,3 +1,5 @@
+import { taskConfiguration } from '../../../../dist/tasks/configuration.js';
+import { storeExecutionConfig } from '../../../../dist/storage/execution-configs.js';
 // #1255: Pi is the default backend of the management assistant, group assistants and project roles. A database from before
 // it moves what it saved as Native to Pi once at start-up; every other backend stays. #1337: the management assistant, group
 // assistants, Manager and QA run only on Pi, and what was saved for them on another backend moves to Pi once.
@@ -178,7 +180,8 @@ test('Native is gone for project roles (#1257): saved configurations, frozen tas
   const frozen = { 't-v2': ['v2', { roles: stored(s, 'v2') }], 't-kept': ['kept', { roles: stored(s, 'kept') }], 't-legacy': ['legacy', { roles: { enabled: true, harnesses: { qa: 'native', dev: 'codex' } } }] };
   for (const [task, [repo, snapshot]] of Object.entries(frozen)) {
     s.run("INSERT INTO tasks(id,repository_id,kind,status,summary,input,attempt,generation) VALUES(?,?,'task.request','pr_opened','frozen','{}',1,1)", task, repo);
-    s.run("INSERT INTO task_execution_configs(task_id,revision,snapshot,created_at) VALUES(?,1,?,'then')", task, JSON.stringify(snapshot));
+    const text = repo === 'legacy' ? JSON.stringify(snapshot) : storeExecutionConfig(s, repo, snapshot).snapshot;
+    s.run("INSERT INTO task_execution_configs(task_id,revision,snapshot,created_at) VALUES(?,1,?,'then')", task, text);
   }
   for (const [id, task, role] of [['ri-dev', 't-v2', 'dev'], ['ri-qa', 't-kept', 'qa'], ['ri-legacy', 't-legacy', 'qa'], ['ri-codex', 't-legacy', 'dev']])
     s.run("INSERT INTO role_instances(id,task_id,role,definition,harness,session,harness_state,updated_at) VALUES(?,?,?,'{}',?,'[\"old\"]','{\"turn\":3}','then')", id, task, role, role === 'dev' && task === 't-legacy' ? 'codex' : 'native');
@@ -194,7 +197,7 @@ test('Native is gone for project roles (#1257): saved configurations, frozen tas
   assert.deepEqual([revision('v2') - before.v2, revision('kept') - before.kept, stored(s, 'v2').updated_by], [1, 1, 'migration:1257']);
   assert.equal(s.get("SELECT actor FROM role_config_revisions WHERE repository_id='kept' AND revision=?", revision('kept')).actor, 'migration:1257');
   // Frozen task configurations resume on Pi.
-  const snapshot = task => JSON.parse(s.get('SELECT snapshot FROM task_execution_configs WHERE task_id=?', task).snapshot).roles;
+  const snapshot = task => taskConfiguration(s, { id: task }).roles;
   assert.equal(snapshot('t-v2').roles.find(role => role.role_id === 'dev').harness_ref.id, 'pi');
   assert.deepEqual([snapshot('t-kept').roles.find(role => role.role_id === 'qa').harness_ref.id, snapshot('t-kept').roles.find(role => role.role_id === 'qa').model_profile_ref.structured_output], ['pi', 'tool_call']);
   assert.ok(snapshot('t-v2').revision > before.v2);
@@ -252,7 +255,7 @@ test('the assistants, Manager and QA run only on Pi (#1337): what was saved on o
   assert.equal(s.get("SELECT actor FROM role_config_revisions WHERE repository_id='v2' AND revision=?", saved.revision).actor, 'migration:1337');
   assert.deepEqual(stored(s, 'legacy').harnesses, { manager: 'pi', qa: 'pi', dev: 'claude_code' });
   // Frozen task configurations resume on Pi for those two roles only.
-  const snapshot = task => JSON.parse(s.get('SELECT snapshot FROM task_execution_configs WHERE task_id=?', task).snapshot).roles;
+  const snapshot = task => taskConfiguration(s, { id: task }).roles;
   assert.deepEqual(snapshot('t-v2').roles.map(entry => [entry.role_id, entry.harness_ref.id]), Object.entries(harnessOf(s, 'v2')));
   assert.ok(snapshot('t-v2').revision > before);
   assert.deepEqual(snapshot('t-legacy').harnesses, { qa: 'pi', dev: 'codex' });
@@ -296,7 +299,7 @@ test('Process is gone (#1338): roles saved on it move to Pi once, text_json answ
   assert.deepEqual(dev.model_profile_ref, { ...textJsonProfile, structured_output: 'tool_call' }, 'the same model, answering through tool calls');
   assert.deepEqual([stored(s, 'kept').revision, stored(s, 'kept').updated_by], [before + 1, 'migration:1338']);
   assert.deepEqual(stored(s, 'legacy').harnesses, { test: 'pi', dev: 'codex' });
-  const snapshot = task => JSON.parse(s.get('SELECT snapshot FROM task_execution_configs WHERE task_id=?', task).snapshot).roles;
+  const snapshot = task => taskConfiguration(s, { id: task }).roles;
   assert.deepEqual(snapshot('t-kept').roles.map(role => [role.role_id, role.harness_ref.id]), Object.entries(harnessOf(s, 'kept')));
   assert.deepEqual(snapshot('t-legacy').harnesses, { reviewer: 'pi', dev: 'codex' });
   const instance = id => ({ ...s.get('SELECT harness,session,harness_state FROM role_instances WHERE id=?', id) });
@@ -321,14 +324,14 @@ test('Process is gone (#1338): opening a database saved before it moves its Proc
   s.run("INSERT INTO repositories VALUES('legacy','fixture/legacy','o','a')");
   s.run("INSERT INTO settings VALUES('roles:legacy',?)", JSON.stringify({ enabled: true, harnesses: { test: 'process', dev: 'codex' } }));
   s.run("INSERT INTO tasks(id,repository_id,kind,status,summary,input,attempt,generation) VALUES('t','legacy','task.request','waiting','frozen','{}',1,1)");
-  s.run("INSERT INTO task_execution_configs(task_id,revision,snapshot,created_at) VALUES('t',1,?,'then')", JSON.stringify({ roles: { enabled: true, harnesses: { test: 'process' } } }));
+  s.run("INSERT INTO task_execution_configs(task_id,revision,snapshot,created_at) VALUES('t',1,?,'then')", storeExecutionConfig(s, 'legacy', { roles: { enabled: true, harnesses: { test: 'process' } } }).snapshot);
   s.run("INSERT INTO role_instances(id,task_id,role,definition,harness,session,harness_state,updated_at) VALUES('ri-test','t','test','{}','process','[\"old\"]','{}','then')");
   s.run("DELETE FROM settings WHERE key='migration:1338:retire-process'");
   s.close();
   // The next start runs the migration from the Store itself.
   s = new Store(path, key); t.after(() => s.close());
   assert.deepEqual(stored(s, 'legacy').harnesses, { test: 'pi', dev: 'codex' });
-  assert.deepEqual(JSON.parse(s.get("SELECT snapshot FROM task_execution_configs WHERE task_id='t'").snapshot).roles.harnesses, { test: 'pi' });
+  assert.deepEqual(taskConfiguration(s, { id: 't' }).roles.harnesses, { test: 'pi' });
   assert.deepEqual({ ...s.get("SELECT harness,session FROM role_instances WHERE id='ri-test'") }, { harness: 'pi', session: '[]' });
   assert.ok(s.get("SELECT 1 FROM settings WHERE key='migration:1338:retire-process'"));
 });
@@ -361,7 +364,7 @@ test('the generic container ACP is gone (#1339): roles saved on it, or on the ol
   assert.deepEqual(harnessOf(s, 'kept'), { manager: 'pi', dev: 'pi', test: 'icode', reviewer: 'pi', ux: 'pi', qa: 'pi' });
   assert.deepEqual([stored(s, 'kept').revision, stored(s, 'kept').updated_by], [before + 1, 'migration:1339']);
   assert.deepEqual(stored(s, 'legacy').harnesses, { reviewer: 'pi', test: 'pi', dev: 'codex' });
-  const snapshot = task => JSON.parse(s.get('SELECT snapshot FROM task_execution_configs WHERE task_id=?', task).snapshot).roles;
+  const snapshot = task => taskConfiguration(s, { id: task }).roles;
   assert.deepEqual(snapshot('t-kept').roles.map(role => [role.role_id, role.harness_ref.id]), Object.entries(harnessOf(s, 'kept')));
   assert.deepEqual(snapshot('t-legacy').harnesses, { reviewer: 'pi', dev: 'codex' });
   const instance = id => ({ ...s.get('SELECT harness,session,harness_state FROM role_instances WHERE id=?', id) });

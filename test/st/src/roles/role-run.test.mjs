@@ -1,3 +1,5 @@
+import { taskConfiguration } from '../../../../dist/tasks/configuration.js';
+import { storeExecutionConfig } from '../../../../dist/storage/execution-configs.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
@@ -466,13 +468,13 @@ test('#1121 retired isolated environment profiles in settings and frozen task_ex
   };
   f.s.run("INSERT INTO settings VALUES('roles:r',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", JSON.stringify(legacySaved));
   f.s.run("DELETE FROM settings WHERE key='migration:1121:retire-isolated-profiles'");
-  f.s.run('INSERT INTO task_execution_configs(task_id,revision,snapshot,created_at) VALUES(?,?,?,?) ON CONFLICT(task_id) DO UPDATE SET snapshot=excluded.snapshot', 't', 1, JSON.stringify({ roles: legacySaved }), 'now');
+  f.s.run('INSERT INTO task_execution_configs(task_id,revision,snapshot,created_at) VALUES(?,?,?,?) ON CONFLICT(task_id) DO UPDATE SET snapshot=excluded.snapshot', 't', 1, storeExecutionConfig(f.s, 'r', { roles: legacySaved }).snapshot, 'now');
   retireIsolatedEnvironmentProfiles(f.s);
   const migrated = roleConfiguration(f.s, 'r');
   assert.equal(migrated.roles.find(r => r.role_id === 'dev').environment_profile_ref.id, 'task-workspace');
   assert.equal(migrated.roles.find(r => r.role_id === 'reviewer').environment_profile_ref.id, 'candidate-checkout');
   assert.equal(migrated.roles.find(r => r.role_id === 'qa').environment_profile_ref.id, 'evaluation-checkout');
-  const frozen = JSON.parse(f.s.get("SELECT snapshot FROM task_execution_configs WHERE task_id='t'").snapshot).roles;
+  const frozen = taskConfiguration(f.s, { id: 't' }).roles;
   assert.equal(frozen.roles.find(r => r.role_id === 'dev').environment_profile_ref.id, 'task-workspace');
   assert.equal(frozen.roles.find(r => r.role_id === 'reviewer').environment_profile_ref.id, 'candidate-checkout');
   assert.equal(frozen.roles.find(r => r.role_id === 'qa').environment_profile_ref.id, 'evaluation-checkout');

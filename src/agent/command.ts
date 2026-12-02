@@ -1,5 +1,9 @@
 import { commandLimit, commandOptions, requestTooLarge, runnerRequestLimit } from '../../runner/command-policy.mjs';
 import type { Workspace } from './workspace.js';
+import type { Store } from '../storage/database.js';
+import { resolveExecutionConfig } from '../storage/execution-configs.js';
+
+type CommandBudgetStore = Pick<Store, 'get'> & Partial<Pick<Store, 'hasTable' | 'trajectories'>>;
 
 // The command length contract and its transport backstop are shared with the manager (runner/command-policy.mjs), so
 // the schema, the runner, the control plane and the manager always state and enforce the same numbers.
@@ -25,7 +29,7 @@ export function commandTimeoutLimit() {
  * project (`policies.command_timeout_seconds`). Returns null when neither is set so entry defaults apply unchanged.
  */
 export function configuredCommandTimeout(
-  store?: { get(sql: string, ...args: any[]): any; hasTable?(name: string): boolean },
+  store?: CommandBudgetStore,
   task?: Record<string, any>,
   role?: string,
 ): number | null {
@@ -33,7 +37,8 @@ export function configuredCommandTimeout(
   if (role) {
     try {
       const snap = task.id && store.hasTable?.('task_execution_configs') ? store.get('SELECT snapshot FROM task_execution_configs WHERE task_id=?', task.id)?.snapshot : null;
-      const raw = snap ? JSON.parse(String(snap))?.roles : (() => { const s = store.get('SELECT value FROM settings WHERE key=?', 'roles:' + task.repository_id)?.value; return s ? JSON.parse(String(s)) : null; })();
+      const raw = snap ? resolveExecutionConfig(store, JSON.parse(String(snap)), ['roles'])?.roles
+        : (() => { const s = store.get('SELECT value FROM settings WHERE key=?', 'roles:' + task.repository_id)?.value; return s ? JSON.parse(String(s)) : null; })();
       const b = Array.isArray(raw?.roles) ? raw.roles.find((r: any) => r?.role_id === role)?.budget_policy_ref : null;
       if (b && (b.id === 'bounded' || b.id === 'metered') && Number.isSafeInteger(b.command_timeout_seconds) && b.command_timeout_seconds >= 10) return Number(b.command_timeout_seconds);
     } catch {}
@@ -46,7 +51,7 @@ export function configuredCommandTimeout(
 }
 
 export function resolveCommandTimeout(
-  store: { get(sql: string, ...args: any[]): any; hasTable?(name: string): boolean } | undefined,
+  store: CommandBudgetStore | undefined,
   task: Record<string, any> | undefined,
   role: string | undefined,
   fallbackDefault: number | null,
