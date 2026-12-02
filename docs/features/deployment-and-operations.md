@@ -108,7 +108,7 @@ docker compose up -d
 - **自动继续**：新进程启动后照常认领这些任务，在原工作区里重新打开每个角色的原生会话，发一条简短的「继续」消息代替完整提示词；Manager 暂停时正在等待的委派会用该角色续跑后的真实结果作答。项目电脑重建后，工作卷（任务工作区、会话文件）保留，后台进程和 `/tmp` 不保留，「继续」消息会告诉角色这一点。
 - **兜底**：新进程启动时总是不带暂停，并在日志记下上一次暂停的结果。暂停完成后若 60 分钟内进程仍未被替换（例如部署中途失败），暂停自动解除，工作继续。
 - **普通停止**：`bot` 收到 `SIGTERM`（`docker compose stop`/`restart`）时同样先暂停，最多 40 秒，然后照常关闭；部署已经暂停过时不再重复。注意 `up -d --force-recreate` 会先重建 `manager`（`bot` 依赖它），项目电脑因此先于 `bot` 停止，所以升级前要先显式执行安全停机。
-- **当前覆盖范围**：项目任务中 Pi 的 Manager 与 QA，以及 Pi、Claude Code、Codex 的各工作角色。Claude Code 与 Codex 同样停在下一次模型请求之前：进程被结束，原生会话（Claude Code 的会话记录、Codex 的 thread）保留，新版本用 `--resume` / `thread/resume` 恢复后发送「继续」消息。这只适用于经平台模型网关请求模型的运行；模型来源为项目电脑本机配置（`local_config`）的 Claude Code / Codex 运行直接连自己的模型服务，控制面没有可扣住的请求，不暂停，仍按原方式中断。iCode、WorkSwarm 角色和管理助手、飞书对话回合尚不暂停，按原方式处理。
+- **当前覆盖范围**：项目任务中 Pi 的 Manager 与 QA，以及 Pi、Claude Code、Codex 的各工作角色；管理助手、飞书私聊与群聊助手的对话回合（见 [管理助手与飞书渠道](assistants-and-channels.md)）。Claude Code 与 Codex 同样停在下一次模型请求之前：进程被结束，原生会话（Claude Code 的会话记录、Codex 的 thread）保留，新版本用 `--resume` / `thread/resume` 恢复后发送「继续」消息。这只适用于经平台模型网关请求模型的运行；模型来源为项目电脑本机配置（`local_config`）的 Claude Code / Codex 运行直接连自己的模型服务，控制面没有可扣住的请求，不暂停，仍按原方式中断。暂停期间收到的对话消息照常收下，更新后处理；会话定时任务不在暂停时开始，已在运行的定时回合会跑完。iCode、WorkSwarm 角色尚不暂停，按原方式处理。
 
 ### 分布式 Linux Docker 计算节点部署与升级
 

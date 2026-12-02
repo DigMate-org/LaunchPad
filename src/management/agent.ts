@@ -9,6 +9,7 @@ import { digest, fail, HttpError, randomId, type Json } from '../core/security.j
 import { runAgent } from '../agent/runtime.js';
 import { requestModel, type AgentModel } from '../agent/gateway.js';
 import { Redactor, TaskError } from '../agent/common.js';
+import { isPaused, safeShutdown } from '../maintenance/safe-shutdown.js';
 import { traceClean } from '../tasks/trace.js';
 import { boundedResult, batchBytes } from '../agent/tool-context.js';
 import { managementTools, obj, str, validate } from './catalog.js';
@@ -91,6 +92,9 @@ export class ManagementAgent {
     // A person's computer (#457) is bound to their authorization: any change removes it at once.
     service.assistants?.resolve('person',row=>personFence(store,row.subject,row.tenant));
     store.run("UPDATE management_messages SET state='interrupted' WHERE state IN ('pending','running')");
+    // Messages a safe shutdown kept (#1463) continue: web console ones here, private-chat and timer ones from their channel.
+    safeShutdown.onResume(()=>this.resumeWeb());
+    safeShutdown.provide('management',()=>[...this.active.keys()].map(id=>({kind:'management_turn',id})));
   }
   private scoped(actor:ActorContext,scope:string):ActorContext{
     assertCurrent(actor);
@@ -250,12 +254,40 @@ export class ManagementAgent {
     input = { ...input };
     for (const name of ['content','query','command']) if (input[name] !== undefined) input[name] = redactor.clean(input[name]);
     const id=randomId(),time=now();
-    this.store.run('INSERT INTO management_messages(id,conversation_id,source_message,input,state,authorization_revision,created_at,updated_at,input_hash) VALUES(?,?,?,?,?,?,?,?,?)',id,conversationId,String(input.source_message),JSON.stringify(input),'pending',actor.authorization_revision,time,time,inputHash);
+    // While the control plane pauses for an update (#1463) the message is kept and answered once the new version runs.
+    const deferred=safeShutdown.pausing;
+    this.store.run('INSERT INTO management_messages(id,conversation_id,source_message,input,state,authorization_revision,created_at,updated_at,input_hash) VALUES(?,?,?,?,?,?,?,?,?)',id,conversationId,String(input.source_message),JSON.stringify(input),deferred?'queued':'pending',actor.authorization_revision,time,time,inputHash);
+    if(deferred)return {id,state:'queued'};
+    this.start(base,actor,id,conversationId,input,!!options.timer);
+    return {id,state:'pending'};
+  }
+  private start(base:ActorContext,actor:ActorContext,id:string,conversationId:string,input:Json,timer:boolean,resumed=false){
     const controller=new AbortController();
     // A process/database shutdown may prevent the terminal event from committing; restart marks that row interrupted.
-    const work=Promise.resolve().then(()=>this.run(base,actor,id,conversationId,input,controller.signal,!!options.timer)).catch(()=>{}).finally(()=>this.active.delete(id));
+    const work=Promise.resolve().then(()=>this.run(base,actor,id,conversationId,input,controller.signal,timer,resumed)).catch(()=>{}).finally(()=>this.active.delete(id));
     this.active.set(id,{controller,work});
-    return {id,state:'pending'};
+  }
+  /**
+   * Continues a message the safe shutdown (#1463) kept: one paused mid-turn reopens its session with a short continue
+   * message, one that arrived during the pause starts as usual. Its caller supplies the actor the message was sent with
+   * (a private chat's restricted actor, a timer's), so a continued turn has no other authority than the original.
+   */
+  resume(base:ActorContext,conversationId:string,messageId:string,options:{timer?:boolean}={}):boolean{
+    if(safeShutdown.pausing)return false;
+    const {actor}=this.conversation(base,conversationId);
+    const row=this.store.get("SELECT * FROM management_messages WHERE id=? AND conversation_id=? AND state IN ('paused','queued')",messageId,conversationId);
+    if(!row||!this.store.run("UPDATE management_messages SET state='pending',updated_at=? WHERE id=? AND state=?",now(),messageId,row.state).changes)return false;
+    this.start(base,actor,messageId,conversationId,JSON.parse(row.input),!!options.timer,row.state==='paused');
+    return true;
+  }
+  /** Web console messages kept by a safe shutdown continue under their author's web actor once nothing is paused. */
+  resumeWeb():void{
+    if(safeShutdown.pausing)return;
+    for(const row of this.store.all("SELECT m.id,m.conversation_id,m.source_message,c.principal_id,c.tenant_id FROM management_messages m JOIN management_conversations c ON c.id=m.conversation_id WHERE m.state IN ('paused','queued') ORDER BY m.created_at")){
+      if(messageSourceKind(row.source_message)!=='web_console')continue;
+      try{this.resume(resolvePrincipalActor(this.store,String(row.principal_id),String(row.tenant_id),undefined,'web'),String(row.conversation_id),String(row.id));}
+      catch(error){this.store.run("UPDATE management_messages SET state='interrupted',updated_at=? WHERE id=? AND state IN ('paused','queued')",now(),row.id);this.event(String(row.id),'error',{error:(error as any)?.code??'management_resume_failed'});}
+    }
   }
   stop(actor:ActorContext,conversation:string,message:string):Json{
     this.conversation(actor,conversation);
@@ -265,7 +297,7 @@ export class ManagementAgent {
       this.active.get(message)?.controller.abort();sshAccess.reconcile();secretAccess.reconcile();this.event(message,'stopped',{notice:'已停止后续调用；已提交的命令保留回执，不撤销或重复执行。'});
     }return {id:message,state:this.store.get('SELECT state FROM management_messages WHERE id=?',message)!.state};
   }
-  private async run(base:ActorContext,actor:ActorContext,id:string,conversation:string,input:Json,signal:AbortSignal,timer=false):Promise<void>{
+  private async run(base:ActorContext,actor:ActorContext,id:string,conversation:string,input:Json,signal:AbortSignal,timer=false,resumed=false):Promise<void>{
     const incoming=this.incomingMessages?.(actor,conversation,input,id);
     const guard=async()=>{
       assertCurrent(base);assertCurrent(actor);
@@ -655,7 +687,7 @@ export class ManagementAgent {
             const piSteps=this.piSteps(id);
             const control:ServiceTurnControl={text:async delta=>{await guard();this.event(id,'text',{delta:redactor.text(delta),provisional:true});},
               incoming,merged:batch=>{mustReply||=batch.direct;},source:{version:()=>this.sourceVersion?.(conversation),prompt:currentContext,seen:contextVersion},...(timer?{silence:quiet}:{}),
-              progress:piSteps.record};
+              progress:piSteps.record,resume:resumed,pausable:!timer};
             let message:string;
             try{message=await serviceHarnessTurn({...turnSpec,execute:async(name,args)=>execute(name,args,'harness:'+randomId())} as import('../agent/runtime.js').AgentSpec<string>,services,role!,computer,conversation+':'+fence,media,control);}
             finally{piSteps.close();}
@@ -679,7 +711,9 @@ export class ManagementAgent {
       if(titleModel)void this.nameConversation(base,conversation,id,titleModel).catch(()=>{});
     }catch(error){
       const stopped=this.store.get('SELECT state FROM management_messages WHERE id=?',id)?.state==='stopped';
-      if(!stopped){
+      // Safe shutdown (#1463): the turn stopped at a safe point with its session saved; it continues after the update.
+      if(!stopped&&isPaused(error)){this.store.run("UPDATE management_messages SET state='paused',updated_at=? WHERE id=?",now(),id);this.event(id,'paused',{});}
+      else if(!stopped){
         const code=error instanceof HttpError||error instanceof TaskError?error.code:'management_agent_failed';
         // Service role configuration gaps are actionable by an administrator: say where to fix them.
         const notice=code.startsWith('service_role_')?(error instanceof TaskError&&error.detail)||managementFailure(code):undefined;
@@ -690,8 +724,10 @@ export class ManagementAgent {
     }finally{
       closeCommandSsh();
       closeCommandSecrets();
-      if(this.store.get('SELECT state FROM management_messages WHERE id=?',id)?.state==='completed')incoming?.finish();
-      else incoming?.release();
+      const ended=this.store.get('SELECT state FROM management_messages WHERE id=?',id)?.state;
+      // A paused turn keeps the messages it took in: its session holds them and answers them when it continues.
+      if(ended==='completed')incoming?.finish();
+      else if(ended!=='paused')incoming?.release();
       // The computer stays for the person's next turn unless their authorization changed: then it goes at once.
       await Promise.allSettled([computer?.close(personFence(this.store,actor.principal_id,tenant)!==fence),repositories.close()]);
     }

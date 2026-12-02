@@ -419,3 +419,41 @@ test('legacy project money budgets are removed by migration while usage remains 
   assert.equal(h.store.get("SELECT name FROM sqlite_master WHERE type='table' AND name='management_budgets'"),undefined);
   const result=await query(admin,'get_usage',project);assert.equal(result.status,201);assert.equal(Object.hasOwn(result.value,'budgets'),false);assert.ok(Array.isArray(result.value.usage));
 });
+
+// Safe shutdown (#1463): a message sent while the control plane is paused is kept, not run; a running turn stops at its
+// next model request with no failure; once the pause is lifted both continue and each answers exactly once.
+test('a safe shutdown keeps console messages: one sent while paused waits, a running turn pauses, and both answer once',async t=>{
+  const {safeShutdown}=await import('../../../../dist/maintenance/safe-shutdown.js');
+  t.after(()=>safeShutdown.reset());
+  const {h,admin,requests,modelState}=await managementFixture(t);
+  let begun=false;
+  modelState.respond=async(body,res)=>{
+    const calls=body.messages.filter(m=>m.role==='assistant').flatMap(m=>m.tool_calls??[]);
+    // The update is requested while the first turn's tool call runs.
+    if(!calls.length&&!begun){begun=true;safeShutdown.begin({waitMs:60_000,by:'test'});}
+    const message=!calls.length?{role:'assistant',content:null,tool_calls:[{id:'call-0',type:'function',function:{name:'management_query',arguments:JSON.stringify({operation:'get_task',target:task,arguments:{}})}}]}
+      :{role:'assistant',content:'任务正在等待项目电脑。'};
+    res.writeHead(200,{'Content-Type':'application/json'});res.end(JSON.stringify({choices:[{message}],usage:{prompt_tokens:12,completion_tokens:6}}));
+  };
+  const state=async(conversation,id)=>(await admin('/api/management/conversations/'+conversation+'/events')).value.messages.find(m=>m.id===id)?.state;
+  const until=async(conversation,id,expected)=>{for(let i=0;i<500;i++){if(await state(conversation,id)===expected)return;await new Promise(r=>setTimeout(r,20));}throw new Error('message never '+expected);};
+  const first=(await admin('/api/management/conversations','POST',{scope:'project:101'})).value.conversation.id;
+  const running=(await admin('/api/management/conversations/'+first+'/messages','POST',{source_message:'m1',content:'看看任务'})).value;
+  await until(first,running.id,'paused');
+  const second=(await admin('/api/management/conversations','POST',{scope:'project:101'})).value.conversation.id;
+  const waiting=await admin('/api/management/conversations/'+second+'/messages','POST',{source_message:'m2',content:'再看看任务'});
+  assert.deepEqual([waiting.status,waiting.value.state],[201,'queued']);
+  const seen=requests.length;await new Promise(r=>setTimeout(r,200));
+  assert.equal(requests.length,seen,'nothing reaches the model while paused');
+  const pausedEvents=(await admin('/api/management/conversations/'+first+'/events')).value.events;
+  assert.ok(pausedEvents.some(e=>e.type==='paused'));
+  assert.ok(!pausedEvents.some(e=>e.type==='error'),'a pause is no failure');
+
+  safeShutdown.cancel('test');
+  for(const [conversation,id] of [[first,running.id],[second,waiting.value.id]]){
+    await until(conversation,id,'completed');
+    const events=(await admin('/api/management/conversations/'+conversation+'/events')).value.events.filter(e=>e.message_id===id);
+    assert.equal(events.filter(e=>e.type==='reply').length,1,'answered exactly once');
+  }
+  assert.equal(h.store.get("SELECT count(*) n FROM management_messages WHERE state IN ('paused','queued')").n,0);
+});

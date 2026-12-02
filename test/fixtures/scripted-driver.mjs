@@ -47,6 +47,8 @@ async function runServiceTurn(spec, services) {
       await services.guard();
       // Each model step as it starts, as Pi's runner reports it for a service turn (#1296).
       spec.onHarnessEvent?.({ type: 'model_start', step: turn + 1 });
+      // Safe shutdown (#1463): the next model request is the boundary, as the gateway holds Pi's.
+      if (spec.pause?.requested()) throw pausedError();
       const { value } = await services.request({ messages, tools, tool_choice: tools.length ? 'auto' : 'none' }, `turn:${turn}`, onToken);
       const message = value?.choices?.[0]?.message;
       if (!message) stop('agent_output_invalid');

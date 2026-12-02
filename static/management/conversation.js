@@ -1,5 +1,8 @@
 
 // Commands still use durable, versioned management messages. History and reconnect only read events.
+// A message kept by a safe shutdown (#1463) is paused mid-turn or queued before it started; both continue after the update.
+const updating = state => ['paused', 'queued'].includes(state);
+const unfinished = state => ['pending', 'running'].includes(state) || updating(state);
 async function renderManagement(panel, projectId = null, onActivity = () => {}, { signal } = {}) {
   const endpoint = '/api/management', user = me.id, requestedProject = projectId || consoleScope();
   const directory = await api(endpoint + '/query', 'POST', { operation: 'list_projects', target: requestedProject ? { project_id: requestedProject } : {}, arguments: { limit: 100 } }, { signal });
@@ -223,7 +226,9 @@ async function renderManagement(panel, projectId = null, onActivity = () => {}, 
     turns.set(id, value); paintTurn(value); return value;
   };
   function paintTurn(value) {
-    const running = ['pending', 'running'].includes(value.state);
+    // A turn kept by a safe shutdown (#1463) waits for the updated version and then continues by itself.
+    if (updating(value.state)) value.stage = '系统更新中，更新后自动继续';
+    const running = unfinished(value.state);
     // A command on the computer that exits non-zero is an observation for the assistant, not a failed operation of the turn.
     const uncertain = value.steps.some(step => !step.native && ['unknown', 'executing'].includes(step.state));
     value.badge.textContent = running ? value.stage : { completed: uncertain ? '结果待确认' : value.steps.some(step => !step.native && (step.state === 'failed' || step.state === 'rejected')) ? '操作未成功' : '已完成', failed: '处理失败', stopped: '已停止', interrupted: '运行中断' }[value.state] ?? value.state;
@@ -454,7 +459,8 @@ async function renderManagement(panel, projectId = null, onActivity = () => {}, 
       const step = currentTurn.steps.find(item => data.call_id ? item.id === data.call_id : item.name === data.name && item.state === 'running') ?? toolStep(currentTurn, data, row.sequence);
       setStepState(step, currentTurn.state === 'stopped' ? 'interrupted' : 'failed');
       step.detail.append(element('p', '操作未完成：' + data.error, 'management-run-notice'));
-    } else if (row.type === 'done') finishTurn(currentTurn, data.state ?? 'completed', row.created_at);
+    } else if (row.type === 'paused') { currentTurn.state = 'paused'; finishAnswer(currentTurn); }
+    else if (row.type === 'done') finishTurn(currentTurn, data.state ?? 'completed', row.created_at);
     else if (row.type === 'error' || row.type === 'stopped') {
       finishTurn(currentTurn, row.type === 'error' ? 'failed' : 'stopped', row.created_at);
       if (!currentTurn.notice) {
@@ -478,14 +484,15 @@ async function renderManagement(panel, projectId = null, onActivity = () => {}, 
           updateConversationItem(page.conversation);
           for (const message of page.messages) messages.set(message.id, message);
           for (const row of page.events) event(row);
-          const pending = page.messages.find(message => ['pending', 'running'].includes(message.state));
+          const pending = page.messages.find(message => unfinished(message.state));
           // The idle controls can shrink the feed after the reader has already returned to the bottom.
           const atLatest = followOutput && !unseenOutput && feed.scrollHeight - feed.scrollTop - feed.clientHeight <= 1;
           active = pending?.id ?? null; historyReady = !page.has_more; updateBusy();
           if (page.has_more) continue;
           for (const message of page.messages) {
             const value = turn(message.id);
-            if (!['pending', 'running'].includes(message.state)) finishTurn(value, message.state, message.updated_at);
+            if (!unfinished(message.state)) finishTurn(value, message.state, message.updated_at);
+            else if (updating(message.state)) { value.state = message.state; paintTurn(value); }
           }
           if (pending) showStatus('处理中 · 可以继续写草稿，离开助手页后仍会继续');
           else showStatus('就绪 · 操作结果可在执行进展中核对');
@@ -606,7 +613,7 @@ async function renderManagement(panel, projectId = null, onActivity = () => {}, 
     scope = value; scopeLabel.textContent = scopeName(scope); scopeLabel.dataset.scope = scope;
     return changed;
   };
-  const elapsedTimer = setInterval(() => { for (const value of turns.values()) if (['pending', 'running'].includes(value.state)) paintTurn(value); }, 1000);
+  const elapsedTimer = setInterval(() => { for (const value of turns.values()) if (unfinished(value.state)) paintTurn(value); }, 1000);
   try { await openConversation(); } catch (err) { clearInterval(elapsedTimer); document.removeEventListener('selectionchange', selectionChanged); throw err; }
   return {
     async setScope(value) {

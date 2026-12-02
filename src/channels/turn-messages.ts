@@ -97,7 +97,10 @@ export class ChannelTurnMessages {
       if (chat) store.run('UPDATE channel_inbox SET chat_ref=? WHERE id=?', chat.id, row.id);
     }
     // No model turn survives a process restart. A persisted final outbox already owns delivery; everything else is recoverable.
-    for (const row of store.all("SELECT DISTINCT turn_id FROM channel_turn_inputs WHERE state IN ('pending','injected')")) this.release(row.turn_id);
+    // A turn paused for an update (#1463) is the exception: it continues and answers what it took in.
+    const paused = (id: string) => store.hasTable('channel_service_turns') && !!store.get("SELECT 1 FROM channel_service_turns WHERE id=? AND state='paused'", id)
+      || store.hasTable('management_messages') && !!store.get("SELECT 1 FROM management_messages WHERE id=? AND state='paused'", id);
+    for (const row of store.all("SELECT DISTINCT turn_id FROM channel_turn_inputs WHERE state IN ('pending','injected')")) if (!paused(String(row.turn_id))) this.release(row.turn_id);
   }
   event(source: Row): ChannelEvent { return this.store.secrets.open(source.payload, 'channel-event:' + source.id) as unknown as ChannelEvent; }
   merge(chat: string, source: Row, reply: boolean): boolean { return this.active.get(chat)?.merge(source, reply) ?? false; }

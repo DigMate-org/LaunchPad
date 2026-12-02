@@ -1241,3 +1241,33 @@ test('group list_projects and turn seed expose each repository capability_ceilin
   assert.deepEqual(seed.context.scope.repository_ceilings, { [repo(101)]: 'comment', [repo(102)]: 'develop' });
   assert.deepEqual(projects.map(p => [p.repository, p.capability_ceiling]), [[repo(101), 'comment'], [repo(102), 'develop']]);
 });
+
+// Safe shutdown (#1463): a group turn stops at its next model request without a failure card; its message waits, and once
+// the pause is lifted the same turn continues and the group gets exactly one answer.
+test('a group turn paused for an update continues as the same turn and answers once', async t => {
+  const { safeShutdown } = await import('../../../../dist/maintenance/safe-shutdown.js');
+  t.after(() => safeShutdown.reset());
+  const f = await fixture(t); assert.equal((await f.bind()).status, 200);
+  let begun = false;
+  f.modelState.respond = async (body, res) => {
+    if (!observations(body).length) {
+      // The update is requested while the turn's first tool call runs.
+      if (!begun) { begun = true; safeShutdown.begin({ waitMs: 60_000, by: 'test' }); }
+      return call(res, 'list_projects', {});
+    }
+    return say(res, '本群范围内有两个仓库：admin-fixture-101 与 admin-fixture-102。');
+  };
+  const receipt = await post(f.h, f.id, groupMessage('本群能看哪些仓库？'));
+  const turn = await until(() => f.h.store.get("SELECT * FROM channel_service_turns WHERE state='paused'"));
+  const inbox = await until(() => f.h.store.get("SELECT * FROM channel_inbox WHERE state='queued' AND error='maintenance_paused'"));
+  assert.equal(inbox.id, turn.source_message);
+  await new Promise(resolve => setTimeout(resolve, 300));
+  assert.ok(!f.wire.sent.some(s => JSON.stringify(s.content).includes('未执行或无法展示') || JSON.stringify(s.content).includes('maintenance_paused')), 'no failure card');
+  assert.equal(f.h.store.get("SELECT state FROM channel_inbox WHERE id=?", inbox.id).state, 'queued', 'the message waits while paused');
+
+  safeShutdown.cancel('test');
+  const row = await done(f, receipt); assert.equal(row.state, 'completed', row.error);
+  await until(() => f.wire.sent.find(s => JSON.stringify(s.content).includes('admin-fixture-102')));
+  assert.deepEqual(f.h.store.all('SELECT id,state FROM channel_service_turns').map(r => [r.id, r.state]), [[turn.id, 'completed']], 'the same turn continued');
+  assert.equal(f.wire.sent.filter(s => JSON.stringify(s.content).includes('admin-fixture-102')).length, 1, 'answered once');
+});

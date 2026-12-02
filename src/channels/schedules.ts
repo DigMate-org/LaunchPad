@@ -1,3 +1,4 @@
+import { safeShutdown } from '../maintenance/safe-shutdown.js';
 import type { Store, Row } from '../storage/database.js';
 import { fail, fields, HttpError, randomId, text, type Json } from '../core/security.js';
 import { TaskError } from '../agent/common.js';
@@ -295,6 +296,8 @@ export class ChannelSchedules {
       const due = row.next_at, late = now - due > grace, previous = this.running.has(row.id);
       // A group's live answer finishes first; the occurrence stays due until then (within the grace period).
       if (!late && !previous && row.kind === 'group' && this.host.chatBusy(row.chat_id)) continue;
+      // Safe shutdown (#1463): no timer starts while paused; the occurrence stays due for the new version (within the grace).
+      if (!late && !previous && safeShutdown.pausing) continue;
       const claimed = this.store.transaction(() => {
         if (this.store.get('SELECT next_at FROM channel_schedules WHERE id=? AND state=?', row.id, 'active')?.next_at !== due) return null;
         this.store.run('UPDATE channel_schedules SET next_at=?,updated_at=? WHERE id=?', this.next(row, now), now, row.id);

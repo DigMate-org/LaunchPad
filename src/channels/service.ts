@@ -31,6 +31,7 @@ import { messageRelationFields, ReplyTargetTurn, revalidateReplyTarget, type Res
 import { asksForHelp, assistantMessage, ChannelTurnMessages } from './turn-messages.js';
 import { ChannelMembers } from './members.js';
 import { chatProfile } from './profiles.js';
+import { isPaused, safeShutdown } from '../maintenance/safe-shutdown.js';
 
 const errorCode = (error: unknown) => error instanceof HttpError || error instanceof TaskError ? error.code : 'channel_processing_failed';
 const privateMessageText = (content: string) => content.length > 14000 ? content.slice(0, 14000)
@@ -837,6 +838,8 @@ export class ChannelService {
           return;
         }
         const work = this.serviceMessage(row,e,chat,binding).catch(error=>{
+          // A turn paused for an update (#1463) keeps what it took in; its message waits to continue it, with no failure card.
+          if(isPaused(error)){this.store.run("UPDATE channel_inbox SET state='queued',error=? WHERE id=?",error.code,row.id);return;}
           const turn=this.store.get('SELECT id FROM channel_service_turns WHERE chat_id=? AND source_message=?',chat.id,row.id);
           if(turn)this.turnMessages.release(turn.id);
           if(this.stopped)return;
@@ -941,6 +944,8 @@ export class ChannelService {
     const m = this.store.get('SELECT state FROM management_messages WHERE id=?', row.message_id);
     if (!m || ['pending', 'running'].includes(m.state)) return;
     const e = this.store.secrets.open(row.payload, 'channel-event:' + row.id) as unknown as ChannelEvent;
+    // A message a safe shutdown kept (#1463) continues once nothing is paused, under the same actor it was sent with.
+    if (['paused', 'queued'].includes(m.state)) { if (!safeShutdown.pausing) this.management.resume(await this.actor(e), row.conversation_id, row.message_id); return; }
     const session = this.store.get('SELECT * FROM channel_sessions WHERE conversation_id=? AND connector_id=? AND actor_id=? AND actor_tenant=? AND chat_id=?', row.conversation_id, e.connector_id, e.actor_id, e.actor_tenant, e.chat_id)!;
     const actor = await this.actor(e);
     if(session.project_id){this.store.run("UPDATE channel_inbox SET state='failed',error='channel_project_session_retired' WHERE id=?",row.id);return;}
@@ -1233,6 +1238,8 @@ export class ChannelService {
         if (this.stopped) return;
         // Opening a turn may have claimed later rows from this snapshot already.
         if(this.store.get('SELECT state FROM channel_inbox WHERE id=?',row.id)?.state!==row.state)continue;
+        // Safe shutdown (#1463): accepted messages wait while paused; replies of finished turns still go out.
+        if(row.state==='queued'&&safeShutdown.pausing)continue;
         try {
           if (row.state === 'submitted') await this.result(row);
           else { this.store.run("UPDATE channel_inbox SET state='running' WHERE id=?", row.id); await this.process(row); }

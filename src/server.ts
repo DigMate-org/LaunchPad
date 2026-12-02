@@ -653,6 +653,8 @@ export function createControlPlane(options: Options, security: { trustedProxies?
         }
       } finally {
         if (!closing) assistants.start();
+        // Web console messages a safe shutdown kept (#1463) continue once assistant computers are maintained.
+        if (!closing) managementApi.agent.resumeWeb();
       }
     });
     if (options.schedules?.automatic !== false) scheduler.start();

@@ -1,9 +1,9 @@
 import {dirname,isAbsolute,join,resolve} from 'node:path';
-import {existsSync,readFileSync} from 'node:fs';
+import {constants,existsSync,readFileSync} from 'node:fs';
 import {startCredentialHelperServer} from './credential-helper.mjs';
 import {buildGitConfigEnv} from './git-credential-bot.mjs';
 import { localCommandResult, prepareLocalResults } from './tool-results.mjs';
-import {readFile,writeFile,rename,unlink,appendFile,mkdir} from 'node:fs/promises';
+import {access,readFile,writeFile,rename,unlink,appendFile,mkdir} from 'node:fs/promises';
 import {randomBytes} from 'node:crypto';
 import {createAgentSession,createExtensionRuntime,DefaultResourceLoader,createBashTool,createCodingTools,ModelRuntime,SessionManager,SettingsManager,estimateTokens} from '@earendil-works/pi-coding-agent';
 import {workspace as runnerWorkspace,notSelected} from './workspace.mjs';
@@ -30,8 +30,13 @@ const cwd=native&&/^[a-f0-9]{48}$/.test(config.native_workspace_id??'')?join(dir
 // no checkout, so a later round or a retry in another workspace or worktree finds the session again (#1040); it is removed
 // with the task's other directories. Without one, the state stays next to the checkout.
 const sessionStore=/^[a-f0-9]{48}$/.test(config.session_store??'')?join(dirname(root),config.session_store):dirname(cwd);
-const nativeDir=join(sessionStore,'cli-state','pi',String(config.session_key??'session').replace(/[^a-zA-Z0-9_-]/g,''));
-const sessionDir=join(nativeDir,'sessions');
+const sessionKey=String(config.session_key??'session').replace(/[^a-zA-Z0-9_-]/g,'');
+const nativeDir=join(sessionStore,'cli-state','pi',sessionKey);
+// An assistant computer's /workspace goes with the computer while its HOME stays (#457): a conversation's session files
+// live in HOME, so a turn paused for an update (#1463) reopens its session on the next computer. A read-only HOME keeps
+// them next to the other state.
+const homeSessions=assistant&&await access(homeDirectory,constants.W_OK).then(()=>true,()=>false)?join(homeDirectory,'.bot','pi-sessions',sessionKey):null;
+const sessionDir=homeSessions??join(nativeDir,'sessions');
 let credentialHelper;
 
 if(local)config.system+='\nLocal execution: this is a host process, not a container. Stay inside your task workspace and project notes. Never search the host root filesystem or inspect unrelated projects or credentials. Never use pkill, killall or process-name-wide termination. Use keep_background for servers; the manager cleans your task processes when you finish. Read ../notes/environment.md for verified local tooling.';

@@ -6,6 +6,7 @@ import type { Store, Row } from '../storage/database.js';
 import { digest, fail, fields, HttpError, randomId, text, type Json } from '../core/security.js';
 import { runAgent } from '../agent/runtime.js';
 import { Redactor, TaskError } from '../agent/common.js';
+import { isPaused, safeShutdown } from '../maintenance/safe-shutdown.js';
 import { RepositoryExplorer, repositoryTools } from '../agent/exploration.js';
 import { ReadTokens } from '../agent/read-token.js';
 import { conversationHistoryTools } from '../roles/conversation.js';
@@ -112,6 +113,8 @@ export class ChannelServiceSessions {
     store.db.exec(`CREATE TABLE IF NOT EXISTS channel_service_turn_messages(turn_id TEXT NOT NULL,sequence INTEGER NOT NULL,payload TEXT NOT NULL,
       outbox_id TEXT,created_at INTEGER NOT NULL,PRIMARY KEY(turn_id,sequence))`);
     store.run("UPDATE channel_service_turns SET state='interrupted',error='conversation_interrupted',updated_at=? WHERE state='running'", Date.now());
+    // Safe shutdown (#1463): the group turns still running are what a pause waits for.
+    safeShutdown.provide('group', () => [...this.active.keys()].map(id => ({ kind: 'group_turn', id })));
   }
   stop(): void { this.stopped = true; for (const controller of this.active.values()) controller.abort(); sshAccess.reconcile(); }
   /** Stops a running turn from the console (#435). It sends nothing more; its progress messages already sent stay. */
@@ -137,7 +140,10 @@ export class ChannelServiceSessions {
     this.bindings.assertUsable(binding);
     const fence = this.bindings.fence(chat.id);
     const prior = this.store.get('SELECT * FROM channel_service_turns WHERE chat_id=? AND source_message=?', chat.id, turn.source_message);
-    if (prior) {
+    // Safe shutdown (#1463): a turn paused for an update continues under its own id while its binding and fence still hold;
+    // its session reopens with a short continue message and its progress messages go on numbering.
+    const resumed = prior?.state === 'paused' && prior.binding_id === binding.id && prior.fence === fence ? String(prior.id) : null;
+    if (prior && !resumed) {
       if (prior.binding_id !== binding.id || prior.fence !== fence || prior.state !== 'completed' || !prior.reply) return fail(409, 'conversation_turn_not_replayable');
       const saved=this.store.secrets.open(prior.reply,'service-turn-reply:'+prior.id);
       return { id: prior.id, message: String(saved.message), ...(saved.card ? { card: saved.card as StagedFeishuCard } : {}), ...(saved.reply_target ? { reply_target: saved.reply_target as ResolvedReplyTarget } : {}), attachments: saved.attachments as string[]|undefined, silent: !!saved.silent, fence, replayed: true };
@@ -145,8 +151,9 @@ export class ChannelServiceSessions {
     // The binding's model must serve every project the group reads (#849, #1249). A group scoped to one repository also bills it.
     const projects = scopeProjects(this.store, binding.principal_id), billed = binding.scope === 'repositories' && projects.length === 1 ? projects[0]! : null;
     const roleId = String(binding.service_role_id), model = groupBindingModel(this.store, binding, projects);
-    const id = randomId(), controller = new AbortController(), redactor = new Redactor();
-    this.store.run(`INSERT INTO channel_service_turns(id,chat_id,binding_id,binding_revision,service_role_id,source_message,fence,state,created_at,updated_at)
+    const id = resumed ?? randomId(), controller = new AbortController(), redactor = new Redactor();
+    if (resumed) this.store.run("UPDATE channel_service_turns SET state='running',error=NULL,error_detail=NULL,updated_at=? WHERE id=? AND state='paused'", Date.now(), id);
+    else this.store.run(`INSERT INTO channel_service_turns(id,chat_id,binding_id,binding_revision,service_role_id,source_message,fence,state,created_at,updated_at)
       VALUES(?,?,?,?,?,?,?,'running',?,?)`, id, chat.id, binding.id, binding.revision, roleId, turn.source_message, fence, Date.now(), Date.now());
     this.active.set(id, controller);
     const incoming = this.incomingMessages?.(turn, id);
@@ -699,7 +706,7 @@ export class ChannelServiceSessions {
             else event(step.state === 'failed' ? 'tool_error' : 'tool_result', step.name, calls.finish(step.call_id));
           };
           try {
-            reply = redactor.text(await harnessTurn({ prompt: seed }, { incoming, merged: batch => { mustReply ||= batch.direct; },
+            reply = redactor.text(await harnessTurn({ prompt: seed }, { incoming, resume: !!resumed, pausable: !turn.schedule, merged: batch => { mustReply ||= batch.direct; },
               source: { version: () => this.ledger.sourceVersion(chat.id), prompt: rebuilt, seen: sourceVersion }, ...(turn.allowSilence ? { silence: quiet } : {}), progress: piSteps }));
           } finally { progressing = false; }
           check(); incoming?.finish();
@@ -718,16 +725,20 @@ export class ChannelServiceSessions {
       event('done');
       return { id, message: finalMessage, ...(card ? { card } : {}), ...(replyTarget ? { reply_target: replyTarget } : {}), attachments, silent, fence };
     } catch (error) {
-      event(this.store.get('SELECT state FROM channel_service_turns WHERE id=?', id)?.state === 'stopped' ? 'stopped' : 'error');
       const reason = controller.signal.aborted ? controller.signal.reason ?? error : error;
+      // Safe shutdown (#1463): stopped at a safe point with its session saved; the same turn continues after the update.
+      if (isPaused(reason) && this.store.run("UPDATE channel_service_turns SET state='paused',error=?,updated_at=? WHERE id=? AND state='running'", reason.code, Date.now(), id).changes) { event('paused'); throw reason; }
+      event(this.store.get('SELECT state FROM channel_service_turns WHERE id=?', id)?.state === 'stopped' ? 'stopped' : 'error');
       // The reason (for example a model that sent nothing for 90 seconds, retried five times) stays with the turn for the console.
       this.store.run("UPDATE channel_service_turns SET state='failed',error=?,error_detail=?,updated_at=? WHERE id=? AND state='running'",
         reason instanceof HttpError || reason instanceof TaskError ? reason.code : 'conversation_failed', reason instanceof TaskError && reason.detail ? redactor.text(reason.detail) : null, Date.now(), id);
       throw reason;
     } finally {
       closeCommandSsh();
-      if (this.store.get('SELECT state FROM channel_service_turns WHERE id=?', id)?.state === 'completed') incoming?.finish();
-      else incoming?.release();
+      const ended = this.store.get('SELECT state FROM channel_service_turns WHERE id=?', id)?.state;
+      // A paused turn keeps the messages it took in: its session holds them and answers them when it continues.
+      if (ended === 'completed') incoming?.finish();
+      else if (ended !== 'paused') incoming?.release();
       // The computer stays for the group's next turn unless what the group may see changed: then it goes at once.
       const changed = (() => { try { this.bindings.assertUsable(binding); return this.bindings.fence(chat.id) !== fence; } catch { return true; } })();
       await computers?.close(changed);

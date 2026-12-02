@@ -72,7 +72,7 @@ async function piService(t, respond) {
       redactor: new Redactor(), guard: async () => {}, system: 'Answer the service conversation.', model: serviceRoleModel(store, role.id), ...spec };
     return runAgent({ ...full, adapter: services => serviceHarnessTurn(full, services, role, computer, 'owner:' + randomBytes(4).toString('hex'), undefined, control) });
   };
-  return { store, bodies, run };
+  return { store, bodies, run, computer };
 }
 
 test('a Pi service turn streams its answer, merges arriving messages after its prompt and between tool batches, and answers in text', { skip: piSkip, timeout: 90000 }, async t => {
@@ -162,4 +162,32 @@ test('a long Pi service turn with many large tool results compacts its session i
   assert.equal(answer, 'All 16 facts were looked up.');
   assert.equal(executed, 16);
   assert.ok(compactions >= 1, 'Pi compacted the session at least once');
+});
+
+// Safe shutdown (#1463): a service turn's tool call finishes, its next model request is held and never sent, and the turn
+// stops with its session saved. Continued after the update, the same session reopens with the continue message: the
+// tool does not run again and nothing is answered twice.
+test('a Pi service turn paused at its next model request continues its session with the continue message', { skip: piSkip, timeout: 90000 }, async t => {
+  const { safeShutdown, maintenanceResumeMessage } = await import('../../../../dist/maintenance/safe-shutdown.js');
+  t.after(() => safeShutdown.reset());
+  const f = await piService(t, async (_body, res, n) => n === 1 ? call(res, 'lookup', { q: 'status' }) : stream(res, ['CI 是绿的。']));
+  const role = serviceRole(f.store, managementAssistant), computer = f.computer;
+  let lookups = 0;
+  const turn = control => {
+    const full = { store: f.store, task: { id: randomBytes(24).toString('hex'), kind: 'management.agent', repository_id: null, service_role_id: role.id, conversation_id: 'pi-pause', source_message: 'one' },
+      redactor: new Redactor(), guard: async () => {}, system: 'Answer the service conversation.', model: serviceRoleModel(f.store, role.id), prompt: 'Is CI green?', tools: [lookup],
+      execute: async name => { lookups++; safeShutdown.begin({ waitMs: 60_000, by: 'test' }); return { name, fact: 'green' }; } };
+    return runAgent({ ...full, adapter: services => serviceHarnessTurn(full, services, role, computer, 'owner:pause', undefined, control) });
+  };
+  await assert.rejects(turn({}), error => error.code === 'maintenance_paused');
+  assert.equal(f.bodies.length, 1, 'the request after the tool was held, never sent');
+  assert.equal(lookups, 1);
+
+  safeShutdown.reset();
+  const answer = await turn({ resume: true });
+  assert.equal(answer, 'CI 是绿的。');
+  assert.equal(lookups, 1, 'the tool did not run again');
+  assert.equal(f.bodies.length, 2);
+  assert.equal(users(f.bodies[1]).at(-1), maintenanceResumeMessage);
+  assert.match(toolResults(f.bodies[1])[0], /green/, 'the recorded tool result is in the reopened session');
 });

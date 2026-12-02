@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { channelFixture, inGroup, envelope, post, until, shareAssistantModel, scriptedModel } from '../../../fixtures/channel-fixture.mjs';
+import { channelFixture, inGroup, envelope, post, until, shareAssistantModel, scriptedModel, finished, managementOutcome } from '../../../fixtures/channel-fixture.mjs';
 import { scriptedGroup } from '../../../fixtures/scripted-roles.mjs';
 import { roleApi } from '../../../../dist/roles/api.js';
 import { resolvePrincipalActor } from '../../../../dist/identity/authorization.js';
@@ -439,4 +439,27 @@ test('an unavailable result-retry store leaves the event pending and never ackno
   assert.equal(failures[0][0],'channel_result_failure_record_failed');assert.equal(failures[0][1].task_id,task.id);
   f.h.store.db.exec('DROP TRIGGER retry_store_full');await f.service.tick();await f.service.tick();
   assert.equal(f.wire.sent.filter(s=>JSON.stringify(s.content).includes('UNSAVED_RESULT_CONTENT')).length,1);
+});
+
+// Safe shutdown (#1463): a private chat's management turn stops at its next model request; its message waits as submitted,
+// and once the pause is lifted the channel continues it under the same restricted actor and replies once.
+test('a private-chat turn paused for an update continues and replies once', async t => {
+  const { safeShutdown } = await import('../../../../dist/maintenance/safe-shutdown.js');
+  t.after(() => safeShutdown.reset());
+  const f = await channelFixture(t);
+  let begun = false;
+  scriptedModel(f, [() => { if (!begun) { begun = true; safeShutdown.begin({ waitMs: 60_000, by: 'test' }); } return ['management_query', { operation: 'get_task', target: { project_id: '101', task_id: 'blocked' }, arguments: {} }]; },
+    '任务 blocked 正在等待项目电脑。']);
+  const receipt = await post(f.h, f.id, envelope('查询 blocked 任务的进展')), inbox = receipt.value.operation_id;
+  await until(() => managementOutcome(f.h, inbox), outcome => outcome?.message === 'paused');
+  await new Promise(resolve => setTimeout(resolve, 300));
+  assert.equal(managementOutcome(f.h, inbox).state, 'submitted', 'the message waits while paused');
+  assert.ok(!f.wire.sent.some(s => JSON.stringify(s.content).includes('等待项目电脑')), 'nothing is answered while paused');
+
+  safeShutdown.cancel('test');
+  const row = await finished(f.h, inbox);
+  assert.equal(row.state, 'completed', row.error);
+  assert.equal(managementOutcome(f.h, inbox).message, 'completed');
+  await until(() => f.wire.sent.find(s => JSON.stringify(s.content).includes('等待项目电脑')));
+  assert.equal(f.wire.sent.filter(s => JSON.stringify(s.content).includes('等待项目电脑')).length, 1, 'replied once');
 });

@@ -15,6 +15,7 @@ import {staySilentName} from '../service-roles/stay-silent.js';
 import {traceEvent} from '../tasks/trace.js';
 import {configuredRedactor} from '../core/redaction.js';
 import {progressText,serviceProgressReader,type ServiceProgress} from './service-progress.js';
+import {maintenanceResumeMessage,safeShutdown} from '../maintenance/safe-shutdown.js';
 
 /**
  * What a service assistant's turn does around its model requests, for a driver that declares `steered_turns` (Pi, #1253).
@@ -35,6 +36,10 @@ export interface ServiceTurnControl {
  /** The session's own work as it happens (#1296): native tool calls, model steps, compaction and restarts, bounded and
   * redacted. Called only while the session runs; the caller decides what it records. */
  progress?: (progress:ServiceProgress)=>void;
+ /** This turn continues one paused for maintenance (#1463): its bound session reopens with a short continue message. */
+ resume?: boolean;
+ /** false for a timer's turn, which runs to its end during a safe shutdown instead of pausing: its run is not resumable. */
+ pausable?: boolean;
 }
 // Thrown within an attempt whose source changed; serviceHarnessTurn catches it and starts again, it never ends a turn.
 const sourceEdited='service_turn_source_edited';
@@ -108,6 +113,9 @@ export async function serviceHarnessTurn(
    harnessState:{value:state,save:value=>save(steered?.source&&value.harness?{...value,source_version:version??null}:value)},
    runAccess:{token,check:presented=>{if(presented!==token)stop('run_token_invalid','failed');}},
    runContext:()=>({protocol:'bot.role-run/1',candidate_ref:null,task_id:null,conversation_id:binding,assignment_id:binding,run_id:String(spec.task.trace_run_id??spec.task.id),tenant_id:'service',project_id:'service',principal_ref:'service:'+role.id,source_ref:'conversation:'+binding,configuration_snapshot_ref:'service:'+role.revision,lease_epoch:1,contract_revision:0,policy_revision:'service:'+role.revision,role_revision:String(role.revision),harness_revision:driver.version,skill_revisions:spec.harnessSkillRevisions??[],...(spec.harnessSkillSet?{skill_set_hash:spec.harnessSkillSet.setHash}:{}),model_revision:String(spec.model?.version??1),budget:{policy_ref:'entry-default',accounting:'per_run',max_turns:null,max_output_tokens:null,max_total_tokens:null,max_model_requests:null,max_tool_calls:null,max_wall_ms:null,max_concurrency:1},execution_context:{role_instance_id:binding,role:String(role.id),kind:'controller',environment_profile:'assistant'}}),
+   // Safe shutdown (#1463): a Pi turn pauses at its next model request; continued, it reopens its session with a short message.
+   ...(steered&&steered.pausable!==false?{pause:{requested:()=>safeShutdown.pausing,onLimit:(cut:()=>void)=>safeShutdown.onLimit(cut)}}:{}),
+   ...(steered?.resume&&state.harness?{resumeMessage:maintenanceResumeMessage}:{}),
    pi:{workspace,key:'service:'+binding+':'+randomId(),resume:false,runtime:{version:driver.version,report:event=>traceEvent(spec.store,spec.task.id,'harness_event',{type:'runtime',...event})},...(service?{service}:{})},
   };
   if(driver.prepare)await driver.prepare(current);
