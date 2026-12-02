@@ -35,9 +35,9 @@ export function priorityStorage(s:Store){
  UPDATE tasks SET queue_seq=(SELECT value FROM task_queue_counter WHERE id=1) WHERE id=NEW.id;
  END;`);
  // A queue ticket is a place in line, and protected state keeps it: a task the user paused (`user_pause`) resumes where
- // it stood, and a task a higher priority task preempted (#476) does too, while a task that fails and retries takes a new
- // ticket like new work. A draft created paused never held a place, so starting it joins the tail; a new configuration is
- // a replan (its attempt moves on) and does too.
+ // it stood, and a task a higher priority task preempted (#476) or a safe shutdown paused (#1463) does too, while a task
+ // that fails and retries takes a new ticket like new work. A draft created paused never held a place, so starting it
+ // joins the tail; a new configuration is a replan (its attempt moves on) and does too.
  // The trigger is rebuilt on start so a database created before this rule gets it as well. Another worker can open
  // this database concurrently, so the DROP and the CREATE must commit together: otherwise an update can land in the
  // gap and skip re-ticketing, or a second opener can meet `trigger task_queue_reentry already exists`.
@@ -45,7 +45,7 @@ export function priorityStorage(s:Store){
  CREATE TRIGGER task_queue_reentry AFTER UPDATE OF status,priority ON tasks
  WHEN OLD.priority<>NEW.priority OR (OLD.status<>NEW.status AND NEW.status IN ('queued','retry_wait','waiting_configuration','waiting_environment','waiting_pr_head')
    AND NOT (OLD.status='paused' AND coalesce(OLD.error_code,'')='user_pause' AND NEW.attempt=OLD.attempt)
-   AND NOT (coalesce(NEW.error_code,'')='preempted_by_priority' AND NEW.attempt=OLD.attempt AND NEW.priority=OLD.priority)) BEGIN
+   AND NOT (coalesce(NEW.error_code,'') IN ('preempted_by_priority','maintenance_paused') AND NEW.attempt=OLD.attempt AND NEW.priority=OLD.priority)) BEGIN
  UPDATE task_queue_counter SET value=value+1 WHERE id=1;
  UPDATE tasks SET queue_seq=(SELECT value FROM task_queue_counter WHERE id=1) WHERE id=NEW.id;
  INSERT INTO task_history(task_id,type,data,created_at) VALUES(NEW.id,'queue_entered',json_object('priority',NEW.priority,'previous_status',OLD.status,'status',NEW.status,'sequence',(SELECT value FROM task_queue_counter WHERE id=1)),strftime('%Y-%m-%dT%H:%M:%fZ','now'));
@@ -82,9 +82,9 @@ export function claimQueuedTask(s:Store,repo:string,kinds:string,limit:number,no
  }
  const token=randomId();s.run('DELETE FROM task_claims WHERE task_id=?',task.id);s.run('INSERT OR IGNORE INTO task_claims(task_id,repository_id,token,claimed_at) VALUES(?,?,?,?)',task.id,repo,token,new Date(now).toISOString());
  if(s.get('SELECT token FROM task_claims WHERE task_id=?',task.id)?.token!==token)return;
- // The preemption code belongs to the waiting state it explains: claiming the task again clears it, so a running task
- // no longer reports the fault row and error cause of a task that gave up its slot (#476).
- s.run("UPDATE tasks SET claim_token=?,status='running',error_code=CASE WHEN error_code=? THEN NULL ELSE error_code END,updated_at=? WHERE id=?",token,preemptedCode,new Date(now).toISOString(),task.id);
+ // The preemption and maintenance-pause codes belong to the waiting state they explain: claiming the task again clears
+ // them, so a running task no longer reports the fault row and error cause of a task that gave up its slot (#476, #1463).
+ s.run("UPDATE tasks SET claim_token=?,status='running',error_code=CASE WHEN error_code IN (?,'maintenance_paused') THEN NULL ELSE error_code END,updated_at=? WHERE id=?",token,preemptedCode,new Date(now).toISOString(),task.id);
  traceEvent(s,task.id,'queue_claimed',{priority:task.priority,sequence:task.queue_seq},null,'scheduler');
  return {...task,claim_token:token,status:'running'};
  });

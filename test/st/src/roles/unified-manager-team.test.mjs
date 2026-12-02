@@ -546,6 +546,7 @@ test('a review paused at the reviewer\'s model boundary continues after a restar
 
   // Claimed by the engine itself, so the task is in its running work while it runs.
   store.run("UPDATE tasks SET status='queued',claim_token=NULL,next_run_at=0 WHERE id=?", f.taskId);
+  const ticket = store.get('SELECT queue_seq FROM tasks WHERE id=?', f.taskId).queue_seq;
   f.engine.tick();
   assert.ok(f.engine.active.has(f.taskId), 'the engine claimed the task');
   await f.engine.active.get(f.taskId);
@@ -556,6 +557,7 @@ test('a review paused at the reviewer\'s model boundary continues after a restar
   assert.equal(safeShutdown.current.state, 'paused', 'the pause completes once the run stopped at its boundary');
   let task = store.get('SELECT * FROM tasks WHERE id=?', f.taskId);
   assert.deepEqual([task.status, task.error_code, task.attempt], ['queued', 'maintenance_paused', 1], logs());
+  assert.equal(task.queue_seq, ticket, 'a paused task keeps its place in line');
   const workspace = task.workspace_id, phase = task.phase;
   assert.ok(workspace, 'the workspace is kept');
   assert.equal(reads(), 1, 'the tool that had started finished and its result was recorded');

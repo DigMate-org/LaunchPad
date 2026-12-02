@@ -69,6 +69,16 @@ test('preemption leaves attempt, retry counters, workspace, generation and input
  assert.notEqual(f.s.get("SELECT 1 FROM tasks WHERE id='work' AND error_code IS NULL"),undefined);
  assert.notEqual(f.s.get("SELECT 1 FROM tasks WHERE id='work' AND status='running' AND attempt=3 AND retry_count=2"),undefined);
 });
+// #1463: a task the safe shutdown paused keeps its place in line, and claiming it again clears the pause code.
+test('a task paused for maintenance keeps its queue ticket and loses the pause code when claimed again',t=>{
+ const f=fixture(t);f.create('work','P2');f.create('later','P2');claimQueuedTask(f.s,'r',kind,1);
+ const ticket=f.s.get("SELECT queue_seq FROM tasks WHERE id='work'").queue_seq;
+ f.s.run("DELETE FROM task_claims WHERE task_id='work'");
+ f.s.run("UPDATE tasks SET status='queued',error_code='maintenance_paused',next_run_at=0 WHERE id='work'");
+ assert.equal(f.s.get("SELECT queue_seq FROM tasks WHERE id='work'").queue_seq,ticket,'the paused task keeps its ticket');
+ assert.equal(claimQueuedTask(f.s,'r',kind,1).id,'work','it goes before work queued after it');
+ assert.deepEqual({...f.s.get("SELECT status,error_code FROM tasks WHERE id='work'")},{status:'running',error_code:null});
+});
 test('preemption skips publish, merging, external or unknown backends and too short a running slice',t=>{
  const f=fixture(t);f.create('work','P2');claimQueuedTask(f.s,'r',kind,1);const run=running(f,'work');f.create('critical','P0');
  const tryPreempt=()=>claimQueuedTask(f.s,'r',kind,1,Date.now(),[],true);
