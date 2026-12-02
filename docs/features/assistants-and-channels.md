@@ -33,7 +33,7 @@ launchpad 提供面向管理员与团队成员的对话式协作能力：在 Web
 
 ### 飞书所需应用权限清单
 
-以下权限清单由服务端 `src/channels/feishu.ts` 的 `FEISHU_SCOPES` 唯一维护，向导导入 JSON、详情页配置指南和自动权限检查均从此生成（企业自建应用包含全部 15 项，商店应用不含标注「企业自建」的 2 项）：
+以下权限清单由服务端 `src/channels/feishu.ts` 的 `FEISHU_SCOPES` 唯一维护，向导导入 JSON、详情页配置指南和自动权限检查均从此生成（企业自建应用包含全部 16 项，商店应用不含标注「企业自建」的 3 项）：
 
 | 权限 | 用途 |
 | --- | --- |
@@ -52,6 +52,7 @@ launchpad 提供面向管理员与团队成员的对话式协作能力：在 Web
 | `contact:contact.base:readonly` | 调用通讯录用户资料接口；与姓名字段权限一起开通并发布，通讯录可见范围须包含本人 |
 | `contact:user.base:readonly` | 读取已绑定用户的飞书姓名；需发布生效，通讯录可见范围须包含本人 |
 | `tenant:tenant:readonly` | 企业自建应用自动获取安装 tenant_key；保存连接前需开通并发布生效 |
+| `admin:app.info:readonly` | 企业自建应用读取本应用当前名称，避免机器人接口沿用旧名称；已开通 `application:application:self_manage` 时可作为替代，不用于查询其他应用 |
 
 > 权限补齐后必须在飞书开发者后台 **创建并发布新版本**，再回到控制台刷新权限状态。
 

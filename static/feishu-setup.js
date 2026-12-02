@@ -496,7 +496,7 @@ async function renderFeishuWizard(panel, data, id, step, request) {
     prepBox.append(
       feishuList([
         '在飞书开发者后台创建或打开应用，在“添加应用能力”中开启机器人。',
-        '在“权限管理 → 批量导入/导出”一次导入下方完整权限 JSON（包含消息收发、富文本/卡片、附件、群历史、群成员核验、姓名与企业信息），再发布初始版本。',
+        '在“权限管理 → 批量导入/导出”一次导入下方完整权限 JSON（包含消息收发、富文本/卡片、附件、群历史、群成员核验、姓名、企业信息与本应用当前名称），再发布初始版本。',
         '从“凭证与基础信息”复制 App ID 和 App Secret；选择 HTTP 回调时另需“事件与回调 → 加密策略”里的 Verification Token 和 Encrypt Key。',
       ]),
       prepActions,

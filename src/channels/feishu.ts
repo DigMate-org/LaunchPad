@@ -36,6 +36,7 @@ export const FEISHU_SCOPES: readonly { scope: string; purpose: string; enterpris
   { scope: 'contact:contact.base:readonly', purpose: '调用通讯录接口读取已绑定用户的资料' },
   { scope: 'contact:user.base:readonly', purpose: '读取已绑定用户的飞书姓名' },
   { scope: 'tenant:tenant:readonly', purpose: '自动获取安装企业', enterprise_only: true },
+  { scope: 'admin:app.info:readonly', purpose: '读取本应用当前名称', enterprise_only: true },
 ];
 export const feishuScopes = (applicationType: string) => FEISHU_SCOPES.filter(s => !s.enterprise_only || applicationType === 'enterprise').map(s => s.scope);
 export type ScopeCheck = { required: string[]; missing: string[]; pending: string[] };
@@ -331,6 +332,11 @@ export class FeishuAdapter implements ChannelAdapter {
     const granted = new Set(tenant.filter((s: any) => s.grant_status === 1).map((s: any) => s.scope_name));
     const requested = new Set(tenant.map((s: any) => s.scope_name));
     const required = feishuScopes(String(this.connector.application_type)), missing = required.filter(s => !granted.has(s));
+    // Reading this app's own metadata accepts either the read-only permission or the broader self_manage grant.
+    if (granted.has('application:application:self_manage')) {
+      const index = missing.indexOf('admin:app.info:readonly');
+      if (index >= 0) missing.splice(index, 1);
+    }
     this.guard();
     return { required, missing, pending: missing.filter(s => requested.has(s)) };
   }

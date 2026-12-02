@@ -462,7 +462,30 @@ test('connection probes compare tenant grants with the one required scope list a
   assert.equal(h.store.get('SELECT revision FROM channel_connectors WHERE id=?', id).revision, 1);
   // The wizard and connection settings render the same list the check uses; store apps omit the enterprise-only scope.
   assert.deepEqual((await admin('/api/channels/setup')).value.feishu_scopes, JSON.parse(JSON.stringify(FEISHU_SCOPES)));
-  assert.deepEqual(feishuScopes('saas'), feishuScopes('enterprise').filter(s => !['tenant:tenant:readonly', 'im:message.group_msg.include_bot:read'].includes(s)));
+  assert.ok(feishuScopes('enterprise').includes('admin:app.info:readonly'));
+  assert.ok(!feishuScopes('enterprise').includes('application:application:self_manage'));
+  assert.ok(!feishuScopes('saas').includes('admin:app.info:readonly'));
+  assert.deepEqual(feishuScopes('saas'), feishuScopes('enterprise').filter(s => !['tenant:tenant:readonly', 'im:message.group_msg.include_bot:read', 'admin:app.info:readonly'].includes(s)));
+});
+
+test('a granted self_manage grant satisfies the app-name scope while pending or user grants do not', async t => {
+  const { admin, id, wire } = await channelFixture(t);
+  const nameScope = 'admin:app.info:readonly', selfManage = 'application:application:self_manage';
+  const grants = () => FEISHU_SCOPES.filter(s => s.scope !== nameScope).map(s => ({ scope_name: s.scope, grant_status: 1, scope_type: 'tenant' }));
+  wire.state.scopes = grants();
+  const absent = (await probe(admin, id)).value.scopes;
+  assert.ok(absent.required.includes(nameScope));
+  assert.deepEqual(absent.missing, [nameScope]);
+  // The wider self_manage grant also authorizes reading this app's metadata; it is never part of the required import list.
+  wire.state.scopes = [...grants(), { scope_name: selfManage, grant_status: 1, scope_type: 'tenant' }];
+  const satisfied = (await probe(admin, id)).value.scopes;
+  assert.ok(!satisfied.required.includes(selfManage));
+  assert.deepEqual(satisfied.missing, []); assert.deepEqual(satisfied.pending, []);
+  // Requested but unpublished, or granted to the user identity only, does not satisfy the tenant scope.
+  wire.state.scopes = [...grants(), { scope_name: selfManage, grant_status: 2, scope_type: 'tenant' }];
+  assert.deepEqual((await probe(admin, id)).value.scopes.missing, [nameScope]);
+  wire.state.scopes = [...grants(), { scope_name: selfManage, grant_status: 1, scope_type: 'user' }];
+  assert.deepEqual((await probe(admin, id)).value.scopes.missing, [nameScope]);
 });
 
 test('enterprise connections require the bot-inclusive tenant grant while preserving group history scopes', async t => {

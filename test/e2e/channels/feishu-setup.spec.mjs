@@ -87,6 +87,7 @@ test('global administrator connects an app through the 3-step wizard, manages it
     const scopes = JSON.parse(await page.getByLabel('完整权限 JSON').inputValue());
     expect(scopes.scopes.tenant).toEqual(['im:message.p2p_msg:readonly', 'im:message.group_at_msg:readonly', 'im:message:send_as_bot', 'im:resource', 'im:message.reactions:write_only', 'cardkit:card:write',
       'im:message.group_msg', 'im:message:readonly', 'im:chat:read', 'im:chat.members:bot_access', 'im:chat.members:read', 'contact:contact.base:readonly', 'contact:user.base:readonly']);
+    expect(scopes.scopes.tenant).not.toContain('admin:app.info:readonly');
     expect(scopes.scopes.user).toEqual([]);
     await page.getByRole('combobox', { name: '应用类型', exact: true }).selectOption('enterprise');
     await page.getByLabel('事件接收方式', { exact: true }).selectOption('http');
@@ -97,6 +98,8 @@ test('global administrator connects an app through the 3-step wizard, manages it
     const enterpriseScopes = JSON.parse(await page.getByLabel('完整权限 JSON').inputValue());
     expect(enterpriseScopes.scopes.tenant).toEqual(FEISHU_SCOPES.map(s => s.scope));
     expect(enterpriseScopes.scopes.tenant).toContain('im:message.group_msg.include_bot:read');
+    expect(enterpriseScopes.scopes.tenant).toContain('admin:app.info:readonly');
+    expect(enterpriseScopes.scopes.tenant).not.toContain('application:application:self_manage');
     expect(enterpriseScopes.scopes.user).toEqual([]);
     await page.evaluate(() => Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: async value => { window.copiedFeishuScopes = value; } } }));
     await page.getByRole('button', { name: '复制完整权限 JSON', exact: true }).click();
@@ -227,6 +230,12 @@ test('app management detail refreshes current app names even when bot metadata i
     expect(wire.state.authRequests.length).toBeGreaterThan(requests);
     await page.setViewportSize({ width: 390, height: 844 });
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+    // A granted self_manage also satisfies the app-name scope, without entering the required import list.
+    wire.state.scopes = FEISHU_SCOPES.filter(s => s.scope !== 'admin:app.info:readonly').map(s => ({ scope_name: s.scope, grant_status: 1, scope_type: 'tenant' }));
+    wire.state.scopes.push({ scope_name: 'application:application:self_manage', grant_status: 1, scope_type: 'tenant' });
+    await page.getByRole('button', { name: '刷新应用信息与权限', exact: true }).click();
+    await expect(grants).toContainText(`所需的 ${FEISHU_SCOPES.length} 项均已开通`);
+    expect(JSON.parse(await grants.getByLabel('完整权限 JSON').inputValue()).scopes.tenant).not.toContain('application:application:self_manage');
     // A partly configured app lists what is missing, links Feishu's request page for exactly those scopes and offers the full import JSON.
     wire.state.scopes = FEISHU_SCOPES.filter(s => !['im:resource', 'im:message.group_msg', 'im:message.group_msg.include_bot:read', 'im:chat.members:read'].includes(s.scope)).map(s => ({ scope_name: s.scope, grant_status: 1, scope_type: 'tenant' }));
     await page.getByRole('button', { name: '刷新应用信息与权限', exact: true }).click();
@@ -245,6 +254,7 @@ test('app management detail refreshes current app names even when bot metadata i
     wire.state.applicationCode = 99991672;
     await page.getByRole('button', { name: '刷新应用信息与权限', exact: true }).click();
     await expect(status).toContainText('admin:app.info:readonly');
+    await expect(status).toContainText('飞书机器人接口可能仍返回旧名称');
     await expect(page.getByRole('heading', { name: '研发协作助手', exact: true })).toBeVisible();
     wire.state.applicationCode = 0; wire.state.tenantCode = 1184001;
     await page.getByRole('button', { name: '刷新应用信息与权限', exact: true }).click();
