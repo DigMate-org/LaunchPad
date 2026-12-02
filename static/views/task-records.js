@@ -66,6 +66,8 @@ function taskNextStep(task, record, roles, purposes = {}) {
   if (task.status === 'cancelled') return obsoleteTask(task) && cause ? '已取消：' + cause.action : '已取消，没有下一步。';
   if (task.status === 'superseded') return '已过时：同一对象有更新的任务接手，这个任务不再继续。';
   if (task.status === 'failed') return '已失败' + (cause ? `：${cause.label}。${cause.action}` : `（${task.error_code || '没有错误码'}）。`);
+  // #1463: a task paused for a version update waits queued and continues from where it stopped.
+  if (task.status === 'queued' && task.error_code === 'maintenance_paused') return '因维护暂停：系统更新前已停在安全点并保存，新版本启动后自动从暂停处继续。';
   // Giving a slot to higher priority work is not the plain wait: the task keeps the place and the retries it already has.
   if (task.status === 'queued') return task.error_code === 'preempted_by_priority'
     ? `已让出执行槽位给更高优先级任务，保留原排队序号 ${task.queue_seq ?? '—'}、不消耗重试；槽位空出后自动继续。`

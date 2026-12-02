@@ -238,10 +238,11 @@ function buildTaskFlow(
         badge = task.status === 'paused' ? '暂停' : '待处理';
         verdictBadge = task.status === 'paused' ? '已暂停' : '等待介入';
       } else if (run.stop_reason === 'maintenance_paused') {
-        // #1463: saved at a safe point before a version update; the next run continues the same session.
-        state = isLastRun ? 'paused' : 'completed';
-        badge = isLastRun ? '暂停' : '✓';
-        verdictBadge = isLastRun ? '因维护暂停，更新后自动继续' : '维护后已续接';
+        // #1463: saved at a safe point before a version update; a later run of the same role continued its session.
+        const continued = runs.slice(runs.indexOf(run) + 1).some(later => later.role === run.role);
+        state = continued ? 'completed' : 'paused';
+        badge = continued ? '✓' : '暂停';
+        verdictBadge = continued ? '维护后已续接' : '因维护暂停，更新后自动继续';
       } else if (run.stop_reason === 'role_revision_checkpoint') {
         state = 'completed';
         badge = '✓';

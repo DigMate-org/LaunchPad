@@ -101,6 +101,7 @@ test('the next step is one sentence for waiting, accepting, finished and unreada
   const page = loadConsole(['static/app.js', 'static/views.js'], () => [404, {}]);
   const next = (task, value = record(), roles = null) => page.run(`taskNextStep(${JSON.stringify(task)}, ${JSON.stringify(value)}, ${JSON.stringify(roles)})`);
   assert.equal(next({ status: 'queued', phase: 'prepare' }), '排队中：等这个仓库的项目电脑空闲后开始。');
+  assert.equal(next({ status: 'queued', phase: 'model', error_code: 'maintenance_paused' }), '因维护暂停：系统更新前已停在安全点并保存，新版本启动后自动从暂停处继续。');
   assert.equal(next({ status: 'waiting_configuration', error_code: 'model_unavailable', error_cause: { label: '模型配置', action: '在「模型」页选一个可用模型。' } }), '已暂停（配置待补）：模型配置。在「模型」页选一个可用模型。');
   // The acceptance phase alone is not a running QA run: without role records nobody is named.
   assert.equal(next({ status: 'running', phase: 'acceptance' }, record({ candidate })), '正在执行（独立验收）；读不到角色记录，说不清现在是谁在处理。');
