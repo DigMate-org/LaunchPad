@@ -341,6 +341,78 @@ test('Pi group session feeds incrementally, survives roster changes and live edi
   assert.notEqual(s5.state.sessionId, s4.state.sessionId);
 });
 
+test('a maintenance-paused Pi group turn resumed after an earlier message is edited still delivers source_updates_during_turn (#1508)', { skip: piSkip, timeout: 180000 }, async t => {
+  const { safeShutdown, maintenanceResumeMessage } = await import('../../../../dist/maintenance/safe-shutdown.js');
+  t.after(() => safeShutdown.reset());
+  const f = await piGroup(t);
+  const bodies = [];
+  const latestSessionState = () => {
+    const rows = f.h.store.all('SELECT id,state FROM service_harness_sessions ORDER BY updated_at DESC');
+    return rows.length ? { id: rows[0].id, state: JSON.parse(rows[0].state) } : null;
+  };
+  let phase = 1, armPause = false;
+  const origReach = f.service.serviceBindings.reach.bind(f.service.serviceBindings);
+  f.service.serviceBindings.reach = (...args) => {
+    const out = origReach(...args);
+    if (armPause) {
+      armPause = false;
+      safeShutdown.begin({ waitMs: 60_000, by: 'test' });
+    }
+    return out;
+  };
+  f.modelState.respond = async (body, res) => {
+    bodies.push(body);
+    if (phase === 1) return say(res, '第一轮完成。');
+    if (phase === 2) {
+      phase = 2.5;
+      armPause = true;
+      return call(res, 'list_projects', {});
+    }
+    return say(res, '恢复后已收到暂停期间的编辑通知。');
+  };
+
+  // Turn 1 establishes the persistent Pi session + cursor.
+  const first = await post(f.h, f.id, inGroup('暂停前第一条原始消息 orig-pause-token'));
+  assert.equal((await done(f, first)).state, 'completed');
+  const s1 = latestSessionState();
+  assert.ok(s1?.state?.sessionId && s1?.state?.cursor?.last_message_id);
+  const firstEvent = f.service.turnMessages.event(row(f, first));
+
+  // Turn 2 executes list_projects and pauses for maintenance before the post-tool model request.
+  phase = 2;
+  const second = await post(f.h, f.id, inGroup('第二轮将在工具调用后暂停'));
+  await until(() => {
+    const inbox = row(f, second);
+    const turn = f.h.store.get('SELECT state,error FROM channel_service_turns WHERE source_message=?', second.value.operation_id);
+    return inbox?.state === 'queued' && inbox?.error === 'maintenance_paused' && turn?.state === 'paused';
+  }, Boolean, 60000);
+  f.service.serviceBindings.reach = origReach;
+  assert.equal(bodies.length, 2, 'post-tool request was held during maintenance pause');
+
+  // Edit the earlier message while the turn is paused.
+  f.service.ledger.accept({
+    ...firstEvent,
+    content: '暂停期间被编辑后的正文 edited-during-pause-token',
+    raw_content: JSON.stringify({ text: '暂停期间被编辑后的正文 edited-during-pause-token' }),
+    updated_at: Date.now() + 20,
+  });
+
+  // Resume after maintenance: the reopened Pi session must receive both the continue message and source_updates_during_turn.
+  safeShutdown.reset();
+  await f.service.tick();
+  assert.equal((await done(f, second)).state, 'completed');
+  const s2 = latestSessionState();
+  assert.equal(s2.state.sessionId, s1.state.sessionId, 'maintenance resume must reopen the same Pi session');
+  assert.equal(bodies.length, 3);
+  const resumedUsers = users(bodies[2]);
+  assert.ok(resumedUsers.includes(maintenanceResumeMessage), 'resumed request must carry maintenance resume message');
+  assert.ok(
+    resumedUsers.some(u => u.includes('source_updates_during_turn') && u.includes('edited-during-pause-token')),
+    `expected paused-period edit to be steered on resume, got user messages: ${JSON.stringify(resumedUsers.slice(-3))}`,
+  );
+  assert.ok(s2.state.cursor.last_source_revision > s1.state.cursor.last_source_revision, 'persisted cursor must advance source revision after delivery');
+});
+
 test('a private timer on Pi with nothing to report ends silently; nothing is sent (#1253, #489)', { skip: piSkip, timeout: 120000 }, async t => {
   const f = await channelFixture(t), chat = await privateChat(f); await piManagement(t, f); const bodies = [];
   f.modelState.respond = async (body, res) => { bodies.push(body); return call(res, 'stay_silent', { reason: '没有失败的任务' }); };

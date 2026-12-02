@@ -6,7 +6,7 @@ import type { Store, Row } from '../storage/database.js';
 import { digest, fail, fields, HttpError, randomId, text, type Json } from '../core/security.js';
 import { runAgent } from '../agent/runtime.js';
 import { Redactor, TaskError } from '../agent/common.js';
-import { isPaused, safeShutdown } from '../maintenance/safe-shutdown.js';
+import { isPaused, maintenanceResumeMessage, safeShutdown } from '../maintenance/safe-shutdown.js';
 import { RepositoryExplorer, repositoryTools } from '../agent/exploration.js';
 import { ReadTokens } from '../agent/read-token.js';
 import { conversationHistoryTools } from '../roles/conversation.js';
@@ -853,6 +853,17 @@ export class ChannelServiceSessions {
                 prompt: state => {
                   const cursor = parseGroupCursor(state?.harness === 'pi' ? state.cursor : undefined);
                   return cursor ? buildIncrementalPrompt(cursor) : buildColdPrompt();
+                },
+                resume: state => {
+                  const cursor = parseGroupCursor(state?.harness === 'pi' ? state.cursor : undefined);
+                  prevCursorRef = cursor;
+                  deliveredSourceRevision = cursor ? cursor.last_source_revision : 0;
+                  watermark = cursor
+                    ? { created_at: cursor.last_message_created_at, message_id: cursor.last_message_id }
+                    : turn.event
+                      ? { created_at: turn.event.created_at, message_id: turn.event.message_id }
+                      : { created_at: 0, message_id: '' };
+                  return maintenanceResumeMessage;
                 },
                 coldPrompt: recovery => buildColdPrompt(recovery),
                 steerNotices,

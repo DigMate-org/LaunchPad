@@ -23,6 +23,8 @@ import {maintenanceResumeMessage,safeShutdown} from '../maintenance/safe-shutdow
 export interface ServiceTurnIncremental {
  /** Build the turn prompt given persisted harness state (warm incremental when resuming, cold start otherwise). */
  prompt: (state:Record<string,any>)=>string;
+ /** Prepare cursor/revision state for a maintenance-paused native resume without consuming unseen edit/recall revisions. */
+ resume?: (state:Record<string,any>)=>string;
  /** Rebuild a full cold-start prompt when a persisted Pi session file is missing on disk (`recovery !== 'native_resume'`). */
  coldPrompt: (recovery?:string)=>string;
  /** Incremental edit/recall notices observed since the prompt or previous steer (injected via Pi steer without wiping the session). */
@@ -87,7 +89,7 @@ export async function serviceHarnessTurn(
   let silenced=false;
   let initialIncoming:string[]=[];
   let usedColdFallback=false;
-  const resumingNative=Boolean(steered?.resume&&state.harness);
+  const resumingNative=Boolean(steered?.resume&&state.harness===driver.id&&typeof state.sessionId==='string');
   const edited=()=>{if(steered?.source&&!Object.is(steered.source.version(),version))throw new TaskError(sourceEdited,'retry_wait');};
   const merge=():string[]=>{const added=steered?.incoming?.take(chatContextBytes);if(!added)return [];steered!.merged?.(added);return [JSON.stringify(added.content)];};
   const service:PiServiceTurn|undefined=steered&&{
@@ -158,7 +160,7 @@ export async function serviceHarnessTurn(
    runContext:()=>({protocol:'bot.role-run/1',candidate_ref:null,task_id:null,conversation_id:binding,assignment_id:binding,run_id:String(spec.task.trace_run_id??spec.task.id),tenant_id:'service',project_id:'service',principal_ref:'service:'+role.id,source_ref:'conversation:'+binding,configuration_snapshot_ref:'service:'+role.revision,lease_epoch:1,contract_revision:0,policy_revision:'service:'+role.revision,role_revision:String(role.revision),harness_revision:driver.version,skill_revisions:spec.harnessSkillRevisions??[],...(spec.harnessSkillSet?{skill_set_hash:spec.harnessSkillSet.setHash}:{}),model_revision:String(spec.model?.version??1),budget:{policy_ref:'entry-default',accounting:'per_run',max_turns:null,max_output_tokens:null,max_total_tokens:null,max_model_requests:null,max_tool_calls:null,max_wall_ms:null,max_concurrency:1},execution_context:{role_instance_id:binding,role:String(role.id),kind:'controller',environment_profile:'assistant'}}),
    // Safe shutdown (#1463): a Pi turn pauses at its next model request; continued, it reopens its session with a short message.
    ...(steered&&steered.pausable!==false?{pause:{requested:()=>safeShutdown.pausing,onLimit:(cut:()=>void)=>safeShutdown.onLimit(cut)}}:{}),
-   ...(steered?.resume&&state.harness?{resumeMessage:maintenanceResumeMessage}:{}),
+   ...(resumingNative?{resumeMessage:maintenanceResumeMessage}:{}),
    pi:{workspace,key:'service:'+binding+':'+randomId(),resume:false,runtime:{version:driver.version,report:event=>traceEvent(spec.store,spec.task.id,'harness_event',{type:'runtime',...event})},...(service?{service}:{})},
   };
   if(driver.prepare)await driver.prepare(current);
@@ -166,7 +168,10 @@ export async function serviceHarnessTurn(
   const nativeServices:AgentServices={...services,request:(body,id,onToken,onFinish,options)=>services.request(body,id,onToken,onFinish,{...options,harnessTools:true})};
   try{const text=await driver.adapter(current)(nativeServices);if(!silenced)edited();if(steered?.incremental&&state.harness)save({...state,cursor:steered.incremental.cursor({resumedNative:resumingNative&&!usedColdFallback})});return text;}finally{await workspace.release(false);}
  };
- let prompt=steered?.incremental?steered.incremental.prompt(state):spec.prompt,version=steered?.source?.seen;
+ const resumingIncremental=Boolean(steered?.resume&&state.harness===driver.id&&typeof state.sessionId==='string');
+ let prompt=steered?.incremental
+  ?(resumingIncremental&&steered.incremental.resume?steered.incremental.resume(state):steered.incremental.prompt(state))
+  :spec.prompt,version=steered?.source?.seen;
  for(;;){
   try{return await attempt(prompt,version);}
   catch(error){
