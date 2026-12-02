@@ -463,3 +463,19 @@ test('a private-chat turn paused for an update continues and replies once', asyn
   await until(() => f.wire.sent.find(s => JSON.stringify(s.content).includes('等待项目电脑')));
   assert.equal(f.wire.sent.filter(s => JSON.stringify(s.content).includes('等待项目电脑')).length, 1, 'replied once');
 });
+
+// A timer's turn cannot pause and nothing would resume a kept timer message, so a timer sent during a pause still runs (#1463).
+test('a timer message sent while paused is not kept: its turn starts and runs to its end', async t => {
+  const { safeShutdown } = await import('../../../../dist/maintenance/safe-shutdown.js');
+  t.after(() => safeShutdown.reset());
+  const f = await channelFixture(t), management = f.service.management;
+  scriptedModel(f, ['昨天合入了 3 个 PR。']);
+  const actor = resolvePrincipalActor(f.h.store, f.principal, null, undefined, 'api');
+  const conversation = String(management.create(actor, { scope: 'platform' }).conversation.id);
+  safeShutdown.begin({ waitMs: 60_000, by: 'test' });
+  const sent = management.send(actor, conversation, { content: '汇总昨天的 PR', source_message: 'schedule:fixture-run' }, { timer: true });
+  assert.equal(sent.state, 'pending', 'a timer message is not queued');
+  await management.active.get(String(sent.id))?.work;
+  assert.equal(f.h.store.get('SELECT state FROM management_messages WHERE id=?', sent.id).state, 'completed');
+  assert.equal(f.h.store.get("SELECT count(*) n FROM management_messages WHERE state IN ('paused','queued')").n, 0);
+});

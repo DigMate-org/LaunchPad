@@ -937,7 +937,8 @@ export class ChannelService {
               false, false, undefined, result.attachments, replyTarget)
           : undefined;
       this.turnMessages.complete(result.id,outbox);
-      this.store.run("UPDATE channel_inbox SET state='completed',message_id=? WHERE id=?",result.id,row.id);
+      // A message whose turn was paused for an update (#1463) carried maintenance_paused while it waited; it succeeded now.
+      this.store.run("UPDATE channel_inbox SET state='completed',message_id=?,error=NULL WHERE id=?",result.id,row.id);
     });
   }
   private async result(row: Row): Promise<void> {

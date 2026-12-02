@@ -1267,6 +1267,7 @@ test('a group turn paused for an update continues as the same turn and answers o
 
   safeShutdown.cancel('test');
   const row = await done(f, receipt); assert.equal(row.state, 'completed', row.error);
+  assert.equal(row.error, null, 'the completed message no longer carries maintenance_paused');
   await until(() => f.wire.sent.find(s => JSON.stringify(s.content).includes('admin-fixture-102')));
   assert.deepEqual(f.h.store.all('SELECT id,state FROM channel_service_turns').map(r => [r.id, r.state]), [[turn.id, 'completed']], 'the same turn continued');
   assert.equal(f.wire.sent.filter(s => JSON.stringify(s.content).includes('admin-fixture-102')).length, 1, 'answered once');

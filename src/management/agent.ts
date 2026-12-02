@@ -254,8 +254,9 @@ export class ManagementAgent {
     input = { ...input };
     for (const name of ['content','query','command']) if (input[name] !== undefined) input[name] = redactor.clean(input[name]);
     const id=randomId(),time=now();
-    // While the control plane pauses for an update (#1463) the message is kept and answered once the new version runs.
-    const deferred=safeShutdown.pausing;
+    // While the control plane pauses for an update (#1463) the message is kept and answered once the new version runs. A
+    // timer's message is not: its turn cannot pause and nothing would resume it, so it runs to its end like any timer turn.
+    const deferred=safeShutdown.pausing&&!options.timer;
     this.store.run('INSERT INTO management_messages(id,conversation_id,source_message,input,state,authorization_revision,created_at,updated_at,input_hash) VALUES(?,?,?,?,?,?,?,?,?)',id,conversationId,String(input.source_message),JSON.stringify(input),deferred?'queued':'pending',actor.authorization_revision,time,time,inputHash);
     if(deferred)return {id,state:'queued'};
     this.start(base,actor,id,conversationId,input,!!options.timer);
@@ -264,7 +265,11 @@ export class ManagementAgent {
   private start(base:ActorContext,actor:ActorContext,id:string,conversationId:string,input:Json,timer:boolean,resumed=false){
     const controller=new AbortController();
     // A process/database shutdown may prevent the terminal event from committing; restart marks that row interrupted.
-    const work=Promise.resolve().then(()=>this.run(base,actor,id,conversationId,input,controller.signal,timer,resumed)).catch(()=>{}).finally(()=>this.active.delete(id));
+    const work=Promise.resolve().then(()=>this.run(base,actor,id,conversationId,input,controller.signal,timer,resumed)).catch(()=>{}).finally(()=>{
+      this.active.delete(id);
+      // A web message kept by a safe shutdown that waited for this one continues now (#1463).
+      if(!safeShutdown.pausing&&this.store.get("SELECT 1 FROM management_messages WHERE conversation_id=? AND state IN ('paused','queued')",conversationId))queueMicrotask(()=>this.resumeWeb());
+    });
     this.active.set(id,{controller,work});
   }
   /**
@@ -275,6 +280,10 @@ export class ManagementAgent {
   resume(base:ActorContext,conversationId:string,messageId:string,options:{timer?:boolean}={}):boolean{
     if(safeShutdown.pausing)return false;
     const {actor}=this.conversation(base,conversationId);
+    // One turn of a conversation at a time, oldest first: the next waits until this one ends (its caller asks again).
+    if(this.store.get("SELECT 1 FROM management_messages WHERE conversation_id=? AND state IN ('pending','running')",conversationId))return false;
+    const oldest=this.store.get("SELECT id FROM management_messages WHERE conversation_id=? AND state IN ('paused','queued') ORDER BY created_at,rowid LIMIT 1",conversationId);
+    if(oldest?.id!==messageId)return false;
     const row=this.store.get("SELECT * FROM management_messages WHERE id=? AND conversation_id=? AND state IN ('paused','queued')",messageId,conversationId);
     if(!row||!this.store.run("UPDATE management_messages SET state='pending',updated_at=? WHERE id=? AND state=?",now(),messageId,row.state).changes)return false;
     this.start(base,actor,messageId,conversationId,JSON.parse(row.input),!!options.timer,row.state==='paused');

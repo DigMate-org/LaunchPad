@@ -445,6 +445,11 @@ test('a safe shutdown keeps console messages: one sent while paused waits, a run
   assert.deepEqual([waiting.status,waiting.value.state],[201,'queued']);
   const seen=requests.length;await new Promise(r=>setTimeout(r,200));
   assert.equal(requests.length,seen,'nothing reaches the model while paused');
+  // The console's stream stays open for a paused message instead of ending at once (no busy reconnect loop).
+  const opened=Date.now(),stream=await fetch(h.admin+'/api/management/conversations/'+first+'/events?stream=1',{headers:{Cookie:admin.cookie()},signal:AbortSignal.timeout(1500)}).catch(()=>null);
+  assert.equal(stream?.status,200);
+  await stream.text().catch(()=>{});
+  assert.ok(Date.now()-opened>=1400,'the event stream waits while the turn is paused');
   const pausedEvents=(await admin('/api/management/conversations/'+first+'/events')).value.events;
   assert.ok(pausedEvents.some(e=>e.type==='paused'));
   assert.ok(!pausedEvents.some(e=>e.type==='error'),'a pause is no failure');
