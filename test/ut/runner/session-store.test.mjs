@@ -1,9 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { chmodSync, mkdirSync, mkdtempSync, readdirSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { dropOtherSessions, dropStaleSessionDirectories, markSessionDirectory, piSessionDirectory, sessionRetentionMs } from '../../../runner/session-store.mjs';
+import { dropOtherSessions, dropStaleSessionDirectories, markSessionDirectory, piSessionDirectory, prepareSessionDirectory, sessionRetentionMs } from '../../../runner/session-store.mjs';
 
 // #1463: an assistant computer keeps a conversation's Pi sessions in its persistent HOME, so a turn paused for an update
 // reopens its session on the next computer; a read-only HOME and every project computer keep them with the session state.
@@ -64,4 +64,35 @@ test('a session directory a turn marked in use is kept by the cleanup of another
   assert.deepEqual(dropOtherSessions(reopened, session), [], 'the marker is no session file');
   markSessionDirectory(join(root, 'new', 'key'));
   assert.deepEqual(readdirSync(join(root, 'new', 'key')), ['.in-use'], 'a directory not created yet is created with its marker');
+});
+
+// The second read before removing: a turn that marks a directory after the cleanup judged it stale keeps it.
+test('a directory marked in use after the cleanup judged it stale is kept; unmarked it is removed', t => {
+  const root = mkdtempSync(join(tmpdir(), 'pi-sessions-')), now = Date.now(), old = (now - sessionRetentionMs - 60_000) / 1000;
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  for (const name of ['reopened', 'abandoned']) {
+    const dir = join(root, name), file = join(dir, 's.jsonl');
+    mkdirSync(dir); writeFileSync(file, '{}\n'); utimesSync(file, old, old); utimesSync(dir, old, old);
+  }
+  // Another turn of the owner marks 'reopened' right after this cleanup judged it stale.
+  const judged = dir => { if (dir.endsWith('reopened')) markSessionDirectory(dir, new Date(now + 1000)); };
+  assert.deepEqual(dropStaleSessionDirectories(root, join(root, 'current'), sessionRetentionMs, now, { judged }), ['abandoned']);
+  assert.deepEqual(readdirSync(join(root, 'reopened')).sort(), ['.in-use', 's.jsonl']);
+});
+
+// What the runner does for a turn whose sessions are in HOME (runner/pi-entry.mjs): mark its own directory, then clean.
+test('preparing a turn\'s session directory marks it and removes only other directories unused for a week', t => {
+  const root = mkdtempSync(join(tmpdir(), 'pi-sessions-')), now = Date.now(), old = (now - sessionRetentionMs - 60_000) / 1000;
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  for (const [name, age] of [['own', old], ['stale', old], ['recent', now / 1000]]) {
+    const dir = join(root, name), file = join(dir, 's.jsonl');
+    mkdirSync(dir); writeFileSync(file, '{}\n'); utimesSync(file, age, age); utimesSync(dir, age, age);
+  }
+  assert.deepEqual(prepareSessionDirectory(join(root, 'own'), now), ['stale']);
+  assert.deepEqual(readdirSync(root).sort(), ['own', 'recent']);
+  assert.deepEqual(readdirSync(join(root, 'own')).sort(), ['.in-use', 's.jsonl'], 'its own session, idle for a week, stays and is marked');
+  // The runner prepares the directory before it opens the session, and only when sessions are in HOME.
+  const entry = readFileSync(new URL('../../../runner/pi-entry.mjs', import.meta.url), 'utf8');
+  const call = entry.indexOf('if(sessionsInHome)prepareSessionDirectory(sessionDir);');
+  assert.ok(call > 0 && call < entry.indexOf('function openSession('), 'pi-entry prepares the HOME session directory before opening a session');
 });

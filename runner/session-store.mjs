@@ -1,6 +1,6 @@
 import { constants, mkdirSync, readdirSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { access } from 'node:fs/promises';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 
 /**
  * Where a Pi session keeps its session files (#1040). An assistant computer's /workspace goes with the computer while its
@@ -37,7 +37,7 @@ export const sessionRetentionMs = 7 * 24 * 3600_000;
  * own tasks of the owner that no longer run, and HOME, with its soft size limit, is never cleared by a turn. A later turn
  * of such a conversation finds no session and starts from the full prompt, as it did when sessions lived in /workspace.
  */
-export function dropStaleSessionDirectories(root, current, maxAgeMs = sessionRetentionMs, now = Date.now()) {
+export function dropStaleSessionDirectories(root, current, maxAgeMs = sessionRetentionMs, now = Date.now(), { judged } = {}) {
   let entries;
   try { entries = readdirSync(root, { withFileTypes: true }); } catch { return []; }
   const removed = [];
@@ -46,8 +46,11 @@ export function dropStaleSessionDirectories(root, current, maxAgeMs = sessionRet
     if (!entry.isDirectory() || dir === current) continue;
     const used = lastUse(dir);
     if (used === null || now - used < maxAgeMs) continue;
+    judged?.(dir);
     // A turn of the same owner may have marked the directory in use since (markSessionDirectory): read it again right
-    // before removing, so a session reopened after a week is not removed under that turn.
+    // before removing, so a session reopened after a week is not removed under that turn. This is best effort: a mark
+    // that lands between this read and the removal still loses that turn's session, which then starts from the full
+    // prompt like any turn whose session is gone (no crash, no wrong data), so no lock is taken for it.
     if (lastUse(dir) !== used) continue;
     try { rmSync(dir, { recursive: true, force: true }); removed.push(entry.name); } catch { /* The next turn tries again. */ }
   }
@@ -66,4 +69,14 @@ function lastUse(dir) {
  */
 export function markSessionDirectory(dir, now = new Date()) {
   try { mkdirSync(dir, { recursive: true }); writeFileSync(join(dir, '.in-use'), now.toISOString() + '\n'); } catch { /* A full HOME: the session file decides. */ }
+}
+
+/**
+ * Prepares the session directory of a turn whose sessions live in HOME: first marks it in use, then removes the other
+ * directories no turn used for the retention period. The order matters: marked first, the directory counts as used for
+ * a cleanup in a concurrent turn of the same owner before this turn opens its session.
+ */
+export function prepareSessionDirectory(dir, now = Date.now()) {
+  markSessionDirectory(dir, new Date(now));
+  return dropStaleSessionDirectories(dirname(dir), dir, sessionRetentionMs, now);
 }
