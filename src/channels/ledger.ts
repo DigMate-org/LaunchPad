@@ -142,8 +142,8 @@ export function markTopicSummariesDirty(
            dirty_to=CASE WHEN dirty_to IS NULL THEN ? ELSE max(dirty_to, ?) END,
            dirty_revision=dirty_revision+1,
            updated_at=?
-       WHERE chat_id=? AND covered_time>=?`,
-      createdAt, createdAt, createdAt, createdAt, now, chatId, createdAt,
+       WHERE chat_id=? AND (covered_time>? OR (covered_time=? AND covered_message_id>=?))`,
+      createdAt, createdAt, createdAt, createdAt, now, chatId, createdAt, createdAt, messageId,
     );
   }
   return affected;

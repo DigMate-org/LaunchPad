@@ -697,7 +697,7 @@ test('Phase B dirty_revision prevents silently dropping a concurrent backfill in
   assert.deepEqual({ ...afterThird }, { dirty_from: null, dirty_to: null });
 });
 
-test('same-millisecond boundary backfill outside a window ID interval routes to dirty range and gets summarized (#1508)', async t => {
+test('same-millisecond boundary backfill routes cleanly without duplicate summarization between Phase B and Phase C (#1508)', async t => {
   const f = await channelFixture(t);
   await repositoryAssistant(f);
   const chat = await boundGroup(f);
@@ -710,11 +710,11 @@ test('same-millisecond boundary backfill outside a window ID interval routes to 
   seedMsg(f.service, chat, 'm_10', wStart, 'Initial boundary start');
   seedMsg(f.service, chat, 'm_20', wEnd, 'Initial boundary end');
 
-  const summarizedIds = new Set();
+  const batches = [];
   f.modelState.respond = async (body, res) => {
     const payload = JSON.parse(body.messages[1].content);
     const ids = payload.messages.map(m => m.message_id);
-    for (const id of ids) summarizedIds.add(id);
+    batches.push(ids);
     return sayJson(res, {
       topics: [{ title: `Topic ${ids.join(',')}`, summary: 'Summary', key_points: [], decisions: [], open_questions: [], message_ids: ids }],
     });
@@ -727,21 +727,93 @@ test('same-millisecond boundary backfill outside a window ID interval routes to 
 
   await summarizer.tick(now);
   await summarizer.drain();
-  assert.deepEqual([...summarizedIds].sort(), ['m_10', 'm_20']);
+  assert.deepEqual(batches, [['m_10', 'm_20']]);
 
   // Backfill two same-millisecond messages strictly outside the stored ID bounds:
-  // m_05 at wStart (< m_10) and m_25 at wEnd (> m_20).
+  // m_05 at wStart (< m_10) -> must route to dirty_from/dirty_to (Phase B);
+  // m_25 at wEnd (> m_20 = covered_message_id) -> must NOT set dirty_to=wEnd; Phase C summarizes it exactly once.
   seedMsg(f.service, chat, 'm_05', wStart, 'Same-ms earlier ID before window_first_message_id');
   seedMsg(f.service, chat, 'm_25', wEnd, 'Same-ms later ID after window_last_message_id');
 
-  // Neither should have falsely dirtied the existing window [m_10, m_20]; m_05 must route to dirty_from/dirty_to,
-  // and m_25 is after (covered_time=wEnd, covered_message_id='m_20') so Phase C picks it up.
   assert.equal(f.h.store.get('SELECT count(*) n FROM channel_topic_summaries WHERE chat_id=? AND needs_refresh=1', chat.id).n, 0);
   const dirtyState = f.h.store.get('SELECT dirty_from,dirty_to FROM channel_topic_summary_state WHERE chat_id=?', chat.id);
-  assert.equal(dirtyState.dirty_from, wStart);
+  assert.deepEqual({ ...dirtyState }, { dirty_from: wStart, dirty_to: wStart },
+    'm_25 (> covered_message_id at covered_time) must not expand dirty_to');
 
   await summarizer.tick(now + 1000);
   await summarizer.drain();
-  assert.ok(summarizedIds.has('m_05'), 'same-ms message before window_first_message_id must be summarized via Phase B');
-  assert.ok(summarizedIds.has('m_25'), 'same-ms message after window_last_message_id must be summarized via Phase C');
+  assert.deepEqual(batches, [['m_10', 'm_20'], ['m_05'], ['m_25']],
+    'each boundary message must be summarized exactly once without Phase B/Phase C duplication');
+  assert.equal(f.h.store.get('SELECT count(*) n FROM channel_topic_summaries WHERE chat_id=?', chat.id).n, 3);
+
+  // Also test Phase B clamping when a dirty range reaches covered_time while an unsummarized same-ms forward-tail message already exists.
+  // Establish a gap at wEnd before m_25: create a later window [m_40, m_50] at tLate so covered=(tLate, m_50), then seed m_35@tLate (dirty) and m_60@tLate (forward tail).
+  const tLate = now - 35 * 60_000;
+  seedMsg(f.service, chat, 'm_40', tLate, 'Late start');
+  seedMsg(f.service, chat, 'm_50', tLate, 'Late end');
+  await summarizer.tick(now + 2000);
+  await summarizer.drain();
+  assert.deepEqual(batches.at(-1), ['m_40', 'm_50']);
+
+  seedMsg(f.service, chat, 'm_35', tLate, 'Same-ms before m_40 at covered_time');
+  seedMsg(f.service, chat, 'm_60', tLate, 'Same-ms after m_50 at covered_time');
+  await summarizer.tick(now + 3000);
+  await summarizer.drain();
+  assert.deepEqual(batches.slice(-2), [['m_35'], ['m_60']],
+    'Phase B clamped to (covered_time, covered_message_id) must summarize only m_35, leaving m_60 solely for Phase C');
+});
+
+test('Phase C aborts stale commit when a backfill lands between the captured watermark and first candidate mid-call (#1508)', async t => {
+  const f = await channelFixture(t);
+  await repositoryAssistant(f);
+  const chat = await boundGroup(f);
+  f.h.store.run('DELETE FROM channel_messages WHERE chat_id=?', chat.id);
+  const now = Date.parse('2026-06-02T06:00:00Z');
+  const t1 = now - 50 * 60_000;
+  const tGhost = now - 45 * 60_000;
+  const tCand = now - 40 * 60_000;
+
+  seedMsg(f.service, chat, 'm_init', t1, 'Initial covered message');
+  const batches = [];
+  let injectedGhost = false;
+  f.modelState.respond = async (body, res) => {
+    const payload = JSON.parse(body.messages[1].content);
+    const ids = payload.messages.map(m => m.message_id);
+    batches.push(ids);
+    if (!injectedGhost && ids.includes('m_candidate')) {
+      injectedGhost = true;
+      seedMsg(f.service, chat, 'm_ghost', tGhost, 'Backfilled between covered_time and m_candidate during Phase C LLM call');
+    }
+    return sayJson(res, {
+      topics: [{ title: `PhaseC ${ids.join(',')}`, summary: 'Summary', key_points: [], decisions: [], open_questions: [], message_ids: ids }],
+    });
+  };
+
+  const summarizer = new ChannelTopicSummarizer(f.h.store, f.service.ledger, f.service.serviceBindings, f.service.members, {
+    clock: () => now,
+  });
+  t.after(async () => { summarizer.close(); await summarizer.drain(); });
+
+  // Pass 1 establishes watermark at (t1, 'm_init').
+  await summarizer.tick(now);
+  await summarizer.drain();
+  assert.deepEqual(batches, [['m_init']]);
+
+  // Seed candidate after watermark; during Pass 2's LLM call, m_ghost arrives strictly between t1 and tCand.
+  seedMsg(f.service, chat, 'm_candidate', tCand, 'Forward candidate message');
+  await summarizer.tick(now + 1000);
+  await summarizer.drain();
+  assert.deepEqual(batches, [['m_init'], ['m_candidate']]);
+
+  // Stale commit must have been aborted so covered_time stayed at t1 (not advanced past m_ghost).
+  const stateAfterAbort = f.h.store.get('SELECT covered_time,covered_message_id FROM channel_topic_summary_state WHERE chat_id=?', chat.id);
+  assert.deepEqual({ ...stateAfterAbort }, { covered_time: t1, covered_message_id: 'm_init' },
+    'Phase C must not advance covered_time past a message backfilled between watermark and candidate');
+
+  // Pass 3 summarizes both m_ghost and m_candidate together cleanly.
+  await summarizer.tick(now + 2000);
+  await summarizer.drain();
+  assert.deepEqual(batches, [['m_init'], ['m_candidate'], ['m_ghost', 'm_candidate']]);
+  const stateAfterCatchUp = f.h.store.get('SELECT covered_time,covered_message_id FROM channel_topic_summary_state WHERE chat_id=?', chat.id);
+  assert.deepEqual({ ...stateAfterCatchUp }, { covered_time: tCand, covered_message_id: 'm_candidate' });
 });

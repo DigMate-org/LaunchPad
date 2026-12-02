@@ -912,10 +912,15 @@ export class ChannelTopicSummarizer {
       }
 
       // Phase B: backfill gaps outside existing windows (`dirty_from..dirty_to`), paginated so gaps >400 messages are never dropped.
+      // Strictly clamped to `(covered_time, covered_message_id)` so Phase B never overlaps Phase C on same-millisecond messages.
       const stateAfterDirty = this.store.get('SELECT * FROM channel_topic_summary_state WHERE chat_id=?', chatId);
       if (!yielded && processedWindows < maxWindows && stateAfterDirty?.dirty_from !== null && stateAfterDirty?.dirty_to !== null) {
         const dirtyFrom = Number(stateAfterDirty!.dirty_from), dirtyTo = Number(stateAfterDirty!.dirty_to);
         const dirtyRevision = Number(stateAfterDirty!.dirty_revision ?? 0);
+        const phaseBCoveredTime = Number(stateAfterDirty!.covered_time ?? 0);
+        const phaseBCoveredId = String(stateAfterDirty!.covered_message_id ?? '');
+        const effectiveDirtyTo = Math.min(dirtyTo, phaseBCoveredTime);
+        const effectiveToId = effectiveDirtyTo === phaseBCoveredTime && phaseBCoveredId ? phaseBCoveredId : undefined;
         const existingWindows = this.store.all(
           `SELECT DISTINCT window_id,
                   CASE WHEN window_start_time>0 THEN window_start_time ELSE start_time END AS w_start,
@@ -937,13 +942,20 @@ export class ChannelTopicSummarizer {
         let scanTime = dirtyFrom;
         let scanAfterId: string | undefined;
         let advancedFrom: number | null = null;
-        let gapExhausted = false;
+        let gapExhausted = dirtyFrom > effectiveDirtyTo;
         let abortedGap = false;
-        while (!yielded && processedWindows < maxWindows) {
+        while (!gapExhausted && !yielded && processedWindows < maxWindows) {
           const pageRows = scanAfterId === undefined
-            ? this.ledger.visibleInWindow(chatId, { fromTime: scanTime, toTime: dirtyTo }, scopes, fence, gapPageLimit + 1)
+            ? this.ledger.visibleInWindow(
+                chatId,
+                { fromTime: scanTime, toTime: effectiveDirtyTo, toMessageId: effectiveToId },
+                scopes, fence, gapPageLimit + 1,
+              )
             : this.ledger.visibleAfter(chatId, { created_at: scanTime, message_id: scanAfterId }, scopes, fence, gapPageLimit + 1)
-                .filter(m => Number(m.created_at) <= dirtyTo);
+                .filter(m => {
+                  const ts = Number(m.created_at);
+                  return ts < effectiveDirtyTo || (ts === effectiveDirtyTo && (!effectiveToId || String(m.message_id) <= effectiveToId));
+                });
           const hasMoreInGap = pageRows.length > gapPageLimit;
           const page = pageRows.slice(0, gapPageLimit);
           if (!page.length) { gapExhausted = true; break; }
@@ -1037,21 +1049,22 @@ export class ChannelTopicSummarizer {
         const slice = sliceWindowByBytes(candidates, this.batchBytes, timezone, namer);
         if (!slice.raw.length) break;
         const windowId = randomId();
-        const first = slice.raw[0]!, last = slice.raw.at(-1)!;
-        const wStart = Number(first.created_at), wEnd = Number(last.created_at);
-        const wFirstId = String(first.message_id), wLastId = String(last.message_id);
+        const last = slice.raw.at(-1)!;
+        const wEnd = Number(last.created_at);
         const snapshotSourceVersion = this.ledger.sourceVersion(chatId);
         const anchored = await this.summarizeWindow(chat, model, billedRepo, windowId, slice.raw, slice.formatted, timezone, namer, controller.signal, opts.externalSignal, guard);
         const nowCommit = this.clock();
         let mutated = false;
         this.store.transaction(() => {
           checkHardSync();
-          const liveSpan = this.ledger.visibleInWindow(
+          // Verify the entire prefix strictly after `(coveredTime, coveredId)` matches `slice.raw`, so a concurrent backfill
+          // inserted between the captured watermark and `slice.raw[0]` (or anywhere inside the slice) aborts the stale commit.
+          const livePrefix = this.ledger.visibleAfter(
             chatId,
-            { fromTime: wStart, toTime: wEnd, fromMessageId: wFirstId, toMessageId: wLastId },
-            scopes, fence, slice.raw.length + 1,
+            { created_at: coveredTime, message_id: coveredId },
+            scopes, fence, slice.raw.length,
           );
-          if (this.mutatedInRange(chatId, snapshotSourceVersion, wStart, wEnd) || !sameMessageIds(liveSpan, slice.raw)) {
+          if (this.mutatedInRange(chatId, snapshotSourceVersion, coveredTime, wEnd) || !sameMessageIds(livePrefix, slice.raw)) {
             mutated = true;
             return;
           }
@@ -1060,8 +1073,8 @@ export class ChannelTopicSummarizer {
             `UPDATE channel_topic_summary_state
              SET covered_time=?, covered_message_id=?, last_run_at=?, last_trigger=?, last_status='completed',
                  last_error=NULL, attempts=0, next_attempt=0, updated_at=?
-             WHERE chat_id=? AND authorization_fence=?`,
-            wEnd, String(last.message_id), nowCommit, trigger, nowCommit, chatId, fence,
+             WHERE chat_id=? AND authorization_fence=? AND covered_time=? AND covered_message_id=?`,
+            wEnd, String(last.message_id), nowCommit, trigger, nowCommit, chatId, fence, coveredTime, coveredId,
           );
         });
         if (mutated) break;
