@@ -1,6 +1,6 @@
 import { constants, mkdirSync, readdirSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { access } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 
 /**
  * Where a Pi session keeps its session files (#1040). An assistant computer's /workspace goes with the computer while its
@@ -77,6 +77,9 @@ export function markSessionDirectory(dir, now = new Date()) {
  * a cleanup in a concurrent turn of the same owner before this turn opens its session.
  */
 export function prepareSessionDirectory(dir, now = Date.now()) {
+  // Only a conversation's directory in HOME (~/.bot/pi-sessions/<key>, piSessionDirectory) is prepared. Elsewhere, such as
+  // the session state of a project computer, the neighbouring directories hold other Pi state that must stay.
+  if (basename(dirname(dir)) !== 'pi-sessions') return [];
   markSessionDirectory(dir, new Date(now));
   return dropStaleSessionDirectories(dirname(dir), dir, sessionRetentionMs, now);
 }

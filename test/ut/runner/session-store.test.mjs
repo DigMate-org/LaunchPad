@@ -82,8 +82,9 @@ test('a directory marked in use after the cleanup judged it stale is kept; unmar
 
 // What the runner does for a turn whose sessions are in HOME (runner/pi-entry.mjs): mark its own directory, then clean.
 test('preparing a turn\'s session directory marks it and removes only other directories unused for a week', t => {
-  const root = mkdtempSync(join(tmpdir(), 'pi-sessions-')), now = Date.now(), old = (now - sessionRetentionMs - 60_000) / 1000;
-  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const base = mkdtempSync(join(tmpdir(), 'pi-sessions-')), root = join(base, 'pi-sessions'), now = Date.now(), old = (now - sessionRetentionMs - 60_000) / 1000;
+  t.after(() => rmSync(base, { recursive: true, force: true }));
+  mkdirSync(root);
   for (const [name, age] of [['own', old], ['stale', old], ['recent', now / 1000]]) {
     const dir = join(root, name), file = join(dir, 's.jsonl');
     mkdirSync(dir); writeFileSync(file, '{}\n'); utimesSync(file, age, age); utimesSync(dir, age, age);
@@ -91,8 +92,12 @@ test('preparing a turn\'s session directory marks it and removes only other dire
   assert.deepEqual(prepareSessionDirectory(join(root, 'own'), now), ['stale']);
   assert.deepEqual(readdirSync(root).sort(), ['own', 'recent']);
   assert.deepEqual(readdirSync(join(root, 'own')).sort(), ['.in-use', 's.jsonl'], 'its own session, idle for a week, stays and is marked');
-  // The runner calls it for its session directory. Only the call is pinned, not how the line is written: marking before
-  // cleaning is the behaviour above, and the call runs at module level, before any session is opened.
-  const entry = readFileSync(new URL('../../../runner/pi-entry.mjs', import.meta.url), 'utf8');
-  assert.match(entry, /prepareSessionDirectory\(sessionDir\)/, 'pi-entry prepares its HOME session directory');
+  // Outside ~/.bot/pi-sessions (a project computer keeps its sessions next to other Pi state) nothing is marked or removed.
+  const state = join(base, 'cli-state', 'pi', 'key'), sessions = join(state, 'sessions'), skills = join(state, 'skills');
+  mkdirSync(sessions, { recursive: true }); mkdirSync(skills); utimesSync(skills, old, old);
+  assert.deepEqual(prepareSessionDirectory(sessions, now), []);
+  assert.deepEqual([readdirSync(state).sort(), readdirSync(sessions)], [['sessions', 'skills'], []]);
+  // The runner calls it for its session directory: only an executable call counts, not how the line is written or a comment.
+  const code = readFileSync(new URL('../../../runner/pi-entry.mjs', import.meta.url), 'utf8').replace(/\/\*[\s\S]*?\*\/|^\s*\/\/.*$/gm, '');
+  assert.match(code, /prepareSessionDirectory\(sessionDir\)/, 'pi-entry prepares its HOME session directory');
 });
