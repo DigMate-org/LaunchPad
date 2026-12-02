@@ -1,6 +1,6 @@
 // Shared navigation wraps the existing console; business pages keep their routes and renderers.
 const consoleMedia = matchMedia('(max-width:767px)');
-let consoleOwner = null, consoleRouteKey = null;
+let consoleOwner = null, consoleRouteKey = null, accountMenuRoute = '';
 const consolePositions = new Map();
 // What a project is currently short of, from the installation snapshot: one read per project and page session, because the
 // navigation is redrawn on every route and must not turn a badge into a request per click.
@@ -142,11 +142,13 @@ function syncConsoleNavigation(repo) {
 }
 function syncConsoleShell() {
   const signedIn = !!me && !$('workspace').hidden;
-  // #481: the account menu belongs to the page that opened it. Every shell re-sync is a route or a breakpoint change, so
-  // closing here keeps it from hanging over the page it just navigated to, and from staying open past 767px where its
-  // trigger is hidden (the menu is a sibling of #console-account, not a child of it).
+  // #481: the account menu belongs to the page that opened it, and only lives below the phone breakpoint where
+  // #console-account is visible. Close it on sign-out, route change, or widening past 767px — but do not slam it
+  // shut when an async page load finishes and re-syncs the shell on the same route at the same mobile viewport.
   const accountMenu = $('console-account-menu');
-  if (accountMenu && !accountMenu.hidden) setAccountMenu(false);
+  if (accountMenu && !accountMenu.hidden && (!signedIn || !consoleMedia.matches || accountMenuRoute !== (location.hash || '#/'))) {
+    setAccountMenu(false);
+  }
   document.body.classList.toggle('console-ready', signedIn);
   $('console-sidebar').hidden = !signedIn;
   $('console-mobile-nav').hidden = !signedIn;
@@ -282,6 +284,7 @@ function setAccountMenu(open) {
   const account = $('console-account'), menu = $('console-account-menu');
   if (!account || !menu) return;
   menu.hidden = !open; account.setAttribute('aria-expanded', open ? 'true' : 'false');
+  accountMenuRoute = open ? (location.hash || '#/') : '';
   if (open) menu.querySelector('a, button')?.focus();
 }
 // The mobile bar carries the live assistant state while another console page is open.

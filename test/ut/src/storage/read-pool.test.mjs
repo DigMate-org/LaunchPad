@@ -210,3 +210,36 @@ test('Store.optimize runs bounded PRAGMA optimize safely on the single writer an
   assert.equal(nested.ok, false);
   assert.equal(nested.error, 'busy_or_closed');
 });
+
+test('Store.readTransaction enforces read-only contract against nested writes, transactions, and afterCommit hooks', t => {
+  const { store } = fileStore(t, { readWorkers: 0 });
+  store.run("INSERT INTO settings VALUES('ro_check', 'ok')");
+
+  // Nested readTransaction works and sees consistent reads.
+  const val = store.readTransaction(() => store.readTransaction(() => store.get("SELECT value FROM settings WHERE key='ro_check'")?.value));
+  assert.equal(val, 'ok');
+
+  // Calling write primitives inside readTransaction fails cleanly and rolls back without corrupting transaction state.
+  assert.throws(
+    () => store.readTransaction(() => store.run("INSERT INTO settings VALUES('bad', '1')")),
+    /readTransaction/,
+  );
+  assert.throws(
+    () => store.readTransaction(() => store.transaction(() => store.run("INSERT INTO settings VALUES('bad2', '1')"))),
+    /readTransaction/,
+  );
+  assert.throws(
+    () => store.readTransaction(() => store.afterCommit(() => {})),
+    /readTransaction/,
+  );
+
+  // Store remains healthy for subsequent write transactions and readTransaction nested inside a write transaction.
+  let committed = false;
+  store.transaction(() => {
+    store.afterCommit(() => { committed = true; });
+    assert.equal(store.readTransaction(() => store.get("SELECT value FROM settings WHERE key='ro_check'")?.value), 'ok');
+    store.run("INSERT INTO settings VALUES('after_ro', 'yes')");
+  });
+  assert.equal(committed, true);
+  assert.equal(store.get("SELECT value FROM settings WHERE key='after_ro'")?.value, 'yes');
+});

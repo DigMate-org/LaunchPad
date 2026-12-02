@@ -96,6 +96,7 @@ export class Store implements ReadStore {
   readonly readPool: SqliteReadPool | null;
   private readonly authorizationGuard = new AsyncLocalStorage<() => void>();
   private transactionDepth = 0;
+  private readOnlyTransaction = false;
   private transactionStatements = 0;
   private transactionSlowReported = false;
   private commitHooks: (() => void)[][] = [];
@@ -497,8 +498,10 @@ export class Store implements ReadStore {
     const txStarted = this.now();
     this.db.exec('BEGIN DEFERRED');
     this.transactionDepth = 1;
+    this.readOnlyTransaction = true;
     this.transactionStatements = 0;
     this.transactionSlowReported = false;
+    this.commitHooks = [];
     try {
       const result = fn();
       this.db.exec('COMMIT');
@@ -509,8 +512,10 @@ export class Store implements ReadStore {
     } finally {
       const statements = this.transactionStatements, childReported = this.transactionSlowReported;
       this.transactionDepth = 0;
+      this.readOnlyTransaction = false;
       this.transactionStatements = 0;
       this.transactionSlowReported = false;
+      this.commitHooks = [];
       if (!childReported) this.logSlow(this.now() - txStarted, 'transaction', () => `(${statements ? `${statements} statements, ` : ''}read snapshot)`);
     }
   }
@@ -537,6 +542,7 @@ export class Store implements ReadStore {
   get(sql: string, ...args: SQLInputValue[]): Row | undefined { return this.measure('get', sql, () => this.db.prepare(sql).get(...args)); }
   all(sql: string, ...args: SQLInputValue[]): Row[] { return this.measure('all', sql, () => this.db.prepare(sql).all(...args)); }
   run(sql: string, ...args: SQLInputValue[]) {
+    if (this.readOnlyTransaction) throw new Error('Store.run() cannot be called inside readTransaction()');
     if (!this.transactionDepth) this.authorizationGuard.getStore()?.();
     return this.measure('run', sql, () => this.db.prepare(sql).run(...args));
   }
@@ -545,10 +551,12 @@ export class Store implements ReadStore {
   checkAuthorization(): void { this.authorizationGuard.getStore()?.(); }
   /** Runs a side effect (such as unlinking deleted files) immediately, or once the outermost transaction commits. */
   afterCommit(fn: () => void): void {
+    if (this.readOnlyTransaction) throw new Error('Store.afterCommit() cannot be called inside readTransaction()');
     if (!this.transactionDepth) { fn(); return; }
     this.commitHooks.at(-1)!.push(fn);
   }
   transaction<T>(fn: () => T): T {
+    if (this.readOnlyTransaction) throw new Error('Store.transaction() cannot be nested inside readTransaction()');
     if (this.transactionDepth) {
       const savepoint = 'nested_' + randomId(); this.db.exec('SAVEPOINT ' + savepoint);
       const hooks: (() => void)[] = [];

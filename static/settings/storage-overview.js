@@ -131,7 +131,8 @@ function storageRuntimeCard(runtime, count, time) {
   const sqlHours = new Map((slowSql?.hours ?? []).map(item => [item.hour, item]));
   const mergedHours = [...new Set([...stallHours.keys(), ...sqlHours.keys()])].sort((a, b) => b.localeCompare(a)).slice(0, 24);
   if (mergedHours.length) {
-    section.append(element('h3', '按小时汇总（最近 24 小时）'));
+    const hourlySection = element('div', '', 'storage-runtime-section');
+    hourlySection.append(element('h3', '按小时汇总（最近 24 小时）'));
     const hourlyTable = costTable(['时段', '阻塞次数', '累计阻塞', '最大 / P95', '慢请求', '主线程慢 SQL', 'Worker 慢 SQL']);
     hourlyTable.wrap.classList.add('storage-runtime-table');
     for (const hour of mergedHours) {
@@ -149,14 +150,16 @@ function storageRuntimeCard(runtime, count, time) {
       ]) tr.append(element('td', cell));
       hourlyTable.body.append(tr);
     }
-    section.append(hourlyTable.wrap);
+    hourlySection.append(hourlyTable.wrap);
+    section.append(hourlySection);
   } else {
     section.append(note('最近 24 小时内未记录事件循环阻塞或慢 SQL。'));
   }
 
   const topStatements = Array.isArray(slowSql?.top_statements) ? slowSql.top_statements : [];
   if (topStatements.length) {
-    section.append(element('h3', '慢 SQL 语句 Top 10（按累计耗时）'));
+    const sqlSection = element('div', '', 'storage-runtime-section');
+    sqlSection.append(element('h3', '慢 SQL 语句 Top 10（按累计耗时）'));
     const sqlTable = costTable(['来源', '操作', '次数', '累计耗时', '最大 / P95', 'SQL 指纹']);
     sqlTable.wrap.classList.add('storage-sql-table');
     for (const item of topStatements) {
@@ -176,7 +179,8 @@ function storageRuntimeCard(runtime, count, time) {
       );
       sqlTable.body.append(tr);
     }
-    section.append(sqlTable.wrap);
+    sqlSection.append(sqlTable.wrap);
+    section.append(sqlSection);
   }
 
   const windowHours = slowSql?.window_hours ?? stalls?.window_hours ?? 24;
