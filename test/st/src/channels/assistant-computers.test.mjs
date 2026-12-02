@@ -485,4 +485,10 @@ test('in an assistant computer, HOME is the persistent mount and package caches 
   assert.match(assistant.PATH, /^\/home\/assistant\/\.local\/bin:/);
   assert.equal(project.HOME, '/workspace/home'); assert.equal(project.XDG_CACHE_HOME, undefined);
   assert.equal(project.BOT_BROWSER_EXECUTABLE, '/usr/local/bin/bot-chromium');
+  // #1463: the Pi agent the runner starts with this environment knows it is on an assistant computer, so its sessions live
+  // in the persistent HOME (runner/session-store.mjs) and survive the computer's removal on a control-plane start.
+  assert.equal(assistant.BOT_COMPUTER_KIND, 'assistant'); assert.equal(project.BOT_COMPUTER_KIND, undefined);
+  const paths = env => JSON.parse(execFileSync(process.execPath, ['--input-type=module', '-e', "const p = await import('./runner/paths.mjs'); const s = await import('./runner/session-store.mjs'); process.stdout.write(JSON.stringify({ assistant: p.assistant, sessions: await s.piSessionDirectory({ assistant: p.assistant, home: '/tmp', nativeDir: '/workspace/tasks/x/cli-state/pi/k', key: 'k' }) }));"], { env, encoding: 'utf8' }));
+  assert.deepEqual(paths(assistant), { assistant: true, sessions: '/tmp/.bot/pi-sessions/k' }, 'the agent process keeps its sessions in HOME');
+  assert.deepEqual(paths(project), { assistant: false, sessions: '/workspace/tasks/x/cli-state/pi/k/sessions' });
 });

@@ -27,7 +27,11 @@ const inheritedSecretBroker = process.env.BOT_SECRET_BROKER === '1'
   ? Object.fromEntries(secretBrokerKeys.filter(key => process.env[key] !== undefined).map(key => [key, process.env[key]])) : {};
 const inheritedLocalSecrets = local
   ? Object.fromEntries(['BOT_SECRET_GATEWAY_URL', 'BOT_SECRET_GRANT'].filter(key => process.env[key] !== undefined).map(key => [key, process.env[key]])) : {};
-export const environment = { LANG:'C.UTF-8', ...projectEnvironment, ...localEnvironment, ...caches, ...inheritedSsh, ...inheritedSecretBroker, ...inheritedLocalSecrets,
+// The computer kind goes on to every process the runner starts. The Pi agent (runner/pi-entry.mjs) reads it to keep its
+// session files in the persistent HOME of an assistant computer, so a turn paused for an update (#1463) reopens its session
+// on the next computer instead of starting over.
+const computerKind = assistant ? { BOT_COMPUTER_KIND: 'assistant' } : {};
+export const environment = { LANG:'C.UTF-8', ...projectEnvironment, ...localEnvironment, ...caches, ...computerKind, ...inheritedSsh, ...inheritedSecretBroker, ...inheritedLocalSecrets,
   ...(process.env.BOT_BROWSER_EXECUTABLE ? { BOT_BROWSER_EXECUTABLE: process.env.BOT_BROWSER_EXECUTABLE } : {}),
   ...(/^[a-f0-9]{48}$/.test(process.env.BOT_OPERATION_ID || '') ? { BOT_OPERATION_ID: process.env.BOT_OPERATION_ID } : {}),
   PATH:`${local ? dirname(process.execPath) + ':' : ''}${userBins}:${preinstalledBins}:/usr/local/bin:/usr/bin:/bin${assistant ? '' : ':/opt/project-tools/bin'}`, HOME:home, TMPDIR:local ? workspaceRoot + '/tmp' : '/tmp',

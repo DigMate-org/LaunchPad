@@ -4,7 +4,7 @@ import {startCredentialHelperServer} from './credential-helper.mjs';
 import {buildGitConfigEnv} from './git-credential-bot.mjs';
 import { localCommandResult, prepareLocalResults } from './tool-results.mjs';
 import {readFile,writeFile,rename,unlink,appendFile,mkdir} from 'node:fs/promises';
-import {piSessionDirectory} from './session-store.mjs';
+import {piSessionDirectory,dropOtherSessions} from './session-store.mjs';
 import {randomBytes} from 'node:crypto';
 import {createAgentSession,createExtensionRuntime,DefaultResourceLoader,createBashTool,createCodingTools,ModelRuntime,SessionManager,SettingsManager,estimateTokens} from '@earendil-works/pi-coding-agent';
 import {workspace as runnerWorkspace,notSelected} from './workspace.mjs';
@@ -34,6 +34,8 @@ const sessionStore=/^[a-f0-9]{48}$/.test(config.session_store??'')?join(dirname(
 const sessionKey=String(config.session_key??'session').replace(/[^a-zA-Z0-9_-]/g,'');
 const nativeDir=join(sessionStore,'cli-state','pi',sessionKey);
 const sessionDir=await piSessionDirectory({assistant,home:homeDirectory,nativeDir,key:sessionKey});
+// Sessions in an assistant's persistent HOME are not removed with the turn: keep only the one this turn uses.
+const sessionsInHome=sessionDir!==join(nativeDir,'sessions');
 let credentialHelper;
 
 if(local)config.system+='\nLocal execution: this is a host process, not a container. Stay inside your task workspace and project notes. Never search the host root filesystem or inspect unrelated projects or credentials. Never use pkill, killall or process-name-wide termination. Use keep_background for servers; the manager cleans your task processes when you finish. Read ../notes/environment.md for verified local tooling.';
@@ -214,8 +216,9 @@ try{
     const bound=config.native_session,file=typeof bound?.file==='string'?resolve(bound.file):'';
     if(!config.native_fresh&&file.endsWith('.jsonl')&&dirname(file)===resolve(sessionDir)&&existsSync(file))try{
       const manager=SessionManager.open(file,sessionDir,cwd);
-      if(manager.getSessionId()===bound.id)return {manager,mode:'native_resume'};
+      if(manager.getSessionId()===bound.id){if(sessionsInHome)dropOtherSessions(sessionDir,file);return {manager,mode:'native_resume'};}
     }catch{}
+    if(sessionsInHome)dropOtherSessions(sessionDir);
     return {manager:SessionManager.create(cwd,sessionDir),mode:config.native_fresh?'fresh_evaluation':bound?.id?'rebuilt_from_task_records':'new_session'};
   }
   function mapSkillPath(containerPath,skillSet){
