@@ -95,6 +95,7 @@ test('the Deploy step pulls, runs the safe shutdown, and only then recreates; th
   // only warns.
   assert.match(script, /if timeout -k \d+s \d+m docker compose exec -T bot node dist\/safe-shutdown\.js[^\n]*; then/);
   assert.match(script, /::warning title=Safe shutdown incomplete::/);
+  assert.match(script, /::warning title=Safe shutdown skipped::bot is not running/, 'a bot that is not running is reported too');
   // A failed deployment that left the old bot running lifts its pause.
   assert.match(script, /trap '[^']*lift_pause[^']*' EXIT/);
   assert.match(script, /lift_pause\(\) \{[\s\S]*?safe-shutdown\.js --cancel/);

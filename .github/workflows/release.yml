@@ -276,6 +276,8 @@ jobs:
               if [ "$code" = 3 ]; then paused_bot=$bot_before; fi
               echo "::warning title=Safe shutdown incomplete::exit $code; work that did not pause keeps the interrupted handling of a restart"
             fi
+          else
+            echo "::warning title=Safe shutdown skipped::bot is not running, so nothing was paused before the recreate"
           fi
           # Recreate every service from this release's compose.yaml, so running this job again converges whatever an
           # interrupted deployment left. A release changes every image tag, so every container is recreated anyway and a
