@@ -1,6 +1,6 @@
 import { test, expect } from '@playwright/test';
 import { rmSync } from 'node:fs';
-import { harness, setup, account, repository, testPassword } from '../../fixtures/helpers.mjs';
+import { harness, setup, account, repository } from '../../fixtures/helpers.mjs';
 
 // #357 acceptance item 5: the audit card is 100 rows of one undifferentiated list. A reader who wants to know
 // "who applied a role here" has to read every row, and on a phone the card is longer than any task. This slice adds
@@ -18,6 +18,10 @@ const login = async (page, admin, username, password) => {
 test('the audit card filters by action code and shows the rest 20 rows at a time', async ({ page }) => {
   const h = await harness(undefined, manager), errors = [];
   page.on('pageerror', error => errors.push(error.message));
+  let auditRequests = 0;
+  page.on('request', request => {
+    if (new URL(request.url()).pathname === '/api/audit') auditRequests++;
+  });
   try {
     const { admin, password } = await setup(h), a = await account(admin);
     await repository(admin, a.id, '101');
@@ -37,6 +41,7 @@ test('the audit card filters by action code and shows the rest 20 rows at a time
     const more = card.getByRole('button', { name: /加载更多/ });
     // A first page instead of the whole card: 20 of 25.
     await expect(rows).toHaveCount(20);
+    const initialAuditRequests = auditRequests;
     await expect(more).toContainText('还有 5 条');
     await expect(card).toContainText('已显示 20 / 25 条');
     await more.click();
@@ -54,16 +59,13 @@ test('the audit card filters by action code and shows the rest 20 rows at a time
     await expect(roleChip).toHaveText('按角色配置执行 8');
     await expect(card.locator('[data-audit-filter="启用项目"]')).toHaveText('启用项目 15');
     await expect(card.getByRole('button', { name: /^启用项目/ })).toHaveCount(1);
-    // roleChip only filters the rows already read; it sends no request and shows every matching row.
-    const before = await page.evaluate(() => performance.getEntriesByType('resource').length);
+    // The chip filters the rows already read and shows every matching row.
     await roleChip.click();
     await expect(roleChip).toHaveAttribute('aria-pressed', 'true');
     await expect(all).toHaveAttribute('aria-pressed', 'false');
     await expect(rows).toHaveCount(8);
     for (const row of await rows.all()) await expect(row).toHaveAttribute('data-audit-row', 'roles.apply');
     await expect(card).toContainText('已显示 8 / 25 条');
-    const after = await page.evaluate(() => performance.getEntriesByType('resource').length);
-    expect(after).toBe(before);
     // A filter with more rows than one page pages on its own, and the count follows the filter.
     // The grouped chip shows every row under its name, whichever code wrote it.
     await card.locator('[data-audit-filter="启用项目"]').click();
@@ -75,6 +77,8 @@ test('the audit card filters by action code and shows the rest 20 rows at a time
     await all.click();
     await expect(rows).toHaveCount(20);
     await expect(more).toBeVisible();
+    // Page resources can finish loading during these interactions. Count requests for the audit data itself.
+    expect(auditRequests).toBe(initialAuditRequests);
     // Each row's 技术信息 toggle names its row for a screen reader; the visible text stays 技术信息.
     await expect(card.locator('summary').first()).toHaveText('技术信息');
     await expect(card.locator('summary').first()).toHaveAttribute('aria-label', /^技术信息：(启用项目|按角色配置执行|管理助手操作成功)$/);
