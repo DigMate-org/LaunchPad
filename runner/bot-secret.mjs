@@ -132,6 +132,12 @@ function formatError(res) {
   if (code === 'secret_untrusted_denied') {
     return `${code}: untrusted checkout is not allowed to access or modify this secret environment`;
   }
+  if (code === 'secret_environment_forbidden') {
+    return `${code}: this grant is not authorized to access the requested secret environment`;
+  }
+  if (code === 'secret_write_forbidden') {
+    return `${code}: this grant is read-only and cannot create or modify secret environments`;
+  }
   if (code === 'secret_caller_denied' || code === 'secret_grant_invalid') {
     return `${code}: this process does not hold an active secret grant`;
   }

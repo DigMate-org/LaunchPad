@@ -231,7 +231,7 @@ export interface SshTargetView {
 }
 /** What the manager and the computer receive with a call that starts processes (runner/ssh-config.mjs validates it). */
 export interface SshGrantPayload { grant: string; targets: SshTargetView[]; allowed: string[]; limits?: SshGrantTunnelLimits }
-export interface SshGrantOptions { store: Store; repository: string; task: string; role?: string; trusted: boolean; live: () => boolean }
+export interface SshGrantOptions { store: Store; repository: string; task: string; role?: string; trusted: boolean; live: () => boolean; allowedAliases?: readonly string[] }
 
 /** Model-facing / UI-facing metadata for an SSH target authorized in an assistant computer (never carries real host/port/jump/key). */
 export interface AssistantSshTarget {
@@ -495,7 +495,15 @@ export class SshAccess {
 
   /** A grant for one project-computer run, or null when the project has no verified key-only SSH host. close() ends it and its tunnels. */
   issue(options: SshGrantOptions): { payload: SshGrantPayload; close: () => void } | null {
-    const rows = projectTargets(options.store, options.repository).filter(isVerifiedKeyTarget);
+    let rows = projectTargets(options.store, options.repository).filter(isVerifiedKeyTarget);
+    if (options.allowedAliases !== undefined) {
+      const allowedAliases = new Set(
+        options.allowedAliases
+          .map(alias => (typeof alias === 'string' ? alias.trim().toLowerCase() : ''))
+          .filter(Boolean),
+      );
+      rows = rows.filter(row => allowedAliases.has(String(row.alias ?? '').toLowerCase()));
+    }
     if (!rows.length) return null;
     const allowed = rows.filter(row => permits(row, options.trusted));
     const secret = 'rsg_' + randomBytes(32).toString('base64url'), key = digest(secret);

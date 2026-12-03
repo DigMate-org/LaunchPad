@@ -4,14 +4,23 @@ import { SECRET_GRANT_RE, type SecretGrantPayload } from '../../runner/secret-co
 import { HttpError, fields, object } from '../core/security.js';
 import type { Store } from '../storage/database.js';
 import {
+  SECRET_VAR_NAME_RE,
   addProjectSecretVariables,
   listProjectSecretEnvironments,
   projectSecretsConsolePath,
   resolveProjectSecretEnv,
   resolveProjectSecretValue,
+  validateSecretEnvironmentName,
+  validateSecretVariableName,
 } from './secrets.js';
 
 export type { SecretGrantPayload };
+
+export interface EphemeralSecretEnvironment {
+  /** Reserved internal environment name starting with `__` (never collides with user environments, omitted from list). */
+  name: string;
+  variables: Record<string, string>;
+}
 
 export interface ProjectSecretGrantOptions {
   store: Store;
@@ -20,6 +29,12 @@ export interface ProjectSecretGrantOptions {
   role?: string;
   trusted: boolean;
   live: () => boolean;
+  /** Optional explicit allowlist of environment names (case-insensitive). Empty array denies all persisted environments. */
+  allowedEnvironments?: readonly string[];
+  /** Whether /v1/secrets/add is permitted for this grant (default true). Read-only board collections set false. */
+  allowAdd?: boolean;
+  /** Optional in-memory ephemeral environment (e.g. single-repo read-only GitHub token) cleared on revoke. */
+  ephemeralEnvironment?: EphemeralSecretEnvironment;
 }
 
 export interface AssistantSecretProject {
@@ -52,6 +67,13 @@ interface ProjectSecretGrant extends BaseSecretGrant {
   kind: 'project';
   repository: string;
   trusted: boolean;
+  allowedEnvironments?: Set<string>;
+  allowAdd: boolean;
+  ephemeralEnvironment?: {
+    name: string;
+    nameLower: string;
+    variables: Map<string, { name: string; value: string }>;
+  };
 }
 
 interface AssistantSecretGrant extends BaseSecretGrant {
@@ -95,11 +117,41 @@ export class SecretAccess {
     const defaultProject = typeof repoRow?.full_name === 'string' && repoRow.full_name.trim()
       ? repoRow.full_name.trim()
       : undefined;
+    let allowedEnvironments: Set<string> | undefined;
+    if (options.allowedEnvironments !== undefined) {
+      allowedEnvironments = new Set(
+        options.allowedEnvironments
+          .map(name => (typeof name === 'string' ? name.trim().toLowerCase() : ''))
+          .filter(Boolean),
+      );
+    }
+    let ephemeralEnvironment: ProjectSecretGrant['ephemeralEnvironment'];
+    if (options.ephemeralEnvironment) {
+      const envName = options.ephemeralEnvironment.name.trim();
+      if (!/^__[A-Za-z0-9_]{1,60}$/.test(envName)) {
+        throw new Error('invalid_ephemeral_secret_environment');
+      }
+      const variables = new Map<string, { name: string; value: string }>();
+      for (const [rawVarName, rawVal] of Object.entries(options.ephemeralEnvironment.variables)) {
+        if (!SECRET_VAR_NAME_RE.test(rawVarName) || typeof rawVal !== 'string') {
+          throw new Error('invalid_ephemeral_secret_variable');
+        }
+        variables.set(rawVarName.toLowerCase(), { name: rawVarName, value: rawVal });
+      }
+      ephemeralEnvironment = {
+        name: envName,
+        nameLower: envName.toLowerCase(),
+        variables,
+      };
+    }
     const grant: ProjectSecretGrant = {
       kind: 'project',
       store: options.store,
       repository: options.repository,
       trusted: options.trusted === true,
+      allowedEnvironments,
+      allowAdd: options.allowAdd !== false,
+      ephemeralEnvironment,
       live: options.live,
       key,
       auditActor: 'task:' + options.task,
@@ -191,6 +243,9 @@ export class SecretAccess {
 
   private revoke(grant: SecretGrant): void {
     grant.closed = true;
+    if (grant.kind === 'project' && grant.ephemeralEnvironment) {
+      grant.ephemeralEnvironment.variables.clear();
+    }
     if (this.grants.get(grant.key) === grant) this.grants.delete(grant.key);
   }
 
@@ -368,7 +423,10 @@ export class SecretAccess {
             reply(200, { ok: true, scope: grant.kind, projects });
             return;
           }
-          const environments = listProjectSecretEnvironments(grant.store, resolved.project.id, { trusted, environment: envFilter });
+          const allEnvironments = listProjectSecretEnvironments(grant.store, resolved.project.id, { trusted, environment: envFilter });
+          const environments = grant.kind === 'project' && grant.allowedEnvironments !== undefined
+            ? allEnvironments.filter(env => grant.allowedEnvironments!.has(env.name.toLowerCase()))
+            : allEnvironments;
           reply(200, {
             ok: true,
             scope: grant.kind,
@@ -390,6 +448,38 @@ export class SecretAccess {
           if (resolved.mode !== 'single') {
             reply(400, { ok: false, error: 'project_required' });
             return;
+          }
+          if (
+            grant.kind === 'project'
+            && grant.ephemeralEnvironment
+            && typeof rawBody.environment === 'string'
+            && rawBody.environment.trim().toLowerCase() === grant.ephemeralEnvironment.nameLower
+          ) {
+            const varName = validateSecretVariableName(rawBody.variable, 'variable');
+            const hit = grant.ephemeralEnvironment.variables.get(varName.toLowerCase());
+            if (!hit) {
+              reply(404, { ok: false, error: 'secret_var_not_found' });
+              return;
+            }
+            this.audit(grant, 'project_secret.read', `${grant.ephemeralEnvironment.name}/${hit.name}`, resolved.project.id);
+            reply(200, {
+              ok: true,
+              repository_id: resolved.project.id,
+              project: resolved.project.full_name,
+              environment: grant.ephemeralEnvironment.name,
+              variable: hit.name,
+              is_secret: true,
+              value: hit.value,
+            });
+            return;
+          }
+          if (grant.kind === 'project' && grant.allowedEnvironments !== undefined) {
+            const envName = validateSecretEnvironmentName(rawBody.environment, 'environment');
+            if (!grant.allowedEnvironments.has(envName.toLowerCase())) {
+              this.audit(grant, 'project_secret.get.denied', envName, resolved.project.id);
+              reply(403, { ok: false, error: 'secret_environment_forbidden', field: 'environment' });
+              return;
+            }
           }
           const trusted = grant.kind === 'assistant' ? true : grant.trusted;
           const found = resolveProjectSecretValue(grant.store, resolved.project.id, rawBody.environment, rawBody.variable, { trusted });
@@ -417,6 +507,56 @@ export class SecretAccess {
             reply(400, { ok: false, error: 'project_required' });
             return;
           }
+          if (
+            grant.kind === 'project'
+            && grant.ephemeralEnvironment
+            && typeof rawBody.environment === 'string'
+            && rawBody.environment.trim().toLowerCase() === grant.ephemeralEnvironment.nameLower
+          ) {
+            let filter: Set<string> | null = null;
+            if (rawBody.only !== undefined) {
+              if (!Array.isArray(rawBody.only) || rawBody.only.length > 100) {
+                reply(400, { ok: false, error: 'invalid_field', field: 'only' });
+                return;
+              }
+              filter = new Set(rawBody.only.map((item, idx) => validateSecretVariableName(item, `only[${idx}]`).toLowerCase()));
+            }
+            const variables: Record<string, string> = {};
+            const secretNames: string[] = [];
+            for (const [lower, item] of grant.ephemeralEnvironment.variables.entries()) {
+              if (filter && !filter.has(lower)) continue;
+              variables[item.name] = item.value;
+              secretNames.push(item.name);
+            }
+            if (filter) {
+              for (const wanted of filter) {
+                if (!grant.ephemeralEnvironment.variables.has(wanted)) {
+                  reply(404, { ok: false, error: 'secret_var_not_found' });
+                  return;
+                }
+              }
+            }
+            this.audit(grant, 'project_secret.env', grant.ephemeralEnvironment.name, resolved.project.id);
+            reply(200, {
+              ok: true,
+              repository_id: resolved.project.id,
+              project: resolved.project.full_name,
+              environment: grant.ephemeralEnvironment.name,
+              variables,
+              secret_names: secretNames,
+              pending: [],
+              console_path: projectSecretsConsolePath(resolved.project.id),
+            });
+            return;
+          }
+          if (grant.kind === 'project' && grant.allowedEnvironments !== undefined) {
+            const envName = validateSecretEnvironmentName(rawBody.environment, 'environment');
+            if (!grant.allowedEnvironments.has(envName.toLowerCase())) {
+              this.audit(grant, 'project_secret.env.denied', envName, resolved.project.id);
+              reply(403, { ok: false, error: 'secret_environment_forbidden', field: 'environment' });
+              return;
+            }
+          }
           const trusted = grant.kind === 'assistant' ? true : grant.trusted;
           const envData = resolveProjectSecretEnv(grant.store, resolved.project.id, rawBody.environment, {
             trusted,
@@ -438,6 +578,11 @@ export class SecretAccess {
 
         // route === 'add'
         fields(rawBody, ['project', 'environment', 'description', 'variables']);
+        if (grant.kind === 'project' && !grant.allowAdd) {
+          this.audit(grant, 'project_secret.add.denied', String(rawBody.environment ?? 'unknown'), grant.repository);
+          reply(403, { ok: false, error: 'secret_write_forbidden' });
+          return;
+        }
         if (grant.kind === 'project' && !grant.trusted) {
           this.audit(grant, 'project_secret.add.denied', String(rawBody.environment ?? 'unknown'), grant.repository);
           reply(403, { ok: false, error: 'secret_untrusted_denied' });

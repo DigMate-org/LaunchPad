@@ -22,6 +22,10 @@ export interface RunningConsolidations {
 export interface RunningWebhooks {
   workingForProject(repositoryId: string): Promise<unknown>[];
 }
+export interface RunningBoards {
+  workingForProject(repositoryId: string): Promise<unknown>[];
+  removeProject?(repositoryId: string): Promise<void>;
+}
 const finished = "('succeeded','pr_opened','completed','cancelled','superseded','failed')";
 
 // Removes everything that belongs only to this repository, children before parents (no foreign key cascades on delete).
@@ -77,6 +81,9 @@ export function deleteProjectRecords(store: Store, id: string, options: { files?
     ['DELETE FROM project_memories WHERE repository_id=?', 1],
     ['DELETE FROM project_admin_assignments WHERE repository_id=?', 1], ['DELETE FROM repo_integrations WHERE repository_id=?', 1],
     ['DELETE FROM github_repository_collaborators WHERE repository_id=?', 1], ['DELETE FROM github_repository_assignees WHERE repository_id=?', 1], ['DELETE FROM github_repository_member_cache WHERE repository_id=?', 1],
+    ['DELETE FROM public_board_extension_runs WHERE repository_id=?', 1],
+    ['DELETE FROM public_board_extension_versions WHERE extension_id IN (SELECT id FROM public_board_extensions WHERE repository_id=?)', 1],
+    ['DELETE FROM public_board_extensions WHERE repository_id=?', 1],
     ['DELETE FROM public_board_settings WHERE repository_id=?', 1], ['DELETE FROM public_board_consents WHERE repository_id=?', 1], ['DELETE FROM public_board_jobs WHERE repository_id=?', 1], ['DELETE FROM installed_repositories WHERE repository_id=?', 1], ['DELETE FROM repositories WHERE id=?', 1]];
   // Clear group bindings pointing at this project's own models before deleting models, bumping revision and auditing just like releaseModel().
   if (store.hasTable('channel_service_bindings') && store.hasTable('models') && store.all('PRAGMA table_info(channel_service_bindings)').some(c => c.name === 'model_id')) {
@@ -114,7 +121,7 @@ export function deleteProjectRecords(store: Store, id: string, options: { files?
 // Both project-removal endpoints share environment and record cleanup. Off-installation removal first checks GitHub.
 export class ProjectRemoval {
   constructor(readonly store: Store, readonly installations?: InstallationSync, readonly projects?: ProjectService, readonly engine?: RunningTasks,
-    readonly settleMs = 120_000, readonly projectTools?: ProjectToolsService, readonly consolidation?: RunningConsolidations, readonly webhooks?: RunningWebhooks) {}
+    readonly settleMs = 120_000, readonly projectTools?: ProjectToolsService, readonly consolidation?: RunningConsolidations, readonly webhooks?: RunningWebhooks, readonly boards?: RunningBoards) {}
   async api(user: Actor, method: string, url: URL, input: Json): Promise<Json | undefined> {
     // The legacy local removal endpoint must also remove the environment and notes, rather than only database rows.
     const local = /^\/api\/projects\/([1-9]\d*)$/.exec(url.pathname);
@@ -220,11 +227,13 @@ export class ProjectRemoval {
       catch { this.store.audit(user.id, 'repository.skill_store_removal_failed', id, id); }
       try { sweepUnreferencedSyncBlobs(this.store); }
       catch { this.store.audit(user.id, 'repository.sync_blobs_removal_failed', id, id); }
+      try { await this.boards?.removeProject?.(id); }
+      catch { this.store.audit(user.id, 'repository.public_board_removal_failed', id, id); }
       return removed;
     } finally { this.projects?.endRemoval(id); }
   }
   private working(id: string): Promise<unknown>[] {
-    return [...(this.engine?.working(id) || []), ...(this.consolidation?.workingForProject(id) || []), ...(this.webhooks?.workingForProject(id) || [])];
+    return [...(this.engine?.working(id) || []), ...(this.consolidation?.workingForProject(id) || []), ...(this.webhooks?.workingForProject(id) || []), ...(this.boards?.workingForProject(id) || [])];
   }
   private async settled(id: string): Promise<boolean> {
     const work = this.working(id); if (!work.length) return true;

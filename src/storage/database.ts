@@ -318,6 +318,73 @@ export class Store implements ReadStore {
       updated_at: 'TEXT',
       updated_by: 'TEXT',
     });
+    // Versioned project public-board extensions, immutable script/asset versions, and deterministic run history (#1541).
+    this.db.exec(`CREATE TABLE IF NOT EXISTS public_board_extensions(
+        id TEXT PRIMARY KEY,
+        repository_id TEXT NOT NULL,
+        slug TEXT NOT NULL,
+        title TEXT NOT NULL,
+        sort_order INTEGER NOT NULL DEFAULT 100,
+        enabled INTEGER NOT NULL DEFAULT 1 CHECK(enabled IN (0,1)),
+        render_mode TEXT NOT NULL DEFAULT 'declarative' CHECK(render_mode IN ('declarative','custom_app')),
+        active_version INTEGER NOT NULL DEFAULT 1,
+        latest_version INTEGER NOT NULL DEFAULT 1,
+        revision INTEGER NOT NULL DEFAULT 1,
+        triggers_json TEXT NOT NULL DEFAULT '{}',
+        runtime_json TEXT NOT NULL DEFAULT '{}',
+        next_scheduled_at INTEGER,
+        pending_trigger_json TEXT,
+        pending_trigger_at INTEGER,
+        last_collected_at INTEGER,
+        last_status TEXT,
+        last_error TEXT,
+        created_by TEXT NOT NULL,
+        updated_by TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        UNIQUE(repository_id, slug)
+      );
+      CREATE INDEX IF NOT EXISTS idx_public_board_extensions_repo
+        ON public_board_extensions(repository_id, sort_order, slug);
+      CREATE INDEX IF NOT EXISTS idx_public_board_extensions_schedule
+        ON public_board_extensions(enabled, next_scheduled_at);
+      CREATE INDEX IF NOT EXISTS idx_public_board_extensions_pending
+        ON public_board_extensions(enabled, pending_trigger_at);
+      CREATE TABLE IF NOT EXISTS public_board_extension_versions(
+        extension_id TEXT NOT NULL REFERENCES public_board_extensions(id) ON DELETE CASCADE,
+        version INTEGER NOT NULL,
+        content_hash TEXT NOT NULL,
+        entry_command TEXT NOT NULL,
+        files_json TEXT NOT NULL,
+        summary TEXT NOT NULL DEFAULT '',
+        created_by TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        PRIMARY KEY(extension_id, version)
+      );
+      CREATE TABLE IF NOT EXISTS public_board_extension_runs(
+        id TEXT PRIMARY KEY,
+        extension_id TEXT NOT NULL REFERENCES public_board_extensions(id) ON DELETE CASCADE,
+        repository_id TEXT NOT NULL,
+        version INTEGER NOT NULL,
+        mode TEXT NOT NULL CHECK(mode IN ('publish','dry_run')),
+        trigger_kind TEXT NOT NULL CHECK(trigger_kind IN ('webhook','schedule','manual','assistant')),
+        trigger_ref TEXT,
+        status TEXT NOT NULL CHECK(status IN ('queued','running','succeeded','failed','rejected')),
+        started_at INTEGER,
+        finished_at INTEGER,
+        duration_ms INTEGER,
+        output_bytes INTEGER NOT NULL DEFAULT 0,
+        output_files INTEGER NOT NULL DEFAULT 0,
+        log_excerpt TEXT,
+        preview_json TEXT,
+        error_code TEXT,
+        error_message TEXT,
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_public_board_ext_runs_ext
+        ON public_board_extension_runs(extension_id, started_at DESC, id DESC);
+      CREATE INDEX IF NOT EXISTS idx_public_board_ext_runs_repo
+        ON public_board_extension_runs(repository_id, status, started_at DESC);`);
     // Gate/dashboard connection status per repository.
     this.db.exec(`CREATE TABLE IF NOT EXISTS repo_integrations(repository_id TEXT PRIMARY KEY,
         gate_state TEXT NOT NULL DEFAULT 'unknown',gate_detail TEXT NOT NULL DEFAULT '',

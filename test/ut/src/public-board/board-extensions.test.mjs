@@ -1,0 +1,355 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { Store } from '../../../../dist/storage/database.js';
+import {
+  BOARD_EXTENSION_LIMITS,
+  computeExtensionContentHash,
+  createBoardExtension,
+  parseBoardExtensionRuntimeInput,
+  parseBoardExtensionTriggersInput,
+  validateBoardExtensionEntryCommand,
+  validateBoardExtensionFiles,
+  validateBoardExtensionSlug,
+} from '../../../../dist/public-board/extensions.js';
+import {
+  scanPublicBoardBuffer,
+  scanPublicBoardText,
+  validateBoardRelativePath,
+} from '../../../../dist/public-board/security-scan.js';
+import {
+  BOARD_TAB_SCHEMA,
+  isSafePublicBoardUrl,
+  validateBoardTabDocument,
+} from '../../../../dist/public-board/tab-schema.js';
+import {
+  boardExtensionWebhook,
+  claimDueExtensionTriggers,
+  matchExtensionWebhookRule,
+  matchesBranchPattern,
+  matchesWorkflowPattern,
+} from '../../../../dist/public-board/extension-triggers.js';
+import { finalizeBoardStaging, BoardStagingSecurityError } from '../../../../dist/public-board/redaction-worker.js';
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+function memStore(t) {
+  const store = new Store(':memory:', Buffer.alloc(32, 7));
+  t.after(() => store.close());
+  return store;
+}
+
+test('validateBoardExtensionSlug rejects built-in tab names and malformed slugs', () => {
+  assert.equal(validateBoardExtensionSlug('e2e-nightly'), 'e2e-nightly');
+  assert.equal(validateBoardExtensionSlug('  Coverage2  '), 'coverage2');
+  for (const bad of ['overview', 'issues', 'prs', 'ci', '', '-leading', 'has_underscore', 'a/b', 'a'.repeat(33)]) {
+    assert.throws(() => validateBoardExtensionSlug(bad), err => err?.code === 'invalid_board_extension_slug');
+  }
+});
+
+test('validateBoardRelativePath and validateBoardExtensionFiles enforce strict path, size, and secret-in-source rules', () => {
+  assert.deepEqual(validateBoardRelativePath('collect.py'), { ok: true, path: 'collect.py' });
+  assert.deepEqual(validateBoardRelativePath('app/assets/chart.js', { forbidHidden: true }), { ok: true, path: 'app/assets/chart.js' });
+
+  for (const badPath of [
+    '/etc/passwd',
+    '../escape.py',
+    'sub/../escape.py',
+    'a\\b.py',
+    '.env',
+    '.env.production',
+    'config/keys.pem',
+    'tls/server.key',
+    'ssh/id_rsa',
+    '.git/config',
+  ]) {
+    const res = validateBoardRelativePath(badPath);
+    assert.equal(res.ok, false, `expected ${badPath} to be rejected`);
+  }
+  assert.equal(validateBoardRelativePath('.hidden.json', { forbidHidden: true }).ok, false);
+  assert.equal(validateBoardRelativePath('.checkpoint.json', { forbidHidden: false }).ok, true);
+
+  const secret = 'OBS_SUPER_SECRET_KEY_99887766';
+  // UTF-8 secret plaintext rejected at write time.
+  assert.throws(
+    () => validateBoardExtensionFiles([{ path: 'collect.py', content: `AK = "${secret}"\n`, encoding: 'utf8' }], [secret]),
+    err => err?.code === 'board_extension_secret_in_source',
+  );
+  // Base64-encoded secret plaintext also rejected at write time.
+  assert.throws(
+    () => validateBoardExtensionFiles([{ path: 'blob.bin', content: Buffer.from(`token=${secret}`).toString('base64'), encoding: 'base64' }], [secret]),
+    err => err?.code === 'board_extension_secret_in_source',
+  );
+  // Entry command containing secret plaintext rejected.
+  assert.throws(
+    () => validateBoardExtensionEntryCommand(`python3 collect.py --key ${secret}`, [secret]),
+    err => err?.code === 'board_extension_secret_in_source',
+  );
+  // Duplicate case-insensitive paths rejected.
+  assert.throws(
+    () => validateBoardExtensionFiles([
+      { path: 'Collect.py', content: 'print(1)', encoding: 'utf8' },
+      { path: 'collect.py', content: 'print(2)', encoding: 'utf8' },
+    ]),
+    err => err?.code === 'duplicate_board_extension_file',
+  );
+  // Single file > 1 MiB rejected.
+  assert.throws(
+    () => validateBoardExtensionFiles([{ path: 'big.txt', content: 'x'.repeat(BOARD_EXTENSION_LIMITS.max_file_bytes + 1), encoding: 'utf8' }]),
+    err => err?.code === 'board_extension_file_too_large',
+  );
+
+  // Content hash is deterministic regardless of input ordering.
+  const h1 = computeExtensionContentHash('python3 collect.py', [
+    { path: 'b.py', content: '2', encoding: 'utf8' },
+    { path: 'a.py', content: '1', encoding: 'utf8' },
+  ]);
+  const h2 = computeExtensionContentHash('python3 collect.py', [
+    { path: 'a.py', content: '1', encoding: 'utf8' },
+    { path: 'b.py', content: '2', encoding: 'utf8' },
+  ]);
+  assert.equal(h1, h2);
+});
+
+test('scanPublicBoardText / scanPublicBoardBuffer fail-closed on PEM keys, presigned URLs, and credentials', () => {
+  const pem = '-----BEGIN OPENSSH PRIVATE KEY-----\nabcdef\n-----END OPENSSH PRIVATE KEY-----';
+  assert.equal(scanPublicBoardText(pem, 'tab.json')?.code, 'board_output_private_key_blocked');
+
+  const presignedSamples = [
+    'https://bucket.s3.amazonaws.com/report.html?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Signature=deadbeef1234',
+    'https://obs.cn-east-3.myhuaweicloud.com/dm/report.html?AccessKeyId=HPUA123456&Expires=1800000000&Signature=abcd1234',
+    'https://oss.example.com/a.json?OSSAccessKeyId=LTAI12345&Expires=1800000000&Signature=xyz',
+    'https://storage.googleapis.com/b/f?X-Goog-Signature=abc123',
+    'https://acct.blob.core.windows.net/c/f?sv=2024-01-01&se=2026-01-01&sp=r&sig=abcdef123',
+  ];
+  for (const url of presignedSamples) {
+    const v = scanPublicBoardText(JSON.stringify({ url }), 'tab.json');
+    assert.equal(v?.code, 'board_output_presigned_url_blocked', `expected block for ${url}`);
+    assert.ok(!v.reason.includes('deadbeef1234') && !v.reason.includes('HPUA123456'), 'reason must not echo secret value');
+  }
+
+  const secret = 'my_registered_obs_secret_value_123';
+  const vSecret = scanPublicBoardBuffer(Buffer.from([0, 1, 2, ...Buffer.from(secret)]), 'img.bin', [secret]);
+  assert.equal(vSecret?.code, 'board_output_secret_blocked');
+
+  // Clean public JSON passes cleanly.
+  assert.equal(scanPublicBoardText(JSON.stringify({ url: 'https://github.com/octo/hello/actions/runs/123', ok: true }), 'tab.json', [secret]), null);
+});
+
+test('validateBoardTabDocument validates all 5 launchpad.board-tab/v1 component types and rejects unsafe URLs / mismatches', () => {
+  const validDoc = {
+    schema: BOARD_TAB_SCHEMA,
+    generated_at: '2026-12-03T04:00:00Z',
+    summary: '14-day E2E nightly summary',
+    filters: [{ id: 'branch', label: 'Branch', options: ['main', 'release/1.2'], default: 'main' }],
+    sections: [
+      {
+        id: 'overview-kpi',
+        type: 'kpi_strip',
+        title: 'Latest Run',
+        items: [
+          { label: 'Pass rate', value: 91.4, unit: '%', delta: '+2.8%', tone: 'good', url: 'https://github.com/octo/hello/actions/runs/1' },
+          { label: 'Regressions', value: 0, tone: 'neutral' },
+        ],
+      },
+      {
+        id: 'trend',
+        type: 'timeseries',
+        title: 'Daily Trend',
+        x_labels: ['12/01', '12/02'],
+        series: [{ name: 'Pass Rate', values: [88.6, 91.4], unit: '%', tone: 'good' }],
+        runs: [
+          { conclusion: 'success', sha: 'a1b2c3d', url: './pages/run-1.html' },
+          { conclusion: 'success', sha: 'e4f5a6b', url: 'https://github.com/octo/hello/actions/runs/2' },
+        ],
+      },
+      {
+        id: 'matrix',
+        type: 'matrix',
+        title: 'Scenario Matrix',
+        columns: ['12/01', '12/02'],
+        rows: [{
+          group: 'Core',
+          name: 'Memory retrieval',
+          cells: [{ status: 'pass', text: '4.6' }, { status: 'fail', text: '2.1', detail: 'Timeout' }],
+        }],
+      },
+      {
+        id: 'issues',
+        type: 'grouped_table',
+        title: 'Regressions',
+        groups: [{
+          name: 'Product Failures',
+          tone: 'bad',
+          columns: ['Scenario', 'Link'],
+          rows: [['Export PDF', { text: 'Inspect', url: 'https://github.com/octo/hello/actions/runs/2', tone: 'bad' }]],
+        }],
+      },
+      {
+        id: 'coverage',
+        type: 'breakdown_tree',
+        title: 'Coverage Tree',
+        metrics: ['lines', { id: 'branches', label: 'Branches', unit: '%' }],
+        entries: [{
+          path: 'src/',
+          values: { lines: 84.2, branches: 71.0 },
+          children: [{ path: 'src/core.ts', values: { lines: 92.1, branches: 80.5 } }],
+        }],
+      },
+    ],
+  };
+
+  const okRes = validateBoardTabDocument(validDoc);
+  assert.equal(okRes.ok, true);
+  if (okRes.ok) {
+    assert.equal(okRes.summary.section_count, 5);
+    assert.equal(okRes.summary.filter_count, 1);
+  }
+
+  // Unsafe URLs rejected.
+  assert.equal(isSafePublicBoardUrl('javascript:alert(1)').ok, false);
+  assert.equal(isSafePublicBoardUrl('data:text/html,<script>1</script>').ok, false);
+  assert.equal(isSafePublicBoardUrl('https://user:pass@example.com/').ok, false);
+  assert.equal(isSafePublicBoardUrl('https://obs.example.com/f?X-Amz-Signature=abc').ok, false);
+  assert.equal(isSafePublicBoardUrl('../escape.html').ok, false);
+
+  // Length mismatch in timeseries & matrix rejected.
+  const badSeries = structuredClone(validDoc);
+  badSeries.sections[1].series[0].values = [90];
+  const badRes = validateBoardTabDocument(badSeries);
+  assert.equal(badRes.ok, false);
+  if (!badRes.ok) assert.ok(badRes.errors.some(e => e.code === 'length_mismatch'));
+
+  // Unknown metric in breakdown_tree rejected.
+  const badMetric = structuredClone(validDoc);
+  badMetric.sections[4].entries[0].values.unknown_metric = 50;
+  const badMetricRes = validateBoardTabDocument(badMetric);
+  assert.equal(badMetricRes.ok, false);
+  if (!badMetricRes.ok) assert.ok(badMetricRes.errors.some(e => e.code === 'unknown_metric'));
+});
+
+test('finalizeBoardStaging enforces failClosedPrefixes on extension outputs without leaking secrets', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'board-worker-sec-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const prevDir = join(dir, 'prev');
+  const stagingDir = join(dir, 'staging');
+  mkdirSync(join(prevDir, 'board/data'), { recursive: true });
+  writeFileSync(join(prevDir, 'board/data/snapshot.json'), JSON.stringify({ repository: { name: 'octo/hello' } }));
+
+  mkdirSync(join(stagingDir, 'board/data/ext/e2e'), { recursive: true });
+  writeFileSync(
+    join(stagingDir, 'board/data/ext/e2e/tab.json'),
+    JSON.stringify({ url: 'https://obs.example.com/r.html?AccessKeyId=AK123&Signature=SIG456' }),
+  );
+
+  await assert.rejects(
+    () => finalizeBoardStaging({
+      stagingDir,
+      prevDir,
+      redactorValues: [],
+      fullRedaction: false,
+      failClosedPrefixes: ['board/data/ext/e2e/'],
+    }),
+    err => err instanceof BoardStagingSecurityError && err.code === 'board_output_presigned_url_blocked',
+  );
+});
+
+test('webhook matching, cooldown coalescing, and cron skip-misfire scheduling work deterministically', t => {
+  assert.equal(matchesBranchPattern('release/1.2', 'release/*'), true);
+  assert.equal(matchesBranchPattern('main', 'release/*'), false);
+  assert.equal(matchesWorkflowPattern('Nightly E2E', '.github/workflows/ui-e2e-full-nightly.yml', 'ui-e2e-full-nightly.yml'), true);
+  assert.equal(matchesWorkflowPattern('Nightly E2E', '.github/workflows/ui-e2e-full-nightly.yml', 'nightly e2e'), true);
+
+  const hit = matchExtensionWebhookRule(
+    { event: 'workflow_run', action: 'completed', workflow: 'ui-e2e-full-nightly.yml', branch: 'main', conclusions: ['success', 'failure'] },
+    'workflow_run',
+    {
+      action: 'completed',
+      workflow: { name: 'UI E2E Full Nightly', path: '.github/workflows/ui-e2e-full-nightly.yml' },
+      workflow_run: { id: 555, head_branch: 'main', conclusion: 'failure', head_sha: 'a'.repeat(40) },
+    },
+  );
+  assert.ok(hit?.matched);
+  assert.equal(hit.ref, 'workflow_run:555');
+
+  // Non-matching conclusion returns null.
+  assert.equal(
+    matchExtensionWebhookRule(
+      { event: 'workflow_run', action: 'completed', workflow: 'ui-e2e-full-nightly.yml', conclusions: ['success'] },
+      'workflow_run',
+      {
+        action: 'completed',
+        workflow: { path: '.github/workflows/ui-e2e-full-nightly.yml' },
+        workflow_run: { id: 556, head_branch: 'main', conclusion: 'cancelled' },
+      },
+    ),
+    null,
+  );
+
+  // Full store test for cooldown coalescing + Cron skip misfire.
+  const store = memStore(t);
+  store.run(`INSERT INTO accounts(id,name,type,credentials,created_at) VALUES('acc1','App','github_app','{}','2026-01-01T00:00:00Z')`);
+  store.run(`INSERT INTO installed_repositories(account_id,repository_id,installation_id,full_name,owner_id,owner_login,private,installed,synced_at)
+    VALUES('acc1','101','1','octo/hello','10','octo',0,1,'2026-01-01T00:00:00Z')`);
+
+  const created = createBoardExtension(store, '101', {
+    slug: 'e2e',
+    title: 'E2E',
+    entry_command: 'node collect.mjs',
+    files: [{ path: 'collect.mjs', content: 'console.log("ok")', encoding: 'utf8' }],
+    triggers: {
+      webhooks: [{ event: 'workflow_run', action: 'completed', workflow: 'nightly.yml', branch: 'main' }],
+      schedule: { cron: '0 * * * *', timezone: 'UTC' },
+      cooldown_ms: 60_000,
+    },
+  }, 'u1');
+
+  // Simulate last_collected_at at t=100_000; webhook arrives at t=110_000 -> deferred to 160_000 (cooldown).
+  store.run('UPDATE public_board_extensions SET last_collected_at=100000, next_scheduled_at=9999999999999 WHERE id=?', created.id);
+  const matched = boardExtensionWebhook(store, 'acc1', 'workflow_run', {
+    action: 'completed',
+    repository: { id: 101 },
+    workflow: { path: '.github/workflows/nightly.yml' },
+    workflow_run: { id: 700, head_branch: 'main', conclusion: 'success', head_sha: 'b'.repeat(40) },
+  }, { now: 110_000 });
+  assert.deepEqual(matched, [created.id]);
+
+  // At t=120_000 (still in cooldown), nothing claimed.
+  assert.equal(claimDueExtensionTriggers(store, 120_000).length, 0);
+  // At t=160_000, webhook trigger claimed once and cleared.
+  const claimed1 = claimDueExtensionTriggers(store, 160_000);
+  assert.equal(claimed1.length, 1);
+  assert.equal(claimed1[0].triggerKind, 'webhook');
+  assert.equal(claimed1[0].triggerRef, 'workflow_run:700');
+
+  // Simulate 8 hours of downtime (next_scheduled_at was 01:00 UTC, now is 09:30 UTC) -> misfire policy 'skip' fires ONCE and jumps next_scheduled_at to 10:00 UTC!
+  const oneAm = Date.UTC(2026, 11, 3, 1, 0, 0);
+  const nineThirty = Date.UTC(2026, 11, 3, 9, 30, 0);
+  const tenAm = Date.UTC(2026, 11, 3, 10, 0, 0);
+  store.run('UPDATE public_board_extensions SET next_scheduled_at=?, last_collected_at=NULL WHERE id=?', oneAm, created.id);
+  const claimedCron = claimDueExtensionTriggers(store, nineThirty);
+  assert.equal(claimedCron.length, 1);
+  assert.equal(claimedCron[0].triggerKind, 'schedule');
+  const rowAfter = store.get('SELECT next_scheduled_at FROM public_board_extensions WHERE id=?', created.id);
+  assert.equal(Number(rowAfter.next_scheduled_at), tenAm);
+  // Immediate second tick claims ZERO backlogged runs!
+  assert.equal(claimDueExtensionTriggers(store, nineThirty + 1000).length, 0);
+});
+
+test('runtime input enforces super-admin ceiling above 20 MiB and validates cron/timezone', () => {
+  assert.throws(
+    () => parseBoardExtensionRuntimeInput({ max_output_bytes: 50 * 1024 * 1024 }, undefined, { isSuperAdmin: false }),
+    err => err?.code === 'board_extension_output_limit_super_admin_only',
+  );
+  const sa = parseBoardExtensionRuntimeInput({ max_output_bytes: 50 * 1024 * 1024 }, undefined, { isSuperAdmin: true });
+  assert.equal(sa.max_output_bytes, 50 * 1024 * 1024);
+
+  assert.throws(
+    () => parseBoardExtensionTriggersInput({ schedule: { cron: 'bad cron', timezone: 'UTC' } }),
+    err => err?.code === 'invalid_schedule_cron',
+  );
+  assert.throws(
+    () => parseBoardExtensionTriggersInput({ schedule: { cron: '0 4 * * *', timezone: 'Mars/Phobos' } }),
+    err => err?.code === 'invalid_schedule_timezone',
+  );
+});

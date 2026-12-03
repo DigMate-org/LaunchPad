@@ -1,4 +1,5 @@
 import { boardWebhook } from '../public-board/state.js';
+import { boardExtensionWebhook } from '../public-board/extension-triggers.js';
 import type { Row, Store } from '../storage/database.js';
 import { HttpError, type Json } from '../core/security.js';
 import { Redactor, TaskError } from '../agent/common.js';
@@ -329,6 +330,7 @@ export async function processWebhookDelivery(
     }
     const freshOwner = repoId ? store.get('SELECT * FROM repositories WHERE id=? AND account_id=?', repoId, item.account_id) : undefined;
     boardWebhook(store, item.account_id, item.event, payload);
+    boardExtensionWebhook(store, item.account_id, item.event, payload, { now: nowMs });
     const response: Json = {
       ok: true,
       record_id: item.delivery_record_id,

@@ -1,0 +1,311 @@
+import type { Store } from '../storage/database.js';
+import {
+  computeNextScheduledAt,
+  listBoardExtensions,
+  projectExtensionRow,
+  type BoardExtensionView,
+  type BoardExtensionWebhookRule,
+} from './extensions.js';
+import { publishedRepositories, resolveBoardNow } from './state.js';
+
+export interface ExtensionWebhookMatch {
+  matched: true;
+  ref: string;
+  trigger: Record<string, unknown>;
+}
+
+export interface ClaimedExtensionTrigger {
+  extension: BoardExtensionView;
+  triggerKind: 'webhook' | 'schedule';
+  triggerRef: string | null;
+  triggerContext: Record<string, unknown>;
+}
+
+/**
+ * Matches a git branch name against an exact name or simple `*` wildcard pattern (e.g. `release/*`).
+ */
+export function matchesBranchPattern(branch: string, pattern: string): boolean {
+  const b = branch.trim();
+  const p = pattern.trim();
+  if (!b || !p) return false;
+  if (!p.includes('*')) return b === p;
+  const escaped = p.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*');
+  return new RegExp(`^${escaped}$`).test(b);
+}
+
+/**
+ * Matches a GitHub Actions workflow by workflow name, full path, basename, or trailing path suffix (case-insensitive).
+ */
+export function matchesWorkflowPattern(workflowName: string, workflowPath: string, pattern: string): boolean {
+  const wanted = pattern.trim().toLowerCase();
+  if (!wanted) return false;
+  const name = workflowName.trim().toLowerCase();
+  const path = workflowPath.trim().toLowerCase();
+  if (name && name === wanted) return true;
+  if (!path) return false;
+  if (path === wanted) return true;
+  if (path.endsWith(`/${wanted}`)) return true;
+  const slash = path.lastIndexOf('/');
+  const base = slash >= 0 ? path.slice(slash + 1) : path;
+  return base === wanted;
+}
+
+export function matchExtensionWebhookRule(
+  rule: BoardExtensionWebhookRule,
+  event: string,
+  payload: Record<string, any>,
+): ExtensionWebhookMatch | null {
+  if (rule.event !== event) return null;
+  const action = typeof payload.action === 'string' ? payload.action : '';
+
+  if (event === 'workflow_run') {
+    const wantedAction = rule.action || 'completed';
+    if (wantedAction && action !== wantedAction) return null;
+    const run = payload.workflow_run && typeof payload.workflow_run === 'object' ? payload.workflow_run : null;
+    if (!run) return null;
+    const wf = payload.workflow && typeof payload.workflow === 'object' ? payload.workflow : null;
+    const wfName = String(wf?.name || run.name || '');
+    const wfPath = String(wf?.path || run.path || '');
+    const branch = String(run.head_branch || '');
+    const conclusion = typeof run.conclusion === 'string' ? run.conclusion.toLowerCase() : '';
+
+    if (rule.workflow && !matchesWorkflowPattern(wfName, wfPath, rule.workflow)) return null;
+    if (rule.branch && !matchesBranchPattern(branch, rule.branch)) return null;
+    if (rule.conclusions?.length && (!conclusion || !rule.conclusions.includes(conclusion))) return null;
+
+    const runId = run.id != null ? String(run.id) : '';
+    return {
+      matched: true,
+      ref: runId ? `workflow_run:${runId}` : 'workflow_run',
+      trigger: {
+        kind: 'webhook',
+        event: 'workflow_run',
+        action: action || null,
+        run_id: run.id ?? null,
+        workflow: wfName || wfPath || null,
+        workflow_path: wfPath || null,
+        branch: branch || null,
+        conclusion: conclusion || null,
+        sha: typeof run.head_sha === 'string' ? run.head_sha : null,
+      },
+    };
+  }
+
+  if (event === 'release') {
+    if (rule.action && action !== rule.action) return null;
+    const rel = payload.release && typeof payload.release === 'object' ? payload.release : null;
+    if (!rel) return null;
+    const branch = String(rel.target_commitish || '');
+    if (rule.branch && !matchesBranchPattern(branch, rule.branch)) return null;
+    const tag = typeof rel.tag_name === 'string' ? rel.tag_name : '';
+    return {
+      matched: true,
+      ref: tag ? `release:${tag}` : (rel.id != null ? `release:${rel.id}` : 'release'),
+      trigger: {
+        kind: 'webhook',
+        event: 'release',
+        action: action || null,
+        tag: tag || null,
+        branch: branch || null,
+      },
+    };
+  }
+
+  if (event === 'push') {
+    if (payload.deleted === true) return null;
+    const ref = typeof payload.ref === 'string' ? payload.ref : '';
+    if (!ref.startsWith('refs/heads/')) return null;
+    const branch = ref.slice('refs/heads/'.length);
+    if (rule.branch && !matchesBranchPattern(branch, rule.branch)) return null;
+    const sha = typeof payload.after === 'string' ? payload.after : '';
+    return {
+      matched: true,
+      ref: sha ? `push:${sha.slice(0, 12)}` : `push:${branch}`,
+      trigger: {
+        kind: 'webhook',
+        event: 'push',
+        branch,
+        sha: sha || null,
+      },
+    };
+  }
+
+  return null;
+}
+
+/**
+ * Matches a verified GitHub webhook delivery against enabled public-board extensions of the repository,
+ * queuing coalesced pending triggers while respecting each extension's cooldown window.
+ * Must be called inside the webhook delivery's transaction.
+ */
+export function boardExtensionWebhook(
+  store: Store,
+  accountId: string,
+  event: string,
+  payload: Record<string, any>,
+  options: { now?: number } = {},
+): string[] {
+  if (!store.hasTable('public_board_extensions')) return [];
+  const repo = payload.repository;
+  if (!repo || event === 'ping') return [];
+  const repositoryId = String(repo.id || '');
+  if (!repositoryId) return [];
+  const isPublished = publishedRepositories(store).some(
+    row => String(row.account_id) === accountId && String(row.repository_id) === repositoryId,
+  );
+  if (!isPublished) return [];
+
+  const nowMs = resolveBoardNow(store, options.now);
+  const matchedIds: string[] = [];
+
+  for (const ext of listBoardExtensions(store, repositoryId)) {
+    if (!ext.enabled || !ext.triggers.webhooks.length) continue;
+    let hit: ExtensionWebhookMatch | null = null;
+    for (const rule of ext.triggers.webhooks) {
+      hit = matchExtensionWebhookRule(rule, event, payload);
+      if (hit) break;
+    }
+    if (!hit) continue;
+
+    const cooldownUntil = ext.last_collected_at && ext.triggers.cooldown_ms > 0
+      ? ext.last_collected_at + ext.triggers.cooldown_ms
+      : 0;
+    const eligibleAt = Math.max(nowMs, cooldownUntil);
+    const pendingPayload = JSON.stringify({
+      triggerKind: 'webhook',
+      triggerRef: hit.ref,
+      triggerContext: hit.trigger,
+    });
+    store.run(
+      `UPDATE public_board_extensions
+          SET pending_trigger_json=?,
+              pending_trigger_at=CASE
+                WHEN pending_trigger_at IS NOT NULL AND pending_trigger_at < ? THEN pending_trigger_at
+                ELSE ?
+              END
+        WHERE id=? AND enabled=1`,
+      pendingPayload,
+      eligibleAt,
+      eligibleAt,
+      ext.id,
+    );
+    matchedIds.push(ext.id);
+  }
+  return matchedIds;
+}
+
+/**
+ * Advances due Cron schedules (with misfire policy `skip` — never replaying missed historical ticks)
+ * and atomically claims eligible pending triggers up to per-repository concurrency limits.
+ */
+export function claimDueExtensionTriggers(
+  store: Store,
+  nowMs: number,
+  options: {
+    activeExtensionIds?: ReadonlySet<string>;
+    activeCountsByRepo?: ReadonlyMap<string, number>;
+    maxPerRepo?: number;
+  } = {},
+): ClaimedExtensionTrigger[] {
+  if (!store.hasTable('public_board_extensions')) return [];
+  const activeExtIds = options.activeExtensionIds ?? new Set<string>();
+  const activeCounts = new Map<string, number>(options.activeCountsByRepo ?? []);
+  const maxPerRepo = Math.max(1, options.maxPerRepo ?? 2);
+  const publishedRepoIds = new Set(publishedRepositories(store).map(row => String(row.repository_id)));
+
+  return store.transaction(() => {
+    // 1. Advance due Cron schedules with skip misfire semantics.
+    const dueSchedules = store.all(
+      `SELECT * FROM public_board_extensions
+        WHERE enabled=1 AND next_scheduled_at IS NOT NULL AND next_scheduled_at <= ?`,
+      nowMs,
+    );
+    for (const row of dueSchedules) {
+      const ext = projectExtensionRow(row);
+      const scheduledAt = Number(row.next_scheduled_at);
+      const nextAt = computeNextScheduledAt(ext.enabled, ext.triggers, nowMs);
+      if (publishedRepoIds.has(ext.repository_id) && ext.triggers.schedule) {
+        const cooldownUntil = ext.last_collected_at && ext.triggers.cooldown_ms > 0
+          ? ext.last_collected_at + ext.triggers.cooldown_ms
+          : 0;
+        const eligibleAt = Math.max(nowMs, cooldownUntil);
+        const pendingPayload = JSON.stringify({
+          triggerKind: 'schedule',
+          triggerRef: `schedule:${new Date(scheduledAt).toISOString()}`,
+          triggerContext: {
+            kind: 'schedule',
+            scheduled_at: new Date(scheduledAt).toISOString(),
+            cron: ext.triggers.schedule.cron,
+            timezone: ext.triggers.schedule.timezone,
+          },
+        });
+        store.run(
+          `UPDATE public_board_extensions
+              SET next_scheduled_at=?,
+                  pending_trigger_json=COALESCE(pending_trigger_json, ?),
+                  pending_trigger_at=CASE
+                    WHEN pending_trigger_at IS NOT NULL AND pending_trigger_at < ? THEN pending_trigger_at
+                    ELSE ?
+                  END
+            WHERE id=? AND enabled=1`,
+          nextAt,
+          pendingPayload,
+          eligibleAt,
+          eligibleAt,
+          ext.id,
+        );
+      } else {
+        store.run(
+          'UPDATE public_board_extensions SET next_scheduled_at=? WHERE id=?',
+          nextAt,
+          ext.id,
+        );
+      }
+    }
+
+    // 2. Claim eligible pending triggers respecting single-flight and per-repo concurrency caps.
+    const duePending = store.all(
+      `SELECT * FROM public_board_extensions
+        WHERE enabled=1 AND pending_trigger_at IS NOT NULL AND pending_trigger_at <= ?
+        ORDER BY pending_trigger_at ASC, sort_order ASC, slug ASC`,
+      nowMs,
+    );
+    const claimed: ClaimedExtensionTrigger[] = [];
+    for (const row of duePending) {
+      const ext = projectExtensionRow(row);
+      if (!publishedRepoIds.has(ext.repository_id)) {
+        store.run('UPDATE public_board_extensions SET pending_trigger_json=NULL, pending_trigger_at=NULL WHERE id=?', ext.id);
+        continue;
+      }
+      if (activeExtIds.has(ext.id)) continue;
+      const repoCount = activeCounts.get(ext.repository_id) ?? 0;
+      if (repoCount >= maxPerRepo) continue;
+
+      let triggerKind: 'webhook' | 'schedule' = 'schedule';
+      let triggerRef: string | null = null;
+      let triggerContext: Record<string, unknown> = { kind: 'schedule' };
+      try {
+        const parsed = JSON.parse(String(row.pending_trigger_json || '{}'));
+        if (parsed && typeof parsed === 'object') {
+          if (parsed.triggerKind === 'webhook' || parsed.triggerKind === 'schedule') triggerKind = parsed.triggerKind;
+          if (typeof parsed.triggerRef === 'string') triggerRef = parsed.triggerRef;
+          if (parsed.triggerContext && typeof parsed.triggerContext === 'object' && !Array.isArray(parsed.triggerContext)) {
+            triggerContext = parsed.triggerContext as Record<string, unknown>;
+          }
+        }
+      } catch { /* fall back to default */ }
+
+      const updated = store.run(
+        `UPDATE public_board_extensions
+            SET pending_trigger_json=NULL, pending_trigger_at=NULL
+          WHERE id=? AND pending_trigger_at IS NOT NULL`,
+        ext.id,
+      );
+      if (!updated.changes) continue;
+
+      activeCounts.set(ext.repository_id, repoCount + 1);
+      claimed.push({ extension: ext, triggerKind, triggerRef, triggerContext });
+    }
+    return claimed;
+  });
+}

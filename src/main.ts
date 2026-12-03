@@ -126,6 +126,8 @@ const syncTimer = setInterval(() => void installations.syncAll(), 10 * 60_000);
 const boards = new PublicBoards(store, resolve(dirname(databasePath), 'public-boards'), process.env.BOT_GITHUB_API_URL, undefined, {
   cooldownMs: publicBoardCooldownMs,
   reconcileMs: publicBoardReconcileMs,
+  manager,
+  gitCache,
 }); boards.start();
 const integrations = new IntegrationChecker(store, process.env.BOT_GITHUB_API_URL || undefined);
 const releases = new ReleaseService(store, process.env.BOT_GITHUB_API_URL); releases.start();

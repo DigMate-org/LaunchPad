@@ -1,11 +1,13 @@
 import { configuredRedactor, configuredRedactorFingerprint, publicContent, publicText, registeredRedactor } from '../core/redaction.js';
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { readFile, mkdir, mkdtemp, rename, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { pathToFileURL } from 'node:url';
-import { resolve, join, extname } from 'node:path';
+import { dirname, extname, join, resolve } from 'node:path';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import type { Store, Row } from '../storage/database.js';
+import type { Manager } from '../projects/service.js';
+import type { GitCache } from '../agent/git-cache.js';
 import { GitHub, revokeInstallationToken } from '../github/client.js';
 import { Redactor } from '../agent/common.js';
 import { fail } from '../core/security.js';
@@ -16,6 +18,7 @@ import {
 } from './config.js';
 import {
   configurePublicBoard,
+  independentBoardOrigin,
   parseBoardScopes,
   publishedRepositories,
   queueBoard,
@@ -25,14 +28,32 @@ import {
   type BoardScope,
 } from './state.js';
 import {
+  RETIRED_PREV_PATHS,
   runFinalizeBoardStagingWorker,
   type FinalizeBoardStagingInput,
   type FinalizeBoardStagingResult,
 } from './redaction-worker.js';
+import { ACTIVE_WEB_CONTENT_EXTENSIONS } from './security-scan.js';
+import {
+  buildManifestExtensions,
+  getBoardExtensionRow,
+  listBoardExtensions,
+  type BoardExtensionRunView,
+  type BoardManifestExtensionEntry,
+} from './extensions.js';
+import {
+  replaceDirectoryAtomically,
+  runBoardExtension,
+  type PublishExtensionOutputsInput,
+  type RunBoardExtensionRequest,
+} from './extension-runner.js';
+import { claimDueExtensionTriggers } from './extension-triggers.js';
 
 const run = promisify(execFile);
 // checks: what a scheduled run reports in its check runs (#938); dropped where the installation does not grant it.
 const readPermissions = { contents: 'read', issues: 'read', pull_requests: 'read', actions: 'read', checks: 'read', metadata: 'read' };
+const MAX_EXTENSION_CONCURRENCY_PER_REPO = 2;
+
 export interface CollectorBoardConfig extends ProjectBoardConfig {
   revision: number;
   internal_contributors_explicit?: boolean;
@@ -56,6 +77,9 @@ export interface PublicBoardsOptions {
   cooldownMs?: number;
   reconcileMs?: number;
   now?: () => number;
+  manager?: Manager;
+  gitCache?: GitCache;
+  maxExtensionConcurrencyPerRepo?: number;
   finalizer?: (input: FinalizeBoardStagingInput) => Promise<FinalizeBoardStagingResult>;
   onFinalized?: (info: { repositoryId: string; fullName: string; fullRedaction: boolean; result: FinalizeBoardStagingResult }) => void;
 }
@@ -86,10 +110,62 @@ export async function collectBoard(input: Collection): Promise<void> {
     { env, timeout: 12 * 60_000, maxBuffer: 1024 * 1024 });
 }
 
+async function pathExists(target: string): Promise<boolean> {
+  try {
+    await stat(target);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function copyTreeInto(sourceDir: string, targetDir: string): Promise<boolean> {
+  let entries;
+  try { entries = await readdir(sourceDir, { withFileTypes: true }); }
+  catch (err) { if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') return false; throw err; }
+  let copied = false;
+  for (const entry of entries) {
+    const src = join(sourceDir, entry.name);
+    const dst = join(targetDir, entry.name);
+    if (entry.isDirectory()) {
+      if (await copyTreeInto(src, dst)) copied = true;
+    } else if (entry.isFile()) {
+      await mkdir(dirname(dst), { recursive: true });
+      await writeFile(dst, await readFile(src));
+      copied = true;
+    }
+  }
+  return copied;
+}
+
+async function listSubdirNames(dir: string): Promise<string[]> {
+  try {
+    const entries = await readdir(dir, { withFileTypes: true });
+    return entries.filter(e => e.isDirectory()).map(e => e.name);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') return [];
+    throw err;
+  }
+}
+
+async function writeAtomicJson(target: string, value: unknown): Promise<void> {
+  await mkdir(dirname(target), { recursive: true });
+  const tmp = `${target}.${process.pid}.${Math.random().toString(16).slice(2, 10)}.tmp`;
+  await writeFile(tmp, JSON.stringify(value), 'utf8');
+  await rename(tmp, target);
+}
+
 /** A durable, coalescing queue: collection never holds up GitHub's delivery response. */
 export class PublicBoards {
   private timer?: ReturnType<typeof setInterval>;
   private running?: Promise<void>;
+  private readonly repoLocks = new Map<string, Promise<unknown>>();
+  private readonly activePublishExtensions = new Set<string>();
+  private readonly activeExtCountByRepo = new Map<string, number>();
+  private readonly workingByRepo = new Map<string, Set<Promise<unknown>>>();
+  private readonly allActiveExtensions = new Set<Promise<unknown>>();
+  private closed = false;
+
   constructor(
     readonly store: Store,
     readonly directory: string,
@@ -102,9 +178,17 @@ export class PublicBoards {
     }
   }
   start(): void {
+    this.closed = false;
+    this.recoverInterruptedExtensionRuns();
     this.seed();
-    this.timer = setInterval(() => { this.seed(); void this.drain(); }, 1000);
-    this.timer.unref(); void this.drain();
+    this.timer = setInterval(() => {
+      this.seed();
+      void this.drain();
+      void this.drainExtensions();
+    }, 1000);
+    this.timer.unref();
+    void this.drain();
+    void this.drainExtensions();
   }
   seed(): void {
     for (const repo of publishedRepositories(this.store)) {
@@ -113,6 +197,165 @@ export class PublicBoards {
   }
   drain(): Promise<void> {
     return this.running ||= this.work().finally(() => { this.running = undefined; });
+  }
+  /** Claims due Webhook/Cron extension triggers and starts them concurrently up to per-repo limits. */
+  async drainExtensions(): Promise<void> {
+    if (this.closed || !this.options.manager) return;
+    const claimed = claimDueExtensionTriggers(this.store, this.now(), {
+      activeExtensionIds: this.activePublishExtensions,
+      activeCountsByRepo: this.activeExtCountByRepo,
+      maxPerRepo: this.options.maxExtensionConcurrencyPerRepo ?? MAX_EXTENSION_CONCURRENCY_PER_REPO,
+    });
+    for (const item of claimed) {
+      void this.runExtension({
+        repositoryId: item.extension.repository_id,
+        slug: item.extension.slug,
+        mode: 'publish',
+        triggerKind: item.triggerKind,
+        triggerRef: item.triggerRef,
+        triggerContext: item.triggerContext,
+      }).catch(() => {});
+    }
+  }
+  /** Runs one board extension (`dry_run` or `publish`) deterministically on the repository's project computer. */
+  async runExtension(req: RunBoardExtensionRequest): Promise<BoardExtensionRunView> {
+    const extRow = getBoardExtensionRow(this.store, req.repositoryId, req.slug);
+    if (!extRow) return fail(404, 'board_extension_not_found');
+    const extId = String(extRow.id);
+    if (req.mode === 'publish' && this.activePublishExtensions.has(extId)) {
+      return fail(409, 'board_extension_run_in_progress');
+    }
+    if (req.mode === 'publish') this.activePublishExtensions.add(extId);
+    this.activeExtCountByRepo.set(req.repositoryId, (this.activeExtCountByRepo.get(req.repositoryId) ?? 0) + 1);
+
+    const runPromise = runBoardExtension(
+      {
+        store: this.store,
+        boardDirectory: this.directory,
+        manager: this.options.manager,
+        apiUrl: this.apiUrl,
+        gitCache: this.options.gitCache,
+        now: () => this.now(),
+        publishOutputs: input => this.publishExtensionOutputs(input),
+      },
+      req,
+    );
+
+    const repoSet = this.workingByRepo.get(req.repositoryId) ?? new Set<Promise<unknown>>();
+    this.workingByRepo.set(req.repositoryId, repoSet);
+    repoSet.add(runPromise);
+    this.allActiveExtensions.add(runPromise);
+
+    try {
+      return await runPromise;
+    } finally {
+      if (req.mode === 'publish') this.activePublishExtensions.delete(extId);
+      const nextCount = Math.max(0, (this.activeExtCountByRepo.get(req.repositoryId) ?? 1) - 1);
+      if (nextCount === 0) this.activeExtCountByRepo.delete(req.repositoryId);
+      else this.activeExtCountByRepo.set(req.repositoryId, nextCount);
+      repoSet.delete(runPromise);
+      if (!repoSet.size && this.workingByRepo.get(req.repositoryId) === repoSet) {
+        this.workingByRepo.delete(req.repositoryId);
+      }
+      this.allActiveExtensions.delete(runPromise);
+    }
+  }
+  /** Active in-flight board extension promises for a repository (awaited by ProjectRemoval before deleting rows). */
+  workingForProject(repositoryId: string): Promise<unknown>[] {
+    return [...(this.workingByRepo.get(repositoryId) ?? [])];
+  }
+  /** Removes all on-disk board snapshots and extension state directories belonging to a deleted repository. */
+  async removeProject(repositoryId: string): Promise<void> {
+    let accounts;
+    try { accounts = await readdir(this.directory, { withFileTypes: true }); }
+    catch (err) { if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') return; throw err; }
+    for (const entry of accounts) {
+      if (!entry.isDirectory()) continue;
+      await rm(join(this.directory, entry.name, repositoryId), { recursive: true, force: true }).catch(() => {});
+    }
+  }
+  /**
+   * Re-synchronizes `board/data/manifest.json` (and optionally purges a deleted extension's files and private state)
+   * on the active published snapshot without waiting for a full GitHub re-collection.
+   */
+  async syncManifestAndPruneExtension(
+    repositoryId: string,
+    options: { removeSlug?: string } = {},
+  ): Promise<void> {
+    await this.withRepoLock(repositoryId, async () => {
+      const jobs = this.store.all(
+        `SELECT j.account_id, j.repository_id, j.active_path, j.redaction_fingerprint,
+                COALESCE(i.full_name, r.full_name) AS full_name
+           FROM public_board_jobs j
+           LEFT JOIN installed_repositories i ON i.account_id=j.account_id AND i.repository_id=j.repository_id
+           LEFT JOIN repositories r ON r.id=j.repository_id
+          WHERE j.repository_id=?`,
+        repositoryId,
+      );
+      if (options.removeSlug) {
+        const accountIds = new Set(jobs.map(j => String(j.account_id)));
+        try {
+          for (const entry of await readdir(this.directory, { withFileTypes: true })) {
+            if (entry.isDirectory()) accountIds.add(entry.name);
+          }
+        } catch { /* directory may not exist yet */ }
+        for (const accountId of accountIds) {
+          const boardRoot = resolve(this.directory, accountId, repositoryId);
+          await rm(join(boardRoot, 'state/extensions', options.removeSlug), { recursive: true, force: true }).catch(() => {});
+          await rm(join(boardRoot, 'state/published-ext', options.removeSlug), { recursive: true, force: true }).catch(() => {});
+          await rm(join(boardRoot, 'state/published-apps', options.removeSlug), { recursive: true, force: true }).catch(() => {});
+        }
+      }
+      for (const job of jobs) {
+        const prevDir = typeof job.active_path === 'string' && job.active_path ? job.active_path : '';
+        const fullName = typeof job.full_name === 'string' && job.full_name ? job.full_name : '';
+        if (!prevDir || !fullName || !(await pathExists(join(prevDir, 'board/data/snapshot.json')))) continue;
+        const accountId = String(job.account_id);
+        const root = resolve(this.directory, accountId, repositoryId);
+        await mkdir(root, { recursive: true });
+        let staging: string | undefined = await mkdtemp(join(root, 'snapshot-'));
+        try {
+          const skipPrevPaths = await this.computeSkipPrevPaths(repositoryId, prevDir, options.removeSlug ? [options.removeSlug] : []);
+          const publishedSlugs = await this.detectPublishedSlugs(repositoryId, prevDir, root, options.removeSlug ? new Set([options.removeSlug]) : new Set());
+          await this.writeMergedManifest(staging, repositoryId, fullName, prevDir, publishedSlugs);
+          const redactor = registeredRedactor(this.store, new Redactor());
+          const finalize = this.options.finalizer ?? runFinalizeBoardStagingWorker;
+          await finalize({
+            stagingDir: staging,
+            prevDir,
+            redactorValues: [...redactor.values],
+            fullRedaction: false,
+            skipPrevPaths,
+          });
+          this.store.run(
+            'UPDATE public_board_jobs SET active_path=? WHERE account_id=? AND repository_id=?',
+            staging,
+            accountId,
+            repositoryId,
+          );
+          staging = undefined;
+          setTimeout(() => { void rm(prevDir, { recursive: true, force: true }).catch(() => {}); }, 60_000).unref();
+        } finally {
+          if (staging) await rm(staging, { recursive: true, force: true }).catch(() => {});
+        }
+      }
+    });
+  }
+
+  private recoverInterruptedExtensionRuns(): void {
+    if (!this.store.hasTable('public_board_extension_runs')) return;
+    const nowMs = this.now();
+    this.store.run(
+      `UPDATE public_board_extension_runs
+          SET status='failed',
+              finished_at=?,
+              duration_ms=CASE WHEN started_at IS NOT NULL THEN MAX(0, ? - started_at) ELSE 0 END,
+              error_code='interrupted_by_restart',
+              error_message='Collection run was interrupted by a control-plane restart.'
+        WHERE status IN ('queued','running')`,
+      nowMs,
+      nowMs,
+    );
   }
   private now(): number {
     return resolveBoardNow(this.store, this.options.now?.());
@@ -123,6 +366,190 @@ export class PublicBoards {
   private reconcileMs(): number {
     return resolveBoardReconcileMs(this.store, this.options.reconcileMs);
   }
+  private withRepoLock<T>(repositoryId: string, fn: () => Promise<T>): Promise<T> {
+    const prev = this.repoLocks.get(repositoryId) ?? Promise.resolve();
+    const next = prev.then(fn, fn);
+    const tail = next.then(() => {}, () => {});
+    this.repoLocks.set(repositoryId, tail);
+    void tail.then(() => { if (this.repoLocks.get(repositoryId) === tail) this.repoLocks.delete(repositoryId); });
+    return next;
+  }
+  private async computeSkipPrevPaths(
+    repositoryId: string,
+    prevDir: string | undefined,
+    extraRemoveSlugs: readonly string[] = [],
+  ): Promise<string[]> {
+    const skip = new Set<string>(RETIRED_PREV_PATHS);
+    const hasIndependentOrigin = Boolean(independentBoardOrigin(this.store));
+    const activeBySlug = new Map(listBoardExtensions(this.store, repositoryId).map(ext => [ext.slug, ext]));
+    for (const slug of extraRemoveSlugs) {
+      skip.add(`board/data/ext/${slug}`);
+      skip.add(`board/apps/${slug}`);
+    }
+    if (prevDir) {
+      for (const slug of await listSubdirNames(join(prevDir, 'board/data/ext'))) {
+        const ext = activeBySlug.get(slug);
+        if (!ext || !ext.enabled) skip.add(`board/data/ext/${slug}`);
+      }
+      for (const slug of await listSubdirNames(join(prevDir, 'board/apps'))) {
+        const ext = activeBySlug.get(slug);
+        if (!ext || !ext.enabled || !hasIndependentOrigin) {
+          skip.add(`board/apps/${slug}`);
+        }
+      }
+    }
+    return [...skip];
+  }
+  private async detectPublishedSlugs(
+    repositoryId: string,
+    prevDir: string | undefined,
+    boardRoot: string,
+    excludedSlugs: ReadonlySet<string> = new Set(),
+    addedSlug?: string,
+  ): Promise<Set<string>> {
+    const published = new Set<string>();
+    const extensions = listBoardExtensions(this.store, repositoryId);
+    for (const ext of extensions) {
+      if (!ext.enabled || excludedSlugs.has(ext.slug)) continue;
+      if (ext.slug === addedSlug) {
+        published.add(ext.slug);
+        continue;
+      }
+      const inPrev = prevDir
+        ? await pathExists(
+            ext.render_mode === 'declarative'
+              ? join(prevDir, 'board/data/ext', ext.slug, 'tab.json')
+              : join(prevDir, 'board/apps', ext.slug, 'index.html'),
+          )
+        : false;
+      if (inPrev) {
+        published.add(ext.slug);
+        continue;
+      }
+      const inStagedState = await pathExists(
+        ext.render_mode === 'declarative'
+          ? join(boardRoot, 'state/published-ext', ext.slug, 'tab.json')
+          : join(boardRoot, 'state/published-apps', ext.slug, 'index.html'),
+      );
+      if (inStagedState) published.add(ext.slug);
+    }
+    return published;
+  }
+  private async writeMergedManifest(
+    stagingDir: string,
+    repositoryId: string,
+    fullName: string,
+    snapshotSourceDir: string | undefined,
+    publishedSlugs: ReadonlySet<string>,
+    overrideExt?: { slug: string; lastCollectedAt: number; lastStatus: string; lastError: string | null },
+  ): Promise<void> {
+    let generatedAt: string | null = null;
+    for (const dir of [stagingDir, snapshotSourceDir]) {
+      if (!dir) continue;
+      try {
+        const snap = JSON.parse(await readFile(join(dir, 'board/data/snapshot.json'), 'utf8'));
+        if (typeof snap?.generated_at === 'string') {
+          generatedAt = snap.generated_at;
+          break;
+        }
+      } catch { /* try next candidate */ }
+    }
+    const settings = readProjectBoardSettings(this.store, repositoryId, fullName);
+    const extensions: BoardManifestExtensionEntry[] = buildManifestExtensions(this.store, repositoryId, publishedSlugs)
+      .map(entry =>
+        overrideExt && entry.slug === overrideExt.slug
+          ? {
+              ...entry,
+              published: true,
+              last_collected_at: overrideExt.lastCollectedAt,
+              last_status: overrideExt.lastStatus,
+              last_error: overrideExt.lastError,
+            }
+          : entry,
+      );
+    const manifest = {
+      schema: 'launchpad.board-manifest/v1',
+      repository: fullName,
+      title_label: settings.config.title_label,
+      revision: settings.revision,
+      generated_at: generatedAt,
+      builtin_tabs: settings.config.builtin_tabs,
+      extensions,
+    };
+    await writeAtomicJson(join(stagingDir, 'board/data/manifest.json'), manifest);
+  }
+  private async publishExtensionOutputs(input: PublishExtensionOutputsInput): Promise<void> {
+    await this.withRepoLock(input.repositoryId, async () => {
+      const boardRoot = resolve(this.directory, input.accountId, input.repositoryId);
+      const job = this.store.get(
+        'SELECT active_path FROM public_board_jobs WHERE account_id=? AND repository_id=?',
+        input.accountId,
+        input.repositoryId,
+      );
+      const prevDir = typeof job?.active_path === 'string' && job.active_path ? job.active_path : undefined;
+
+      // If an active built-in snapshot exists, stage + fail-closed finalize + atomic swap BEFORE committing private state
+      // so a worker security block leaves both active_path and state/extensions/<slug>/ untouched.
+      if (prevDir && (await pathExists(join(prevDir, 'board/data/snapshot.json')))) {
+        await mkdir(boardRoot, { recursive: true });
+        let staging: string | undefined = await mkdtemp(join(boardRoot, 'snapshot-'));
+        try {
+          for (const file of input.outFiles) {
+            const dst = join(staging, 'board/data/ext', input.slug, ...file.path.split('/'));
+            await mkdir(dirname(dst), { recursive: true });
+            await writeFile(dst, file.bytes);
+          }
+          if (input.appFiles.length > 0 && independentBoardOrigin(this.store)) {
+            for (const file of input.appFiles) {
+              const dst = join(staging, 'board/apps', input.slug, ...file.path.split('/'));
+              await mkdir(dirname(dst), { recursive: true });
+              await writeFile(dst, file.bytes);
+            }
+          }
+          const skipPrevPaths = await this.computeSkipPrevPaths(input.repositoryId, prevDir, [input.slug]);
+          const publishedSlugs = await this.detectPublishedSlugs(input.repositoryId, prevDir, boardRoot, new Set(), input.slug);
+          await this.writeMergedManifest(staging, input.repositoryId, input.fullName, prevDir, publishedSlugs, {
+            slug: input.slug,
+            lastCollectedAt: input.finishedAt,
+            lastStatus: 'succeeded',
+            lastError: null,
+          });
+          const finalize = this.options.finalizer ?? runFinalizeBoardStagingWorker;
+          const finalized = await finalize({
+            stagingDir: staging,
+            prevDir,
+            redactorValues: [...input.redactorValues],
+            fullRedaction: false,
+            skipPrevPaths,
+            failClosedPrefixes: [`board/data/ext/${input.slug}/`, `board/apps/${input.slug}/`],
+          });
+          if (String(finalized.snapshotRepoName || '').toLowerCase() !== input.fullName.toLowerCase()) {
+            throw new Error('snapshot_scope_changed');
+          }
+          this.store.run(
+            'UPDATE public_board_jobs SET active_path=? WHERE account_id=? AND repository_id=?',
+            staging,
+            input.accountId,
+            input.repositoryId,
+          );
+          staging = undefined;
+          setTimeout(() => { void rm(prevDir, { recursive: true, force: true }).catch(() => {}); }, 60_000).unref();
+        } finally {
+          if (staging) await rm(staging, { recursive: true, force: true }).catch(() => {});
+        }
+      }
+
+      // Persist extension private state and published cache for inheritance by future built-in snapshots.
+      await replaceDirectoryAtomically(join(boardRoot, 'state/extensions', input.slug), input.stateFiles);
+      await replaceDirectoryAtomically(join(boardRoot, 'state/published-ext', input.slug), input.outFiles);
+      if (input.appFiles.length > 0 && independentBoardOrigin(this.store)) {
+        await replaceDirectoryAtomically(join(boardRoot, 'state/published-apps', input.slug), input.appFiles);
+      } else {
+        await rm(join(boardRoot, 'state/published-apps', input.slug), { recursive: true, force: true }).catch(() => {});
+      }
+    });
+  }
+
   private async work(): Promise<void> {
     for (const repo of publishedRepositories(this.store)) {
       const job = this.store.get(`SELECT * FROM public_board_jobs WHERE account_id=? AND repository_id=?
@@ -138,7 +565,7 @@ export class PublicBoards {
         const eligible = () => publishedRepositories(this.store).some(row => row.account_id === repo.account_id && row.repository_id === repo.repository_id);
         if (!eligible()) continue;
         await mkdir(root, { recursive: true }); staging = await mkdtemp(join(root, 'snapshot-'));
-        const prevDirectory = job.active_path ? String(job.active_path) : undefined;
+        const initialPrev = job.active_path ? String(job.active_path) : undefined;
         const dirtyScopes = parseBoardScopes(job.dirty_scopes);
         const settings = readProjectBoardSettings(this.store, String(repo.repository_id), String(repo.full_name));
         await this.collector({
@@ -148,7 +575,7 @@ export class PublicBoards {
           directory: staging,
           stateDirectory: join(root, 'state'),
           allowPrivate: !!meta.private,
-          prevDirectory,
+          prevDirectory: initialPrev,
           dirtyScopes,
           reconcileMs: this.reconcileMs(),
           boardConfig: {
@@ -156,45 +583,74 @@ export class PublicBoards {
             revision: settings.revision,
           },
         });
-        // Redact new files, reuse unchanged historical shards via hard links, and validate snapshot scope off the main thread.
-        const fingerprint = configuredRedactorFingerprint(this.store);
-        const fullRedaction = !prevDirectory || job.redaction_fingerprint !== fingerprint;
-        const redactor = registeredRedactor(this.store, github.redactor);
-        const finalize = this.options.finalizer ?? runFinalizeBoardStagingWorker;
-        const finalized = await finalize({
-          stagingDir: staging,
-          prevDir: prevDirectory,
-          redactorValues: [...redactor.values],
-          fullRedaction,
+        // Serialize final merge + active_path swap with any concurrent extension publish on this repository.
+        await this.withRepoLock(String(repo.repository_id), async () => {
+          const freshJob = this.store.get(
+            'SELECT active_path, redaction_fingerprint FROM public_board_jobs WHERE account_id=? AND repository_id=?',
+            repo.account_id,
+            repo.repository_id,
+          );
+          const prevDirectory = freshJob?.active_path ? String(freshJob.active_path) : undefined;
+          // Seed any extension published before the first built-in snapshot (not yet in prevDirectory).
+          const hasIndependentOrigin = Boolean(independentBoardOrigin(this.store));
+          for (const ext of listBoardExtensions(this.store, String(repo.repository_id))) {
+            if (!ext.enabled) continue;
+            const prevHasExt = prevDirectory ? await pathExists(join(prevDirectory, 'board/data/ext', ext.slug)) : false;
+            if (!prevHasExt) {
+              await copyTreeInto(join(root, 'state/published-ext', ext.slug), join(staging!, 'board/data/ext', ext.slug));
+            }
+            if (hasIndependentOrigin) {
+              const prevHasApp = prevDirectory ? await pathExists(join(prevDirectory, 'board/apps', ext.slug)) : false;
+              if (!prevHasApp) {
+                await copyTreeInto(join(root, 'state/published-apps', ext.slug), join(staging!, 'board/apps', ext.slug));
+              }
+            }
+          }
+          const skipPrevPaths = await this.computeSkipPrevPaths(String(repo.repository_id), prevDirectory);
+          const publishedSlugs = await this.detectPublishedSlugs(String(repo.repository_id), prevDirectory, root);
+          await this.writeMergedManifest(staging!, String(repo.repository_id), String(repo.full_name), prevDirectory, publishedSlugs);
+
+          // Redact new files, reuse unchanged historical shards & extensions via hard links, and validate snapshot scope off the main thread.
+          const fingerprint = configuredRedactorFingerprint(this.store);
+          const fullRedaction = !prevDirectory || freshJob?.redaction_fingerprint !== fingerprint;
+          const redactor = registeredRedactor(this.store, github.redactor);
+          const finalize = this.options.finalizer ?? runFinalizeBoardStagingWorker;
+          const finalized = await finalize({
+            stagingDir: staging!,
+            prevDir: prevDirectory,
+            redactorValues: [...redactor.values],
+            fullRedaction,
+            skipPrevPaths,
+          });
+          this.options.onFinalized?.({ repositoryId: String(repo.repository_id), fullName: String(repo.full_name), fullRedaction, result: finalized });
+          if (String(finalized.snapshotRepoName || '').toLowerCase() !== String(repo.full_name).toLowerCase()) throw new Error('snapshot_scope_changed');
+          if (!eligible()) return;
+          const completedAt = this.now(), cd = this.cooldownMs();
+          this.store.run(
+            `UPDATE public_board_jobs
+                SET active_path=?,
+                    collected_generation=?,
+                    attempts=0,
+                    last_error=NULL,
+                    last_collected_at=?,
+                    redaction_fingerprint=?,
+                    next_attempt=CASE WHEN generation>? THEN ? ELSE 0 END,
+                    dirty_scopes=CASE WHEN generation>? THEN dirty_scopes ELSE '' END
+              WHERE account_id=? AND repository_id=?`,
+            staging!,
+            job.generation,
+            completedAt,
+            fingerprint,
+            job.generation,
+            cd > 0 ? completedAt + cd : 0,
+            job.generation,
+            repo.account_id,
+            repo.repository_id,
+          );
+          staging = undefined;
+          // Let requests which already selected the previous generation finish reading it.
+          if (prevDirectory) setTimeout(() => { void rm(prevDirectory, { recursive: true, force: true }).catch(() => {}); }, 60_000).unref();
         });
-        this.options.onFinalized?.({ repositoryId: String(repo.repository_id), fullName: String(repo.full_name), fullRedaction, result: finalized });
-        if (String(finalized.snapshotRepoName || '').toLowerCase() !== String(repo.full_name).toLowerCase()) throw new Error('snapshot_scope_changed');
-        if (!eligible()) continue;
-        const completedAt = this.now(), cd = this.cooldownMs();
-        this.store.run(
-          `UPDATE public_board_jobs
-              SET active_path=?,
-                  collected_generation=?,
-                  attempts=0,
-                  last_error=NULL,
-                  last_collected_at=?,
-                  redaction_fingerprint=?,
-                  next_attempt=CASE WHEN generation>? THEN ? ELSE 0 END,
-                  dirty_scopes=CASE WHEN generation>? THEN dirty_scopes ELSE '' END
-            WHERE account_id=? AND repository_id=?`,
-          staging,
-          job.generation,
-          completedAt,
-          fingerprint,
-          job.generation,
-          cd > 0 ? completedAt + cd : 0,
-          job.generation,
-          repo.account_id,
-          repo.repository_id,
-        );
-        staging = undefined;
-        // Let requests which already selected the previous generation finish reading it.
-        if (prevDirectory) setTimeout(() => { void rm(prevDirectory, { recursive: true, force: true }).catch(() => {}); }, 60_000).unref();
       } catch {
         const attempts = Number(job.attempts) + 1;
         this.store.run(`UPDATE public_board_jobs SET attempts=?,next_attempt=?,last_error='collection_failed' WHERE account_id=? AND repository_id=?`,
@@ -205,7 +661,11 @@ export class PublicBoards {
       }
     }
   }
-  async close(): Promise<void> { clearInterval(this.timer); await this.running; }
+  async close(): Promise<void> {
+    this.closed = true;
+    clearInterval(this.timer);
+    await Promise.allSettled([this.running, ...this.allActiveExtensions]);
+  }
   async serve(req: IncomingMessage, res: ServerResponse, url: URL, serveOptions: ServeBoardOptions = {}): Promise<boolean> {
     const path = url.pathname;
     if (!/^\/(dashboard|boards)(\/|$)/.test(path)) return false;
@@ -271,8 +731,10 @@ export class PublicBoards {
         if (/^apps(?:\/|$)/.test(asset) && !serveOptions.independentHost) return fail(404, 'not_found');
         if (/^[a-z0-9-]+\.(html|css|js)$/.test(asset)) file = resolve('public-board/single-repo/static', asset);
         else {
-          // Only exported evidence is reachable. Collector state and arbitrary filesystem paths never are.
+          // Only non-executable exported data is reachable under data/*. Active web content (HTML/SVG/JS) is forbidden here
+          // so shared-origin board deployments can never serve untrusted active documents on the console origin.
           if (!/^data\//.test(asset) || /[\x00-\x1f\\]/.test(asset) || asset.split('/').some(p => p === '.' || p === '..' || p.startsWith('.'))) return fail(404, 'not_found');
+          if (ACTIVE_WEB_CONTENT_EXTENSIONS.has(extname(asset).toLowerCase())) return fail(404, 'not_found');
           if (!repo.active_path) return fail(503, 'board_collecting');
           file = join(repo.active_path, 'board', asset);
         }
