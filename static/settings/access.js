@@ -34,7 +34,7 @@ function boardOriginBody(view, redraw) {
       body: [
         state.deployment_origin
           ? `清除控制台保存的独立域名后，将回退使用部署环境变量 BOT_PUBLIC_BOARD_ORIGIN（${state.deployment_origin}）。`
-          : '清除后公开看板将回退至控制台域名提供服务（兼容模式，无法承载自定义静态子应用）。',
+          : '清除后公开看板将回退至控制台域名提供服务（与控制台共用同一 Origin）。',
       ],
       action: '清除',
       danger: true,

@@ -35,11 +35,11 @@ export function renderIndex(boards) {
   .back:hover { color: var(--accent); }
   h1 { margin: 14px 0 6px; font-size: 28px; letter-spacing: -0.02em; }
   p.lead { margin: 0 0 28px; color: var(--dim); max-width: 680px; }
-  .grid { display: grid; gap: 12px; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); }
-  .card { display: flex; flex-direction: column; gap: 3px; padding: 16px 17px; border: 1px solid var(--line); border-radius: 12px; background: var(--card); transition: border-color .15s, transform .15s; }
+  .grid { display: grid; gap: 12px; grid-template-columns: repeat(auto-fill, minmax(min(240px, 100%), 1fr)); }
+  .card { display: flex; flex-direction: column; gap: 3px; min-width: 0; padding: 16px 17px; border: 1px solid var(--line); border-radius: 12px; background: var(--card); transition: border-color .15s, transform .15s; }
   .card:hover { border-color: var(--accent); transform: translateY(-1px); }
   .repo { font-weight: 600; overflow-wrap: anywhere; }
-  .label { color: var(--dim); font-size: 13px; }
+  .label { color: var(--dim); font-size: 13px; overflow-wrap: anywhere; }
   .meta { margin-top: 8px; color: var(--dim); font-size: 12px; }
   .empty { padding: 28px; border: 1px dashed var(--line); border-radius: 12px; color: var(--dim); }
   footer { margin-top: 30px; color: var(--dim); font-size: 12px; }

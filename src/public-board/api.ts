@@ -96,10 +96,17 @@ export async function publicBoardApi(
       if (current.revision !== expectedRevision) {
         fail(409, 'board_config_revision_conflict');
       }
-      const nextConfig = parseProjectBoardConfigInput(input, current.config);
+      const nextConfig = parseProjectBoardConfigInput(input, current.config, fullName);
       const nextRevision = current.revision + 1;
       const now = new Date().toISOString();
-      const serialized = JSON.stringify(nextConfig);
+      const internalExplicit = input.internal_contributors === null
+        ? false
+        : input.internal_contributors !== undefined
+          ? true
+          : current.internal_contributors_explicit;
+      const persisted: Record<string, unknown> = { ...nextConfig };
+      if (!internalExplicit) delete persisted.internal_contributors;
+      const serialized = JSON.stringify(persisted);
       store.run(
         `INSERT INTO public_board_settings(repository_id, enabled, enabled_explicit, config_json, revision, updated_at, updated_by)
          VALUES(?, 0, 0, ?, ?, ?, ?)

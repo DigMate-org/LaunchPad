@@ -144,7 +144,7 @@ function projectBoardSection() {
         const sourceText = origin.source === 'console' ? '控制台已验证' : '环境变量 BOT_PUBLIC_BOARD_ORIGIN';
         return `${origin.origin}（已跨 Origin 隔离，来源：${sourceText}）`;
       }
-      const wrap = element('span', '未配置独立看板域名（当前复用控制台域名，仅支持内置页签与声明式扩展）。');
+      const wrap = element('span', '未配置独立看板域名（当前复用控制台域名提供公开看板，与控制台共用同一 Origin）。');
       if (canToggle) {
         const accessLink = element('a', '前往「全局设置 → 公网接入」配置');
         accessLink.href = '#/settings/access';
@@ -414,7 +414,7 @@ function projectBoardSection() {
       if (!canConfigure) return;
       if (!await askConfirm({
         title: '恢复默认看板配置？',
-        body: ['将重置看板副标题、阈值（30 / 3 / 14 天）、清空额外分支线与内部贡献者名单，并恢复 4 个内置页签全部显示及默认顺序。', '公开可见性开关保持不变。'],
+        body: ['将重置看板副标题、阈值（30 / 3 / 14 天）、清空额外分支线、恢复内置默认内部贡献者口径，并恢复 4 个内置页签全部显示及默认顺序。', '公开可见性开关保持不变。'],
         action: '恢复并保存',
       })) return;
       submitBtn.disabled = true;
@@ -429,7 +429,7 @@ function projectBoardSection() {
           review_sla_days: 3,
           pr_idle_days: 14,
           branch_lines: [],
-          internal_contributors: [],
+          internal_contributors: null,
           builtin_tabs: projectBoardTabOrderDefault.map(tabId => ({ id: tabId, enabled: true })),
         });
         if (!live()) return;

@@ -142,7 +142,7 @@ test('parseProjectBoardConfigInput validates bounds, rejects invalid fields, and
   assert.deepEqual(partial.internal_contributors, custom.internal_contributors);
   assert.deepEqual(partial.builtin_tabs, custom.builtin_tabs);
 
-  // Explicit reset back to defaults round-trips cleanly.
+  // Explicit reset back to defaults round-trips cleanly, and internal_contributors: null restores bundled repo defaults.
   const reverted = parseProjectBoardConfigInput({
     expected_revision: 3,
     title_label: '',
@@ -154,6 +154,11 @@ test('parseProjectBoardConfigInput validates bounds, rejects invalid fields, and
     builtin_tabs: BUILTIN_BOARD_TABS.map(id => ({ id, enabled: true })),
   }, partial);
   assert.deepEqual(reverted, base);
+  const bundledRestored = parseProjectBoardConfigInput({
+    expected_revision: 4,
+    internal_contributors: null,
+  }, reverted, 'openJiuwen-ai/DigitalMate');
+  assert.ok(bundledRestored.internal_contributors.includes('huben0423-hw'));
 
   // Strict rejections for unknown fields, out-of-range values, duplicates, and all-tabs-disabled.
   const badCases = [

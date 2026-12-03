@@ -49,8 +49,8 @@ code, .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monosp
   background: var(--surface); border-bottom: 1px solid var(--border);
   position: sticky; top: 0; z-index: 5;
 }
-.brand { display: flex; flex-direction: column; align-items: flex-start; gap: 2px; min-width: 0; }
-.brand-title { font-weight: 650; font-size: 15px; white-space: nowrap; }
+.brand { display: flex; flex-direction: column; align-items: flex-start; gap: 2px; min-width: 0; max-width: 100%; }
+.brand-title { font-weight: 650; font-size: 15px; min-width: 0; max-width: min(100%, 42vw); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .repo-link { max-width: min(26vw, 290px); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: ui-monospace, Menlo, monospace; font-size: 11px; }
 .topbar-status { display: flex; align-items: center; justify-content: flex-end; gap: 12px; }
 .meta { display: flex; flex-direction: column; align-items: flex-end; color: var(--ink-2); font-size: 11px; white-space: nowrap; }
@@ -392,7 +392,7 @@ dialog.settings textarea { width: 100%; font: inherit; font-size: 13px; padding:
 @media(max-width:700px){.topbar,.brand{min-width:0}.repo-link{overflow-wrap:anywhere}.tabs{overflow-x:auto;flex-wrap:nowrap}}
 
 @media(max-width:700px){
-  .tabs a{flex:none;white-space:nowrap}.brand{flex-wrap:wrap}.brand-title{white-space:nowrap}
+  .tabs a{flex:none;white-space:nowrap}.brand{flex-wrap:wrap;min-width:0;max-width:100%}.brand-title{max-width:100%;white-space:normal;overflow-wrap:anywhere;overflow:visible}
   .grid,.grid.wide{grid-template-columns:minmax(0,1fr)}
   .kv{grid-template-columns:minmax(80px,auto) minmax(0,1fr)}.kv>*,.attention span{overflow-wrap:anywhere}
   .bars{grid-template-columns:minmax(0,110px) minmax(0,1fr) max-content}.bars>*{overflow-wrap:anywhere}
@@ -403,6 +403,7 @@ dialog.settings textarea { width: 100%; font: inherit; font-size: 13px; padding:
   .topbar { grid-template-columns: minmax(0, 1fr) auto; gap: 8px 12px; padding: 8px 12px; }
   .topbar .tabs { grid-column: 1 / -1; grid-row: 2; }
   .topbar-status { gap: 8px; }
+  .brand-title { max-width: 100%; white-space: normal; overflow-wrap: anywhere; overflow: visible; }
   .repo-link { max-width: 100%; }
 }
 @media(max-width:500px){

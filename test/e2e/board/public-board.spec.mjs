@@ -299,7 +299,8 @@ test('project board settings customize title, branch lines, thresholds and tab v
     await expect(page.getByRole('heading', { name: '基础看板配置', exact: true })).toBeVisible();
     await expect(page.getByRole('button', { name: '关闭公开看板', exact: true })).toBeVisible();
 
-    await page.getByLabel('看板副标题 / 部署标签', { exact: true }).fill('社区测试版');
+    const maxTitle = 'A'.repeat(64);
+    await page.getByLabel('看板副标题 / 部署标签', { exact: true }).fill(maxTitle);
     await page.getByLabel('陈旧 Issue 天数', { exact: true }).fill('45');
     await page.getByLabel('PR 待评审超期天数', { exact: true }).fill('5');
     await page.getByLabel('PR 闲置天数', { exact: true }).fill('21');
@@ -323,18 +324,29 @@ test('project board settings customize title, branch lines, thresholds and tab v
     await page.getByRole('button', { name: '保存看板配置', exact: true }).click();
     await expect(page.locator('.project-board-page .flash')).toContainText('看板配置已保存');
     await page.reload();
-    await expect(page.getByLabel('看板副标题 / 部署标签', { exact: true })).toHaveValue('社区测试版');
+    await expect(page.getByLabel('看板副标题 / 部署标签', { exact: true })).toHaveValue(maxTitle);
     await expect(page.getByLabel('标识符 #1', { exact: true })).toHaveValue('release-1-2');
     await f.boards.drain();
 
-    // 3. Single-repo public board renders custom title_label, tab order/visibility, branch lines, and legacy 404 manifest fallback.
+    // 3. Single-repo public board & /boards/ index render max-length title_label without horizontal overflow at 390px and 1440px,
+    // plus customized tab order/visibility, branch lines, and legacy 404 manifest fallback.
+    await page.goto(f.h.webhook + '/boards/');
+    await expect(page.locator('.card .label')).toHaveText(maxTitle);
+    for (const [width, height] of [[390, 844], [1440, 900]]) {
+      await page.setViewportSize({ width, height });
+      expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `boards-index-${width}`).toBe(true);
+    }
     await page.goto(f.h.webhook + '/boards/octo/hello/');
-    await expect(page.locator('.brand-title')).toHaveText('社区测试版 · GitHub 状态看板');
+    await expect(page.locator('.brand-title')).toHaveText(`${maxTitle} · GitHub 状态看板`);
     await expect(page.locator('#tabs a')).toHaveText(['CI', '总览', 'PR']);
     await expect(page.locator('[data-tab="ci"]')).toHaveAttribute('aria-current', 'page');
     await expect(page.locator('#tab-ci')).toBeVisible();
     await expect(page.locator('#tab-ci [data-line="main"]')).toBeVisible();
     await expect(page.locator('#tab-ci [data-line="release-1-2"]')).toBeVisible();
+    for (const [width, height] of [[390, 844], [1440, 900]]) {
+      await page.setViewportSize({ width, height });
+      expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `board-max-title-${width}`).toBe(true);
+    }
 
     // Navigating to a hidden tab hash snaps cleanly to the first enabled tab (#ci).
     await page.goto(f.h.webhook + '/boards/octo/hello/#issues');
@@ -356,7 +368,10 @@ test('project board settings customize title, branch lines, thresholds and tab v
     await expect(page.getByRole('button', { name: '关闭公开看板', exact: true })).toHaveCount(0);
     await expect(page.getByRole('button', { name: '开启公开看板', exact: true })).toHaveCount(0);
     await expect(page.locator('.project-board-page a[href="#/settings/access"]')).toHaveCount(0);
-    await expect(page.getByLabel('看板副标题 / 部署标签', { exact: true })).toHaveValue('社区测试版');
+    await expect(page.getByLabel('看板副标题 / 部署标签', { exact: true })).toHaveValue(maxTitle);
+    await page.setViewportSize({ width: 390, height: 844 });
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), 'project-admin-390').toBe(true);
+    await page.setViewportSize({ width: 1440, height: 900 });
 
     await page.getByRole('button', { name: '恢复默认配置', exact: true }).click();
     await page.getByRole('dialog').getByRole('button', { name: '恢复并保存', exact: true }).click();

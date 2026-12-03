@@ -224,8 +224,8 @@ export function normalizeStoredBoardConfig(rawJson: unknown, fullName?: string):
   };
 }
 
-/** Validate and merge incoming API update payload against existing config. */
-export function parseProjectBoardConfigInput(input: Json, existing: ProjectBoardConfig): ProjectBoardConfig {
+/** Validate and merge incoming API update payload against existing config. Passing internal_contributors: null reverts to bundled defaults. */
+export function parseProjectBoardConfigInput(input: Json, existing: ProjectBoardConfig, fullName?: string): ProjectBoardConfig {
   fields(input, [
     'expected_revision',
     'title_label',
@@ -318,7 +318,9 @@ export function parseProjectBoardConfigInput(input: Json, existing: ProjectBoard
   }
 
   let internal_contributors = existing.internal_contributors;
-  if (input.internal_contributors !== undefined) {
+  if (input.internal_contributors === null) {
+    internal_contributors = bundledInternalContributors(fullName);
+  } else if (input.internal_contributors !== undefined) {
     if (!Array.isArray(input.internal_contributors) || input.internal_contributors.length > BOARD_CONFIG_LIMITS.max_internal_contributors) {
       return fail(400, 'invalid_internal_contributors', 'internal_contributors');
     }

@@ -154,7 +154,6 @@ export class PublicBoards {
           boardConfig: {
             ...settings.config,
             revision: settings.revision,
-            internal_contributors_explicit: settings.internal_contributors_explicit,
           },
         });
         // Redact new files, reuse unchanged historical shards via hard links, and validate snapshot scope off the main thread.

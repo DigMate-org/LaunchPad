@@ -734,8 +734,10 @@
     if(snap){
       $('#repo-link').textContent=snap.repo;$('#repo-link').href=snap.repo_url;
       const label=STATE.manifest?.title_label || snap.deployment?.label;
-      $('.brand-title').textContent=label ? label+' · GitHub 状态看板' : 'GitHub 状态看板';
-      document.title=snap.repo+' · '+$('.brand-title').textContent;
+      const brandTitle = $('.brand-title');
+      brandTitle.textContent=label ? label+' · GitHub 状态看板' : 'GitHub 状态看板';
+      brandTitle.title=brandTitle.textContent;
+      document.title=snap.repo+' · '+brandTitle.textContent;
       $('#meta').textContent=date(snap.generated_at);
       $('#meta').dateTime=snap.generated_at;
       $('#meta').title='按浏览器时区显示';
