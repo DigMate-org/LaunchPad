@@ -13,6 +13,7 @@ import { chatProfile } from './profiles.js';
 import { clearChatTopicSummaries } from './ledger.js';
 import { deleteConsolidationScope } from '../memory/consolidation-storage.js';
 import { isVerifiedKeyTarget, resolveAssistantSshTargets, sshAccess, toAssistantSshTarget, type ResolvedAssistantSshTarget } from '../projects/ssh-access.js';
+import { searchServiceUrl } from '../service-roles/web-search.js';
 
 // A group binding owns one project scope (a whole organization or chosen repositories), the group's own permission level,
 // and its assistant configuration: model, prompt and Agent harness (#849, #1206, #1249). The scope is held as scoped_grants
@@ -160,6 +161,9 @@ export function serviceBindingStorage(store: Store): void {
   // Adding defaults leaves untouched bindings' revision and fence() unchanged on upgrade.
   if (!bindingCols.includes('ssh_enabled')) store.db.exec('ALTER TABLE channel_service_bindings ADD COLUMN ssh_enabled INTEGER NOT NULL DEFAULT 0');
   if (!bindingCols.includes('ssh_target_ids')) store.db.exec("ALTER TABLE channel_service_bindings ADD COLUMN ssh_target_ids TEXT NOT NULL DEFAULT '[]'");
+  // Web search (#1533): on by default, every existing binding included; a group can turn it off. A column rather than a
+  // permission item, so upgrading changes neither a binding's revision nor its fence nor the level it reads as.
+  if (!bindingCols.includes('web_search')) store.db.exec('ALTER TABLE channel_service_bindings ADD COLUMN web_search INTEGER NOT NULL DEFAULT 1');
   migrateEmployees(store);
   migrateLevels(store);
   migrateActionsWrite(store);
@@ -270,6 +274,8 @@ function grant(store: Store, principal: string, chat: string, tenant: string, pr
 export function bindingPermissions(binding: Row): RolePermissions {
   return normalizePermissions(JSON.parse(binding.permissions ?? '{}'), true);
 }
+/** Whether the group allows web search (#1533); the deployment must also have a search service (searchServiceUrl). */
+export const bindingWebSearch = (binding: Row): boolean => Number(binding.web_search ?? 1) !== 0;
 interface Reachable { id: string; full_name: string; private: boolean; enabled: boolean }
 
 export class ChannelServiceBindings {
@@ -597,11 +603,12 @@ export class ChannelServiceBindings {
    * Changing an existing binding needs its owner or someone who governs it, who may do so from outside the group.
    */
   async configure(actor: ActorContext, id: string, input: Json): Promise<Json> {
-    fields(input, ['scope', 'participation', 'level', 'permissions', 'model_id', 'prompt', 'harness', 'skill_bundle_ids', 'ssh_enabled', 'ssh_target_ids', 'enabled', 'expected_revision']);
+    fields(input, ['scope', 'participation', 'level', 'permissions', 'model_id', 'prompt', 'harness', 'skill_bundle_ids', 'ssh_enabled', 'ssh_target_ids', 'web_search', 'enabled', 'expected_revision']);
     assertCurrent(actor);
     if (!Number.isSafeInteger(input.expected_revision)) fail(400, 'expected_revision_required', 'expected_revision');
     if (typeof input.enabled !== 'boolean') fail(400, 'invalid_field', 'enabled');
     if (input.ssh_enabled !== undefined && typeof input.ssh_enabled !== 'boolean') fail(400, 'invalid_field', 'ssh_enabled');
+    if (input.web_search !== undefined && typeof input.web_search !== 'boolean') fail(400, 'invalid_field', 'web_search');
     const previous = this.get(id);
     if ((previous?.revision ?? 0) !== input.expected_revision) fail(409, 'channel_revision_conflict', 'expected_revision');
     if (previous && !this.manageable(actor, previous)) fail(403, 'channel_service_binding_forbidden');
@@ -620,6 +627,8 @@ export class ChannelServiceBindings {
       : parseStoredServiceSkillBundles(previous?.skill_bundle_ids);
     const storedSkillBundleIds = skillBundleIds === null ? null : JSON.stringify(skillBundleIds);
     const sshEnabled = input.ssh_enabled !== undefined ? input.ssh_enabled : Boolean(previous?.ssh_enabled);
+    // An omitted value keeps the saved one; a new binding starts with web search on.
+    const webSearch = input.web_search !== undefined ? input.web_search : !previous || bindingWebSearch(previous);
     const permissions = this.levelInput(input, previous);
     const previewScope = this.scopeInput(actor, input.scope, chat);
     const resolveModel = (scope: { kind: string; rows: { tenant_id: string; project_id: string | null }[] }): string | null => {
@@ -663,15 +672,15 @@ export class ChannelServiceBindings {
       const items = permissions;
       for (const row of scope.rows) grant(this.store, principal, id, row.tenant_id, row.project_id, actor.principal_id, time, items);
       if (locked) {
-        this.store.run(`UPDATE channel_service_bindings SET service_role_id=?,scope=?,configured_by=?,participation=?,permissions=?,model_id=?,prompt=?,harness=?,skill_bundle_ids=?,ssh_enabled=?,ssh_target_ids=?,enabled=1,revision=?,updated_at=? WHERE id=?`,
-          groupAssistant, scope.kind, actor.principal_id, participation, stored(items), nextModel, prompt, harness, storedSkillBundleIds, sshEnabled ? 1 : 0, storedSshTargetIds, next, time, binding);
+        this.store.run(`UPDATE channel_service_bindings SET service_role_id=?,scope=?,configured_by=?,participation=?,permissions=?,model_id=?,prompt=?,harness=?,skill_bundle_ids=?,ssh_enabled=?,ssh_target_ids=?,web_search=?,enabled=1,revision=?,updated_at=? WHERE id=?`,
+          groupAssistant, scope.kind, actor.principal_id, participation, stored(items), nextModel, prompt, harness, storedSkillBundleIds, sshEnabled ? 1 : 0, storedSshTargetIds, webSearch ? 1 : 0, next, time, binding);
         // Preserve a pre-#1249 binding's persistent assistant HOME when migrating its role slot to group-assistant;
         // AssistantHomes.prepare() still seals the HOME if repositories were narrowed.
         if (locked.service_role_id !== groupAssistant && this.store.hasTable('assistant_homes')) {
           this.store.run('UPDATE assistant_homes SET service_role_id=? WHERE binding_id=? AND service_role_id=?', groupAssistant, binding, locked.service_role_id);
         }
-      } else this.store.run(`INSERT INTO channel_service_bindings(id,chat_id,service_role_id,scope,principal_id,configured_by,owner_id,participation,permissions,model_id,prompt,harness,skill_bundle_ids,ssh_enabled,ssh_target_ids,enabled,revision,created_at,updated_at)
-        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,?,?,?)`, binding, id, groupAssistant, scope.kind, principal, actor.principal_id, actor.principal_id, participation, stored(items), nextModel, prompt, harness, storedSkillBundleIds, sshEnabled ? 1 : 0, storedSshTargetIds, next, time, time);
+      } else this.store.run(`INSERT INTO channel_service_bindings(id,chat_id,service_role_id,scope,principal_id,configured_by,owner_id,participation,permissions,model_id,prompt,harness,skill_bundle_ids,ssh_enabled,ssh_target_ids,web_search,enabled,revision,created_at,updated_at)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,?,?,?)`, binding, id, groupAssistant, scope.kind, principal, actor.principal_id, actor.principal_id, participation, stored(items), nextModel, prompt, harness, storedSkillBundleIds, sshEnabled ? 1 : 0, storedSshTargetIds, webSearch ? 1 : 0, next, time, time);
       invalidateIfLost(this.store, principal, before, 'channel_service_binding_configured');
       // Summaries and replies derived under the previous scope must not return into the new one.
       clearChatTopicSummaries(this.store, id);
@@ -755,6 +764,7 @@ export class ChannelServiceBindings {
       ssh_target_ids: storedSshIds,
       ssh_targets: activeSshTargets.map(toAssistantSshTarget) as unknown as Json,
       ssh_unavailable_count: sshUnavailableCount,
+      web_search: bindingWebSearch(binding),
       usage: this.usage(binding.chat_id),
       model_gaps: gaps,
       scope: { kind: binding.scope, organization: organization ? { id: organization.tenant_id, name: tenantName(this.store, organization.tenant_id) } : null,
@@ -818,6 +828,8 @@ export class ChannelServiceBindings {
       skill_bundles: serviceSkillBundleCatalog() as unknown as Json,
       default_skill_bundle_ids: defaultServiceRoleBundleIds(groupAssistant),
       ssh_targets: sshTargets as unknown as Json,
+      // Whether this deployment has a search service at all (#1533); without it no group searches, whatever its switch says.
+      web_search_available: !!searchServiceUrl(),
       levels: bindingLevels.map(level => ({ id: level, permissions: levelPermissions(level) })),
       github_levels: bindingGithubLevels.map(level => ({ id: level, permissions: githubLevelPermissions(level) })),
       default_permissions: levelPermissions('read'),

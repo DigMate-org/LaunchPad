@@ -44,6 +44,8 @@ BOT_BUILD_CONTEXT=. docker compose --project-directory . -f docker/compose.yaml 
 | `ghcr.io/agent-ci-infra/bot-project-computer` | 项目电脑与助手电脑批准基础镜像（预装 OpenSSH 客户端、rsync、开发工具链、Chromium 与 X11 虚拟桌面） | `project-image` |
 | `ghcr.io/agent-ci-infra/bot-cloudflare-tunnel` | 可选 Cloudflare Tunnel 连接器 | `tunnel` |
 
+另有一个第三方镜像 `ghcr.io/searxng/searxng`，在 `compose.yaml` 里固定到具体版本，运行助手联网搜索用的 `searxng` 服务，见下文[联网搜索（SearXNG）](#联网搜索searxng)。
+
 ## 2. 端口与常用环境变量
 
 控制面只暴露单一业务端口（容器 `8791`，默认仅绑定宿主机 `127.0.0.1:8791`）。在 `compose.yaml` 同目录 `.env` 中配置后重新 `docker compose up -d` 生效：
@@ -61,6 +63,7 @@ BOT_BUILD_CONTEXT=. docker compose --project-directory . -f docker/compose.yaml 
 | `BOT_SSH_TUNNEL_IDLE_MS` / `BOT_SSH_TUNNEL_LIFETIME_MS` / `BOT_SSH_TUNNEL_CONNECT_MS` | `3600000` / `28800000` / `15000` | 控制面统一 SSH 隧道空闲超时（毫秒，默认 60 分钟，`0` 关闭）、最长存活（默认 8 小时，`0` 关闭）与建连超时（默认 15 秒）；任务结束或撤权始终立即断开 |
 | `BOT_RELAY_BINARIES_DIR` | `/app/relay-bin` | 控制面提供 `/relay/download/<platform>` 与 `/relay/checksums.txt` 的静态 `bot-ssh-relay` 二进制目录（由 `control-plane.Dockerfile` 多阶段预编译内置，本地开发可通过 `./scripts/build-relay-binaries.sh` 生成） |
 | `BOT_MENTION_NAMES` | `bot,agent-ci-infra-bot` | 评论中 `@` 触发检视的名字（逗号分隔，`off` 关闭） |
+| `BOT_SEARXNG_URL` | `http://searxng:8080` | 助手 `web_search` 工具查询的搜索服务；写成空值（`BOT_SEARXNG_URL=`）关闭整个部署的联网搜索 |
 | `BOT_OBSOLETE_FAILURE_DAYS` | `7` | 临时/平台类失败自动移出「待处理」的天数 |
 | `BOT_PUBLIC_BOARD_COOLDOWN_MS` | `300000` | 公开看板按仓库的 Webhook 刷新冷却窗口（毫秒，整数 `>= 0`；设为 `0` 关闭冷却防抖） |
 | `BOT_PUBLIC_BOARD_RECONCILE_MS` | `86400000` | 公开看板社区数据定期兜底全量对账周期（毫秒，`0` 或整数 `>= 60000`；设为 `0` 关闭定时全量对账，仍保留首次采集、配置变更与手动触发的全量采集） |
@@ -79,6 +82,28 @@ BOT_BUILD_CONTEXT=. docker compose --project-directory . -f docker/compose.yaml 
 | `BOT_NOTES_RECLAIM_*` / `BOT_NOTES_ORPHAN_*` | 见源码默认 | 删除项目后孤儿笔记卷重试回收与 `/readyz` 告警阈值 |
 
 > 若从早期双端口（`8791` + `8792`）部署升级，将 `BOT_WEBHOOK_PORT` 改为 `BOT_PORT`、`BOT_ADMIN_ORIGIN` 改为 `BOT_PUBLIC_ORIGIN` 并删除 `BOT_ADMIN_PORT`，反向代理统一转发到 `8791`，并在 OAuth App 与仓库 GitHub App 同步更新回调地址。
+
+### 联网搜索（SearXNG）
+
+部署自带一个 SearXNG 元搜索服务（Compose 服务 `searxng`），供管理助手和飞书群聊助手的 `web_search` 工具使用。控制面向它查询，模型只决定搜索词和筛选条件，碰不到服务地址。
+
+- **网络隔离**：`searxng` 只在 `search` 网络上，这个网络里另外只有 `bot`。它不发布宿主机端口，也到不了 `manager`、`webhook` 和 `tunnel`。它要自己出网请求各搜索引擎，所以 `search` 是普通 bridge 网络。
+- **运行限制**：
+  - 以镜像里的非 root 用户（977）运行，根文件系统只读，配置和缓存放在 tmpfs；
+  - `cap_drop: [ALL]`，内存 768 MiB、1 个 CPU、256 个进程封顶；
+  - `/healthz` 健康检查；
+  - 没有数据卷，不用备份；`secret_key` 每次启动随机生成。
+- **不可用时**：`bot` 不依赖它启动。它不可用时，`web_search` 只给模型返回「搜索服务没有响应」的工具错误，回合照常完成。
+- **调用上限**：每个回合（含其独立子任务）最多 8 次；每个群或每个人每分钟 20 次；整个控制面每分钟 60 次。
+- **配置**：settings 以环境变量 `SEARXNG_BOT_SETTINGS` 写在 `compose.yaml` 里，启动时写进 tmpfs。内容包括：打开 JSON 输出、关闭 limiter 和图片代理、不作为公共实例，并固定引擎集合：
+  - 通用：google、bing、brave、duckduckgo、baidu、360search、quark；
+  - 技术：github、stackoverflow、mdn、pypi、npm、docker hub。
+- **结果质量看服务器出口 IP**：各引擎能否返回结果取决于服务器的出口 IP。例如在测试机上，google 和 duckduckgo 要求验证码，bing 超时，通用结果主要来自 360search；技术类结果来自 GitHub、Stack Overflow 等。被拦截的引擎会自动暂停一段时间，并列在结果的 `unresponsive_engines` 里。
+- **换引擎**：在 `compose.yaml` 同目录的 `compose.override.yaml` 里覆盖 `services.searxng.environment.SEARXNG_BOT_SETTINGS`，`search.formats` 里必须保留 `json`。
+- **数据外发**：搜索词会发给外部搜索引擎。工具说明要求助手用通用说法写搜索词，不写进群消息、私有仓库内容、内部名称与标识（主机、服务、客户、错误编号）或个人信息。
+- **关闭**：
+  - 关某个群：控制台「飞书群聊助手 → 配置群聊助手 → 联网搜索」取消勾选（默认开启）。
+  - 关整个部署：`.env` 写 `BOT_SEARXNG_URL=`（留空），再 `docker compose up -d`。如果连容器也不想运行，再在 `compose.override.yaml` 里给 `searxng` 加 `profiles: [disabled]`。
 
 ## 3. 日常升级、版本发布与服务器自动部署
 
@@ -152,7 +177,7 @@ BOT_NODE_LABELS=region=cn-east,arch=amd64 \
 1. 校验该提交位于 `main` 并等待对应 `sha-<12 位提交>` 镜像发布完成；
 2. 不重新构建，直接为四个镜像追加版本标签；
 3. 创建 GitHub Release（带预发布后缀如 `-rc.1` 自动标记为 Pre-release）；
-4. 若仓库 `production` Environment 配置了部署变量（`DEPLOY_HOST`、`DEPLOY_PORT`、`DEPLOY_USER`、`DEPLOY_PATH`、`DEPLOY_KNOWN_HOSTS`、`DEPLOY_SSH_KEY` 及可选跳板机 `DEPLOY_JUMP_*`），则经 SSH 自动发布：写入对应版本的 `compose.yaml` 与 `.env` 中的 `BOT_IMAGE_TAG`，拉取镜像、清理中断残留的替换容器，然后先对运行中的版本执行**安全停机**（`node dist/safe-shutdown.js --wait 15m --annotate`，见上文），再重建服务；新版本启动后自动继续暂停的工作。安全停机不阻塞发版：到达上限仍未暂停的工作、尚无该命令的旧版本或未运行的 `bot` 只在 Actions 中留下警告（逐条列出没暂停的工作），照常重建；部署在重建 `bot` 之前失败时，失败处理会解除旧 `bot` 的暂停。由于运行中的版本必须已经带有这个命令，包含安全停机的第一个版本发布时仍按原方式重建。
+4. 若仓库 `production` Environment 配置了部署变量（`DEPLOY_HOST`、`DEPLOY_PORT`、`DEPLOY_USER`、`DEPLOY_PATH`、`DEPLOY_KNOWN_HOSTS`、`DEPLOY_SSH_KEY` 及可选跳板机 `DEPLOY_JUMP_*`），则经 SSH 自动发布：写入对应版本的 `compose.yaml` 与 `.env` 中的 `BOT_IMAGE_TAG`，拉取镜像（含固定版本的 `searxng`）、清理中断残留的替换容器，然后先对运行中的版本执行**安全停机**（`node dist/safe-shutdown.js --wait 15m --annotate`，见上文），再重建服务；新版本启动后自动继续暂停的工作。安全停机不阻塞发版：到达上限仍未暂停的工作、尚无该命令的旧版本或未运行的 `bot` 只在 Actions 中留下警告（逐条列出没暂停的工作），照常重建；部署在重建 `bot` 之前失败时，失败处理会解除旧 `bot` 的暂停。由于运行中的版本必须已经带有这个命令，包含安全停机的第一个版本发布时仍按原方式重建。
 
 **服务器超时前提与容错边界**：
 

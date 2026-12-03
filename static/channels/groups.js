@@ -259,6 +259,21 @@ function buildGroupBindingEditor(data, { targetChatId = null, onClose = () => { 
     }, 'quiet'));
   }
 
+  // Web search (#1533): on by default, a group can turn it off; without a search service in this deployment it does nothing.
+  const webSearchFieldset = element('fieldset', '', 'role-choices');
+  webSearchFieldset.dataset.testid = 'group-web-search-section';
+  webSearchFieldset.append(element('legend', '联网搜索'));
+  const webSearchWrap = checkbox('binding_web_search', true, '允许本群聊助手联网搜索');
+  const webSearchToggle = webSearchWrap.querySelector('input');
+  webSearchToggle.dataset.testid = 'group-web-search-toggle';
+  webSearchFieldset.append(webSearchWrap,
+    note('默认开启。助手通过平台自带的搜索服务查公开网页，得到标题、链接和摘要，并在回答里注明来源。搜索词会发给外部搜索引擎；助手会用通用说法搜索，不写进群消息、私有仓库内容或内部名称。关闭后本群助手不再提供联网搜索。'));
+  if (data.web_search_available === false) {
+    const unavailableWarn = element('p', '当前部署没有配置搜索服务（BOT_SEARXNG_URL 为空），这个开关暂时不生效。', 'endpoint-warning');
+    unavailableWarn.dataset.testid = 'group-web-search-unavailable';
+    webSearchFieldset.append(unavailableWarn);
+  }
+
   // Controlled SSH access (#1436): explicit opt-in switch (default off) + per-host allowlist filtered to the selected scope.
   const sshCatalog = Array.isArray(data.ssh_targets) ? data.ssh_targets : [];
   const selectedSshIds = new Set();
@@ -290,7 +305,7 @@ function buildGroupBindingEditor(data, { targetChatId = null, onClose = () => { 
     sshPicker,
   );
 
-  form.append(presetBar, githubFieldset, taskModes, platformFieldset, sshFieldset,
+  form.append(presetBar, githubFieldset, taskModes, platformFieldset, webSearchFieldset, sshFieldset,
     element('p', '保存后，群内所有成员（包括没有平台账号的人和其他企业的外部成员）都按以上权限与 SSH 主机配置使用助手，不核对发言人。实际能做的还不超过你本人在这些仓库的当前权限、各项目的能力上限和 GitHub App 的安装权限。', 'endpoint-warning'));
 
   // Inline group assistant configuration (#1249): model (filtered to the selected scope) and prompt/responsibility. The
@@ -591,6 +606,7 @@ function buildGroupBindingEditor(data, { targetChatId = null, onClose = () => { 
     githubStartFrom = { ...initial }; githubItemsWrap.replaceChildren(); showGithubItems();
     fillTaskMode(current?.task_mode || 'none');
     renderPlatformItems(initial);
+    webSearchToggle.checked = current?.web_search !== false;
     sshToggle.checked = Boolean(current?.ssh_enabled);
     selectedSshIds.clear();
     for (const targetId of current?.ssh_target_ids || []) selectedSshIds.add(targetId);
@@ -643,6 +659,7 @@ function buildGroupBindingEditor(data, { targetChatId = null, onClose = () => { 
         ...(skillBundleCatalog.length ? { skill_bundle_ids: selectedSkillBundles } : {}),
         ssh_enabled: sshToggle.checked,
         ssh_target_ids: sshTargetIds,
+        web_search: webSearchToggle.checked,
         enabled: true,
         expected_revision: expected,
       });
@@ -688,7 +705,8 @@ function buildGroupBindingsList(data) {
     }
 
     const participationLabel = participationOptions.find(([id]) => id === b.participation)?.[1] || b.participation;
-    const permSummary = `GitHub ${bindingGithubSummary(b, data.permission_items)} · 项目任务 ${groupTaskShort(b)} · 平台 ${bindingPlatformSummary(b, data.permission_items)}`;
+    const webSearchText = data.web_search_available === false ? '未部署' : b.web_search === false ? '关闭' : '开启';
+    const permSummary = `GitHub ${bindingGithubSummary(b, data.permission_items)} · 项目任务 ${groupTaskShort(b)} · 平台 ${bindingPlatformSummary(b, data.permission_items)} · 联网搜索 ${webSearchText}`;
     const sshSummary = b.ssh_enabled
       ? (b.ssh_targets?.length
         ? `已开启（${b.ssh_targets.slice(0, 4).map(t => t.effective_alias).join('、')}${b.ssh_targets.length > 4 ? ` 等 ${b.ssh_targets.length} 台` : ''}）${b.ssh_unavailable_count ? ` · ${b.ssh_unavailable_count} 台已失效` : ''}`

@@ -11,6 +11,8 @@ for (const width of [1440, 390]) test(`maintainer binds a group to the repositor
     engine: new TaskEngine(store, { call: async () => null }), channels: { origin: 'https://console.example.test', fetch: wire.fetch, longConnections: false }
   }));
   page.on('pageerror', error => errors.push(error.message));
+  // This deployment has a search service (#1533); nothing is searched in this test.
+  const searchUrl = process.env.BOT_SEARXNG_URL; process.env.BOT_SEARXNG_URL = 'http://127.0.0.1:9';
   try {
     const { admin, password } = await setup(h), a = await account(admin); await repository(admin, a.id, '101'); await repository(admin, a.id, '102');
     const id = await connector(admin), principal = (await admin('/api/auth/me')).value.id;
@@ -38,6 +40,11 @@ for (const width of [1440, 390]) test(`maintainer binds a group to the repositor
     await expect(platform.getByLabel('使用虚拟电脑', { exact: true })).toHaveCount(0);
     await expect(platform.getByLabel('使用任务浏览器', { exact: true })).toHaveCount(0);
     await expect(platform).toContainText('不影响本群定时任务');
+    // Web search (#1533) starts on for a new group and says where its queries go.
+    const webSearch = page.getByRole('group', { name: '联网搜索', exact: true });
+    await expect(webSearch.getByLabel('允许本群聊助手联网搜索', { exact: true })).toBeChecked();
+    await expect(webSearch).toContainText('搜索词会发给外部搜索引擎');
+    await expect(webSearch.getByTestId('group-web-search-unavailable')).toHaveCount(0);
     await expect(page.locator('#feishu-group-editor')).toContainText('包括没有平台账号的人和其他企业的外部成员');
     await expect(github.getByLabel('Contents', { exact: true })).toBeHidden();
     await expect(page.getByText(/群内所有成员都能看到助手读取的所选仓库内容/)).toBeVisible();
@@ -50,6 +57,7 @@ for (const width of [1440, 390]) test(`maintainer binds a group to the repositor
     await expect(binding.getByText('项目范围：fixture/project-101、fixture/project-102', { exact: true })).toBeVisible();
     await expect(binding).toContainText('GitHub 只读');
     await expect(binding).toContainText('平台 项目共享知识 只读');
+    await expect(binding).toContainText('联网搜索 开启');
     await expect(binding).toContainText('负责人：administrator');
     // Repositories and the decoupled permissions remain one click away via the dedicated configuration route.
     await binding.getByRole('link', { name: '配置群聊助手', exact: true }).click();
@@ -84,8 +92,11 @@ for (const width of [1440, 390]) test(`maintainer binds a group to the repositor
     await tasks.getByLabel('完全可读写', { exact: true }).check();
     await github.getByLabel('Contents', { exact: true }).selectOption('write');
     await platform.getByLabel('项目共享知识', { exact: true }).selectOption('write');
+    await webSearch.getByLabel('允许本群聊助手联网搜索', { exact: true }).uncheck();
     await github.evaluate(node => { node.scrollIntoView({ block: 'start' }); scrollBy(0, -100); });
     await page.getByRole('button', { name: '保存群聊助手', exact: true }).click();
+    await expect(binding).toContainText('联网搜索 关闭');
+    expect(h.store.get('SELECT web_search FROM channel_service_bindings').web_search).toBe(0);
     await expect(binding).toContainText(/GitHub 逐项：.*Contents 读写/);
     await expect(binding).toContainText('项目任务 完全可读写');
     await expect(binding).toContainText('平台 项目共享知识 读写');
@@ -94,6 +105,7 @@ for (const width of [1440, 390]) test(`maintainer binds a group to the repositor
     await expect(tasks.getByLabel('完全可读写', { exact: true })).toBeChecked();
     await expect(github.getByLabel('逐项设置', { exact: true })).toBeChecked(); await expect(github.getByLabel('Contents', { exact: true })).toHaveValue('write');
     await expect(platform.getByLabel('项目共享知识', { exact: true })).toHaveValue('write');
+    await expect(webSearch.getByLabel('允许本群聊助手联网搜索', { exact: true })).not.toBeChecked();
     await page.locator('#feishu-group-editor').getByRole('link', { name: '← 返回飞书绑定', exact: true }).click();
     await expect(page).toHaveURL(/#\/identity\/feishu$/);
     const row = h.store.get('SELECT * FROM channel_service_bindings');
@@ -138,7 +150,10 @@ for (const width of [1440, 390]) test(`maintainer binds a group to the repositor
     await expect(page.getByRole('article', { name: '群聊助手绑定' }).getByText('已停用', { exact: true })).toBeVisible();
     await expect(page.getByRole('article', { name: '群聊助手绑定' }).getByRole('link', { name: '重新启用并配置', exact: true })).toBeVisible();
     expect(h.store.get('SELECT active FROM principals WHERE id=?', row.principal_id).active).toBe(0); expect(errors).toEqual([]);
-  } finally { await h.stop(); }
+  } finally {
+    if (searchUrl === undefined) delete process.env.BOT_SEARXNG_URL; else process.env.BOT_SEARXNG_URL = searchUrl;
+    await h.stop();
+  }
 });
 
 test('saving explains an app without the member scope, and a gateway page, instead of a JSON parse error (protocol fixtures)', async ({ page }) => {

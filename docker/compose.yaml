@@ -75,6 +75,9 @@ services:
       BOT_TUNNEL_METRICS_URL: http://webhook:8794
       # The version the global settings page shows: the tag these images were pulled with.
       BOT_IMAGE_TAG: "${BOT_IMAGE_TAG:-latest}"
+      # The assistants' web_search tool queries the bundled searxng service below. Set BOT_SEARXNG_URL= (empty) to turn
+      # web search off for the whole deployment; each Feishu group can also turn it off in its binding.
+      BOT_SEARXNG_URL: "${BOT_SEARXNG_URL-http://searxng:8080}"
     stop_grace_period: 100s
     # The single business port: console, login, App callbacks and webhooks. It binds loopback by default, because it now
     # also serves the console and first-time setup; set BOT_BIND_ADDRESS=0.0.0.0 only for a reverse proxy on another host.
@@ -102,12 +105,74 @@ services:
       - skill-store:/skill-store
       # Dedicated UDS passthrough model gateway socket; project and assistant computers mount it read-only.
       - model-gateway:/run/model-gateway
-    networks: [control]
+    # search: only bot and searxng, so the search service never reaches the manager or the public entry.
+    networks: [control, search]
     read_only: true
     tmpfs:
       - /tmp:size=512m,mode=1777
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
+    init: true
+    restart: unless-stopped
+  # The web search service of the assistants (#1533): a pinned SearXNG that only bot reaches, with no published port. It
+  # queries public search engines itself, so its network has outbound access. bot starts without it: while it is down,
+  # web_search answers with a tool error. The settings below are written into a tmpfs at start, because Compose refuses
+  # inline configs for a read-only container; a compose.override.yaml can replace SEARXNG_BOT_SETTINGS (for example the
+  # engines, which answer differently from different hosts). The secret key signs nothing that outlives the container
+  # (no image proxy, limiter or sessions), so a new one is drawn at every start.
+  searxng:
+    image: ghcr.io/searxng/searxng:2026.12.1-21ec6283b
+    user: "977:977"
+    entrypoint: ["/bin/sh", "-c", "printf '%s\\n' \"$$SEARXNG_BOT_SETTINGS\" > /etc/searxng/settings.yml && SEARXNG_SECRET=$$(od -An -N32 -tx1 /dev/urandom | tr -d ' \\n') exec /usr/local/searxng/entrypoint.sh"]
+    environment:
+      FORCE_OWNERSHIP: "false"
+      SEARXNG_BOT_SETTINGS: |
+        use_default_settings:
+          engines:
+            keep_only: [google, bing, brave, duckduckgo, baidu, 360search, quark, github, stackoverflow, mdn, pypi, npm, docker hub]
+        search:
+          safe_search: 0
+          autocomplete: ""
+          formats: [html, json]
+        server:
+          limiter: false
+          public_instance: false
+          image_proxy: false
+        outgoing:
+          request_timeout: 3.0
+          max_request_timeout: 6.0
+        engines:
+          - name: bing
+            disabled: false
+          - name: google
+            disabled: false
+          - name: brave
+            disabled: false
+          - name: baidu
+            disabled: false
+          - name: 360search
+            disabled: false
+          - name: quark
+            disabled: false
+          - name: npm
+            disabled: false
+    tmpfs:
+      - /etc/searxng:size=1m,uid=977,gid=977,mode=0700
+      - /var/cache/searxng:size=64m,uid=977,gid=977,mode=0700
+      - /tmp:size=64m,mode=1777
+    networks: [search]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    mem_limit: 768m
+    cpus: 1.0
+    pids_limit: 256
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/healthz"]
+      interval: 30s
+      timeout: 5s
+      start_period: 30s
+      retries: 3
     init: true
     restart: unless-stopped
   tunnel:
@@ -225,4 +290,7 @@ networks:
   control:
     driver: bridge
   edge:
+    driver: bridge
+  # bot ↔ searxng, with outbound access for searxng's engine queries.
+  search:
     driver: bridge
