@@ -180,9 +180,10 @@ test('recent commands walk a bounded tail of task_logs, then read each task by i
     ['task_logs', 'task_logs_run', '3408218 81 51'], ['task_logs', 'sqlite_autoindex_task_logs_1', '3408218 1']];
   const store = new Store(':memory:', Buffer.alloc(32, 3)); t.after(() => store.close());
   store.db.exec('PRAGMA foreign_keys=OFF');
-  // The 500 logs of busy, quiet and dormant each span more than the 20 newest tasks the page lists. Busy and dormant have
-  // enough tasks for the largest walk (20,000 rows); dormant has gone quiet since, so it still reads task by task.
-  const repos = { busy: 900, dormant: 900, mixed: 10, quiet: 30, other: 20 };
+  // The 500 logs of busy, mid, quiet and dormant each span more than the 20 newest tasks the page lists. Busy and dormant
+  // have enough tasks for the largest walk (20,000 rows); dormant has gone quiet since, so it still reads task by task.
+  // Mid's walk is set by its task count (100 × 25 rows), between the 1,000-row floor and the cap.
+  const repos = { busy: 900, dormant: 900, mid: 100, mixed: 10, quiet: 30, other: 20 };
   const insertTask = store.db.prepare("INSERT INTO tasks(id,repository_id,kind,status,summary,object_number) VALUES(?,?,'review.pr','succeeded','s',?)");
   // Every third log is a command; the others are events the page skips.
   const insert = store.db.prepare('INSERT INTO task_logs(id,task_id,content,created_at) VALUES(?,?,?,?)');
@@ -202,8 +203,8 @@ test('recent commands walk a bounded tail of task_logs, then read each task by i
   for (let i = 0; i < 200; i++) log('busy', i);
   // Then more of other projects' logs than the largest walk.
   for (let i = 0; i < 30_000; i++) log('other', i);
-  // Newest: busy writes every other log, the mixed project one in twelve.
-  for (let i = 0; i < 1200; i++) log(i % 2 === 0 ? 'busy' : i % 12 === 1 ? 'mixed' : 'other', i);
+  // Newest: busy writes every other log, the mixed project one in twelve and mid the rest (exactly 500).
+  for (let i = 0; i < 1200; i++) log(i % 2 === 0 ? 'busy' : i % 12 === 1 ? 'mixed' : 'mid', i);
   store.db.exec('COMMIT');
   const newest = store.get('SELECT max(rowid) AS id FROM task_logs').id;
   const service = new ProjectService(store, { call: async () => null });
@@ -215,7 +216,7 @@ test('recent commands walk a bounded tail of task_logs, then read each task by i
       for (const row of productionStats) store.run('INSERT INTO sqlite_stat1(tbl,idx,stat) VALUES(?,?,?)', ...row);
       store.db.exec('ANALYZE sqlite_schema');
     }
-    for (const [repo, budget, perTask] of [['busy', 20_000, false], ['dormant', 20_000, true], ['mixed', 1000, true], ['quiet', 1000, true]]) {
+    for (const [repo, budget, perTask] of [['busy', 20_000, false], ['dormant', 20_000, true], ['mid', 2_500, false], ['mixed', 1000, true], ['quiet', 1000, true]]) {
       // The 500 newest logs of the project, as the unbounded walk read them.
       const expected = store.all(`SELECT l.rowid AS id,l.task_id,l.content FROM task_logs l CROSS JOIN tasks t ON t.id=l.task_id
         WHERE t.repository_id=? ORDER BY l.rowid DESC LIMIT 500`, repo);
