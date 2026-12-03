@@ -30,7 +30,7 @@ import { blobValue } from '../storage/payloads.js';
 import { isWorkflowPath, workflowsPermissionMissingDetail } from '../github/workflow-changes.js';
 import { evaluateDelivery, isTestFixturePath } from './acceptance.js';
 import { assertRequestPullRequest, genericTask, policyHashSatisfies, pullRequestRefusal, requestPolicyHash } from './pull-request.js';
-import { pullRequestQaRequired } from './grants.js';
+import { pullRequestQaRequired, waitForPermission, waitsForPermission } from './grants.js';
 import { resolveExpectedWorkspaceHead } from './delivery-context.js';
 import { publicationFact } from './publication.js';
 import { TaskRecords, type Verdict } from './service.js';
@@ -96,6 +96,8 @@ export async function pushBranchFromWorkspace(params: PushBranchParams): Promise
   if (genericTask(task)) {
     const refusal = pullRequestRefusal(store, task);
     if (refusal) {
+      // Granted but above the ceiling or a source's tier (#1540): the push waits for the permission like the PR it leads to.
+      if (waitsForPermission(refusal.code)) waitForPermission(store, task, 'pull_request', { cause: refusal.code, missing: refusal.missing, message: refusal.message });
       return {
         error: refusal.code,
         tool: 'push_bot_branch',
@@ -734,6 +736,7 @@ export async function pushBranchFromWorkspace(params: PushBranchParams): Promise
     if (genericTask(task)) {
       const refusal = pullRequestRefusal(store, task);
       if (refusal) {
+        if (waitsForPermission(refusal.code)) waitForPermission(store, task, 'pull_request', { cause: refusal.code, missing: refusal.missing, message: refusal.message });
         return { error: refusal.code, tool: 'push_bot_branch', missing: refusal.missing, detail: refusal.message };
       }
     } else {

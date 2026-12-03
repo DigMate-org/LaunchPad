@@ -1,5 +1,6 @@
 import type { Store, Row } from '../storage/database.js';
-import { fail } from '../core/security.js';
+import { fail, randomId } from '../core/security.js';
+import { stop } from '../agent/common.js';
 import { covers, projectCeiling, ceilingMessage, ceilingTitles, writeLevel, type Ceiling, type WriteTier } from '../projects/ceiling.js';
 import { githubWriteTier, type RolePermissions } from '../roles/permissions.js';
 import { sourceTiers } from './management.js';
@@ -30,6 +31,12 @@ export const toolGrant = (tool: string) =>
 export function grantStorage(store: Store) {
   store.db.exec(`CREATE TABLE IF NOT EXISTS task_write_grants(task_id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
     writes TEXT NOT NULL,revision INTEGER NOT NULL,updated_at TEXT NOT NULL)`);
+  // A delivery waiting for a write it was granted (#1540); a review's row stays until it is published or reviewed again.
+  store.db.exec(`CREATE TABLE IF NOT EXISTS task_permission_waits(task_id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+    write TEXT NOT NULL,missing TEXT NOT NULL,created_at TEXT NOT NULL,resumed_at TEXT);
+    CREATE TRIGGER IF NOT EXISTS task_permission_waits_end AFTER UPDATE OF status ON tasks
+      WHEN NEW.status IN ('succeeded','pr_opened','completed','cancelled','superseded','failed') BEGIN
+        DELETE FROM task_permission_waits WHERE task_id=NEW.id; END;`);
   if (!store.all('PRAGMA table_info(policies)').some(column => column.name === 'delivery_gates'))
     store.db.exec("ALTER TABLE policies ADD COLUMN delivery_gates TEXT NOT NULL DEFAULT '{}'");
 }
@@ -80,6 +87,69 @@ export function heldWriteRefusal(store: Store, task: Row, write: string): { code
   if (project) return { code: 'delivery_not_granted', cause: project.code, missing: project.needed ? 'capability_ceiling:' + project.needed : 'project', message: project.message };
   const source = sourceRefusal(sourceTiers(store, task), write);
   return source ? { code: 'delivery_not_granted', cause: source.code, missing: 'source:' + write, message: source.message } : null;
+}
+
+/**
+ * Whether a refusal of a write the task was granted is one it waits out (#1540): the project's ceiling or a source's tier is
+ * below the write now. A write never granted (not_granted) or refused for another reason does not wait.
+ */
+export const waitsForPermission = (cause: string) => cause === 'capability_ceiling' || cause === 'task_external_write_forbidden';
+// The stop code of such a wait: the card says the task goes on by itself, unlike delivery_not_granted, which needs a grant.
+export const permissionWaitCode = 'granted_write_lowered';
+const history = (store: Store, task: Row, type: string, data: unknown) =>
+  store.run('INSERT INTO task_history(task_id,type,data,created_at,actor) VALUES(?,?,?,?,?)', task.id, type, JSON.stringify(data), new Date().toISOString(), 'framework');
+/**
+ * Stops a delivery the task was granted but may not make now (its ceiling or a source's tier is lower, #1540): the task waits
+ * in waiting_permission instead of ending as a report, and resumePermissionWaits queues it again once the write is held.
+ * One small row per task: the engine checks these rows every tick, so it never scans tasks (whose rows carry the input) or
+ * task_history (no task_id+type index), and only tasks that waited under this rule go on by themselves, never older ones.
+ * target: what a review was written for (its object and head), kept in the task history.
+ */
+export function waitForPermission(store: Store, task: Row, write: string, why: { cause: string; missing: string; message: string }, target?: { number: number; head_sha: string | null }): never {
+  store.run(`INSERT INTO task_permission_waits(task_id,write,missing,created_at,resumed_at) VALUES(?,?,?,?,NULL)
+    ON CONFLICT(task_id) DO UPDATE SET write=excluded.write,missing=excluded.missing,created_at=excluded.created_at,resumed_at=NULL`,
+    task.id, write, why.missing, new Date().toISOString());
+  history(store, task, 'permission_wait', { write, cause: why.cause, missing: why.missing, ...(target ? { target } : {}) });
+  return stop(permissionWaitCode, 'waiting_permission', why.message + '任务停在这里，什么都没写；这项写入重新够到后自动继续，不用点「重试」。');
+}
+/**
+ * Ends the wait of a saved review that waited for its permission (#1540), and says whether there was one. The review path
+ * asks this when the reviewed head moved before publication: a review that waited may be long out of date, so it is
+ * reviewed again on the new head instead of being published. A finished task's wait is removed by task_permission_waits_end.
+ */
+export function endReviewWait(store: Store, task: Row): boolean {
+  return store.run("DELETE FROM task_permission_waits WHERE task_id=? AND write='review'", task.id).changes > 0;
+}
+// Tasks whose wait could not be checked, logged once per process instead of on every tick.
+const faultedWaits = new Set<string>();
+/**
+ * Queues again the tasks waiting for a write they hold now (#1540): a raised ceiling or a source's tier. Each engine tick
+ * checks them, so no person has to press retry; a task that still lacks the write keeps waiting.
+ */
+export function resumePermissionWaits(store: Store, active: (id: string) => boolean): void {
+  if (!store.hasTable('task_permission_waits')) return;
+  // status and repository_id come before the task input, so this reads only each waiting task's first page.
+  for (const wait of store.all(`SELECT w.task_id id,w.write,t.repository_id FROM task_permission_waits w JOIN tasks t ON t.id=w.task_id
+    WHERE w.resumed_at IS NULL AND t.status='waiting_permission' AND t.error_code=?`, permissionWaitCode)) {
+    const id = String(wait.id), task = { id, repository_id: wait.repository_id }, write = String(wait.write);
+    if (active(id)) continue;
+    try {
+      if (heldWriteRefusal(store, task, write)) continue;
+      store.transaction(() => {
+        const now = new Date().toISOString();
+        if (!store.run("UPDATE tasks SET status='queued',error_code=NULL,next_run_at=0,updated_at=? WHERE id=? AND status='waiting_permission'", now, id).changes) return;
+        // A review keeps its row until it is published (see endReviewWait); any other write needs nothing more from the wait.
+        if (write === 'review') store.run('UPDATE task_permission_waits SET resumed_at=? WHERE task_id=?', now, id);
+        else store.run('DELETE FROM task_permission_waits WHERE task_id=?', id);
+        history(store, task, 'permission_resumed', { write, code: permissionWaitCode });
+        store.run('INSERT INTO task_logs(id,task_id,content,created_at) VALUES(?,?,?,?)', randomId(), id,
+          JSON.stringify({ type: 'queued', code: permissionWaitCode, detail: `「${write}」写入的权限已经补上，任务自动续上。` }), now);
+      });
+    } catch (error) {
+      // One task whose sources cannot be read (a damaged origin chain) keeps waiting; it never stops the others' resumption.
+      if (!faultedWaits.has(id)) { faultedWaits.add(id); console.error(`[engine] permission wait of task ${id}: ${(error as Error)?.message}`); }
+    }
+  }
 }
 
 /** The granted writes that both ceilings allow now; a narrowed project or source takes effect at once. */

@@ -173,7 +173,9 @@ export class TaskCommands {
         // A contract revision never grants a write: a generic task asks for a PR in its contract only while it holds the grant.
         const pullRequest=genericTask(revised)?contract.endpoint==='reviewable_pull_request':softwareRequest(revised);
         if(pullRequest)assertCeiling(this.store,String(revised.repository_id),'develop');
-        if(pullRequest)try{assertRequestPullRequest(this.store,revised);}catch(error){if(error instanceof TaskError)fail(403,error.code);throw error;}
+        // A generic task is only checked here (no permission wait is recorded by an API call), so the refusal keeps its own code.
+        if(pullRequest&&genericTask(revised)){const refusal=pullRequestRefusal(this.store,revised);if(refusal)fail(403,refusal.code);}
+        else if(pullRequest)try{assertRequestPullRequest(this.store,revised);}catch(error){if(error instanceof TaskError)fail(403,error.code);throw error;}
         this.store.audit(user.id,'task.contract',task!.id,task!.repository_id);
       });this.hooks.tick?.();return {task:withResolvedCandidate(this.store,new TaskRecords(this.store).get(task!.id))};
     }

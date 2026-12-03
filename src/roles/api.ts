@@ -65,8 +65,14 @@ export function roleApi(s:Store,user:Actor,method:string,url:URL,input:Json,cliC
     skill_sources:{repository:source?{commit:source.sha,paths:Object.keys(source.files).filter(p=>p.startsWith('.agents/skills/'))}:null},
     revisions:s.all('SELECT revision,hash,actor,created_at FROM role_config_revisions WHERE repository_id=? ORDER BY revision DESC LIMIT 20',repo)};
   }
-  if(method==='PUT'){const before=roleConfiguration(s,repo).revision,saved=saveConfiguration(s,repo,input,user.id);
-   if(saved.revision!==before)s.audit(user.id,saved.follows_default?'roles.follow_default':'roles.configure',String(saved.revision),repo);return {ok:true,configuration:saved};}
+  if(method==='PUT'){const previous=roleConfiguration(s,repo),before=previous.revision,saved=saveConfiguration(s,repo,input,user.id);
+   if(saved.revision!==before){s.audit(user.id,saved.follows_default?'roles.follow_default':'roles.configure',String(saved.revision),repo);
+    // Each role whose GitHub write tier changed, before and after (#1540); '-' for a role added or removed above read.
+    const tiers=(roles:{role_id:string;permissions:any}[])=>new Map(roles.map(r=>[r.role_id,githubWriteTier(r.permissions)]));
+    const from=tiers(previous.roles),to=tiers(saved.roles);
+    const changed=[...new Set([...from.keys(),...to.keys()])].filter(id=>(from.get(id)??'read')!==(to.get(id)??'read')).map(id=>`${id} ${from.get(id)??'-'} -> ${to.get(id)??'-'}`);
+    if(changed.length)s.audit(user.id,'roles.github_write',`${saved.revision}: ${changed.join(', ')}`,repo);}
+   return {ok:true,configuration:saved};}
   return fail(405,'method_not_allowed');
  }
  const apply=/^\/api\/tasks\/([^/]+)\/roles\/apply$/.exec(url.pathname);

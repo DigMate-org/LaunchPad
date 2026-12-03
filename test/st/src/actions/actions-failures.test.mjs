@@ -220,7 +220,8 @@ test('project and Manager permission changes fence delivery using standard grant
     role_id: 'manager', permissions: { ...manager.permissions, github_issues: 'read', github_pull_requests: 'read', github_actions: 'read', github_contents: 'read' },
   }] }, 'fixture');
   assert.equal((await write('github_write', args)).error, 'delivery_not_granted');
-  assert.equal((await write('rerun_failed_run', { job_ids: [91], reason: 'External', evidence: ['429'] })).error, 'delivery_not_granted');
+  // A granted rerun the ceiling or the Manager's tier no longer allows waits for its permission (#1540).
+  await assert.rejects(write('rerun_failed_run', { job_ids: [91], reason: 'External', evidence: ['429'] }), error => error.code === 'granted_write_lowered' && error.state === 'waiting_permission');
   assert.equal(f.state.issues.length, 0);
   assert.equal(f.reruns().length, 0);
 });

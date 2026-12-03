@@ -7,7 +7,7 @@ import { hostedMediaUrl } from '../github/hosted-pr-media.js';
 import { collectPullRequestMedia, commentMediaSchema, planMarkdownMedia, publishHostedMedia, type StoredMedia } from '../github/pull-request-media.js';
 import { githubWrite, type WriteCheck } from '../github/write.js';
 import { taskActingRole, taskWriteTier } from './management.js';
-import { effectiveWrites, heldWriteRefusal } from './grants.js';
+import { effectiveWrites, grantedWrites, heldWriteRefusal, waitForPermission, waitsForPermission } from './grants.js';
 import { pullRequestRefusal } from './pull-request.js';
 import { scheduledIssueOperationAllowed } from './schedule-write.js';
 import { Publisher, publicationScope } from '../github/publisher.js';
@@ -675,8 +675,13 @@ export function grantedTaskWrite(
     const effective = effectiveWrites(store, task);
     const write = name === 'post_review' ? 'review' : name === 'rerun_failed_run' ? 'actions_rerun' : 'github';
     // Why the write is not held: not granted, above the ceiling or above a source's tier, one rule for every tool (#1540).
+    // A delivery the task was granted (a rerun, a bot PR) waits for its permission instead of ending as a report.
     const refused = (missingWrite = write) => {
-      const why = heldWriteRefusal(store, task, missingWrite) ?? { code: 'delivery_not_granted', cause: 'not_granted', missing: 'grant:' + missingWrite, message: `This task does not hold the ${missingWrite} write now.` };
+      // Under the pull_request grant github_write is how the bot PR is opened or updated, so it waits for that write.
+      const delivery = name === 'github_write' && (grantedWrites(store, String(task.id)) ?? []).includes('pull_request') ? 'pull_request' : missingWrite;
+      const why = heldWriteRefusal(store, task, delivery) ?? heldWriteRefusal(store, task, missingWrite)
+        ?? { code: 'delivery_not_granted', cause: 'not_granted', missing: 'grant:' + missingWrite, message: `This task does not hold the ${missingWrite} write now.` };
+      if (waitsForPermission(why.cause) && (name !== 'github_write' || delivery === 'pull_request')) waitForPermission(store, task, delivery, why);
       return { error: why.code, cause: why.cause, tool: name, missing: why.missing, message: why.message + ' Nothing was sent.' };
     };
 
@@ -705,6 +710,7 @@ export function grantedTaskWrite(
         if (!hasScopedPrWrite) return { error: 'github_write_scope_forbidden', tool: 'github_write', detail: assigneeCheck?.detail ?? '' };
         const prRefusal = pullRequestRefusal(store, task);
         if (prRefusal) {
+          if (waitsForPermission(prRefusal.code)) waitForPermission(store, task, 'pull_request', { cause: prRefusal.code, missing: prRefusal.missing, message: prRefusal.message });
           return { error: prRefusal.code, tool: 'github_write', missing: prRefusal.missing, message: prRefusal.message };
         }
         if (!scopedCheck.allowed) {
@@ -797,7 +803,11 @@ export function grantedTaskWrite(
         }
         if (alreadyRerun()) return spent();
         const publisher = new Publisher(store, github, task, guard, undefined, () => {}, () => {
-          if (!canRerun()) stop('delivery_not_granted', 'waiting_permission');
+          if (!canRerun()) {
+            const why = heldWriteRefusal(store, task, 'actions_rerun');
+            if (why && waitsForPermission(why.cause)) waitForPermission(store, task, 'actions_rerun', why);
+            stop('delivery_not_granted', 'waiting_permission');
+          }
         }, scope);
         const path = github.path(`/actions/runs/${runId}/rerun-failed-jobs`);
         await publisher.effect(

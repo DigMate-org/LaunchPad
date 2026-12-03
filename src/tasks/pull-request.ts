@@ -10,7 +10,7 @@ import { pullRequestSummaryForProgress } from '../github/pull-request-media.js';
 import { roleConfiguration } from '../roles/definition.js';
 import { permitsTool } from '../roles/permissions.js';
 import { assertManagedExecution, assertTaskExternalEffect, sourceTiers, taskToolAllowed } from './management.js';
-import { grantedWrites, projectRefusal, pullRequestQaRequired, sourceRefusal } from './grants.js';
+import { grantedWrites, projectRefusal, pullRequestQaRequired, sourceRefusal, waitForPermission, waitsForPermission } from './grants.js';
 import { taskPermissions } from './configuration.js';
 import { TaskRecords } from './service.js';
 import { stopAboveCeiling } from '../projects/ceiling.js';
@@ -118,7 +118,11 @@ export function pullRequestRefusal(store: Store, task: Row): { code: string; sta
 export function assertRequestPullRequest(store: Store, task: Row): void {
   if (genericTask(task)) {
     const refusal = pullRequestRefusal(store, task);
-    if (refusal) stop(refusal.code, refusal.state, refusal.message);
+    if (refusal) {
+      // Granted but above the ceiling or a source's tier (#1540): the task goes on by itself once that is raised.
+      if (waitsForPermission(refusal.code)) waitForPermission(store, task, 'pull_request', { cause: refusal.code, missing: refusal.missing, message: refusal.message });
+      stop(refusal.code, refusal.state, refusal.message);
+    }
     return;
   }
   const origin = assertManagedExecution(store, task);

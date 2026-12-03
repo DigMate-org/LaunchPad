@@ -44,7 +44,7 @@ test('development intent and parent linkage cannot turn an ordinary report into 
  assert.equal(s.get('SELECT count(*) n FROM tasks').n,1);
 });
 test('task creation feedback never swallows live cancellation; ordinary development can be revoked',t=>{
- const {s,caller,commands,args}=fixture(t);const {id}=commands.tool(caller,'create_task',args);s.run("UPDATE policies SET capability_ceiling='comment'");assert.throws(()=>assertRequestPullRequest(s,s.get('SELECT * FROM tasks WHERE id=?',id)),{code:'capability_ceiling'});
+ const {s,caller,commands,args}=fixture(t);const {id}=commands.tool(caller,'create_task',args);s.run("UPDATE policies SET capability_ceiling='comment'");assert.throws(()=>assertRequestPullRequest(s,s.get('SELECT * FROM tasks WHERE id=?',id)),{code:'granted_write_lowered',state:'waiting_permission'});
  s.run("UPDATE tasks SET status='cancelled' WHERE id='parent'");assert.throws(()=>commands.tool(caller,'create_task',args),{code:'task_claim_revoked'});
 });
 

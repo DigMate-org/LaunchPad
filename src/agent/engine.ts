@@ -48,6 +48,7 @@ import { repositoryConcurrency } from '../app/settings.js';
 import { continueFinishedReview, resumeFinishedReviews } from '../review/continuation.js';
 import { type GitCache } from './git-cache.js';
 import { covers, projectCeiling, stopAboveCeiling, taskRequiredCeiling } from '../projects/ceiling.js';
+import { resumePermissionWaits } from '../tasks/grants.js';
 import { eventAdapterId, eventWork } from '../tasks/event-adapters.js';
 import { Dispatcher } from '../dispatch/worker.js';
 import { managerDecision } from '../dispatch/manager.js';
@@ -164,6 +165,8 @@ export class TaskEngine {
     resumeCoordinatedTasks(this.store, id => this.active.has(id));
     resumeExpiredEventSubscriptions(this.store, id => this.active.has(id));
     resumeInstallationWaits(this.store, id => this.active.has(id));
+    // Deliveries waiting for a write (#1540) go on once it is held again: no retry needed.
+    resumePermissionWaits(this.store, id => this.active.has(id));
     for (const request of this.store.all("SELECT m.* FROM task_merge_requests m JOIN tasks t ON t.id=m.task_id WHERE m.state IN ('waiting','queued','cancelling') AND m.next_run_at<=? AND (m.state='cancelling' OR t.status IN ('pr_opened','completed'))", Date.now())) {
       if (this.active.has(request.task_id) || this.merging.has(request.task_id)) continue;
       this.store.run('UPDATE task_merge_requests SET next_run_at=? WHERE task_id=?', Date.now() + 15000, request.task_id);

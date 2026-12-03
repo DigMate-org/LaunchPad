@@ -18,8 +18,12 @@ import { Redactor } from '../../../../dist/agent/common.js';
 import { roleTaskCaller } from '../../../../dist/tasks/management.js';
 import { roleConfiguration } from '../../../../dist/roles/definition.js';
 import { policyView } from '../../../../dist/roles/board.js';
-import { grantTaskWrites, grantView, grantedWrites, pullRequestQaGate, pullRequestQaRequired, setDeliveryGates, taskWritesDetail } from '../../../../dist/tasks/grants.js';
+import { grantTaskWrites, grantView, grantedWrites, pullRequestQaGate, pullRequestQaRequired, resumePermissionWaits, setDeliveryGates, taskWritesDetail } from '../../../../dist/tasks/grants.js';
 import { grantedTaskWrite } from '../../../../dist/tasks/github-write.js';
+import { pushBranchFromWorkspace } from '../../../../dist/tasks/git-push.js';
+import { explainFailure } from '../../../../dist/agent/failures.js';
+import { emptyRepositoryFixture } from '../../../fixtures/empty-repository-helpers.mjs';
+import { acceptanceFixture } from '../../../fixtures/acceptance-fixture.mjs';
 import { assertRequestPullRequest, policyHashSatisfies, requestPolicyHash } from '../../../../dist/tasks/pull-request.js';
 import { taskPermissions } from '../../../../dist/tasks/configuration.js';
 import { server as github } from '../../../fixtures/agent-server.mjs';
@@ -303,9 +307,9 @@ test('grant_writes widens within the ceilings and the Manager\'s own authority, 
   assert.deepEqual(taskPermissions(s, task(id)).writes, ['code', 'pull_request']);
   assertRequestPullRequest(s, task(id));
   assert.equal(s.get("SELECT count(*) n FROM audit WHERE action='task.grant_writes'").n, 1);
-  // Lowering the ceiling narrows what the task holds at once, without changing the grant.
+  // Lowering the ceiling narrows what the task holds at once, without changing the grant: the delivery waits (#1540).
   s.run("UPDATE policies SET capability_ceiling='comment'");
-  assert.throws(() => assertRequestPullRequest(s, task(id)), { code: 'capability_ceiling' });
+  assert.throws(() => assertRequestPullRequest(s, task(id)), { code: 'granted_write_lowered', state: 'waiting_permission' });
   assert.deepEqual(grantedWrites(s, id), ['pull_request']);
   s.run("UPDATE policies SET capability_ceiling='develop'");
   // Narrowing needs no ceiling and takes effect at the next call.
@@ -446,4 +450,132 @@ test('the QA gate before a PR is on by default, shown with the policy, decoupled
   assert.equal(policyHashSatisfies(s, taskRow, qaOnHash), true);
   setDeliveryGates(s, 'r', { pull_request_qa: false }, 'operator');
   assert.equal(policyHashSatisfies(s, taskRow, qaOnHash), true);
+});
+
+// #1540: a delivery the task was granted but may not make now (the ceiling or a source's tier went down) waits for the
+// permission instead of ending as a report, and goes on by itself once the write is held again; one never granted is a
+// plain refusal the agent reports, and a task parked before this rule stays where it is.
+test('a granted pull request refused for its permission waits and resumes once the permission is back; a missing grant stays a refusal', async t => {
+  const { s, create, task, commands, caller } = grantFixture(t);
+  const { id } = create({ request: 'Fix it', writes: ['pull_request'] });
+  const parked = () => { s.run("UPDATE tasks SET status='waiting_permission',error_code='granted_write_lowered' WHERE id=?", id); };
+  // The source (the Manager) drops below develop: the delivery waits, recording what it waits for.
+  noGithubWrites(s);
+  assert.throws(() => assertRequestPullRequest(s, task(id)), error => error.code === 'granted_write_lowered' && error.state === 'waiting_permission' && /自动继续/.test(error.detail));
+  const wait = JSON.parse(s.get("SELECT data FROM task_history WHERE task_id=? AND type='permission_wait'", id).data);
+  assert.deepEqual([wait.write, wait.cause, wait.missing], ['pull_request', 'task_external_write_forbidden', 'source:pull_request']);
+  // The card says it goes on by itself, not to press retry.
+  const card = explainFailure('granted_write_lowered', 'waiting_permission');
+  assert.equal(card.automatic, true); assert.match(card.action, /自动继续，不用点「重试」/);
+  parked(); resumePermissionWaits(s, () => false);
+  assert.equal(task(id).status, 'waiting_permission', 'still waiting while the source cannot open a PR');
+  restoreGithubWrites(s);
+  resumePermissionWaits(s, () => true);
+  assert.equal(task(id).status, 'waiting_permission', 'a running task is left alone');
+  resumePermissionWaits(s, () => false);
+  assert.deepEqual([task(id).status, task(id).error_code], ['queued', null]);
+  assert.ok(s.get("SELECT 1 FROM task_history WHERE task_id=? AND type='permission_resumed'", id));
+  assert.match(s.get('SELECT content FROM task_logs WHERE task_id=? ORDER BY rowid DESC LIMIT 1', id).content, /权限已经补上，任务自动续上/);
+  assert.equal(s.get('SELECT count(*) n FROM task_permission_waits WHERE task_id=?', id).n, 0);
+  // Under the pull_request grant github_write opens the bot PR: the project's ceiling below develop makes it wait the same way.
+  s.run("UPDATE policies SET capability_ceiling='issue'");
+  await assert.rejects(grantedTaskWrite(s, task(id), new Redactor(), async () => {}, 'http://127.0.0.1:1')('github_write', { method: 'POST', path: '/pulls', body: { title: 'Fix', head: 'bot/fix', base: 'main' } }),
+    { code: 'granted_write_lowered', state: 'waiting_permission' });
+  assert.equal(JSON.parse(s.get("SELECT data FROM task_history WHERE task_id=? AND type='permission_wait' ORDER BY id DESC LIMIT 1", id).data).cause, 'capability_ceiling');
+  parked(); s.run("UPDATE policies SET capability_ceiling='develop'"); resumePermissionWaits(s, () => false);
+  assert.equal(task(id).status, 'queued');
+  // push_bot_branch, the step before the bot PR, waits the same way when the source drops below develop.
+  noGithubWrites(s);
+  const push = () => pushBranchFromWorkspace({ store: s, task: task(id), input: {}, workspace: null, redactor: new Redactor(), guard: async () => {}, log: () => {}, budgetRole: 'dev', args: {}, execution: 'push' });
+  await assert.rejects(push(), { code: 'granted_write_lowered', state: 'waiting_permission' });
+  assert.equal(s.get('SELECT write FROM task_permission_waits WHERE task_id=?', id).write, 'pull_request');
+  parked(); restoreGithubWrites(s); resumePermissionWaits(s, () => false);
+  assert.equal(task(id).status, 'queued');
+  // A contract revision only checks the delivery: it answers with the refusal's own code and records no wait.
+  const revise = create({ request: 'Report first', writes: ['pull_request'] }).id, record = new TaskRecords(s).get(revise);
+  const waits = () => s.get("SELECT count(*) n FROM task_history WHERE task_id=? AND type='permission_wait'", revise).n;
+  noGithubWrites(s);
+  assert.throws(() => commands.api({ id: 'operator', role: 'project_admin', repositories: ['r'] }, 'PATCH', new URL('http://local/api/tasks/' + revise + '/contract'),
+    { expected_revision: record.revision, contract: { ...record.contract, endpoint: 'reviewable_pull_request' } }, caller), { code: 'task_external_write_forbidden' });
+  assert.deepEqual([waits(), s.get('SELECT count(*) n FROM task_permission_waits WHERE task_id=?', revise).n], [0, 0]);
+  restoreGithubWrites(s);
+  // A wait row does not resume a task that stopped again for another reason (here: retried and then refused a grant).
+  noGithubWrites(s);
+  assert.throws(() => assertRequestPullRequest(s, task(id)), { code: 'granted_write_lowered' });
+  s.run("UPDATE tasks SET status='waiting_permission',error_code='delivery_not_granted' WHERE id=?", id);
+  restoreGithubWrites(s); resumePermissionWaits(s, () => false);
+  assert.equal(task(id).status, 'waiting_permission');
+  // Never granted: the old refusal, no wait.
+  const report = create({ request: 'Report on it' });
+  assert.throws(() => assertRequestPullRequest(s, task(report.id)), error => error.code === 'delivery_not_granted' && error.state === 'waiting_permission');
+  const comment = create({ request: 'Comment on it', writes: ['github'] });
+  s.run("UPDATE policies SET capability_ceiling='read'");
+  const refused = await grantedTaskWrite(s, task(comment.id), new Redactor(), async () => {}, 'http://127.0.0.1:1')('github_write', { method: 'POST', path: '/issues/1/comments', body: { body: 'x' } });
+  assert.deepEqual([refused.error, refused.cause], ['delivery_not_granted', 'capability_ceiling'], 'a comment is not a delivery: refused, not parked');
+  assert.equal(s.get("SELECT count(*) n FROM task_history WHERE task_id IN (?,?) AND type='permission_wait'", report.id, comment.id).n, 0);
+  // A task parked in waiting_permission before this rule has no wait row and stays parked, even though it holds the write.
+  s.run("UPDATE policies SET capability_ceiling='develop'");
+  s.run("INSERT INTO tasks(id,repository_id,kind,status,error_code,summary,input) VALUES('parked','r','task.request','waiting_permission','granted_write_lowered','Parked','{}')");
+  s.run("INSERT INTO task_write_grants VALUES('parked','[\"pull_request\"]',1,'now')");
+  resumePermissionWaits(s, () => false);
+  assert.equal(task('parked').status, 'waiting_permission');
+  // A finished task's wait row goes with it.
+  noGithubWrites(s);
+  assert.throws(() => assertRequestPullRequest(s, task(id)), { code: 'granted_write_lowered' });
+  assert.equal(s.get('SELECT count(*) n FROM task_permission_waits WHERE task_id=?', id).n, 1);
+  s.run("UPDATE tasks SET status='cancelled' WHERE id=?", id);
+  assert.equal(s.get('SELECT count(*) n FROM task_permission_waits WHERE task_id=?', id).n, 0);
+});
+
+test('a waiting task whose sources cannot be read keeps waiting without stopping the others from resuming (#1540)', t => {
+  const { s, create, task } = grantFixture(t);
+  const broken = create({ request: 'Fix it', writes: ['pull_request'] }).id, healthy = create({ request: 'Fix that', writes: ['pull_request'] }).id;
+  noGithubWrites(s);
+  for (const id of [broken, healthy]) {
+    assert.throws(() => assertRequestPullRequest(s, task(id)), { code: 'granted_write_lowered' });
+    s.run("UPDATE tasks SET status='waiting_permission',error_code='granted_write_lowered' WHERE id=?", id);
+  }
+  restoreGithubWrites(s);
+  // The broken task's source task is gone from the project: reading its sources fails.
+  s.run("UPDATE task_origins SET source_task_id='missing' WHERE task_id=?", broken);
+  const logged = t.mock.method(console, 'error', () => {});
+  resumePermissionWaits(s, () => false); resumePermissionWaits(s, () => false);
+  assert.deepEqual([task(broken).status, task(healthy).status], ['waiting_permission', 'queued']);
+  assert.equal(logged.mock.callCount(), 1, 'logged once, not on every tick');
+  assert.match(logged.mock.calls[0].arguments[0], new RegExp(`permission wait of task ${broken}: `));
+});
+
+// #1540: a saved review whose write the ceiling took away waits; once the ceiling is back it is published on the head it
+// reviewed (a moved head is reviewed again instead: git-cache.test.mjs, where the worktree can move in place).
+test('a saved review waits for its permission and is published on the head it reviewed once the ceiling is back (#1540)', async t => {
+  const reviewed = 'a'.repeat(40), writes = [];
+  const pr = { number: 1, state: 'open', draft: false, title: 'Change', body: '', user: { id: 5 }, head: { sha: reviewed, ref: 'feature' }, base: { ref: 'main', sha: reviewed } };
+  let lower = true;
+  const h = await emptyRepositoryFixture(t, {
+    github: (path, send, res, body) => {
+      if (path.endsWith('/pulls/1')) { send(pr); return true; }
+      if (/\/pulls\/1\/(reviews|comments)$/.test(path) || path.endsWith('/issues/1/comments')) {
+        if (res.req.method === 'POST') { writes.push(path); send({ id: writes.length, html_url: 'https://github.invalid/r', user: { id: 999 }, body: body?.body }, 201); } else send([]);
+        return true;
+      }
+      if (path.endsWith('/pulls/1/files')) { send([]); return true; }
+    },
+    // The ceiling goes below comment after the review was accepted, before it is published.
+    evaluate: async (store, task) => { const verdict = await acceptanceFixture(store, task); if (lower) { lower = false; store.run("UPDATE policies SET capability_ceiling='read' WHERE repository_id='101'"); } return verdict; },
+  });
+  h.setBranch('ready');
+  h.store.run("UPDATE policies SET capability_ceiling='comment' WHERE repository_id='101'");
+  h.store.run("UPDATE tasks SET kind='task.request',head_sha=?,input=? WHERE id=?", reviewed, JSON.stringify({ generic: true, intent: 'review', target: { type: 'pr', number: 1 }, request: 'Review PR #1' }), h.taskId);
+  h.store.run("INSERT OR REPLACE INTO task_write_grants VALUES(?,'[\"review\"]',1,'now')", h.taskId);
+  const settle = async () => { let task; for (let i = 0; i < 6; i++) { h.due(); task = await h.run(); if (!['queued', 'result_ready', 'running'].includes(task.status)) break; } return task; };
+  let task = await settle();
+  assert.deepEqual([task.status, task.error_code, task.phase], ['waiting_permission', 'granted_write_lowered', 'publish'], h.store.all('SELECT type FROM task_history WHERE task_id=?', h.taskId).map(r => r.type).join());
+  assert.deepEqual(JSON.parse(h.store.get("SELECT data FROM task_history WHERE task_id=? AND type='permission_wait'", h.taskId).data).target, { number: 1, head_sha: reviewed });
+  assert.deepEqual(writes, []);
+  // Raising the ceiling again is all it takes: the engine's tick queues the task.
+  h.store.run("UPDATE policies SET capability_ceiling='comment' WHERE repository_id='101'");
+  task = await h.run();
+  assert.deepEqual([task.status, task.head_sha], ['succeeded', reviewed], task.error_code);
+  assert.ok(writes.length > 0, 'the saved review is published');
+  assert.equal(h.store.get('SELECT count(*) n FROM task_permission_waits WHERE task_id=?', h.taskId).n, 0);
 });

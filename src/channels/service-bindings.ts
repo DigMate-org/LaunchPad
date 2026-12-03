@@ -97,8 +97,24 @@ export function tierPermissions(tier: WriteTier, tasks: typeof groupTaskModes[nu
   p.delegation = tasks === 'create' || tasks === 'write' ? 'allow' : 'deny';
   return p;
 }
+/** The tier a group writes at in one project (#1540): its own, capped by the project's capability ceiling. Its tasks are capped the same way. */
+export const groupRepositoryTier = (store: Store, permissions: RolePermissions, projectId: string): WriteTier =>
+  lowestTier([githubWriteTier(permissions, 'assistant'), projectCeiling(store, projectId)]);
 /** What an old combined level means on the ladder (#1540): comment wrote every Issue and PR, dispatch created tasks too. */
 export const levelTiers: Record<typeof bindingLevels[number], [WriteTier, typeof groupTaskModes[number]]> = { read: ['read', 'none'], comment: ['issue', 'none'], dispatch: ['develop', 'create'] };
+/**
+ * The audit text of a binding's save (#1540): the binding, then each of its GitHub write tier, task mode and scope kind as
+ * `before -> after` when it changed (before is `-` for a new binding), so a change of what a group may do can be read back.
+ */
+export function bindingChange(binding: string, before: RolePermissions | null, after: RolePermissions, beforeScope: string | null, afterScope: string): string {
+  const parts: [string, string, string][] = [
+    ['github_write', before ? githubWriteTier(before, 'assistant') : '-', githubWriteTier(after, 'assistant')],
+    ['project_tasks', before ? bindingTaskMode(normalizePermissions(before, true)) ?? 'none' : '-', bindingTaskMode(normalizePermissions(after, true)) ?? 'none'],
+    ['scope', beforeScope ?? '-', afterScope],
+  ];
+  const changed = parts.filter(([, from, to]) => from !== to).map(([name, from, to]) => `${name} ${from} -> ${to}`);
+  return changed.length ? `${binding}: ${changed.join(', ')}` : binding;
+}
 /** The level a set of items equals exactly, or custom: a binding never reads as a level wider or narrower than it is. */
 export function bindingLevel(value: RolePermissions): BindingLevel {
   const p = normalizePermissions(value, true);
@@ -705,7 +721,8 @@ export class ChannelServiceBindings {
       invalidateIfLost(this.store, principal, before, 'channel_service_binding_configured');
       // Summaries and replies derived under the previous scope must not return into the new one.
       clearChatTopicSummaries(this.store, id);
-      this.store.audit(actor.principal_id, 'channel.service_binding.configured', binding);
+      // What the group may do, before and after (#1540): its GitHub write tier, its task mode and its scope.
+      this.store.audit(actor.principal_id, 'channel.service_binding.configured', bindingChange(binding, locked ? this.permissions(locked) : null, items, locked?.scope ?? null, scope.kind));
       return this.view(this.get(id)!);
     });
     sshAccess.reconcile();
@@ -799,8 +816,7 @@ export class ChannelServiceBindings {
       participation: binding.participation, enabled: !!binding.enabled, revision: binding.revision, migrated: binding.migrated_from === 'channel_employee',
       owner: username(binding.owner_id), configured_by: username(binding.configured_by),
       state, error, reachable: reach.projects.map(p => p.full_name), reachable_projects: reach.projects.map(p => ({ id: p.id, full_name: p.full_name,
-        // The tier the group writes at in this project: its own, up to the project's capability ceiling.
-        github_write: lowestTier([tier, projectCeiling(this.store, String(p.id))]) })), paused: reach.paused.map(p => p.full_name), created_at: binding.created_at, updated_at: binding.updated_at };
+        github_write: groupRepositoryTier(this.store, permissions, String(p.id)) })), paused: reach.paused.map(p => p.full_name), created_at: binding.created_at, updated_at: binding.updated_at };
   }
   list(actor: ActorContext): Json {
     assertCurrent(actor);

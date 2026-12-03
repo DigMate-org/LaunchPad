@@ -10,6 +10,7 @@ import { ChannelServiceBindings } from '../../../../dist/channels/service-bindin
 import { serviceRole } from '../../../../dist/service-roles/roles.js';
 import { roleConfiguration } from '../../../../dist/roles/definition.js';
 import { taskAuthorizationFence } from '../../../../dist/tasks/management.js';
+import { roleApi } from '../../../../dist/roles/api.js';
 
 // #1540: a database shaped like production when the ladder shipped (2026-12-03) moves onto it without rewriting what groups
 // and roles saved. The bindings, service-role rows and ceilings below are production's saved values; names are neutral.
@@ -108,4 +109,21 @@ test('a production-shaped database moves onto the ladder: ceilings migrate once,
   assert.deepEqual(Object.fromEntries(roles.map(role => [role.role_id, githubWriteTier(role.permissions)])),
     Object.fromEntries(roles.map(role => [role.role_id, role.role_id === 'manager' ? 'merge' : 'read'])));
   assert.equal(githubWriteTier(defaultPermissions('manager', 'controller')), 'merge');
+});
+
+test('a change of a role\'s GitHub write tier is audited with its before and after tiers (#1540)', t => {
+  const s = new Store(':memory:', randomBytes(32)); t.after(() => s.close());
+  s.run("INSERT INTO accounts VALUES('a','a','github_app','1','{}','now')");
+  s.run("INSERT INTO repositories VALUES('r','fixture/r','o','a')");
+  s.run("INSERT INTO policies(repository_id,enabled) VALUES('r',1)");
+  const admin = { id: 'admin', role: 'project_admin', repositories: ['r'] }, url = new URL('http://local/api/repositories/r/roles');
+  const current = roleApi(s, admin, 'GET', url, {}).configuration;
+  const role = id => current.roles.find(r => r.role_id === id);
+  roleApi(s, admin, 'PUT', url, { expected_revision: current.revision, roles: [
+    { role_id: 'manager', permissions: { ...role('manager').permissions, github_write: 'develop' } },
+    { role_id: 'dev', permissions: { ...role('dev').permissions, github_write: 'comment' } }] });
+  const audited = s.all("SELECT resource_id FROM audit WHERE action='roles.github_write'").map(row => row.resource_id);
+  assert.equal(audited.length, 1);
+  assert.match(audited[0], /^1: /);
+  assert.ok(audited[0].includes('manager merge -> develop') && audited[0].includes('dev read -> comment'), audited[0]);
 });

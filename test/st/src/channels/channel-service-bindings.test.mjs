@@ -976,6 +976,10 @@ test('a binding takes a level or individual items; levels are exact sets and Git
   // The old comment level is the issue tier, saved as a tier; every resource still reads.
   const comment = (await f.admin('/api/channels/service-bindings')).value.bindings.find(b => b.chat_id === f.chat.id);
   assert.deepEqual([comment.github_write, comment.permissions.github_write, comment.permissions.github_issues], ['issue', 'issue', 'read']);
+  // Each save says what changed in what the group may do (#1540): its tier, task mode and scope, before and after.
+  const configured = h => h.store.all("SELECT resource_id FROM audit WHERE action='channel.service_binding.configured' ORDER BY rowid").map(row => row.resource_id);
+  assert.match(configured(f.h)[0], /: github_write - -> comment, project_tasks - -> none, scope - -> repositories$/);
+  assert.match(configured(f.h)[1], /: github_write comment -> issue$/);
   const merging = await f.setLevel({ github_write: 'merge' });
   assert.deepEqual([merging.level, merging.github_write, merging.permissions.github_contents], ['custom', 'merge', 'read']);
   // Choosing items that equal a level reads as that level again.
@@ -1279,9 +1283,10 @@ test('decoupled group permissions default project_memory to read, preserve store
   assert.match(groupSystem, /never contrast yourself with "the bot"/);
   assert.match(groupSystem, /never expose internal permission keys/);
   assert.doesNotMatch(groupSystem, /unless asked/);
-  assert.match(groupSystem, /only for repositories whose capability_ceiling is "develop"/);
+  assert.match(groupSystem, /check the repository's tier in context\.scope\.repository_github_write \(or via list_projects\): only where it is "develop" or "merge"/);
   assert.doesNotMatch(groupSystem, /open a bot PR/);
   assert.equal(groupSeed.context.scope.repository_ceilings[repo(101)], 'read');
+  assert.equal(groupSeed.context.scope.repository_github_write[repo(101)], 'read');
   const [knowledgeRes, createdRes, writeRes] = observations(f.requests.at(-1));
   assert.ok(!knowledgeRes.error, JSON.stringify(knowledgeRes));
   assert.equal(createdRes.state, 'succeeded', JSON.stringify(createdRes));
@@ -1356,6 +1361,24 @@ test('group list_projects and turn seed expose each repository capability_ceilin
   assert.equal((await done(f, await post(h, f.id, groupMessage('哪些仓库可以开 PR？')))).state, 'completed');
   assert.deepEqual(seed.context.scope.repository_ceilings, { [repo(101)]: 'comment', [repo(102)]: 'develop' });
   assert.deepEqual(projects.map(p => [p.repository, p.capability_ceiling]), [[repo(101), 'comment'], [repo(102), 'develop']]);
+  // #1540: what this develop group may write in each repository is its tier capped by that ceiling, and the prompt says to check it first.
+  assert.deepEqual(seed.context.scope.repository_github_write, { [repo(101)]: 'comment', [repo(102)]: 'develop' });
+  assert.deepEqual(projects.map(p => [p.repository, p.github_write]), [[repo(101), 'comment'], [repo(102), 'develop']]);
+});
+
+// The prompt and seed only: whether a real model then declines up front is measured in the PR with the same model (#1540).
+test('a group\'s seed gives each repository the lower of its tier and the ceiling, and its prompt says to check that before taking work (#1540)', async t => {
+  const f = await fixture(t), { h } = f;
+  h.store.run("UPDATE policies SET capability_ceiling='merge' WHERE repository_id IN ('101','102')");
+  assert.equal((await f.bind({ scope: { kind: 'repositories', repositories: ['101', '102'] }, permissions: { github_write: 'issue', project_tasks: 'create' } })).status, 200);
+  let seed, system;
+  f.modelState.respond = async (body, res) => { seed = JSON.parse(body.messages[1].content); system = body.messages[0].content; return say(res, '本群在这两个仓库是「可提 Issue」，派不了改代码开 PR 的任务。'); };
+  assert.equal((await done(f, await post(h, f.id, groupMessage('帮忙改一下代码开个 PR')))).state, 'completed');
+  assert.deepEqual(seed.context.scope.repository_github_write, { [repo(101)]: 'issue', [repo(102)]: 'issue' });
+  assert.match(system, /GitHub write tiers: context\.scope\.repository_github_write/);
+  assert.match(system, /code changes need develop\. Before taking on a request that needs a GitHub write or such a task, check the tier for that repository/);
+  assert.match(system, /whoever configures this group's binding must raise its GitHub write tier/);
+  assert.doesNotMatch(system, /unless someone here explicitly asks for that push/);
 });
 
 // Safe shutdown (#1463): a group turn stops at its next model request without a failure card; its message waits, and once

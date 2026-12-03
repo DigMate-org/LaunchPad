@@ -8,7 +8,7 @@ import { assessRetryReport } from '../roles/retries.js';
 import { taskTraceAccess } from '../memory/access.js';
 import { executionRuleFiles, taskConfiguration, trustedTaskRuleFiles } from './configuration.js';
 import { assertRequestPullRequest, genericTask, policyHashSatisfies, pullRequestRefusal, softwareRequest, requestPolicyHash, publishRequestPullRequest } from './pull-request.js';
-import { effectiveWrites, grantedWrites, heldWriteRefusal, projectGrantLimit, pullRequestQaRequired, toolGrant } from './grants.js';
+import { effectiveWrites, endReviewWait, grantedWrites, heldWriteRefusal, projectGrantLimit, pullRequestQaRequired, toolGrant, waitForPermission, waitsForPermission } from './grants.js';
 import { checkPullRequestLabels, pullRequestLabelsSchema } from '../github/pull-request-labels.js';
 import { pullRequestSummaryRules } from '../github/text.js';
 import { assertMediaOutsideCode, collectPullRequestMedia, planPullRequestMedia, pullRequestMediaSchema, type CandidateMedia } from '../github/pull-request-media.js';
@@ -663,6 +663,9 @@ export async function runRequest(
       log({ type: 'head_moved', previous_head: previous, current_head: next, saved_changes: moved.saved ?? null, detail: `PR #${number} 有了新提交 ${next.slice(0, 7)}，工作区已从 ${previous.slice(0, 7)} 原地移到新提交。` });
     };
 
+    // What a review is written for (#1540): kept with a permission wait in the task history.
+    const reviewTarget = () => targetSpec && Number.isSafeInteger(targetSpec.number)
+      ? { number: Number(targetSpec.number), head_sha: task.head_sha ? String(task.head_sha) : null } : undefined;
     let validatedPhase: string | undefined;
     const validateTarget = async (fetched?: any, move = false) => {
       await guard();
@@ -695,6 +698,14 @@ export async function runRequest(
             } else if (prWrite) {
               stop('pull_request_head_changed', 'needs_replan', `PR #${current.number} 有了别人推送的新提交：任务提交 ${task.head_sha}，当前 ${current.head.sha}。已有改动保存为进度检查点，开发按新提交重新准备。`);
             } else if (revWrite && (move || task.phase === 'publish') && !task.publication_started) {
+              // A review that waited for its permission (#1540), saved after acceptance or still in post_review's finish
+              // validation, may be long out of date: it is not published on newer code, nor resumed on it. The task reviews the
+              // new head from the start instead (nothing is written to GitHub).
+              if (endReviewWait(store, task)) {
+                const next = String(current.head.sha);
+                update({ phase: 'prepare', head_sha: next, workspace_id: null, generation: null, messages: null, result: null, model_started: 0, publication_started: 0, attempt: task.attempt + 1 });
+                stop('pull_request_head_changed', 'queued', `PR #${current.number} 在检视等待权限期间有了新提交：检视的是 ${String(task.head_sha).slice(0, 7)}，当前 ${next.slice(0, 7)}。这次检视没有发布，任务按新提交重新检视。`);
+              }
               await moveReviewHead(current);
             }
           }
@@ -1516,7 +1527,11 @@ export async function runRequest(
           update({ phase: 'acceptance' });
         } else {
           if (!effectiveWrites(store, task).includes('review')) {
-            stop('delivery_not_granted', 'waiting_permission', '检视发布权限已被撤销或项目能力上限已下调。');
+            // Above the ceiling or a source's tier (#1540): the task goes on by itself once the write is held again. When it
+            // does, validateTarget cancels it if the object closed, and reviews the new head again if the head moved.
+            const why = heldWriteRefusal(store, task, 'review');
+            if (why && waitsForPermission(why.cause)) waitForPermission(store, task, 'review', why, reviewTarget());
+            stop('delivery_not_granted', 'waiting_permission', '这个任务的检视发布授权（review）已被收回，什么都没发布。');
           }
           const covered = resultCoverage(task, savedResult);
           const publicationDecided = () => {
@@ -1765,6 +1780,8 @@ export async function runRequest(
               if (generic && name === 'post_review') {
                 // One rule with the review grant (#1540): never granted, above the ceiling, or above a source's tier.
                 const notHeld = effective().includes('review') ? null : heldWriteRefusal(store, task, 'review');
+                // Granted but above the ceiling or a source's tier (#1540): wait for the permission instead of ending.
+                if (notHeld && waitsForPermission(notHeld.cause)) waitForPermission(store, task, 'review', notHeld, reviewTarget());
                 if (notHeld) {
                   stop('delivery_refused', 'retry_wait', JSON.stringify({ error: notHeld.code, cause: notHeld.cause, tool: 'post_review', missing: notHeld.missing, message: notHeld.message + ' Deliver via submit_report instead.' }));
                 }
@@ -1811,6 +1828,8 @@ export async function runRequest(
               if (generic && pr) {
                 const refusal = pullRequestRefusal(store, task);
                 if (refusal) {
+                  // Granted but above the ceiling or a source's tier (#1540): the bot PR waits for the permission.
+                  if (waitsForPermission(refusal.code)) waitForPermission(store, task, 'pull_request', { cause: refusal.code, missing: refusal.missing, message: refusal.message });
                   stop('delivery_refused', 'retry_wait', JSON.stringify({ error: refusal.code, tool: 'open_pull_request', missing: refusal.missing, message: refusal.message, instruction: 'Nothing was written. Deliver a report with submit_report that says the change is needed, or wait for the Manager to grant the write.' }));
                 }
               }

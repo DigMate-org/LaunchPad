@@ -304,9 +304,9 @@ test('software request endpoint is explicit, bounded by project capability ceili
   await assert.rejects(publishRequestPullRequest(s,task,new Redactor(),async()=>{},()=>{},'http://127.0.0.1:1'),{code:'acceptance_required'});
   assert.equal(s.get('SELECT executor_role FROM task_origins WHERE task_id=?',id).executor_role,'reviewer');
   // The PR is a framework delivery: the executing role needs no PR write of its own, but its source's tier is read live
-  // (#1540): the reviewer created it, so dropping the reviewer to issue stops it, and restoring develop lets it go on.
+  // (#1540): the reviewer created it, so dropping the reviewer to issue makes it wait, and restoring develop lets it go on.
   save('reviewer',{github_pull_requests:'read',github_issues:'write'});
-  assert.throws(()=>assertRequestPullRequest(s,task),{code:'task_external_write_forbidden'});
+  assert.throws(()=>assertRequestPullRequest(s,task),{code:'granted_write_lowered',state:'waiting_permission'});
   save('reviewer',{github_pull_requests:'write'});assertRequestPullRequest(s,task);
   save('reviewer',{},{enabled:false});
   assert.throws(()=>assertRequestPullRequest(s,task),{code:'task_management_forbidden'});

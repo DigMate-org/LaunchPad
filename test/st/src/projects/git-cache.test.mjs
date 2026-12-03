@@ -684,3 +684,67 @@ test('a push while a review runs joins it: the worktree moves to the new head an
   assert.ok(logs.some(log => log.type === 'head_moved' && log.current_head === u.second));
   assert.deepEqual(logs.filter(log => log.type === 'fault'), []);
 });
+
+// #1540: a review whose write the ceiling took away waits for it, whether the ceiling went down after the review was accepted
+// (the wait is in the publish phase) or before post_review's finish validation (the wait is in the model phase). If the pull
+// request moved meanwhile, the review is neither moved onto the new head and published (the worktree could move in place
+// here) nor resumed on it: it is reviewed again from the start.
+for (const lowered of ['after acceptance', 'before post_review']) test(`a review that waited for its permission (${lowered}) is reviewed again on a moved head, never published there (#1540)`, async t => {
+  const u = await upstream(t), user = { type: 'User', login: 'alice', id: 5 }, published = [], reads = agentReadsFirst(new Map());
+  let pr = { number: 7, state: 'open', draft: false, title: 'Change', body: 'Please review.', user: { id: 5 }, head: { sha: u.first, ref: 'feature' }, base: { sha: u.first, ref: 'main' } };
+  let engine, h, lower = true;
+  const manager = { call: async (_method, path, body) => {
+    if (!path.endsWith('/execute')) return { repository_id: '101', state: 'ready', generation: 1, desired: 'ready', revision: 1 };
+    const request = body.request, read = reads(request); if (read) return read;
+    const answer = run => run.then(result => ({ ok: true, result }), error => ({ ok: false, error: 'runner_operation_failed', detail: error.message }));
+    if (request.type === 'workspace_agent_runtime') return { ok: true, result: { ...piRuntime } };
+    if (request.type === 'workspace_agent_start') return { ok: true, result: { started: true } };
+    if (['workspace_agent_gateway', 'workspace_agent_config'].includes(request.type)) return { ok: true, result: { written: true } };
+    if (['workspace_init', 'workspace_write', 'workspace_snapshot', 'workspace_finalize', 'workspace_worktree_create', 'workspace_worktree_bind', 'workspace_advance', 'workspace_context', 'workspace_read'].includes(request.type))
+      return answer(runnerWorkspace(request, join(u.root, 'tasks'), join(u.root, 'store'), undefined, join(u.root, 'worktrees')));
+    if (request.type.startsWith('git_')) return answer(storeOperation(request, join(u.root, 'store')));
+    if (request.type !== 'workspace_agent_poll') return { ok: true, result: {} };
+    // Before post_review: the ceiling goes below comment as the agent submits, so its finish validation waits.
+    if (lowered === 'before post_review' && lower) { lower = false; h.store.run("UPDATE policies SET capability_ceiling='read' WHERE repository_id='101'"); }
+    return { ok: true, result: { state: 'completed', result: { submitted: true, submission_name: 'post_review', submission: { summary: 'Reviewed.', findings: [], recommendation: 'comment' } } } };
+  } };
+  const github = createServer(async (req, res) => {
+    let raw = ''; for await (const chunk of req) raw += chunk;
+    const path = new URL(req.url, 'http://fixture').pathname, send = (value, status = 200) => { res.writeHead(status, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(value)); };
+    if (req.method === 'POST') published.push({ path, body: raw ? JSON.parse(raw) : null });
+    if (path === '/user') return send({ id: 999, login: 'fixture-bot' });
+    if (path === '/repositories/101') return send({ id: 101, owner: { id: 10 }, full_name: 'fixture/project-101', default_branch: 'main', clone_url: u.url });
+    if (path.endsWith('/git/ref/heads/main')) return send({ object: { sha: u.first } });
+    if (path.endsWith('/pulls/7')) return send(pr);
+    if (path.endsWith(`/compare/${u.first}...${u.second}`)) return send({ status: 'ahead', ahead_by: 1, behind_by: 0, total_commits: 1,
+      commits: [{ sha: u.second, author: { login: 'alice' }, commit: { message: 'second' } }], files: [{ filename: 'README.md', status: 'modified', additions: 1, deletions: 1 }] });
+    if (path.endsWith('/pulls/7/files')) return send([{ filename: 'README.md', status: 'modified', patch: '@@ -1 +1 @@\n-first\n+second' }]);
+    if (/\/(pulls\/7\/(reviews|comments)|issues\/7\/comments)$/.test(path)) return req.method === 'POST' ? send({ id: published.length, html_url: 'https://github.invalid/r', user: { id: 999 } }, 201) : send([]);
+    if (path.endsWith('/labels')) return send([]);
+    return send({}, 404);
+  });
+  github.listen(0, '127.0.0.1'); await once(github, 'listening'); t.after(() => new Promise(resolve => github.close(resolve)));
+  // After acceptance: the ceiling goes below comment once the review was accepted, before it is published.
+  const evaluate = async (store, task) => { const verdict = await acceptanceFixture(store, task); if (lowered === 'after acceptance' && lower) { lower = false; store.run("UPDATE policies SET capability_ceiling='read' WHERE repository_id='101'"); } return verdict; };
+  h = await harness(t, manager, store => ({ engine: engine = new TaskEngine(store, manager, 'http://127.0.0.1:' + github.address().port, u.cache, evaluate) }));
+  t.after(() => engine.close());
+  const { admin } = await setup(h), a = await account(admin, { token }); await repository(admin, a.id, '101');
+  const model = (await admin('/api/models', 'POST', { repository_id: '101', api_url: 'https://model.invalid/v1', api_key: 'fixture-model-key', model_name: 'fixture' })).value.model;
+  await admin('/api/repositories/101/policy', 'PATCH', { review_enabled: true, model_id: model.id });
+  assert.equal(queueWebhook(h.store, '101', 'pull_request', { repository: { id: 101 }, action: 'opened', pull_request: pr, sender: user }, 'opened'), 1);
+  const run = async () => { pinLegacyTaskConfiguration(h.store); engine.tick(); await Promise.all(engine.active.values()); return h.store.get('SELECT * FROM tasks'); };
+  let task = await run();
+  assert.deepEqual([task.kind, task.status, task.error_code, task.phase, task.head_sha], ['task.request', 'waiting_permission', 'granted_write_lowered', lowered === 'after acceptance' ? 'publish' : 'model', u.first]);
+  assert.deepEqual(published, []);
+  // The author pushes while the review waits; then the ceiling is raised again and the engine's tick queues the task.
+  pr = { ...pr, head: { ...pr.head, sha: u.second } };
+  h.store.run("UPDATE policies SET capability_ceiling='comment' WHERE repository_id='101'");
+  task = await run();
+  assert.deepEqual([task.status, task.error_code, task.phase, task.head_sha, task.result], ['queued', 'pull_request_head_changed', 'prepare', u.second, null]);
+  assert.deepEqual(published, [], 'the review of the old head is not published on the new one');
+  // The next run reviews the new head and publishes that.
+  h.store.run('UPDATE tasks SET next_run_at=0 WHERE id=?', task.id);
+  task = await run();
+  assert.deepEqual([task.status, task.head_sha, JSON.parse(task.result).reviewed_sha], ['succeeded', u.second, u.second]);
+  assert.match(published.find(entry => entry.path.endsWith('/issues/7/comments')).body.body, new RegExp(`Reviewed commit: ${u.second}\n`));
+});

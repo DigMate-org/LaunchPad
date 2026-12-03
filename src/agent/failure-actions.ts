@@ -137,6 +137,7 @@ export const codeActions: Record<string,string> = {
   skill_file_too_large:'.agents/skills/ 下单文件最多 512 KiB、总计最多 1 MiB：精简体积后提交到默认分支，再点「重试」。',
   pull_request_file_limit:'PR 改动文件过多，bot 无法确认完整差异。拆小 PR 后会重新检视。',
   capability_ceiling:'项目能力上限不够这一步（详情写明需要的档位），任务已停下，已有改动保留。需要时由项目管理员在「项目设置 → 监听与触发」调高上限后点「重试」。',
+  granted_write_lowered:'任务已获授权，但项目能力上限或来源（派任务的角色、群）的 GitHub 写入档位后来被调低，什么都没写，详情写明缺哪一档。调回后任务自动继续，不用点「重试」；不再需要时可以取消。',
   capability_ceiling_lowered:'项目能力上限已调低，任务在下一个工具调用前停下，已有改动保留，没有取消。调回足够的档位后点「重试」继续；不再需要时可以取消。',
   task_software_disabled:'项目未开启开发或普通事项。核对项目开关与普通事项配置后重试；报告终点不会因此变为 PR 交付。',
   task_pull_request_forbidden:'核对普通事项的 code／pull_request 写集合，以及来源与当前执行角色修改代码的能力（PR 本身是框架交付，不需要角色的 GitHub 写权限）。任务管理和委派不会增加写权限；旧请求的授权上限不会因后来加权而自动扩大。',

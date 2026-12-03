@@ -52,6 +52,8 @@ const causes: Record<FailureCause,{label:string,codes:string[]}> = {
     'work_removed','legacy_work_retired',
     // #850: the project's capability ceiling is below what the step needs, or was lowered while the task waited or ran.
     'capability_ceiling','capability_ceiling_lowered',
+    // #1540: a granted delivery the ceiling or a source's tier no longer covers; it goes on by itself once they do.
+    'granted_write_lowered',
     // The workflow assistant's run was stopped by the person who started it.
     'assistant_cancelled',
     // A nightly memory consolidation run was stopped or cancelled while running.
@@ -118,7 +120,7 @@ export function automaticState(code: string, state: string): string {
 // These states are polled by the engine and continue on their own; every other paused or failed state waits for 重试.
 const automatic = new Set(['queued','retry_wait','waiting_coordination','waiting_event','waiting_configuration','waiting_environment','waiting_pr_head']);
 // A wait the engine ends by itself once its condition is gone, in a state that otherwise waits for a person.
-const resumedWaits = new Set(['github_installation_access_revoked']);
+const resumedWaits = new Set(['github_installation_access_revoked','granted_write_lowered']);
 const environmentFailures = new Set(['execution_interrupted','workspace_init_failed','workspace_write_failed',
   'workspace_snapshot_mismatch','candidate_unavailable','candidate_blob_unavailable','operation_result_expired']);
 // waiting_environment covers both unmet conditions and failed attempts. Only the latter consume the retry burst;
