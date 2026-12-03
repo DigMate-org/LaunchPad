@@ -44,15 +44,15 @@ function globalProjectRow(row, hidden) {
 async function globalProjectSettings(request, id) {
   const selection = settingsCard('项目管理');
   selection.append(note('按统一列查看项目状态并进入管理操作。仅超级管理员可配置；项目管理员请使用项目内的「设置」。'));
-  const listing = /^(list|hidden)\.(\d+)$/.exec(id || ''), hidden = listing?.[1] === 'hidden', offset = Number(listing?.[2] || 0);
-  // #494: this page keeps only the batch list. app.js sends every numeric project id to the project workspace, and a list
-  // offset is the only id the list itself reads, so any other id falls through to the list instead of starting a project
-  // load that cannot answer (#/settings/projects/abc and #/settings/projects/0 used to stay at 正在加载…).
-  if (!listing) id = null;
-  // #747: the batch list asks for one row past the page for the same reason the shared list does — a total that is a
-  // multiple of 50 used to add an empty page whose number kept counting.
-  const { repositories: received } = await api('/api/installations' + (hidden ? '/hidden' : '') + '?offset=' + offset + '&limit=51');
-  const installed = received.slice(0, 50), hasMore = received.length > 50;
+  const listing = /^(list|hidden)\.(\d+)$/.exec(id || ''), hidden = listing?.[1] === 'hidden';
+  const pageSize = 50, initialOffset = Number(listing?.[2] || 0);
+  let query = hidden ? '' : new URLSearchParams(location.hash.split('?')[1]).get('q')?.trim() || '';
+  const queryString = value => value ? new URLSearchParams({ q: value }).toString() : '';
+  const address = (offset, value) => '#/settings/projects/' + (hidden ? 'hidden.' : 'list.') + offset + (value ? '?' + queryString(value) : '');
+  // Read one extra row to distinguish a full final page from a page with a successor.
+  const load = (offset, value, signal) => api('/api/installations' + (hidden ? '/hidden' : '')
+    + '?offset=' + offset + '&limit=' + (pageSize + 1) + (value ? '&' + queryString(value) : ''), 'GET', undefined, { signal });
+  const { repositories: initialRows } = await load(initialOffset, query);
   const tools = element('div', '', 'actions');
   tools.append(button('同步安装列表', async event => {
     const control = event.currentTarget, owner = me; control.disabled = true;
@@ -60,21 +60,70 @@ async function globalProjectSettings(request, id) {
       forgetConsoleGaps(); syncConsoleShell(); if (request !== renderVersion) return; const conclusion = installationSyncNotice(result); notice('message', conclusion.text, conclusion.tone); await route();
     } catch (err) { if (request === renderVersion) notice('message', readErrorText(err), '', 'alert'); } finally { control.disabled = false; }
   }), consoleLink('#/settings/projects/' + (hidden ? 'list.0' : 'hidden.0'), hidden ? '返回项目管理' : '管理已隐藏仓库'));
-  selection.append(tools, note(`${hidden ? '已隐藏仓库' : '项目'} · 第 ${offset / 50 + 1} 页 · 本页 ${installed.length} 个`));
-  if (installed.length) {
-    const table = element('div', '', 'global-project-table' + (hidden ? ' is-hidden' : ''));
-    table.setAttribute('role', 'list'); table.setAttribute('aria-label', hidden ? '已隐藏仓库' : '全局项目列表');
-    table.append(projectTableHead(hidden ? ['project', 'actions'] : projectColumnLabels));
-    for (const row of installed) table.append(globalProjectRow(row, hidden));
-    selection.append(table);
-  } else selection.append(consoleState(hidden ? '没有已隐藏的仓库' : '还没有项目', hidden ? '当前没有从项目列表隐藏的仓库。' : '安装 GitHub App 后，仓库会出现在这里。'));
-  const prefix = '#/settings/projects/' + (hidden ? 'hidden.' : 'list.');
-  const paging = element('nav', '', 'actions'); paging.setAttribute('aria-label', '全局项目分页');
-  if (offset) paging.append(consoleLink(prefix + Math.max(0, offset - 50), '上一页'));
-  if (hasMore) paging.append(consoleLink(prefix + (offset + 50), '下一页')); selection.append(paging);
-  if (!hidden) void api('/api/integrations').then(result => {
-    if (request === renderVersion) updateIntegrationChips(result.integrations || []);
-  }).catch(() => { if (request === renderVersion) updateIntegrationChips(installed.map(row => ({ repository_id: row.id, gate_state: 'unknown' }))); });
+  selection.append(tools);
+  const status = note(''), results = element('div');
+  status.setAttribute('role', 'status');
+  // Deployments without an integration checker keep the table's default gate badge.
+  const integrations = hidden ? null : api('/api/integrations').then(result => result.integrations || [], err => err.status === 404 ? [] : null);
+  const renderResults = (rows, offset, value) => {
+    const installed = rows.slice(0, pageSize);
+    status.textContent = `${hidden ? '已隐藏仓库' : value ? '搜索结果' : '项目'} · 第 ${offset / pageSize + 1} 页 · 本页 ${installed.length} 个`;
+    if (installed.length) {
+      const table = element('div', '', 'global-project-table' + (hidden ? ' is-hidden' : ''));
+      table.setAttribute('role', 'list'); table.setAttribute('aria-label', hidden ? '已隐藏仓库' : '全局项目列表');
+      table.append(projectTableHead(hidden ? ['project', 'actions'] : projectColumnLabels));
+      const pending = [], pendingLines = [];
+      for (const row of installed) {
+        const line = globalProjectRow(row, hidden);
+        if (!hidden && row.installed && !row.registered) { pending.push(row); pendingLines.push(line); }
+        else table.append(line);
+      }
+      if (pending.length) table.append(...groupProjectRows(pending, pendingLines, {
+        folding: value ? new Map() : ownerFoldState('global-projects'), headingTag: 'h3'
+      }));
+      results.replaceChildren(table);
+      void integrations?.then(items => updateIntegrationChips(items ?? installed.map(row => ({ repository_id: row.id, gate_state: 'unknown' })), table));
+    } else results.replaceChildren(value
+      ? consoleState(offset ? '本页没有匹配的仓库' : '没有匹配的仓库', offset ? '可返回上一页或更换关键词。' : '请试试其他组织名、仓库名或仓库全名，或清空搜索。')
+      : consoleState(hidden ? '没有已隐藏的仓库' : '还没有项目', hidden ? '当前没有从项目列表隐藏的仓库。' : '安装 GitHub App 后，仓库会出现在这里。'));
+    const paging = element('nav', '', 'actions'); paging.setAttribute('aria-label', '全局项目分页');
+    if (offset) paging.append(consoleLink(address(Math.max(0, offset - pageSize), value), '上一页'));
+    if (rows.length > pageSize) paging.append(consoleLink(address(offset + pageSize, value), '下一页'));
+    if (paging.childElementCount) results.append(paging);
+  };
+  if (!hidden) {
+    const search = document.createElement('input');
+    search.type = 'search'; search.value = query; search.autocomplete = 'off'; search.placeholder = '组织名、仓库名或 owner/repo';
+    const label = field('搜索仓库', search); label.classList.add('global-project-search');
+    selection.append(label);
+    let timer, activeSearch;
+    const runSearch = async value => {
+      if (request !== renderVersion) return;
+      const controller = new AbortController();
+      activeSearch = controller;
+      const current = () => request === renderVersion && !controller.signal.aborted;
+      try {
+        const { repositories } = await load(0, value, controller.signal);
+        if (current()) renderResults(repositories, 0, value);
+      } catch (err) {
+        if (!current()) return;
+        status.textContent = '';
+        results.replaceChildren(consoleState('仓库列表读取失败', readErrorText(err), { tone: 'error', retry: () => runSearch(value) }));
+      }
+    };
+    search.addEventListener('input', () => {
+      const value = search.value.trim();
+      if (value === query) return;
+      query = value;
+      history.replaceState(history.state, '', address(0, value));
+      clearTimeout(timer); activeSearch?.abort();
+      status.textContent = value ? '正在搜索仓库…' : '正在读取仓库…';
+      results.replaceChildren();
+      timer = setTimeout(() => { void runSearch(value); }, 200);
+    });
+  }
+  selection.append(status, results);
+  renderResults(initialRows, initialOffset, query);
   return hidden ? [selection] : [selection, await trustedOrganizations(request)];
 }
 // #848: GitHub owners (organizations or personal accounts) whose repository administrators start their own repositories.

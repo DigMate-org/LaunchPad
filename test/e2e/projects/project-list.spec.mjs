@@ -3,6 +3,7 @@ import { TaskEngine } from '../../../dist/agent/engine.js';
 import {test,expect} from '@playwright/test';
 import { openProjectDanger } from '../helpers/open-basic-folds.mjs';
 import { clickGlobalProjectAction } from '../helpers/global-project-actions.mjs';
+import { clickAccountMenuEntry } from '../helpers/console-navigation.mjs';
 import { rmSync } from 'node:fs';
 import {harness,setup,account,repository,testPassword} from '../../fixtures/helpers.mjs';
 
@@ -340,5 +341,90 @@ test('全局设置的项目管理复用紧凑表格，保留管理操作且宽�
     expect(await page.locator('.global-project-row').evaluateAll(rows => rows.every(line => line.scrollWidth <= line.clientWidth + 1))).toBe(true);
     await expect(row('601').getByRole('button', {name: '恢复', exact: true})).toBeVisible();
     expect(errors).toEqual([]);
+  } finally { await h.stop(); rmSync(h.directory, {recursive: true, force: true}); }
+});
+
+test('全局项目管理跨页搜索，并可在桌面和手机用键盘折叠分组与打开对应仓库的启动表单', async ({page, context}) => {
+  const h = await harness(), {admin, password} = await setup(h), a = await account(admin);
+  try {
+    const insert = h.store.db.prepare(`INSERT INTO installed_repositories
+      (account_id,repository_id,full_name,owner_id,owner_login,installed,hidden,synced_at) VALUES(?,?,?,?,?,1,?,?)`);
+    const synced = new Date().toISOString();
+    h.store.transaction(() => {
+      for (let i = 0; i < 51; i++) insert.run(a.id, String(1000 + i), `alpha-labs/repo-${100 + i}`, '10', 'alpha-labs', 0, synced);
+      insert.run(a.id, '1100', 'alpha-labs/widget', '10', 'alpha-labs', 0, synced);
+      insert.run(a.id, '1200', 'zeta-tools/widget', '20', 'zeta-tools', 0, synced);
+      insert.run(a.id, '1300', 'sasha/widget', '30', '', 0, synced);
+      insert.run(a.id, '1400', 'zeta-tools/widget-hidden', '20', 'zeta-tools', 1, synced);
+    });
+    await page.setViewportSize({width: 1440, height: 900});
+    await page.goto(h.admin + '/#/projects');
+    await page.getByLabel('用户名', {exact: true}).fill('administrator');
+    await page.getByLabel('密码', {exact: true}).fill(password);
+    await page.getByRole('button', {name: '登录', exact: true}).click();
+    await context.grantPermissions(['clipboard-read', 'clipboard-write'], {origin: h.admin});
+    await page.locator('.console-settings-nav').getByRole('link', {name: '全局设置', exact: true}).click();
+    await page.getByRole('navigation', {name: '全局设置类别'}).getByRole('link', {name: '项目管理', exact: true}).click();
+    const search = page.getByRole('searchbox', {name: '搜索仓库', exact: true});
+    const table = page.getByRole('list', {name: '全局项目列表'});
+    const row = name => table.locator('.global-project-row').filter({has: page.getByText(name, {exact: true})});
+    const group = name => table.getByRole('button', {name, exact: true});
+    const next = page.getByRole('link', {name: '下一页', exact: true});
+    const replaceSearch = async value => {
+      await search.press('Control+a');
+      await page.evaluate(text => navigator.clipboard.writeText(text), value);
+      await page.keyboard.press('Control+v');
+    };
+    await expect(table.locator('.global-project-row')).toHaveCount(50);
+    await expect(row('zeta-tools/widget')).toHaveCount(0);
+    await search.pressSequentially('ALPHA-LABS');
+    await expect(page.getByRole('status').filter({hasText: '搜索结果 · 第 1 页 · 本页 50 个'})).toBeVisible();
+    await next.press('Enter');
+    await expect(search).toHaveValue('ALPHA-LABS');
+    await expect(page.getByRole('status').filter({hasText: '搜索结果 · 第 2 页 · 本页 2 个'})).toBeVisible();
+    await expect(row('alpha-labs/widget')).toBeVisible();
+    await expect(next).toHaveCount(0);
+    await group('alpha-labs').press('Space');
+    await expect(row('alpha-labs/widget')).toBeHidden();
+
+    for (const width of [1440, 390]) {
+      if (width === 390) {
+        await page.setViewportSize({width, height: 640});
+        await page.goto(h.admin + '/#/projects');
+        await clickAccountMenuEntry(page, '全局设置', ['个人设置', '全局设置']);
+        await page.getByLabel('当前页面', {exact: true}).selectOption('#/settings/projects');
+      }
+      await expect(search).toBeVisible();
+      await replaceSearch(' WIDGET ');
+      await expect(table.locator('.global-project-row')).toHaveCount(3);
+      await expect(search).toBeFocused();
+      await expect(page.getByRole('status').filter({hasText: '搜索结果 · 第 1 页 · 本页 3 个'})).toBeVisible();
+      for (const name of ['alpha-labs', 'sasha', 'zeta-tools']) await expect(row(name + '/widget')).toBeVisible();
+      await group('zeta-tools').press('Space');
+      await expect(group('zeta-tools')).toHaveAttribute('aria-expanded', 'false');
+      await expect(row('zeta-tools/widget')).toBeHidden();
+      await expect(row('sasha/widget')).toBeVisible();
+      await replaceSearch('ZETA-TOOLS/WIDGET');
+      await expect(table.locator('.global-project-row')).toHaveCount(1);
+      await expect(group('zeta-tools')).toHaveAttribute('aria-expanded', 'true');
+      const start = row('zeta-tools/widget').getByRole('button', {name: '启动', exact: true});
+      await start.scrollIntoViewIfNeeded();
+      expect(await start.evaluate(node => {
+        const {x, y, width, height} = node.getBoundingClientRect();
+        return node.contains(document.elementFromPoint(x + width / 2, y + height / 2));
+      })).toBe(true);
+      expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width);
+      await start.press('Enter');
+      const dialog = page.getByRole('dialog', {name: '启动 zeta-tools/widget', exact: true});
+      await expect(dialog).toBeVisible();
+      await expect(dialog.getByRole('combobox', {name: '检视和开发使用的模型', exact: true})).toBeVisible();
+      await page.keyboard.press('Escape');
+      await expect(dialog).toBeHidden();
+      await replaceSearch('widget-hidden');
+      await expect(page.getByRole('heading', {name: '没有匹配的仓库', exact: true})).toBeVisible();
+      await search.press('Control+a'); await search.press('Backspace');
+      await expect(table.locator('.global-project-row')).toHaveCount(50);
+      await expect(next).toBeAttached();
+    }
   } finally { await h.stop(); rmSync(h.directory, {recursive: true, force: true}); }
 });

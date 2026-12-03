@@ -504,9 +504,9 @@ function installedIntegration(integration, row) {
   return row ? [chip, boardChip(row)] : [chip];
 }
 // Gate checks and board publication refresh independently without redrawing the row.
-function updateIntegrationChips(integrations) {
+function updateIntegrationChips(integrations, root = document) {
   const byId = new Map(integrations.map(item => [item.repository_id, item]));
-  for (const line of document.querySelectorAll('#rows .project-list-row, .global-project-row')) {
+  for (const line of root.querySelectorAll('#rows .project-list-row, .global-project-row')) {
     const integration = byId.get(line.dataset.repositoryId), chips = [...line.querySelectorAll('[data-integration]')];
     if (!integration || !chips.length) continue;
     // The table keeps 门禁 and 看板 in their own cells, so only the gate chip in that cell is replaced there. The chip's

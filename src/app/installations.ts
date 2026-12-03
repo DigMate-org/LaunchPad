@@ -462,7 +462,9 @@ function list(store: Store, url?: URL): Json {
       // Whether the owner is trusted (#848): its repository administrators start repositories like this one themselves.
       organization_trusted: !!trustedOrganization(store, String(reg?.owner_id || seen!.owner_id)) };
   }).sort((a, b) => Number(b.registered) - Number(a.registered) || a.full_name.localeCompare(b.full_name));
-  return { repositories: url ? projectListPage(repositories, url) : repositories,
+  const query = url?.searchParams.get('q')?.trim().toLowerCase();
+  const matching = query ? repositories.filter(row => [row.owner_login, row.full_name].some(name => name.toLowerCase().includes(query))) : repositories;
+  return { repositories: url ? projectListPage(matching, url) : matching,
     syncs: store.all('SELECT s.*,a.name AS account_name FROM installation_syncs s JOIN accounts a ON a.id=s.account_id') };
 }
 // Rows removed from the list. They keep their installation row, so sync neither recreates nor unhides them.

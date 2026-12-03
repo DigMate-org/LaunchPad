@@ -420,6 +420,34 @@ test('project list endpoints filter before taking 50 rows and never expand admin
   assert.equal((await member(hidden + '?limit=50')).status, 403);
 });
 
+test('installation name search applies to visible records before pagination', async t => {
+  const h = await harness(t), {admin} = await setup(h), a = await account(admin);
+  const insert = h.store.db.prepare(`INSERT INTO installed_repositories
+    (account_id,repository_id,full_name,owner_id,owner_login,installed,hidden,synced_at) VALUES(?,?,?,?,?,1,?,?)`);
+  const synced = new Date().toISOString();
+  h.store.transaction(() => {
+    for (let i = 100; i < 151; i++) insert.run(a.id, String(i), `alpha/app-${i}`, '10', 'alpha', 0, synced);
+    insert.run(a.id, '201', 'zeta/widget', '20', 'new-zeta', 0, synced);
+    insert.run(a.id, '202', 'zeta/widget-hidden', '20', 'new-zeta', 1, synced);
+  });
+  const ids = async (query, offset = 0) => {
+    const params = new URLSearchParams({q: query, offset: String(offset), limit: '50'});
+    const response = await admin('/api/installations?' + params);
+    assert.equal(response.status, 200);
+    return response.value.repositories.map(row => row.id);
+  };
+  assert.deepEqual(await ids('', 50), ['150', '201']);
+  for (const query of [' NEW-ZETA ', 'WiDgEt', 'ZETA/WIDGET']) assert.deepEqual(await ids(query), ['201']);
+  assert.deepEqual(await ids('alpha', 50), ['150']);
+  assert.deepEqual(await ids('widget-hidden'), []);
+  assert.deepEqual(await ids('%'), []);
+  const password = testPassword();
+  await admin('/api/users', 'POST', {username: 'search-member', password, repository_ids: []});
+  const member = h.client();
+  await member('/api/auth/login', 'POST', {username: 'search-member', password});
+  assert.equal((await member('/api/installations?q=new-zeta')).status, 403);
+});
+
 test('project lists count all executing and queued tasks without including waiting or finished work, within administrator scope',async t=>{
   const h=await harness(t),{admin}=await setup(h),a=await account(admin);
   await repository(admin,a.id,'101');await repository(admin,a.id,'202');

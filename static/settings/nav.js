@@ -46,7 +46,8 @@ function settingsRoute() {
   if (/^#\/settings\/onboarding(?:\/|$)/.test(location.hash)) return { section: 'onboarding', id: null };
   if (/^#\/settings\/feishu(?:\/|$)/.test(location.hash)) return { section: 'feishu', id: null };
   if (/^#\/settings\/service-roles(?:\/|$)/.test(location.hash)) return { section: 'management-assistant', id: null };
-  const match = /^#\/settings\/([a-z-]+)(?:\/(.+))?$/.exec(location.hash), key = match?.[1], sections = visibleSettingsSections();
+  const hash = /^#\/settings\/projects(?:[/?]|$)/.test(location.hash) ? location.hash.split('?')[0] : location.hash;
+  const match = /^#\/settings\/([a-z-]+)(?:\/(.+))?$/.exec(hash), key = match?.[1], sections = visibleSettingsSections();
   // #736: an id that is not valid percent-encoding reads as no id, so the section opens as its list instead of throwing.
   return { section: sections.some(([name]) => name === key) ? key : sections[0][0], id: match?.[2] ? safeDecode(match[2]) : null };
 }

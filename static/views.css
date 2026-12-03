@@ -282,8 +282,8 @@ label.check{flex-direction:row;align-items:flex-start;gap:8px;font-size:var(--fo
 .project-owner-title{margin:0;padding:0;font-size:var(--font-size-2);font-weight:600;overflow-wrap:anywhere;min-width:0}
 /* #544: the organization title is the fold control; the caret follows aria-expanded and stays out of the heading text. */
 .project-owner-toggle{display:inline-flex;align-items:center;gap:6px;min-height:32px;padding:2px 4px;font:inherit;text-align:left;border-radius:4px}
-.project-owner-toggle::before{content:'▾';color:currentColor;font-size:11px;line-height:1}
-.project-owner-toggle[aria-expanded=false]::before{content:'▸'}
+.project-owner-caret::before{content:'▾';color:currentColor;font-size:11px;line-height:1}
+.project-owner-toggle[aria-expanded=false] .project-owner-caret::before{content:'▸'}
 .project-owner-count{font-size:12px;white-space:nowrap;margin-left:auto}
 .project-owner-group.is-folded .project-owner-rows{display:none}
 @media(max-width:760px){.project-owner-bar{padding:6px 12px}}
@@ -295,6 +295,9 @@ label.check{flex-direction:row;align-items:flex-start;gap:8px;font-size:var(--fo
 /* Wide desktop only: the same columns with more room, still one shared definition for the whole list. */
 @media(min-width:1280px){:is(#rows[data-view=projects], .global-project-table){--project-columns:minmax(180px,1.7fr) 76px 64px 64px 104px 96px 92px 120px 84px}}
 .global-project-table{min-width:0;border:1px solid var(--color-border);border-radius:var(--radius-2);overflow:visible}
+.global-project-search{display:grid;gap:var(--space-2);margin-block:var(--space-3);max-width:24rem}
+.global-project-search input{width:100%;min-width:0}
+.global-project-table .project-owner-bar .project-owner-title{margin:0}
 #settings-panel .global-project-table:not(.is-hidden){--project-columns:minmax(144px,2fr) 58px 50px 50px 78px 66px 76px 100px minmax(120px,.7fr)}
 #settings-panel .global-project-table.is-hidden{--project-columns:minmax(240px,1fr) minmax(100px,auto)}
 @media(min-width:1440px){#settings-panel .global-project-table:not(.is-hidden){--project-columns:minmax(204px,2.2fr) 76px 64px 64px 104px 96px 92px 120px minmax(120px,.6fr)}}

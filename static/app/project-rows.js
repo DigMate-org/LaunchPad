@@ -78,13 +78,14 @@ function projectTableHead(labels = projectColumnLabels) {
 }
 // Fold state per organization, scoped to the signed-in account so switching accounts never reuses another one's choices.
 const ownerFolding = new Map(); let ownerFoldingAccount = null;
-function ownerFoldState() {
+function ownerFoldState(scope = 'projects') {
   const account = me ? String(me.id ?? me.username ?? '') : '';
   if (account !== ownerFoldingAccount) { ownerFolding.clear(); ownerFoldingAccount = account; }
-  return ownerFolding;
+  if (!ownerFolding.has(scope)) ownerFolding.set(scope, new Map());
+  return ownerFolding.get(scope);
 }
 // Group only the rows already loaded, preserving each owner's first position and the order within it.
-function groupProjectRows(rows, lines) {
+function groupProjectRows(rows, lines, { folding = ownerFoldState(), headingTag = 'h2' } = {}) {
   const groups = new Map();
   rows.forEach((row, index) => {
     const owner = String(row.owner_id);
@@ -94,7 +95,6 @@ function groupProjectRows(rows, lines) {
     group.login ||= row.owner_login;
     if (row.full_name?.includes('/')) group.name ||= row.full_name.split('/')[0];
   });
-  const folding = ownerFoldState();
   return [...groups].map(([owner, group]) => {
     const section = element('div', '', 'project-owner-group'), title = group.login || group.name || t('projects.list.owner_fallback', { owner });
     section.setAttribute('role', 'listitem'); section.dataset.ownerId = owner; section.dataset.key = owner;
@@ -102,14 +102,16 @@ function groupProjectRows(rows, lines) {
     list.append(...group.lines);
     // #544: the organization title is the fold control. It keeps its own text so the heading still reads as the owner,
     // the caret is drawn from aria-expanded, and the count says this page's size rather than pretending to be a total.
-    const heading = element('h2', '', 'project-owner-title'), toggle = element('button', title, 'project-owner-toggle btn-text');
+    const heading = element(headingTag, '', 'project-owner-title'), toggle = element('button', title, 'project-owner-toggle btn-text');
+    const caret = element('span', '', 'project-owner-caret'); caret.setAttribute('aria-hidden', 'true');
+    toggle.prepend(caret);
     toggle.setAttribute('type', 'button'); toggle.setAttribute('aria-expanded', String(!folding.has(owner)));
     heading.append(toggle);
     list.hidden = folding.has(owner); section.classList.toggle('is-folded', folding.has(owner));
     toggle.addEventListener('click', () => {
-      const folded = toggle.getAttribute('aria-expanded') === 'true', states = ownerFoldState();
+      const folded = toggle.getAttribute('aria-expanded') === 'true';
       toggle.setAttribute('aria-expanded', String(!folded)); list.hidden = folded; section.classList.toggle('is-folded', folded);
-      if (folded) states.set(owner, true); else states.delete(owner);
+      if (folded) folding.set(owner, true); else folding.delete(owner);
     });
     const count = element('span', t('projects.list.page_count', { count: group.rows.length }), 'project-owner-count muted');
     const bar = element('div', '', 'project-owner-bar'); bar.append(heading, count);
