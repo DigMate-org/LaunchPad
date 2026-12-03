@@ -10,7 +10,7 @@ import {traceEvent} from '../tasks/trace.js';
 import {rolePool,systemInstructions,roleTemplate,requiredRoles} from './pool.js';
 import {capabilityNames} from './protocol.js';
 import {catalog} from './catalog.js';
-import {defaultPermissions} from './permissions.js';
+import {defaultPermissions,githubWriteTier} from './permissions.js';
 import {roleConfiguration,saveConfiguration,configurationRevision,resolveRole,modelProfileHash,defaultRoles} from './definition.js';
 import { classifyProjectBundle, detectBuiltinBundleUpgrades, projectBuiltinBundles } from './builtin-bundles.js';
 import { cachedRuleFiles } from '../rules/service.js';
@@ -56,6 +56,10 @@ export function roleApi(s:Store,user:Actor,method:string,url:URL,input:Json,cliC
     // The editor shows only the permissions that differ from a role's defaults (#850): built-in roles read theirs from
     // role_defaults; this adds the defaults of the project's own roles, by kind. The management assistant reads this view
     // whole, so it stays as small as that.
+    // Each role's GitHub write tier (#1540): saved, or read from the per-resource items saved before the ladder.
+    write_tiers:Object.fromEntries(current.roles.map(r=>[r.role_id,githubWriteTier(r.permissions)])),
+    // The tier of each role's defaults, so the editor folds a tier that equals it like any other default item.
+    default_write_tiers:Object.fromEntries(current.roles.map(r=>[r.role_id,githubWriteTier(builtIn.find(b=>b.role_id===r.role_id)?.permissions??defaultPermissions(r.role_id,r.kind))])),
     permission_defaults:Object.fromEntries(current.roles.filter(r=>!builtIn.some(b=>b.role_id===r.role_id)).map(r=>[r.role_id,defaultPermissions(r.role_id,r.kind)])),
     role_defaults:{observer:{kind:'observer',permissions:defaultPermissions('observer','observer'),environment_profile_ref:{id:'candidate-checkout'},output_schema_ref:{id:'role-findings'}},...Object.fromEntries(builtIn.map(({role_id,kind,permissions,environment_profile_ref,output_schema_ref})=>[role_id,{kind,permissions,environment_profile_ref,output_schema_ref}]))},stage_capabilities:capabilityNames.filter(id=>id!=='run_isolation').map(id=>({id,name:({fixed_candidate_read:'读取固定候选',raw_evidence:'提供原始证据',run_isolation:'运行隔离',cancel:'可中断',version_binding:'绑定执行版本',output_validation:'校验输出',fresh_context:'全新上下文'})[id]})),harnesses:listedHarnesses(),backends:agentBackends(s,repo,undefined,cliConfig),recommended_backend:recommendedBackend,...catalog(),models,skill_inputs,builtin_bundles,bundle_upgrades,bundle_origins,
     skill_sources:{repository:source?{commit:source.sha,paths:Object.keys(source.files).filter(p=>p.startsWith('.agents/skills/'))}:null},

@@ -64,7 +64,7 @@ launchpad 把单个仓库的行为集中收敛在控制台的项目配置里（�
 - **iCode**：Dev、Test、Reviewer、UX 和自定义角色可选，在项目电脑中使用控制面统一透传模型网关与用量统计。控制面启动自动安装或由超管在「全局设置 → Agent CLI 工具卷」按 Agent 安装/升级/删除，角色后端列表显示实际选用版本、就绪状态和未就绪原因。Manager、QA 及服务角色的选项中没有 iCode。见 [Agent CLI 工具卷与 iCode](deployment-and-operations.md#icode)。
 - **两类细粒度权限**：
   - **平台权限**：`delegation`（委派角色）、`project_tasks`（同项目其他任务只读查询 `list_project_tasks`/`read_project_task`，读写还可修改任务、声明依赖等待 `wait_for_tasks`、调整优先级与关联任务）、`project_memory`（项目共享知识读/写）。
-  - **GitHub 资源权限**：`github_issues`、`github_pull_requests`、`github_actions`、`github_contents`（无/只读/读写），以及 `github_checks`、`github_statuses`（无/只读）。默认仅 Manager 具备 GitHub 写权限，其余内置角色只读。
+  - **GitHub 权限**：一个「GitHub 写入」档位（`github_write`：只读 / 可评论 / 可提 Issue / 可开 PR / 可合并，与能力上限同一条阶梯），加各资源读取 `github_issues`、`github_pull_requests`、`github_actions`、`github_contents`、`github_checks`、`github_statuses`（无/只读）。内置 Manager 为「可合并」，其余内置角色为「只读」（它们的交付走任务写入授权）。升级前保存的逐资源读写不改写，按能写的内容推算档位（Contents 写为「可合并」，Pull Request 写为「可开 PR」，Issue 或 Actions 写为「可提 Issue」）；在编辑器里选一档保存后，各资源只保留读取。
   - **内置基础能力**：使用虚拟电脑（文件与命令）是所有工作角色的内置能力，不单独设权限开关。全平台角色与助手（含全部 5 种后端 `pi`/`claude_code`/`codex`/`icode`/`workswarm`、项目工作角色、对象 Manager 分派、角色对话、个人管理助手、飞书群聊助手与夜间自动记忆整理）同时默认获得只写工具 `submit_feedback`（append-only），用于反馈真实、可复现的平台问题（Skill、工具、提示词、流程或环境）；该工具不扩大任何业务或 GitHub 权限，也不向任何角色暴露读取、检索、修改或删除意见箱的能力，并受全局意见箱开关与单次运行提交上限约束（在「全局设置 → 意见箱」配置）。
 - **内置技能包与默认绑定（`skills/bundles.json`）**：平台内置四个技能包并在项目角色和服务角色中显式可见、可自由解绑或组合：
   - `planning`（`roadmap-decomposition`）：默认绑定给 `Manager`；

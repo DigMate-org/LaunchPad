@@ -833,7 +833,7 @@ test('explicit group and private requests change another author’s Issue metada
 test('a group whose level writes Issues files one in a repository in scope with github_write; with read the tool is not offered and a forced call is refused (#381)', async t => {
   const f = await fixture(t), offered = [];
   assert.equal((await f.bind()).status, 200);
-  await f.setLevel({ github_issues: 'write' });
+  await f.setLevel({ github_write: 'issue' });
   // The project's capability ceiling (#850) is the top of the group's tier: a new Issue needs issue (#1540).
   f.h.store.run("UPDATE policies SET capability_ceiling='issue' WHERE repository_id='101'");
   const write = (repository, key) => ['github_write', { repository, method: 'POST', path: '/issues', key, body: { title: 'Parser drops the last line', body: 'Reported in the group by @carol.' } }];
@@ -878,7 +878,7 @@ test('a develop group starts a workflow someone asks for and gets its run link, 
   assert.equal((await f.bind()).status, 200);
   // Starting a workflow is a develop write (#1540): a group that creates tasks reads as develop, one at comment as issue.
   const level = await f.setLevel('dispatch');
-  assert.deepEqual([level.level, level.permissions.github_actions], ['dispatch', 'write']);
+  assert.deepEqual([level.level, level.github_write, level.permissions.github_actions], ['dispatch', 'develop', 'read']);
   h.store.run("UPDATE policies SET capability_ceiling='develop' WHERE repository_id='101'");
   const nightly = ['github_write', { repository: repo(101), method: 'POST', path: '/actions/workflows/nightly.yml/dispatches', key: 'nightly', body: { ref: 'main' } }];
   f.modelState.respond = async (body, res) => observations(body).length ? say(res, '已触发 Nightly。') : call(res, ...nightly);
@@ -900,18 +900,22 @@ test('a develop group starts a workflow someone asks for and gets its run link, 
   const refused = observations(f.requests.at(-1))[0].result;
   assert.deepEqual([refused.error, refused.needed, refused.tier], ['github_write_tier_insufficient', 'develop', 'issue']);
   assert.equal(f.gh.state.requests.filter(r => r.method === 'POST' && r.path.endsWith('/dispatches')).length, 1);
-  // A comment binding saved before #1072 read Actions: on its own it now reads as custom. The upgrade gives it Actions write
-  // once, so it reads as comment again, without a new revision or fence: the group's history and computer stay.
+  // A comment binding saved before #1072 (per-resource writes, before the ladder) read Actions: on its own it now reads as
+  // custom. The upgrade gives it Actions write once, so it reads as comment again, without a new revision or fence: the
+  // group's history and computer stay. Nothing rewrites it onto the ladder (#1540): it reads as the issue tier as saved.
   const binding = h.store.get('SELECT * FROM channel_service_bindings WHERE chat_id=?', f.chat.id);
-  h.store.run('UPDATE channel_service_bindings SET permissions=? WHERE id=?', JSON.stringify({ ...JSON.parse(binding.permissions), github_actions: 'read' }), binding.id);
+  const legacy = { github_issues: 'write', github_pull_requests: 'write', github_actions: 'read', github_contents: 'read', github_checks: 'read', github_statuses: 'read',
+    project_tasks: 'none', project_memory: 'read', project_configuration: 'none', schedules: 'none' };
+  h.store.run('UPDATE channel_service_bindings SET permissions=? WHERE id=?', JSON.stringify(legacy), binding.id);
   const view = async () => (await f.admin('/api/channels/service-bindings')).value.bindings.find(b => b.chat_id === f.chat.id);
   assert.equal((await view()).level, 'custom');
   const fence = new ChannelServiceBindings(h.store, undefined).fence(f.chat.id);
   h.store.run("DELETE FROM settings WHERE key='channel_service_binding_actions_write_migrated'");
   await h.stop(); await h.start();
   const upgraded = await view();
-  assert.deepEqual([upgraded.level, upgraded.permissions.github_actions, upgraded.revision], ['comment', 'write', binding.revision]);
+  assert.deepEqual([upgraded.level, upgraded.permissions.github_actions, upgraded.github_write, upgraded.revision], ['comment', 'write', 'issue', binding.revision]);
   assert.equal(new ChannelServiceBindings(h.store, undefined).fence(f.chat.id), fence);
+  assert.equal(JSON.parse(h.store.get('SELECT permissions FROM channel_service_bindings WHERE id=?', binding.id).permissions).github_write, undefined);
   assert.equal(h.store.get("SELECT count(*) n FROM audit WHERE action='channel.service_binding.actions_write_migrated'").n, 1);
 });
 
@@ -956,24 +960,37 @@ test('a project administrator binds one group at read and another at dispatch; e
   assert.ok(!f.gh.state.requests.some(r => r.method === 'POST' && r.path.endsWith('/issues')));
 });
 
-test('a binding takes a level or individual items; levels are exact sets and Contents write is only an individual item (#849)', async t => {
+test('a binding takes a level or individual items; levels are exact sets and GitHub writes are one tier (#849, #1540)', async t => {
   const f = await fixture(t);
   for (const [input, error] of [[{ level: 'admin' }, 'channel_service_level_invalid'], [{ level: 'read', permissions: { delegation: 'allow' } }, 'channel_service_level_conflict'],
     [{ permissions: { github: 'read' } }, 'channel_service_permission_invalid'], [{ permissions: { delegation: 'write' } }, 'channel_service_permission_invalid'],
-    [{ permissions: { project_tasks: 'custom' } }, 'channel_service_permission_invalid']]) {
+    [{ permissions: { project_tasks: 'custom' } }, 'channel_service_permission_invalid'],
+    // A per-resource write is no longer an item (#1540): what a group writes is its github_write tier, and the code says so.
+    [{ permissions: { github_issues: 'write' } }, 'channel_service_github_write_required'], [{ permissions: { github_write: 'admin' } }, 'channel_service_permission_invalid']]) {
     const refused = await f.bind(input); assert.equal(refused.status, 400); assert.equal(refused.value.error, error, JSON.stringify(input));
   }
-  // Without a level a new binding starts at read; a level stays until it is changed.
-  const bound = await f.bind(); assert.equal(bound.value.level, 'read');
+  // Without a level or items a new binding starts at comment (#1540), which no old level equals; a level stays until it is changed.
+  const bound = await f.bind(); assert.deepEqual([bound.value.level, bound.value.github_write, bound.value.task_mode], ['custom', 'comment', 'none']);
   assert.equal((await f.setLevel('comment')).level, 'comment');
   assert.equal((await f.bind({ participation: 'questions', expected_revision: 2 })).value.level, 'comment');
-  const merging = await f.setLevel({ github_contents: 'write' });
-  assert.deepEqual([merging.level, merging.permissions.github_contents, merging.permissions.github_issues], ['custom', 'write', 'write']);
+  // The old comment level is the issue tier, saved as a tier; every resource still reads.
+  const comment = (await f.admin('/api/channels/service-bindings')).value.bindings.find(b => b.chat_id === f.chat.id);
+  assert.deepEqual([comment.github_write, comment.permissions.github_write, comment.permissions.github_issues], ['issue', 'issue', 'read']);
+  const merging = await f.setLevel({ github_write: 'merge' });
+  assert.deepEqual([merging.level, merging.github_write, merging.permissions.github_contents], ['custom', 'merge', 'read']);
   // Choosing items that equal a level reads as that level again.
-  assert.equal((await f.setLevel({ github_contents: 'read' })).level, 'comment');
+  assert.equal((await f.setLevel({ github_write: 'issue' })).level, 'comment');
   const listed = (await f.admin('/api/channels/service-bindings')).value;
   assert.deepEqual(listed.levels.map(l => l.id), ['read', 'comment', 'dispatch']);
-  assert.ok(listed.levels.every(l => l.permissions.github_contents === 'read'));
+  // The advertised presets are in the shape a save takes, so a client applying one is not refused.
+  assert.deepEqual(listed.levels.map(l => [l.permissions.github_write, l.permissions.github_issues, l.permissions.project_tasks]), [['read', 'read', 'none'], ['issue', 'read', 'none'], ['develop', 'read', 'create']]);
+  assert.equal((await f.setLevel(listed.levels.find(l => l.id === 'dispatch').permissions)).level, 'dispatch');
+  assert.deepEqual(listed.github_levels.map(l => [l.id, l.permissions.github_write, l.permissions.github_actions, 'project_tasks' in l.permissions]), [['read', 'read', 'read', false], ['comment', 'issue', 'read', false]]);
+  const preset = await f.setLevel(listed.github_levels.find(l => l.id === 'comment').permissions);
+  assert.deepEqual([preset.github_write, preset.github_level, preset.task_mode], ['issue', 'comment', 'create']);
+  assert.deepEqual(listed.github_write_tiers.map(tier => tier.id), ['read', 'comment', 'issue', 'develop', 'merge']);
+  // The console starts a new binding at comment (#1540).
+  assert.deepEqual([listed.default_permissions.github_write, listed.default_permissions.project_tasks], ['comment', 'none']);
   assert.ok(listed.permission_items.some(item => item.id === 'github_contents' && item.group === 'github'));
   assert.equal('service_roles' in listed, false, 'group bindings no longer depend on separate service role templates');
 });
@@ -1218,8 +1235,8 @@ test('decoupled group permissions default project_memory to read, preserve store
   await f.admin('/api/repositories/101/knowledge-files', 'POST', { name: 'bot-notes.md', content: 'Project bot runtime guidance.' });
   const bound = await f.bind();
   assert.equal(bound.status, 200, JSON.stringify(bound.value));
-  assert.deepEqual([bound.value.github_level, bound.value.task_mode, bound.value.permissions.project_memory, bound.value.permissions.project_configuration, bound.value.permissions.schedules],
-    ['read', 'none', 'read', 'none', 'none']);
+  assert.deepEqual([bound.value.github_write, bound.value.task_mode, bound.value.permissions.project_memory, bound.value.permissions.project_configuration, bound.value.permissions.schedules],
+    ['comment', 'none', 'read', 'none', 'none']);
   assert.equal(bound.value.permissions.computer, undefined);
   assert.equal(bound.value.permissions.browser, undefined);
   const listed = (await f.admin('/api/channels/service-bindings')).value;
@@ -1232,7 +1249,7 @@ test('decoupled group permissions default project_memory to read, preserve store
   h.store.run('UPDATE channel_service_bindings SET permissions=? WHERE id=?',
     JSON.stringify({ ...JSON.parse(bindingRow.permissions), computer: 'deny', browser: 'deny', project_memory: 'none' }), bindingRow.id);
   const preserved = (await f.admin('/api/channels/service-bindings')).value.bindings.find(b => b.chat_id === f.chat.id);
-  assert.deepEqual([preserved.github_level, preserved.task_mode, preserved.permissions.project_memory], ['read', 'none', 'none']);
+  assert.deepEqual([preserved.github_write, preserved.task_mode, preserved.permissions.project_memory], ['comment', 'none', 'none']);
   assert.equal(preserved.permissions.computer, undefined);
   assert.equal(preserved.permissions.browser, undefined);
   // An unrelated edit keeps stored project_memory=none unchanged.
@@ -1241,7 +1258,7 @@ test('decoupled group permissions default project_memory to read, preserve store
   assert.equal(reedit.value.permissions.project_memory, 'none');
 
   // Orthogonal combination: GitHub read + tasks create + project_memory read (no GitHub write, no project schedules).
-  const ortho = await f.setLevel({ github_issues: 'read', github_pull_requests: 'read', github_actions: 'read', github_contents: 'read', github_checks: 'read', github_statuses: 'read', project_tasks: 'create', project_memory: 'read', schedules: 'none' });
+  const ortho = await f.setLevel({ github_write: 'read', github_issues: 'read', github_pull_requests: 'read', github_actions: 'read', github_contents: 'read', github_checks: 'read', github_statuses: 'read', project_tasks: 'create', project_memory: 'read', schedules: 'none' });
   assert.deepEqual([ortho.github_level, ortho.task_mode, ortho.permissions.project_memory], ['read', 'create', 'read']);
   let offered;
   f.modelState.respond = async (body, res) => {

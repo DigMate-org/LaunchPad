@@ -4,7 +4,9 @@ import { digest, fail, fields, HttpError, object, randomId, text, type Json } fr
 import { defaultGroupAssistantPrompt, defaultSharedModel, groupAssistant, managementAssistant, modelGaps, modelServes, repositoryAssistant, serviceHarnesses, serviceRole } from '../service-roles/roles.js';
 import { defaultServiceRoleBundleIds } from '../roles/builtin-bundles.js';
 import { parseStoredServiceSkillBundles, serviceSkillBundleCatalog, validateServiceSkillBundleIds } from '../service-roles/skills.js';
-import { githubResources, groupPermissionItems, groupTaskModes, normalizePermissions, permissionItems, permitsManagement, retiredPermissionItems, serviceCapabilities, updatePermissions, validPermissionInput, type RolePermissions } from '../roles/permissions.js';
+import { githubResources, githubWriteTier, groupPermissionItems, groupTaskModes, normalizePermissions, permissionItems, permitsManagement, retiredPermissionItems, serviceCapabilities, tierFromTasksOnly, updatePermissions, validPermissionInput, type RolePermissions } from '../roles/permissions.js';
+import { githubWriteTierOptions } from '../roles/catalog.js';
+import { isCeiling, lowestTier, projectCeiling, type WriteTier } from '../projects/ceiling.js';
 import { commands } from '../management/catalog.js';
 import type { ChannelEmployees } from './employees.js';
 import type { ChannelEvent } from './types.js';
@@ -70,6 +72,8 @@ export function githubLevelPermissions(level: typeof bindingGithubLevels[number]
 /** The GitHub permission preset a set of items equals on the 6 GitHub resources, or custom (#1206). */
 export function bindingGithubLevel(value: RolePermissions): BindingGithubLevel {
   const p = normalizePermissions(value, true);
+  // Saved on the ladder (#1540): the old presets were read and every Issue/PR/Actions write (issue now).
+  if (isCeiling(p.github_write)) return p.github_write === 'read' ? 'read' : p.github_write === 'issue' ? 'comment' : 'custom';
   if (Object.keys(p).some(key => githubResources.some(resource => key.startsWith('legacy_' + resource + '_')))) return 'custom';
   return bindingGithubLevels.find(level => {
     const preset = githubLevelPermissions(level);
@@ -83,9 +87,22 @@ export function levelPermissions(level: typeof bindingLevels[number]): RolePermi
   if (level === 'dispatch') { p.delegation = 'allow'; p.project_tasks = 'create'; }
   return p;
 }
+/**
+ * A binding saved since the ladder (#1540): GitHub reads on every resource, the conversation tools every group has, its
+ * GitHub write tier and its project task mode (creating tasks goes with create and write).
+ */
+export function tierPermissions(tier: WriteTier, tasks: typeof groupTaskModes[number] = 'none'): RolePermissions {
+  const p = normalizePermissions({ github: 'read' }, true);
+  p.project_memory = 'read'; p.github_write = tier; p.project_tasks = tasks;
+  p.delegation = tasks === 'create' || tasks === 'write' ? 'allow' : 'deny';
+  return p;
+}
+/** What an old combined level means on the ladder (#1540): comment wrote every Issue and PR, dispatch created tasks too. */
+export const levelTiers: Record<typeof bindingLevels[number], [WriteTier, typeof groupTaskModes[number]]> = { read: ['read', 'none'], comment: ['issue', 'none'], dispatch: ['develop', 'create'] };
 /** The level a set of items equals exactly, or custom: a binding never reads as a level wider or narrower than it is. */
 export function bindingLevel(value: RolePermissions): BindingLevel {
   const p = normalizePermissions(value, true);
+  if (isCeiling(p.github_write)) return bindingLevels.find(level => { const preset = tierPermissions(...levelTiers[level]); return [...permissionItems.map(item => item.id), 'github_write'].every(id => p[id] === preset[id]); }) ?? 'custom';
   if (Object.keys(p).some(key => key.startsWith('legacy_'))) return 'custom';
   return bindingLevels.find(level => { const preset = levelPermissions(level); return permissionItems.every(item => p[item.id] === preset[item.id]); }) ?? 'custom';
 }
@@ -528,21 +545,25 @@ export class ChannelServiceBindings {
     }) };
   }
   /**
-   * The binding's next items: a level, individual items over the current ones (advanced), or, when neither is given, what
-   * it has now (a new binding starts at read). Retired transitional values are kept only while they are unchanged.
+   * The binding's next items: an old combined level (mapped onto the ladder, #1540), individual items over the current ones,
+   * or, when neither is given, what it has now (a new binding starts at comment). Retired transitional values are kept only
+   * while they are unchanged.
    */
   private levelInput(input: Json, previous?: Row): RolePermissions {
     if (input.level !== undefined && input.permissions !== undefined) return fail(400, 'channel_service_level_conflict', 'permissions');
     if (input.level !== undefined) {
       if (!(bindingLevels as readonly unknown[]).includes(input.level)) return fail(400, 'channel_service_level_invalid', 'level');
-      return levelPermissions(input.level as typeof bindingLevels[number]);
+      return tierPermissions(...levelTiers[input.level as typeof bindingLevels[number]]);
     }
-    const base = previous ? this.permissions(previous) : levelPermissions('read');
+    const base = previous ? this.permissions(previous) : tierPermissions('comment');
     if (input.permissions === undefined) return base;
     const given = object(input.permissions);
     for (const [key, mode] of Object.entries(given)) {
       if (key === 'project_tasks' && groupTaskModes.some(value => value === mode)) continue;
-      if (!key.startsWith('legacy_') && !permissionItems.some(item => item.id === key) && !(retiredPermissionItems as readonly string[]).includes(key) || !validPermissionInput(key, mode, base)) fail(400, 'channel_service_permission_invalid', 'permissions.' + key);
+      if (key === 'github_write') { if (!isCeiling(mode)) fail(400, 'channel_service_permission_invalid', 'permissions.github_write'); continue; }
+      if (!key.startsWith('legacy_') && !permissionItems.some(item => item.id === key) && !(retiredPermissionItems as readonly string[]).includes(key) || !validPermissionInput(key, mode, base))
+        // A new per-resource GitHub write is a tier now; only one the binding already holds may be echoed back.
+        fail(400, key.startsWith('github_') && (mode === 'write' || mode === 'custom') ? 'channel_service_github_write_required' : 'channel_service_permission_invalid', 'permissions.' + key);
     }
     const next = updatePermissions(base, given as RolePermissions, true);
     // Selecting a tier sets its creation grant too. Old clients that only change delegation retain their exact subset.
@@ -736,7 +757,7 @@ export class ChannelServiceBindings {
     const grants = this.grants(binding);
     let state = binding.enabled ? 'active' : 'disabled', error: string | null = null;
     if (binding.enabled) try { this.assertUsable(binding); } catch (e) { if (!terminal(e)) throw e; state = 'paused'; error = (e as HttpError).code; }
-    const permissions = this.permissions(binding);
+    const permissions = this.permissions(binding), tier = githubWriteTier(permissions, 'assistant');
     const reach = binding.enabled ? this.reach(binding) : { projects: [], paused: [] };
     if (state === 'active' && !reach.projects.length) { state = 'paused'; error = 'channel_service_scope_paused'; }
     const modelRow = binding.model_id ? this.store.get('SELECT id,provider_name,model_name,api_url,api_key,repository_id FROM models WHERE id=?', binding.model_id) : undefined;
@@ -770,9 +791,16 @@ export class ChannelServiceBindings {
       scope: { kind: binding.scope, organization: organization ? { id: organization.tenant_id, name: tenantName(this.store, organization.tenant_id) } : null,
         repositories: grants.filter(g => g.scope === 'project').map(g => ({ id: g.project_id, full_name: this.store.get('SELECT full_name FROM repositories WHERE id=?', g.project_id)?.full_name ?? g.project_id })) },
       level: bindingLevel(permissions), github_level: bindingGithubLevel(permissions), task_mode: bindingTaskMode(permissions), permissions,
+      // The group's GitHub write tier (#1540): saved, or read from the per-resource items it was saved with before the ladder.
+      github_write: tier,
+      // Saved before the ladder with read-only GitHub items and task creation: its tier comes from its tasks alone, and the group
+      // has no github_write until someone saves it, when it writes at the tier saved (#1540).
+      github_write_tasks_only: tierFromTasksOnly(permissions),
       participation: binding.participation, enabled: !!binding.enabled, revision: binding.revision, migrated: binding.migrated_from === 'channel_employee',
       owner: username(binding.owner_id), configured_by: username(binding.configured_by),
-      state, error, reachable: reach.projects.map(p => p.full_name), reachable_projects: reach.projects.map(p => ({ id: p.id, full_name: p.full_name })), paused: reach.paused.map(p => p.full_name), created_at: binding.created_at, updated_at: binding.updated_at };
+      state, error, reachable: reach.projects.map(p => p.full_name), reachable_projects: reach.projects.map(p => ({ id: p.id, full_name: p.full_name,
+        // The tier the group writes at in this project: its own, up to the project's capability ceiling.
+        github_write: lowestTier([tier, projectCeiling(this.store, String(p.id))]) })), paused: reach.paused.map(p => p.full_name), created_at: binding.created_at, updated_at: binding.updated_at };
   }
   list(actor: ActorContext): Json {
     assertCurrent(actor);
@@ -830,12 +858,16 @@ export class ChannelServiceBindings {
       ssh_targets: sshTargets as unknown as Json,
       // Whether this deployment has a search service at all (#1533); without it no group searches, whatever its switch says.
       web_search_available: !!searchServiceUrl(),
-      levels: bindingLevels.map(level => ({ id: level, permissions: levelPermissions(level) })),
-      github_levels: bindingGithubLevels.map(level => ({ id: level, permissions: githubLevelPermissions(level) })),
-      default_permissions: levelPermissions('read'),
+      // The old presets in the shape a save takes now (#1540): what the level input maps to, and a GitHub preset's tier.
+      levels: bindingLevels.map(level => ({ id: level, permissions: tierPermissions(...levelTiers[level]) })),
+      github_levels: bindingGithubLevels.map(level => ({ id: level, permissions: Object.fromEntries(Object.entries(tierPermissions(level === 'comment' ? 'issue' : 'read')).filter(([key]) => key.startsWith('github_'))) })),
+      github_write_tiers: githubWriteTierOptions(),
+      default_permissions: tierPermissions('comment'),
       organizations,
       projects: projects
-        .map(p => ({ id: p.id, full_name: p.full_name, organization: this.store.get('SELECT tenant_id FROM identity_projects WHERE project_id=?', p.id)?.tenant_id ?? null })),
+        .map(p => ({ id: p.id, full_name: p.full_name, organization: this.store.get('SELECT tenant_id FROM identity_projects WHERE project_id=?', p.id)?.tenant_id ?? null,
+          // A group's tier takes effect up to each project's capability ceiling.
+          capability_ceiling: projectCeiling(this.store, p.id) })),
       permission_items: groupPermissionItems.map(item => ({ id: item.id, name: item.name, modes: item.modes, group: item.group, detail: item.detail })), legacy_employees: this.employees.legacy(actor) };
   }
 

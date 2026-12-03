@@ -264,34 +264,61 @@ function roleBackendRuntimeBox(role, state) {
   return box;
 }
 const permissionModeLabels = { none: '无权限', read: '只读', write: '读写', allow: '允许', deny: '不允许', custom: '待迁移：保留原有操作' };
+// A GitHub resource's write saved before the ladder (#1540): it counts through the GitHub write tier, not on its own.
+const legacyGithubWriteLabel = '读写（旧配置，按「GitHub 写入」档位计）';
+// The GitHub write ladder (#1540), the same tiers as the project's capability ceiling. A view may send its own options.
+const githubWriteTierOptions = [['read', '只读'], ['comment', '可评论'], ['issue', '可提 Issue'], ['develop', '可开 PR'], ['merge', '可合并']];
 // `defaults`, when given (a project role's built-in permissions), shows the items that differ from them and folds the rest
 // under one 「与默认相同」 summary (#850); without it every item is listed, as the service roles page does.
-function permissionEditor(permissions, items, change, prefix = '', fixed = false, defaults = null) {
+// tier: the holder's GitHub write tier when its items do not save one yet (read from its per-resource writes); options: the
+// tiers with what each allows; defaultTier: the tier of `defaults`. The tier is one more item: shown once, folded when it
+// equals the default.
+function permissionEditor(permissions, items, change, prefix = '', fixed = false, defaults = null, { tier = null, options = null, defaultTier = null } = {}) {
   const box = element('div', '', 'role-permissions');
   box.append(note('基础能力默认可用：处理自己的任务、使用虚拟电脑与任务浏览器（仍受工作区与任务站点白名单边界约束）、读取当前会话、使用自己的技能与记忆、记录进度和提交本次结果。项目范围、运行契约和外部授权仍会检查。'));
   if (fixed) box.append(note('全部能力已允许；实际执行仍受当前用户授权、项目范围和入口支持情况约束。'));
   const same = item => !!defaults && Object.hasOwn(defaults, item.id) && permissions[item.id] === defaults[item.id];
-  const groups = (shown, host) => {
+  const tierSame = !!defaults && (permissions.github_write ?? tier ?? 'read') === (defaultTier ?? 'read');
+  const groups = (shown, host, withTier) => {
     for (const [group, title] of [['platform', '平台能力'], ['github', 'GitHub']]) {
-      const listed = shown.filter(item => item.group === group); if (!listed.length) continue;
+      const listed = shown.filter(item => item.group === group), tierHere = group === 'github' && withTier && items.some(item => item.group === 'github');
+      if (!listed.length && !tierHere) continue;
       const section = element('fieldset', '', 'role-permission-group'); section.append(element('legend', title));
-      if (group === 'github') section.append(note('只读开放 github_read 等读取工具；读写还开放 github_write，由控制面以 bot 身份按 GitHub REST 接口写入，每次只签发这一项资源的短期写令牌，并转义 @、脱敏和记录审计。默认只有 Manager 可写，且只写它正在处理的事件所在仓库。检视结论、测试通过的 PR、Actions 重跑与失败提报和发行说明属于确定性交付工具，由项目能力上限与任务写入授权（task_write_grants）控制，不需要这里的写权限。角色权限不会扩大 GitHub App 安装授权。这些读写按 GitHub 写入档位（只读、可评论、可提 Issue、可开 PR、可合并）判定每条写入，并以项目能力上限为顶：Contents 读写为「可合并」，Pull Request 读写为「可开 PR」，Issue 或 Actions 读写为「可提 Issue」；直接写分支另需项目打开「允许直接写分支」。'));
+      if (tierHere) section.append(githubWriteRow(permissions, change, prefix, fixed, tier, options));
+      if (group === 'github') section.append(note('各资源的只读开放 github_read 等读取工具；「GitHub 写入」档位开放 github_write，由控制面以 bot 身份按 GitHub REST 接口写入，每次只签发这一项资源的短期写令牌，并转义 @、脱敏和记录审计。默认只有 Manager 可写，且只写它正在处理的事件所在仓库。检视结论、测试通过的 PR、Actions 重跑与失败提报和发行说明属于确定性交付工具，由项目能力上限与任务写入授权（task_write_grants）控制，不需要这里的写入档位。角色权限不会扩大 GitHub App 安装授权。旧配置的逐项读写按档位推算：Contents 读写为「可合并」，Pull Request 读写为「可开 PR」，Issue 或 Actions 读写为「可提 Issue」。'));
       for (const item of listed) section.append(permissionRow(permissions, item, change, prefix, fixed));
       host.append(section);
     }
   };
-  const differing = items.filter(item => !same(item)), rest = items.filter(same);
-  if (defaults && !differing.length) box.append(note('全部权限与这个角色的默认值相同。'));
-  groups(differing, box);
-  if (rest.length) {
+  const differing = items.filter(item => !same(item)), rest = items.filter(same), tierItem = items.some(item => item.group === 'github') ? 1 : 0;
+  if (defaults && !differing.length && tierSame) box.append(note('全部权限与这个角色的默认值相同。'));
+  groups(differing, box, !tierSame);
+  if (rest.length || (tierSame && tierItem)) {
     const fold = element('details', '', 'fold role-permission-defaults'); fold.setAttribute('data-testid', 'role-permission-defaults');
-    fold.append(element('summary', `与默认相同的 ${rest.length} 项`)); groups(rest, fold); box.append(fold);
+    fold.append(element('summary', `与默认相同的 ${rest.length + (tierSame ? tierItem : 0)} 项`)); groups(rest, fold, tierSame); box.append(fold);
   }
   return box;
+}
+// One GitHub write tier for the holder (#1540). Choosing one saves it and turns the per-resource items into reads only.
+function githubWriteRow(permissions, change, prefix, fixed, tier, options) {
+  const choices = (options?.length ? options.map(option => [option.id, option.title]) : githubWriteTierOptions);
+  // The note follows the select, so it describes the tier chosen even before the editor is saved or drawn again.
+  const scopeNote = note(''), describe = value => {
+    const scope = options?.find(option => option.id === value)?.scope;
+    scopeNote.textContent = (scope ? scope + '。' : '') + '每条写入还要项目能力上限够到这一档；直接写分支另需项目打开「允许直接写分支」，合并按自动合并策略。';
+  };
+  const control = roleSelect(prefix + 'GitHub 写入', permissions.github_write ?? tier ?? 'read', choices, value => { permissions.github_write = value; describe(value); change(); });
+  control.disabled = fixed;
+  describe(permissions.github_write ?? tier);
+  const row = element('div', '', 'role-permission-row');
+  row.append(field('GitHub 写入', control), scopeNote);
+  if (!permissions.github_write && tier) row.append(note('这个角色的档位是按旧的逐项读写推算的；选择一档后按该档保存，各资源只保留读取。'));
+  return row;
 }
 function permissionRow(permissions, item, change, prefix, fixed) {
   const choices = item.modes.map(mode => [mode, permissionModeLabels[mode]]);
   if (permissions[item.id] === 'custom') choices.unshift(['custom', permissionModeLabels.custom, true]);
+  if (permissions[item.id] === 'write' && !item.modes.includes('write')) choices.push(['write', legacyGithubWriteLabel, true]);
   const control = roleSelect(prefix + item.name + (prefix ? '权限' : ''), permissions[item.id], choices, value => { permissions[item.id] = value; change(); });
   control.disabled = fixed || item.supported === false;
   const row = element('div', '', 'role-permission-row'); row.append(field(item.name, control), note(item.detail));
@@ -307,7 +334,8 @@ function permissionRow(permissions, item, change, prefix, fixed) {
 }
 function rolePermissionEditor(role, state) {
   const defaults = state.data.permission_defaults?.[role.role_id] ?? state.data.role_defaults?.[role.role_id]?.permissions ?? null;
-  return permissionEditor(role.permissions, state.data.permission_items || [], () => markRoleDirty(state), role.role_id + ' ', false, defaults);
+  return permissionEditor(role.permissions, state.data.permission_items || [], () => markRoleDirty(state), role.role_id + ' ', false, defaults,
+    { tier: state.data.write_tiers?.[role.role_id] ?? null, options: state.data.github_write_tiers, defaultTier: state.data.default_write_tiers?.[role.role_id] ?? null });
 }
 // Arrays of named records merge by identity; order-sensitive lists (tools, dependencies, files) stay atomic.
 // Undefined means removal. A conflicting removal cannot silently delete another editor's changes.

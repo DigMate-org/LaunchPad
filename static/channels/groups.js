@@ -3,21 +3,25 @@ const bindingStates = { active: '生效中', paused: '已暂停', disabled: '已
 // Pi is the default backend (#1255): a new group starts on it, and only another backend is shown as a badge or opens the
 // advanced settings.
 // Group binding permissions are split into three orthogonal dimensions (#1206): GitHub, project tasks, and platform capabilities.
-const githubLevelOptions = [
+// GitHub writes are one tier of the ladder (#1540); what each tier means for a group, which never opens PRs or writes branches.
+const githubWriteOptions = [
   ['read', '只读', '读取范围内仓库的 Issue、PR、代码、Actions 和检查状态；不写 GitHub。'],
-  ['comment', 'Issue / PR / Actions 读写', '可以在 Issue 和 PR 上评论、发检视（含批准和要求修改）、加删标签、指派负责人（assignees）、新建和修改 Issue、请求检视人，并重跑 Actions，按「可提 Issue」档计；群里自己不开 PR。同时允许新增项目任务（「只读 + 可新增」以上）时，本群按「可开 PR」档计：还可以触发和取消 Actions 工作流，派出的任务可以改代码、开 PR。'],
-  ['custom', '逐项设置', '按下面 6 项 GitHub 资源分别选择。Contents 读写只用于在群里按项目的自动合并策略合并 PR；群从不直接提交文件或推送分支。'],
+  ['comment', '可评论', '可以在 Issue 和 PR 上评论、发检视（含批准和要求修改）和行内评论。新建群默认是这一档。'],
+  ['issue', '可提 Issue', '另外可以新建 Issue，改 Issue 和 PR 的标题、正文和开关，加删标签、指派负责人（assignees）、请求检视人，并重跑 Actions。'],
+  ['develop', '可开 PR', '另外可以触发和取消 Actions 工作流（例如「跑一下 Nightly」）；派出的任务可以改代码、开 PR（需要「只读 + 可新增」以上的项目任务权限）。群里自己不开 PR、不写分支。'],
+  ['merge', '可合并', '另外可以在维护人明确要求时，按项目的自动合并策略合并 PR。群从不直接提交文件或推送分支。'],
 ];
+const githubLevelName = level => githubWriteOptions.find(([id]) => id === level)?.[1] || level;
 const groupTaskOptions = [
   ['none', '不可访问', '无法查看、创建或管理项目任务。'],
   ['read', '只读', '查看范围内任务的列表、进展与详情。'],
-  ['create', '只读 + 可新增', '查看范围内任务，经 Manager 派活，只能给本群创建的任务补充说明或取消；开发任务按安全预检与独立 QA 流程开 bot PR（需项目能力上限为「可开 PR」或更高），不依赖本群 Contents 写权限。'],
+  ['create', '只读 + 可新增', '查看范围内任务，经 Manager 派活，只能给本群创建的任务补充说明或取消；开发任务按安全预检与独立 QA 流程开 bot PR（本群 GitHub 写入和项目能力上限都要到「可开 PR」或更高）。'],
   ['write', '完全可读写', '查看和创建任务，还可暂停、重试、取消、补充说明或修改范围内任何任务的约定。'],
 ];
 const groupQuickPresets = [
   { name: '只读问答', github: 'read', task: 'none', platform: { project_memory: 'read', project_configuration: 'none', schedules: 'none' } },
-  { name: '只读 + 可派活', github: 'read', task: 'create', platform: { project_memory: 'read', project_configuration: 'none', schedules: 'none' } },
-  { name: '可协作 + 可派活', github: 'comment', task: 'create', platform: { project_memory: 'read', project_configuration: 'none', schedules: 'none' } },
+  { name: '可提 Issue', github: 'issue', task: 'none', platform: { project_memory: 'read', project_configuration: 'none', schedules: 'none' } },
+  { name: '可开 PR + 可派活', github: 'develop', task: 'create', platform: { project_memory: 'read', project_configuration: 'none', schedules: 'none' } },
 ];
 function groupTaskScope(binding) {
   const option = groupTaskOptions.find(([id]) => id === binding.task_mode);
@@ -32,7 +36,6 @@ function groupTaskShort(binding) {
   const option = groupTaskOptions.find(([id]) => id === binding.task_mode);
   return option ? option[1] : groupTaskScope(binding);
 }
-const githubLevelName = level => githubLevelOptions.find(([id]) => id === level)?.[1] || level;
 const groupPermissionModeLabels = { none: '无权限', read: '只读', write: '读写', deny: '不允许', allow: '允许', custom: '保留旧权限' };
 // Per-item controls for one permission group (GitHub items when custom, or platform capabilities directly visible).
 function bindingGroupItemsEditor(permissions, items, group) {
@@ -58,10 +61,14 @@ function bindingSaveError(err) {
   if (err.code === 'shared_model_required') return '绑定整个组织时只能选择部署共享模型，不能选择单个项目的专属模型。';
   return employeeError(readErrorText(err));
 }
+// The group's own write tier, the projects whose ceiling lowers it, and the resources it does not read (#1540). A group saved
+// before the ladder that only creates tasks writes nothing itself: its tier only caps the tasks it creates.
 function bindingGithubSummary(b, items) {
-  if (b.github_level && b.github_level !== 'custom') return githubLevelName(b.github_level);
-  const open = items.filter(item => item.group === 'github' && !['none', 'deny'].includes(b.permissions[item.id])).map(item => `${item.name} ${groupPermissionModeLabels[b.permissions[item.id]] || b.permissions[item.id]}`);
-  return '逐项：' + (open.join('；') || '全部无权限');
+  const tier = b.github_write || 'read';
+  const capped = (b.reachable_projects || []).filter(p => p.github_write && p.github_write !== tier).map(p => `${p.full_name} 按上限「${githubLevelName(p.github_write)}」`);
+  const unread = items.filter(item => item.group === 'github' && ['none', 'deny'].includes(b.permissions[item.id])).map(item => item.name);
+  return (b.github_write_tasks_only ? `写入「只读」；派出的任务按「${githubLevelName(tier)}」封顶` : `写入「${githubLevelName(tier)}」`)
+    + (capped.length ? `（${capped.join('；')}）` : '') + (unread.length ? '；不读 ' + unread.join('、') : '');
 }
 function bindingPlatformSummary(b, items) {
   const open = items.filter(item => item.group === 'platform' && item.id !== 'project_tasks' && !['none', 'deny'].includes(b.permissions[item.id]))
@@ -196,36 +203,30 @@ function buildGroupBindingEditor(data, { targetChatId = null, onClose = () => { 
   // Decoupled group permissions (#1206): quick presets fill the three orthogonal dimensions below without locking them together.
   const githubItems = data.permission_items.filter(item => item.group === 'github');
   const platformItems = data.permission_items.filter(item => item.group === 'platform' && item.id !== 'project_tasks');
-  const githubPresetOf = id => data.github_levels?.find(level => level.id === id)?.permissions
-    || Object.fromEntries(githubItems.map(item => [item.id, id === 'comment' && ['github_issues', 'github_pull_requests', 'github_actions'].includes(item.id) ? 'write' : 'read']));
   const defaultPermissions = () => ({ ...(data.default_permissions || {
-    ...githubPresetOf('read'), project_tasks: 'none', project_memory: 'read', project_configuration: 'none', schedules: 'none',
+    ...Object.fromEntries(githubItems.map(item => [item.id, 'read'])), github_write: 'comment', project_tasks: 'none', project_memory: 'read', project_configuration: 'none', schedules: 'none',
   }) });
 
+  // GitHub (#1540): one write tier, and what the group reads per resource (all of them unless narrowed below).
   const githubFieldset = element('fieldset', '', 'feishu-level-choices'); githubFieldset.append(element('legend', 'GitHub 权限'));
-  const githubControls = new Map(), githubItemsWrap = element('div', '', 'feishu-level-items');
-  let githubEdited = {}, githubStartFrom = null, platformEdited = {};
-  for (const [id, title, detail] of githubLevelOptions) {
-    const control = document.createElement('input'); control.type = 'radio'; control.name = 'binding_github_level'; control.value = id;
+  const githubControls = new Map(), githubReadsFold = element('details', '', 'fold feishu-level-items'), githubEffective = note('');
+  const githubReadsSummary = element('summary', '逐项设置 GitHub 读取'); githubReadsFold.append(githubReadsSummary);
+  let githubReads = {}, platformEdited = {};
+  for (const [id, title, detail] of githubWriteOptions) {
+    const control = document.createElement('input'); control.type = 'radio'; control.name = 'binding_github_write'; control.value = id;
     const label = element('label', '', 'check'); label.append(control, ' ' + title);
     githubFieldset.append(label, note(detail)); githubControls.set(id, control);
   }
-  const chosenGithubLevel = () => [...githubControls].find(([, control]) => control.checked)?.[0] || 'read';
-  const showGithubItems = () => {
-    githubItemsWrap.hidden = chosenGithubLevel() !== 'custom';
-    if (!githubItemsWrap.hidden && !githubItemsWrap.childElementCount) {
-      githubEdited = Object.fromEntries(githubItems.map(item => [item.id, githubStartFrom?.[item.id] ?? 'read']));
-      githubItemsWrap.append(bindingGroupItemsEditor(githubEdited, data.permission_items, 'github'));
-    }
+  const chosenGithubWrite = () => [...githubControls].find(([, control]) => control.checked)?.[0] || 'comment';
+  const renderGithubReads = source => {
+    // A write saved before the ladder reads too; the editor shows and saves it as a read.
+    githubReads = Object.fromEntries(githubItems.map(item => [item.id, ['none', 'deny'].includes(source?.[item.id]) ? 'none' : 'read']));
+    githubReadsFold.replaceChildren(githubReadsSummary, bindingGroupItemsEditor(githubReads, data.permission_items, 'github'));
   };
-  for (const [id, control] of githubControls) control.addEventListener('change', () => {
-    if (id !== 'custom') { githubStartFrom = { ...githubPresetOf(id) }; githubItemsWrap.replaceChildren(); }
-    showGithubItems();
-  });
-  githubFieldset.append(githubItemsWrap);
+  githubFieldset.append(githubEffective, githubReadsFold);
 
   const taskModes = element('fieldset', '', 'feishu-level-choices');
-  const selectedTaskMode = () => taskModes.querySelector('input:checked')?.value || 'none';
+  const selectedTaskMode = () => [...taskModes.querySelectorAll('input')].find(input => input.checked)?.value || 'none';
   const fillTaskMode = mode => {
     taskModes.replaceChildren(element('legend', '项目任务权限'));
     const options = [...groupTaskOptions];
@@ -237,6 +238,34 @@ function buildGroupBindingEditor(data, { targetChatId = null, onClose = () => { 
       taskModes.append(label, note(detail));
     }
   };
+  // What the chosen tier means in the chosen repositories (#1540): each takes it only up to its own capability ceiling, so a
+  // tier above every chosen ceiling cannot be chosen; develop means tasks that open PRs, so it needs a task mode that creates
+  // tasks. A saved tier stays checked when it is disabled, and the note says why it does not take effect.
+  const tierRank = id => githubWriteOptions.findIndex(([tier]) => tier === id);
+  const presetButtons = [];
+  const showGithubEffective = () => {
+    const tier = chosenGithubWrite(), chosen = organizationKind.checked ? data.projects.filter(p => p.organization === organization.value)
+      : data.projects.filter(p => boxes.get(p.id)?.checked);
+    const highest = chosen.length ? chosen.reduce((top, p) => tierRank(p.capability_ceiling || 'merge') > tierRank(top) ? p.capability_ceiling || 'merge' : top, 'read') : 'merge';
+    const creates = ['create', 'write'].includes(selectedTaskMode());
+    const unavailable = id => tierRank(id) > tierRank(highest) || id === 'develop' && !creates;
+    for (const [id, control] of githubControls) control.disabled = unavailable(id);
+    for (const [preset, control] of presetButtons) control.disabled = tierRank(preset.github) > tierRank(highest);
+    const capped = chosen.filter(p => p.capability_ceiling && tierRank(p.capability_ceiling) < tierRank(tier))
+      .map(p => `${p.full_name} 按「${githubLevelName(p.capability_ceiling)}」`);
+    const lines = [highest !== 'merge' ? `所选仓库的能力上限最高是「${githubLevelName(highest)}」，更高的档位不能选。` : '',
+      capped.length ? `项目能力上限更低的仓库按上限生效：${capped.join('；')}。` : ''];
+    const current = data.bindings.find(b => b.chat_id === chat.value);
+    if (current?.github_write_tasks_only && tier !== 'read')
+      lines.push(`这个群是升级前保存的「GitHub 只读、能派任务」：「${githubLevelName(current.github_write)}」是按它派出的任务推算的，群自己现在不写 GitHub。保存后群自己也会按所选档位写 GitHub；只想派任务就改选「只读」，但那样派出的任务不能开 PR。`);
+    if (tier === 'develop' && !creates)
+      lines.push('派出改代码、开 PR 的任务还需要项目任务权限「只读 + 可新增」以上；当前只放开了群里自己的写入。');
+    githubEffective.textContent = lines.filter(Boolean).join(' ');
+    githubEffective.hidden = !githubEffective.textContent;
+  };
+  for (const [, control] of githubControls) control.addEventListener('change', showGithubEffective);
+  taskModes.addEventListener('change', showGithubEffective);
+  for (const control of [...boxes.values(), repositoriesKind, organizationKind, organization]) control.addEventListener('change', showGithubEffective);
 
   const platformFieldset = element('fieldset', '', 'role-permission-group');
   platformFieldset.append(element('legend', '平台能力'));
@@ -251,12 +280,13 @@ function buildGroupBindingEditor(data, { targetChatId = null, onClose = () => { 
   const presetBar = element('div', '', 'feishu-preset-bar');
   presetBar.append(element('span', '快捷填充：'));
   for (const preset of groupQuickPresets) {
-    presetBar.append(button(preset.name, () => {
+    const presetButton = button(preset.name, () => {
       for (const [id, control] of githubControls) control.checked = id === preset.github;
-      githubStartFrom = { ...githubPresetOf(preset.github) }; githubItemsWrap.replaceChildren(); showGithubItems();
-      fillTaskMode(preset.task);
+      renderGithubReads(null);
+      fillTaskMode(preset.task); showGithubEffective();
       renderPlatformItems(preset.platform);
-    }, 'quiet'));
+    }, 'quiet');
+    presetButtons.push([preset, presetButton]); presetBar.append(presetButton);
   }
 
   // Web search (#1533): on by default, a group can turn it off; without a search service in this deployment it does nothing.
@@ -601,10 +631,10 @@ function buildGroupBindingEditor(data, { targetChatId = null, onClose = () => { 
     ownership.textContent = locked ? `这个群的助手由 ${current.owner || '原负责人'} 负责；只有负责人、所属组织的管理员和超级管理员可以修改。` : current?.owner ? '负责人：' + current.owner : '';
     save.disabled = unavailable || locked;
     const initial = current?.permissions ? { ...current.permissions } : defaultPermissions();
-    const ghLevel = current?.github_level || 'read';
-    for (const [id, control] of githubControls) control.checked = id === ghLevel;
-    githubStartFrom = { ...initial }; githubItemsWrap.replaceChildren(); showGithubItems();
-    fillTaskMode(current?.task_mode || 'none');
+    const ghWrite = current?.github_write || initial.github_write || 'comment';
+    for (const [id, control] of githubControls) control.checked = id === ghWrite;
+    renderGithubReads(initial);
+    fillTaskMode(current?.task_mode || 'none'); showGithubEffective();
     renderPlatformItems(initial);
     webSearchToggle.checked = current?.web_search !== false;
     sshToggle.checked = Boolean(current?.ssh_enabled);
@@ -642,8 +672,8 @@ function buildGroupBindingEditor(data, { targetChatId = null, onClose = () => { 
     event.preventDefault(); save.disabled = true; status.textContent = '正在核验你的飞书绑定、群成员身份和所选范围的配置权限…';
     const selected = organizationKind.checked ? { kind: 'organization', organization: organization.value } : { kind: 'repositories', repositories: [...boxes].filter(([, control]) => control.checked).map(([id]) => id) };
     try {
-      const ghLevel = chosenGithubLevel(), taskMode = selectedTaskMode();
-      const permissions = { ...(ghLevel === 'custom' ? githubEdited : githubPresetOf(ghLevel)), ...platformEdited };
+      const taskMode = selectedTaskMode();
+      const permissions = { ...githubReads, github_write: chosenGithubWrite(), ...platformEdited };
       if (taskMode !== 'custom') permissions.project_tasks = taskMode;
       const selectedSkillBundles = skillBundlesFollowDefault
         ? null

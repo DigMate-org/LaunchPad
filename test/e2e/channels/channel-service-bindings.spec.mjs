@@ -15,6 +15,7 @@ for (const width of [1440, 390]) test(`maintainer binds a group to the repositor
   const searchUrl = process.env.BOT_SEARXNG_URL; process.env.BOT_SEARXNG_URL = 'http://127.0.0.1:9';
   try {
     const { admin, password } = await setup(h), a = await account(admin); await repository(admin, a.id, '101'); await repository(admin, a.id, '102');
+    for (const project of ['101', '102']) expect((await admin(`/api/repositories/${project}/policy`, 'PATCH', { capability_ceiling: 'issue' })).status).toBe(200);
     const id = await connector(admin), principal = (await admin('/api/auth/me')).value.id;
     bindFixture(h, id, principal); const quiet = inGroup('', 'ou_alice'); quiet.event.message.mentions = []; quiet.event.message.content = JSON.stringify({ text: 'Original local group decision' }); await post(h, id, quiet);
     await page.setViewportSize({ width, height: 900 }); await page.goto(h.admin + '/#/identity/feishu');
@@ -26,11 +27,13 @@ for (const width of [1440, 390]) test(`maintainer binds a group to the repositor
     await page.getByRole('link', { name: '创建群绑定', exact: true }).click();
     await expect(page).toHaveURL(/#\/identity\/feishu\/groups\/new$/);
     await expect(page.getByLabel('助手模型', { exact: true })).toHaveValue('');
-    // A new group starts at decoupled defaults (#1206): GitHub read, tasks none, project_memory read; platform capabilities visible directly.
+    // A new group starts at decoupled defaults (#1206): tasks none, project_memory read; platform capabilities visible directly.
     const github = page.getByRole('group', { name: 'GitHub 权限', exact: true });
     const tasks = page.getByRole('group', { name: '项目任务权限', exact: true });
     const platform = page.getByRole('group', { name: '平台能力', exact: true });
-    await expect(github.getByLabel('只读', { exact: true })).toBeChecked();
+    // #1540: a new group starts at the comment tier, five tiers in all.
+    await expect(github.getByLabel('可评论', { exact: true })).toBeChecked();
+    await expect(github.getByRole('radio')).toHaveCount(5);
     await expect(tasks.getByLabel('不可访问', { exact: true })).toBeChecked();
     await expect(tasks.getByRole('radio')).toHaveCount(4);
     await expect(platform).toBeVisible();
@@ -49,13 +52,17 @@ for (const width of [1440, 390]) test(`maintainer binds a group to the repositor
     await expect(github.getByLabel('Contents', { exact: true })).toBeHidden();
     await expect(page.getByText(/群内所有成员都能看到助手读取的所选仓库内容/)).toBeVisible();
     await page.getByRole('checkbox', { name: 'fixture/project-101', exact: true }).check(); await page.getByRole('checkbox', { name: 'fixture/project-102', exact: true }).check();
+    // #1540: both projects are at issue, so no tier above it can be chosen, nor the preset that needs one.
+    await expect(github).toContainText('所选仓库的能力上限最高是「可提 Issue」，更高的档位不能选。');
+    for (const tier of ['可开 PR', '可合并']) await expect(github.getByLabel(tier, { exact: true })).toBeDisabled();
+    await expect(page.getByRole('button', { name: '可开 PR + 可派活', exact: true })).toBeDisabled();
     await page.getByRole('button', { name: '保存群聊助手', exact: true }).click();
     await expect(page).toHaveURL(/#\/identity\/feishu$/);
     const binding = page.getByRole('article', { name: '群聊助手绑定' });
     await expect(binding.getByText('生效中', { exact: true })).toBeVisible();
     await expect(binding.getByText('未配置模型', { exact: true })).toBeVisible();
     await expect(binding.getByText('项目范围：fixture/project-101、fixture/project-102', { exact: true })).toBeVisible();
-    await expect(binding).toContainText('GitHub 只读');
+    await expect(binding).toContainText('GitHub 写入「可评论」');
     await expect(binding).toContainText('平台 项目共享知识 只读');
     await expect(binding).toContainText('联网搜索 开启');
     await expect(binding).toContainText('负责人：administrator');
@@ -64,50 +71,65 @@ for (const width of [1440, 390]) test(`maintainer binds a group to the repositor
     await expect(page.locator('#feishu-group-editor')).toBeVisible();
     await expect(page.getByRole('checkbox', { name: 'fixture/project-101', exact: true })).toBeChecked();
     await expect(page.getByRole('checkbox', { name: 'fixture/project-102', exact: true })).toBeChecked();
-    // #1540: the comment preset is the issue tier; with task creation the group counts as develop.
-    await expect(github).toContainText('并重跑 Actions，按「可提 Issue」档计；群里自己不开 PR。同时允许新增项目任务（「只读 + 可新增」以上）时，本群按「可开 PR」档计');
-    // Orthogonal preset: GitHub read + project tasks create (#1206), without forcing GitHub write.
-    await page.getByRole('button', { name: '只读 + 可派活', exact: true }).click();
-    await expect(github.getByLabel('只读', { exact: true })).toBeChecked();
-    await expect(tasks.getByLabel('只读 + 可新增', { exact: true })).toBeChecked();
+    // #1540: each tier says what the group may write itself; the group never opens PRs or writes branches.
+    await expect(github).toContainText('另外可以触发和取消 Actions 工作流（例如「跑一下 Nightly」）；派出的任务可以改代码、开 PR');
+    await expect(github).toContainText('群从不直接提交文件或推送分支');
+    // Quick preset: the issue tier without tasks.
+    await page.getByRole('button', { name: '可提 Issue', exact: true }).click();
+    await expect(github.getByLabel('可提 Issue', { exact: true })).toBeChecked();
+    await expect(tasks.getByLabel('不可访问', { exact: true })).toBeChecked();
     await expect(platform.getByLabel('项目共享知识', { exact: true })).toHaveValue('read');
     await github.evaluate(node => { node.scrollIntoView({ block: 'start' }); scrollBy(0, -100); });
     await platform.evaluate(node => { node.scrollIntoView({ block: 'start' }); scrollBy(0, -100); });
     await page.getByRole('button', { name: '保存群聊助手', exact: true }).click();
-    await expect(binding).toContainText('GitHub 只读');
-    await expect(binding).toContainText('项目任务 只读 + 可新增');
-    await expect(binding).toContainText('平台 项目共享知识 只读');
-    expect(JSON.parse(h.store.get('SELECT permissions FROM channel_service_bindings').permissions)).toMatchObject({ delegation: 'allow', project_tasks: 'create', github_issues: 'read', github_actions: 'read', github_contents: 'read', project_memory: 'read' });
-    // Quick preset for collaborate + dispatch sets GitHub write + tasks create while keeping Contents read.
+    await expect(binding).toContainText('GitHub 写入「可提 Issue」');
+    await expect(binding).toContainText('项目任务 不可访问');
+    expect(JSON.parse(h.store.get('SELECT permissions FROM channel_service_bindings').permissions)).toMatchObject({ github_write: 'issue', project_tasks: 'none', github_issues: 'read', github_actions: 'read', github_contents: 'read', project_memory: 'read' });
+    // Quick preset for develop + dispatch once one project reaches merge: the tasks it creates may open PRs, and the card names
+    // the project whose ceiling keeps the group lower.
+    expect((await admin('/api/repositories/102/policy', 'PATCH', { capability_ceiling: 'merge' })).status).toBe(200);
+    await page.reload();
     await binding.getByRole('link', { name: '配置群聊助手', exact: true }).click();
-    await page.getByRole('button', { name: '可协作 + 可派活', exact: true }).click();
+    await page.getByRole('button', { name: '可开 PR + 可派活', exact: true }).click();
+    await expect(github).toContainText('项目能力上限更低的仓库按上限生效：fixture/project-101 按「可提 Issue」。');
     await page.getByRole('button', { name: '保存群聊助手', exact: true }).click();
-    await expect(binding).toContainText('GitHub Issue / PR / Actions 读写');
-    expect(JSON.parse(h.store.get('SELECT permissions FROM channel_service_bindings').permissions)).toMatchObject({ delegation: 'allow', project_tasks: 'create', github_issues: 'write', github_actions: 'write', github_contents: 'read', project_memory: 'read' });
-    // Merging from the group (Contents write) is only an individual GitHub item, starting from the GitHub tier chosen before.
+    await expect(binding).toContainText('GitHub 写入「可开 PR」（fixture/project-101 按上限「可提 Issue」）');
+    expect(JSON.parse(h.store.get('SELECT permissions FROM channel_service_bindings').permissions)).toMatchObject({ github_write: 'develop', delegation: 'allow', project_tasks: 'create', github_issues: 'read', github_contents: 'read', project_memory: 'read' });
+    // Merging is its own tier; reads can be narrowed per resource, and a develop tier without task creation says what it lacks.
     await binding.getByRole('link', { name: '配置群聊助手', exact: true }).click();
-    await expect(github.getByLabel('Issue / PR / Actions 读写', { exact: true })).toBeChecked();
-    await github.getByLabel('逐项设置', { exact: true }).check();
-    await expect(tasks.getByLabel('只读 + 可新增', { exact: true })).toBeChecked();
+    await expect(github.getByLabel('可开 PR', { exact: true })).toBeChecked();
+    await tasks.getByLabel('只读', { exact: true }).check();
+    await expect(github.getByLabel('可开 PR', { exact: true })).toBeDisabled();
+    await expect(github).toContainText('派出改代码、开 PR 的任务还需要项目任务权限「只读 + 可新增」以上');
+    await github.getByLabel('可合并', { exact: true }).check();
     await tasks.getByLabel('完全可读写', { exact: true }).check();
-    await github.getByLabel('Contents', { exact: true }).selectOption('write');
+    await github.getByText('逐项设置 GitHub 读取', { exact: true }).click();
+    await github.getByLabel('Contents', { exact: true }).selectOption('none');
     await platform.getByLabel('项目共享知识', { exact: true }).selectOption('write');
     await webSearch.getByLabel('允许本群聊助手联网搜索', { exact: true }).uncheck();
     await github.evaluate(node => { node.scrollIntoView({ block: 'start' }); scrollBy(0, -100); });
     await page.getByRole('button', { name: '保存群聊助手', exact: true }).click();
     await expect(binding).toContainText('联网搜索 关闭');
     expect(h.store.get('SELECT web_search FROM channel_service_bindings').web_search).toBe(0);
-    await expect(binding).toContainText(/GitHub 逐项：.*Contents 读写/);
+    await expect(binding).toContainText('GitHub 写入「可合并」（fixture/project-101 按上限「可提 Issue」）；不读 Contents');
     await expect(binding).toContainText('项目任务 完全可读写');
     await expect(binding).toContainText('平台 项目共享知识 读写');
-    expect(JSON.parse(h.store.get('SELECT permissions FROM channel_service_bindings').permissions)).toMatchObject({ project_tasks: 'write', github_contents: 'write', project_memory: 'write' });
+    expect(JSON.parse(h.store.get('SELECT permissions FROM channel_service_bindings').permissions)).toMatchObject({ github_write: 'merge', project_tasks: 'write', github_contents: 'none', project_memory: 'write' });
     await binding.getByRole('link', { name: '配置群聊助手', exact: true }).click();
     await expect(tasks.getByLabel('完全可读写', { exact: true })).toBeChecked();
-    await expect(github.getByLabel('逐项设置', { exact: true })).toBeChecked(); await expect(github.getByLabel('Contents', { exact: true })).toHaveValue('write');
+    await expect(github.getByLabel('可合并', { exact: true })).toBeChecked(); await expect(github.getByLabel('Contents', { exact: true })).toHaveValue('none');
     await expect(platform.getByLabel('项目共享知识', { exact: true })).toHaveValue('write');
     await expect(webSearch.getByLabel('允许本群聊助手联网搜索', { exact: true })).not.toBeChecked();
     await page.locator('#feishu-group-editor').getByRole('link', { name: '← 返回飞书绑定', exact: true }).click();
     await expect(page).toHaveURL(/#\/identity\/feishu$/);
+    // A group saved before the ladder with read-only GitHub items and task creation writes nothing itself; its tier only caps
+    // the tasks it creates (#1540).
+    const legacyRow = h.store.get('SELECT id,permissions FROM channel_service_bindings'), legacy = { ...JSON.parse(legacyRow.permissions), delegation: 'allow', project_tasks: 'create' };
+    delete legacy.github_write;
+    for (const key of ['github_issues', 'github_pull_requests', 'github_actions', 'github_contents', 'github_checks', 'github_statuses']) legacy[key] = 'read';
+    h.store.run('UPDATE channel_service_bindings SET permissions=? WHERE id=?', JSON.stringify(legacy), legacyRow.id);
+    await page.reload();
+    await expect(binding).toContainText('GitHub 写入「只读」；派出的任务按「可开 PR」封顶（fixture/project-101 按上限「可提 Issue」） · 项目任务 只读 + 可新增');
     const row = h.store.get('SELECT * FROM channel_service_bindings');
     expect(row.service_role_id).toBe('group-assistant');
     expect(h.store.all('SELECT project_id FROM scoped_grants WHERE principal_id=? ORDER BY project_id', row.principal_id).map(g => g.project_id)).toEqual(['101', '102']);

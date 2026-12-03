@@ -184,7 +184,7 @@ test('旧权限明确显示原动作，保存其他字段保留授权，选择�
   }finally{await h.stop();}
 });
 
-test('GitHub 权限文案说明读写开放 github_write；默认只有 Manager 可写', async ({ page }) => {
+test('GitHub 写入是一个档位：Manager 默认可合并，其他内置角色只读；选择档位后各资源只保留读取（#1540）', async ({ page }) => {
   const h = await harness(undefined, undefined, store => ({ engine: new TaskEngine(store, { call: async () => null }) }));
   try {
     const { admin, password } = await setup(h), a = await account(admin); await repository(admin, a.id, '101');
@@ -192,29 +192,34 @@ test('GitHub 权限文案说明读写开放 github_write；默认只有 Manager 
     await page.getByLabel('用户名', { exact: true }).fill('administrator'); await page.getByLabel('密码', { exact: true }).fill(password);
     await page.getByRole('button', { name: '登录', exact: true }).click();
     await openRoleFormAdvanced(page);
-    const box = page.locator('.role-permissions');
-    // Actions write (starting workflows, #1072) follows Issues write by default.
-    for (const [label, value] of [['Issue', 'write'], ['Pull Request', 'write'], ['Contents', 'write'], ['Actions', 'write']])
-      await expect(page.getByLabel('manager ' + label + '权限', { exact: true })).toHaveValue(value);
-    // #1540: each resource's write says which tier it counts as.
-    await expect(box).toContainText('读写：按「可提 Issue」档计（能新增项目任务的飞书群至少按「可开 PR」档计），还可以用 github_write 评论，新建、修改和关闭 Issue，加删标签、指派负责人（assignees）和里程碑。');
-    await expect(box).toContainText('读写：项目角色按「可开 PR」档计，还可以用 github_write 开 PR、修改 PR，评论，发检视（包括批准和要求修改）、请求检视人；飞书群和助手从不开 PR，按「可提 Issue」档计，能新增项目任务的群至少按「可开 PR」档计。合并 PR 要「可合并」档，并按项目的自动合并策略。');
-    await expect(box).toContainText('读写：按「可合并」档计，可以按项目的自动合并策略合并 PR；项目打开「允许直接写分支」时，项目角色还可以用 github_write 直接写文件、Git 对象和分支。飞书群和助手从不直接写分支。');
-    await expect(box).toContainText('只读：查看工作流运行、job、日志并下载构建产物到任务工作区。');
-    await expect(box).toContainText('读写：按「可提 Issue」档计（能新增项目任务的飞书群至少按「可开 PR」档计），还可以用 github_write 重跑运行与 job；触发 workflow_dispatch、取消运行要「可开 PR」档。');
-    await expect(box).toContainText('按 GitHub 写入档位（只读、可评论、可提 Issue、可开 PR、可合并）判定每条写入，并以项目能力上限为顶');
-    const actions = page.getByLabel('manager Actions权限', { exact: true });
-    await expect(actions.locator('option')).toHaveText(['无权限', '只读', '读写']);
+    const box = page.locator('.role-permissions'), tier = page.getByLabel('manager GitHub 写入', { exact: true });
+    // The built-in Manager wrote every resource: it reads as merge, and its saved writes are shown as counting through the tier.
+    await expect(tier).toHaveValue('merge');
+    await expect(tier.locator('option')).toHaveText(['只读', '可评论', '可提 Issue', '可开 PR', '可合并']);
+    for (const label of ['Issue', 'Pull Request', 'Contents', 'Actions'])
+      await expect(page.getByLabel('manager ' + label + '权限', { exact: true })).toHaveValue('write');
+    await expect(box).toContainText('这个角色的档位是按旧的逐项读写推算的');
+    await expect(box).toContainText('查看工作流运行、job、日志并下载构建产物到任务工作区。');
+    await expect(box).toContainText('旧配置的逐项读写按档位推算：Contents 读写为「可合并」');
+    await expect(box).toContainText('默认只有 Manager 可写，且只写它正在处理的事件所在仓库。');
+    await expect(box).toContainText('不需要这里的写入档位');
     for (const width of [1440, 390]) {
       await page.setViewportSize({ width, height: width === 390 ? 844 : 1000 });
-      await actions.evaluate(node => { node.scrollIntoView({ block: 'center' }); });
+      await tier.evaluate(node => { node.scrollIntoView({ block: 'center' }); });
+      expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1)).toBe(true);
     }
     await page.setViewportSize({ width: 1280, height: 720 });
-    await expect(box).toContainText('默认只有 Manager 可写，且只写它正在处理的事件所在仓库。');
-    await expect(box).toContainText('不需要这里的写权限');
-    await expect(page.getByText('Actions：重跑原始运行', { exact: true })).toHaveCount(0);
+    // Choosing a tier describes it right away, and saving keeps only each resource's read.
+    await expect(box).toContainText('另外可以按项目的自动合并策略合并 PR');
+    await tier.selectOption('develop');
+    await expect(box).toContainText('另外可以改代码（经控制面推 bot 分支）、开 PR'); await expect(box).not.toContainText('另外可以按项目的自动合并策略合并 PR');
+    await consoleSave(page).click();
+    await expect.poll(async () => (await admin('/api/repositories/101/roles')).value.configuration.roles.find(r => r.role_id === 'manager').permissions.github_write).toBe('develop');
+    const saved = (await admin('/api/repositories/101/roles')).value.configuration.roles.find(r => r.role_id === 'manager').permissions;
+    expect([saved.github_issues, saved.github_pull_requests, saved.github_contents, saved.github_actions]).toEqual(['read', 'read', 'read', 'read']);
     await goRolePage(page, { role: 'Dev' });
     await openRoleFormAdvanced(page);
+    await expect(page.getByLabel('dev GitHub 写入', { exact: true })).toHaveValue('read');
     for (const label of ['Issue', 'Pull Request', 'Contents', 'Actions', 'Checks', 'Commit Status'])
       await expect(page.getByLabel('dev ' + label + '权限', { exact: true })).toHaveValue('read');
   } finally { await h.stop(); }

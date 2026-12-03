@@ -1,8 +1,9 @@
 import { createHash } from 'node:crypto';
 import type { RoleKind } from './catalog.js';
-import type { WriteTier } from '../projects/ceiling.js';
+import { isCeiling, type WriteTier } from '../projects/ceiling.js';
 
-export type PermissionMode = 'none' | 'read' | 'create' | 'write' | 'allow' | 'deny' | 'custom';
+// A WriteTier is the value of github_write (#1540), the one GitHub write setting of items saved since the ladder.
+export type PermissionMode = 'none' | 'read' | 'create' | 'write' | 'allow' | 'deny' | 'custom' | WriteTier;
 export type RolePermissions = Record<string, PermissionMode>;
 interface PermissionItem { id: string; name: string; modes: PermissionMode[]; read: string[]; write: string[]; detail: string; group?: string; supported?: boolean }
 const access = (id: string, name: string, read: string[], write: string[], detail: string): PermissionItem => ({ id, name, modes: write.length ? ['none', 'read', 'write'] : ['none', 'read'], read, write, detail });
@@ -70,10 +71,12 @@ export const permissionItems: PermissionItem[] = [
   platform(access('project_memory','项目共享知识',['search_project_memory','read_project_memory'],['remember_project_memory'],'读写项目共享笔记（../notes/），与同项目角色和控制台共享；自己的私有记忆默认可用。')),
   platform(access('project_configuration','项目设置与角色配置',['management_query'],['management_command'],'按操作核对项目配置、角色和共享规则的读取或修改权限；不会增加操作者授权。')),
   platform(access('schedules','项目定时与通知',['management_query'],['management_command'],'管理仓库的项目级定时任务和事件通知订阅，目标与收件人仍受项目范围限制；不影响飞书群或私聊自己的会话定时任务。')),
-  github(access('github_issues','Issue',[...githubReads,'fetch_github_media'],['github_write'],'只读：查看 Issue、评论、标签及引用的图片/视频媒体。读写：按「可提 Issue」档计（能新增项目任务的飞书群至少按「可开 PR」档计），还可以用 github_write 评论，新建、修改和关闭 Issue，加删标签、指派负责人（assignees）和里程碑。')),
-  github(access('github_pull_requests','Pull Request',[...githubReads,'fetch_github_media'],['github_write'],'只读：查看 PR、diff、检视及引用的图片/视频媒体。读写：项目角色按「可开 PR」档计，还可以用 github_write 开 PR、修改 PR，评论，发检视（包括批准和要求修改）、请求检视人；飞书群和助手从不开 PR，按「可提 Issue」档计，能新增项目任务的群至少按「可开 PR」档计。合并 PR 要「可合并」档，并按项目的自动合并策略。')),
-  github(access('github_actions','Actions',[...githubReads,'read_job_log','download_artifact'],['github_write'],'只读：查看工作流运行、job、日志并下载构建产物到任务工作区。读写：按「可提 Issue」档计（能新增项目任务的飞书群至少按「可开 PR」档计），还可以用 github_write 重跑运行与 job；触发 workflow_dispatch、取消运行要「可开 PR」档。失败处理的重跑不需要这项。')),
-  github(access('github_contents','Contents',[...githubReads,'fetch_github_media'],['github_write'],'只读：读取代码、提交及仓库媒体文件。读写：按「可合并」档计，可以按项目的自动合并策略合并 PR；项目打开「允许直接写分支」时，项目角色还可以用 github_write 直接写文件、Git 对象和分支。飞书群和助手从不直接写分支。')),
+  // Reads only since the ladder (#1540): what a holder may write is its one github_write tier. Items saved before keep their
+  // per-resource writes, which read as a tier (githubWriteTier) until a person saves them again.
+  github(access('github_issues','Issue',[...githubReads,'fetch_github_media'],[],'查看 Issue、评论、标签及引用的图片/视频媒体。')),
+  github(access('github_pull_requests','Pull Request',[...githubReads,'fetch_github_media'],[],'查看 PR、diff、检视及引用的图片/视频媒体。')),
+  github(access('github_actions','Actions',[...githubReads,'read_job_log','download_artifact'],[],'查看工作流运行、job、日志并下载构建产物到任务工作区。')),
+  github(access('github_contents','Contents',[...githubReads,'fetch_github_media'],[],'读取代码、提交及仓库媒体文件。')),
   github(access('github_checks','Checks',githubReads,[],'读取检查运行和结论；尚未提供写入检查结果的角色工具。')),
   github(access('github_statuses','Commit Status',githubReads,[],'读取提交状态；尚未提供发布状态的角色工具。')),
 ];
@@ -113,8 +116,11 @@ export function githubWriteAllowed(p: RolePermissions, resource: string, operati
   return resourceAllowed(p, resource, 'write') || !!operation && resourceAllowed(p, resource, operation);
 }
 export const githubWriteResources = ['issues','pull_requests','contents','actions'] as const;
-/** github_write is offered when any route is allowed. */
-export const githubWrites = (p: RolePermissions): boolean => githubWriteResources.some(resource => ['write','create','reply','labels'].some(operation => resourceAllowed(p, resource, operation as ResourceOperation)));
+/** github_write is offered when any route is allowed: a saved tier above read, or (items saved before the ladder) any write. */
+export const githubWrites = (p: RolePermissions): boolean => {
+  const saved = savedWriteTier(p);
+  return saved ? saved !== 'read' : githubWriteResources.some(resource => ['write','create','reply','labels'].some(operation => resourceAllowed(p, resource, operation as ResourceOperation)));
+};
 /** Whose permission items: a project role, or an assistant or group, which never opens pull requests or writes branches. */
 export type TierHolder = 'role' | 'assistant';
 /**
@@ -128,6 +134,8 @@ export type TierHolder = 'role' | 'assistant';
  * - The legacy reply subset: comment.
  */
 export function githubWriteTier(value: RolePermissions, holder: TierHolder = 'role'): WriteTier {
+  const saved = savedWriteTier(value);
+  if (saved) return saved;
   const p = normalizePermissions(value, holder === 'assistant'), allows = (resource: string, operation: ResourceOperation) => resourceAllowed(p, resource, operation);
   if (allows('contents', 'write')) return 'merge';
   if (holder === 'role' ? allows('pull_requests', 'write') || allows('pull_requests', 'create') || allows('contents', 'publish') : permitsTool(p, 'create_project_task')) return 'develop';
@@ -136,7 +144,14 @@ export function githubWriteTier(value: RolePermissions, holder: TierHolder = 'ro
   return allows('issues', 'reply') || allows('pull_requests', 'reply') ? 'comment' : 'read';
 }
 const empty = (): RolePermissions => Object.fromEntries(permissionItems.map(item => [item.id,item.modes[0]!]));
-export const fullPermissions = (): RolePermissions => Object.fromEntries(permissionItems.map(item => [item.id,item.modes.at(-1)!]));
+export const fullPermissions = (): RolePermissions => ({ ...Object.fromEntries(permissionItems.map(item => [item.id,item.modes.at(-1)!])), github_write: 'merge' });
+/** The GitHub write tier saved on items since the ladder (#1540), or null for items saved before it. */
+export const savedWriteTier = (p: RolePermissions): WriteTier | null => isCeiling(p.github_write) ? p.github_write : null;
+/**
+ * A group or assistant saved before the ladder with read-only GitHub items that creates project tasks (#1540): its tier comes
+ * from its tasks alone, and it has no github_write of its own until someone saves a tier for it.
+ */
+export const tierFromTasksOnly = (p: RolePermissions): boolean => !savedWriteTier(p) && !githubWrites(p) && githubWriteTier(p, 'assistant') !== 'read';
 function customResource(p:RolePermissions,resource:string):void {
   if(p[keyOf(resource)]==='custom')return;
   for(const operation of resourceOperations)p[mask(resource,operation)]=resourceAllowed(p,resource,operation)?'allow':'deny';
@@ -145,7 +160,7 @@ function customResource(p:RolePermissions,resource:string):void {
 
 /** Old rows and run snapshots keep their original body. Reading a row converts its permission meaning, not its history. */
 export function normalizePermissions(value: RolePermissions, service = false): RolePermissions {
-  const isV2 = ['computer', 'browser', 'project_configuration', 'schedules', ...githubResources.map(keyOf)].some(key => Object.hasOwn(value, key));
+  const isV2 = ['computer', 'browser', 'project_configuration', 'schedules', 'github_write', ...githubResources.map(keyOf)].some(key => Object.hasOwn(value, key));
   if (isV2) {
     const { playbooks: _playbooks, computer: _computer, browser: _browser, legacy_repository: _repo, legacy_commands: _commands, ...active } = value;
     return { ...empty(), ...active };
@@ -210,6 +225,16 @@ export function updatePermissions(base: RolePermissions, input: RolePermissions,
     if(p.project_tasks!=='custom')p.legacy_project_tasks=p.project_tasks!;
     p.project_tasks='custom';p.legacy_delegation_controls='allow';
   }
+  // Saving a tier (#1540) moves the items onto the ladder: the per-resource items keep only whether they read, and the
+  // legacy write subsets go, since the tier alone says what may be written from now on.
+  if (Object.hasOwn(input, 'github_write')) {
+    p.github_write = input.github_write!;
+    for (const resource of githubWriteResources) {
+      const key = keyOf(resource), reads = resourceAllowed(p, resource, 'read');
+      if (p[key] === 'write' || p[key] === 'custom') p[key] = reads ? 'read' : 'none';
+      for (const name of Object.keys(p)) if (name.startsWith('legacy_' + resource + '_')) delete p[name];
+    }
+  }
   return p;
 }
 export function validPermissionInput(key: string, mode: unknown, base: RolePermissions): boolean {
@@ -219,7 +244,10 @@ export function validPermissionInput(key: string, mode: unknown, base: RolePermi
   if (key === 'legacy_repository') return ['none','read','write'].includes(String(mode));
   if (key === 'legacy_commands') return ['deny','allow'].includes(String(mode));
   if (key.startsWith('legacy_')) return base[key] === mode;
+  if (key === 'github_write') return isCeiling(mode);
   if (mode === 'custom') return normalizePermissions(base)[key] === 'custom';
+  // A per-resource write saved before the ladder may be echoed back unchanged; a new one is a tier now (github_write).
+  if (mode === 'write' && (githubWriteResources as readonly string[]).some(resource => keyOf(resource) === key)) return normalizePermissions(base)[key] === 'write';
   const item = permissionItems.find(item => item.id === key) ?? legacyItems.find(item => item.id === key);
   return !!item?.modes.includes(mode as PermissionMode);
 }
@@ -271,6 +299,8 @@ export function narrowPermissions(value: RolePermissions, tools: readonly string
       p[mask(resource,operation)] = tool && resourceAllowed(original,resource,operation) ? 'allow' : 'deny';
     }
   }
+  // A saved tier (#1540) goes with the tool: a run without github_write passes on no write.
+  if (savedWriteTier(p) && !allowed.has('github_write')) p.github_write = 'read';
   return p;
 }
 export const permitsTool = (permissions: RolePermissions, tool: string) => permissionTools(permissions).includes(tool);

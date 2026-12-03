@@ -226,13 +226,21 @@ test('a role\'s permissions show what differs from its defaults and fold the res
   data.configuration.roles.find(r=>r.role_id==='dev').permissions={computer:'deny',delegation:'deny',github_issues:'read'};
   const {form}=roleForm(data,'dev'),box=form.querySelector('.role-permissions'),fold=box.querySelector('[data-testid=role-permission-defaults]');
   const labels=root=>root.querySelectorAll('select').map(select=>select.getAttribute('aria-label'));
-  assert.ok(fold);assert.equal(fold.querySelector('summary').textContent,'与默认相同的 2 项');
-  assert.deepEqual(labels(fold),['dev 指派其他角色权限','dev Issue权限']);
+  // The GitHub write tier (#1540) is one more item: equal to the default tier (read here), it is folded with the rest.
+  assert.ok(fold);assert.equal(fold.querySelector('summary').textContent,'与默认相同的 3 项');
+  assert.deepEqual(labels(fold),['dev 指派其他角色权限','dev GitHub 写入','dev Issue权限']);
   assert.deepEqual(labels(box).filter(label=>!labels(fold).includes(label)),['dev 使用虚拟电脑权限']);
+  // A tier above the default is shown once outside the fold, even when every GitHub item equals its default.
+  data.write_tiers={dev:'develop'};data.default_write_tiers={dev:'read'};
+  const raised=roleForm(data,'dev').form.querySelector('.role-permissions'),raisedFold=raised.querySelector('[data-testid=role-permission-defaults]');
+  assert.equal(raisedFold.querySelector('summary').textContent,'与默认相同的 2 项');
+  assert.deepEqual(labels(raised).filter(label=>!labels(raisedFold).includes(label)),['dev 使用虚拟电脑权限','dev GitHub 写入']);
+  assert.equal(labels(raised).filter(label=>label==='dev GitHub 写入').length,1);
+  delete data.write_tiers;delete data.default_write_tiers;
   // Without defaults (the service roles page) every item is listed and nothing is folded.
   delete data.permission_defaults;data.role_defaults={};
   const all=roleForm(data,'dev').form.querySelector('.role-permissions');
-  assert.equal(all.querySelector('[data-testid=role-permission-defaults]'),null);assert.equal(labels(all).length,3);
+  assert.equal(all.querySelector('[data-testid=role-permission-defaults]'),null);assert.equal(labels(all).length,4);
 });
 test('role form shows the backends the server sends; a project on the defaults says it follows them, a custom one offers restoring them', () => {
   const backend = view => view.form.querySelectorAll('select').find(s=>s.getAttribute('aria-label')==='manager Agent 后端').value;

@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { projectRoleItems } from './permissions.js';
+import { ceilingScopes, ceilingTitles, writeTiers } from '../projects/ceiling.js';
 import { pullRequestSummaryRules } from '../github/text.js';
 /**
  * Server-defined, versioned building blocks a RoleDefinitionV2 can reference. Project configuration selects entries by id;
@@ -56,4 +57,6 @@ export const allowedFor = (kind: RoleKind) => ({
   environment: environmentProfiles.filter(e => (e.kinds as readonly string[]).includes(kind)).map(e => e.id),
   output: outputSchemas.filter(s => (s.kinds as readonly string[]).includes(kind)).map(s => s.id)
 });
-export const catalog = () => ({ permission_items: projectRoleItems, environment_profiles: environmentProfiles, budget_policies: budgetPolicies, output_schemas: outputSchemas });
+/** The GitHub write tiers an editor offers (#1540), with what each allows. */
+export const githubWriteTierOptions = () => writeTiers.map(id => ({ id, title: ceilingTitles[id], scope: ceilingScopes[id] }));
+export const catalog = () => ({ permission_items: projectRoleItems, github_write_tiers: githubWriteTierOptions(), environment_profiles: environmentProfiles, budget_policies: budgetPolicies, output_schemas: outputSchemas });

@@ -701,7 +701,9 @@ test('#1171 untrusted PR/branch/commit targets never load untrusted skills; in-p
   const { role_id: _rid, enabled, name, responsibility, persona_prompt, model_profile_ref, skill_bundle_ref, permissions, environment_profile_ref, budget_policy_ref, output_schema_ref } = managerDef;
   const restoredPi = await admin('/api/repositories/101/roles', 'PUT', {
     expected_revision: savedRestricted.value.configuration.revision,
-    roles: [{ role_id: 'manager', enabled, name, responsibility, persona_prompt, model_profile_ref, skill_bundle_ref, harness_ref: { id: 'pi' }, permissions, environment_profile_ref, budget_policy_ref, output_schema_ref }],
+    // Contents read back; a write is granted again only as a tier since #1540, so merge restores what the Manager wrote.
+    roles: [{ role_id: 'manager', enabled, name, responsibility, persona_prompt, model_profile_ref, skill_bundle_ref, harness_ref: { id: 'pi' },
+      permissions: { ...permissions, github_contents: 'read', github_write: 'merge' }, environment_profile_ref, budget_policy_ref, output_schema_ref }],
   });
   assert.equal(restoredPi.status, 200, JSON.stringify(restoredPi.value));
   // B3 (#1359): On Pi warm-cache dispatch, mounted computer omits read_skill and aligns repository_skills.instruction;

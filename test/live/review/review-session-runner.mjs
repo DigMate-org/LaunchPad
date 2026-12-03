@@ -394,8 +394,8 @@ test('real Pi forwards github_write to the control plane: a role with Issues wri
   const filed=[];
   const d=await live(t,{model:async(request,n)=>n===1?{body:{choices:[{message:{role:'assistant',content:null,tool_calls:[call('github_write',{method:'POST',path:'/issues',key:'docs-follow-up',body:{title:'Follow-up for @alice',body:'Track the docs; ping @alice.'}})]}}]}}:undefined,
     github:async(path,send,_res,body)=>{if(path.endsWith('/issues')&&body?.title){filed.push(body);send({number:77,html_url:'https://github.invalid/issues/77',user:{id:999}},201);return true;}return false;}});
-  // Direct writes follow the executing role's GitHub permissions (#381); the built-in dev role only reads until it is given Issues write.
-  saveConfiguration(d.h.store,'101',{expected_revision:roleConfiguration(d.h.store,'101').revision,enabled:false,roles:[{role_id:'dev',permissions:{github_issues:'write'}}]},'fixture');
+  // Direct writes follow the executing role's GitHub write tier (#381, #1540); the built-in dev role only reads until it is given the issue tier.
+  saveConfiguration(d.h.store,'101',{expected_revision:roleConfiguration(d.h.store,'101').revision,enabled:false,roles:[{role_id:'dev',permissions:{github_write:'issue'}}]},'fixture');
   d.h.store.run('DELETE FROM task_execution_configs WHERE task_id=?',d.h.taskId);
   const [task]=await d.run();
   assert.equal(task.status,'succeeded',JSON.stringify(d.h.store.all('SELECT content FROM task_logs')));

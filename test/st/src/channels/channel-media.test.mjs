@@ -708,7 +708,7 @@ test('detectedMime identifies MP4/WebM (excluding AVIF/HEIC/MOV/M4A/3GP) and Fei
   const chat = await group(f);
   const binding = f.h.store.get('SELECT * FROM channel_service_bindings WHERE chat_id=?', chat.id);
   f.h.store.run('UPDATE channel_service_bindings SET permissions=?,revision=revision+1 WHERE id=?',
-    JSON.stringify({ ...JSON.parse(binding.permissions), github_issues: 'write', github_pull_requests: 'write' }), binding.id);
+    JSON.stringify({ ...JSON.parse(binding.permissions), github_write: 'issue' }), binding.id);
 
   const secretPng = Buffer.concat([png, Buffer.from('sk-' + 'testOnlyCredential0123456789')]);
   f.wire.state.resources.set('img_bug_shot', { data: png, mime: 'image/png' });

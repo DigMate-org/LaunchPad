@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { Store } from '../../../../dist/storage/database.js';
-import { normalizePermissions, permissionItems, permissionTools, permitsManagement, permitsTool, resourceAllowed, updatePermissions, fullPermissions, defaultPermissions, githubWriteAllowed, narrowPermissions } from '../../../../dist/roles/permissions.js';
+import { validPermissionInput, normalizePermissions, permissionItems, permissionTools, permitsManagement, permitsTool, resourceAllowed, updatePermissions, fullPermissions, defaultPermissions, githubWriteAllowed, githubWriteTier, narrowPermissions } from '../../../../dist/roles/permissions.js';
 import { OwnTasks } from '../../../../dist/service-roles/own-tasks.js';
 import { roleConfiguration, resetBuiltinRolePermissions, actionsWriteFollowsIssues } from '../../../../dist/roles/definition.js';
 import { assertTaskExternalEffect, taskReadScopes, withTaskPermissions } from '../../../../dist/tasks/management.js';
@@ -18,10 +18,10 @@ test('legacy GitHub and coordination subsets survive reads and identical saves w
   const changed=updatePermissions(policy,{github_issues:'read'});
   assert.ok(permissionTools(changed).includes('run_command'));assert.equal(resourceAllowed(changed,'issues','create'),false);
   assert.equal(changed.legacy_repository,undefined);assert.equal(changed.legacy_issues_create,undefined);
+  // An older client's flat fields over today's full set (#1540): reads switch off; the saved write tier is not theirs to change.
   const oldClient=updatePermissions(fullPermissions(),{github:'none',issues:'deny',pull_request:'deny'});
   assert.equal(resourceAllowed(oldClient,'issues','read'),false);assert.equal(resourceAllowed(oldClient,'issues','create'),false);
-  assert.equal(resourceAllowed(oldClient,'issues','reply'),true);assert.equal(resourceAllowed(oldClient,'contents','publish'),false);
-  assert.equal(resourceAllowed(oldClient,'pull_requests','reply'),true);
+  assert.equal(resourceAllowed(oldClient,'contents','publish'),false);assert.equal(githubWriteTier(oldClient,'assistant'),'merge');
 });
 
 test('framework deliveries follow the work type, not the executing role\'s GitHub write (#381)',t=>{
@@ -59,6 +59,23 @@ test('only the Manager writes by default; write offers github_write on its resou
   // A delegated run without github_write loses every write; with it, keeps exactly the source's.
   assert.ok(!githubWriteAllowed(narrowPermissions(manager,['github_read']),'issues'));
   assert.deepEqual(['issues','contents'].map(r=>githubWriteAllowed(narrowPermissions(issuesOnly,['github_read','github_write']),r)),[true,false]);
+});
+
+test('a role saves one GitHub write tier; a write saved per resource before may come back unchanged, a new one may not (#1540)',()=>{
+  const manager=defaultPermissions('manager','controller'),dev=defaultPermissions('dev','worker');
+  // The tier is a key of its own, checked against the ladder.
+  assert.deepEqual(['develop','merge','admin'].map(tier=>validPermissionInput('github_write',tier,dev)),[true,true,false]);
+  // An older client echoes the Manager's saved writes: accepted. Granting a write the role did not hold is a tier now.
+  assert.equal(validPermissionInput('github_pull_requests','write',manager),true);
+  assert.equal(validPermissionInput('github_pull_requests','write',dev),false);
+  assert.deepEqual(['none','read'].map(mode=>validPermissionInput('github_contents',mode,dev)),[true,true]);
+  // Saving a tier stores it and leaves every resource a read.
+  const saved=updatePermissions(manager,{github_write:'develop'});
+  assert.equal(saved.github_write,'develop');assert.equal(githubWriteTier(saved),'develop');
+  assert.deepEqual(['github_issues','github_pull_requests','github_actions','github_contents'].map(key=>normalizePermissions(saved)[key]),['read','read','read','read']);
+  // A delegated run without the github_write tool reads as read.
+  assert.equal(githubWriteTier(narrowPermissions(saved,['github_read'])),'read');
+  assert.equal(githubWriteTier(narrowPermissions(saved,['github_read','github_write'])),'develop');
 });
 
 test('saved built-in roles take the new default permissions once; settings and custom roles stay (#381)',t=>{
