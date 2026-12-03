@@ -30,7 +30,7 @@ const literal = (text, at) => {
 function writes() {
   const found = [];
   for (const file of sources(root)) {
-    if (file.endsWith('/storage/migration.ts')) continue;
+    if (file.endsWith('/storage/migration-phases.ts')) continue;
     const text = readFileSync(file, 'utf8');
     for (const match of text.matchAll(/INSERT INTO tasks\(|UPDATE tasks\s+SET/g)) {
       const sql = literal(text, match.index);
