@@ -432,6 +432,24 @@ export function executeTaskSubscriptionTool(
     );
     if (duplicate) {
       store.run('UPDATE event_subscriptions SET timeout_at=?,updated_at=? WHERE id=?', timeoutAt, nowIso, duplicate.id);
+      if (releaseSlot) {
+        traceEvent(
+          store,
+          String(task.id),
+          'event_subscribed',
+          {
+            subscription_id: String(duplicate.id),
+            events,
+            hints,
+            note: note || null,
+            timeout_at: new Date(timeoutAt).toISOString(),
+            release_slot: releaseSlot,
+            replayed: true,
+          },
+          task.trace_run_id ?? null,
+          actor,
+        );
+      }
       return { row: parseRow({ ...duplicate, timeout_at: timeoutAt, updated_at: nowIso }), replayed: true };
     }
     const activeCount = Number(store.get("SELECT count(*) AS n FROM event_subscriptions WHERE task_id=? AND state='active'", String(task.id))?.n ?? 0);
@@ -888,7 +906,7 @@ function wakeTaskFromSubscription(
   traceEvent(
     store,
     String(task.id),
-    wakeup.wake_reason === 'timeout' ? 'event_subscription_timed_out' : 'event_subscription_woken',
+    'event_woken',
     wakeup,
     null,
     'framework',

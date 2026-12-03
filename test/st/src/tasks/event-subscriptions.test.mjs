@@ -14,6 +14,7 @@ import { configureDispatch } from '../../../../dist/dispatch/worker.js';
 import { LocalManager } from '../../../../dist/projects/local-manager.js';
 import { TaskEngine } from '../../../../dist/agent/engine.js';
 import { TaskCommands } from '../../../../dist/tasks/commands.js';
+import { TaskRecords } from '../../../../dist/tasks/service.js';
 import { ingest } from '../../../../dist/app/webhook.js';
 import { deleteProjectRecords } from '../../../../dist/projects/removal.js';
 import { roleConfiguration, saveConfiguration } from '../../../../dist/roles/definition.js';
@@ -334,6 +335,14 @@ test('task registers subscribe_event, releases execution slot so another task ca
   const subsAfter = taskEventSubscriptionsDetail(f.h.store, taskA);
   assert.equal(subsAfter[0].state, 'matched');
   assert.equal(subsAfter[0].wake_reason, 'webhook_matched');
+
+  // Durable task_history & TaskRecords.facts() expose event_subscribed and event_woken transparently
+  const records = new TaskRecords(f.h.store);
+  const histTypes = records.tool(taskA, 'read_task_history', { offset: 0, limit: 20 }).observations.map(o => o.type);
+  assert.ok(histTypes.includes('event_subscribed'), `read_task_history must include event_subscribed: ${JSON.stringify(histTypes)}`);
+  assert.ok(histTypes.includes('event_woken'), `read_task_history must include event_woken: ${JSON.stringify(histTypes)}`);
+  const stepTypes = records.facts(taskA).recent_steps.map(s => s.type);
+  assert.ok(stepTypes.includes('event_subscribed') && stepTypes.includes('event_woken'), `recent_steps must include event_subscribed & event_woken: ${JSON.stringify(stepTypes)}`);
 });
 
 test('when webhook misses filter hints on a repository with active subscriptions, Manager AI fallback queries subscriptions and continues the task (#1168)', async t => {
@@ -531,6 +540,8 @@ test('expired timeout_at wakes waiting task with wake_reason="timeout" so agent 
   await f.waitFor(() => f.h.store.get('SELECT status FROM tasks WHERE id=?', taskId)?.status === 'completed');
   assert.equal(checkedGithubAfterTimeout, true);
   assert.equal(taskEventSubscriptionsDetail(f.h.store, taskId)[0].state, 'timed_out');
+  const timeoutWoken = f.h.store.all("SELECT data FROM task_history WHERE task_id=? AND type='event_woken'", taskId).map(r => JSON.parse(r.data));
+  assert.ok(timeoutWoken.some(e => e.wake_reason === 'timeout'), 'timeout wakeup must be recorded as event_woken with wake_reason="timeout"');
 });
 
 test('subscription cancel, terminal task trigger, retention pruning and deleteProjectRecords work cleanly (#1168)', async t => {

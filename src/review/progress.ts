@@ -159,11 +159,43 @@ function needsHumanWhenStopped(task: Row, now: ReturnType<typeof state>): boolea
   if (now.status === 'superseded' || silentStopCodes.has(String(task.error_code ?? ''))) return false;
   return true;
 }
+/** Safety-net lookup: an open bot PR recorded in `bot_pull_requests` for this completed task. */
+function ownedOpenPrForTask(store: Store | undefined, task: Row): { number: number; url: string } | null {
+  if (!store || !store.hasTable('bot_pull_requests')) return null;
+  const hasStates = store.hasTable('bot_pr_states');
+  const hasReviewObjects = store.hasTable('review_objects');
+  const row = store.get(
+    `SELECT b.number, ${hasStates ? 's.html_url' : 'NULL AS html_url'}, r.full_name
+     FROM bot_pull_requests b
+     ${hasStates ? 'LEFT JOIN bot_pr_states s ON s.repository_id=b.repository_id AND s.number=b.number' : ''}
+     LEFT JOIN repositories r ON r.id=b.repository_id
+     WHERE b.repository_id=? AND b.source_task_id=?
+       ${hasStates ? "AND COALESCE(lower(s.state),'open')='open'" : ''}
+       ${hasReviewObjects ? "AND NOT EXISTS (SELECT 1 FROM review_objects ro WHERE ro.repository_id=b.repository_id AND ro.kind='review.pr' AND ro.object_number=b.number AND ro.closed_at IS NOT NULL)" : ''}
+     ORDER BY b.number DESC LIMIT 1`,
+    task.repository_id,
+    String(task.id),
+  );
+  if (!row) return null;
+  const prNum = Number(row.number);
+  if (!Number.isSafeInteger(prNum) || prNum < 1) return null;
+  const url = typeof row.html_url === 'string' && row.html_url
+    ? row.html_url
+    : (typeof row.full_name === 'string' && row.full_name ? `https://github.com/${row.full_name}/pull/${prNum}` : null);
+  return url ? { number: prNum, url } : null;
+}
+
 /** Where the development is, from the task as the engine left it. */
-function state(task: Row) {
+function state(task: Row, store?: Store) {
   const result = (() => { try { return JSON.parse(task.result || 'null'); } catch { return null; } })(), status = String(task.status);
-  const pr = ['pr_opened', 'completed'].includes(status) && result?.pr_url ? { number: Number(result.pr_number), url: String(result.pr_url), updated: status === 'completed', result } : null;
   const unchanged = status === 'completed' && result?.status === 'no_changes';
+  let pr = ['pr_opened', 'completed'].includes(status) && result?.pr_url
+    ? { number: Number(result.pr_number), url: String(result.pr_url), updated: status === 'completed', result }
+    : null;
+  if (!pr && !unchanged && ['pr_opened', 'completed', 'succeeded'].includes(status)) {
+    const owned = ownedOpenPrForTask(store, task);
+    if (owned) pr = { number: owned.number, url: owned.url, updated: false, result: result ?? {} };
+  }
   const endedWithoutPr = !pr && (status === 'completed' || status === 'succeeded');
   const stopped = !pr && (unchanged || stoppedStates.has(status) || endedStates.has(status));
   return { status, result, pr, unchanged, endedWithoutPr, stopped, ended: endedStates.has(status) };
@@ -207,8 +239,8 @@ function controlStop(language: Language, status: string, code: string): { reason
 }
 
 /** The status comment of a development, as it reads for the task's current state. */
-export function renderProgress(row: Row, task: Row, redactor: PublicationValues = new Redactor()): string {
-  const language: Language = row.language === 'zh' ? 'zh' : 'en', w = words[language], m = JSON.parse(row.milestones || '{}'), now = state(task);
+export function renderProgress(row: Row, task: Row, redactor: PublicationValues = new Redactor(), store?: Store): string {
+  const language: Language = row.language === 'zh' ? 'zh' : 'en', w = words[language], m = JSON.parse(row.milestones || '{}'), now = state(task, store);
   // Only the branch names are read: small values stay in the row (#1403).
   const taskInput = (() => { try { return JSON.parse(task.input || '{}'); } catch { return {}; } })();
   const colon = language === 'zh' ? '：' : ': ', field = (name: string, value: string) => `**${name}**${colon}${value}`;
@@ -296,7 +328,7 @@ function hasNewerIssueProgress(store: Store, row: Row): boolean {
 async function settle(store: Store, taskId: string, client: GitHub | (() => Promise<GitHub>)): Promise<boolean> {
   const row = store.get('SELECT rowid,* FROM issue_development_progress WHERE task_id=?', taskId), task = store.get('SELECT * FROM tasks WHERE id=?', taskId);
   if (!row || !task) return true;
-  const now = state(task), number = Number(row.number);
+  const now = state(task, store), number = Number(row.number);
   // Once a continuous multi-round task enters Round 2+ PR revisions, never mutate or regress the
   // original Issue's labels or status comment once PR opening has been settled (or while non-PR states run).
   const inputRound = (() => { try { return Number(inputOf(store, task.input).round || 1); } catch { return 1; } })();
@@ -309,12 +341,12 @@ async function settle(store: Store, taskId: string, client: GitHub | (() => Prom
   const nhDef = needsHumanIssueLabel(String(row.needs_human_label ?? ''));
   const wantNeedsHuman = !!nhDef && needsHumanWhenStopped(task, now);
   const changeNeedsHuman = !supersededByNewer && !!nhDef && wantNeedsHuman !== !!row.needs_human_on;
-  const markDeveloped = !!now.pr && row.settled_status !== now.status;
+  const markDeveloped = !!now.pr && (row.settled_status !== now.status || !!row.needs_human_on);
   const update = (fields: Record<string, unknown>) => store.run(`UPDATE issue_development_progress SET ${Object.keys(fields).map(key => key + '=?').join(',')},updated_at=? WHERE task_id=?`,
     ...Object.values(fields) as any[], new Date().toISOString(), taskId);
   const settled = () => update({ settled_status: now.status, pending: 0, final: now.ended ? 1 : 0, failures: 0, next_at: 0, error: null });
   try {
-    if (typeof client === 'function' && !changeDeveloping && !changeNeedsHuman && !markDeveloped && sha(renderProgress(row, task, configuredRedactor(store))) === row.body_sha) {
+    if (typeof client === 'function' && !changeDeveloping && !changeNeedsHuman && !markDeveloped && sha(renderProgress(row, task, configuredRedactor(store), store)) === row.body_sha) {
       settled();
       return true;
     }
@@ -343,7 +375,7 @@ async function settle(store: Store, taskId: string, client: GitHub | (() => Prom
     }
     const redactor = registeredRedactor(store);
     for (const value of github.redactor?.values ?? []) redactor.add(value);
-    const body = renderProgress(row, task, redactor), digest = sha(body);
+    const body = renderProgress(row, task, redactor, store), digest = sha(body);
     if (digest !== row.body_sha) {
       const marker = `<!-- dept-bot:development-status:${taskId} -->`;
       let id: string | null = row.comment_id ? String(row.comment_id) : null;

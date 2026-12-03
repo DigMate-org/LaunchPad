@@ -1,7 +1,7 @@
 import { RUNNER_TRANSFER_CHUNK_BYTES, commandTool, resolveCommandTimeout, runCommand } from '../agent/command.js';
 import { versionTools, versionTool } from './versions.js';
 import { applyIntegration, integratedPublication } from './integration.js';
-import { blobValue, loadDevelopmentCandidateMeta, resolvedTaskCandidate, saveDevelopmentCandidate, storedInput, taskInput } from '../storage/payloads.js';
+import { blobValue, historyData, loadDevelopmentCandidateMeta, resolvedTaskCandidate, saveDevelopmentCandidate, storedInput, taskInput } from '../storage/payloads.js';
 import { dispatchUpdateData, insertReviewUpdate } from '../storage/dispatch-payloads.js';
 import { sourceRef } from '../roles/role-run.js';
 import { assessRetryReport } from '../roles/retries.js';
@@ -36,8 +36,19 @@ import {
 import { grantedTaskWrite, postReviewTool, rerunFailedRunTool, taskGithubWrite, validateReviewDelivery, publishReviewDelivery } from './github-write.js';
 import { scheduledIssueWrite } from './schedule-write.js';
 import { githubWriteTool, grantedGithubWriteTool, withMergePolicy } from '../github/write.js';
-import { pushBotBranchTool } from '../github/git-push.js';
+import { pushBotBranchTool, hasCommit, isAncestor } from '../github/git-push.js';
 import { pushBranchFromWorkspace } from './git-push.js';
+import {
+  loadRoundPushSession,
+  recordBranchPushed,
+  recordPrSettlementSkipped,
+  recordPrWritten,
+  selectMatchingWrittenPr,
+  type LastPushState,
+  type PrSettlementSkipInfo,
+  type WrittenPrState,
+} from './step-history.js';
+import { roundHistoryFloor } from '../roles/nomination.js';
 import { autoMergePolicy, mergeBoundary } from '../github/merge-policy.js';
 import { githubWriteAllowed } from '../roles/permissions.js';
 import { memoryTools, memoryTool } from '../memory/project.js';
@@ -396,44 +407,55 @@ export async function runRequest(
   // budget, so the shared AgentSpec keeps the neutral entry defaults (64 turns, 180-second command default) and the dev
   // budget never travels into other roles.
   const entryCommandDefault = 180;
-  type LastPushState = {
-    branch: string;
-    head_sha: string;
-    remote_sha: string;
-    tree_sha: string;
-    base_branch: string;
-    base_sha: string | null;
-    commits_pushed: number;
-    forced: boolean;
-    workflow_files: string[];
-    test_command: string | null;
-    validation: any;
-    existing_pr_number: number | null;
-    existing_pr_url: string | null;
-    commit_ancestry_verified: boolean;
-    pushed_files: Array<{ path: string; mode: string; sha: string; size: number }> | null;
-    qa_verdict: Verdict | null;
-    qa_candidate_id: string | null;
-    qa_policy_hash: string | null;
-  };
-  type WrittenPrState = { number: number; html_url: string; branch: string; sha: string; title?: string; state?: string };
+  const currentRound = () => Number(input.round || 1);
   const pushSession: { lastPush: LastPushState | null; writtenPr: WrittenPrState | null } = { lastPush: null, writtenPr: null };
+  const rehydratePushSession = () => {
+    const persisted = loadRoundPushSession(store, String(task.id), roundHistoryFloor(store, task));
+    const preservedFiles =
+      pushSession.lastPush?.pushed_files &&
+      persisted.lastPush &&
+      pushSession.lastPush.head_sha === persisted.lastPush.head_sha &&
+      pushSession.lastPush.tree_sha === persisted.lastPush.tree_sha
+        ? pushSession.lastPush.pushed_files
+        : null;
+    pushSession.lastPush = persisted.lastPush ? { ...persisted.lastPush, pushed_files: preservedFiles } : null;
+    pushSession.writtenPr = selectMatchingWrittenPr(
+      persisted.writtenPrs,
+      null,
+      pushSession.lastPush,
+      store,
+      String(task.repository_id),
+      String(task.id),
+    );
+  };
+  rehydratePushSession();
   const githubWrite = taskGithubWrite(store, task, redactor, guard, githubUrl, () => spaces.current);
   const grantedWrite = grantedTaskWrite(store, task, redactor, guard, githubUrl, () => spaces.current, {
-    onPullRequestWritten: ({ result: prRes }) => {
+    onPullRequestWritten: ({ method, path, result: prRes }) => {
       const prNum = Number(prRes?.number);
       if (!Number.isSafeInteger(prNum) || prNum < 1) return;
       const prUrl = typeof prRes?.html_url === 'string' && prRes.html_url ? prRes.html_url : `https://github.com/${repo.full_name}/pull/${prNum}`;
       const prBranch = typeof prRes?.head?.ref === 'string' && prRes.head.ref ? prRes.head.ref : (pushSession.lastPush?.branch || input.bot_pr?.head?.ref || '');
       const prSha = typeof prRes?.head?.sha === 'string' && prRes.head.sha ? prRes.head.sha : (pushSession.lastPush?.remote_sha || '');
-      pushSession.writtenPr = {
+      const written: WrittenPrState = {
         number: prNum,
         html_url: prUrl,
         branch: prBranch,
         sha: prSha,
+        method,
+        path,
         ...(typeof prRes?.title === 'string' ? { title: prRes.title } : {}),
         ...(typeof prRes?.state === 'string' ? { state: prRes.state } : {}),
+        ...(typeof prRes?.draft === 'boolean' ? { draft: prRes.draft } : {}),
       };
+      recordPrWritten(store, String(task.id), written, {
+        round: currentRound(),
+        runId: spaces.runId,
+        actor: spaces.role ? 'role:' + spaces.role : 'framework',
+      });
+      if (!pushSession.lastPush || !prBranch || prBranch === pushSession.lastPush.branch) {
+        pushSession.writtenPr = written;
+      }
     },
   });
   const readScopes = () => taskReadScopes(store, task).filter(scope => scope !== 'metadata');
@@ -1543,8 +1565,7 @@ export async function runRequest(
         push: LastPushState;
       } | null = null;
       if (task.phase !== 'acceptance') {
-        pushSession.lastPush = null;
-        pushSession.writtenPr = null;
+        rehydratePushSession();
         update({ phase: 'model' });
         const read = { type: 'function', function: { name: 'read_file', description: 'Read repository, ../notes, ../context, or /tmp text', parameters: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'], additionalProperties: false } } };
         const cmdBudget = commandBudget();
@@ -1904,6 +1925,13 @@ export async function runRequest(
               return out;
             }
             if (name === 'push_bot_branch') {
+              const currentRevision = records.get(task.id).revision;
+              const canReusePreviousQa = Boolean(
+                pushSession.lastPush?.qa_verdict &&
+                pushSession.lastPush.qa_candidate_id &&
+                pushSession.lastPush.qa_policy_hash &&
+                (pushSession.lastPush.qa_contract_revision == null || pushSession.lastPush.qa_contract_revision === currentRevision),
+              );
               const out = await pushBranchFromWorkspace({
                 store,
                 task,
@@ -1917,20 +1945,21 @@ export async function runRequest(
                 budgetRole: budgetRole(),
                 args,
                 execution,
-                previousQaPass: pushSession.lastPush?.qa_verdict && pushSession.lastPush.qa_candidate_id && pushSession.lastPush.qa_policy_hash
+                previousQaPass: canReusePreviousQa
                   ? {
-                      head_sha: pushSession.lastPush.head_sha,
-                      tree_sha: pushSession.lastPush.tree_sha,
-                      policy_hash: pushSession.lastPush.qa_policy_hash,
-                      verdict: pushSession.lastPush.qa_verdict,
-                      candidate_id: pushSession.lastPush.qa_candidate_id,
+                      head_sha: pushSession.lastPush!.head_sha,
+                      tree_sha: pushSession.lastPush!.tree_sha,
+                      policy_hash: pushSession.lastPush!.qa_policy_hash!,
+                      verdict: pushSession.lastPush!.qa_verdict!,
+                      candidate_id: pushSession.lastPush!.qa_candidate_id!,
                     }
                   : null,
               });
               if (out.ok && !out.error) {
                 const prevPush = pushSession.lastPush;
                 const sameAsPrev = Boolean(prevPush && prevPush.head_sha === out.head_sha && prevPush.tree_sha === out.tree_sha);
-                pushSession.lastPush = {
+                const upToDate = Boolean(out.already_up_to_date);
+                const nextPush: LastPushState = {
                   branch: out.branch,
                   head_sha: out.head_sha,
                   remote_sha: out.remote_sha,
@@ -1939,9 +1968,12 @@ export async function runRequest(
                   base_sha: out.base_sha ?? null,
                   commits_pushed: Number(out.commits_pushed || 0),
                   forced: Boolean(out.forced),
-                  workflow_files: Array.isArray(out.workflow_files) ? out.workflow_files : [],
-                  test_command: out.test_command ?? null,
-                  validation: out.validation ?? null,
+                  ...(upToDate ? { already_up_to_date: true } : {}),
+                  workflow_files: Array.isArray(out.workflow_files) && out.workflow_files.length
+                    ? out.workflow_files
+                    : (sameAsPrev && upToDate ? prevPush!.workflow_files : []),
+                  test_command: out.test_command ?? (sameAsPrev && upToDate ? prevPush!.test_command : null),
+                  validation: out.validation ?? (sameAsPrev && upToDate ? prevPush!.validation : null),
                   existing_pr_number: Number.isSafeInteger(Number(out.existing_pr_number)) && Number(out.existing_pr_number) > 0 ? Number(out.existing_pr_number) : null,
                   existing_pr_url: typeof out.existing_pr_url === 'string' && out.existing_pr_url ? out.existing_pr_url : null,
                   commit_ancestry_verified: Boolean(out.commit_ancestry_verified) || (sameAsPrev && Boolean(prevPush!.commit_ancestry_verified)),
@@ -1949,7 +1981,14 @@ export async function runRequest(
                   qa_verdict: out._qa_verdict ?? (sameAsPrev ? prevPush!.qa_verdict : null),
                   qa_candidate_id: out._qa_candidate_id ?? (sameAsPrev ? prevPush!.qa_candidate_id : null),
                   qa_policy_hash: out._qa_policy_hash ?? (sameAsPrev ? prevPush!.qa_policy_hash : null),
+                  qa_contract_revision: out._qa_verdict ? currentRevision : (sameAsPrev ? (prevPush!.qa_contract_revision ?? null) : null),
                 };
+                pushSession.lastPush = nextPush;
+                recordBranchPushed(store, String(task.id), nextPush, {
+                  round: currentRound(),
+                  runId: spaces.runId,
+                  actor: spaces.role ? 'role:' + spaces.role : 'framework',
+                });
                 const { _qa_verdict: _v, _qa_candidate_id: _c, _qa_policy_hash: _p, _pushed_files: _f, ...publicOut } = out;
                 records.history(task.id, 'execution_evidence', { execution, name, version: out.tree_sha, arguments: redactor.clean(args), result: redactor.clean(publicOut) }, spaces.runId);
                 return publicOut;
@@ -2022,114 +2061,618 @@ export async function runRequest(
         });
 
         syncConcurrentInput();
-        const lastPushSnapshot = pushSession.lastPush as LastPushState | null;
-        const writtenPrSnapshot = pushSession.writtenPr as WrittenPrState | null;
-        const pushedPrInfo = generic && (result as any).delivery !== 'pull_request' && (result as any).delivery !== 'review' && lastPushSnapshot !== null
-          ? await (async () => {
+        const settlementRoundFloor = roundHistoryFloor(store, task);
+        const persistedSession = loadRoundPushSession(store, String(task.id), settlementRoundFloor);
+        let lastPushSnapshot: LastPushState | null = pushSession.lastPush ?? persistedSession.lastPush;
+        if (
+          persistedSession.lastPush &&
+          (!lastPushSnapshot || (lastPushSnapshot.head_sha === persistedSession.lastPush.head_sha && lastPushSnapshot.tree_sha === persistedSession.lastPush.tree_sha))
+        ) {
+          lastPushSnapshot = {
+            ...persistedSession.lastPush,
+            pushed_files: lastPushSnapshot?.pushed_files ?? persistedSession.lastPush.pushed_files,
+          };
+        }
+        const writtenPrSnapshot = selectMatchingWrittenPr(
+          persistedSession.writtenPrs,
+          pushSession.writtenPr,
+          lastPushSnapshot,
+          store,
+          String(task.repository_id),
+          String(task.id),
+        );
+        const hasBotPrStates = store.hasTable('bot_pr_states');
+        const legacyOwnedTaskPr =
+          lastPushSnapshot === null && currentRound() <= 1 && store.hasTable('bot_pull_requests')
+            ? store.get(
+                `SELECT b.number, b.branch, b.sha,
+                        ${hasBotPrStates ? 's.state, s.draft, s.html_url, s.base_ref, s.base_sha' : 'NULL AS state, 0 AS draft, NULL AS html_url, NULL AS base_ref, NULL AS base_sha'}
+                 FROM bot_pull_requests b
+                 ${hasBotPrStates ? 'LEFT JOIN bot_pr_states s ON s.repository_id=b.repository_id AND s.number=b.number' : ''}
+                 WHERE b.repository_id=? AND b.source_task_id=?
+                 ORDER BY b.number DESC LIMIT 1`,
+                task.repository_id,
+                String(task.id),
+              )
+            : undefined;
+        const shouldAttemptPrSettlement = Boolean(
+          generic &&
+          (result as any).delivery !== 'pull_request' &&
+          (result as any).delivery !== 'review' &&
+          (lastPushSnapshot !== null ||
+            (writtenPrSnapshot !== null && (currentRound() <= 1 || writtenPrSnapshot.method === 'POST')) ||
+            legacyOwnedTaskPr !== undefined),
+        );
+
+        type VerifiedPrResult =
+          | { ok: true; pr: { number: number; html_url: string; branch: string; sha: string }; livePr: any }
+          | { ok: false; skip: PrSettlementSkipInfo };
+        type AutonomousSettlementOutcome =
+          | { ok: true; pr: { number: number; html_url: string; branch: string; sha: string }; push: LastPushState }
+          | { ok: false; skip: PrSettlementSkipInfo };
+
+        const settlementOutcome: AutonomousSettlementOutcome | null = shouldAttemptPrSettlement
+          ? await (async (): Promise<AutonomousSettlementOutcome> => {
+              const baseSkip = (overrides: PrSettlementSkipInfo): PrSettlementSkipInfo => ({
+                branch: lastPushSnapshot?.branch ?? writtenPrSnapshot?.branch ?? (legacyOwnedTaskPr?.branch ? String(legacyOwnedTaskPr.branch) : null),
+                pushed_head_sha: lastPushSnapshot?.head_sha ?? null,
+                pushed_remote_sha: lastPushSnapshot?.remote_sha ?? null,
+                workspace_head_sha: null,
+                pr_number: writtenPrSnapshot?.number ?? lastPushSnapshot?.existing_pr_number ?? (legacyOwnedTaskPr?.number ? Number(legacyOwnedTaskPr.number) : null),
+                pr_url: writtenPrSnapshot?.html_url ?? lastPushSnapshot?.existing_pr_url ?? (legacyOwnedTaskPr?.html_url ? String(legacyOwnedTaskPr.html_url) : null),
+                pr_state: writtenPrSnapshot?.state ?? (legacyOwnedTaskPr?.state ? String(legacyOwnedTaskPr.state) : null),
+                pr_head_sha: writtenPrSnapshot?.sha ?? (legacyOwnedTaskPr?.sha ? String(legacyOwnedTaskPr.sha) : null),
+                ...overrides,
+              });
+
               // Confirm workspace HEAD/tree still match the pushed commit and have no dirty tracked edits.
               const finalInspect = await spaces.current.call(`settle-inspect:${execution}:${randomId()}`, { type: 'workspace_git_inspect' }).catch(() => null);
-              if (
-                !finalInspect || finalInspect.error
-                || String(finalInspect.head_sha || '').toLowerCase() !== lastPushSnapshot.head_sha
-                || String(finalInspect.tree_sha || '').toLowerCase() !== lastPushSnapshot.tree_sha
-                || (Array.isArray(finalInspect.tracked_dirty_files) && finalInspect.tracked_dirty_files.length > 0)
-                || (Array.isArray(finalInspect.unmerged_files) && finalInspect.unmerged_files.length > 0)
-              ) {
-                return null;
+              if (!finalInspect || finalInspect.error) {
+                return {
+                  ok: false,
+                  skip: baseSkip({
+                    reason: 'workspace_inspect_failed',
+                    detail: `Could not inspect task workspace at settlement: ${String(finalInspect?.detail || finalInspect?.error || 'inspect_unavailable')}.`,
+                  }),
+                };
               }
+              const wsHeadSha = String(finalInspect.head_sha || '').toLowerCase();
+              const wsTreeSha = String(finalInspect.tree_sha || '').toLowerCase();
+              if (Array.isArray(finalInspect.unmerged_files) && finalInspect.unmerged_files.length > 0) {
+                return {
+                  ok: false,
+                  skip: baseSkip({
+                    reason: 'workspace_unmerged',
+                    workspace_head_sha: wsHeadSha || null,
+                    detail: `Workspace has unresolved merge conflicts (${finalInspect.unmerged_files.slice(0, 10).join(', ')}).`,
+                  }),
+                };
+              }
+              if (Array.isArray(finalInspect.tracked_dirty_files) && finalInspect.tracked_dirty_files.length > 0) {
+                return {
+                  ok: false,
+                  skip: baseSkip({
+                    reason: 'workspace_dirty',
+                    workspace_head_sha: wsHeadSha || null,
+                    detail: `Workspace has uncommitted tracked edits (${finalInspect.tracked_dirty_files.slice(0, 10).join(', ')}).`,
+                  }),
+                };
+              }
+              if (
+                lastPushSnapshot &&
+                (wsHeadSha !== lastPushSnapshot.head_sha || wsTreeSha !== lastPushSnapshot.tree_sha)
+              ) {
+                return {
+                  ok: false,
+                  skip: baseSkip({
+                    reason: 'workspace_head_mismatch',
+                    workspace_head_sha: wsHeadSha || null,
+                    detail: `Workspace HEAD/tree (${wsHeadSha.slice(0, 12)} / ${wsTreeSha.slice(0, 12)}) no longer matches pushed commit (${lastPushSnapshot.head_sha.slice(0, 12)} / ${lastPushSnapshot.tree_sha.slice(0, 12)}).`,
+                  }),
+                };
+              }
+
               const verifyLiveOrStoredPr = async (
                 prNum: number,
-                opts: { allowDraft: boolean; fallbackUrl: string | null; fallbackSha: string | null },
-              ): Promise<{ number: number; html_url: string; branch: string; sha: string } | null> => {
+                opts: {
+                  allowDraft: boolean;
+                  expectedBranch: string | null;
+                  expectedSha: string | null;
+                  fallbackUrl: string | null;
+                  fallbackSha: string | null;
+                },
+              ): Promise<VerifiedPrResult> => {
                 const livePr = await github.request('GET', github.path('/pulls/' + prNum), undefined, true).catch(() => null);
                 if (livePr && Number(livePr.number) === prNum) {
                   if (store.hasTable('bot_pull_requests') && store.get('SELECT 1 FROM bot_pull_requests WHERE repository_id=? AND number=?', task.repository_id, prNum)) {
                     syncBotPullRequestState(store, String(task.repository_id), livePr);
                   }
-                  if (String(livePr.state || '').toLowerCase() !== 'open') return null;
-                  if (!opts.allowDraft && livePr.draft === true) return null;
+                  const liveState = String(livePr.state || '').toLowerCase();
                   const liveBranch = String(livePr.head?.ref || '').trim();
                   const liveSha = String(livePr.head?.sha || '').toLowerCase();
-                  if (liveBranch && liveBranch !== lastPushSnapshot.branch) return null;
-                  if (liveSha && liveSha !== lastPushSnapshot.remote_sha) return null;
                   const url = typeof livePr.html_url === 'string' && livePr.html_url
                     ? livePr.html_url
                     : (opts.fallbackUrl || `https://github.com/${repo.full_name}/pull/${prNum}`);
-                  return { number: prNum, html_url: url, branch: lastPushSnapshot.branch, sha: lastPushSnapshot.remote_sha };
+                  if (liveState !== 'open') {
+                    return {
+                      ok: false,
+                      skip: baseSkip({
+                        reason: 'pr_closed',
+                        workspace_head_sha: wsHeadSha || null,
+                        pr_number: prNum,
+                        pr_url: url,
+                        pr_state: liveState || 'closed',
+                        pr_head_sha: liveSha || null,
+                        detail: `PR #${prNum} is no longer open (state=${liveState || 'closed'}).`,
+                      }),
+                    };
+                  }
+                  if (!opts.allowDraft && livePr.draft === true) {
+                    return {
+                      ok: false,
+                      skip: baseSkip({
+                        reason: 'pr_draft_not_allowed',
+                        workspace_head_sha: wsHeadSha || null,
+                        pr_number: prNum,
+                        pr_url: url,
+                        pr_state: 'draft',
+                        pr_head_sha: liveSha || null,
+                        detail: `PR #${prNum} is a draft and was not explicitly written in this round.`,
+                      }),
+                    };
+                  }
+                  if (opts.expectedBranch && liveBranch && liveBranch !== opts.expectedBranch) {
+                    return {
+                      ok: false,
+                      skip: baseSkip({
+                        reason: 'pr_branch_mismatch',
+                        workspace_head_sha: wsHeadSha || null,
+                        pr_number: prNum,
+                        pr_url: url,
+                        pr_state: liveState,
+                        pr_head_sha: liveSha || null,
+                        detail: `PR #${prNum} head branch "${liveBranch}" does not match pushed branch "${opts.expectedBranch}".`,
+                      }),
+                    };
+                  }
+                  if (opts.expectedSha && liveSha && liveSha !== opts.expectedSha) {
+                    return {
+                      ok: false,
+                      skip: baseSkip({
+                        reason: 'pr_head_mismatch',
+                        workspace_head_sha: wsHeadSha || null,
+                        pr_number: prNum,
+                        pr_url: url,
+                        pr_state: liveState,
+                        pr_head_sha: liveSha || null,
+                        detail: `PR #${prNum} head SHA ${liveSha.slice(0, 12)} does not match pushed remote SHA ${opts.expectedSha.slice(0, 12)}.`,
+                      }),
+                    };
+                  }
+                  const resolvedBranch = opts.expectedBranch || liveBranch;
+                  const resolvedSha = opts.expectedSha || liveSha;
+                  if (!resolvedBranch || !/^[a-f0-9]{40}$/.test(resolvedSha)) {
+                    return {
+                      ok: false,
+                      skip: baseSkip({
+                        reason: 'pr_head_mismatch',
+                        workspace_head_sha: wsHeadSha || null,
+                        pr_number: prNum,
+                        pr_url: url,
+                        pr_state: liveState,
+                        pr_head_sha: liveSha || null,
+                        detail: `PR #${prNum} did not report a valid head branch/SHA.`,
+                      }),
+                    };
+                  }
+                  return { ok: true, pr: { number: prNum, html_url: url, branch: resolvedBranch, sha: resolvedSha }, livePr };
                 }
-                // Live GET unavailable: require an open stored PR record whose head_sha strictly matches remote_sha (fail closed).
-                let recordedSha = opts.fallbackSha;
+
+                // Live GET unavailable: require an open stored PR record whose head_sha strictly matches expectedSha (fail closed).
+                let fallbackUrl = opts.fallbackUrl;
                 let stateRow: Row | undefined;
                 if (store.hasTable('bot_pr_states')) {
                   stateRow = store.get('SELECT state,draft,html_url,head_sha FROM bot_pr_states WHERE repository_id=? AND number=?', task.repository_id, prNum);
-                  if (stateRow && (String(stateRow.state || '').toLowerCase() !== 'open' || (!opts.allowDraft && Number(stateRow.draft || 0) !== 0))) return null;
-                  if (!opts.fallbackUrl && typeof stateRow?.html_url === 'string' && stateRow.html_url) opts.fallbackUrl = stateRow.html_url;
-                  if (!recordedSha && typeof stateRow?.head_sha === 'string' && stateRow.head_sha) recordedSha = stateRow.head_sha;
+                  if (stateRow && String(stateRow.state || '').toLowerCase() !== 'open') {
+                    return {
+                      ok: false,
+                      skip: baseSkip({
+                        reason: 'pr_closed',
+                        workspace_head_sha: wsHeadSha || null,
+                        pr_number: prNum,
+                        pr_url: typeof stateRow.html_url === 'string' && stateRow.html_url ? stateRow.html_url : fallbackUrl,
+                        pr_state: String(stateRow.state || 'closed'),
+                        pr_head_sha: typeof stateRow.head_sha === 'string' ? stateRow.head_sha : null,
+                        detail: `Stored state for PR #${prNum} is ${String(stateRow.state || 'closed')} (live GitHub unavailable).`,
+                      }),
+                    };
+                  }
+                  if (stateRow && !opts.allowDraft && Number(stateRow.draft || 0) !== 0) {
+                    return {
+                      ok: false,
+                      skip: baseSkip({
+                        reason: 'pr_draft_not_allowed',
+                        workspace_head_sha: wsHeadSha || null,
+                        pr_number: prNum,
+                        pr_url: typeof stateRow.html_url === 'string' && stateRow.html_url ? stateRow.html_url : fallbackUrl,
+                        pr_state: 'draft',
+                        pr_head_sha: typeof stateRow.head_sha === 'string' ? stateRow.head_sha : null,
+                        detail: `Stored state for PR #${prNum} is draft (live GitHub unavailable).`,
+                      }),
+                    };
+                  }
+                  if (!fallbackUrl && typeof stateRow?.html_url === 'string' && stateRow.html_url) fallbackUrl = stateRow.html_url;
                 }
                 const storedBotPr = store.hasTable('bot_pull_requests')
                   ? store.get('SELECT branch,sha FROM bot_pull_requests WHERE repository_id=? AND number=?', task.repository_id, prNum)
                   : undefined;
-                if (!stateRow && !storedBotPr) return null;
-                if (storedBotPr?.branch && String(storedBotPr.branch) !== lastPushSnapshot.branch) return null;
-                if (!recordedSha && typeof storedBotPr?.sha === 'string' && storedBotPr.sha) recordedSha = storedBotPr.sha;
-                if (store.hasTable('review_objects')) {
-                  const ro = store.get('SELECT closed_at FROM review_objects WHERE repository_id=? AND number=?', task.repository_id, prNum);
-                  if (ro?.closed_at) return null;
+                if (!stateRow && !storedBotPr) {
+                  return {
+                    ok: false,
+                    skip: baseSkip({
+                      reason: 'pr_unverified_offline',
+                      workspace_head_sha: wsHeadSha || null,
+                      pr_number: prNum,
+                      pr_url: fallbackUrl,
+                      detail: `Live GitHub GET for PR #${prNum} failed and no local bot_pull_requests/bot_pr_states record exists.`,
+                    }),
+                  };
                 }
-                if (!recordedSha || recordedSha.toLowerCase() !== lastPushSnapshot.remote_sha) return null;
+                const storedBranch = typeof storedBotPr?.branch === 'string' ? storedBotPr.branch : '';
+                if (opts.expectedBranch && storedBranch && storedBranch !== opts.expectedBranch) {
+                  return {
+                    ok: false,
+                    skip: baseSkip({
+                      reason: 'pr_branch_mismatch',
+                      workspace_head_sha: wsHeadSha || null,
+                      pr_number: prNum,
+                      pr_url: fallbackUrl,
+                      detail: `Stored PR #${prNum} branch "${storedBranch}" does not match pushed branch "${opts.expectedBranch}".`,
+                    }),
+                  };
+                }
+                if (store.hasTable('review_objects')) {
+                  const ro = store.get("SELECT closed_at FROM review_objects WHERE repository_id=? AND kind='review.pr' AND object_number=?", task.repository_id, prNum);
+                  if (ro?.closed_at) {
+                    return {
+                      ok: false,
+                      skip: baseSkip({
+                        reason: 'pr_closed',
+                        workspace_head_sha: wsHeadSha || null,
+                        pr_number: prNum,
+                        pr_url: fallbackUrl,
+                        pr_state: 'closed',
+                        detail: `PR #${prNum} is recorded closed in review_objects.`,
+                      }),
+                    };
+                  }
+                }
+                // Prefer live-synced DB head_sha/sha over an older pr_written fallbackSha (a subsequent push_bot_branch updates DB sha).
+                const recordedSha =
+                  (typeof stateRow?.head_sha === 'string' && stateRow.head_sha ? stateRow.head_sha : null) ??
+                  (typeof storedBotPr?.sha === 'string' && storedBotPr.sha ? storedBotPr.sha : null) ??
+                  opts.fallbackSha;
+                const normalizedRecordedSha = recordedSha ? recordedSha.toLowerCase() : null;
+                if (!normalizedRecordedSha || !/^[a-f0-9]{40}$/.test(normalizedRecordedSha) || (opts.expectedSha && normalizedRecordedSha !== opts.expectedSha)) {
+                  return {
+                    ok: false,
+                    skip: baseSkip({
+                      reason: 'pr_head_mismatch',
+                      workspace_head_sha: wsHeadSha || null,
+                      pr_number: prNum,
+                      pr_url: fallbackUrl,
+                      pr_head_sha: normalizedRecordedSha,
+                      detail: `Stored PR #${prNum} head SHA (${normalizedRecordedSha ? normalizedRecordedSha.slice(0, 12) : 'missing'}) does not match pushed remote SHA (${opts.expectedSha ? opts.expectedSha.slice(0, 12) : 'unknown'}).`,
+                    }),
+                  };
+                }
+                const resolvedBranch = opts.expectedBranch || storedBranch;
+                if (!resolvedBranch) {
+                  return {
+                    ok: false,
+                    skip: baseSkip({
+                      reason: 'pr_branch_mismatch',
+                      workspace_head_sha: wsHeadSha || null,
+                      pr_number: prNum,
+                      pr_url: fallbackUrl,
+                      detail: `Stored PR #${prNum} has no branch name.`,
+                    }),
+                  };
+                }
                 return {
-                  number: prNum,
-                  html_url: opts.fallbackUrl || `https://github.com/${repo.full_name}/pull/${prNum}`,
-                  branch: lastPushSnapshot.branch,
-                  sha: lastPushSnapshot.remote_sha,
+                  ok: true,
+                  pr: {
+                    number: prNum,
+                    html_url: fallbackUrl || `https://github.com/${repo.full_name}/pull/${prNum}`,
+                    branch: resolvedBranch,
+                    sha: opts.expectedSha || normalizedRecordedSha,
+                  },
+                  livePr: null,
                 };
               };
 
-              if (writtenPrSnapshot) {
-                if (String(writtenPrSnapshot.state || '').toLowerCase() === 'closed') return null;
-                if (writtenPrSnapshot.branch && writtenPrSnapshot.branch !== lastPushSnapshot.branch) return null;
-                return verifyLiveOrStoredPr(writtenPrSnapshot.number, {
-                  allowDraft: true,
-                  fallbackUrl: writtenPrSnapshot.html_url || null,
-                  fallbackSha: writtenPrSnapshot.sha || null,
+              if (lastPushSnapshot) {
+                if (writtenPrSnapshot) {
+                  if (String(writtenPrSnapshot.state || '').toLowerCase() === 'closed') {
+                    return {
+                      ok: false,
+                      skip: baseSkip({
+                        reason: 'pr_closed',
+                        workspace_head_sha: wsHeadSha || null,
+                        pr_number: writtenPrSnapshot.number,
+                        pr_url: writtenPrSnapshot.html_url || null,
+                        pr_state: 'closed',
+                        pr_head_sha: writtenPrSnapshot.sha || null,
+                        detail: `PR #${writtenPrSnapshot.number} was recorded closed in pr_written.`,
+                      }),
+                    };
+                  }
+                  if (writtenPrSnapshot.branch && writtenPrSnapshot.branch !== lastPushSnapshot.branch) {
+                    return {
+                      ok: false,
+                      skip: baseSkip({
+                        reason: 'pr_branch_mismatch',
+                        workspace_head_sha: wsHeadSha || null,
+                        pr_number: writtenPrSnapshot.number,
+                        pr_url: writtenPrSnapshot.html_url || null,
+                        detail: `Written PR #${writtenPrSnapshot.number} branch "${writtenPrSnapshot.branch}" does not match pushed branch "${lastPushSnapshot.branch}".`,
+                      }),
+                    };
+                  }
+                  const verified = await verifyLiveOrStoredPr(writtenPrSnapshot.number, {
+                    allowDraft: true,
+                    expectedBranch: lastPushSnapshot.branch,
+                    expectedSha: lastPushSnapshot.remote_sha,
+                    fallbackUrl: writtenPrSnapshot.html_url || null,
+                    fallbackSha: writtenPrSnapshot.sha || null,
+                  });
+                  return verified.ok ? { ok: true, pr: verified.pr, push: lastPushSnapshot } : verified;
+                }
+
+                // No PR write in this round: only settle when an OPEN, non-draft bot PR owned by this task already exists on this pushed branch.
+                const adoptedNum = Number.isSafeInteger(Number(input.bot_pr?.number)) && Number(input.bot_pr.number) > 0
+                  ? Number(input.bot_pr.number)
+                  : -1;
+                const row = store.hasTable('bot_pull_requests')
+                  ? store.get(
+                      `SELECT b.number, b.branch, b.sha, ${hasBotPrStates ? 's.html_url AS state_url' : 'NULL AS state_url'}
+                       FROM bot_pull_requests b
+                       ${hasBotPrStates ? 'LEFT JOIN bot_pr_states s ON s.repository_id=b.repository_id AND s.number=b.number' : ''}
+                       WHERE b.repository_id=? AND b.branch=?
+                         ${hasBotPrStates ? "AND COALESCE(s.state,'open')='open' AND COALESCE(s.draft,0)=0" : ''}
+                         AND (b.source_task_id=? OR b.number=?)
+                       ORDER BY b.number DESC LIMIT 1`,
+                      task.repository_id,
+                      lastPushSnapshot.branch,
+                      String(task.id),
+                      adoptedNum,
+                    )
+                  : undefined;
+                const prNum = Number(row?.number || lastPushSnapshot.existing_pr_number || 0);
+                if (!Number.isSafeInteger(prNum) || prNum < 1 || (!row && lastPushSnapshot.existing_pr_number !== prNum)) {
+                  const inactiveOwned = store.hasTable('bot_pull_requests') && hasBotPrStates
+                    ? store.get(
+                        `SELECT b.number, s.state, s.draft, s.html_url
+                         FROM bot_pull_requests b
+                         LEFT JOIN bot_pr_states s ON s.repository_id=b.repository_id AND s.number=b.number
+                         WHERE b.repository_id=? AND b.branch=? AND (b.source_task_id=? OR b.number=?)
+                         ORDER BY b.number DESC LIMIT 1`,
+                        task.repository_id,
+                        lastPushSnapshot.branch,
+                        String(task.id),
+                        adoptedNum,
+                      )
+                    : undefined;
+                  if (inactiveOwned && String(inactiveOwned.state || '').toLowerCase() === 'closed') {
+                    return {
+                      ok: false,
+                      skip: baseSkip({
+                        reason: 'pr_closed',
+                        workspace_head_sha: wsHeadSha || null,
+                        pr_number: Number(inactiveOwned.number),
+                        pr_url: typeof inactiveOwned.html_url === 'string' ? inactiveOwned.html_url : null,
+                        pr_state: 'closed',
+                        detail: `Owned PR #${inactiveOwned.number} on branch "${lastPushSnapshot.branch}" is closed.`,
+                      }),
+                    };
+                  }
+                  if (inactiveOwned && Number(inactiveOwned.draft || 0) !== 0) {
+                    return {
+                      ok: false,
+                      skip: baseSkip({
+                        reason: 'pr_draft_not_allowed',
+                        workspace_head_sha: wsHeadSha || null,
+                        pr_number: Number(inactiveOwned.number),
+                        pr_url: typeof inactiveOwned.html_url === 'string' ? inactiveOwned.html_url : null,
+                        pr_state: 'draft',
+                        detail: `Owned PR #${inactiveOwned.number} on branch "${lastPushSnapshot.branch}" is a draft.`,
+                      }),
+                    };
+                  }
+                  return {
+                    ok: false,
+                    skip: baseSkip({
+                      reason: 'pr_not_found',
+                      workspace_head_sha: wsHeadSha || null,
+                      pr_number: null,
+                      pr_url: null,
+                      detail: `No open bot PR owned by this task exists on pushed branch "${lastPushSnapshot.branch}".`,
+                    }),
+                  };
+                }
+                const fallbackUrl = typeof row?.state_url === 'string' && row.state_url
+                  ? row.state_url
+                  : (lastPushSnapshot.existing_pr_url || (typeof input.bot_pr?.html_url === 'string' && Number(input.bot_pr?.number) === prNum ? input.bot_pr.html_url : null));
+                const fallbackSha = typeof row?.sha === 'string' && row.sha ? row.sha : null;
+                const verified = await verifyLiveOrStoredPr(prNum, {
+                  allowDraft: false,
+                  expectedBranch: lastPushSnapshot.branch,
+                  expectedSha: lastPushSnapshot.remote_sha,
+                  fallbackUrl,
+                  fallbackSha,
                 });
+                return verified.ok ? { ok: true, pr: verified.pr, push: lastPushSnapshot } : verified;
               }
 
-              // No PR write in this run: only settle when an OPEN, non-draft bot PR owned by this task already exists on this pushed branch.
-              const adoptedNum = Number.isSafeInteger(Number(input.bot_pr?.number)) && Number(input.bot_pr.number) > 0
-                ? Number(input.bot_pr.number)
-                : -1;
-              const row = store.hasTable('bot_pull_requests')
-                ? store.get(
-                    `SELECT b.number, b.branch, b.sha, s.html_url AS state_url
-                     FROM bot_pull_requests b
-                     LEFT JOIN bot_pr_states s ON s.repository_id=b.repository_id AND s.number=b.number
-                     WHERE b.repository_id=? AND b.branch=?
-                       AND COALESCE(s.state,'open')='open'
-                       AND COALESCE(s.draft,0)=0
-                       AND (b.source_task_id=? OR b.number=?)
-                     ORDER BY b.number DESC LIMIT 1`,
-                    task.repository_id,
-                    lastPushSnapshot.branch,
-                    String(task.id),
-                    adoptedNum,
-                  )
+              // Fallback without `branch_pushed` in task_history (for example, legacy tasks upgraded mid-wait
+              // that already have a `pr_written` or `bot_pull_requests` row with `source_task_id = task.id`).
+              const candidatePrNum = writtenPrSnapshot?.number ?? (legacyOwnedTaskPr ? Number(legacyOwnedTaskPr.number) : 0);
+              const candidateBranch = writtenPrSnapshot?.branch || (legacyOwnedTaskPr?.branch ? String(legacyOwnedTaskPr.branch) : '');
+              if (!Number.isSafeInteger(candidatePrNum) || candidatePrNum < 1) {
+                return {
+                  ok: false,
+                  skip: baseSkip({
+                    reason: 'pr_not_found',
+                    workspace_head_sha: wsHeadSha || null,
+                    detail: 'No pushed branch or owned open PR could be resolved for settlement.',
+                  }),
+                };
+              }
+              if (writtenPrSnapshot && String(writtenPrSnapshot.state || '').toLowerCase() === 'closed') {
+                return {
+                  ok: false,
+                  skip: baseSkip({
+                    reason: 'pr_closed',
+                    workspace_head_sha: wsHeadSha || null,
+                    pr_number: candidatePrNum,
+                    pr_url: writtenPrSnapshot.html_url || null,
+                    pr_state: 'closed',
+                    detail: `PR #${candidatePrNum} was recorded closed in pr_written.`,
+                  }),
+                };
+              }
+              const verified = await verifyLiveOrStoredPr(candidatePrNum, {
+                allowDraft: Boolean(writtenPrSnapshot),
+                expectedBranch: candidateBranch || null,
+                expectedSha: null,
+                fallbackUrl: writtenPrSnapshot?.html_url || (legacyOwnedTaskPr?.html_url ? String(legacyOwnedTaskPr.html_url) : null),
+                fallbackSha: writtenPrSnapshot?.sha || (legacyOwnedTaskPr?.sha ? String(legacyOwnedTaskPr.sha) : null),
+              });
+              if (!verified.ok) return verified;
+
+              // Verify task ownership of the resolved PR / branch before settling without `branch_pushed`.
+              const ownedRow = store.hasTable('bot_pull_requests')
+                ? store.get('SELECT source_task_id,branch FROM bot_pull_requests WHERE repository_id=? AND number=?', task.repository_id, verified.pr.number)
                 : undefined;
-              const prNum = Number(row?.number || lastPushSnapshot.existing_pr_number || 0);
-              if (!Number.isSafeInteger(prNum) || prNum < 1) return null;
-              // Require either a verified matching row in bot_pull_requests or push_bot_branch's own live-verified existing_pr_number.
-              if (!row && lastPushSnapshot.existing_pr_number !== prNum) return null;
-              const fallbackUrl = typeof row?.state_url === 'string' && row.state_url
-                ? row.state_url
-                : (lastPushSnapshot.existing_pr_url || (typeof input.bot_pr?.html_url === 'string' && Number(input.bot_pr?.number) === prNum ? input.bot_pr.html_url : null));
-              const fallbackSha = typeof row?.sha === 'string' && row.sha ? row.sha : null;
-              return verifyLiveOrStoredPr(prNum, { allowDraft: false, fallbackUrl, fallbackSha });
+              const branchOwned = store.hasTable('bot_branches')
+                ? Boolean(store.get('SELECT 1 FROM bot_branches WHERE repository_id=? AND branch=? AND task_id=?', task.repository_id, verified.pr.branch, String(task.id)))
+                : false;
+              if (String(ownedRow?.source_task_id || '') !== String(task.id) && !branchOwned) {
+                return {
+                  ok: false,
+                  skip: baseSkip({
+                    reason: 'pr_ownership_mismatch',
+                    workspace_head_sha: wsHeadSha || null,
+                    branch: verified.pr.branch,
+                    pr_number: verified.pr.number,
+                    pr_url: verified.pr.html_url,
+                    pr_head_sha: verified.pr.sha,
+                    detail: `PR #${verified.pr.number} on branch "${verified.pr.branch}" is not owned by this task.`,
+                  }),
+                };
+              }
+              if (!/^[a-f0-9]{40}$/.test(wsHeadSha) || !/^[a-f0-9]{40}$/.test(wsTreeSha) || wsHeadSha !== verified.pr.sha.toLowerCase()) {
+                return {
+                  ok: false,
+                  skip: baseSkip({
+                    reason: 'workspace_head_mismatch',
+                    branch: verified.pr.branch,
+                    pushed_head_sha: verified.pr.sha,
+                    pushed_remote_sha: verified.pr.sha,
+                    workspace_head_sha: wsHeadSha || null,
+                    pr_number: verified.pr.number,
+                    pr_url: verified.pr.html_url,
+                    pr_head_sha: verified.pr.sha,
+                    detail: `Workspace HEAD (${wsHeadSha ? wsHeadSha.slice(0, 12) : 'missing'}) does not match PR #${verified.pr.number} head SHA (${verified.pr.sha.slice(0, 12)}).`,
+                  }),
+                };
+              }
+
+              // Fail-closed baseline ancestry check when `branch_pushed` was absent (legacy pre-upgrade task).
+              const expectedBaselineHead = resolveExpectedWorkspaceHead(task, input);
+              let ancestryVerified = Boolean(expectedBaselineHead && wsHeadSha === expectedBaselineHead);
+              if (!ancestryVerified && store.hasTable('task_history')) {
+                const pubRows = store.all(
+                  `SELECT data FROM task_history
+                   WHERE task_id=? AND id>? AND type='publication_state'
+                   ORDER BY id DESC`,
+                  task.id,
+                  settlementRoundFloor,
+                );
+                for (const pubRow of pubRows) {
+                  try {
+                    const parsed = JSON.parse(historyData(store, pubRow));
+                    if (
+                      parsed?.event === 'branch_confirmed' &&
+                      parsed?.branch === verified.pr.branch &&
+                      String(parsed?.commit_sha || '').toLowerCase() === wsHeadSha &&
+                      String(parsed?.tree_sha || '').toLowerCase() === wsTreeSha
+                    ) {
+                      ancestryVerified = true;
+                      break;
+                    }
+                  } catch {
+                    /* ignore malformed row */
+                  }
+                }
+              }
+              if (!ancestryVerified && gitCache && expectedBaselineHead) {
+                const mirrorDir = gitCache.path(String(task.repository_id));
+                const hasBoth = await Promise.all([hasCommit(mirrorDir, expectedBaselineHead), hasCommit(mirrorDir, wsHeadSha)]).catch(() => [false, false]);
+                if (hasBoth[0] && hasBoth[1]) {
+                  ancestryVerified = await isAncestor(mirrorDir, expectedBaselineHead, wsHeadSha).catch(() => false);
+                }
+              }
+
+              const resolvedBaseBranch = String(
+                verified.livePr?.base?.ref ||
+                legacyOwnedTaskPr?.base_ref ||
+                input.base_branch ||
+                github.defaultBranch,
+              );
+              const resolvedBaseSha =
+                (typeof verified.livePr?.base?.sha === 'string' && /^[a-f0-9]{40}$/i.test(verified.livePr.base.sha) ? verified.livePr.base.sha.toLowerCase() : null) ??
+                (typeof legacyOwnedTaskPr?.base_sha === 'string' && /^[a-f0-9]{40}$/i.test(legacyOwnedTaskPr.base_sha) ? legacyOwnedTaskPr.base_sha.toLowerCase() : null) ??
+                (typeof input.base_ref_sha === 'string' && /^[a-f0-9]{40}$/i.test(input.base_ref_sha) ? input.base_ref_sha.toLowerCase() : null);
+
+              const synthesizedPush: LastPushState = {
+                branch: verified.pr.branch,
+                head_sha: wsHeadSha,
+                remote_sha: verified.pr.sha,
+                tree_sha: wsTreeSha,
+                base_branch: resolvedBaseBranch,
+                base_sha: resolvedBaseSha,
+                commits_pushed: 1,
+                forced: false,
+                workflow_files: [],
+                test_command: null,
+                validation: null,
+                existing_pr_number: verified.pr.number,
+                existing_pr_url: verified.pr.html_url,
+                commit_ancestry_verified: ancestryVerified,
+                pushed_files: null,
+                qa_verdict: null,
+                qa_candidate_id: null,
+                qa_policy_hash: null,
+                qa_contract_revision: null,
+              };
+              return { ok: true, pr: verified.pr, push: synthesizedPush };
             })()
           : null;
-        if (pushedPrInfo && lastPushSnapshot) {
-          let committedFiles = lastPushSnapshot.pushed_files;
+
+        if (settlementOutcome && !settlementOutcome.ok) {
+          recordPrSettlementSkipped(store, String(task.id), settlementOutcome.skip, {
+            round: currentRound(),
+            runId: spaces.runId,
+            actor: 'framework',
+          });
+        }
+        if (settlementOutcome?.ok) {
+          const pushedPrInfo = settlementOutcome.pr;
+          const settledPush = settlementOutcome.push;
+          let committedFiles = settledPush.pushed_files;
           if (!committedFiles && gitCache) {
-            const listed = await gitCache.listing(String(task.repository_id), lastPushSnapshot.head_sha).catch(() => null);
+            const listed = await gitCache.listing(String(task.repository_id), settledPush.head_sha).catch(() => null);
             if (listed?.tree) {
               committedFiles = listed.tree
                 .filter(e => e.type === 'blob' && ['100644', '100755', '120000'].includes(e.mode))
@@ -2138,18 +2681,18 @@ export async function runRequest(
           }
           autonomousPrDelivery = {
             pr: pushedPrInfo,
-            push: committedFiles ? { ...lastPushSnapshot, pushed_files: committedFiles } : lastPushSnapshot,
+            push: committedFiles ? { ...settledPush, pushed_files: committedFiles } : settledPush,
             result: {
               ...result,
               delivery: 'pull_request',
               pr_number: pushedPrInfo.number,
               pr_url: pushedPrInfo.html_url,
               branch: pushedPrInfo.branch,
-              sha: lastPushSnapshot.remote_sha,
-              tree_sha: lastPushSnapshot.tree_sha,
-              local_sha: lastPushSnapshot.head_sha,
-              ...(lastPushSnapshot.test_command ? { test_command: lastPushSnapshot.test_command } : {}),
-              ...(lastPushSnapshot.validation ? { validation: lastPushSnapshot.validation } : {}),
+              sha: settledPush.remote_sha,
+              tree_sha: settledPush.tree_sha,
+              local_sha: settledPush.head_sha,
+              ...(settledPush.test_command ? { test_command: settledPush.test_command } : {}),
+              ...(settledPush.validation ? { validation: settledPush.validation } : {}),
             },
           };
         }
@@ -2293,10 +2836,65 @@ export async function runRequest(
 
       const current = records.get(task.id);
       const candidate = current.candidate!;
+      if (!autonomousPrDelivery && generic && candidate) {
+        const pushedArtifact = candidate.artifacts.find(
+          a => a.kind === 'code' && typeof a.reference === 'string' && a.reference.startsWith(`task:${task.id}:pushed:`),
+        );
+        const reportArtifact = candidate.artifacts.find(a => a.kind === 'report');
+        const rawSavedRes = reportArtifact?.content ?? candidate.claims;
+        const savedRes = rawSavedRes && typeof rawSavedRes === 'object' ? (rawSavedRes as Record<string, any>) : null;
+        if (
+          pushedArtifact &&
+          savedRes?.delivery === 'pull_request' &&
+          Number.isSafeInteger(Number(savedRes.pr_number)) &&
+          Number(savedRes.pr_number) >= 1 &&
+          typeof savedRes.pr_url === 'string' &&
+          savedRes.pr_url &&
+          typeof savedRes.branch === 'string' &&
+          savedRes.branch &&
+          typeof savedRes.sha === 'string' &&
+          savedRes.sha
+        ) {
+          const persisted = loadRoundPushSession(store, String(task.id), roundHistoryFloor(store, task), String(task.repository_id));
+          const pushFromHistory = persisted.lastPush;
+          const artContent = pushedArtifact.content && typeof pushedArtifact.content === 'object' ? (pushedArtifact.content as Record<string, any>) : {};
+          autonomousPrDelivery = {
+            pr: {
+              number: Number(savedRes.pr_number),
+              html_url: String(savedRes.pr_url),
+              branch: String(savedRes.branch),
+              sha: String(savedRes.sha),
+            },
+            push: pushFromHistory ?? {
+              branch: String(savedRes.branch),
+              head_sha: String(savedRes.local_sha || artContent.head_sha || savedRes.sha),
+              remote_sha: String(savedRes.sha),
+              tree_sha: String(savedRes.tree_sha || artContent.tree_sha || pushedArtifact.version || ''),
+              base_branch: String(artContent.base_branch || input.base_branch || github.defaultBranch),
+              base_sha: typeof artContent.base_sha === 'string' ? artContent.base_sha : null,
+              commits_pushed: 1,
+              forced: false,
+              workflow_files: [],
+              test_command: typeof savedRes.test_command === 'string' ? savedRes.test_command : null,
+              validation: savedRes.validation ?? null,
+              existing_pr_number: Number(savedRes.pr_number),
+              existing_pr_url: String(savedRes.pr_url),
+              commit_ancestry_verified: Boolean(artContent.commit_ancestry_verified),
+              pushed_files: Array.isArray(artContent.files) ? artContent.files : null,
+              qa_verdict: null,
+              qa_candidate_id: null,
+              qa_policy_hash: null,
+              qa_contract_revision: null,
+            },
+            result: savedRes,
+          };
+        }
+      }
       if (autonomousPrDelivery) {
         const pushGate = autonomousPrDelivery.push;
         let verdict: Verdict;
-        if (pushGate.qa_verdict && ['pass', 'pass_with_issues'].includes(pushGate.qa_verdict.outcome) && policyHashSatisfies(store, task, pushGate.qa_policy_hash)) {
+        const qaRevisionOk = pushGate.qa_contract_revision == null || pushGate.qa_contract_revision === current.revision;
+        if (pushGate.qa_verdict && ['pass', 'pass_with_issues'].includes(pushGate.qa_verdict.outcome) && qaRevisionOk && policyHashSatisfies(store, task, pushGate.qa_policy_hash)) {
           verdict = pushGate.qa_verdict;
           records.history(task.id, 'acceptance_evaluated', {
             evaluation_id: 'push-reuse:' + candidate.id,

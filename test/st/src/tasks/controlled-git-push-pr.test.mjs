@@ -18,6 +18,9 @@ import { pushBranchFromWorkspace } from '../../../../dist/tasks/git-push.js';
 import { scanBlobStreaming } from '../../../../dist/github/git-push.js';
 import { grantedTaskWrite } from '../../../../dist/tasks/github-write.js';
 import { TaskRecords } from '../../../../dist/tasks/service.js';
+import { traceEvent } from '../../../../dist/tasks/trace.js';
+import { matchWebhookSubscriptions } from '../../../../dist/tasks/event-subscriptions.js';
+import { continueDevelopmentTask } from '../../../../dist/review/continuation.js';
 import { Redactor } from '../../../../dist/agent/common.js';
 import { gitServer, git } from '../../../fixtures/git-server.mjs';
 import { authorizeKnowledgeTask } from '../../../fixtures/knowledge-fixture.mjs';
@@ -66,6 +69,7 @@ async function createRealGitHubFixture(t, { app = false, installationPermissions
     prs: [],
     comments: [],
     labels: [],
+    removedLabels: [],
     treeCreates: 0,
     mintedTokens: [],
     revokedTokens: [],
@@ -182,6 +186,7 @@ async function createRealGitHubFixture(t, { app = false, installationPermissions
     const issueLabels = /^\/issues\/(\d+)\/labels(?:\/(.+))?$/.exec(sub);
     if (issueLabels) {
       if (req.method === 'POST') state.labels.push({ number: Number(issueLabels[1]), labels: body.labels });
+      if (req.method === 'DELETE' && issueLabels[2]) state.removedLabels.push({ number: Number(issueLabels[1]), label: decodeURIComponent(issueLabels[2]) });
       return send([]);
     }
 
@@ -225,6 +230,9 @@ async function createRealGitHubFixture(t, { app = false, installationPermissions
         if (liveSha) pr.head.sha = liveSha;
         return send(pr);
       }
+    }
+    if (/^\/pulls\/(\d+)\/(?:files|reviews|comments)$/.test(sub) && req.method === 'GET') {
+      return send([]);
     }
 
     send({ message: `Unhandled ${req.method} ${sub}` }, 404);
@@ -843,6 +851,10 @@ test('Review hardening: fail-closed ancestry, stale closed PR never settled/reop
   const settledRes = JSON.parse(settled.result || '{}');
   assert.equal(settledRes.delivery, 'report');
   assert.equal(settledRes.pr_number, undefined);
+  const skipEvents = fx.store.all("SELECT data FROM task_history WHERE task_id=? AND type='pr_settlement_skipped' ORDER BY id", taskId).map(r => JSON.parse(r.data));
+  assert.equal(skipEvents.length, 1, 'declined PR settlement must explicitly record pr_settlement_skipped');
+  assert.equal(skipEvents[0].reason, 'pr_not_found');
+  assert.equal(skipEvents[0].branch, 'bot/issue-40');
 
   // 2. Direct pushBranchFromWorkspace checks:
   //    (a) Stale input.bot_pr snapshot MUST NOT overwrite live closed bot_pr_states
@@ -1069,5 +1081,419 @@ test('Resumed runRequest hitting already_up_to_date with untracked workspace med
   assert.equal(finalResult.delivery, 'pull_request');
   assert.equal(finalResult.pr_number, 10);
   assert.equal(finalResult.sha, committedSha);
-  assert.ok(qaRuns >= 2, `fresh resumed execution without cached push-gate QA receipt must run evaluateDelivery cleanly (qaRuns=${qaRuns})`);
+  assert.equal(qaRuns, 1, `resumed execution must reuse durable push-gate QA receipt from branch_pushed history (qaRuns=${qaRuns})`);
+  const allHistory = [];
+  for (let offset = 0; offset !== null;) {
+    const page = new TaskRecords(fx.store).tool(id, 'read_task_history', { offset, limit: 20 });
+    allHistory.push(...page.observations);
+    offset = page.next_offset;
+  }
+  assert.ok(allHistory.some(o => o.type === 'branch_pushed'), 'read_task_history must expose branch_pushed');
+  assert.ok(allHistory.some(o => o.type === 'pr_written' && o.data.number === 10), 'read_task_history must expose pr_written');
+});
+
+test('#1543 end-to-end: push_bot_branch -> POST /pulls -> subscribe_event (waiting_event) -> webhook wakeup -> resumed submit_report settles pr_opened, reuses QA, preserves unpushed_workspace_changes guard, and updates Issue progress without bot-needs-human', { timeout: 240000 }, async t => {
+  const fx = await createRealGitHubFixture(t);
+
+  let phase = 1;
+  let run1DevStep = 0;
+  let run2DevStep = 0;
+  let committedSha = null;
+  let qaRuns = 0;
+  let sawUnpushedAfterResume = false;
+  let managerFactsOnResume = null;
+  let devFactsOnResume = null;
+
+  const model = createServer(async (req, res) => {
+    let raw = '';
+    for await (const c of req) raw += c;
+    const body = JSON.parse(raw);
+    const tools = (body.tools ?? []).map(x => x.function.name);
+    const msgs = body.messages ?? [];
+    const toolMsgs = msgs.filter(m => m.role === 'tool').map(m => { try { return JSON.parse(m.content); } catch { return { raw: m.content }; } });
+    const latestUser = msgs.filter(m => m.role === 'user').at(-1)?.content || '';
+    const parsedPrompt = (() => { try { return JSON.parse(latestUser); } catch { return {}; } })();
+    let message;
+
+    if (tools.includes('submit_acceptance')) {
+      qaRuns++;
+      message = call('submit_acceptance', { pass: true, issues: [] });
+    } else if (tools.includes('delegate_role')) {
+      if (phase === 2 && !managerFactsOnResume) {
+        managerFactsOnResume = parsedPrompt.current_state?.facts ?? null;
+      }
+      const delegated = toolMsgs.find(r => typeof r.result_ref === 'string');
+      message = delegated
+        ? call('nominate_delivery', { result_ref: delegated.result_ref })
+        : call('delegate_role', { role: 'dev', purpose: phase === 1 ? 'Implement fix, push, open PR, wait for CI' : 'CI passed; verify and finish', refs: [] });
+    } else if (phase === 1) {
+      run1DevStep++;
+      if (run1DevStep === 1) {
+        message = call('run_command', {
+          command: "printf 'export const add = (a, b) => a + b;\\n' > calc.mjs && git add calc.mjs && git commit -m 'fix: issue 60' && git rev-parse HEAD",
+        });
+      } else if (run1DevStep === 2) {
+        committedSha = String(toolMsgs.at(-1)?.output || '').trim().split('\n').at(-1).trim();
+        message = call('push_bot_branch', { test_command: 'node --test', summary: 'Fix add() for issue #60.' });
+      } else if (run1DevStep === 3) {
+        message = call('github_write', {
+          method: 'POST',
+          path: '/pulls',
+          body: {
+            title: 'fix: sum operands in add()',
+            head: 'bot/issue-60',
+            base: 'main',
+            body: `Fixes #60 at \`${committedSha}\`.`,
+          },
+          key: 'open-pr-60',
+        });
+      } else {
+        // Suspend task via subscribe_event to wait for CI (mirrors sciencediscovery#1827)
+        message = call('subscribe_event', {
+          events: ['workflow_run'],
+          branch: 'bot/issue-60',
+          head_sha: committedSha,
+          note: 'Wait for CI workflow_run on PR #10 before concluding.',
+          timeout_seconds: 600,
+        });
+      }
+    } else {
+      if (!devFactsOnResume) {
+        devFactsOnResume = parsedPrompt.task_facts ?? null;
+      }
+      if (msgs.some(m => m.role === 'tool' && String(m.content || '').includes('unpushed_workspace_changes'))) {
+        sawUnpushedAfterResume = true;
+      }
+      run2DevStep++;
+      if (run2DevStep === 1) {
+        // Make a tracked edit after resume to prove durable branch_pushed STILL enforces unpushed_workspace_changes guard!
+        message = call('run_command', { command: "printf 'export const add = (a, b) => a + b + 0;\\n' > calc.mjs" });
+      } else if (run2DevStep === 2) {
+        message = call('submit_report', {
+          summary: 'Attempt report with unpushed post-resume edit',
+          artifacts: [{ path: 'calc.mjs', description: 'calc' }],
+        });
+      } else if (run2DevStep === 3) {
+        // Discard unintended edit and settle directly via submit_report WITHOUT re-calling push_bot_branch or POST /pulls!
+        message = call('run_command', { command: 'git checkout -- calc.mjs' });
+      } else {
+        message = call('submit_report', {
+          summary: `CI passed on PR #10 (bot/issue-60 @ ${committedSha}).`,
+          artifacts: [{ path: 'calc.mjs', description: 'Fixed add()' }],
+        });
+      }
+    }
+
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ choices: [{ message }], usage: { prompt_tokens: 10, completion_tokens: 5 } }));
+  });
+  model.listen(0, '127.0.0.1');
+  await once(model, 'listening');
+  t.after(() => new Promise(r => { model.close(r); model.closeAllConnections(); }));
+
+  fx.store.run(
+    'INSERT INTO models(id,repository_id,api_url,model_name,api_key,updated_at) VALUES(?,?,?,?,?,?)',
+    'm', '101', `http://127.0.0.1:${model.address().port}/v1`, 'fixture',
+    fx.store.secrets.seal({ value: 'model-key' }, 'model:m'), 'now',
+  );
+  fx.store.run("UPDATE policies SET model_id='m' WHERE repository_id='101'");
+
+  const commands = new TaskCommands(fx.store);
+  const operator = { id: 'op', role: 'project_admin', repositories: ['101'] };
+  const taskId = commands.api(operator, 'POST', new URL('http://local/api/tasks'), {
+    repository_id: '101',
+    request: 'Fix Issue #60',
+    target: { type: 'issue', number: 60 },
+    writes: ['pull_request'],
+    contract: { goal: 'Fix add(2, 3) === 5', scope: ['calc.mjs'], criteria: ['node --test passes'], endpoint: 'reviewable_pull_request' },
+  }).id;
+  fx.store.run("UPDATE tasks SET status='running',claim_token='claim-r1' WHERE id=?", taskId);
+  fx.store.run("INSERT OR REPLACE INTO task_claims VALUES(?,'101','claim-r1','now')", taskId);
+  authorizeKnowledgeTask(fx.store, taskId);
+
+  // Execution 1: commits, pushes, opens PR #10, and parks in waiting_event
+  const engine1 = new TaskEngine(fx.store, fx.computer, fx.apiUrl, fx.gitCache);
+  t.after(() => engine1.close());
+  await engine1.run(taskId, 'claim-r1');
+
+  const waiting = fx.store.get('SELECT * FROM tasks WHERE id=?', taskId);
+  assert.equal(waiting.status, 'waiting_event', JSON.stringify({ status: waiting.status, error: waiting.error_code }));
+  assert.equal(fx.state.prs.length, 1);
+  assert.equal(fx.state.prs[0].number, 10);
+  // During waiting_event, Issue #60 stays in development (bot-developing on, NO bot-needs-human)
+  assert.ok(fx.state.labels.some(l => l.number === 60 && l.labels.includes('bot-developing')));
+  assert.ok(!fx.state.labels.some(l => l.number === 60 && l.labels.includes('bot-needs-human')));
+
+  // Webhook arrives: workflow_run.completed success wakes the task and writes event_woken to task_history
+  const wakeRes = matchWebhookSubscriptions(
+    fx.store,
+    '101',
+    'workflow_run',
+    {
+      action: 'completed',
+      workflow_run: {
+        id: 88001,
+        name: 'CI',
+        path: '.github/workflows/ci.yml',
+        status: 'completed',
+        conclusion: 'success',
+        head_branch: 'bot/issue-60',
+        head_sha: committedSha,
+      },
+    },
+    'deliv-ci-60',
+  );
+  assert.deepEqual(wakeRes.tasksWoken, [taskId]);
+  assert.equal(fx.store.get('SELECT status FROM tasks WHERE id=?', taskId)?.status, 'queued');
+
+  // Execution 2: brand-new TaskEngine & runRequest (zero shared in-memory pushSession!)
+  phase = 2;
+  fx.store.run("UPDATE tasks SET status='running',claim_token='claim-r2' WHERE id=?", taskId);
+  fx.store.run("INSERT OR REPLACE INTO task_claims VALUES(?,'101','claim-r2','now')", taskId);
+  const engine2 = new TaskEngine(fx.store, fx.computer, fx.apiUrl, fx.gitCache);
+  t.after(() => engine2.close());
+  await engine2.run(taskId, 'claim-r2');
+
+  // Both Manager and Dev transparently received durable step history on resume!
+  for (const [label, facts] of [['Manager', managerFactsOnResume], ['Dev', devFactsOnResume]]) {
+    assert.ok(facts, `${label} must receive task facts on resumed run`);
+    assert.equal(facts.last_push?.branch, 'bot/issue-60', `${label} must see last_push`);
+    assert.equal(facts.last_push?.remote_sha, committedSha);
+    assert.equal(facts.last_push?.qa_passed, true);
+    assert.equal(facts.written_pr?.number, 10, `${label} must see written_pr`);
+    const stepTypes = (facts.recent_steps || []).map(s => s.type);
+    for (const expected of ['branch_pushed', 'pr_written', 'event_subscribed', 'event_woken']) {
+      assert.ok(stepTypes.includes(expected), `${label} recent_steps must contain ${expected}, got ${JSON.stringify(stepTypes)}`);
+    }
+  }
+
+  assert.equal(sawUnpushedAfterResume, true, 'resumed run must enforce unpushed_workspace_changes from durable branch_pushed');
+  assert.equal(qaRuns, 1, 'resumed settlement must reuse push-gate QA verdict without duplicate QA run');
+
+  const settled = fx.store.get('SELECT * FROM tasks WHERE id=?', taskId);
+  assert.equal(settled.status, 'pr_opened', JSON.stringify({ status: settled.status, error: settled.error_code }));
+  const settledRes = JSON.parse(settled.result || '{}');
+  assert.equal(settledRes.delivery, 'pull_request');
+  assert.equal(settledRes.pr_number, 10);
+  assert.equal(settledRes.pr_url, 'https://github.invalid/fixture/repo/pull/10');
+  assert.equal(settledRes.branch, 'bot/issue-60');
+  assert.equal(settledRes.sha, committedSha);
+
+  // Issue #60 progress comment & labels accurately reflect opened PR #10 (NOT "Ended (no pull request)" / bot-needs-human!)
+  const progressComment = fx.state.comments.find(c => c.issue === 60);
+  assert.ok(progressComment, 'Issue #60 progress comment must exist');
+  assert.match(progressComment.body, /Pull request #10 opened/);
+  assert.doesNotMatch(progressComment.body, /Ended \(no pull request\)|已结束（未开出 PR）/);
+  assert.ok(fx.state.labels.some(l => l.number === 60 && l.labels.includes('bot-developed')), 'must add bot-developed');
+  assert.ok(fx.state.removedLabels.some(l => l.number === 60 && l.label === 'bot-developing'), 'must remove bot-developing');
+  assert.ok(!fx.state.labels.some(l => l.number === 60 && l.labels.includes('bot-needs-human')), 'must NOT add bot-needs-human');
+
+  // read_task_history exposes the full durable step trail across pages including delivery
+  const allObs = [];
+  for (let offset = 0; offset !== null;) {
+    const page = new TaskRecords(fx.store).tool(taskId, 'read_task_history', { offset, limit: 20 });
+    allObs.push(...page.observations);
+    offset = page.next_offset;
+  }
+  const histTypes = allObs.map(o => o.type);
+  for (const expected of ['branch_pushed', 'pr_written', 'event_subscribed', 'event_woken', 'delivery']) {
+    assert.ok(histTypes.includes(expected), `read_task_history must expose ${expected}, got ${JSON.stringify(histTypes)}`);
+  }
+});
+
+test('#1543 edge cases: closed PR records pr_settlement_skipped(pr_closed), legacy Round 1 task without branch_pushed still settles pr_opened via bot_pull_requests, and Round 2+ no-push reply settles cleanly without false pr_settlement_skipped', { timeout: 240000 }, async t => {
+  const fx = await createRealGitHubFixture(t);
+
+  let scenario = 'closed-pr-run1';
+  let step = 0;
+  let committedSha = null;
+  let qaRuns = 0;
+
+  const model = createServer(async (req, res) => {
+    let raw = '';
+    for await (const c of req) raw += c;
+    const body = JSON.parse(raw);
+    const tools = (body.tools ?? []).map(x => x.function.name);
+    const msgs = body.messages ?? [];
+    const toolMsgs = msgs.filter(m => m.role === 'tool').map(m => { try { return JSON.parse(m.content); } catch { return { raw: m.content }; } });
+    let message;
+
+    if (tools.includes('submit_acceptance')) {
+      qaRuns++;
+      message = call('submit_acceptance', { pass: true, issues: [] });
+    } else if (tools.includes('delegate_role')) {
+      const delegated = toolMsgs.find(r => typeof r.result_ref === 'string');
+      message = delegated
+        ? call('nominate_delivery', { result_ref: delegated.result_ref })
+        : call('delegate_role', { role: 'dev', purpose: `Execute ${scenario}`, refs: [] });
+    } else if (scenario === 'closed-pr-run1') {
+      step++;
+      if (step === 1) {
+        message = call('run_command', {
+          command: "printf 'export const add = (a, b) => a + b;\\n' > calc.mjs && git add calc.mjs && git commit -m 'fix: issue 61' && git rev-parse HEAD",
+        });
+      } else if (step === 2) {
+        committedSha = String(toolMsgs.at(-1)?.output || '').trim().split('\n').at(-1).trim();
+        message = call('push_bot_branch', { summary: 'Fix issue 61' });
+      } else if (step === 3) {
+        message = call('github_write', {
+          method: 'POST',
+          path: '/pulls',
+          body: { title: 'fix: issue 61', head: 'bot/issue-61', base: 'main', body: `Fixes #61 at ${committedSha}` },
+          key: 'open-pr-61',
+        });
+      } else {
+        message = call('subscribe_event', { events: ['workflow_run'], branch: 'bot/issue-61', timeout_seconds: 600 });
+      }
+    } else if (scenario === 'closed-pr-run2') {
+      message = call('submit_report', { summary: 'PR was closed externally before settlement.', artifacts: [] });
+    } else if (scenario === 'legacy-run1') {
+      step++;
+      if (step === 1) {
+        message = call('run_command', {
+          command: "printf 'export const add = (a, b) => a + b;\\n' > calc.mjs && git add calc.mjs && git commit -m 'fix: issue 62' && git rev-parse HEAD",
+        });
+      } else if (step === 2) {
+        committedSha = String(toolMsgs.at(-1)?.output || '').trim().split('\n').at(-1).trim();
+        message = call('push_bot_branch', { summary: 'Fix issue 62' });
+      } else if (step === 3) {
+        message = call('github_write', {
+          method: 'POST',
+          path: '/pulls',
+          body: { title: 'fix: issue 62', head: 'bot/issue-62', base: 'main', body: `Fixes #62 at ${committedSha}` },
+          key: 'open-pr-62',
+        });
+      } else {
+        message = call('subscribe_event', { events: ['workflow_run'], branch: 'bot/issue-62', timeout_seconds: 600 });
+      }
+    } else if (scenario === 'legacy-run2') {
+      message = call('submit_report', { summary: 'Legacy task resumed after upgrade without branch_pushed row.', artifacts: [{ path: 'calc.mjs', description: 'Fixed add()' }] });
+    } else if (scenario === 'round2-no-push') {
+      message = call('submit_report', { summary: 'Answered reviewer question on PR #11 with no code changes needed.', artifacts: [] });
+    }
+
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ choices: [{ message }], usage: { prompt_tokens: 10, completion_tokens: 5 } }));
+  });
+  model.listen(0, '127.0.0.1');
+  await once(model, 'listening');
+  t.after(() => new Promise(r => { model.close(r); model.closeAllConnections(); }));
+
+  fx.store.run(
+    'INSERT INTO models(id,repository_id,api_url,model_name,api_key,updated_at) VALUES(?,?,?,?,?,?)',
+    'm', '101', `http://127.0.0.1:${model.address().port}/v1`, 'fixture',
+    fx.store.secrets.seal({ value: 'model-key' }, 'model:m'), 'now',
+  );
+  fx.store.run("UPDATE policies SET model_id='m' WHERE repository_id='101'");
+
+  const commands = new TaskCommands(fx.store);
+  const operator = { id: 'op', role: 'project_admin', repositories: ['101'] };
+
+  // --- Sub-case A: PR closed while task was suspended -> explicit pr_settlement_skipped(pr_closed) ---
+  const tClosed = commands.api(operator, 'POST', new URL('http://local/api/tasks'), {
+    repository_id: '101',
+    request: 'Fix Issue #61',
+    target: { type: 'issue', number: 61 },
+    writes: ['pull_request'],
+    contract: { goal: 'Fix add()', scope: ['calc.mjs'], criteria: ['pass'], endpoint: 'reviewable_pull_request' },
+  }).id;
+  fx.store.run("UPDATE tasks SET status='running',claim_token='c61-1' WHERE id=?", tClosed);
+  fx.store.run("INSERT OR REPLACE INTO task_claims VALUES(?,'101','c61-1','now')", tClosed);
+  authorizeKnowledgeTask(fx.store, tClosed);
+  const e1 = new TaskEngine(fx.store, fx.computer, fx.apiUrl, fx.gitCache);
+  t.after(() => e1.close());
+  await e1.run(tClosed, 'c61-1');
+  assert.equal(fx.store.get('SELECT status FROM tasks WHERE id=?', tClosed)?.status, 'waiting_event');
+
+  // Human closes PR #10 on GitHub before wakeup
+  fx.state.prs.find(p => p.number === 10).state = 'closed';
+  scenario = 'closed-pr-run2';
+  fx.store.run("UPDATE tasks SET status='running',phase='model',claim_token='c61-2',error_code=NULL WHERE id=?", tClosed);
+  fx.store.run("INSERT OR REPLACE INTO task_claims VALUES(?,'101','c61-2','now')", tClosed);
+  const e2 = new TaskEngine(fx.store, fx.computer, fx.apiUrl, fx.gitCache);
+  t.after(() => e2.close());
+  await e2.run(tClosed, 'c61-2');
+
+  const closedTask = fx.store.get('SELECT * FROM tasks WHERE id=?', tClosed);
+  assert.equal(closedTask.status, 'completed');
+  const closedSkips = fx.store.all("SELECT data FROM task_history WHERE task_id=? AND type='pr_settlement_skipped'", tClosed).map(r => JSON.parse(r.data));
+  assert.equal(closedSkips.length, 1);
+  assert.equal(closedSkips[0].reason, 'pr_closed');
+  assert.equal(closedSkips[0].pr_number, 10);
+
+  // --- Sub-case B: Legacy Round 1 task upgraded mid-wait (no branch_pushed / pr_written rows, only bot_pull_requests + branch_confirmed) ---
+  scenario = 'legacy-run1';
+  step = 0;
+  committedSha = null;
+  const tLegacy = commands.api(operator, 'POST', new URL('http://local/api/tasks'), {
+    repository_id: '101',
+    request: 'Fix Issue #62',
+    target: { type: 'issue', number: 62 },
+    writes: ['pull_request'],
+    contract: { goal: 'Fix add()', scope: ['calc.mjs'], criteria: ['pass'], endpoint: 'reviewable_pull_request' },
+  }).id;
+  fx.store.run("UPDATE tasks SET status='running',claim_token='c62-1' WHERE id=?", tLegacy);
+  fx.store.run("INSERT OR REPLACE INTO task_claims VALUES(?,'101','c62-1','now')", tLegacy);
+  authorizeKnowledgeTask(fx.store, tLegacy);
+  const e3 = new TaskEngine(fx.store, fx.computer, fx.apiUrl, fx.gitCache);
+  t.after(() => e3.close());
+  await e3.run(tLegacy, 'c62-1');
+  assert.equal(fx.store.get('SELECT status FROM tasks WHERE id=?', tLegacy)?.status, 'waiting_event');
+
+  // Delete branch_pushed & pr_written to simulate a legacy task pushed BEFORE #1543!
+  fx.store.run("DELETE FROM task_history WHERE task_id=? AND type IN ('branch_pushed','pr_written')", tLegacy);
+  const qaBeforeLegacyResume = qaRuns;
+  scenario = 'legacy-run2';
+  fx.store.run("UPDATE tasks SET status='running',phase='model',claim_token='c62-2',error_code=NULL WHERE id=?", tLegacy);
+  fx.store.run("INSERT OR REPLACE INTO task_claims VALUES(?,'101','c62-2','now')", tLegacy);
+  const e4 = new TaskEngine(fx.store, fx.computer, fx.apiUrl, fx.gitCache);
+  t.after(() => e4.close());
+  await e4.run(tLegacy, 'c62-2');
+
+  const legacySettled = fx.store.get('SELECT * FROM tasks WHERE id=?', tLegacy);
+  assert.equal(legacySettled.status, 'pr_opened', JSON.stringify({ status: legacySettled.status, error: legacySettled.error_code }));
+  const legacyRes = JSON.parse(legacySettled.result || '{}');
+  assert.equal(legacyRes.pr_number, 11);
+  assert.equal(legacyRes.branch, 'bot/issue-62');
+  assert.equal(legacyRes.sha, committedSha);
+  assert.equal(qaRuns, qaBeforeLegacyResume + 1, 'legacy resumed task without branch_pushed QA receipt must run fresh QA before settling');
+
+  // --- Sub-case C: Round 2+ continuous bot PR task with NO new push -> settles cleanly as completed, NO false pr_settlement_skipped ---
+  // Re-insert a Round 1 branch_pushed row before continuing to prove round_started_history_id isolates Round 2 from Round 1!
+  traceEvent(fx.store, tLegacy, 'branch_pushed', {
+    branch: 'bot/issue-62',
+    head_sha: committedSha,
+    remote_sha: committedSha,
+    tree_sha: 'a'.repeat(40),
+    base_branch: 'main',
+    base_sha: fx.mainSha,
+    commits_pushed: 1,
+    forced: false,
+    workflow_files: [],
+    test_command: null,
+    validation: null,
+    existing_pr_number: 11,
+    existing_pr_url: 'https://github.invalid/fixture/repo/pull/11',
+    commit_ancestry_verified: true,
+    qa_verdict: null,
+    qa_candidate_id: null,
+    qa_policy_hash: null,
+    round: 1,
+  });
+  fx.store.run('DELETE FROM task_claims WHERE task_id=?', tLegacy);
+  assert.equal(continueDevelopmentTask(fx.store, tLegacy, undefined, { trigger: { event: 'issue_comment', reason: 'question' } }, 'Answer reviewer question'), true);
+
+  scenario = 'round2-no-push';
+  fx.store.run("UPDATE tasks SET status='running',claim_token='c62-r2' WHERE id=?", tLegacy);
+  fx.store.run("INSERT OR REPLACE INTO task_claims VALUES(?,'101','c62-r2','now')", tLegacy);
+  const e5 = new TaskEngine(fx.store, fx.computer, fx.apiUrl, fx.gitCache);
+  t.after(() => e5.close());
+  await e5.run(tLegacy, 'c62-r2');
+
+  const round2Done = fx.store.get('SELECT * FROM tasks WHERE id=?', tLegacy);
+  assert.equal(round2Done.status, 'completed', JSON.stringify({ status: round2Done.status, error: round2Done.error_code }));
+  assert.equal(JSON.parse(round2Done.result || '{}').delivery, 'report');
+  const round2Floor = JSON.parse(round2Done.input || '{}').round_started_history_id;
+  const round2Skips = fx.store.all("SELECT id FROM task_history WHERE task_id=? AND id>? AND type='pr_settlement_skipped'", tLegacy, round2Floor);
+  assert.equal(round2Skips.length, 0, 'Round 2+ no-push reply round must NOT emit false pr_settlement_skipped');
 });

@@ -422,3 +422,55 @@ test('stopped milestone renders structured candidate options with pros/cons and 
   assert.doesNotMatch(singleBody, /\*\*Candidate options\*\*/);
   assert.match(singleBody, /\*\*Reason\*\*: The GitHub App installation lacks Workflows: Read and write\./);
 });
+
+test('completed task missing result.pr_url yet owning an open bot PR in bot_pull_requests never misreports no-PR or adds bot-needs-human (#1543)', async t => {
+  const f = await fixture(t);
+  const openTask = f.task();
+  startProgress(f.h.store, openTask, f.issue);
+  await settleProgress(f.h.store, openTask.id, f.github);
+  assert.deepEqual(f.state.labels, ['bot-developing']);
+
+  // Seed an open PR owned by this task in bot_pull_requests + bot_pr_states, while tasks.result lacks pr_url.
+  f.h.store.run(
+    "INSERT INTO bot_pull_requests(repository_id,number,pr_id,author_id,head_repository_id,branch,sha,source_task_id,revisions) VALUES('101',42,'9042','999','101','bot/issue-5',?,?,0)",
+    'a'.repeat(40),
+    openTask.id,
+  );
+  f.h.store.run(
+    "INSERT INTO bot_pr_states(repository_id,number,state,draft,base_ref,base_sha,head_sha,html_url,updated_at) VALUES('101',42,'open',0,'main',?,?,?,?)",
+    '0'.repeat(40),
+    'a'.repeat(40),
+    'https://github.invalid/fixture/project-101/pull/42',
+    new Date().toISOString(),
+  );
+  f.set(openTask.id, { status: 'completed', result: JSON.stringify({ delivery: 'report', summary: 'CI passed on PR #42.' }) });
+
+  assert.equal(await settleProgress(f.h.store, openTask.id, f.github), true);
+  assert.deepEqual(f.state.labels, ['bot-developed']);
+  const openComment = f.state.comments.at(-1).body;
+  assert.match(openComment, /\*\*Status\*\*: Pull request #42 opened/);
+  assert.match(openComment, /\[#42\]\(https:\/\/github\.invalid\/fixture\/project-101\/pull\/42\)/);
+  assert.doesNotMatch(openComment, /Ended \(no pull request\)/);
+
+  // If the owned PR is closed, the safety net must NOT falsely report an opened PR.
+  f.state.labels = [];
+  const closedTask = f.task();
+  startProgress(f.h.store, closedTask, f.issue);
+  await settleProgress(f.h.store, closedTask.id, f.github);
+  f.h.store.run(
+    "INSERT INTO bot_pull_requests(repository_id,number,pr_id,author_id,head_repository_id,branch,sha,source_task_id,revisions) VALUES('101',43,'9043','999','101','bot/issue-5-closed',?,?,0)",
+    'b'.repeat(40),
+    closedTask.id,
+  );
+  f.h.store.run(
+    "INSERT INTO bot_pr_states(repository_id,number,state,draft,base_ref,base_sha,head_sha,html_url,updated_at) VALUES('101',43,'closed',0,'main',?,?,?,?)",
+    '0'.repeat(40),
+    'b'.repeat(40),
+    'https://github.invalid/fixture/project-101/pull/43',
+    new Date().toISOString(),
+  );
+  f.set(closedTask.id, { status: 'completed', result: JSON.stringify({ delivery: 'report', summary: 'PR #43 was closed.' }) });
+  assert.equal(await settleProgress(f.h.store, closedTask.id, f.github), true);
+  assert.deepEqual(f.state.labels, ['bot-needs-human']);
+  assert.match(f.state.comments.at(-1).body, /\*\*Status\*\*: Ended \(no pull request\)/);
+});
