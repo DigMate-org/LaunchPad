@@ -1,6 +1,6 @@
 import { configuredRedactor, configuredRedactorFingerprint, publicContent, publicText, registeredRedactor } from '../core/redaction.js';
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { readFile, mkdir, mkdtemp, rm } from 'node:fs/promises';
+import { readFile, mkdir, mkdtemp, rename, rm, writeFile } from 'node:fs/promises';
 import { pathToFileURL } from 'node:url';
 import { resolve, join, extname } from 'node:path';
 import { execFile } from 'node:child_process';
@@ -9,6 +9,11 @@ import type { Store, Row } from '../storage/database.js';
 import { GitHub, revokeInstallationToken } from '../github/client.js';
 import { Redactor } from '../agent/common.js';
 import { fail } from '../core/security.js';
+import {
+  normalizeStoredBoardConfig,
+  readProjectBoardSettings,
+  type ProjectBoardConfig,
+} from './config.js';
 import {
   configurePublicBoard,
   parseBoardScopes,
@@ -28,6 +33,10 @@ import {
 const run = promisify(execFile);
 // checks: what a scheduled run reports in its check runs (#938); dropped where the installation does not grant it.
 const readPermissions = { contents: 'read', issues: 'read', pull_requests: 'read', actions: 'read', checks: 'read', metadata: 'read' };
+export interface CollectorBoardConfig extends ProjectBoardConfig {
+  revision: number;
+  internal_contributors_explicit?: boolean;
+}
 export interface Collection {
   repository: Row;
   token: string;
@@ -38,6 +47,10 @@ export interface Collection {
   prevDirectory?: string;
   dirtyScopes?: readonly BoardScope[];
   reconcileMs?: number;
+  boardConfig?: CollectorBoardConfig;
+}
+export interface ServeBoardOptions {
+  independentHost?: boolean;
 }
 export interface PublicBoardsOptions {
   cooldownMs?: number;
@@ -61,6 +74,14 @@ export async function collectBoard(input: Collection): Promise<void> {
   if (input.prevDirectory) env.BOT_PUBLIC_BOARD_PREV_DIR = input.prevDirectory;
   if (input.dirtyScopes?.length) env.BOT_PUBLIC_BOARD_DIRTY_SCOPES = input.dirtyScopes.join(',');
   env.BOT_PUBLIC_BOARD_RECONCILE_MS = String(input.reconcileMs ?? resolveBoardReconcileMs());
+  if (input.boardConfig) {
+    await mkdir(input.stateDirectory, { recursive: true });
+    const configPath = join(input.stateDirectory, '.board-config.json');
+    const tmpPath = `${configPath}.${process.pid}.${Math.random().toString(16).slice(2, 10)}.tmp`;
+    await writeFile(tmpPath, JSON.stringify(input.boardConfig), 'utf8');
+    await rename(tmpPath, configPath);
+    env.BOT_PUBLIC_BOARD_CONFIG_FILE = configPath;
+  }
   await run(process.execPath, [resolve('public-board/collect.mjs'), String(input.repository.full_name), input.directory, input.stateDirectory],
     { env, timeout: 12 * 60_000, maxBuffer: 1024 * 1024 });
 }
@@ -119,6 +140,7 @@ export class PublicBoards {
         await mkdir(root, { recursive: true }); staging = await mkdtemp(join(root, 'snapshot-'));
         const prevDirectory = job.active_path ? String(job.active_path) : undefined;
         const dirtyScopes = parseBoardScopes(job.dirty_scopes);
+        const settings = readProjectBoardSettings(this.store, String(repo.repository_id), String(repo.full_name));
         await this.collector({
           repository: repo,
           token: github.token,
@@ -129,6 +151,11 @@ export class PublicBoards {
           prevDirectory,
           dirtyScopes,
           reconcileMs: this.reconcileMs(),
+          boardConfig: {
+            ...settings.config,
+            revision: settings.revision,
+            internal_contributors_explicit: settings.internal_contributors_explicit,
+          },
         });
         // Redact new files, reuse unchanged historical shards via hard links, and validate snapshot scope off the main thread.
         const fingerprint = configuredRedactorFingerprint(this.store);
@@ -180,7 +207,7 @@ export class PublicBoards {
     }
   }
   async close(): Promise<void> { clearInterval(this.timer); await this.running; }
-  async serve(req: IncomingMessage, res: ServerResponse, url: URL): Promise<boolean> {
+  async serve(req: IncomingMessage, res: ServerResponse, url: URL, serveOptions: ServeBoardOptions = {}): Promise<boolean> {
     const path = url.pathname;
     if (!/^\/(dashboard|boards)(\/|$)/.test(path)) return false;
     if (!['GET', 'HEAD'].includes(req.method || '')) return fail(404, 'not_found');
@@ -220,7 +247,8 @@ export class PublicBoards {
           const snapshot = await loadOptional<{ generated_at?: string }>(row, 'board/data/snapshot.json');
           if (snapshot.ok) generatedAt = snapshot.data.generated_at ?? null;
         }
-        return { repository: { name: row.full_name }, label: row.full_name, boardUrl: `/boards/${String(row.full_name).toLowerCase()}/`, generatedAt };
+        const { config } = normalizeStoredBoardConfig(row.board_config_json, String(row.full_name));
+        return { repository: { name: row.full_name }, label: config.title_label || row.full_name, boardUrl: `/boards/${String(row.full_name).toLowerCase()}/`, generatedAt };
       }));
       const html = renderIndex(publicContent(rows, configuredRedactor(this.store)));
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); res.end(req.method === 'HEAD' ? undefined : html); return true;
@@ -240,6 +268,8 @@ export class PublicBoards {
         if (!path.endsWith('/') && !board![2]) { res.writeHead(308, { Location: `/boards/${key}/` }); res.end(); return true; }
         let asset: string;
         try { asset = decodeURIComponent(board![2] || 'index.html'); } catch { return fail(404, 'not_found'); }
+        // Custom static sub-apps (/boards/<owner>/<repo>/apps/*) require an independent board origin; reject on shared host.
+        if (/^apps(?:\/|$)/.test(asset) && !serveOptions.independentHost) return fail(404, 'not_found');
         if (/^[a-z0-9-]+\.(html|css|js)$/.test(asset)) file = resolve('public-board/single-repo/static', asset);
         else {
           // Only exported evidence is reachable. Collector state and arbitrary filesystem paths never are.

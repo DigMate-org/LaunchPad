@@ -9,7 +9,7 @@ import { PublicBoards } from '../../dist/public-board/service.js';
 import { commitInstallationProjection } from '../../dist/installations/projection.js';
 
 const privateKey = generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey.export({ type: 'pkcs8', format: 'pem' });
-export async function publicBoardFixture(t, collector, options = {}) {
+export async function publicBoardFixture(t, collector, options = {}, extraServer = undefined) {
   const boardOptions = { cooldownMs: 0, ...options };
   // extraRuns, jobs (by run id), checkRuns (by check suite id), artifacts (by run id) and blobs (by artifact id): what
   // a test adds to the one CI run every fixture repository has, such as scheduled runs and the results they report.
@@ -54,7 +54,8 @@ export async function publicBoardFixture(t, collector, options = {}) {
   const directory = mkdtempSync(join(tmpdir(), 'public-boards-'));
   let boards;
   const h = await harness(t, undefined, store => ({ githubUrl: api,
-    boards: boards = new PublicBoards(store, directory, api, collector, boardOptions) }));
+    boards: boards = new PublicBoards(store, directory, api, collector, boardOptions),
+    ...(typeof extraServer === 'function' ? extraServer(store) : extraServer || {}) }));
   const stop = h.stop; h.stop = async () => { await boards.close(); await stop(); };
   // A service restart preserves snapshots; remove them only when the entire test finishes.
   t.after(() => rmSync(directory, { recursive: true, force: true }));

@@ -1,10 +1,28 @@
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { rename, rm, writeFile } from 'node:fs/promises';
+import { readFile, rename, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { collectRepo } from './scripts/collect.mjs';
 import { GitHubClient } from './scripts/lib/github.mjs';
 import { loadConfig } from './scripts/lib/config.mjs';
+
+async function loadBoardConfig() {
+  const file = process.env.BOT_PUBLIC_BOARD_CONFIG_FILE?.trim();
+  const inline = process.env.BOT_PUBLIC_BOARD_CONFIG_JSON?.trim();
+  let raw = '';
+  if (file) {
+    try { raw = await readFile(file, 'utf8'); } catch { raw = ''; }
+  } else if (inline) {
+    raw = inline;
+  }
+  if (!raw) return {};
+  try {
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+  } catch {
+    return {};
+  }
+}
 
 const [full, output, state] = process.argv.slice(2), [owner, name] = full.split('/');
 const reconcileRaw = process.env.BOT_PUBLIC_BOARD_RECONCILE_MS?.trim();
@@ -17,6 +35,7 @@ if (reconcileRaw !== undefined && reconcileRaw !== '') {
   fullReconcileMs = parsed;
 }
 process.chdir(import.meta.dirname);
+const boardConfig = await loadBoardConfig();
 const writeAtomic = async (name, value) => {
   const target = path.join(output, name), tmp = `${target}.${process.pid}.tmp`;
   await writeFile(tmp, JSON.stringify(value));
@@ -32,7 +51,15 @@ const dirtyScopes = process.env.BOT_PUBLIC_BOARD_DIRTY_SCOPES
 const cfg = loadConfig(prevDir ? path.join(prevDir, 'public/data') : path.join(output, 'public/data'));
 // Classification rules are unchanged; collect only this installation's repository with its own token.
 cfg.outDir = path.join(output, 'public/data');
-cfg.config.internalContributors = { [full]: cfg.config.internalContributors[full] || [] };
+if (typeof boardConfig.stale_days === 'number' && Number.isSafeInteger(boardConfig.stale_days) && boardConfig.stale_days >= 1) {
+  cfg.config.longOpenIssueDays = boardConfig.stale_days;
+}
+const configuredContributors = Array.isArray(boardConfig.internal_contributors)
+  ? boardConfig.internal_contributors.filter(v => typeof v === 'string' && v.trim()).map(v => v.trim())
+  : null;
+cfg.config.internalContributors = {
+  [full]: configuredContributors !== null ? configuredContributors : (cfg.config.internalContributors[full] || []),
+};
 const summary = await collectRepo(
   { owner, name, fullName: full },
   cfg,

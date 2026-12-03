@@ -1,4 +1,5 @@
 """Run the incremental public exporter against bot-owned local state."""
+import json
 import os
 from pathlib import Path
 import shutil
@@ -10,6 +11,8 @@ from gsb.sync import Sync
 from gsb.incremental_project import build_snapshot
 from gsb.history import encode, read_json
 
+BUILTIN_TAB_IDS = ("overview", "issues", "prs", "ci")
+
 
 def write_atomic(path: Path, content: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -18,11 +21,51 @@ def write_atomic(path: Path, content: str) -> None:
     os.replace(tmp, path)
 
 
+def load_board_config() -> dict:
+    config_file = os.environ.get("BOT_PUBLIC_BOARD_CONFIG_FILE", "").strip()
+    inline = os.environ.get("BOT_PUBLIC_BOARD_CONFIG_JSON", "").strip()
+    raw = ""
+    if config_file:
+        try:
+            raw = Path(config_file).read_text(encoding="utf-8")
+        except OSError:
+            raw = ""
+    elif inline:
+        raw = inline
+    if not raw:
+        return {}
+    try:
+        parsed = json.loads(raw)
+        return parsed if isinstance(parsed, dict) else {}
+    except ValueError:
+        return {}
+
+
+def normalize_builtin_tabs(raw) -> list[dict]:
+    seen = set()
+    out = []
+    if isinstance(raw, list):
+        for entry in raw:
+            if not isinstance(entry, dict):
+                continue
+            tab_id = entry.get("id")
+            if isinstance(tab_id, str) and tab_id in BUILTIN_TAB_IDS and tab_id not in seen:
+                seen.add(tab_id)
+                out.append({"id": tab_id, "enabled": entry.get("enabled") is not False})
+    for tab_id in BUILTIN_TAB_IDS:
+        if tab_id not in seen:
+            out.append({"id": tab_id, "enabled": True})
+    if not any(item["enabled"] for item in out):
+        out[0]["enabled"] = True
+    return out
+
+
 github.API_ROOT = os.environ.get("BOT_GITHUB_API_URL", "https://api.github.com").rstrip("/")
 repo, output, state = sys.argv[1:]
 output, state = Path(output), Path(state)
 prev_env = os.environ.get("BOT_PUBLIC_BOARD_PREV_DIR", "")
 prev_dir = Path(prev_env) if prev_env else None
+board_config = load_board_config()
 state.mkdir(parents=True, exist_ok=True)
 # What only the removed gate, coverage and E2E views (#938) produced goes, in the published copy and private state alike.
 for retired in (output / "board/e2e", output / "board/data/e2e", state / "site/data/e2e", state / "e2e"):
@@ -30,7 +73,7 @@ for retired in (output / "board/e2e", output / "board/data/e2e", state / "site/d
 for retired in (state / ".sync/tagged.json", state / ".sync/coverage.json", state / ".sync/coverage-sources.json"):
     retired.unlink(missing_ok=True)
 gh = github.GitHub(os.environ["GITHUB_TOKEN"], timeout=30)
-sync = Sync(gh, state, repo).collect()
+sync = Sync(gh, state, repo, settings=board_config).collect()
 prev_snapshot_path = (prev_dir / "board/data/snapshot.json") if prev_dir else None
 prev_snapshot = read_json(prev_snapshot_path, None) if (prev_snapshot_path and prev_snapshot_path.is_file()) else None
 snapshot = build_snapshot(sync, old_snapshot=prev_snapshot)
@@ -38,6 +81,20 @@ snapshot = build_snapshot(sync, old_snapshot=prev_snapshot)
 # finalizer hard-link it directly instead of rewriting and re-redacting several megabytes of JSON.
 if not (prev_snapshot is not None and snapshot is prev_snapshot):
     write_atomic(output / "board/data/snapshot.json", encode(snapshot))
+raw_title = board_config.get("title_label")
+title_label = raw_title.strip() if isinstance(raw_title, str) and raw_title.strip() else None
+raw_rev = board_config.get("revision")
+revision = raw_rev if isinstance(raw_rev, int) and not isinstance(raw_rev, bool) and raw_rev >= 1 else 1
+manifest = {
+    "schema": "launchpad.board-manifest/v1",
+    "repository": repo,
+    "title_label": title_label,
+    "revision": revision,
+    "generated_at": snapshot.get("generated_at"),
+    "builtin_tabs": normalize_builtin_tabs(board_config.get("builtin_tabs")),
+    "extensions": [],
+}
+write_atomic(output / "board/data/manifest.json", encode(manifest))
 # If there is no previous published history tree to inherit from (e.g. retrying after an interrupted initial run),
 # seed exported history shards from private state before applying this run's changed files.
 if not (prev_dir and (prev_dir / "board/data/history/manifest.json").is_file()):

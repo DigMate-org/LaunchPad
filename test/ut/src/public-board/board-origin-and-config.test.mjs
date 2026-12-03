@@ -1,0 +1,261 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { parse as parseYaml } from 'yaml';
+import { Store } from '../../../../dist/storage/database.js';
+import {
+  deploymentBoardOrigin,
+  hostMatchesOrigin,
+  originHostname,
+  parseHostHeader,
+  sameOriginHostname,
+} from '../../../../dist/onboarding/public-url.js';
+import {
+  BUILTIN_BOARD_TABS,
+  defaultProjectBoardConfig,
+  normalizeStoredBoardConfig,
+  parseProjectBoardConfigInput,
+  readProjectBoardSettings,
+} from '../../../../dist/public-board/config.js';
+import {
+  boardOriginView,
+  boardStatus,
+  configurePublicBoard,
+  independentBoardOrigin,
+  publishedRepositories,
+} from '../../../../dist/public-board/state.js';
+
+test('BOT_PUBLIC_BOARD_ORIGIN validates format, rejects console hostname collisions, and is wired in compose.yaml', () => {
+  assert.equal(deploymentBoardOrigin({}), undefined);
+  assert.equal(deploymentBoardOrigin({ BOT_PUBLIC_BOARD_ORIGIN: '   ' }), undefined);
+  assert.equal(deploymentBoardOrigin({ BOT_PUBLIC_BOARD_ORIGIN: 'https://boards.example.com/' }), 'https://boards.example.com');
+  assert.equal(deploymentBoardOrigin({ BOT_PUBLIC_BOARD_ORIGIN: 'https://boards.example.com' }, 'https://bot.example.com'), 'https://boards.example.com');
+  // Local dev/test allows localhost vs 127.0.0.1 because they are distinct hostnames and do not share cookies.
+  assert.equal(deploymentBoardOrigin({ BOT_PUBLIC_BOARD_ORIGIN: 'http://localhost:8791' }, 'http://127.0.0.1:8791'), 'http://localhost:8791');
+  assert.equal(deploymentBoardOrigin({ BOT_PUBLIC_BOARD_ORIGIN: 'http://127.0.0.1:8791' }, 'http://localhost:8791'), 'http://127.0.0.1:8791');
+
+  // Same hostname (even with different ports or casing) is rejected to prevent cookie sharing across ports.
+  for (const [board, consoleOrigin] of [
+    ['https://bot.example.com', 'https://bot.example.com'],
+    ['https://BOT.EXAMPLE.COM', 'https://bot.example.com'],
+    ['https://bot.example.com:8443', 'https://bot.example.com'],
+    ['http://127.0.0.1:8792', 'http://127.0.0.1:8791'],
+  ]) {
+    assert.throws(
+      () => deploymentBoardOrigin({ BOT_PUBLIC_BOARD_ORIGIN: board }, consoleOrigin),
+      /different hostname/,
+      `${board} vs ${consoleOrigin}`,
+    );
+  }
+
+  for (const bad of [
+    'http://boards.example.com',
+    'https://boards.example.com/path',
+    'https://boards.example.com?a=1',
+    'https://user:pass@boards.example.com',
+    'not-a-url',
+    'http://192.168.1.5:8791',
+  ]) {
+    assert.throws(() => deploymentBoardOrigin({ BOT_PUBLIC_BOARD_ORIGIN: bad }), /BOT_PUBLIC_BOARD_ORIGIN/, bad);
+  }
+
+  const compose = parseYaml(readFileSync('docker/compose.yaml', 'utf8'));
+  const botEnv = compose?.services?.bot?.environment ?? {};
+  assert.equal(botEnv.BOT_PUBLIC_BOARD_ORIGIN, '${BOT_PUBLIC_BOARD_ORIGIN:-}');
+});
+
+test('Host header parsing and hostname matching handle ports, casing, trailing dots, and malformed inputs', () => {
+  assert.deepEqual(parseHostHeader('Boards.Example.COM:443'), { host: 'boards.example.com:443', hostname: 'boards.example.com' });
+  assert.deepEqual(parseHostHeader('boards.example.com.'), { host: 'boards.example.com.', hostname: 'boards.example.com' });
+  assert.deepEqual(parseHostHeader('localhost:8791'), { host: 'localhost:8791', hostname: 'localhost' });
+  for (const bad of [undefined, '', '  ', 'evil.com/path', 'user@boards.example.com', 'a b.com', 'boards.example.com\r\nX-Test: 1']) {
+    assert.equal(parseHostHeader(bad), null, String(bad));
+  }
+
+  assert.equal(originHostname('https://Boards.Example.com.'), 'boards.example.com');
+  assert.equal(sameOriginHostname('https://boards.example.com', 'https://BOARDS.example.com:8443'), true);
+  assert.equal(sameOriginHostname('https://boards.example.com', 'https://bot.example.com'), false);
+  assert.equal(hostMatchesOrigin('boards.example.com', 'https://boards.example.com'), true);
+  assert.equal(hostMatchesOrigin('BOARDS.EXAMPLE.COM:443', 'https://boards.example.com'), true);
+  assert.equal(hostMatchesOrigin('bot.example.com', 'https://boards.example.com'), false);
+  assert.equal(hostMatchesOrigin('localhost:12345', 'http://localhost:12345'), true);
+  assert.equal(hostMatchesOrigin('127.0.0.1:12345', 'http://localhost:12345'), false);
+});
+
+test('parseProjectBoardConfigInput validates bounds, rejects invalid fields, and round-trips non-default back to default', () => {
+  const base = defaultProjectBoardConfig();
+  assert.deepEqual(base, {
+    title_label: null,
+    stale_days: 30,
+    review_sla_days: 3,
+    pr_idle_days: 14,
+    branch_lines: [],
+    internal_contributors: [],
+    builtin_tabs: BUILTIN_BOARD_TABS.map(id => ({ id, enabled: true })),
+  });
+
+  // Update every field to non-default values.
+  const custom = parseProjectBoardConfigInput({
+    expected_revision: 1,
+    title_label: '  Staging Board  ',
+    stale_days: 14,
+    review_sla_days: 5,
+    pr_idle_days: 21,
+    branch_lines: [
+      { key: 'release-1-2', ref: 'release/1.2', historical_refs: [{ ref: 'v1.2', before: '2026-06-01T00:00:00+08:00' }] },
+      { key: 'dev', ref: 'develop' },
+    ],
+    internal_contributors: ['Alice', 'bob', 'alice', 'bot-helper[bot]'],
+    builtin_tabs: [
+      { id: 'ci', enabled: true },
+      { id: 'overview', enabled: true },
+      { id: 'prs', enabled: false },
+      { id: 'issues', enabled: true },
+    ],
+  }, base);
+  assert.equal(custom.title_label, 'Staging Board');
+  assert.equal(custom.stale_days, 14);
+  assert.equal(custom.review_sla_days, 5);
+  assert.equal(custom.pr_idle_days, 21);
+  assert.deepEqual(custom.branch_lines, [
+    { key: 'release-1-2', ref: 'release/1.2', historical_refs: [{ ref: 'v1.2', before: '2026-05-31T16:00:00Z' }] },
+    { key: 'dev', ref: 'develop' },
+  ]);
+  assert.deepEqual(custom.internal_contributors, ['Alice', 'bob', 'bot-helper[bot]']);
+  assert.deepEqual(custom.builtin_tabs, [
+    { id: 'ci', enabled: true },
+    { id: 'overview', enabled: true },
+    { id: 'prs', enabled: false },
+    { id: 'issues', enabled: true },
+  ]);
+
+  // Omitting untouched fields preserves saved values without overwriting them.
+  const partial = parseProjectBoardConfigInput({ expected_revision: 2, stale_days: 45 }, custom);
+  assert.equal(partial.stale_days, 45);
+  assert.equal(partial.title_label, 'Staging Board');
+  assert.deepEqual(partial.branch_lines, custom.branch_lines);
+  assert.deepEqual(partial.internal_contributors, custom.internal_contributors);
+  assert.deepEqual(partial.builtin_tabs, custom.builtin_tabs);
+
+  // Explicit reset back to defaults round-trips cleanly.
+  const reverted = parseProjectBoardConfigInput({
+    expected_revision: 3,
+    title_label: '',
+    stale_days: 30,
+    review_sla_days: 3,
+    pr_idle_days: 14,
+    branch_lines: [],
+    internal_contributors: [],
+    builtin_tabs: BUILTIN_BOARD_TABS.map(id => ({ id, enabled: true })),
+  }, partial);
+  assert.deepEqual(reverted, base);
+
+  // Strict rejections for unknown fields, out-of-range values, duplicates, and all-tabs-disabled.
+  const badCases = [
+    [{ unknown_field: 1 }, /unknown_field|unexpected/i],
+    [{ title_label: 'a'.repeat(65) }, /invalid_board_title_label/],
+    [{ title_label: 'bad\nline' }, /invalid_board_title_label/],
+    [{ stale_days: 0 }, /invalid_board_stale_days/],
+    [{ stale_days: 3651 }, /invalid_board_stale_days/],
+    [{ stale_days: 7.5 }, /invalid_board_stale_days/],
+    [{ review_sla_days: 0 }, /invalid_board_review_sla_days/],
+    [{ review_sla_days: 366 }, /invalid_board_review_sla_days/],
+    [{ pr_idle_days: 0 }, /invalid_board_pr_idle_days/],
+    [{ pr_idle_days: 3651 }, /invalid_board_pr_idle_days/],
+    [{ branch_lines: [{ key: 'BadKey', ref: 'main' }] }, /invalid_branch_line_key/],
+    [{ branch_lines: [{ key: 'rel', ref: 'bad ref' }] }, /invalid_branch_line_ref/],
+    [{ branch_lines: [{ key: 'rel', ref: 'a..b' }] }, /invalid_branch_line_ref/],
+    [{ branch_lines: [{ key: 'dup', ref: 'r1' }, { key: 'dup', ref: 'r2' }] }, /duplicate_branch_line_key/],
+    [{ branch_lines: [{ key: 'k1', ref: 'same' }, { key: 'k2', ref: 'same' }] }, /duplicate_branch_line_ref/],
+    [{ branch_lines: [{ key: 'rel', ref: 'release/1', historical_refs: [{ ref: 'old', before: '2026-01-01' }] }] }, /invalid_branch_line_historical_refs/],
+    [{ branch_lines: Array.from({ length: 21 }, (_, i) => ({ key: `k${i}`, ref: `r/${i}` })) }, /invalid_branch_lines/],
+    [{ internal_contributors: ['bad login!'] }, /invalid_internal_contributors/],
+    [{ internal_contributors: Array.from({ length: 501 }, (_, i) => `user${i}`) }, /invalid_internal_contributors/],
+    [{ builtin_tabs: [{ id: 'overview', enabled: true }] }, /invalid_builtin_tabs/],
+    [{ builtin_tabs: [
+      { id: 'overview', enabled: false },
+      { id: 'issues', enabled: false },
+      { id: 'prs', enabled: false },
+      { id: 'ci', enabled: false },
+    ] }, /at_least_one_tab_required/],
+  ];
+  for (const [input, pattern] of badCases) {
+    assert.throws(() => parseProjectBoardConfigInput(input, base), pattern, JSON.stringify(input));
+  }
+
+  // Corrupt stored config_json degrades safely to defaults instead of throwing.
+  const corrupt = normalizeStoredBoardConfig('{not-valid-json');
+  assert.deepEqual(corrupt.config, base);
+  const allOff = normalizeStoredBoardConfig(JSON.stringify({
+    builtin_tabs: BUILTIN_BOARD_TABS.map(id => ({ id, enabled: false })),
+  }));
+  assert.equal(allOff.config.builtin_tabs[0].enabled, true, 'corrupt all-disabled tabs keep first tab visible');
+});
+
+test('upgrading legacy public_board_settings preserves explicit visibility and separates config-only edits from visibility overrides', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'board-migration-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const dbPath = join(dir, 'control.sqlite');
+
+  // Seed a pre-Phase-1 legacy database with the original 2-column public_board_settings table.
+  const raw = new DatabaseSync(dbPath);
+  raw.exec(`
+    CREATE TABLE public_board_settings(repository_id TEXT PRIMARY KEY, enabled INTEGER NOT NULL CHECK(enabled IN (0,1)));
+    INSERT INTO public_board_settings(repository_id, enabled) VALUES('101', 1), ('202', 0);
+  `);
+  raw.close();
+
+  const store = new Store(dbPath, Buffer.alloc(32, 9));
+  t.after(() => store.close());
+
+  // Legacy rows get enabled_explicit=1, config_json='{}', revision=1.
+  const r101 = readProjectBoardSettings(store, '101');
+  assert.equal(r101.enabled_explicit, true);
+  assert.equal(r101.enabled, true);
+  assert.equal(r101.revision, 1);
+  assert.deepEqual(r101.config, defaultProjectBoardConfig());
+
+  const r202 = readProjectBoardSettings(store, '202');
+  assert.equal(r202.enabled_explicit, true);
+  assert.equal(r202.enabled, false);
+
+  const accountId = 'a'.repeat(48);
+  store.run(
+    `INSERT INTO accounts(id,name,type,credentials,created_at) VALUES(?,?,'bot_account',?,?)`,
+    accountId, 'Bot', store.secrets.seal({ token: 'secret-token' }, `account:${accountId}`), new Date().toISOString(),
+  );
+  const now = new Date().toISOString();
+  // 101: private repo with explicit enabled=1 (must stay published).
+  // 202: public repo with explicit enabled=0 (must stay hidden).
+  // 303: public repo with config_json saved (enabled_explicit=0) -> published while public, stops when turned private.
+  store.run(`INSERT INTO installed_repositories(account_id,repository_id,installation_id,full_name,owner_id,owner_login,private,installed,synced_at) VALUES
+    (?,'101','1','octo/explicit-on','10','octo',1,1,?),
+    (?,'202','1','octo/explicit-off','10','octo',0,1,?),
+    (?,'303','1','octo/config-only','10','octo',0,1,?)`, accountId, now, accountId, now, accountId, now);
+  store.run(
+    `INSERT INTO public_board_settings(repository_id,enabled,enabled_explicit,config_json,revision) VALUES('303',0,0,?,2)`,
+    JSON.stringify({ stale_days: 10 }),
+  );
+
+  assert.deepEqual(publishedRepositories(store).map(r => String(r.repository_id)), ['303', '101']);
+
+  // Turning 303 private automatically removes it because enabled_explicit=0 (config edit did NOT grant public visibility).
+  store.run("UPDATE installed_repositories SET private=1 WHERE repository_id='303'");
+  assert.deepEqual(publishedRepositories(store).map(r => String(r.repository_id)), ['101']);
+
+  // Independent board origin priority: console setting overrides env deployment origin; boardStatus prefers it over onboarding.public.
+  store.run("INSERT INTO settings VALUES('onboarding.public',?)", JSON.stringify({ origin: 'https://bot.example.com' }));
+  configurePublicBoard(store, { publicBoardOrigin: 'https://env-boards.example.com' });
+  assert.equal(independentBoardOrigin(store), 'https://env-boards.example.com');
+  assert.equal(boardOriginView(store).source, 'deployment');
+  assert.equal(boardStatus(store, '101').url, 'https://env-boards.example.com/boards/octo/explicit-on/');
+
+  store.run("INSERT INTO settings VALUES('public_board.origin',?)", JSON.stringify({ origin: 'https://saved-boards.example.com', checked_at: now }));
+  assert.equal(independentBoardOrigin(store), 'https://saved-boards.example.com');
+  assert.equal(boardOriginView(store).source, 'console');
+  assert.equal(boardStatus(store, '101').url, 'https://saved-boards.example.com/boards/octo/explicit-on/');
+});

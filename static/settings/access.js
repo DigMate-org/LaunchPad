@@ -1,12 +1,72 @@
+const accessOriginErrorHints = {
+  board_origin_must_differ_from_console: '公开看板独立域名必须与控制台公网地址使用不同的主机名，才能实现浏览器跨 Origin 隔离。',
+  public_https_origin_required: '请填写完整的公网 HTTPS 域名（如 https://boards.example.com），不能包含路径、查询参数或凭据。',
+  public_address_required: '目标域名解析到私网或回环地址，已拒绝探测。',
+  webhook_probe_failed: '探针校验未通过：请确认该域名已正确转发到当前 launchpad 实例的 8791 端口且不发生重定向。',
+  public_webhook_unreachable: '无法连接到目标域名，请检查 DNS、TLS 证书与反向代理 / Tunnel 路由配置。',
+};
+function accessOriginError(err) {
+  const code = err?.code || '';
+  if (Object.hasOwn(accessOriginErrorHints, code)) return accessOriginErrorHints[code];
+  return readErrorText(err);
+}
 function addressBody(view, redraw) {
   const saved = view.onboarding.public_address, origin = input('origin', saved?.origin || '', { type: 'url', placeholder: 'https://你的域名，不带路径' });
   return [saved ? facts([['已验证地址', saved.origin], ['检查时间', timestamp(saved.checked_at)]]) : note('还没有验证过的公网地址。'),
     note('这是 Bot 唯一的公网入口：GitHub 把 webhook 送到这里，用户也从这里登录控制台，都到达本机业务端口 8791。检查会核对当前实例的一次性凭证，拒绝重定向、其他实例和私网地址。改了地址后：到「机器人账号」点当前 App 的「重新检查」更新 webhook；在 GitHub App 设置里把 Callback URL 和 Setup URL 改到新地址；用户需要在新地址重新登录。'),
     actionForm([field('公网 HTTPS 地址', origin)], '检查并保存', async () => {
       if (!origin.value.trim()) throw new Error('先填写公网 HTTPS 地址');
-      view.onboarding.public_address = (await api('/api/onboarding/address', 'POST', { origin: origin.value.trim() })).public_address;
-      redraw('已检查并保存 ' + view.onboarding.public_address.origin); view.app?.redraw();
+      try {
+        view.onboarding.public_address = (await api('/api/onboarding/address', 'POST', { origin: origin.value.trim() })).public_address;
+      } catch (err) {
+        throw new Error(accessOriginError(err));
+      }
+      redraw('已检查并保存 ' + view.onboarding.public_address.origin); view.boardOrigin?.redraw(); view.app?.redraw();
     })];
+}
+const boardOriginSources = { console: '控制台已验证地址', deployment: '部署环境变量（BOT_PUBLIC_BOARD_ORIGIN）', none: '未配置' };
+function boardOriginBody(view, redraw) {
+  const state = view.onboarding.public_board_origin || { origin: null, source: 'none', saved_origin: null, checked_at: null, deployment_origin: null };
+  const origin = input('board_origin', state.saved_origin || state.origin || '', { type: 'url', placeholder: 'https://boards.你的域名，不带路径' });
+  const clearBtn = button('清除独立域名', async () => {
+    if (!await askConfirm({
+      title: '清除公开看板独立域名？',
+      body: [
+        state.deployment_origin
+          ? `清除控制台保存的独立域名后，将回退使用部署环境变量 BOT_PUBLIC_BOARD_ORIGIN（${state.deployment_origin}）。`
+          : '清除后公开看板将回退至控制台域名提供服务（兼容模式，无法承载自定义静态子应用）。',
+      ],
+      action: '清除',
+      danger: true,
+    })) return;
+    clearBtn.disabled = true;
+    try {
+      view.onboarding.public_board_origin = (await api('/api/onboarding/board-origin', 'DELETE', {})).public_board_origin;
+      redraw('已清除控制台保存的公开看板独立域名');
+    } catch (err) {
+      clearBtn.disabled = false;
+      error(err);
+    }
+  }, 'quiet destructive');
+  const rows = [
+    ['生效独立域名', state.origin || '未配置（复用控制台域名）'],
+    ['配置来源', boardOriginSources[state.source] || state.source],
+    ['检查时间', state.checked_at ? timestamp(state.checked_at) : null],
+    ['环境变量默认值', state.source === 'console' && state.deployment_origin ? state.deployment_origin : null],
+  ];
+  return [
+    facts(rows),
+    note('配置独立公开看板 HTTPS 域名（如 https://boards.example.com）后，公开看板（/dashboard/*、/boards/*）将与控制台在浏览器 Origin 层面完全隔离：访问独立域名时不读写登录 Cookie、拒绝 /api/* 与后台页面，访问控制台域名的看板路径会自动 308 跳转至独立域名。反向代理或 Cloudflare Tunnel 将控制台域名与看板域名都指向 8791 端口并保留原始 Host 头即可；主机名必须与控制台公网地址不同。'),
+    actionForm([field('公开看板独立 HTTPS 域名', origin)], '检查并保存', async () => {
+      if (!origin.value.trim()) throw new Error('先填写公开看板独立 HTTPS 域名');
+      try {
+        view.onboarding.public_board_origin = (await api('/api/onboarding/board-origin', 'POST', { origin: origin.value.trim() })).public_board_origin;
+      } catch (err) {
+        throw new Error(accessOriginError(err));
+      }
+      redraw('已检查并保存公开看板独立域名 ' + view.onboarding.public_board_origin.origin);
+    }, state.saved_origin ? [clearBtn] : []),
+  ];
 }
 // The token is write-only: the page shows whether one is saved, never the token or the pasted command.
 function tunnelBody(view, redraw) {

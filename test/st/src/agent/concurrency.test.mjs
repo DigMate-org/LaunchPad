@@ -317,7 +317,7 @@ test('global settings change the wizard settings and shared models without a pro
   assert.equal(String(section('同时运行的任务').querySelector('input').value), '2');
   // The category's old address (#/settings/general, 常规) still opens it.
   await open('general'); assert.equal(panel.querySelector('nav a[aria-current=page]').textContent, '工作电脑'); assert.deepEqual(cards(), ['同时运行的任务', '默认资源', '当前运行版本']);
-  await open('access'); assert.deepEqual(cards(), ['公网 HTTPS 地址', 'Cloudflare Tunnel', 'GitHub 登录（只读）']);
+  await open('access'); assert.deepEqual(cards(), ['公网 HTTPS 地址', '公开看板独立域名', 'Cloudflare Tunnel', 'GitHub 登录（只读）']);
   // 登录配置在这页只读，值来自同一次 /api/onboarding；没有输入框，只有一条去向导第 3 步的链接。
   assert.match(text(section('GitHub 登录（只读）')), /Iv1\.console/);
   assert.match(text(section('GitHub 登录（只读）')), /控制台向导保存/);

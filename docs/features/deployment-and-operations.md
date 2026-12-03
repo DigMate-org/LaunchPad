@@ -56,6 +56,7 @@ BOT_BUILD_CONTEXT=. docker compose --project-directory . -f docker/compose.yaml 
 | `BOT_PORT` | `8791` | 业务端口的宿主机映射端口 |
 | `BOT_BIND_ADDRESS` | `127.0.0.1` | 宿主机绑定地址；反向代理在另一台机器时才改为 `0.0.0.0` 并配防火墙 |
 | `BOT_PUBLIC_ORIGIN` | 空 | 统一公网 HTTPS 入口（如 `https://bot.example.com`，不含路径）；同时作为合法写 Origin |
+| `BOT_PUBLIC_BOARD_ORIGIN` | 空 | 可选独立公开看板 HTTPS 入口（如 `https://boards.example.com`，主机名须与 `BOT_PUBLIC_ORIGIN` 严格不同；本地测试允许 `http://localhost` / `http://127.0.0.1`），实现公开看板与控制台跨 Origin 隔离；控制台「全局设置 → 公网接入」保存的已验证地址优先于该环境变量 |
 | `BOT_COOKIE_SECURE` | `false` | 设为 `true` 强制 Secure Cookie（经 HTTPS 访问也会自动启用） |
 | `BOT_PROJECT_EGRESS` | `true` | 设为 `false` 关闭项目电脑默认外网出口 |
 | `BOT_COMMAND_TIMEOUT_MAX_SECONDS` | `600` | 模型命令显式超时的统一上限（秒，1–2147363） |

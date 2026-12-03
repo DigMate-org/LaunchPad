@@ -1,5 +1,6 @@
 import type { Store, Row } from '../storage/database.js';
 import { installationExecutionDenied } from '../installations/archive.js';
+import { sameOriginHostname, savedBoardOriginRecord } from '../onboarding/public-url.js';
 
 export const DEFAULT_BOARD_COOLDOWN_MS = 5 * 60_000;
 export const DEFAULT_BOARD_RECONCILE_MS = 24 * 60 * 60_000;
@@ -11,6 +12,17 @@ export interface PublicBoardRuntimeOptions {
   cooldownMs?: number;
   reconcileMs?: number;
   now?: () => number;
+  publicOrigin?: string;
+  publicBoardOrigin?: string;
+}
+
+export interface BoardOriginView {
+  origin: string | null;
+  source: 'console' | 'deployment' | 'none';
+  saved_origin: string | null;
+  checked_at: string | null;
+  deployment_origin: string | null;
+  console_origin: string | null;
 }
 
 export interface QueueBoardOptions {
@@ -125,14 +137,52 @@ export function boardLocation(origin: string, full: string) {
 }
 export function publicOrigin(store: Store): string {
   const row = store.get("SELECT value FROM settings WHERE key='onboarding.public'");
-  return row ? String(JSON.parse(row.value).origin || '') : '';
+  if (!row) return '';
+  try { return String(JSON.parse(row.value).origin || ''); } catch { return ''; }
 }
-/** Saved publication choices persist; only repositories without a choice use visibility defaults. */
+/** Resolved independent public-board origin: saved global setting takes precedence over BOT_PUBLIC_BOARD_ORIGIN. */
+export function boardOriginView(store: Store): BoardOriginView {
+  const runtime = runtimeOptions.get(store);
+  const consoleOrigin = publicOrigin(store) || runtime?.publicOrigin || null;
+  const saved = savedBoardOriginRecord(store);
+  const deployment = runtime?.publicBoardOrigin || null;
+  let origin: string | null = null;
+  let source: 'console' | 'deployment' | 'none' = 'none';
+  if (saved && (!consoleOrigin || !sameOriginHostname(saved.origin, consoleOrigin))) {
+    origin = saved.origin;
+    source = 'console';
+  } else if (deployment && (!consoleOrigin || !sameOriginHostname(deployment, consoleOrigin))) {
+    origin = deployment;
+    source = 'deployment';
+  }
+  return {
+    origin,
+    source,
+    saved_origin: saved?.origin ?? null,
+    checked_at: saved?.checked_at ?? null,
+    deployment_origin: deployment,
+    console_origin: consoleOrigin,
+  };
+}
+/** Independent public-board origin when configured and distinct from the console hostname; otherwise undefined. */
+export function independentBoardOrigin(store: Store): string | undefined {
+  return boardOriginView(store).origin || undefined;
+}
+/** Preferred origin for public board URLs: independent board origin first, then the verified console public origin. */
+export function effectiveBoardOrigin(store: Store): string {
+  return independentBoardOrigin(store) || publicOrigin(store);
+}
+/** Saved publication choices persist; only repositories without an explicit visibility choice use visibility defaults. */
 export function publishedRepositories(store: Store): Row[] {
-  const rows = store.all(`SELECT i.*,j.active_path,j.generation,j.collected_generation,j.redaction_fingerprint FROM installed_repositories i
+  const rows = store.all(`SELECT i.*,j.active_path,j.generation,j.collected_generation,j.redaction_fingerprint,
+      s.config_json AS board_config_json, COALESCE(s.revision, 1) AS board_config_revision
+    FROM installed_repositories i
     LEFT JOIN public_board_jobs j ON j.account_id=i.account_id AND j.repository_id=i.repository_id
     LEFT JOIN public_board_settings s ON s.repository_id=i.repository_id
-    WHERE i.installed=1 AND (s.enabled=1 OR (s.repository_id IS NULL AND i.private=0))
+    WHERE i.installed=1 AND (
+      (s.repository_id IS NOT NULL AND s.enabled_explicit=1 AND s.enabled=1)
+      OR ((s.repository_id IS NULL OR s.enabled_explicit=0) AND i.private=0)
+    )
     ORDER BY i.full_name,i.account_id`).filter(row => validRepository(String(row.full_name)) && !installationExecutionDenied(store, String(row.account_id), String(row.repository_id)));
   // Multiple App accounts can cover the same GitHub repository; publish one dataset per repository.
   return [...new Map(rows.reverse().map(row => [String(row.repository_id), row])).values()].reverse();
@@ -140,7 +190,7 @@ export function publishedRepositories(store: Store): Row[] {
 /** Live publication state, independent of project activation and cached integration checks. */
 export function boardStatus(store: Store, repositoryId: string) {
   const row = publishedRepositories(store).find(repo => String(repo.repository_id) === repositoryId);
-  const origin = publicOrigin(store);
+  const origin = effectiveBoardOrigin(store);
   return { enabled: !!row, state: !row ? 'off' : row.active_path ? 'published' : 'collecting',
     url: row && origin ? boardLocation(origin, String(row.full_name)).url : null };
 }

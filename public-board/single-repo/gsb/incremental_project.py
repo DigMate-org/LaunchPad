@@ -90,17 +90,26 @@ def build_snapshot(sync, old_snapshot=None):
     repo = {k: meta.get(k) for k in ("description", "default_branch", "language", "pushed_at")}
     repo.update(stars=meta.get("stargazers_count"), forks=meta.get("forks_count"), license=(meta.get("license") or {}).get("spdx_id"))
     old_repo = (old.get("sections") or {}).get("repo", {}).get("data")
+    stale_days = int(sync.settings.get("stale_days", 30))
+    review_sla_days = int(sync.settings.get("review_sla_days", 3))
+    pr_idle_days = int(sync.settings.get("pr_idle_days", 14))
+    raw_label = sync.settings.get("title_label")
+    title_label = raw_label.strip() if isinstance(raw_label, str) and raw_label.strip() else None
+    desired_config = {"stale_days": stale_days, "review_sla_days": review_sla_days, "pr_idle_days": pr_idle_days}
+    desired_deployment = {"label": title_label} if title_label else None
     # A successful poll with no changed records or repository metadata does not manufacture a new snapshot.
-    # Daily aging and health metadata still get a regular refresh, and an older layout is rebuilt once.
+    # Daily aging, board configuration and health metadata still trigger a rebuild, and an older layout is rebuilt once.
     generated = parse_ts(old.get("generated_at"))
     if (not history.changed and old.get("schema_version") == SCHEMA_VERSION and old.get("lines") == lines
+            and old.get("config") == desired_config and old.get("deployment") == desired_deployment
             and old.get("sync") == progress and old_repo == repo
             and generated and generated.date() == midnight.date()
             and generated.astimezone(ZONE).date() == sync.now.astimezone(ZONE).date()):
         return old
     cfg = sync.cfg
-    cfg.stale_days = int(sync.settings.get("stale_days", 30))
-    cfg.review_sla_days = int(sync.settings.get("review_sla_days", 3))
+    cfg.stale_days = stale_days
+    cfg.review_sla_days = review_sla_days
+    cfg.pr_idle_days = pr_idle_days
     def aged(rows):
         for row in rows:
             row["age_days"] = days_between(midnight, row.get("created_at"))
@@ -193,7 +202,9 @@ def build_snapshot(sync, old_snapshot=None):
            # The CI page switches lines; sections hold the default one.
            "lines": lines,
            "line_sections": {line["key"]: {name: views[line["key"]][name] for name in ("ci", "scheduled")} for line in lines[1:]},
-           "config": {"stale_days": cfg.stale_days, "review_sla_days": cfg.review_sla_days, "pr_idle_days": cfg.pr_idle_days}}
+           "config": desired_config}
+    if desired_deployment is not None:
+        doc["deployment"] = desired_deployment
     doc["board"] = BoardStore(cfg, persist=False).payload(doc)
     doc["details"] = {f"{kind}:{r['number']}": {"body": r.get("body", ""), "cross_references": []}
                       for kind, rows in (("issue", issues["items"] + issues["closed_recent"]), ("pr", prs["items"] + prs["recent_merged"] + prs["recent_closed_unmerged"])) for r in rows}

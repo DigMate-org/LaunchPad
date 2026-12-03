@@ -59,7 +59,10 @@ function basicSection() {
   summary.append(facts([['能力上限', Object.fromEntries(projectCeilingOptions.map(([level, title]) => [level, title]))[projectCeilingOf(policy)]],
     ['模型', (m=>m&&modelChoiceName(m))(current.models.find(m=>m.id===policy.model_id)) || (policy.model_id?'模型不可用':'未选择，任务会等待配置')],
     ['机器', machineSize]]));
-  summary.append(consoleLink(`#/projects/${id}/triggers`, '监听与触发设置', '项目整体的事件来源与自动处理范围'));
+  summary.append(
+    consoleLink(`#/projects/${id}/triggers`, '监听与触发设置', '项目整体的事件来源与自动处理范围'),
+    consoleLink(`#/projects/${id}/board`, '公开看板设置', '公开可见性、阈值、分支线与内置页签'),
+  );
   const advanced = element('details', '', 'fold basic-advanced');
   advanced.dataset.testid = 'basic-advanced';
   advanced.append(element('summary', '高级'));
@@ -90,28 +93,7 @@ function basicSection() {
 }
 
 function globalProjectControls() {
-  const target = current, { repository, policy, installed } = target, id = target.id;
-  const publication = card('公开可见性');
-  if (me.role !== 'super_admin') publication.append(note('公开看板由平台超级管理员管理；项目配置权限不会增加公开授权。'));
-  else if (!installed) publication.append(consoleState('公开设置暂不可读取', '安装信息读取失败，公开状态未知。', { retry: () => reloadProject().catch(error) }));
-  else {
-    const status = element('p', '', 'muted'), feedback = element('p', '', 'view-error'); feedback.setAttribute('role', 'status');
-    const toggle = button('', async () => {
-      const enabled = !installed.board_enabled;
-      if (!await confirmBoardVisibility(repository, enabled)) return;
-      toggle.disabled = true; feedback.textContent = '正在保存公开设置…';
-      try {
-        const { board } = await api(`/api/installations/${id}/board`, 'PATCH', { enabled });
-        Object.assign(installed, { board_enabled: board.enabled, board_state: board.state, board_url: board.url });
-        show(); feedback.textContent = board.enabled ? '公开设置已保存；看板数据允许公开访问。' : '已关闭公开访问。';
-      } catch (err) { feedback.textContent = '公开设置保存失败：' + readErrorText(err); }
-      finally { toggle.disabled = installed.installed !== true; }
-    });
-    const show = () => { status.textContent = !installed.board_enabled ? '看板未公开' : installed.board_state === 'published' ? '看板已公开' : '已允许公开，等待采集'; toggle.textContent = installed.board_enabled ? '关闭公开看板' : '开启公开看板'; };
-    show(); toggle.disabled = installed.installed !== true;
-    publication.append(status, note('公开与项目启用分别保存。私有仓也可显式选择公开，请确认数据范围后操作。'), toggle, feedback);
-    if (installed.board_enabled && installed.board_url) publication.append(link(installed.board_url, '查看公开看板'));
-  }
+  const target = current, { repository, policy } = target, id = target.id;
   const dangerFold = element('details', '', 'fold project-danger-fold');
   dangerFold.dataset.testid = 'project-danger-fold';
   dangerFold.append(element('summary', '危险区'));
@@ -137,7 +119,7 @@ function globalProjectControls() {
     const feedback = element('p', '', 'view-error'); feedback.setAttribute('role', 'alert');
     const change = button(policy.enabled ? '禁用项目' : '启用项目', async () => {
       if (!await askConfirm({ title: `${policy.enabled ? '禁用' : '启用'} ${repository.full_name}？`,
-        body: [policy.enabled ? '新 Issue／PR 不再处理；正在执行的任务会中止，虚拟电脑停止，已有数据保留。' : '恢复按当前检视、开发与模型配置处理任务。', '公开看板的可见性由上方独立设置控制。'], action: policy.enabled ? '禁用' : '启用', danger: !!policy.enabled })) return;
+        body: [policy.enabled ? '新 Issue／PR 不再处理；正在执行的任务会中止，虚拟电脑停止，已有数据保留。' : '恢复按当前检视、开发与模型配置处理任务。', '公开看板的可见性由「项目设置 → 看板」独立控制。'], action: policy.enabled ? '禁用' : '启用', danger: !!policy.enabled })) return;
       change.disabled = true; feedback.textContent = '';
       try { await api(`/api/installations/${id}/${policy.enabled ? 'disable' : 'activate'}`, 'POST', {}); if (current === target) await reloadProject(); }
       catch (err) { feedback.textContent = `项目${policy.enabled ? '禁用' : '启用'}失败：${readErrorText(err)}`; }
@@ -150,6 +132,6 @@ function globalProjectControls() {
     }), 'quiet destructive'), feedback);
   } else danger.append(note('启用、禁用与删除项目由平台超级管理员处理。请联系该管理员；项目管理员不因页面入口获得这些能力。'));
   dangerFold.append(danger);
-  return [publication, dangerFold];
+  return [dangerFold];
 }
 

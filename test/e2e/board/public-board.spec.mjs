@@ -1,5 +1,7 @@
 import { test, expect } from '@playwright/test';
 import { calendarRuns, publicBoardFixture, scheduledNightly } from '../../fixtures/public-board-fixtures.mjs';
+import { testPassword } from '../../fixtures/helpers.mjs';
+import { Onboarding } from '../../../dist/onboarding/service.js';
 
 test.use({ locale: 'zh-CN' });
 
@@ -214,5 +216,198 @@ test('a public-board choice cannot write after leaving the page that opened it',
     await page.evaluate(() => { location.hash = '#/costs'; }); await expect(page).toHaveURL(/#\/costs$/);
     await dialog.getByRole('button', { name: '开启公开看板', exact: true }).click(); await expect(dialog).toHaveCount(0);
     expect(writes).toBe(0); expect((await f.get('/boards/octo/hello/data/snapshot.json')).status).toBe(404);
+  } finally { for (const fn of cleanup.reverse()) await fn(); }
+});
+
+test('project board settings customize title, branch lines, thresholds and tab visibility/order across super_admin and project_admin', async ({ page }) => {
+  const cleanup = [];
+  let listenerUrl = '';
+  const f = await publicBoardFixture(
+    { after: fn => cleanup.push(fn) },
+    undefined,
+    {},
+    store => ({
+      onboarding: new Onboarding(store, {
+        probe: async url => {
+          const parsed = new URL(url);
+          if (parsed.origin !== 'https://boards.example.com') return { status: 502, body: 'unreachable' };
+          const res = await fetch(listenerUrl + parsed.pathname + parsed.search, {
+            headers: { Connection: 'close' },
+          });
+          return { status: res.status, body: await res.text() };
+        },
+      }),
+    }),
+  );
+  listenerUrl = f.h.webhook;
+  const errors = []; page.on('pageerror', error => errors.push(error.message));
+  await page.route('**/*', route => ['127.0.0.1', 'localhost'].includes(new URL(route.request().url()).hostname) ? route.continue() : route.abort());
+  try {
+    // Activate octo/hello as a managed project and seed a project_admin scoped to repo 101.
+    const activated = await f.admin('/api/installations/101/activate', 'POST', { account_id: f.owner.id });
+    expect(activated.status).toBe(201);
+    const editorPassword = testPassword();
+    const editorRes = await f.admin('/api/users', 'POST', {
+      username: 'board-editor',
+      password: editorPassword,
+      role: 'project_admin',
+      repository_ids: ['101'],
+    });
+    expect(editorRes.status).toBe(201);
+
+    // Add a release/1.2 CI run so branch_lines customization shows the branch-line switcher on the CI tab.
+    const now = new Date().toISOString();
+    f.state.extraRuns.push({
+      id: 950,
+      name: 'Release CI',
+      workflow_id: 21,
+      event: 'push',
+      status: 'completed',
+      conclusion: 'success',
+      head_branch: 'release/1.2',
+      head_sha: 'b'.repeat(40),
+      run_attempt: 1,
+      created_at: now,
+      run_started_at: now,
+      updated_at: now,
+      html_url: 'https://github.com/octo/hello/actions/runs/950',
+      pull_requests: [],
+    });
+
+    // 1. Super admin configures and clears independent board origin on #/settings/access.
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.goto(f.h.admin + '/#/settings/access');
+    await page.getByLabel('用户名', { exact: true }).fill('administrator');
+    await page.getByLabel('密码', { exact: true }).fill(f.password);
+    await page.getByRole('button', { name: '登录', exact: true }).click();
+    const boardOriginCard = page.locator('#settings-panel .side-card').filter({
+      has: page.getByRole('heading', { name: '公开看板独立域名', exact: true }),
+    });
+    await expect(boardOriginCard).toContainText('未配置（复用控制台域名）');
+    await boardOriginCard.getByLabel('公开看板独立 HTTPS 域名', { exact: true }).fill('https://boards.example.com');
+    await boardOriginCard.getByRole('button', { name: '检查并保存', exact: true }).click();
+    await expect(boardOriginCard).toContainText('https://boards.example.com');
+    await expect(boardOriginCard).toContainText('控制台已验证地址');
+    await boardOriginCard.getByRole('button', { name: '清除独立域名', exact: true }).click();
+    await page.getByRole('dialog').getByRole('button', { name: '清除', exact: true }).click();
+    await expect(boardOriginCard).toContainText('未配置（复用控制台域名）');
+
+    // 2. Super admin customizes project board settings on #/projects/101/board.
+    await page.goto(f.h.admin + '/#/projects/101/board');
+    await expect(page).toHaveURL(/#\/projects\/101\/board$/);
+    await expect(page.getByRole('heading', { name: '公开状态与访问入口', exact: true })).toBeVisible();
+    await expect(page.getByRole('heading', { name: '基础看板配置', exact: true })).toBeVisible();
+    await expect(page.getByRole('button', { name: '关闭公开看板', exact: true })).toBeVisible();
+
+    await page.getByLabel('看板副标题 / 部署标签', { exact: true }).fill('社区测试版');
+    await page.getByLabel('陈旧 Issue 天数', { exact: true }).fill('45');
+    await page.getByLabel('PR 待评审超期天数', { exact: true }).fill('5');
+    await page.getByLabel('PR 闲置天数', { exact: true }).fill('21');
+    await page.getByRole('button', { name: '添加分支线', exact: true }).click();
+    await page.getByLabel('标识符 #1', { exact: true }).fill('release-1-2');
+    await page.getByLabel('分支名 #1', { exact: true }).fill('release/1.2');
+    await page.getByLabel('GitHub 用户名列表', { exact: true }).fill('alice\nbob');
+
+    // Hide Issue tab and move CI tab to the top.
+    await page.locator('[data-board-tab="issues"] input[type="checkbox"]').uncheck();
+    for (let i = 0; i < 3; i++) {
+      await page.locator('[data-board-tab="ci"] button[data-move="up"]').click();
+    }
+
+    for (const [width, height] of [[1440, 900], [390, 844]]) {
+      await page.setViewportSize({ width, height });
+      expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `board-settings-${width}`).toBe(true);
+    }
+    await page.setViewportSize({ width: 1440, height: 900 });
+
+    await page.getByRole('button', { name: '保存看板配置', exact: true }).click();
+    await expect(page.locator('.project-board-page .flash')).toContainText('看板配置已保存');
+    await page.reload();
+    await expect(page.getByLabel('看板副标题 / 部署标签', { exact: true })).toHaveValue('社区测试版');
+    await expect(page.getByLabel('标识符 #1', { exact: true })).toHaveValue('release-1-2');
+    await f.boards.drain();
+
+    // 3. Single-repo public board renders custom title_label, tab order/visibility, branch lines, and legacy 404 manifest fallback.
+    await page.goto(f.h.webhook + '/boards/octo/hello/');
+    await expect(page.locator('.brand-title')).toHaveText('社区测试版 · GitHub 状态看板');
+    await expect(page.locator('#tabs a')).toHaveText(['CI', '总览', 'PR']);
+    await expect(page.locator('[data-tab="ci"]')).toHaveAttribute('aria-current', 'page');
+    await expect(page.locator('#tab-ci')).toBeVisible();
+    await expect(page.locator('#tab-ci [data-line="main"]')).toBeVisible();
+    await expect(page.locator('#tab-ci [data-line="release-1-2"]')).toBeVisible();
+
+    // Navigating to a hidden tab hash snaps cleanly to the first enabled tab (#ci).
+    await page.goto(f.h.webhook + '/boards/octo/hello/#issues');
+    await expect(page.locator('[data-tab="ci"]')).toHaveAttribute('aria-current', 'page');
+    await expect(page).toHaveURL(/#ci$/);
+
+    // Legacy snapshot fallback: when manifest.json returns 404, all 4 built-in tabs still render cleanly.
+    await page.route('**/data/manifest.json?*', route => route.fulfill({ status: 404, body: 'not found' }), { times: 1 });
+    await page.goto(f.h.webhook + '/boards/octo/hello/');
+    await expect(page.locator('#tabs a')).toHaveText(['总览', 'Issue', 'PR', 'CI']);
+
+    // 4. project_admin can manage basic config and reset defaults, but sees no visibility toggle or global settings link.
+    await page.context().clearCookies();
+    await page.goto(f.h.admin + '/#/projects/101/board');
+    await page.getByLabel('用户名', { exact: true }).fill('board-editor');
+    await page.getByLabel('密码', { exact: true }).fill(editorPassword);
+    await page.getByRole('button', { name: '登录', exact: true }).click();
+    await expect(page.getByRole('heading', { name: '基础看板配置', exact: true })).toBeVisible();
+    await expect(page.getByRole('button', { name: '关闭公开看板', exact: true })).toHaveCount(0);
+    await expect(page.getByRole('button', { name: '开启公开看板', exact: true })).toHaveCount(0);
+    await expect(page.locator('.project-board-page a[href="#/settings/access"]')).toHaveCount(0);
+    await expect(page.getByLabel('看板副标题 / 部署标签', { exact: true })).toHaveValue('社区测试版');
+
+    await page.getByRole('button', { name: '恢复默认配置', exact: true }).click();
+    await page.getByRole('dialog').getByRole('button', { name: '恢复并保存', exact: true }).click();
+    await expect(page.locator('.project-board-page .flash')).toContainText('已恢复默认看板配置');
+    await expect(page.getByLabel('看板副标题 / 部署标签', { exact: true })).toHaveValue('');
+
+    expect(errors).toEqual([]);
+  } finally { for (const fn of cleanup.reverse()) await fn(); }
+});
+
+test('independent public board origin redirects console board routes and isolates cookies and APIs', async ({ page }) => {
+  const cleanup = [];
+  const f = await publicBoardFixture({ after: fn => cleanup.push(fn) });
+  const errors = []; page.on('pageerror', error => errors.push(error.message));
+  await page.route('**/*', route => ['127.0.0.1', 'localhost'].includes(new URL(route.request().url()).hostname) ? route.continue() : route.abort());
+  try {
+    await f.hook('independent-origin-init');
+    await f.boards.drain();
+    const port = new URL(f.h.webhook).port;
+    const boardOrigin = `http://localhost:${port}`;
+    f.h.store.run(
+      "INSERT OR REPLACE INTO settings(key, value) VALUES('public_board.origin', ?)",
+      JSON.stringify({ origin: boardOrigin, checked_at: new Date().toISOString() }),
+    );
+
+    // Log in on the console origin (127.0.0.1) so the browser holds a live console session cookie.
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.goto(f.h.admin + '/#/settings/access');
+    await page.getByLabel('用户名', { exact: true }).fill('administrator');
+    await page.getByLabel('密码', { exact: true }).fill(f.password);
+    await page.getByRole('button', { name: '登录', exact: true }).click();
+    await expect(page.locator('#settings-panel')).toContainText(boardOrigin);
+    expect((await page.context().cookies(f.h.admin)).length).toBeGreaterThan(0);
+
+    // Visiting a public board path on the console origin redirects 308 to the independent board origin.
+    await page.goto(f.h.admin + '/boards/octo/hello/?tab=ci');
+    await expect(page).toHaveURL(new RegExp(`^http://localhost:${port}/boards/octo/hello/\\?tab=ci`));
+    await expect(page.locator('#repo-link')).toHaveText('octo/hello');
+    await expect(page.locator('#tabs a')).toHaveText(['总览', 'Issue', 'PR', 'CI']);
+
+    // Independent board origin carries zero console cookies and rejects all console/API routes with 404.
+    expect(await page.context().cookies(boardOrigin)).toEqual([]);
+    const apiStatus = await page.evaluate(async () => (await fetch('/api/auth/me')).status);
+    expect(apiStatus).toBe(404);
+    const healthStatus = await page.evaluate(async () => (await fetch('/healthz')).status);
+    expect(healthStatus).toBe(404);
+
+    // Root path on the independent board origin redirects to /dashboard/ on the same origin.
+    await page.goto(boardOrigin + '/');
+    await expect(page).toHaveURL(boardOrigin + '/dashboard/');
+    await expect(page.getByRole('link', { name: /octo\/hello/ }).first()).toBeVisible();
+    expect(errors).toEqual([]);
   } finally { for (const fn of cleanup.reverse()) await fn(); }
 });

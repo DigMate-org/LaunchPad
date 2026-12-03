@@ -4,7 +4,8 @@ import { dirname } from 'node:path';
 import type { Store } from '../storage/database.js';
 import { type Actor, superAdmin } from '../app/auth.js';
 import { fail, fields, randomId, text, type Json } from '../core/security.js';
-import { publicOrigin, probeGet, registrationPath, setupPath } from './public-url.js';
+import { publicOrigin, probeGet, registrationPath, sameOriginHostname, setupPath } from './public-url.js';
+import { boardOriginView } from '../public-board/state.js';
 import { appJwt, appPermissions } from '../github/client.js';
 import { allEvents } from '../app/access.js';
 import { defaults } from '../rules/service.js';
@@ -50,7 +51,7 @@ export class Onboarding {
   // The console, OAuth, App callbacks and webhooks share this listener, so an origin that answers with this instance's
   // one-time proof reaches all of them. probeGet pins public DNS answers and never follows a redirect; another instance or
   // anything else on the route cannot produce the proof.
-  async check(origin: string) {
+  private async probeOrigin(origin: string): Promise<void> {
     const nonce = randomId(), proof = randomId(); this.challenges.set(nonce, { proof, until: Date.now() + 60000 });
     try {
       const get = this.options.probe || probeGet, result = await get(origin + '/.well-known/bot-webhook-probe?nonce=' + nonce);
@@ -58,7 +59,35 @@ export class Onboarding {
       if (result.status !== 200 || value?.proof !== proof) return fail(400, 'webhook_probe_failed');
     } catch (error) { if ((error as any)?.status) throw error; return fail(400, 'public_webhook_unreachable'); }
     finally { this.challenges.delete(nonce); }
+  }
+  async check(origin: string) {
+    const boardView = boardOriginView(this.store);
+    for (const boardCandidate of [boardView.saved_origin, boardView.deployment_origin]) {
+      if (boardCandidate && sameOriginHostname(origin, boardCandidate)) {
+        return fail(400, 'board_origin_must_differ_from_console');
+      }
+    }
+    await this.probeOrigin(origin);
     this.save('public', { origin, checked_at: new Date().toISOString() }); return this.saved('public');
+  }
+  async checkBoardOrigin(origin: string, consoleOrigins: readonly (string | undefined)[] = []) {
+    const candidates = [this.saved('public')?.origin, ...consoleOrigins];
+    for (const candidate of candidates) {
+      if (candidate && sameOriginHostname(origin, candidate)) {
+        return fail(400, 'board_origin_must_differ_from_console');
+      }
+    }
+    await this.probeOrigin(origin);
+    this.store.run(
+      'INSERT INTO settings VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',
+      'public_board.origin',
+      JSON.stringify({ origin, checked_at: new Date().toISOString() }),
+    );
+    return boardOriginView(this.store);
+  }
+  clearBoardOrigin() {
+    this.store.run("DELETE FROM settings WHERE key='public_board.origin'");
+    return boardOriginView(this.store);
   }
   async tunnelStatus(): Promise<Json> {
     const result: Json = { available: !!this.options.tunnelFile, token_configured: !!this.saved('tunnel'), origin: 'http://webhook:8791', state: 'waiting_token', routes: [] };
@@ -143,7 +172,7 @@ export class Onboarding {
     if (!url.pathname.startsWith('/api/onboarding')) return undefined; superAdmin(user);
     if (method === 'GET' && url.pathname === '/api/onboarding') {
       const tunnel = await this.tunnelStatus(), readiness = this.readiness();
-      return { public_address: this.saved('public'), tunnel, app: this.saved('app'), model_id: this.saved('model'), defaults, readiness,
+      return { public_address: this.saved('public'), public_board_origin: boardOriginView(this.store), tunnel, app: this.saved('app'), model_id: this.saved('model'), defaults, readiness,
         installation_skipped: !!this.saved('installation_skipped'), complete: !!this.saved('complete') && readiness.can_complete, github_login: this.options.githubLogin?.view(consoleOrigin) };
     }
     if (method === 'POST' && url.pathname === '/api/onboarding/app/refresh') {
@@ -182,6 +211,24 @@ export class Onboarding {
     }
     if (method === 'POST' && url.pathname === '/api/onboarding/address') {
       fields(input, ['origin']); const result = await this.check(publicOrigin(input.origin)); this.store.audit(user.id, 'onboarding.public_address', result.origin); return { public_address: result };
+    }
+    if (method === 'POST' && url.pathname === '/api/onboarding/board-origin') {
+      fields(input, ['origin']);
+      const normalized = publicOrigin(input.origin);
+      const result = await this.checkBoardOrigin(normalized, [
+        this.options.githubLogin?.entry,
+        this.options.githubLogin?.savedOrigin,
+        boardOriginView(this.store).console_origin ?? undefined,
+        consoleOrigin,
+      ]);
+      this.store.audit(user.id, 'public_board.origin_updated', normalized);
+      return { public_board_origin: result };
+    }
+    if (method === 'DELETE' && url.pathname === '/api/onboarding/board-origin') {
+      fields(input, []);
+      const result = this.clearBoardOrigin();
+      this.store.audit(user.id, 'public_board.origin_cleared', 'public_board.origin');
+      return { public_board_origin: result };
     }
     if (method === 'POST' && url.pathname === '/api/onboarding/tunnel') {
       fields(input, ['token', 'revoke']);

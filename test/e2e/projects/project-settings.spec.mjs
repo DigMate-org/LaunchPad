@@ -45,6 +45,8 @@ test('settings preserve a draft across refresh and save errors, with separate co
     await dialog.getByRole('button', { name: '禁用', exact: true }).click();
     await expect(danger.getByRole('alert')).toContainText('disable_unavailable');
     await expect(danger.getByRole('button', { name: '禁用项目', exact: true })).toBeEnabled();
+    await page.getByRole('link', { name: /公开看板设置/ }).click();
+    await expect(page).toHaveURL(/#\/projects\/101\/board$/);
     const publish = page.getByRole('button', { name: '开启公开看板', exact: true });
     await publish.click(); await expect(dialog).toContainText('私有仓');
     await dialog.getByRole('button', { name: '取消', exact: true }).click(); await expect(publish).toBeVisible();
@@ -117,7 +119,7 @@ test('member read failures replace previous grants, and a project administrator 
     const context = await browser.newContext({ viewport: { width: 390, height: 844 } }), member = await context.newPage();
     try {
       await login(member, f, '/#/projects/101/members', 'project-member', password);
-      await expect(member.locator('.project-nav a')).toHaveCount(9);
+      await expect(member.locator('.project-nav a')).toHaveCount(10);
       await expect(member.locator('.project-nav a[href="#/projects/101/members"]')).toHaveCount(1);
       await expect(member.locator('.project-nav [aria-current=page]')).toHaveText('成员');
       await expect(member.getByLabel('当前页面',{exact:true})).toHaveValue('#/projects/101/members');

@@ -136,8 +136,8 @@ test('PR Progress panel, retired board redirects, and simplified navigation work
       await page.goto(h.admin + '/' + legacy);
       await expect(page).toHaveURL(/#\/projects$/);
     }
-    // Legacy project board route redirects cleanly to overview/tasks with replaceState
-    await page.goto(h.admin + '/#/projects/101/board');
+    // Open project overview tasks workbench before switching to the PR Progress tab.
+    await page.goto(h.admin + '/#/projects/101/overview/tasks');
     await expect(page).toHaveURL(/#\/projects\/101\/overview\/tasks$/);
     await expect(page.locator('.workspace-overview')).toBeVisible();
 

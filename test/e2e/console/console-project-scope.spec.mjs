@@ -94,7 +94,7 @@ test('旧待处理、看板和新建地址原地重定向，后退不会再进�
   const { h, password } = await fixture();
   try {
     await login(page, h, password);
-    for (const [old, next] of [['#/inbox/101', '#/projects/101/inbox'], ['#/inbox/101/50', '#/projects/101/inbox/50'], ['#/new-task/101', '#/projects/101/new-task'], ['#/projects/101/board', '#/projects/101/overview/tasks'], ['#/board', '#/projects']]) {
+    for (const [old, next] of [['#/inbox/101', '#/projects/101/inbox'], ['#/inbox/101/50', '#/projects/101/inbox/50'], ['#/new-task/101', '#/projects/101/new-task'], ['#/board', '#/projects']]) {
       await page.goto(h.admin + '/#/costs');
       await page.evaluate(hash => { location.hash = hash; }, old);
       await expect(page).toHaveURL(h.admin + '/' + next);

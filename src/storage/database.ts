@@ -310,6 +310,14 @@ export class Store implements ReadStore {
       enabled INTEGER NOT NULL CHECK(enabled IN (0,1)));
       INSERT OR IGNORE INTO public_board_settings(repository_id,enabled)
         SELECT DISTINCT repository_id,1 FROM public_board_consents;`);
+    // Project-level public board customization (#1541): existing rows keep enabled_explicit=1 so saved visibility overrides persist.
+    extend('public_board_settings', {
+      enabled_explicit: 'INTEGER NOT NULL DEFAULT 1 CHECK(enabled_explicit IN (0,1))',
+      config_json: "TEXT NOT NULL DEFAULT '{}'",
+      revision: 'INTEGER NOT NULL DEFAULT 1',
+      updated_at: 'TEXT',
+      updated_by: 'TEXT',
+    });
     // Gate/dashboard connection status per repository.
     this.db.exec(`CREATE TABLE IF NOT EXISTS repo_integrations(repository_id TEXT PRIMARY KEY,
         gate_state TEXT NOT NULL DEFAULT 'unknown',gate_detail TEXT NOT NULL DEFAULT '',

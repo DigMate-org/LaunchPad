@@ -44,6 +44,9 @@ import { ReleaseService } from './releases/service.js';
 import { HttpError, digest, fail, fields, hashPassword, object, password, randomId, text, verifyPassword, type Json } from './core/security.js';
 
 import { PublicBoards } from './public-board/service.js';
+import { publicBoardApi } from './public-board/api.js';
+import { configurePublicBoard, independentBoardOrigin } from './public-board/state.js';
+import { hostMatchesOrigin, sameOriginHostname } from './onboarding/public-url.js';
 import { InstallationSetup, githubSetupReturnPath } from './installations/setup.js';
 import { type GitHubIdentity, type GitHubOAuthConfig } from './identity/github.js';
 import { GitHubLogin } from './identity/github-login.js';
@@ -77,7 +80,9 @@ import { defaultWaitMs, readPauseStatus, safeShutdown } from './maintenance/safe
 
 interface Options { store: Store; staticDirectory: string; secureCookies?: boolean;
   // BOT_PUBLIC_ORIGIN: the deployment's own origin, always a valid Origin for writes; the wizard's verified address takes over URLs.
-  publicOrigin?: string; maxBodyBytes?: number; projects?: ProjectService; engine?: TaskEngine; gitCache?: GitCache;
+  publicOrigin?: string;
+  // BOT_PUBLIC_BOARD_ORIGIN: optional dedicated public-board origin (distinct hostname from the console).
+  publicBoardOrigin?: string; maxBodyBytes?: number; projects?: ProjectService; engine?: TaskEngine; gitCache?: GitCache;
   installations?: InstallationSync; external?: ExternalService; onboarding?: Onboarding;
   integrations?: IntegrationChecker; githubUrl?: string; releases?: ReleaseService;
   // BOT_IMAGE_TAG of the running deployment; unset when the control plane runs from a source checkout.
@@ -145,6 +150,13 @@ async function notesReport(store: Store, options: Options): Promise<ReclaimRepor
 // reads it, and it never travels with requests into the rest of the control plane.
 export function createControlPlane(options: Options, security: { trustedProxies?: readonly string[] } = {}) {
   const { store } = options;
+  if (options.publicOrigin && options.publicBoardOrigin && sameOriginHostname(options.publicOrigin, options.publicBoardOrigin)) {
+    throw new Error('publicBoardOrigin must use a different hostname from publicOrigin');
+  }
+  configurePublicBoard(store, {
+    ...(options.publicOrigin !== undefined ? { publicOrigin: options.publicOrigin } : {}),
+    ...(options.publicBoardOrigin !== undefined ? { publicBoardOrigin: options.publicBoardOrigin } : {}),
+  });
   const external = options.external || new ExternalService(store);
   const githubLogin = options.githubLogin || new GitHubLogin(store, {
     identity: options.githubIdentity, environment: () => options.githubOAuth, defaultOrigin: options.publicOrigin,
@@ -276,16 +288,46 @@ export function createControlPlane(options: Options, security: { trustedProxies?
       else res.end();
     }
   };
+  const BOARD_SHARED_CSP = "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; img-src 'self' https: data:; font-src 'self' data:; connect-src 'self' https://api.github.com; frame-ancestors 'none'; base-uri 'none'";
+  const BOARD_INDEPENDENT_CSP = "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; img-src 'self' https: data:; font-src 'self' data:; connect-src 'self' https://api.github.com; frame-src 'self'; frame-ancestors 'self'; base-uri 'none'";
   // The single business listener. GitHub and Feishu deliveries, external executors and public boards come first: each
   // authenticates itself (signature, token or published board) and never needs a browser session, Origin or CSRF token.
-  // The console, OAuth and App callbacks follow with their own checks; manager and tunnel interfaces are never served here.
+  // When an independent public-board origin is configured, Host-based isolation runs before every other route so the
+  // board origin never touches cookies, auth, /api/* or console assets, while the console host redirects board paths.
   const server = createServer(wrap(async (req, res) => {
-    if (invokesHostedMedia(req.url || '')) return serveHostedMedia(store, req, res);
     const url = new URL(req.url || '/', 'http://localhost'), path = url.pathname, method = req.method || 'GET';
+    const boardOrigin = independentBoardOrigin(store);
+    const isBoardHost = !!boardOrigin && hostMatchesOrigin(req.headers.host, boardOrigin);
+    if (isBoardHost) {
+      res.setHeader('Referrer-Policy', 'same-origin');
+      res.setHeader('Content-Security-Policy', BOARD_INDEPENDENT_CSP);
+      if (method === 'GET' && path === '/.well-known/bot-webhook-probe') {
+        respond(res, 200, onboarding.probe(url.searchParams.get('nonce') || ''));
+        return;
+      }
+      if (path === '/' && ['GET', 'HEAD'].includes(method)) {
+        res.writeHead(308, { Location: '/dashboard/' });
+        res.end();
+        return;
+      }
+      if (options.boards && /^\/(dashboard|boards)(\/|$)/.test(path)) {
+        if (await options.boards.serve(req, res, url, { independentHost: true })) return;
+      }
+      return fail(404, 'not_found');
+    }
+    if (invokesHostedMedia(req.url || '')) return serveHostedMedia(store, req, res);
     if (method === 'GET' && path === '/.well-known/bot-webhook-probe') { respond(res, 200, onboarding.probe(url.searchParams.get('nonce') || '')); return; }
-    if (options.boards && /^\/(dashboard|boards)(\/|$)/.test(path)) {
-      res.setHeader('Content-Security-Policy', "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; img-src 'self' https: data:; font-src 'self' data:; connect-src 'self' https://api.github.com; frame-ancestors 'none'; base-uri 'none'");
-      if (await options.boards.serve(req, res, url)) return;
+    if (/^\/(dashboard|boards)(\/|$)/.test(path)) {
+      if (boardOrigin) {
+        if (!['GET', 'HEAD'].includes(method)) return fail(404, 'not_found');
+        res.writeHead(308, { Location: `${boardOrigin}${path}${url.search}` });
+        res.end();
+        return;
+      }
+      if (options.boards) {
+        res.setHeader('Content-Security-Policy', BOARD_SHARED_CSP);
+        if (await options.boards.serve(req, res, url, { independentHost: false })) return;
+      }
     }
     if (req.method === 'GET' && path === '/healthz') { store.get('SELECT 1'); respond(res, 200, { ok: true }); return; }
     // Readiness carries the data condition liveness must not (#771): a deletion answers 200 once its rows commit and
@@ -391,6 +433,7 @@ export function createControlPlane(options: Options, security: { trustedProxies?
       '/knowledge.js':['knowledge.js','text/javascript'], '/knowledge.css':['knowledge.css','text/css'],
       '/memory-consolidation.js':['memory-consolidation.js','text/javascript'], '/memory-consolidation.css':['memory-consolidation.css','text/css'],
       '/feedback.css':['feedback.css','text/css'],
+      '/board-settings.css': ['board-settings.css', 'text/css'],
       '/channel-console.js': ['channel-console.js', 'text/javascript'], '/channel-console.css': ['channel-console.css', 'text/css'],
       '/schedules.css': ['schedules.css','text/css'],
       '/access.css': ['access.css', 'text/css'],
@@ -626,11 +669,11 @@ export function createControlPlane(options: Options, security: { trustedProxies?
     guard();
     if (path === '/api/agent-tools/install' || path === '/api/agent-tools/upgrade') res.setTimeout(1_200_000);
     if (mutation && (path.startsWith('/api/nodes/') || /^\/api\/repositories\/[^/]+\/node$/.test(path))) res.setTimeout(300_000);
-    const result = await store.withAuthorizationGuard(guard, async () => syncTokensApi(sync.tokens, user, method, url, input) ?? await clusterApi(cluster, user, method, url, input, { origin: mutation && req.headers.origin || deploymentOrigin(req), imageTag: options.imageTag, relayBinaries, onRebound: () => { void options.projects?.reconcile().catch(() => {}); } }) ?? feedbackApi(store, current, method, url, input) ?? evalApi(store, current, method, url, input) ?? await consolidationApi.api(current, method, url, input) ?? identityApi(store, current, sessionToken(req), method, url, input) ?? await releases.api(user,method,url,input) ?? await settingsApi(store,user,method,path,input,options.imageTag,options.projects?.manager,assistants) ?? await agentToolsApi(store,agentTools,user,method,path,input) ?? await assistantComputersApi(assistants,user,method,path) ?? await storage.api(user,method,path,input) ?? serviceRolesApi(store,user,method,path,input) ?? trustedOrganizationsApi(store,user,method,path,input) ?? await boardApi(store,user,method,url,input) ?? await onboarding.api(user,method,url,input, mutation && req.headers.origin || deploymentOrigin(req)) ?? await managementApi.manager(context,method,url,input) ?? await managementApi.task(context,method,url,input) ?? await managerApi(store,rules,user,method,url,input) ?? await rules.api(user,method,url,input) ?? await skillLibraryApi(store,current,method,url,input,{githubUrl:options.githubUrl}) ?? external.api(user,method,url,input) ?? await sshTargetsApi(store,user,method,url,input) ?? projectSecretsApi(store,user,method,url,input,()=>secretAccess.reconcile()) ?? await knowledgeFilesApi(store,options.projects?.manager,user,method,url,input) ?? await projectTools.api(user,method,url,input) ?? await options.engine?.api(user,method,url,input) ?? taskCommands.api(user,method,url,input) ?? await removal.api(user,method,url,input) ?? await installationApi(store, options.installations, user, method, url, input, githubIdentity ? { verifyInstallation: (_ref, installation) => githubIdentity.verifyInstallation(sessionToken(req), installation) } : undefined) ?? await options.projects?.api(user, method, url, input) ?? (options.integrations ? await integrationsApi(store, options.integrations, user, method, url, input) : undefined) ?? retiredApi(url) ?? await management(store, user, method, url, input) ?? await models(store, user, method, url, input)
+    const result = await store.withAuthorizationGuard(guard, async () => syncTokensApi(sync.tokens, user, method, url, input) ?? await clusterApi(cluster, user, method, url, input, { origin: mutation && req.headers.origin || deploymentOrigin(req), imageTag: options.imageTag, relayBinaries, onRebound: () => { void options.projects?.reconcile().catch(() => {}); } }) ?? feedbackApi(store, current, method, url, input) ?? evalApi(store, current, method, url, input) ?? await consolidationApi.api(current, method, url, input) ?? identityApi(store, current, sessionToken(req), method, url, input) ?? await releases.api(user,method,url,input) ?? await settingsApi(store,user,method,path,input,options.imageTag,options.projects?.manager,assistants) ?? await agentToolsApi(store,agentTools,user,method,path,input) ?? await assistantComputersApi(assistants,user,method,path) ?? await storage.api(user,method,path,input) ?? serviceRolesApi(store,user,method,path,input) ?? trustedOrganizationsApi(store,user,method,path,input) ?? await boardApi(store,user,method,url,input) ?? await publicBoardApi(store,user,method,url,input) ?? await onboarding.api(user,method,url,input, mutation && req.headers.origin || deploymentOrigin(req)) ?? await managementApi.manager(context,method,url,input) ?? await managementApi.task(context,method,url,input) ?? await managerApi(store,rules,user,method,url,input) ?? await rules.api(user,method,url,input) ?? await skillLibraryApi(store,current,method,url,input,{githubUrl:options.githubUrl}) ?? external.api(user,method,url,input) ?? await sshTargetsApi(store,user,method,url,input) ?? projectSecretsApi(store,user,method,url,input,()=>secretAccess.reconcile()) ?? await knowledgeFilesApi(store,options.projects?.manager,user,method,url,input) ?? await projectTools.api(user,method,url,input) ?? await options.engine?.api(user,method,url,input) ?? taskCommands.api(user,method,url,input) ?? await removal.api(user,method,url,input) ?? await installationApi(store, options.installations, user, method, url, input, githubIdentity ? { verifyInstallation: (_ref, installation) => githubIdentity.verifyInstallation(sessionToken(req), installation) } : undefined) ?? await options.projects?.api(user, method, url, input) ?? (options.integrations ? await integrationsApi(store, options.integrations, user, method, url, input) : undefined) ?? retiredApi(url) ?? await management(store, user, method, url, input) ?? await models(store, user, method, url, input)
       ?? await taskChecksApi(store, user, method, url, options.githubUrl) ?? (method === 'GET' ? await costsApi(store,user,url) ?? await queriesAsync(store, user, url) : undefined));
     if (!result) return fail(404, 'not_found');
-    // List visibility, board publication, skill library metadata and notes never change the desired state of a project computer.
-    const consoleOnly = /^\/api\/installations\/[1-9]\d*(?:\/(?:restore|board))?$/.test(path) || /^\/api\/repositories\/[^/]+\/(?:ssh-targets|secrets|notes|knowledge-files|knowledge-directories|memory-consolidation|releases|skills|node|roles\/(?:resolve|probe-model))(?:\/.*)?$/.test(path);
+    // List visibility, board publication/configuration, skill library metadata and notes never change the desired state of a project computer.
+    const consoleOnly = /^\/api\/installations\/[1-9]\d*(?:\/(?:restore|board))?$/.test(path) || /^\/api\/repositories\/[^/]+\/(?:board|ssh-targets|secrets|notes|knowledge-files|knowledge-directories|memory-consolidation|releases|skills|node|roles\/(?:resolve|probe-model))(?:\/.*)?$/.test(path);
     if (mutation && !consoleOnly && (path.startsWith('/api/repositories') || path.startsWith('/api/installations') || path === '/api/settings')) void options.projects?.reconcile().catch(() => {});
     const activatedRepo = method === 'POST' ? /^\/api\/installations\/([1-9]\d*)\/activate$/.exec(path)?.[1] : undefined;
     if (activatedRepo) githubLogin.identity?.scheduleRepositoryMemberSync(activatedRepo);
@@ -638,6 +681,11 @@ export function createControlPlane(options: Options, security: { trustedProxies?
   }));
   server.requestTimeout = 30_000; server.headersTimeout = 10_000;
   server.on('upgrade', (req, socket, head) => {
+    const boardOrigin = independentBoardOrigin(store);
+    if (boardOrigin && hostMatchesOrigin(req.headers.host, boardOrigin)) {
+      socket.destroy();
+      return;
+    }
     if (!cluster.hub.handleUpgrade(req, socket, head)) socket.destroy();
   });
   let connectionTimer: ReturnType<typeof setInterval>;

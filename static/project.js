@@ -5,6 +5,7 @@
  * project/settings-form.js
  * project/page.js
  * project/basic.js
+ * project/board.js
  * project/triggers.js
  * project/ssh-targets.js
  * project/machine.js

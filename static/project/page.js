@@ -204,7 +204,7 @@ function projectBody(section) {
   const nav = projectNav(section); if (nav) body.append(nav);
   if (current.flash) { const flash = element('p', current.flash, 'view-success flash'); flash.setAttribute('role', 'status'); content.append(flash); current.flash = null; }
   if (!section) content.append(pageNotFoundState(current.id));
-  else content.append(...({ overview: workspaceOverview, basic: basicSection, triggers: projectTriggersSection, machine: machineSection, secrets: secretsSection, model: modelsSection, release: releaseSection, schedules: schedulesSection, knowledge: knowledgeSection, roles: rolesSection, external: externalSection, members: membersSection, activity: activitySection }[section])());
+  else content.append(...({ overview: workspaceOverview, basic: basicSection, triggers: projectTriggersSection, machine: machineSection, secrets: secretsSection, model: modelsSection, release: releaseSection, schedules: schedulesSection, knowledge: knowledgeSection, roles: rolesSection, external: externalSection, members: membersSection, board: projectBoardSection, activity: activitySection }[section])());
   body.append(content); return body;
 }
 const patchPolicy = changes => Object.keys(changes).length ? api(`/api/repositories/${current.id}/policy`, 'PATCH', changes) : Promise.resolve();

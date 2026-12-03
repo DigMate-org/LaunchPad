@@ -81,10 +81,8 @@ async function route() {
   if (retiredMoreAddress.test(location.hash)) history.replaceState(null, '', consolePageAddress('projects'));
   const oldMenu = /^#\/projects\/([1-9]\d*)\/menu$/.exec(location.hash);
   if (oldMenu) history.replaceState(null, '', `#/projects/${oldMenu[1]}/overview`);
-  // #1222: the legacy console Kanban board is retired; single-project board redirects to Project Overview Tasks,
-  // and global board / reviews / developments addresses redirect to the Projects list.
-  const oldProjectBoard = /^#\/projects\/([1-9]\d*)\/board(?:\/.*)?$/.exec(location.hash.split('?')[0]);
-  if (oldProjectBoard) history.replaceState(null, '', `#/projects/${oldProjectBoard[1]}/overview/tasks`);
+  // #1222: the legacy global console Kanban board / reviews / developments addresses redirect to the Projects list.
+  // #1541: #/projects/<id>/board now hosts the project's public board settings category.
   if (/^#\/(?:board|reviews|developments)(?:\/.*)?$/.test(location.hash.split('?')[0])) history.replaceState(null, '', '#/projects');
   const oldCreation = /^#\/new-task\/([1-9]\d*)$/.exec(location.hash);
   if (oldCreation) history.replaceState(null, '', `#/projects/${oldCreation[1]}/new-task`);

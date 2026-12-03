@@ -1,0 +1,141 @@
+/* Project public board settings (#/projects/:id/board). Uses only tokens declared in static/shell.css. */
+.project-board-page {
+  display: grid;
+  gap: var(--space-5);
+  min-width: 0;
+}
+
+.project-board-status-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-3);
+  margin-top: var(--space-4);
+}
+
+.project-board-url-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.project-board-thresholds {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: var(--space-4);
+}
+
+.project-board-subsection {
+  display: grid;
+  gap: var(--space-3);
+  padding-top: var(--space-4);
+  border-top: 1px solid var(--color-border);
+}
+
+.project-board-subsection h3 {
+  margin: 0;
+  font-size: var(--font-size-2);
+  font-weight: 650;
+  color: var(--color-text);
+}
+
+.project-board-lines-list {
+  display: grid;
+  gap: var(--space-3);
+}
+
+.project-board-line-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.35fr) auto;
+  gap: var(--space-3);
+  align-items: end;
+  padding: var(--space-4);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-control);
+  background: var(--color-surface-alt);
+}
+
+.project-board-tabs-list {
+  display: grid;
+  gap: var(--space-2);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.project-board-tab-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  padding: var(--space-3) var(--space-4);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-control);
+  background: var(--color-surface-alt);
+}
+
+.project-board-tab-main {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-3);
+  min-width: 0;
+}
+
+.project-board-tab-main label.check {
+  margin: 0;
+  min-height: var(--control-min);
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.project-board-tab-slug {
+  display: inline-block;
+  padding: 2px var(--space-2);
+  border-radius: var(--radius-1);
+  border: 1px solid var(--color-border);
+  background: var(--color-surface);
+  color: var(--color-text-muted);
+  font-size: var(--font-size-1);
+}
+
+.project-board-tab-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.project-board-page p[role="status"]:empty,
+.project-board-page p[role="alert"]:empty {
+  display: none;
+}
+
+.project-board-page textarea {
+  width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+  padding: var(--space-3);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-control);
+  background: var(--color-surface);
+  color: var(--color-text);
+  line-height: var(--line-height-body);
+}
+
+@media (max-width: 767px) {
+  .project-board-thresholds {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .project-board-line-row {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .project-board-tab-row {
+    align-items: flex-start;
+  }
+  .project-board-tab-actions {
+    width: 100%;
+  }
+}

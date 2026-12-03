@@ -399,8 +399,16 @@ export async function installationApi(store: Store, sync: InstallationSync | und
     const id = board[1]!, installed = store.all('SELECT * FROM installed_repositories WHERE repository_id=? AND installed=1', id);
     if (!installed.length) return fail(404, 'repository_not_installed');
     return store.transaction(() => {
-      store.run(`INSERT INTO public_board_settings VALUES(?,?) ON CONFLICT(repository_id) DO UPDATE SET
-        enabled=excluded.enabled`, id, Number(input.enabled));
+      const now = new Date().toISOString();
+      store.run(
+        `INSERT INTO public_board_settings(repository_id,enabled,enabled_explicit,updated_at,updated_by) VALUES(?,?,1,?,?)
+         ON CONFLICT(repository_id) DO UPDATE SET
+           enabled=excluded.enabled,
+           enabled_explicit=1,
+           updated_at=excluded.updated_at,
+           updated_by=excluded.updated_by`,
+        id, Number(input.enabled), now, user.id,
+      );
       if (input.enabled) {
         const source = publishedRepositories(store).find(row => String(row.repository_id) === id);
         if (source) queueBoard(store, String(source.account_id), id, { immediate: true, scopes: ['all'] });

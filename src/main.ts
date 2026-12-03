@@ -18,7 +18,7 @@ import { ReleaseService } from './releases/service.js';
 import { ActionsFailures } from './actions/service.js';
 import { GitHubLogin } from './identity/github-login.js';
 import { GitHubRefresh } from './identity/github-refresh.js';
-import { deploymentOrigin, loginCallbackPath } from './onboarding/public-url.js';
+import { deploymentBoardOrigin, deploymentOrigin, loginCallbackPath } from './onboarding/public-url.js';
 import { StallMonitor } from './core/stalls.js';
 import { PayloadMigration } from './storage/migration.js';
 import { WorkspaceCleanup } from './projects/workspace-cleanup.js';
@@ -43,6 +43,8 @@ if (!keyFile) throw new Error('BOT_MASTER_KEY_FILE is required');
 const databasePath = process.env.BOT_DATABASE_PATH || '/data/control.sqlite';
 // One origin for the console, login, App callbacks and webhooks; the wizard's verified address overrides it for URLs.
 const publicOrigin = deploymentOrigin(process.env, message => console.warn(message));
+// Optional dedicated public-board origin; must use a distinct hostname from publicOrigin for strict cross-origin isolation.
+const publicBoardOrigin = deploymentBoardOrigin(process.env, publicOrigin);
 // Once, before the control plane serves (#671): when free pages are most of control.sqlite and the disk has room for a
 // copy, the file is rewritten without them. The only rewrite of a large database at start; it logs its progress.
 const compaction = await compactDatabase(databasePath, { log: line => console.log('[compaction] ' + line) });
@@ -179,7 +181,7 @@ const agentToolsAuto = new AgentToolsAutoInstaller(agentTools, {
   },
 });
 const { server } = createControlPlane({ store, staticDirectory: resolve(import.meta.dirname, '../static'),
-  secureCookies: process.env.BOT_COOKIE_SECURE === 'true', publicOrigin, projects, engine, installations, external, onboarding, integrations, releases, boards,
+  secureCookies: process.env.BOT_COOKIE_SECURE === 'true', publicOrigin, publicBoardOrigin, projects, engine, installations, external, onboarding, integrations, releases, boards,
   imageTag: process.env.BOT_IMAGE_TAG, githubUrl: process.env.BOT_GITHUB_API_URL, githubLogin, stalls, storage, agentTools, projectTools,
   cluster: manager, syncOptions: { tokens: syncTokens },
   // The thresholds are configuration, not magic numbers: who operates the deployment sets what it tolerates (#771).

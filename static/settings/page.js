@@ -331,8 +331,9 @@ const settingsCards = {
   async access(request) {
     const view = settingsView = { request, onboarding: await api('/api/onboarding'), accounts: [], models: [] };
     view.address = liveCard('公网 HTTPS 地址', redraw => addressBody(view, redraw));
+    view.boardOrigin = liveCard('公开看板独立域名', redraw => boardOriginBody(view, redraw));
     view.tunnel = liveCard('Cloudflare Tunnel', redraw => tunnelBody(view, redraw));
-    return [view.address.section, view.tunnel.section, loginAccessCard(view.onboarding.github_login)];
+    return [view.address.section, view.boardOrigin.section, view.tunnel.section, loginAccessCard(view.onboarding.github_login)];
   },
   // The App the wizard uses, then every registered account (GitHub Apps and bot tokens). One account has its own page;
   // that page does all of its own reading, so the list keeps the requests the console already made.

@@ -46,10 +46,17 @@
   const CONCLUSION_TONE = { success: 'good', failure: 'bad', timed_out: 'bad', cancelled: '', skipped: '', in_progress: 'warn', queued: 'warn', pending: 'warn', neutral: '', action_required: 'warn', startup_failure: 'bad', error: 'bad', expected: 'warn' };
   const CONCLUSION_NAME = { success: '成功', failure: '失败', timed_out: '超时', cancelled: '取消', skipped: '跳过', in_progress: '运行中', queued: '排队', pending: '等待', neutral: '中性', action_required: '需处理', startup_failure: '启动失败', error: '错误', expected: '等待' };
 
+  const BUILTIN_TABS = [
+    { id: 'overview', label: '总览' },
+    { id: 'issues', label: 'Issue' },
+    { id: 'prs', label: 'PR' },
+    { id: 'ci', label: 'CI' },
+  ];
+  const BUILTIN_TAB_MAP = Object.fromEntries(BUILTIN_TABS.map((t) => [t.id, t]));
   const VIEW_KEY = 'gsb.list.view', LINE_KEY = 'gsb.line';
   const loadViews = () => { try { return { issues: 'table', prs: 'table', ...JSON.parse(localStorage.getItem(VIEW_KEY) || '{}') }; } catch (e) { return { issues: 'table', prs: 'table' }; } };
   const loadLine = () => { try { return localStorage.getItem(LINE_KEY); } catch (e) { return null; } };
-  const STATE = { snap: null, status: null, tab: 'overview', views: loadViews(), line: loadLine(), sort: {}, filters: { issueQ: '', issueLabel: '', issueAssignee: '', runBranch: '' }, ageFilter: { issues: null, prs: null }, pollTimer: null };
+  const STATE = { snap: null, manifest: null, status: null, tab: 'overview', views: loadViews(), line: loadLine(), sort: {}, filters: { issueQ: '', issueLabel: '', issueAssignee: '', runBranch: '' }, ageFilter: { issues: null, prs: null }, pollTimer: null };
 
   // ------------------------------------------------------------ components
   const badge = (text, tone = '', extra = '') => `<span class="badge ${tone}"${extra}>${esc(text)}</span>`;
@@ -680,21 +687,53 @@
   }
 
   // ------------------------------------------------------------ shell
+  const visibleTabs = () => {
+    const configured = STATE.manifest?.builtin_tabs;
+    if (!Array.isArray(configured) || !configured.length) return BUILTIN_TABS;
+    const seen = new Set();
+    const out = [];
+    for (const entry of configured) {
+      if (!entry || typeof entry !== 'object') continue;
+      const meta = BUILTIN_TAB_MAP[entry.id];
+      if (!meta || seen.has(meta.id)) continue;
+      seen.add(meta.id);
+      if (entry.enabled !== false) out.push(meta);
+    }
+    return out.length ? out : BUILTIN_TABS;
+  };
+  const syncTabNav = () => {
+    const nav = $('#tabs');
+    if (!nav) return visibleTabs();
+    const tabs = visibleTabs();
+    const currentIds = [...nav.querySelectorAll('a[data-tab]')].map((a) => a.dataset.tab);
+    const nextIds = tabs.map((t) => t.id);
+    if (currentIds.length !== nextIds.length || currentIds.some((id, i) => id !== nextIds[i])) {
+      nav.innerHTML = tabs.map((t) => `<a href="#${esc(t.id)}" data-tab="${esc(t.id)}">${esc(t.label)}</a>`).join('');
+    }
+    return tabs;
+  };
   const activeTab = () => {
+    const tabs = visibleTabs();
+    const fallback = tabs[0]?.id || 'overview';
     const requested = location.hash.slice(1);
-    const known = [...document.querySelectorAll('#tabs [data-tab]')].some(tab => tab.dataset.tab === requested);
+    const known = tabs.some((t) => t.id === requested);
     if (known) return requested;
-    if (requested) history.replaceState(history.state, '', location.pathname + location.search + '#overview');
-    return 'overview';
+    if (requested) history.replaceState(history.state, '', location.pathname + location.search + '#' + fallback);
+    return fallback;
   };
 
   function renderShell() {
     const snap=STATE.snap, btn=$('#refresh-btn'), banner=$('#global-banner');
+    const tabs = syncTabNav();
+    if (!tabs.some((t) => t.id === STATE.tab)) {
+      STATE.tab = tabs[0]?.id || 'overview';
+      if (location.hash) history.replaceState(history.state, '', location.pathname + location.search + '#' + STATE.tab);
+    }
     btn.disabled=!!STATE.status?.refreshing;
     btn.textContent=btn.disabled?'读取中…':'刷新视图';
     if(snap){
       $('#repo-link').textContent=snap.repo;$('#repo-link').href=snap.repo_url;
-      const label=snap.deployment?.label;
+      const label=STATE.manifest?.title_label || snap.deployment?.label;
       $('.brand-title').textContent=label ? label+' · GitHub 状态看板' : 'GitHub 状态看板';
       document.title=snap.repo+' · '+$('.brand-title').textContent;
       $('#meta').textContent=date(snap.generated_at);
@@ -726,14 +765,19 @@
 
   function renderTabs() {
     const snap = STATE.snap;
+    const enabledSet = new Set(visibleTabs().map((t) => t.id));
     const render = (id, fn) => { const el = $(`#tab-${id}`); if (el) el.innerHTML = fn(); };
     if (!snap) {
       ['overview', 'issues', 'prs', 'ci'].forEach((id) => render(id, () => `<div class="skeleton">${STATE.status?.refreshing ? '<span class="spinner"></span>采集中…' : '暂无数据'}</div>`));
       return;
     }
-    document.querySelectorAll('.tab').forEach((t) => t.classList.toggle('active', t.id === `tab-${STATE.tab}`));
+    document.querySelectorAll('.tab').forEach((t) => {
+      const id = t.id.replace(/^tab-/, '');
+      t.hidden = !enabledSet.has(id);
+      t.classList.toggle('active', enabledSet.has(id) && t.id === `tab-${STATE.tab}`);
+    });
     // One tab's render bug must not blank the others: each tab is isolated and shows its own error.
-    const safe = (id, fn) => { try { render(id, fn); } catch (err) { console.error(err); render(id, () => `<div class="banner error"><span class="icon">⛔</span><div><div class="title">该标签页渲染出错</div><div class="mono">${esc(err && err.stack ? err.stack.split('\n').slice(0, 2).join(' | ') : String(err))}</div><div class="hint">其他标签页不受影响；请把这行反馈给维护者。</div></div></div>`); } };
+    const safe = (id, fn) => { if (!enabledSet.has(id)) return; try { render(id, fn); } catch (err) { console.error(err); render(id, () => `<div class="banner error"><span class="icon">⛔</span><div><div class="title">该标签页渲染出错</div><div class="mono">${esc(err && err.stack ? err.stack.split('\n').slice(0, 2).join(' | ') : String(err))}</div><div class="hint">其他标签页不受影响；请把这行反馈给维护者。</div></div></div>`); } };
     safe('overview', () => renderOverview(snap));
     safe('issues', () => renderIssues(snap.sections.issues));
     safe('prs', () => renderPRs(snap.sections.prs));
@@ -766,9 +810,17 @@
   }
   async function load() {
     try {
-      const doc = await fetchJson('./data/snapshot.json?ts='+Date.now());
+      const ts = Date.now();
+      const [doc, manifest] = await Promise.all([
+        fetchJson('./data/snapshot.json?ts=' + ts),
+        // Older snapshots predating manifest.json return 404; fall back cleanly to the default 4 built-in tabs.
+        fetchJson('./data/manifest.json?ts=' + ts).catch(() => null),
+      ]);
       if(!doc.sections || !doc.board)throw new Error('快照格式尚未更新，请稍后刷新');
-      STATE.snap=doc;STATE.status={refreshing:false};
+      STATE.snap=doc;
+      STATE.manifest=manifest && typeof manifest === 'object' ? manifest : null;
+      STATE.tab=activeTab();
+      STATE.status={refreshing:false};
       window.GSBLocalBoard?.setSnapshot(doc);
       STATE.clientError = null;
     } catch (err) {
@@ -855,7 +907,7 @@
   // Browsers throttle timers in background tabs; re-sync as soon as the tab is visible again.
   document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') { clearTimeout(STATE.pollTimer); load(); } });
 
-  window.addEventListener('hashchange', () => { STATE.tab = activeTab(); renderShell(); mountBoard(); document.querySelectorAll('.tab').forEach((t) => t.classList.toggle('active', t.id === `tab-${STATE.tab}`)); restoreCalendarOffset(); drawTrends(); drawScheduled(); });
+  window.addEventListener('hashchange', () => { STATE.tab = activeTab(); renderShell(); mountBoard(); document.querySelectorAll('.tab').forEach((t) => t.classList.toggle('active', !t.hidden && t.id === `tab-${STATE.tab}`)); restoreCalendarOffset(); drawTrends(); drawScheduled(); });
   // Tooltip layer: any element with data-tip.
   const tipEl = $('#tooltip');
   // Beside an element (for keyboard focus); a trend chart anchors it to its crosshair instead.

@@ -26,7 +26,15 @@
 
 launchpad 放弃对外部 GitHub Pages 仓库与 `PRIVATE_SOURCE_TOKEN` 的依赖，直接在控制面 `8791` 端口内置托管公开看板（`/dashboard/`、`/boards/`、`/boards/<owner>/<repo>/`）：
 
-- **可见性授权模型**：`public_board_settings` 按仓库持久化开关（公开仓默认开、私有仓默认关）；关闭开关、仓库卸载或删除后公开路由立即拦截并返回 404，杜绝历史快照泄漏。公开路由使用独立内容安全策略，与需登录的控制台会话完全隔离。
+- **独立公开看板域名与按 `Host` 隔离（`src/onboarding/public-url.ts`、`src/server.ts`）**：
+  - 支持环境变量 `BOT_PUBLIC_BOARD_ORIGIN`（经 `docker/compose.yaml` 透传，启动时强校验格式且主机名不得与 `BOT_PUBLIC_ORIGIN` 相同）与控制台全局设置 `settings['public_board.origin']`（仅超管可经 `POST/DELETE /api/onboarding/board-origin` 探针验真并保存，优先级高于环境变量；与控制台地址双向校验主机名互斥）。
+  - 配置独立看板域名后，`src/server.ts` 在所有业务路由与 WebSocket Upgrade 之前按 `Host` 主机名严格分流：到达独立看板域名的请求仅路由 `/dashboard/*`、`/boards/*`、`GET /.well-known/bot-webhook-probe` 与 `GET/HEAD /`（308 跳转 `/dashboard/`），对 `/api/*`、`/auth/*`、`/hooks/*`、`/external/*`、`/sync/*`、`/cluster/*`、控制台静态页与 WebSocket Upgrade 一律拒绝（HTTP 返回 `404 not_found`），永不读取或下发 `bot_session` Cookie，并使用独立看板 CSP（`frame-src 'self'; frame-ancestors 'self'`）；独立域名永不加入控制台写请求的合法 `Origin` 列表。
+  - 到达控制台域名的 `GET/HEAD /dashboard/*`、`/boards/*` 在独立看板域名启用时一律返回 `308` 重定向至独立看板域名对应路径；未配置独立域名时保持同域兼容托管（`frame-ancestors 'none'`），且明确拒绝 `/boards/<owner>/<repo>/apps/*` 自定义子应用路径（返回 `404`）。`boardStatus` 与 `boardLocation` 生成公开链接时自动优先使用独立看板域名。
+- **可见性授权模型与项目级基础配置（`src/public-board/config.ts`、`src/public-board/api.ts`）**：
+  - `public_board_settings` 保留 `enabled` 并扩展 `enabled_explicit`（默认 `1`，平滑升级时存量行保持显式开关语义）、`config_json`、`revision`、`updated_at` 与 `updated_by`。仅超级管理员经 `PATCH /api/installations/:id/board` 写入 `enabled` 与 `enabled_explicit=1`；具备项目 `config.write` 的管理员经 `PUT /api/repositories/:id/board`（带乐观锁 `expected_revision`）更新基础配置时不会改动 `enabled` 或 `enabled_explicit`（首次插入时写 `enabled_explicit=0`，公开仓转私有时仍自动停止公开）。
+  - 项目级配置涵盖 `title_label`（≤64 字符）、`stale_days`（1–3650，默认 30）、`review_sla_days`（1–365，默认 3）、`pr_idle_days`（1–3650，默认 14）、`branch_lines`（最多 20 条，含可选 `historical_refs`）、`internal_contributors`（最多 500 个 GitHub 登录名）与 `builtin_tabs`（`overview`/`issues`/`prs`/`ci` 顺序与显隐，至少保留 1 个启用）。保存配置时若仓库处于公开态，立即入队全量采集（绕过冷却窗口）。
+  - 采集时控制面将归一化后的项目配置写入私密状态目录的 `.board-config.json`（经 `BOT_PUBLIC_BOARD_CONFIG_FILE` 传递给 `public-board/collect.mjs` 与 `public-board/collect.py`）：驱动 `incremental_project.py` 的阈值、`deployment.label` 与 `lines.py` 分支线归类，同步更新社区采集器的 `longOpenIssueDays` 与 `internalContributors`，并输出 `board/data/manifest.json`（`schema: "launchpad.board-manifest/v1"`，含 `title_label`、`revision` 与 `builtin_tabs`，与 `snapshot.json` 一同经 Worker 线程脱敏）。单仓前端 `public-board/single-repo/static/app.js` 并行加载 `snapshot.json` 与可选的 `manifest.json`（404 兼容旧快照自动回退默认 4 页签），按清单动态排序/显隐顶部页签并将隐藏或未知 hash 归一化到首个可见页签；`/boards/` 索引页同步展示 `title_label`。
+  - 关闭开关、仓库卸载或删除后公开路由立即拦截并返回 404，项目删除同步清理 `public_board_settings` / `public_board_jobs` 与快照目录，杜绝历史快照泄漏。
 - **事件过滤与冷却防抖的异步采集队列**：
   - 已验签 Webhook 在入库事务内先实时同步 `repository.private` 可见性变化（确保私有化立即生效），再按白名单过滤不影响看板数据的噪音事件（忽略 `ping`、`status`、`check_run`、`check_suite`、`workflow_job`、`deployment*`、未完成的 `workflow_run` 等），仅对影响看板数据的事件（含 `label` 标签变更映射到 `issues`/`pulls`）合并脏域（`dirty_scopes`）并递增采集代次。
   - `public_board_jobs` 记录上次成功完成时间（`last_collected_at`）：首次无快照（`active_path IS NULL`）与控制台手动开启立即采集；已有快照时在冷却窗口内（默认 5 分钟，通过 `BOT_PUBLIC_BOARD_COOLDOWN_MS` 配置，整数 `>= 0`，`0` 关闭冷却；启动时强校验并在 `docker/compose.yaml` 透传）将多次投递合并推迟至冷却到期统一重建，且不打断冷却期或失败指数退避。

@@ -116,7 +116,7 @@ test('a project whose repository GitHub answers 404 for is deleted with its reco
   h.store.run("INSERT INTO external_subscriptions(id,client_id,repository_id,name,url,secret,filters,created_at) VALUES('sub-101','client-101','101','s','https://receiver.invalid','x','{}',?)", now);
   h.store.run("INSERT INTO external_deliveries(id,subscription_id,repository_id,source_id,version,created_at) VALUES('forward-101','sub-101','101',?,1,?)", delivery, now);
   h.store.run("INSERT INTO external_event_cursors VALUES('client-101',1)");
-  h.store.run("INSERT INTO public_board_settings VALUES('101',0)");
+  h.store.run("INSERT INTO public_board_settings(repository_id,enabled,enabled_explicit,config_json,revision) VALUES('101',0,1,'{\"title_label\":\"fixture\"}',2)");
   h.store.run("INSERT INTO repo_integrations(repository_id,checked_at) VALUES('101',?)", now);
   for (const repoId of ['101', '202']) {
     const createdEnv = await admin(`/api/repositories/${repoId}/secrets`, 'POST', {
