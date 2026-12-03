@@ -55,7 +55,7 @@ test('GitHub comments retain ordinary prose, code and JSON through the write bou
     if(req.url==='/repositories/r')return res.end(JSON.stringify({id:'r',full_name:'fixture/redaction',owner:{id:10},default_branch:'main'}));
     return res.end(JSON.stringify({id:1,number:1}));
   });server.listen(0,'127.0.0.1');await once(server,'listening');t.after(()=>new Promise(resolve=>{server.close(resolve);server.closeAllConnections();}));
-  const context={store,repository:store.get("SELECT * FROM repositories WHERE id='r'"),redactor:new Redactor(),guard:async()=>{},apiUrl:'http://127.0.0.1:'+server.address().port,scope:'redaction-fixture',actor:{kind:'task',role:'dev'},allowed:()=>true};
+  const context={store,repository:store.get("SELECT * FROM repositories WHERE id='r'"),redactor:new Redactor(),guard:async()=>{},apiUrl:'http://127.0.0.1:'+server.address().port,scope:'redaction-fixture',actor:{kind:'task',role:'dev'},tier:()=>'merge'};
   const encoded = Buffer.from('fixture-github-credential').toString('base64');
   for(const [index,body] of [...ordinary,'before '+encoded+' after'].entries()) {
     const result=await githubWrite(context,{method:'POST',path:'/issues/1/comments',body:{body},key:'ordinary-'+index});

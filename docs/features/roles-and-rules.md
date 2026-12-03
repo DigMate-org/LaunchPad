@@ -4,17 +4,23 @@ launchpad 把单个仓库的行为集中收敛在控制台的项目配置里（�
 
 ## 1. 项目能力上限（最高写闸门）
 
-在「项目设置 → 监听与触发」（`#/projects/<id>/triggers`）设置项目的能力上限（`capability_ceiling`），它是全项目唯一的最高写边界，任何提示词、角色配置或群绑定都不能越过它：
+在「项目设置 → 监听与触发」（`#/projects/<id>/triggers`）设置项目的能力上限（`capability_ceiling`），它是全项目唯一的最高写边界，任何提示词、角色配置或群绑定都不能越过它。能力上限、角色、飞书群和管理助手共用同一条 GitHub 写入阶梯，每档包含上一档：
 
 | 档位 | 适用场景 | 允许的 GitHub 写入 |
 | --- | --- | --- |
-| `read` 只读问答 | 仅在控制台和飞书问答、拉分支跑测试诊断 | 无 |
-| `comment` 可评论和打标签（新项目默认） | 自动检视 Issue/PR、打标签、按要求或明确规则指派负责人、排查并提报 Actions 失败、触发/重跑工作流 | Issues、Pull requests、Actions |
-| `develop` 可开发并开 PR | 在 `comment` 基础上允许改代码、推送 `bot/*` 分支并创建/更新 PR | 再加 Contents（合并 PR 另受下方自动合并策略约束） |
+| `read` 只读 | 仅在控制台和飞书问答、拉分支跑测试诊断 | 无 |
+| `comment` 可评论 | 在 Issue/PR 上评论、发检视 | Issue 和 PR 评论，PR 检视、行内评论及回复 |
+| `issue` 可提 Issue（新项目默认） | 自动检视并打标签、按要求或明确规则指派负责人、排查并提报 Actions 失败 | 再加新建 Issue，改 Issue/PR 的标题、正文和开关状态（不含改 PR 目标分支），标签、指派、里程碑、锁定、请求检视人，重跑 Actions |
+| `develop` 可开 PR | 改代码、推送 `bot/*` 分支并创建/更新 PR | 再加开 PR、改 PR 目标分支、更新 PR 分支、撤销检视，触发和取消 Actions 工作流 |
+| `merge` 可合并 | 按自动合并策略合并 PR | 再加合并 PR；打开「允许直接写分支」时，项目角色还可以直接写文件、Git 对象和分支 |
+
+每次 `github_write` 按路由判档：调用方的档位（角色、群或管理助手）和项目能力上限都要到这一档才放行。飞书群和助手自己从不开 PR、改 PR 目标分支、更新 PR 分支、撤销检视或直接写分支，改代码一律派任务给项目团队；它们的档位也封顶派出的任务：派检视任务要 `comment`，重跑 Actions 要 `issue`，写代码开 PR 要 `develop`。
+
+从旧的三档升级时，已保存的 `comment` 改为 `issue`、`develop` 改为 `merge`；受信组织的默认上限同样迁移。`develop` → `merge` 能写的内容不变。`comment` → `issue` 有意收紧了几项：开 PR、改 PR 目标分支、更新 PR 分支、撤销检视，以及触发和取消 Actions 工作流都要「可开 PR」；Actions 失败处理（重跑与提报 Issue）要「可提 Issue」，所以这类项目照常处理。
 
 调低能力上限不会取消正在运行的任务，需要更高权限的动作会暂停等待权限，调回后可继续。
 
-外部执行端客户端的 GitHub 令牌权限只有 Contents 读写受能力上限约束（需要 `develop`），其余写权限（Issues、Pull requests，以及新增的 Actions、Checks、Statuses）不依赖能力上限，由管理员按客户端显式配置，见 [外部执行端](external-executors.md#3-令牌权限)。
+外部执行端客户端的 GitHub 令牌权限只有 Contents 读写受能力上限约束（至少 `develop`），其余写权限（Issues、Pull requests，以及新增的 Actions、Checks、Statuses）不依赖能力上限，由管理员按客户端显式配置，见 [外部执行端](external-executors.md#3-令牌权限)。
 
 ## 2. 项目自动合并策略
 
@@ -28,7 +34,12 @@ launchpad 把单个仓库的行为集中收敛在控制台的项目配置里（�
 
 - 目标分支启用 Merge Queue 时，合并操作自动转为入队（`enqueuePullRequest`）；无法确认是否要求队列时拒绝直合。
 - 修改 `.github/workflows/` 的 PR 受安全边界保护：**即使在 `allow_all` 策略下，`github_write` 也永不合并或入队此类 PR**（无法核实 PR 文件列表时按失败关闭拒绝），必须由人类维护者在 GitHub 检视合并。
-- 平台不替代仓库的分支保护和必需检查；若完全不希望 Manager 合并或写分支，可在「角色 → Manager」将 Contents 权限改为只读。
+- 合并需要执行者的档位和项目能力上限都到 `merge`。
+- 平台不替代仓库的分支保护和必需检查；若完全不希望 Agent 合并，把能力上限设为 `develop` 或更低。
+
+### 允许直接写分支
+
+「自动合并」旁边的「直接写分支」卡片设置 `direct_branch_writes`（默认关闭）：打开后，`merge` 档的项目角色（默认是 Manager）可以经 `github_write` 不走 PR 直接写文件（`PUT`/`DELETE /contents`）、建 Git 对象（`POST /git/*`）、改分支引用（`PATCH`/`DELETE /git/refs`）或 `POST /merges`；写默认分支仍按上方自动合并策略。关闭时这些写入一律以 `direct_branch_writes_disabled` 拒绝。任务经控制面推送的 `bot/*` 分支（`push_bot_branch`）和开 PR 不算直接写，不受此开关影响；飞书群和助手无论开关如何都不能直接写分支。
 - 人类用户在控制台界面发起的合并（`POST /api/tasks/:id/merge`）走独立校验流程，不受自动合并策略限制。
 
 ## 3. Manager 流程、提示词与常设规则

@@ -14,7 +14,7 @@ import { TaskRecords } from '../tasks/service.js';
 import { taskTrace, traceClean } from '../tasks/trace.js';
 import { queries as taskQueries, redactEgress } from '../app/queries.js';
 import { updatePolicy } from '../app/management.js';
-import { autoMergePolicy } from '../github/merge-policy.js';
+import { autoMergePolicy, directBranchWrites } from '../github/merge-policy.js';
 import { resolveBotIdentity } from '../github/identity.js';
 import { projectCeiling } from '../projects/ceiling.js';
 import {
@@ -245,7 +245,7 @@ export class ManagementService {
     try{this.check(actor,{operation:'task.create',target:{project_id:project},arguments:{}});}
     catch(error){if(!(error instanceof HttpError||error instanceof TaskError))throw error;taskCreation={allowed:false,reason:error.code};}
     const roles=roleApi(this.store,this.user(actor),'GET',new URL('http://local/api/repositories/'+project+'/roles'),{}) as {configuration:any;preview:{error?:string}[]};
-    return traceClean({project_id:project,revision:this.revision({project_id:project}),bot_identity:resolveBotIdentity(this.store,project),task_creation:taskCreation,auto_merge_policy:autoMergePolicy(this.store,project),
+    return traceClean({project_id:project,revision:this.revision({project_id:project}),bot_identity:resolveBotIdentity(this.store,project),task_creation:taskCreation,auto_merge_policy:autoMergePolicy(this.store,project),direct_branch_writes:directBranchWrites(this.store,project),
       manager:{capability_ceiling:manager.capability_ceiling,prompt:manager.prompt,standing_rules:manager.standing_rules,events:manager.events,rules:manager.rules,migration:manager.migration},
       roles:{...roles,version:parameterHash(roles.configuration),roles:roles.configuration.roles.map((r:any)=>({...r,source:roles.configuration.follows_default?'builtin':'console'}))},
       skills:rules.files.filter((f:any)=>f.path.startsWith('.agents/skills/')).map((f:any)=>({path:f.path,source:f.source,version:sources.sha,content:f.effective})),

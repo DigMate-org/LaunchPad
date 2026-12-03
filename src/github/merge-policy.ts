@@ -10,7 +10,7 @@ import { authorize, resolvePrincipalActor } from '../identity/authorization.js';
  * - allow_all: agents may merge any pull request, the bot's own included, when the repository's rules allow it.
  *
  * Merging and adding to a merge queue are one action (github_write's PUT /pulls/{n}/merge picks whichever the base branch
- * uses) under one gate: the develop ceiling, Contents and Pull requests write, and this policy. Which checks, reviews or
+ * uses) under one gate: the merge tier (#1540) and this policy. Which checks, reviews or
  * labels a merge needs stays with the repository (branch protection, rulesets and the project's prompts); the platform
  * only refuses merges the policy does not allow and states the policy in every prompt that can merge.
  */
@@ -21,6 +21,14 @@ export const isAutoMergePolicy = (value: unknown): value is AutoMergePolicy => (
 /** The project's policy now; a missing or unknown value is the default, disallow. */
 export function autoMergePolicy(store: Store, repositoryId: string, policy: Row | undefined = store.get('SELECT auto_merge_policy FROM policies WHERE repository_id=?', repositoryId)): AutoMergePolicy {
   return isAutoMergePolicy(policy?.auto_merge_policy) ? policy!.auto_merge_policy : 'disallow';
+}
+/**
+ * The project's "allow direct branch writes" (#1540), beside the auto-merge policy and off by default: whether project roles
+ * at the merge tier may write files, Git objects and refs, or POST /merges, through github_write. The bot/* branches the
+ * control plane pushes for a task's pull request (push_bot_branch) are not such writes; assistants and groups never get them.
+ */
+export function directBranchWrites(store: Store, repositoryId: string, policy: Row | undefined = store.get('SELECT direct_branch_writes FROM policies WHERE repository_id=?', repositoryId)): boolean {
+  return Number(policy?.direct_branch_writes ?? 0) === 1;
 }
 /** Whether a merge of this pull request needs a maintainer's explicit request under the policy. */
 export const mergeNeedsRequest = (policy: AutoMergePolicy, botPullRequest: boolean) => policy === 'disallow' || policy === 'non_bot_only' && botPullRequest;

@@ -519,7 +519,7 @@ test('a task whose role writes Issues files one with github_write and opens a bo
 test('a task whose role only reads is not offered github_write: a forced call is refused, and its PR is still delivered', async t => {
   const d = await developmentHarness(t, { custom: { writes: ['github', 'pull_request'], issue: true, permissions: { github_issues: 'read', github_pull_requests: 'read', github_contents: 'read', github_actions: 'read' } } });
   assert.equal(d.task.status, 'pr_opened', JSON.stringify(d.h.store.all('SELECT content FROM task_logs')));
-  assert.ok(['tool_not_allowed', 'write_not_allowed', 'github_resource_forbidden'].includes(d.toolReplies[0]?.error), JSON.stringify(d.toolReplies));
+  assert.ok(['tool_not_allowed', 'write_not_allowed', 'github_write_tier_insufficient'].includes(d.toolReplies[0]?.error), JSON.stringify(d.toolReplies));
   assert.equal(d.h.store.get('SELECT count(*) n FROM github_writes').n, 0);
   // The framework deliveries need no role write (#381): the read-only executor's PR is published.
   assert.deepEqual(d.h.store.all('SELECT kind FROM github_effects ORDER BY rowid').map(row => row.kind), ['branch', 'pull_request']);

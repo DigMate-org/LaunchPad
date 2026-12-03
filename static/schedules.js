@@ -307,7 +307,7 @@ async function renderSchedules(panel, project) {
     name.value='定时触发 Nightly'; kind.value='personal';
     zone.value=zone.value||'Asia/Shanghai'; recurrence.value='cron'; cron.value='0 0 * * *';
     instruction.value=scheduleDispatchExample; fileIssues.value='inherit';
-    dirty=true; state.selected=''; state.fields=capture(); state.templateNotice='已套用定时触发 workflow 模板：每天 00:00 触发 nightly.yml。请把 workflow 文件名、分支和时间改成你的；workflow 需要声明 workflow_dispatch，项目能力上限至少「可评论和打标签」，执行的 Manager 需要 Actions 读写。';
+    dirty=true; state.selected=''; state.fields=capture(); state.templateNotice='已套用定时触发 workflow 模板：每天 00:00 触发 nightly.yml。请把 workflow 文件名、分支和时间改成你的；workflow 需要声明 workflow_dispatch，项目能力上限至少「可开 PR」（触发工作流属于这一档），执行的 Manager 的 GitHub 写入档位也要到「可开 PR」。';
     if (chosen.value) { dirty=false; chosen.value=''; void renderSchedules(container,project); return; }
     syncPreset(true); syncFields(); updateMeta(); status.textContent=state.templateNotice; state.templateNotice=null;
   };

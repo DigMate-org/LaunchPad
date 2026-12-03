@@ -560,7 +560,7 @@ async function openActivation(row, after) {
   // #850: the project's capability ceiling is chosen here and changed later in 「监听与触发」; starting reviews by default.
   const ceiling = form.elements.capability_ceiling, detail = $('activation-ceiling-detail');
   ceiling.replaceChildren(...projectCeilingOptions.map(([level, title]) => new Option(title, level)));
-  ceiling.value = 'comment';
+  ceiling.value = 'issue';
   const describe = () => { detail.textContent = projectCeilingOptions.find(([level]) => level === ceiling.value)?.[2] || ''; };
   ceiling.onchange = describe; describe();
   // #848: the organization's first start can also trust it; this start's shared model and capability ceiling become its defaults.

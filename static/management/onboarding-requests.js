@@ -33,7 +33,7 @@ function startRequestCard(request, models, reload) {
   card.append(head, element('p', `${(request.requested_by.github_login ? '@' + request.requested_by.github_login : request.requested_by.name || '管理员')} 于 ${timestamp(request.requested_at)} 申请${request.plan_version != null ? ` · 第 ${request.plan_version} 版方案` : ''}`, 'muted'));
   const facts = element('dl', '', 'start-request-facts');
   const fact = (term, value) => facts.append(element('dt', term), element('dd', value));
-  fact('能力上限', summary.capability_ceiling ? startRequestCeilingCaption(summary.capability_ceiling) : '未指定（默认评论与标签）');
+  fact('能力上限', summary.capability_ceiling ? startRequestCeilingCaption(summary.capability_ceiling) : '未指定（默认可提 Issue）');
   if (request.plan_version != null) {
     fact('新建标签', summary.labels.length ? summary.labels.join('、') : '无');
     fact('定时检查', summary.schedules.length ? summary.schedules.join('、') : '无');
@@ -57,7 +57,7 @@ function startRequestCard(request, models, reload) {
     model.append(new Option('部署默认的接入模型', ''));
     for (const m of models) model.append(new Option(modelChoiceName(m) + (m.onboarding_default ? '（接入默认）' : ''), m.id));
     const level = document.createElement('select'); level.name = 'level';
-    for (const [value, caption] of projectCeilingOptions) level.append(new Option(caption, value, false, value === (summary.capability_ceiling || 'comment')));
+    for (const [value, caption] of projectCeilingOptions) level.append(new Option(caption, value, false, value === (summary.capability_ceiling || 'issue')));
     const trust = document.createElement('input'); trust.type = 'checkbox'; trust.name = 'trust';
     const trustLabel = element('label', '', 'start-request-trust'); trustLabel.append(trust, element('span', '同时信任这个组织：之后它的仓库由管理员自己启动，默认用这次选的模型和能力上限'));
     const submit = element('button', '确认同意并启动', 'btn-primary'); submit.type = 'submit';

@@ -5,13 +5,13 @@ const bindingStates = { active: '生效中', paused: '已暂停', disabled: '已
 // Group binding permissions are split into three orthogonal dimensions (#1206): GitHub, project tasks, and platform capabilities.
 const githubLevelOptions = [
   ['read', '只读', '读取范围内仓库的 Issue、PR、代码、Actions 和检查状态；不写 GitHub。'],
-  ['comment', 'Issue / PR / Actions 读写', '可以在 Issue 和 PR 上评论、加删标签、指派负责人（assignees）、新建和修改 Issue，开 PR、发检视（含批准和要求修改）、请求检视人，并触发、重跑或取消 Actions 工作流（例如「跑一下 Nightly」）。不含 Contents 写，不能改代码或合并。'],
-  ['custom', '逐项设置', '按下面 6 项 GitHub 资源分别选择。Contents 读写（提交文件、推送分支；在群里合并 PR 另需 Pull Request 读写并按项目的自动合并策略）只能在这里打开。'],
+  ['comment', 'Issue / PR / Actions 读写', '可以在 Issue 和 PR 上评论、发检视（含批准和要求修改）、加删标签、指派负责人（assignees）、新建和修改 Issue、请求检视人，并重跑 Actions，按「可提 Issue」档计；群里自己不开 PR。同时允许新增项目任务（「只读 + 可新增」以上）时，本群按「可开 PR」档计：还可以触发和取消 Actions 工作流，派出的任务可以改代码、开 PR。'],
+  ['custom', '逐项设置', '按下面 6 项 GitHub 资源分别选择。Contents 读写只用于在群里按项目的自动合并策略合并 PR；群从不直接提交文件或推送分支。'],
 ];
 const groupTaskOptions = [
   ['none', '不可访问', '无法查看、创建或管理项目任务。'],
   ['read', '只读', '查看范围内任务的列表、进展与详情。'],
-  ['create', '只读 + 可新增', '查看范围内任务，经 Manager 派活，只能给本群创建的任务补充说明或取消；开发任务按安全预检与独立 QA 流程开 bot PR（需项目能力上限为开发），不依赖本群 Contents 写权限。'],
+  ['create', '只读 + 可新增', '查看范围内任务，经 Manager 派活，只能给本群创建的任务补充说明或取消；开发任务按安全预检与独立 QA 流程开 bot PR（需项目能力上限为「可开 PR」或更高），不依赖本群 Contents 写权限。'],
   ['write', '完全可读写', '查看和创建任务，还可暂停、重试、取消、补充说明或修改范围内任何任务的约定。'],
 ];
 const groupQuickPresets = [

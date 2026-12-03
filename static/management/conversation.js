@@ -460,7 +460,7 @@ async function renderManagement(panel, projectId = null, onActivity = () => {}, 
         for (const project of value.projects) box.append(element('p', project.full_name + ' · ' + (project.enabled ? '已启用' : '已停用') + (project.configuration_gaps.length ? ' · 待补：' + project.configuration_gaps.join('、') : '')));
         for (const repo of value.pending_repositories || []) box.append(element('p', repo.full_name + ' · 待接入（未启动' + (repo.self_start ? '，可自行启动' : '，启动需超级管理员同意') + '）'));
       } else if (value.repository?.full_name && ['started', 'start_requested', 'withdrawn', 'already_started'].includes(value.state)) {
-        const startText = { started: '已启动（能力上限 ' + (value.capability_ceiling || 'comment') + '）', already_started: '已处于启动状态', start_requested: '已提交启动申请，等待超级管理员处理', withdrawn: '已撤回启动申请' }[value.state];
+        const startText = { started: '已启动（能力上限 ' + (value.capability_ceiling || 'issue') + '）', already_started: '已处于启动状态', start_requested: '已提交启动申请，等待超级管理员处理', withdrawn: '已撤回启动申请' }[value.state];
         box.append(element('p', value.repository.full_name + ' · ' + startText));
       }
       else if (value.tasks) for (const task of value.tasks) box.append(element('p', task.task.summary + ' · ' + (states[task.task.status]?.[0] ?? task.task.status)));

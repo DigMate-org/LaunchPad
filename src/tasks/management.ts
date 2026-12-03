@@ -4,7 +4,8 @@ import { assertCurrent, authorize, narrowActor, resolvePrincipalActor, type Acto
 import { projectCapabilities, explicitDelegationCapabilities } from '../identity/storage.js';
 import { fail, digest } from '../core/security.js';
 import { roleConfiguration } from '../roles/definition.js';
-import { githubReadScopes, resourceAllowed, narrowPermissions, permitsTool, type RolePermissions } from '../roles/permissions.js';
+import { githubReadScopes, githubWriteTier, resourceAllowed, narrowPermissions, permitsTool, type RolePermissions, type TierHolder } from '../roles/permissions.js';
+import { lowestTier, type WriteTier } from '../projects/ceiling.js';
 import { taskConfiguration, taskPermissions } from './configuration.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 
@@ -247,8 +248,10 @@ const defaultTaskRole = (store: Store, task: Row, origin?: Row): string =>
     ? roleConfiguration(store, String(task.repository_id)).controller.role
     : 'dev';
 
-/** Live source and executor policies also constrain framework effects, not just model-facing tools. */
-export function taskRolePolicies(store:Store,task:Row):RolePermissions[]{
+/** Permission items with whose they are: a project role's, or a group binding's (see githubWriteTier). */
+interface Authority { permissions: RolePermissions; holder: TierHolder }
+const tiersOf = (authorities: Authority[]): WriteTier[] => authorities.map(entry => githubWriteTier(entry.permissions, entry.holder));
+function taskRoleAuthorities(store:Store,task:Row):Authority[]{
   const context=executingPolicy.getStore(),active=context?.store===store&&context.task===String(task.id)?context:null;
   const origins=taskOriginChain(store,task),result:RolePermissions[]=[...(active?.policies??[])];
   const role=active?.role??String(task.active_role??origins[0]?.executor_role??defaultTaskRole(store,task,origins[0]));
@@ -262,7 +265,30 @@ export function taskRolePolicies(store:Store,task:Row):RolePermissions[]{
     const saved=taskConfiguration(store,task,['roles'])?.roles?.roles?.find((item:any)=>item.role_id===role);
     if(saved?.permissions)result.push(saved.permissions);
   }
-  return [...result,...sourcePolicies(store,task,origins,['role'])];
+  return [...result.map(permissions=>({permissions,holder:'role' as const})),...sourceAuthorities(store,task,origins,['role'])];
+}
+/** Live source and executor policies also constrain framework effects, not just model-facing tools. */
+export function taskRolePolicies(store:Store,task:Row):RolePermissions[]{
+  return taskRoleAuthorities(store,task).map(entry=>entry.permissions);
+}
+/**
+ * The GitHub write tier a task's github_write holds now (#1540): the lowest of its executing role (as running, pinned or
+ * configured), the roles that created or delegated it and the group that created it.
+ */
+export function taskWriteTier(store:Store,task:Row):WriteTier{
+  return lowestTier(tiersOf(taskRoleAuthorities(store,task)));
+}
+function sourceAuthorities(store:Store,task:Row,origins:Row[],kinds:string[]):Authority[]{
+  const result:Authority[]=[];
+  for(const origin of origins){
+    if(kinds.includes(origin.source_kind)&&origin.source_role){result.push({permissions:JSON.parse(origin.permissions),holder:'role'});const source=roleOf(store,task.repository_id,origin.source_role);if(source)result.push({permissions:source.permissions,holder:'role'});}
+    if(origin.principal_id&&store.hasTable('channel_service_bindings')){
+      // A task a group created is capped by that group's binding (#849), read live like the other sources.
+      const service=store.get('SELECT permissions FROM channel_service_bindings WHERE principal_id=?',origin.principal_id);
+      if(service)result.push({permissions:JSON.parse(service.permissions??'{}'),holder:'assistant'});
+    }
+  }
+  return result;
 }
 /**
  * The source's ceiling of a task: the roles that created or delegated it (as fixed then and live now) and the level of a
@@ -270,16 +296,11 @@ export function taskRolePolicies(store:Store,task:Row):RolePermissions[]{
  * The Manager that dispatched an event is a source too; role-run policies (above) count only role sources, as before.
  */
 export function sourcePolicies(store:Store,task:Row,origins:Row[]=taskOriginChain(store,task),kinds=['role','event']):RolePermissions[]{
-  const result:RolePermissions[]=[];
-  for(const origin of origins){
-    if(kinds.includes(origin.source_kind)&&origin.source_role){result.push(JSON.parse(origin.permissions));const source=roleOf(store,task.repository_id,origin.source_role);if(source)result.push(source.permissions);}
-    if(origin.principal_id&&store.hasTable('channel_service_bindings')){
-      // A task a group created is capped by that group's binding level (#849), read live like the other sources.
-      const service=store.get('SELECT permissions FROM channel_service_bindings WHERE principal_id=?',origin.principal_id);
-      if(service)result.push(JSON.parse(service.permissions??'{}'));
-    }
-  }
-  return result;
+  return sourceAuthorities(store,task,origins,kinds).map(entry=>entry.permissions);
+}
+/** The GitHub write tiers of the same sources (#1540): a group's tier also caps what the tasks it dispatched may write. */
+export function sourceTiers(store:Store,task:Row,origins:Row[]=taskOriginChain(store,task),kinds=['role','event']):WriteTier[]{
+  return tiersOf(sourceAuthorities(store,task,origins,kinds));
 }
 /** The role acting for a task right now: the running role run, otherwise the task's active or executor role. */
 export function taskActingRole(store:Store,task:Row):string{

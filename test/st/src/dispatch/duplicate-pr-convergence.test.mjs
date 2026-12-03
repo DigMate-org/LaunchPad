@@ -290,7 +290,7 @@ test('Manager compares open bot PR against human PR, closes duplicate bot PR via
     apiUrl: ghUrl,
     scope: 'task:self-caller-task',
     actor: { kind: 'task', role: 'dev', task_id: 'self-caller-task' },
-    allowed: () => true,
+    tier: () => 'merge',
   }, { method: 'PATCH', path: '/pulls/35', body: { state: 'closed' }, key: 'self-close-35' });
   assert.equal(closed.status, 200, JSON.stringify(closed));
   assert.equal(h.store.get("SELECT status FROM tasks WHERE id='self-caller-task'").status, 'running', 'calling task itself stays running until submit_report');

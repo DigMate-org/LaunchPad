@@ -196,12 +196,13 @@ test('GitHub 权限文案说明读写开放 github_write；默认只有 Manager 
     // Actions write (starting workflows, #1072) follows Issues write by default.
     for (const [label, value] of [['Issue', 'write'], ['Pull Request', 'write'], ['Contents', 'write'], ['Actions', 'write']])
       await expect(page.getByLabel('manager ' + label + '权限', { exact: true })).toHaveValue(value);
-    await expect(box).toContainText('读写：还可以用 github_write 新建、修改和关闭 Issue，评论，加删标签、指派负责人（assignees）和里程碑。');
-    await expect(box).toContainText('读写：还可以用 github_write 开 PR、修改 PR，评论，发检视（包括批准和要求修改）、请求检视人。合并 PR 需要 Contents 和 Pull Request 都是读写，并按项目的自动合并策略。');
-    await expect(box).toContainText('读写：还可以用 github_write 提交文件、创建 Git 对象、分支和引用，可以直接推送到分支；合并 PR 另需 Pull Request 读写，并按项目的自动合并策略。');
+    // #1540: each resource's write says which tier it counts as.
+    await expect(box).toContainText('读写：按「可提 Issue」档计（能新增项目任务的飞书群至少按「可开 PR」档计），还可以用 github_write 评论，新建、修改和关闭 Issue，加删标签、指派负责人（assignees）和里程碑。');
+    await expect(box).toContainText('读写：项目角色按「可开 PR」档计，还可以用 github_write 开 PR、修改 PR，评论，发检视（包括批准和要求修改）、请求检视人；飞书群和助手从不开 PR，按「可提 Issue」档计，能新增项目任务的群至少按「可开 PR」档计。合并 PR 要「可合并」档，并按项目的自动合并策略。');
+    await expect(box).toContainText('读写：按「可合并」档计，可以按项目的自动合并策略合并 PR；项目打开「允许直接写分支」时，项目角色还可以用 github_write 直接写文件、Git 对象和分支。飞书群和助手从不直接写分支。');
     await expect(box).toContainText('只读：查看工作流运行、job、日志并下载构建产物到任务工作区。');
-    await expect(box).toContainText('读写：还可以用 github_write 触发 workflow_dispatch、重跑或取消运行与 job。');
-    await expect(box).toContainText('「可评论和打标签」只到 Issue、Pull Request 和 Actions（触发工作流、重跑或取消运行与 job）');
+    await expect(box).toContainText('读写：按「可提 Issue」档计（能新增项目任务的飞书群至少按「可开 PR」档计），还可以用 github_write 重跑运行与 job；触发 workflow_dispatch、取消运行要「可开 PR」档。');
+    await expect(box).toContainText('按 GitHub 写入档位（只读、可评论、可提 Issue、可开 PR、可合并）判定每条写入，并以项目能力上限为顶');
     const actions = page.getByLabel('manager Actions权限', { exact: true });
     await expect(actions.locator('option')).toHaveText(['无权限', '只读', '读写']);
     for (const width of [1440, 390]) {

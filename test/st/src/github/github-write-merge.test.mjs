@@ -6,17 +6,18 @@ import { Store } from '../../../../dist/storage/database.js';
 import { Redactor } from '../../../../dist/agent/common.js';
 import { githubWrite, writeRoute, githubWriteInstructions, withMergePolicy, githubWriteTool } from '../../../../dist/github/write.js';
 import { mergeBoundary, scopedMergeBoundary } from '../../../../dist/github/merge-policy.js';
-import { defaultPermissions, githubWriteAllowed, updatePermissions } from '../../../../dist/roles/permissions.js';
+import { defaultPermissions, githubWriteTier, updatePermissions } from '../../../../dist/roles/permissions.js';
 
 // #1170: merging through github_write follows the project's auto-merge policy. Merging and enqueueing are one action that
-// takes the develop ceiling and Contents plus Pull requests write; where the policy needs a maintainer's request, the call
+// takes the merge tier (#1540) from the ceiling and the caller; where the policy needs a maintainer's request, the call
 // names it and the control plane checks who made it. The base branch's merge queue decides between PUT merge and enqueue.
 const head = 'a'.repeat(40), merged = 'b'.repeat(40);
 async function fixture(t) {
   const store = new Store(':memory:', Buffer.alloc(32, 3)); t.after(() => store.close());
   store.run("INSERT INTO accounts VALUES('a','fixture','bot_account',NULL,?,'now')", store.secrets.seal({ token: 'fixture-bot-token' }, 'account:a'));
   store.run("INSERT INTO repositories VALUES('r','fixture/r','10','a')");
-  store.run("INSERT INTO policies(repository_id,enabled,capability_ceiling) VALUES('r',1,'develop')");
+  // Direct branch writes are allowed here (#1540), so the default-branch moves below reach the auto-merge policy.
+  store.run("INSERT INTO policies(repository_id,enabled,capability_ceiling,direct_branch_writes) VALUES('r',1,'merge',1)");
   // #8 is the bot's own pull request; #7 someone else's; #9 targets a branch whose ruleset requires a merge queue.
   store.run("INSERT INTO bot_pull_requests(repository_id,number,pr_id,author_id,head_repository_id,branch,sha,source_task_id) VALUES('r',8,'PR_8','900','r','bot/issue-1',?,'t')", head);
   // The platform's collaborator cache (#1158): 501 writes, 502 only reads.
@@ -75,7 +76,7 @@ async function fixture(t) {
   let role = defaultPermissions('manager', 'controller'), speaker;
   const repository = store.get("SELECT * FROM repositories WHERE id='r'");
   const write = (args, scope = 'task:merge') => githubWrite({ store, repository, redactor: new Redactor(), guard: async () => {}, apiUrl: 'http://127.0.0.1:' + server.address().port,
-    scope, actor: { kind: 'task', role: 'manager', task_id: 'merge' }, allowed: (resource, operation) => githubWriteAllowed(role, resource, operation),
+    scope, actor: { kind: 'task', role: 'manager', task_id: 'merge' }, tier: () => githubWriteTier(role),
     ...(speaker !== undefined ? { speaker: () => speaker } : {}) }, args);
   const merges = () => requests.filter(r => r.method === 'PUT' && r.path.endsWith('/merge')).map(r => r.path);
   const branchWrites = () => requests.filter(r => ['PUT', 'DELETE', 'PATCH'].includes(r.method) && /\/(contents|git\/refs)\//.test(r.path) || r.method === 'POST' && r.path.endsWith('/merges')).map(r => r.method + ' ' + r.path);
@@ -169,19 +170,31 @@ test('a base branch that requires a merge queue gets the pull request enqueued i
   assert.equal(f.enqueues().length, 1);
 });
 
-test('merging needs Contents and Pull requests write and the develop ceiling (#1170)', async t => {
+test('merging needs the merge tier from the role and the ceiling, and the token still takes Contents and Pull requests write (#1170, #1540)', async t => {
   const f = await fixture(t);
   f.setPolicy('allow_all');
-  f.setRole(updatePermissions(defaultPermissions('manager', 'controller'), { github_pull_requests: 'read' }));
-  const noPulls = await f.write(merge(7));
-  assert.equal(noPulls.error, 'github_resource_forbidden'); assert.match(noPulls.detail, /Contents and Pull requests/);
+  // A role that reads Contents is at develop (it opens pull requests), one below merge.
   f.setRole(updatePermissions(defaultPermissions('manager', 'controller'), { github_contents: 'read' }));
-  assert.equal((await f.write(merge(7))).error, 'github_resource_forbidden');
+  const below = await f.write(merge(7));
+  assert.deepEqual([below.error, below.needed, below.tier], ['github_write_tier_insufficient', 'merge', 'develop']);
   f.setRole(defaultPermissions('manager', 'controller'));
-  f.store.run("UPDATE policies SET capability_ceiling='comment' WHERE repository_id='r'");
+  f.store.run("UPDATE policies SET capability_ceiling='develop' WHERE repository_id='r'");
   const ceiling = await f.write(merge(7));
-  assert.deepEqual([ceiling.error, ceiling.needed], ['capability_ceiling', 'develop']);
+  assert.deepEqual([ceiling.error, ceiling.needed], ['capability_ceiling', 'merge']);
   assert.deepEqual(f.merges(), []);
+  f.store.run("UPDATE policies SET capability_ceiling='merge' WHERE repository_id='r'");
+  assert.equal((await f.write(merge(7), 'task:allowed')).merged, true);
+  assert.deepEqual(f.merges(), ['/repos/fixture/r/pulls/7/merge']);
+});
+
+test('merging does not depend on the direct-branch-write setting; default-branch moves do (#1540)', async t => {
+  const f = await fixture(t);
+  f.setPolicy('allow_all');
+  f.store.run("UPDATE policies SET direct_branch_writes=0 WHERE repository_id='r'");
+  assert.equal((await f.write(merge(7))).merged, true);
+  const file = await f.write({ method: 'PUT', path: '/contents/docs/a.md', key: 'file', body: { message: 'docs', content: 'aGk=' } });
+  assert.equal(file.error, 'direct_branch_writes_disabled');
+  assert.deepEqual(f.branchWrites(), []);
 });
 
 test('the bot\'s own pull request is known by its live author too, and an unreadable author counts as the bot\'s (#1170)', async t => {

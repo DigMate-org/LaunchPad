@@ -8,7 +8,7 @@ import { assessRetryReport } from '../roles/retries.js';
 import { taskTraceAccess } from '../memory/access.js';
 import { executionRuleFiles, taskConfiguration, trustedTaskRuleFiles } from './configuration.js';
 import { assertRequestPullRequest, genericTask, policyHashSatisfies, pullRequestRefusal, softwareRequest, requestPolicyHash, publishRequestPullRequest } from './pull-request.js';
-import { effectiveWrites, grantedWrites, projectGrantLimit, pullRequestQaRequired, toolGrant } from './grants.js';
+import { effectiveWrites, grantedWrites, heldWriteRefusal, projectGrantLimit, pullRequestQaRequired, toolGrant } from './grants.js';
 import { checkPullRequestLabels, pullRequestLabelsSchema } from '../github/pull-request-labels.js';
 import { pullRequestSummaryRules } from '../github/text.js';
 import { assertMediaOutsideCode, collectPullRequestMedia, planPullRequestMedia, pullRequestMediaSchema, type CandidateMedia } from '../github/pull-request-media.js';
@@ -23,7 +23,7 @@ import { roleWorkspaces } from '../roles/workspace.js';
 import { runTeam } from '../roles/team.js';
 import { runRole, roleExecutionModel } from '../roles/run.js';
 import { SubmissionError } from '../roles/submission-error.js';
-import { assertManagedExecution, sourcePolicies, taskReadScopes } from './management.js';
+import { assertManagedExecution, taskReadScopes } from './management.js';
 import { ReadTokens } from '../agent/read-token.js';
 import { RepositoryExplorer, workspaceRepositoryTools } from '../agent/exploration.js';
 import {
@@ -50,7 +50,6 @@ import {
 } from './step-history.js';
 import { roundHistoryFloor } from '../roles/nomination.js';
 import { autoMergePolicy, mergeBoundary } from '../github/merge-policy.js';
-import { githubWriteAllowed } from '../roles/permissions.js';
 import { memoryTools, memoryTool } from '../memory/project.js';
 import { traceEvent, traceSnapshot, retainedTextArtifact } from './trace.js';
 import { relatedDeliveryIndex, relatedDeliveries, relatedArtifactTool, readRelatedArtifact } from './related.js';
@@ -538,7 +537,7 @@ export async function runRequest(
     targetSpec?.type === 'issue' &&
     Number.isSafeInteger(targetSpec.number) &&
     Number(input.round || 1) <= 1 &&
-    effectiveWrites(store, task, sourcePolicies(store, task)).includes('pull_request');
+    effectiveWrites(store, task).includes('pull_request');
 
   const connectProgressClient = async () => {
     const gh = new GitHub(store, repo, redactor, guard, githubUrl);
@@ -667,7 +666,7 @@ export async function runRequest(
     let validatedPhase: string | undefined;
     const validateTarget = async (fetched?: any, move = false) => {
       await guard();
-      const writesNow = generic ? effectiveWrites(store, task, sourcePolicies(store, task)) : [];
+      const writesNow = generic ? effectiveWrites(store, task) : [];
       const prWrite = hasPrWrite || writesNow.includes('pull_request');
       const revWrite = (hasReviewWrite || writesNow.includes('review')) && !prWrite;
       if (!prWrite && !revWrite) return;
@@ -1516,7 +1515,7 @@ export async function runRequest(
         if (!record.pending || !['pass', 'pass_with_issues'].includes(record.pending.outcome) || !savedResult?.review_delivery) {
           update({ phase: 'acceptance' });
         } else {
-          if (!effectiveWrites(store, task, sourcePolicies(store, task)).includes('review')) {
+          if (!effectiveWrites(store, task).includes('review')) {
             stop('delivery_not_granted', 'waiting_permission', '检视发布权限已被撤销或项目能力上限已下调。');
           }
           const covered = resultCoverage(task, savedResult);
@@ -1618,7 +1617,7 @@ export async function runRequest(
             parameters: { ...submit.function.parameters, properties: { ...submit.function.parameters.properties, ...pullRequestFields }, required: ['summary', 'artifacts', 'change_title'] },
           },
         };
-        const effective = () => effectiveWrites(store, task, sourcePolicies(store, task));
+        const effective = () => effectiveWrites(store, task);
         const offeredNow = (name: string) =>
           name === 'submit_report'
             ? true
@@ -1764,8 +1763,10 @@ export async function runRequest(
             ...(generic ? { names: ['submit_report', 'open_pull_request', 'post_review'] } : {}),
             validate: async (value: any, name?: string) => {
               if (generic && name === 'post_review') {
-                if (!effective().includes('review')) {
-                  stop('delivery_refused', 'retry_wait', JSON.stringify({ error: 'delivery_not_granted', tool: 'post_review', missing: 'grant:review', message: 'This task does not hold the review write now. Deliver via submit_report instead.' }));
+                // One rule with the review grant (#1540): never granted, above the ceiling, or above a source's tier.
+                const notHeld = effective().includes('review') ? null : heldWriteRefusal(store, task, 'review');
+                if (notHeld) {
+                  stop('delivery_refused', 'retry_wait', JSON.stringify({ error: notHeld.code, cause: notHeld.cause, tool: 'post_review', missing: notHeld.missing, message: notHeld.message + ' Deliver via submit_report instead.' }));
                 }
                 const targetNum = value?.pull_number ?? (targetSpec?.type === 'pr' ? targetSpec.number : undefined);
                 const filesForCheck =
@@ -1779,10 +1780,6 @@ export async function runRequest(
                   return stop('review_inline_out_of_diff', 'retry_wait', JSON.stringify(checked.error));
                 }
                 const validated = checked.value;
-                const targetResource = validated.target.type === 'pr' ? 'pull_requests' : 'issues';
-                if (!sourcePolicies(store, task).every(p => githubWriteAllowed(p, targetResource, 'reply'))) {
-                  return stop('delivery_refused', 'retry_wait', JSON.stringify({ error: 'task_external_write_forbidden', tool: 'post_review', message: 'Source policy does not permit publishing reviews.' }));
-                }
                 const reviewMedia = validated.media_paths?.length
                   ? await collectPullRequestMedia(spaces.current, validated.media_paths)
                   : undefined;

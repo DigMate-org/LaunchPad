@@ -697,7 +697,8 @@ test('detectedMime identifies MP4/WebM (excluding AVIF/HEIC/MOV/M4A/3GP) and Fei
   const f = await channelFixture(t);
   f.h.store.run("UPDATE accounts SET credentials=? WHERE id=(SELECT account_id FROM repositories WHERE id='101')",
     f.h.store.secrets.seal({ token: 'fixture-github-token' }, 'account:' + f.h.store.get("SELECT account_id FROM repositories WHERE id='101'").account_id));
-  f.h.store.run("UPDATE policies SET capability_ceiling='comment' WHERE repository_id='101'");
+  // A new Issue is an issue-tier write (#1540).
+  f.h.store.run("UPDATE policies SET capability_ceiling='issue' WHERE repository_id='101'");
   f.h.store.run("INSERT OR REPLACE INTO settings VALUES('onboarding.public',?)", JSON.stringify({ origin: 'https://files.example.test' }));
   f.service.serviceSessions.githubUrl = ghApiUrl;
   f.service.management.service.githubUrl = ghApiUrl;

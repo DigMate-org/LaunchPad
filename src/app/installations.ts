@@ -549,11 +549,12 @@ function activate(store: Store, user: Actor, id: string, input: Json, check: () 
     if (modelRow && modelRow.repository_id === null) store.run('INSERT INTO model_projects VALUES(?,?) ON CONFLICT DO NOTHING', model, id);
     const policy = store.get('SELECT * FROM policies WHERE repository_id=?', id)!;
     store.run('UPDATE policies SET enabled=1,model_id=? WHERE repository_id=?', model ?? policy.model_id, id);
-    const level = projectCeiling(store, id, policy), ceiling = chosenCeiling ?? (covers(level, 'comment') ? level : 'comment');
+    // Without a choice a project starts at issue (#1540, what comment allowed before), or keeps a level it already had.
+    const level = projectCeiling(store, id, policy), ceiling = chosenCeiling ?? (covers(level, 'comment') ? level : 'issue');
     setCeiling(store, id, ceiling, user.id);
     // #851: a new project starts with Actions failure handling on: analyze, rerun a failed run at most once and file an Issue;
-    // it never develops by itself. It needs a GitHub App installation, and the ceiling's comment level to write anything.
-    if (!registered && covers(ceiling, 'comment') && store.get('SELECT type FROM accounts WHERE id=?', chosen!.account_id)?.type === 'github_app') {
+    // it never develops by itself. It needs a GitHub App installation, and the issue tier for its rerun and Issue.
+    if (!registered && covers(ceiling, 'issue') && store.get('SELECT type FROM accounts WHERE id=?', chosen!.account_id)?.type === 'github_app') {
       store.run('UPDATE policies SET actions_failures_enabled=1 WHERE repository_id=?', id);
       activateActions(store, id);
     }

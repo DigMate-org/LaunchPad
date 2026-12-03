@@ -10,7 +10,7 @@ import { isPaused, maintenanceResumeMessage, safeShutdown } from '../maintenance
 import { RepositoryExplorer, repositoryTools } from '../agent/exploration.js';
 import { ReadTokens } from '../agent/read-token.js';
 import { conversationHistoryTools } from '../roles/conversation.js';
-import { permitsTool, githubReadScopes, githubWriteAllowed, type RolePermissions } from '../roles/permissions.js';
+import { permitsTool, githubReadScopes, githubWriteTier, type RolePermissions } from '../roles/permissions.js';
 import { githubWrite, scopedGithubWriteTool } from '../github/write.js';
 import { resolveBotIdentity } from '../github/identity.js';
 import { collectAssistantMedia } from '../github/pull-request-media.js';
@@ -57,7 +57,7 @@ const scoped = (name: string) => {
     { repository, ...tool.parameters.properties }, ['repository', ...tool.parameters.required]);
 };
 export const serviceTools = [readToolResult,
-  fn('list_projects', 'List the repositories this group may use now, with full names, GitHub links, each project\'s capability_ceiling ("read", "comment", or "develop"), and its configured GitHub bot identity (bot_login, bot_actor_id). Every other repository tool takes one of these full names.', {}),
+  fn('list_projects', 'List the repositories this group may use now, with full names, GitHub links, each project\'s capability_ceiling ("read", "comment", "issue", "develop" or "merge"), and its configured GitHub bot identity (bot_login, bot_actor_id). Every other repository tool takes one of these full names.', {}),
   fn(listChatMembers, 'List the members of this group: id (open_id, the stable identity) and display name when known, from a cache refreshed at most every 10 minutes. Names can be missing (for example external members) or shared by several people: tell people apart by id. query filters by name or id.',
     { query: { type: 'string', maxLength: 100 }, offset: { type: 'integer', minimum: 0 }, limit: { type: 'integer', minimum: 1, maximum: 200 } }),
   ...conversationHistoryTools,
@@ -263,7 +263,8 @@ export class ChannelServiceSessions {
       const repository = this.store.get('SELECT * FROM repositories WHERE id=?', project.id)!;
       return { repository: project.full_name, result: await githubWrite({ store: this.store, repository, redactor, guard, apiUrl: this.githubUrl, scope: `channel:${chat.id}:${turn.source_message}`,
         actor: { kind: 'service', service_role_id: roleId, conversation_id: chat.id, source_message: turn.source_message, grantor_id: binding.principal_id },
-        allowed: (resource, operation) => githubWriteAllowed(permissions(), resource, operation) && reachable()?.id === project.id,
+        // The group's tier (#1540), while its grantor may still write tasks in this project.
+        tier: () => reachable()?.id === project.id ? githubWriteTier(permissions(), 'assistant') : 'read',
         // Who sent the message this turn answers: their own linked account, never the binding's grantor (#1170).
         speaker: () => turn.event ? feishuPrincipal(this.store, turn.event) : null,
         mediaMode: 'assistant',
@@ -616,7 +617,7 @@ export class ChannelServiceSessions {
         // #1529: the only mention form the output path renders; it admits current members and the sender, never everyone.
         + ' Writing @name notifies nobody. To notify someone, write <at user_id="ou_…">name</at> in your Markdown or card markdown with their id from list_chat_members or a sender_id; only current members of this group and the sender you answer can be mentioned. Mention a person only when your message asks that person to act or answer; never mention people you summarize, list or quote, and the person you answer sees your reply without one.'
         + groupWorkingMode(binding.participation)
-        + (delegating ? ' You may hand work to a repository\'s project only through its Manager via create_project_task (never choose which role executes; give a clear goal, scope, acceptance criteria and endpoint, pass target such as {type:"pr",number:123}, {type:"issue",number:45} or {type:"branch",ref:"..."} when the request concerns a specific PR, Issue, branch or commit so the task checks out that ref, and set intent="review" for a formal GitHub review, intent="test" to check out and run tests/diagnosis, intent="development" to make code changes and open a PR, or intent="report" for analysis). When someone asks whether you can make code changes or create a PR, check each relevant repository\'s capability_ceiling in context.scope.repository_ceilings (or via list_projects): only for repositories whose capability_ceiling is "develop" may you answer directly that you can start a development task for that repository\'s project team (which edits code, runs checks, and opens the PR under the repository\'s configured GitHub bot account), rather than leading with a refusal about direct github_write PR permissions; for repositories whose capability_ceiling is "read" or "comment", state plainly that their project capability ceiling does not currently allow code changes or opening PRs and a project administrator needs to raise it to "可开发并开 PR" in project settings. Its receipt identifies the new task, and the task\'s result is posted to this group when it finishes.'
+        + (delegating ? ' You may hand work to a repository\'s project only through its Manager via create_project_task (never choose which role executes; give a clear goal, scope, acceptance criteria and endpoint, pass target such as {type:"pr",number:123}, {type:"issue",number:45} or {type:"branch",ref:"..."} when the request concerns a specific PR, Issue, branch or commit so the task checks out that ref, and set intent="review" for a formal GitHub review, intent="test" to check out and run tests/diagnosis, intent="development" to make code changes and open a PR, or intent="report" for analysis). When someone asks whether you can make code changes or create a PR, check each relevant repository\'s capability_ceiling in context.scope.repository_ceilings (or via list_projects): only for repositories whose capability_ceiling is "develop" or "merge" may you answer directly that you can start a development task for that repository\'s project team (which edits code, runs checks, and opens the PR under the repository\'s configured GitHub bot account), rather than leading with a refusal about direct github_write PR permissions; for repositories whose capability_ceiling is "read", "comment" or "issue", state plainly that their project capability ceiling does not currently allow code changes or opening PRs and a project administrator needs to raise it to "可开 PR" (develop) in project settings. Its receipt identifies the new task, and the task\'s result is posted to this group when it finishes.'
           : ' You cannot create, delegate or assign work to project roles.')
         + (granted.project_tasks === 'write' ? ' You may pause, cancel, retry, add instructions or change the contract of any task in scope through manage_project_task after reading their current revision; only its receipt proves the effect.'
           : granted.project_tasks === 'create' ? ' You may read any task in scope. After reading its revision, you may add instructions to or cancel only tasks created by this group binding. Refuse all other task changes.'

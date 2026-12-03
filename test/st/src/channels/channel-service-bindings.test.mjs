@@ -796,7 +796,8 @@ test('four groups in one project enforce task scope in both tool interfaces and 
 test('explicit group and private requests change another author’s Issue metadata with an audited source', async t => {
   const f = await fixture(t);
   assert.equal((await f.bind({ level: 'comment' })).status, 200);
-  f.h.store.run("UPDATE policies SET capability_ceiling='comment' WHERE repository_id='101'");
+  // Labels and assignees are issue-tier writes (#1540).
+  f.h.store.run("UPDATE policies SET capability_ceiling='issue' WHERE repository_id='101'");
   for (const [kind, issueEvent] of [['service', groupMessage], ['management', envelope]]) {
     let system;
     f.modelState.respond = async (body, res) => {
@@ -820,8 +821,8 @@ test('a group whose level writes Issues files one in a repository in scope with 
   const f = await fixture(t), offered = [];
   assert.equal((await f.bind()).status, 200);
   await f.setLevel({ github_issues: 'write' });
-  // The project's capability ceiling (#850) is the top of the group's level: Issues need comment.
-  f.h.store.run("UPDATE policies SET capability_ceiling='comment' WHERE repository_id='101'");
+  // The project's capability ceiling (#850) is the top of the group's tier: a new Issue needs issue (#1540).
+  f.h.store.run("UPDATE policies SET capability_ceiling='issue' WHERE repository_id='101'");
   const write = (repository, key) => ['github_write', { repository, method: 'POST', path: '/issues', key, body: { title: 'Parser drops the last line', body: 'Reported in the group by @carol.' } }];
   f.modelState.respond = async (body, res) => {
     offered.push(body.tools.map(tool => tool.function.name));
@@ -859,12 +860,13 @@ test('a group whose level writes Issues files one in a repository in scope with 
   assert.equal(f.gh.state.requests.filter(r => r.method === 'POST' && r.path.endsWith('/issues')).length, 1);
 });
 
-test('a comment group starts a workflow someone asks for and gets its run link; bindings saved before take Actions write once and keep their fence (#1072)', async t => {
+test('a develop group starts a workflow someone asks for and gets its run link, a comment group cannot; bindings saved before take Actions write once and keep their fence (#1072, #1540)', async t => {
   const f = await fixture(t), { h } = f;
   assert.equal((await f.bind()).status, 200);
-  const level = await f.setLevel('comment');
-  assert.deepEqual([level.level, level.permissions.github_actions], ['comment', 'write']);
-  h.store.run("UPDATE policies SET capability_ceiling='comment' WHERE repository_id='101'");
+  // Starting a workflow is a develop write (#1540): a group that creates tasks reads as develop, one at comment as issue.
+  const level = await f.setLevel('dispatch');
+  assert.deepEqual([level.level, level.permissions.github_actions], ['dispatch', 'write']);
+  h.store.run("UPDATE policies SET capability_ceiling='develop' WHERE repository_id='101'");
   const nightly = ['github_write', { repository: repo(101), method: 'POST', path: '/actions/workflows/nightly.yml/dispatches', key: 'nightly', body: { ref: 'main' } }];
   f.modelState.respond = async (body, res) => observations(body).length ? say(res, '已触发 Nightly。') : call(res, ...nightly);
   const row = await done(f, await post(h, f.id, groupMessage('bot 跑一下 Nightly')));
@@ -878,6 +880,13 @@ test('a comment group starts a workflow someone asks for and gets its run link; 
   assert.deepEqual(sent.map(r => r.body), [{ ref: 'main', return_run_details: true }]);
   assert.ok(f.gh.state.requests.filter(r => r.path.endsWith('/access_tokens')).some(r => JSON.stringify(r.body.permissions) === JSON.stringify({ actions: 'write', metadata: 'read' })));
   assert.equal(h.store.get("SELECT html_url FROM github_writes WHERE state='sent' AND path LIKE '/actions/%'").html_url, 'https://github.com/agent-test-zone/admin-fixture-101/actions/runs/9001');
+  // A comment group (issue tier) reruns runs but does not start one: refused before GitHub.
+  assert.equal((await f.setLevel('comment')).level, 'comment');
+  f.modelState.respond = async (body, res) => observations(body).length ? say(res, '不能触发。') : call(res, ...nightly);
+  assert.equal((await done(f, await post(h, f.id, groupMessage('bot 再跑一下 Nightly')))).state, 'completed');
+  const refused = observations(f.requests.at(-1))[0].result;
+  assert.deepEqual([refused.error, refused.needed, refused.tier], ['github_write_tier_insufficient', 'develop', 'issue']);
+  assert.equal(f.gh.state.requests.filter(r => r.method === 'POST' && r.path.endsWith('/dispatches')).length, 1);
   // A comment binding saved before #1072 read Actions: on its own it now reads as custom. The upgrade gives it Actions write
   // once, so it reads as comment again, without a new revision or fence: the group's history and computer stay.
   const binding = h.store.get('SELECT * FROM channel_service_bindings WHERE chat_id=?', f.chat.id);

@@ -107,7 +107,7 @@ test('authorized names, ambiguous project clarification, continuation and switch
   const other=await f.member('other-private-reader',{repository_ids:['101']});
   assert.equal((await other.client('/api/management/conversations/'+selected.row.conversation_id)).status,404);
   const projects=(await query(member.client,'list_projects')).value.projects;assert.deepEqual(projects.map(p=>p.full_name),['alpha/bot','beta/bot']);
-  assert.ok(projects.every(p=>['read','comment','develop'].includes(p.capability_ceiling)),JSON.stringify(projects));
+  assert.ok(projects.every(p=>['read','comment','issue','develop','merge'].includes(p.capability_ceiling)),JSON.stringify(projects));
 });
 
 test('Web and personal natural-language writes share audit, receipts and replay protection and execute without approval',async t=>{

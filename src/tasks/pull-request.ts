@@ -9,7 +9,7 @@ import { changedWorkflowPaths, isWorkflowPath, type CandidateFileEntry } from '.
 import { pullRequestSummaryForProgress } from '../github/pull-request-media.js';
 import { roleConfiguration } from '../roles/definition.js';
 import { permitsTool } from '../roles/permissions.js';
-import { assertManagedExecution, assertTaskExternalEffect, sourcePolicies, taskToolAllowed } from './management.js';
+import { assertManagedExecution, assertTaskExternalEffect, sourceTiers, taskToolAllowed } from './management.js';
 import { grantedWrites, projectRefusal, pullRequestQaRequired, sourceRefusal } from './grants.js';
 import { taskPermissions } from './configuration.js';
 import { TaskRecords } from './service.js';
@@ -99,7 +99,7 @@ export function pullRequestRefusal(store: Store, task: Row): { code: string; sta
       missing: 'grant:pull_request',
     };
   }
-  const source = sourceRefusal(sourcePolicies(store, task), 'pull_request');
+  const source = sourceRefusal(sourceTiers(store, task), 'pull_request');
   if (source) return { ...source, state: 'waiting_permission', missing: 'source:pull_request' };
   if (origin?.executor_role) {
     const executor = roleConfiguration(store, task.repository_id).roles.find(r => r.role_id === origin.executor_role && r.enabled);

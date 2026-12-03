@@ -5,10 +5,9 @@ import type { Workspace } from '../agent/workspace.js';
 import { GitHub } from '../github/client.js';
 import { hostedMediaUrl } from '../github/hosted-pr-media.js';
 import { collectPullRequestMedia, commentMediaSchema, planMarkdownMedia, publishHostedMedia, type StoredMedia } from '../github/pull-request-media.js';
-import { githubWrite, type WriteResource, type WriteOperation } from '../github/write.js';
-import { githubWriteAllowed, githubWrites } from '../roles/permissions.js';
-import { taskActingRole, taskRolePolicies, sourcePolicies } from './management.js';
-import { effectiveWrites } from './grants.js';
+import { githubWrite, type WriteCheck } from '../github/write.js';
+import { taskActingRole, taskWriteTier } from './management.js';
+import { effectiveWrites, heldWriteRefusal } from './grants.js';
 import { pullRequestRefusal } from './pull-request.js';
 import { scheduledIssueOperationAllowed } from './schedule-write.js';
 import { Publisher, publicationScope } from '../github/publisher.js';
@@ -19,10 +18,11 @@ import { reviewLanguage } from '../github/text.js';
 import { covers, projectCeiling, ceilingMessage } from '../projects/ceiling.js';
 import type { ReviewOverlapReport } from '../review/pr-overlap.js';
 
-export function taskWriteAllowed(store: Store, task: Row, resource: WriteResource, operation?: WriteOperation): boolean {
-  const scheduled = scheduledIssueOperationAllowed(task, resource, operation);
+/** A task's github_write route (#1540): the task's live tier covers it, unless a scheduled check's Issue flag decides it. */
+export function taskWriteAllowed(store: Store, task: Row, check: WriteCheck): boolean {
+  const scheduled = scheduledIssueOperationAllowed(task, check.resource, check.operation);
   if (scheduled !== null) return scheduled;
-  return taskRolePolicies(store, task).every(policy => githubWriteAllowed(policy, resource, operation));
+  return covers(taskWriteTier(store, task), check.needed);
 }
 
 export function taskGithubWrite(store: Store, task: Row, redactor: Redactor, guard: () => Promise<void>, apiUrl?: string, getWorkspace?: () => Workspace | undefined) {
@@ -39,7 +39,8 @@ export function taskGithubWrite(store: Store, task: Row, redactor: Redactor, gua
         apiUrl,
         scope,
         actor: { kind: 'task', role: taskActingRole(store, task), task_id: String(task.id) },
-        allowed: (resource, operation) => taskWriteAllowed(store, task, resource, operation),
+        tier: () => taskWriteTier(store, task),
+        allowed: check => taskWriteAllowed(store, task, check),
         ...(workspace ? { collectMedia: (paths: string[]) => collectPullRequestMedia(workspace, paths) } : {}),
       },
       args,
@@ -150,7 +151,7 @@ export const postReviewTool = fn(
 /** Controlled single rerun of a failed Actions run (#1122). */
 export const rerunFailedRunTool = fn(
   'rerun_failed_run',
-  'Request a controlled single rerun of failed jobs for a GitHub Actions workflow run when every failed job failed due to an external/transient cause. Enforces a single rerun budget per run and capability_ceiling >= comment.',
+  'Request a controlled single rerun of failed jobs for a GitHub Actions workflow run when every failed job failed due to an external/transient cause. Enforces a single rerun budget per run and the issue tier from the project\'s capability ceiling and the task\'s sources.',
   {
     run_id: { type: 'integer', minimum: 1 },
     job_ids: { type: 'array', minItems: 1, items: { type: 'integer', minimum: 1 } },
@@ -671,14 +672,13 @@ export function grantedTaskWrite(
 ) {
   const scope = 'task:' + publicationScope(task);
   return async (name: string, args: any) => {
-    const effective = effectiveWrites(store, task, sourcePolicies(store, task));
+    const effective = effectiveWrites(store, task);
     const write = name === 'post_review' ? 'review' : name === 'rerun_failed_run' ? 'actions_rerun' : 'github';
-    const refused = (missingWrite = write) => ({
-      error: 'delivery_not_granted',
-      tool: name,
-      missing: 'grant:' + missingWrite,
-      message: `This task does not hold the ${missingWrite} write now, so nothing was sent. Ask the Manager to grant it (grant_writes), or report what is missing.`,
-    });
+    // Why the write is not held: not granted, above the ceiling or above a source's tier, one rule for every tool (#1540).
+    const refused = (missingWrite = write) => {
+      const why = heldWriteRefusal(store, task, missingWrite) ?? { code: 'delivery_not_granted', cause: 'not_granted', missing: 'grant:' + missingWrite, message: `This task does not hold the ${missingWrite} write now.` };
+      return { error: why.code, cause: why.cause, tool: name, missing: why.missing, message: why.message + ' Nothing was sent.' };
+    };
 
     const hasFullGithub = name === 'github_write' && effective.includes('github');
     const hasScopedPrWrite = name === 'github_write' && effective.includes('pull_request');
@@ -711,7 +711,7 @@ export function grantedTaskWrite(
           return { error: 'github_write_scope_forbidden', tool: 'github_write', detail: assigneeCheck && /\/assignees$/.test(String(args?.path ?? '').trim()) ? assigneeCheck.detail : scopedCheck.detail };
         }
       }
-      const roleHasGithubWrite = taskRolePolicies(store, task).every(p => githubWrites(p));
+      const roleHasGithubWrite = covers(taskWriteTier(store, task), 'comment');
       if (!roleHasGithubWrite && !(hasScopedPrWrite && scopedCheck.allowed && !pullRequestRefusal(store, task))) {
         return { error: 'write_not_allowed', tool: 'github_write', detail: 'The active role does not have GitHub write permission for this route.' };
       }
@@ -723,15 +723,17 @@ export function grantedTaskWrite(
         apiUrl,
         scope,
         actor: { kind: 'task' as const, role: taskActingRole(store, task), task_id: String(task.id) },
-        allowed: (resource: string, operation?: 'create' | 'reply' | 'labels') => {
-          const liveEffective = effectiveWrites(store, task, sourcePolicies(store, task));
-          if (liveEffective.includes('github') && taskWriteAllowed(store, task, resource as WriteResource, operation)) {
+        tier: () => taskWriteTier(store, task),
+        allowed: (check: WriteCheck) => {
+          const liveEffective = effectiveWrites(store, task);
+          if (liveEffective.includes('github') && taskWriteAllowed(store, task, check)) {
             return true;
           }
-          if (liveEffective.includes('pull_request') && resource === 'pull_requests' && !pullRequestRefusal(store, task) && scopedCheck.allowed) {
+          // The task's own bot pull request: its pull_request grant already needs develop from the project and every source.
+          if (liveEffective.includes('pull_request') && check.resource === 'pull_requests' && !pullRequestRefusal(store, task) && scopedCheck.allowed) {
             return true;
           }
-          if (assigneeCheck?.allowed && (liveEffective.includes('review') || liveEffective.includes('pull_request')) && taskWriteAllowed(store, task, resource as WriteResource, operation)) {
+          if (assigneeCheck?.allowed && (liveEffective.includes('review') || liveEffective.includes('pull_request')) && taskWriteAllowed(store, task, check)) {
             return true;
           }
           return false;
@@ -771,7 +773,7 @@ export function grantedTaskWrite(
       }
       const failure = taskInput.actions_failure;
       if (failure && runId !== taskInput.run_id) return { error: 'actions_run_identity_changed', detail: 'The requested run differs from the failure assigned to this task.' };
-      const canRerun = () => effectiveWrites(store, task, sourcePolicies(store, task)).includes('actions_rerun');
+      const canRerun = () => effectiveWrites(store, task).includes('actions_rerun');
       const alreadyRerun = () => store.get(
         `SELECT 1 FROM github_effects e JOIN tasks t ON t.id=e.task_id
          WHERE t.repository_id=? AND e.kind='rerun' AND e.state IN ('inflight','unknown','recheck','sent') AND json_extract(e.request,'$.run_id')=?
@@ -815,9 +817,6 @@ export function grantedTaskWrite(
     // post_review: validate arguments before opening any GitHub connection!
     const checked = validateReviewDelivery(task, args);
     if (!checked.ok) return checked.error;
-    if (!sourcePolicies(store, task).every(p => githubWriteAllowed(p, checked.value.target.type === 'pr' ? 'pull_requests' : 'issues', 'reply'))) {
-      return { error: 'task_external_write_forbidden', detail: 'Source policy does not permit publishing reviews.' };
-    }
     let delivery = checked.value;
     if (delivery.media_paths?.length) {
       if (!workspace) return { error: 'github_write_media_unavailable', detail: 'This post_review caller has no task workspace to read workspace media files.' };

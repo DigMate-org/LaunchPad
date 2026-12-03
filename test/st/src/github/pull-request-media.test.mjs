@@ -251,7 +251,7 @@ test('github_write and post_review attach hosted workspace media to Issue/PR com
   const write = (args, withWorkspace = true) => githubWrite({
     store, repository, redactor: new Redactor(), guard: async () => {}, apiUrl,
     scope: 'task:comment-media', actor: { kind: 'task', role: 'reviewer', task_id: 't1' },
-    allowed: resource => resource === 'issues' || resource === 'pull_requests',
+    tier: () => 'comment',
     ...(withWorkspace ? { collectMedia } : {}),
   }, args);
 
@@ -354,7 +354,7 @@ test('F1 caller isolation keeps task workspaces strictly repo-relative while ass
       const res = await githubWrite({
         store, repository, redactor: new Redactor(), guard: async () => {},
         scope: `iso:${kind}`, actor: { kind, role: 'dev', task_id: 't-iso' },
-        allowed: () => true,
+        tier: () => 'merge',
         mediaMode: 'assistant',
         collectMedia: async () => { throw new Error('must not collect out-of-scope media'); },
       }, { method: 'POST', path: '/issues/12/comments', key: `iso-${kind}-${media[0]}`, body: { body }, media });

@@ -77,7 +77,7 @@ async function renderOnboarding(request,panel,feedback=''){
       }
       projects.append(row);
     }
-    projects.append(note('这里包括已安装但尚未启动的仓库。未看到新仓时点击同步。自动开发默认关闭，在对应项目的「监听与触发」把能力上限设为「可开发并开 PR」；尚未安装时不开始检视。'));
+    projects.append(note('这里包括已安装但尚未启动的仓库。未看到新仓时点击同步。自动开发默认关闭，在对应项目的「监听与触发」把能力上限设为「可开 PR」或更高；尚未安装时不开始检视。'));
     const actions=element('div','','actions'),message=element('p','','view-error');message.setAttribute('role','alert');
     message.textContent=feedback;
     const current=()=>request===renderVersion&&location.hash===address&&rootPanel.isConnected;

@@ -250,11 +250,12 @@ test('a project that turns off the QA gate skips independent QA regardless of le
 });
 
 // The Manager's GitHub resources set to read: it then holds no GitHub write to lend.
-function noGithubWrites(s) {
+function setGithubWrites(s, mode) {
   const cfg = roleConfiguration(s, 'r'), manager = cfg.roles.find(role => role.role_id === cfg.controller.role);
-  for (const resource of ['issues', 'pull_requests', 'contents', 'actions']) manager.permissions['github_' + resource] = 'read';
+  for (const resource of ['issues', 'pull_requests', 'contents', 'actions']) manager.permissions['github_' + resource] = mode;
   s.run("UPDATE settings SET value=? WHERE key='roles:r'", JSON.stringify(cfg));
 }
+const noGithubWrites = s => setGithubWrites(s, 'read'), restoreGithubWrites = s => setGithubWrites(s, 'write');
 // Grants without a model: the ceilings, the source, older tasks and the post_review boundary.
 function grantFixture(t) {
   const s = new Store(':memory:', Buffer.alloc(32, 9)); t.after(() => s.close());
@@ -282,14 +283,21 @@ test('grant_writes widens within the ceilings and the Manager\'s own authority, 
   const refused = commands.tool(caller, 'grant_writes', { task_id: id, writes: ['pull_request'], reason: 'Needs a code change' });
   assert.equal(refused.error, 'capability_ceiling'); assert.equal(refused.granted, false); assert.equal(refused.write, 'pull_request'); assert.match(refused.instruction, /Nothing was changed/);
   assert.deepEqual(grantedWrites(s, id), []);
-  // A Manager without a GitHub write cannot lend one: the source's ceiling and its own authority bound the grant.
+  // A Manager without a GitHub write cannot lend one: the source's tier and its own authority bound the grant, a pull
+  // request included (#1540, which replaced #381's exemption).
   noGithubWrites(s);
   const github = commands.tool(caller, 'grant_writes', { task_id: id, writes: ['github'], reason: 'Comment on the Issue' });
   assert.equal(github.error, 'task_external_write_forbidden', JSON.stringify(github)); assert.deepEqual(grantedWrites(s, id), []);
   s.run("UPDATE policies SET capability_ceiling='develop'");
   // What the Manager is shown as grantable leaves out what it cannot lend.
+  const readOnly = roleConfiguration(s, 'r').roles.find(role => role.role_id === 'manager').permissions;
+  assert.deepEqual(grantView(s, task(id), [readOnly]).grantable, []);
+  const pullRequest = commands.tool(caller, 'grant_writes', { task_id: id, writes: ['pull_request'], reason: 'Needs a code change' });
+  assert.equal(pullRequest.error, 'task_external_write_forbidden', JSON.stringify(pullRequest));
+  assert.match(pullRequest.message, /「只读」\(read\).*「可开 PR」\(develop\)/);
+  restoreGithubWrites(s);
   const manager = roleConfiguration(s, 'r').roles.find(role => role.role_id === 'manager').permissions;
-  assert.deepEqual(grantView(s, task(id), [], [manager]).grantable, ['pull_request']);
+  assert.deepEqual(grantView(s, task(id), [manager]).grantable, ['pull_request', 'review', 'github', 'actions_rerun']);
   const ok = commands.tool(caller, 'grant_writes', { task_id: id, writes: ['pull_request'], reason: 'Needs a code change' });
   assert.deepEqual(ok.writes, ['pull_request']); assert.deepEqual(ok.effective, ['pull_request']);
   assert.deepEqual(taskPermissions(s, task(id)).writes, ['code', 'pull_request']);
@@ -395,15 +403,14 @@ test('a review or pull_request task may change only its own object\'s assignees 
     assert.match(refused.detail, /assignees of this task's own Issue or pull request \(POST or DELETE \/issues\/7\/assignees\)/);
   }
   assert.equal(writes().length, before);
-  // The role's write on the object still decides: a Manager whose Issues are read-only cannot assign.
-  const cfg = roleConfiguration(s, 'r'); cfg.roles.find(role => role.role_id === cfg.controller.role).permissions.github_issues = 'read';
-  s.run("UPDATE settings SET value=? WHERE key='roles:r'", JSON.stringify(cfg));
+  // The tiers still decide (#1540): a Manager (the task's source) that writes nothing on GitHub no longer holds the review
+  // write, so the task cannot assign.
+  noGithubWrites(s);
   const forbidden = await write({ method: 'POST', path: '/issues/7/assignees', body: { assignees: ['alice'] }, key: 'assign-again' });
-  assert.equal(forbidden.error, 'github_resource_forbidden', JSON.stringify(forbidden));
+  assert.equal(forbidden.error, 'delivery_not_granted', JSON.stringify(forbidden));
   assert.equal(writes().length, before);
   // A development task holding only pull_request may assign its target Issue too, with the same write.
-  cfg.roles.find(role => role.role_id === cfg.controller.role).permissions.github_issues = 'write';
-  s.run("UPDATE settings SET value=? WHERE key='roles:r'", JSON.stringify(cfg));
+  restoreGithubWrites(s);
   const dev = create({ request: 'Fix Issue #9', target: { type: 'issue', number: 9 }, writes: ['pull_request'] });
   const devAssigned = await grantedTaskWrite(s, task(dev.id), new Redactor(), async () => {}, apiUrl)('github_write', { method: 'POST', path: '/issues/9/assignees', body: { assignees: ['alice'] }, key: 'assign-dev' });
   assert.equal(devAssigned.error, undefined, JSON.stringify(devAssigned));

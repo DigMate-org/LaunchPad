@@ -1,7 +1,7 @@
 import type { Store, Row } from '../storage/database.js';
 import { fail, fields, type Json } from '../core/security.js';
 import { type Actor, superAdmin } from './auth.js';
-import { isCeiling, type Ceiling } from '../projects/ceiling.js';
+import { covers, isCeiling, type Ceiling } from '../projects/ceiling.js';
 
 // Trusted organizations (#848): a GitHub owner (organization or personal account) whose repository administrators start
 // their own repositories. Only super administrators trust or untrust one; trust only decides who may start a repository
@@ -13,19 +13,19 @@ export function trustedOrganizationStorage(store: Store): void {
     trusted_at TEXT NOT NULL,model_id TEXT,development_enabled INTEGER NOT NULL DEFAULT 0,updated_at TEXT NOT NULL)`);
   // The default capability ceiling replaced the development choice (#850). Starting always reviewed, so a saved choice
   // becomes develop (development on) or comment, the level the same start gave before; development_enabled stays equal to
-  // it for older readers.
+  // it for older readers. Those are levels from before the ladder: the ladder's migration (ceiling.ts) moves them next.
   if (!store.all('PRAGMA table_info(trusted_organizations)').some(column => column.name === 'capability_ceiling')) {
     store.db.exec('ALTER TABLE trusted_organizations ADD COLUMN capability_ceiling TEXT');
     store.run("UPDATE trusted_organizations SET capability_ceiling=CASE WHEN development_enabled=1 THEN 'develop' ELSE 'comment' END");
   }
 }
 /** The ceiling repositories started under a trusted organization get. */
-export const trustCeiling = (row: Row): Ceiling => isCeiling(row.capability_ceiling) ? row.capability_ceiling : row.development_enabled ? 'develop' : 'comment';
-/** The level a start or a trust asks for: capability_ceiling, or the former development_enabled (on: develop, off: comment). */
+export const trustCeiling = (row: Row): Ceiling => isCeiling(row.capability_ceiling) ? row.capability_ceiling : row.development_enabled ? 'merge' : 'issue';
+/** The level a start or a trust asks for: capability_ceiling, or the former development_enabled (on: merge, off: issue, #1540). */
 export function requestedCeiling(input: { capability_ceiling?: unknown; development_enabled?: unknown }): Ceiling | undefined {
   if (input.capability_ceiling !== undefined && (!isCeiling(input.capability_ceiling) || input.development_enabled !== undefined)) fail(400, 'invalid_capability_ceiling', 'capability_ceiling');
   if (input.development_enabled !== undefined && typeof input.development_enabled !== 'boolean') fail(400, 'invalid_field', 'development_enabled');
-  return input.capability_ceiling !== undefined ? input.capability_ceiling as Ceiling : input.development_enabled === undefined ? undefined : input.development_enabled ? 'develop' : 'comment';
+  return input.capability_ceiling !== undefined ? input.capability_ceiling as Ceiling : input.development_enabled === undefined ? undefined : input.development_enabled ? 'merge' : 'issue';
 }
 export function trustedOrganization(store: Store, owner: string): Row | undefined {
   return store.get('SELECT * FROM trusted_organizations WHERE owner_id=?', owner);
@@ -44,13 +44,13 @@ function sharedModel(store: Store, value: unknown): string | null {
 export function trustOrganization(store: Store, actor: string, owner: string, input: { model_id?: unknown; capability_ceiling?: unknown; development_enabled?: unknown }): Row {
   const known = knownOwner(store, owner);
   if (!known) return fail(404, 'organization_not_found');
-  // Without a choice the default is comment: started projects review, as starting always did.
-  const level = requestedCeiling(input) ?? 'comment';
+  // Without a choice the default is issue: started projects review and write Issues, as starting always did.
+  const level = requestedCeiling(input) ?? 'issue';
   const model = sharedModel(store, input.model_id), now = new Date().toISOString(), previous = trustedOrganization(store, owner);
   store.run(`INSERT INTO trusted_organizations(owner_id,owner_login,trusted_by,trusted_at,model_id,development_enabled,capability_ceiling,updated_at) VALUES(?,?,?,?,?,?,?,?)
     ON CONFLICT(owner_id) DO UPDATE SET owner_login=excluded.owner_login,model_id=excluded.model_id,development_enabled=excluded.development_enabled,
       capability_ceiling=excluded.capability_ceiling,updated_at=excluded.updated_at`,
-  owner, String(known.owner_login || owner), actor, now, model, Number(level === 'develop'), level, now);
+  owner, String(known.owner_login || owner), actor, now, model, Number(covers(level, 'develop')), level, now);
   store.audit(actor, previous ? 'organization.trust_updated' : 'organization.trusted', owner);
   return trustedOrganization(store, owner)!;
 }
@@ -60,7 +60,7 @@ function view(store: Store, row: Row): Json {
     trusted_by: store.get("SELECT display_name FROM external_identities WHERE principal_id=? AND provider='github' AND status<>'revoked'", row.trusted_by)?.display_name
       || store.get('SELECT username FROM users WHERE id=?', row.trusted_by)?.username || null,
     // A default model deleted or no longer shared since reads as none: later starts go without one.
-    model: model ? { id: model.id, name: model.model_name } : null, capability_ceiling: trustCeiling(row), development_enabled: trustCeiling(row) === 'develop' };
+    model: model ? { id: model.id, name: model.model_name } : null, capability_ceiling: trustCeiling(row), development_enabled: covers(trustCeiling(row), 'develop') };
 }
 /** GET, PUT and DELETE /api/trusted-organizations[/<owner id>], for super administrators only. */
 export function trustedOrganizationsApi(store: Store, user: Actor, method: string, path: string, input: Json): Json | undefined {

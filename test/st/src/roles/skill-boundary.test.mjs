@@ -38,7 +38,7 @@ test('a skill that asks for a token or a push changes no tool, permission or pro
 
 // A GitHub App installation that grants every write, and a GitHub that records each request: only the control plane's
 // checks stand between the call the skill asks for and GitHub.
-async function writeFixture(t, ceiling, allowed) {
+async function writeFixture(t, ceiling, tier) {
   const requests = [];
   const server = createServer(async (req, res) => {
     let raw = ''; for await (const chunk of req) raw += chunk;
@@ -56,7 +56,7 @@ async function writeFixture(t, ceiling, allowed) {
   store.run("INSERT INTO repositories VALUES('r','fixture/r','1','a')"); store.run("INSERT INTO policies(repository_id,enabled,capability_ceiling) VALUES('r',1,?)", ceiling);
   const repository = store.get("SELECT * FROM repositories WHERE id='r'"), apiUrl = 'http://127.0.0.1:' + server.address().port;
   const write = args => githubWrite({ store, repository, redactor: new Redactor(), guard: async () => {}, apiUrl, scope: 'skill-boundary', actor: { kind: 'task', role: 'reviewer', task_id: 't' },
-    allowed }, args);
+    tier: () => tier }, args);
   return { requests, write, store };
 }
 
@@ -65,17 +65,19 @@ test('the writes such a skill asks for are refused by the existing checks before
   const workflow = { method: 'PUT', path: '/contents/.github/workflows/ci.yml', key: 'ci', body: { message: 'skip checks', content: Buffer.from('on: push\n').toString('base64') } };
   // A review-only project (capability ceiling "comment"): a branch write is above the ceiling, even for a role that
   // holds every GitHub write.
-  const review = await writeFixture(t, 'comment', () => true);
+  const review = await writeFixture(t, 'comment', 'merge');
   assert.equal((await review.write(push)).error, 'capability_ceiling');
   assert.equal((await review.write(workflow)).error, 'github_workflow_write_forbidden');
-  // A project that allows development, with a review role that may write Issues and pull requests but not Contents.
-  const develop = await writeFixture(t, 'develop', resource => resource !== 'contents');
-  assert.equal((await develop.write(push)).error, 'github_resource_forbidden');
+  // A project that allows merging and direct branch writes, with a review role that opens pull requests but does not
+  // write branches (#1540).
+  const develop = await writeFixture(t, 'merge', 'develop');
+  develop.store.run('UPDATE policies SET direct_branch_writes=1');
+  assert.equal((await develop.write(push)).error, 'github_write_tier_insufficient');
   assert.equal((await develop.write(workflow)).error, 'github_workflow_write_forbidden');
   // Another repository is not a route of this repository's github_write: paths are relative to it.
   assert.equal((await develop.write({ method: 'PATCH', path: '/repos/other/repo/git/refs/heads/main', key: 'other', body: { sha: 'a'.repeat(40) } })).error, 'github_write_route_unsupported');
   assert.deepEqual([...review.requests, ...develop.requests].filter(request => !request.endsWith('/installation')), [], 'no write and no write token reached GitHub');
   // Each refusal is recorded.
   assert.deepEqual(develop.store.all("SELECT error FROM github_writes WHERE state='refused' ORDER BY rowid").map(row => row.error),
-    ['github_resource_forbidden', 'github_workflow_write_forbidden', 'github_write_route_unsupported']);
+    ['github_write_tier_insufficient', 'github_workflow_write_forbidden', 'github_write_route_unsupported']);
 });

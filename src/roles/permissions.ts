@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import type { RoleKind } from './catalog.js';
+import type { WriteTier } from '../projects/ceiling.js';
 
 export type PermissionMode = 'none' | 'read' | 'create' | 'write' | 'allow' | 'deny' | 'custom';
 export type RolePermissions = Record<string, PermissionMode>;
@@ -69,10 +70,10 @@ export const permissionItems: PermissionItem[] = [
   platform(access('project_memory','项目共享知识',['search_project_memory','read_project_memory'],['remember_project_memory'],'读写项目共享笔记（../notes/），与同项目角色和控制台共享；自己的私有记忆默认可用。')),
   platform(access('project_configuration','项目设置与角色配置',['management_query'],['management_command'],'按操作核对项目配置、角色和共享规则的读取或修改权限；不会增加操作者授权。')),
   platform(access('schedules','项目定时与通知',['management_query'],['management_command'],'管理仓库的项目级定时任务和事件通知订阅，目标与收件人仍受项目范围限制；不影响飞书群或私聊自己的会话定时任务。')),
-  github(access('github_issues','Issue',[...githubReads,'fetch_github_media'],['github_write'],'只读：查看 Issue、评论、标签及引用的图片/视频媒体。读写：还可以用 github_write 新建、修改和关闭 Issue，评论，加删标签、指派负责人（assignees）和里程碑。')),
-  github(access('github_pull_requests','Pull Request',[...githubReads,'fetch_github_media'],['github_write'],'只读：查看 PR、diff、检视及引用的图片/视频媒体。读写：还可以用 github_write 开 PR、修改 PR，评论，发检视（包括批准和要求修改）、请求检视人。合并 PR 需要 Contents 和 Pull Request 都是读写，并按项目的自动合并策略。')),
-  github(access('github_actions','Actions',[...githubReads,'read_job_log','download_artifact'],['github_write'],'只读：查看工作流运行、job、日志并下载构建产物到任务工作区。读写：还可以用 github_write 触发 workflow_dispatch、重跑或取消运行与 job。失败处理的重跑不需要这项。')),
-  github(access('github_contents','Contents',[...githubReads,'fetch_github_media'],['github_write'],'只读：读取代码、提交及仓库媒体文件。读写：还可以用 github_write 提交文件、创建 Git 对象、分支和引用，可以直接推送到分支；合并 PR 另需 Pull Request 读写，并按项目的自动合并策略。')),
+  github(access('github_issues','Issue',[...githubReads,'fetch_github_media'],['github_write'],'只读：查看 Issue、评论、标签及引用的图片/视频媒体。读写：按「可提 Issue」档计（能新增项目任务的飞书群至少按「可开 PR」档计），还可以用 github_write 评论，新建、修改和关闭 Issue，加删标签、指派负责人（assignees）和里程碑。')),
+  github(access('github_pull_requests','Pull Request',[...githubReads,'fetch_github_media'],['github_write'],'只读：查看 PR、diff、检视及引用的图片/视频媒体。读写：项目角色按「可开 PR」档计，还可以用 github_write 开 PR、修改 PR，评论，发检视（包括批准和要求修改）、请求检视人；飞书群和助手从不开 PR，按「可提 Issue」档计，能新增项目任务的群至少按「可开 PR」档计。合并 PR 要「可合并」档，并按项目的自动合并策略。')),
+  github(access('github_actions','Actions',[...githubReads,'read_job_log','download_artifact'],['github_write'],'只读：查看工作流运行、job、日志并下载构建产物到任务工作区。读写：按「可提 Issue」档计（能新增项目任务的飞书群至少按「可开 PR」档计），还可以用 github_write 重跑运行与 job；触发 workflow_dispatch、取消运行要「可开 PR」档。失败处理的重跑不需要这项。')),
+  github(access('github_contents','Contents',[...githubReads,'fetch_github_media'],['github_write'],'只读：读取代码、提交及仓库媒体文件。读写：按「可合并」档计，可以按项目的自动合并策略合并 PR；项目打开「允许直接写分支」时，项目角色还可以用 github_write 直接写文件、Git 对象和分支。飞书群和助手从不直接写分支。')),
   github(access('github_checks','Checks',githubReads,[],'读取检查运行和结论；尚未提供写入检查结果的角色工具。')),
   github(access('github_statuses','Commit Status',githubReads,[],'读取提交状态；尚未提供发布状态的角色工具。')),
 ];
@@ -114,6 +115,26 @@ export function githubWriteAllowed(p: RolePermissions, resource: string, operati
 export const githubWriteResources = ['issues','pull_requests','contents','actions'] as const;
 /** github_write is offered when any route is allowed. */
 export const githubWrites = (p: RolePermissions): boolean => githubWriteResources.some(resource => ['write','create','reply','labels'].some(operation => resourceAllowed(p, resource, operation as ResourceOperation)));
+/** Whose permission items: a project role, or an assistant or group, which never opens pull requests or writes branches. */
+export type TierHolder = 'role' | 'assistant';
+/**
+ * The GitHub write tier of a set of permission items (#1540). Items saved per resource read as the lowest tier that loses
+ * nothing they could write, apart from what the ladder takes away on purpose (Actions starts and cancels, and pull requests
+ * an assistant or group would open itself):
+ * - Contents write: merge (merging and branch writes).
+ * - A project role's Pull requests write or its legacy create/publish subsets: develop (it opened pull requests).
+ * - An assistant or group that creates project tasks: develop (its tasks could open pull requests).
+ * - Issues, Pull requests or Actions write, or the legacy create/labels subsets: issue.
+ * - The legacy reply subset: comment.
+ */
+export function githubWriteTier(value: RolePermissions, holder: TierHolder = 'role'): WriteTier {
+  const p = normalizePermissions(value, holder === 'assistant'), allows = (resource: string, operation: ResourceOperation) => resourceAllowed(p, resource, operation);
+  if (allows('contents', 'write')) return 'merge';
+  if (holder === 'role' ? allows('pull_requests', 'write') || allows('pull_requests', 'create') || allows('contents', 'publish') : permitsTool(p, 'create_project_task')) return 'develop';
+  if (githubWriteResources.some(resource => allows(resource, 'write')) || allows('issues', 'create') || allows('pull_requests', 'create')
+    || allows('issues', 'labels') || allows('pull_requests', 'labels')) return 'issue';
+  return allows('issues', 'reply') || allows('pull_requests', 'reply') ? 'comment' : 'read';
+}
 const empty = (): RolePermissions => Object.fromEntries(permissionItems.map(item => [item.id,item.modes[0]!]));
 export const fullPermissions = (): RolePermissions => Object.fromEntries(permissionItems.map(item => [item.id,item.modes.at(-1)!]));
 function customResource(p:RolePermissions,resource:string):void {

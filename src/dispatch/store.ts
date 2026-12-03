@@ -9,11 +9,11 @@ import { TaskRecords } from '../tasks/service.js';
 import { recordBotPrDispatchOutcome, refreshBotPrWakeFacts } from '../review/bot-pr-wake.js';
 import { continueDevelopmentTask, continueFinishedReview } from '../review/continuation.js';
 import { enqueueEventTask } from '../tasks/event-adapters.js';
-import { covers, projectCeiling, type Ceiling } from '../projects/ceiling.js';
-import { projectRefusal, setGrant } from '../tasks/grants.js';
+import { ceilingTitles, covers, projectCeiling, writeLevel, type Ceiling } from '../projects/ceiling.js';
+import { projectRefusal, setGrant, sourceRefusal } from '../tasks/grants.js';
 import { normalizeTaskTarget, type NormalizedTaskTarget } from '../tasks/commands.js';
 import { roleConfiguration } from '../roles/definition.js';
-import { githubWriteAllowed, githubWrites } from '../roles/permissions.js';
+import { githubWriteTier } from '../roles/permissions.js';
 import {
   activeRepositorySubscriptions,
   extractWebhookSubscriptionFacts,
@@ -377,13 +377,13 @@ function optionCeilingRefusal(store: Store, repositoryId: string, work: string, 
     return { code: 'actions_failures_disabled', reason: '项目已关闭 Actions 失败处理。' };
   }
   const ceiling = projectCeiling(store, repositoryId, policy);
-  const needed = eventType === 'actions.run_failed' ? 'comment' : neededCeilingForOption(work);
+  // Handling an Actions failure reruns the run and files an Issue: issue-tier writes (#1540).
+  const needed = eventType === 'actions.run_failed' ? 'issue' : neededCeilingForOption(work);
   if (!covers(ceiling, needed)) {
+    const blocked = { comment: '不能对外发布检视或评论', issue: '不能重跑 Actions 或提报 Issue', develop: '不能新建代码开发任务' } as Record<string, string>;
     return {
       code: 'capability_ceiling',
-      reason: needed === 'develop'
-        ? `项目当前能力上限为 ${ceiling}，不到「可开发并开 PR」（develop），不能新建代码开发任务。`
-        : `项目当前能力上限为 ${ceiling}，不到「可评论和打标签」（comment），不能对外发布检视或评论。`,
+      reason: `项目当前能力上限为「${ceilingTitles[ceiling]}」（${ceiling}），不到「${ceilingTitles[needed]}」（${needed}），${blocked[needed] ?? '不能做这件事'}。`,
     };
   }
   if (eventType === 'issue.opened' && work === 'review.issue' && !policy.review_issues) {
@@ -857,15 +857,11 @@ export function genericRefusal(
   }
   const managerRole = roleConfiguration(store, repo).roles.find(r => r.role_id === 'manager' && r.enabled);
   if (!managerRole) return { work: role ?? 'task.request', code: 'task_role_unavailable', reason: 'Manager 角色已停用。' };
+  // The Manager grants what its own tier reaches (#1540), the same rule as any task source.
+  const managerTier = githubWriteTier(managerRole.permissions);
   for (const write of writes) {
-    const ok = write === 'pull_request'
-      ? githubWriteAllowed(managerRole.permissions, 'contents') && githubWriteAllowed(managerRole.permissions, 'pull_requests')
-      : write === 'review'
-        ? githubWriteAllowed(managerRole.permissions, 'pull_requests') || githubWriteAllowed(managerRole.permissions, 'issues')
-        : write === 'actions_rerun'
-          ? githubWriteAllowed(managerRole.permissions, 'actions')
-          : githubWrites(managerRole.permissions);
-    if (!ok) return { work: write, code: 'task_external_write_forbidden', reason: `Manager 角色当前未持有授予 ${write} 所需的 GitHub 写权限。` };
+    const refused = sourceRefusal([managerTier], write);
+    if (refused) return { work: write, code: 'task_external_write_forbidden', reason: `Manager 角色的 GitHub 写入档位是「${ceilingTitles[managerTier]}」，授予 ${write} 需要「${ceilingTitles[writeLevel(write)]}」。` };
   }
   if (role) {
     const targetRole = roleConfiguration(store, repo).roles.find(r => r.role_id === role && r.enabled);
@@ -882,7 +878,7 @@ export function genericRefusal(
   }
   if (writes.includes('pull_request') && target && (target.type === 'issue' || target.type === 'pr') && target.number) {
     if (target.type === 'issue' && !actionsDevelopmentAllowed(store, repo, target.number)) {
-      return { work: 'pull_request', code: 'actions_development_not_allowed', reason: '这是 Actions 失败提报的 Issue，项目已关闭 Actions 失败处理或能力上限不到 develop。' };
+      return { work: 'pull_request', code: 'actions_development_not_allowed', reason: '这是 Actions 失败提报的 Issue，项目已关闭 Actions 失败处理或能力上限不到「可开 PR」（develop）。' };
     }
     const active = findActiveObjectDevelopment(store, repo, target.type, target.number);
     if (active) {

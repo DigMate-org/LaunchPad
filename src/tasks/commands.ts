@@ -11,7 +11,7 @@ import { type Actor, scope, repository } from '../app/auth.js';
 import { TaskRecords } from './service.js';
 import { traceEvent } from './trace.js';
 import { captureTaskConfiguration } from './configuration.js';
-import { assertManagedTask, assertManagedExecution, assertTaskCaller, createManagedTask, operatorTaskCaller, sourcePolicies, taskCallerActor, type TaskCaller } from './management.js';
+import { assertManagedTask, assertManagedExecution, assertTaskCaller, createManagedTask, operatorTaskCaller, sourceTiers, taskCallerActor, type TaskCaller } from './management.js';
 import { TaskError } from '../agent/common.js';
 import { readEvidence } from './evidence.js';
 import { obsoleteOrigin } from './obsolete.js';
@@ -271,7 +271,7 @@ export class TaskCommands {
       const created=this.store.get('SELECT * FROM tasks WHERE id=?',id)!;
       // The source's ceiling, now that the origin exists: a PR also needs an executor that can change code.
       if(writes.includes('pull_request')){const refusal=pullRequestRefusal(this.store,created);if(refusal)fail(403,refusal.code,'writes',{write:'pull_request',...refusal});}
-      assertGrantable(this.store,String(input.repository_id),writes.filter(write=>write!=='pull_request'),sourcePolicies(this.store,created));
+      assertGrantable(this.store,String(input.repository_id),writes.filter(write=>write!=='pull_request'),sourceTiers(this.store,created));
       });this.hooks.tick?.();return {id};
     }
     const match=/^\/api\/tasks\/([^/]+)\/retry$/.exec(url.pathname);if(!match||method!=='POST')return undefined;

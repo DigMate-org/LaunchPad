@@ -78,13 +78,13 @@ async function mergeRequest(s:Store,user:Actor,method:string,url:URL,input:Json,
  const record=new TaskRecords(s).get(task!.id),result=JSON.parse(task!.result||'null'),accepted=record.acceptance;
  if(!['pr_opened','completed'].includes(task!.status)||!accepted||!['pass','pass_with_issues'].includes(accepted.outcome)||accepted.candidate_id!==record.candidate?.id||accepted.revision!==record.revision||!result?.pr_number||result.sha!==head)fail(409,'merge_requires_accepted_delivery');
  const policy=s.get('SELECT * FROM policies WHERE repository_id=?',task!.repository_id);
- if(!policy?.enabled||!covers(projectCeiling(s,task!.repository_id,policy),'develop'))fail(409,'merge_policy_changed');
+ if(!policy?.enabled||!covers(projectCeiling(s,task!.repository_id,policy),'merge'))fail(409,'merge_policy_changed');
  const owned=s.get('SELECT * FROM bot_pull_requests WHERE repository_id=? AND number=?',task!.repository_id,result.pr_number);if(!owned||owned.sha!==head)fail(409,'merge_requires_owned_head');
  const github=new GitHub(s,s.get('SELECT * FROM repositories WHERE id=?',task!.repository_id)!,new Redactor(),async()=>{},githubUrl);await github.connect(true,undefined,{contents:'write',pull_requests:'write',checks:'read',statuses:'read'},false);
  let pr:any;
  const validate=async()=>{
   const current=new TaskRecords(s).get(task!.id);if(!['pr_opened','completed'].includes(current.progress.status)||current.revision!==record.revision||current.candidate?.id!==record.candidate?.id||current.acceptance?.candidate_id!==accepted.candidate_id)fail(409,'merge_context_changed');
-  const currentPolicy=s.get('SELECT * FROM policies WHERE repository_id=?',task!.repository_id);if(!currentPolicy?.enabled||!covers(projectCeiling(s,task!.repository_id,currentPolicy),'develop'))fail(409,'merge_policy_changed');
+  const currentPolicy=s.get('SELECT * FROM policies WHERE repository_id=?',task!.repository_id);if(!currentPolicy?.enabled||!covers(projectCeiling(s,task!.repository_id,currentPolicy),'merge'))fail(409,'merge_policy_changed');
   pr=await github.object('review.pr',result.pr_number);if(pr.head?.sha!==head||pr.base?.ref!==github.defaultBranch||pr.draft||pr.state!=='open'&&!pr.merged)fail(409,'merge_head_or_target_changed');
  };
  await validate();authorizeMerge(s,task!,user,head,String(input.merge_method));

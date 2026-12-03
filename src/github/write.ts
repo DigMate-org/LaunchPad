@@ -3,8 +3,8 @@ import { GitHub } from './client.js';
 import { registeredRedactor, publicText } from '../core/redaction.js';
 import { Redactor, TaskError } from '../agent/common.js';
 import { digest, randomId } from '../core/security.js';
-import { covers, projectCeiling, resourceLevel } from '../projects/ceiling.js';
-import { autoMergePolicy, githubMaintainer, isBotPullRequest, mergeBoundary, mergeNeedsRequest, principalMaintainer, type AutoMergePolicy } from './merge-policy.js';
+import { ceilingTitles, covers, projectCeiling, type WriteTier } from '../projects/ceiling.js';
+import { autoMergePolicy, directBranchWrites, githubMaintainer, isBotPullRequest, mergeBoundary, mergeNeedsRequest, principalMaintainer, type AutoMergePolicy } from './merge-policy.js';
 import { mergeQueue } from './merge-queue.js';
 import { hostedMediaUrl } from './hosted-pr-media.js';
 import { assistantCommentMediaSchema, commentMediaSchema, planMarkdownMedia, publishHostedMedia, type MediaPlanMode, type StoredMedia } from './pull-request-media.js';
@@ -14,11 +14,18 @@ import { syncBotPullRequestAfterWrite } from './bot-pr-write-sync.js';
 /**
  * github_write: one GitHub write tool for every agent, shaped like the GitHub REST API (#381).
  *
- * An agent names a repository-relative REST route (`POST /issues/12/comments`) and its JSON body, plus a key. The control
- * plane maps the route to the GitHub resource that GitHub's fine-grained permissions use for it (Issues, Pull requests,
- * Contents, Actions), checks the caller's role still has write on that resource, mints a token with exactly that permission for this
- * one call, sends the request, revokes the token and returns the useful part of GitHub's answer. The agent never holds a
- * token that can write.
+ * An agent names a repository-relative REST route (`POST /issues/12/comments`) and its JSON body, plus a key. Each route has
+ * a tier of the write ladder (#1540, see ceiling.ts): the project's capability ceiling and the caller's own tier (its role,
+ * its group's binding, the management assistant) must both reach it, checked before anything is sent and again right before
+ * sending. The control plane then maps the route to the GitHub resource GitHub's fine-grained permissions use for it (Issues,
+ * Pull requests, Contents, Actions), mints a token with exactly that permission for this one call, sends the request,
+ * revokes the token and returns the useful part of GitHub's answer. The agent never holds a token that can write.
+ *
+ * - Assistants and groups never open or retarget pull requests, update their branches, dismiss reviews or write branches
+ *   directly (projectOnly routes): code changes reach a repository only through a project task. Merging stays theirs on a
+ *   maintainer's request.
+ * - Direct branch writes (files, Git objects, refs, POST /merges) also need the project's "allow direct branch writes"
+ *   (off by default). The bot/* branches the control plane pushes for a task's pull request are not such writes.
  *
  * - Text meant for people (title and body of Issues, comments, PRs and reviews) gets the public-text redaction and is
  *   sent as written, mentions included. The same credential allowlist applies to other strings.
@@ -29,15 +36,17 @@ import { syncBotPullRequestAfterWrite } from './bot-pr-write-sync.js';
  * - Starting a workflow (#1072) always asks GitHub for the run it created (return_run_details), so the agent and the ledger
  *   hold the run's id and link. Whether the workflow declares workflow_dispatch, whether the ref is right and whether a run is
  *   already going are GitHub's and the agent's to judge: GitHub refuses what it cannot run (for example 422).
- * - Merging a pull request (#1170) needs the develop ceiling, Contents and Pull requests write, and the project's auto-merge
- *   policy (see merge-policy.ts): where the policy needs a maintainer's request, the call names it (merge_request) and the
- *   control plane checks who made it. The same call enqueues when the base branch requires a merge queue.
+ * - Merging a pull request (#1170) needs the merge tier and the project's auto-merge policy (see merge-policy.ts): where the
+ *   policy needs a maintainer's request, the call names it (merge_request) and the control plane checks who made it. The
+ *   same call enqueues when the base branch requires a merge queue.
  */
 
 export type WriteResource = 'issues' | 'pull_requests' | 'contents' | 'actions';
-/** The legacy custom operation a route matches (see resourceAllowed); none means the resource's full write. */
+/** The kind of write a route is (new Issues, replies, labels), for callers that decide some routes on their own. */
 export type WriteOperation = 'create' | 'reply' | 'labels';
 export const writeMethods = ['POST', 'PATCH', 'PUT', 'DELETE'] as const;
+/** One route as a caller's own decision sees it, after an Issue-or-PR number was resolved to its object's kind. */
+export interface WriteCheck { resource: WriteResource; operation?: WriteOperation; needed: WriteTier; method: string; path: string }
 /** Who asked for a write: kept in the ledger and the audit. */
 // principal_id: the person who asked (management assistant); grantor_id: the person whose authority a group binding uses.
 export interface WriteActor { kind: 'task' | 'manager' | 'service' | 'management'; role?: string | null; task_id?: string | null; event_id?: string | null;
@@ -46,8 +55,16 @@ export interface WriteContext {
   store: Store; repository: Row; redactor: Redactor; guard: () => Promise<void>; apiUrl?: string;
   /** Keys are unique within a scope: a task, a dispatched event, a group or management turn. */
   scope: string; actor: WriteActor;
-  /** The caller's live permission for a resource (and the matching legacy operation); checked before and right before sending. */
-  allowed: (resource: WriteResource, operation?: WriteOperation) => boolean;
+  /**
+   * The caller's live tier before the project's ceiling: the lowest of its role, its group's binding and the sources of its
+   * task. A route is allowed when it covers the route's tier; read before and right before sending.
+   */
+  tier: () => WriteTier;
+  /**
+   * Optional: decides a route instead of tier(), for a caller whose grant differs on some routes (a task's own bot pull
+   * request, a scheduled check's Issue flag). The ceiling and the route's own gates still apply.
+   */
+  allowed?: (check: WriteCheck) => boolean;
   /**
    * The person who sent the message this turn answers (a management or group conversation), as the caller verified it: a
    * platform principal, or null when the sender is not linked to one. Absent where no person's message drives the call.
@@ -68,70 +85,97 @@ export interface WriteContext {
 // merge: merging a pull request, gated by the project's auto-merge policy and adapted to the base branch's merge queue.
 // move: a write that can move a branch without a pull request (a file written on it, its ref, a merge into it); on the
 // default branch it is gated like merging the bot's own change (#1170).
-interface Route { methods: string[]; pattern: RegExp; resource: WriteResource | 'shared' | 'comment'; operation?: WriteOperation; human?: 'text' | 'review'; base64?: 'always' | 'encoding'; dispatch?: boolean; merge?: boolean; move?: 'contents' | 'ref' | 'merges' }
+// tier: the ladder tier the route needs (#1540); a function where the body decides (a pull request's base).
+// projectOnly: never offered to assistants and groups, whose code changes go through project tasks.
+// direct: a direct branch write, which also needs the project's "allow direct branch writes".
+type RouteTier = WriteTier | ((body: Record<string, unknown>) => WriteTier);
+interface Route { methods: string[]; pattern: RegExp; resource: WriteResource | 'shared' | 'comment'; tier: RouteTier; operation?: WriteOperation; human?: 'text' | 'review'; base64?: 'always' | 'encoding'; dispatch?: boolean; merge?: boolean; move?: 'contents' | 'ref' | 'merges'; projectOnly?: boolean | ((body: Record<string, unknown>) => boolean); direct?: boolean }
 const n = '([1-9]\\d{0,9})', segment = '[^/]+';
-const route = (methods: string, path: string, resource: Route['resource'], extra: Partial<Route> = {}): Route =>
-  ({ methods: methods.split('|'), pattern: new RegExp('^' + path + '$'), resource, ...extra });
+const route = (methods: string, path: string, resource: Route['resource'], tier: RouteTier, extra: Partial<Route> = {}): Route =>
+  ({ methods: methods.split('|'), pattern: new RegExp('^' + path + '$'), resource, tier, ...extra });
+// Changing a pull request's base retargets the code it would merge; its title, body and state are an Issue-level edit,
+// like PATCH /issues/{n} on the same pull request.
+const retargets = (body: Record<string, unknown>) => Object.hasOwn(body, 'base');
+const branchWrite = { projectOnly: true, direct: true } as const;
 const routes: Route[] = [
   // Issues (and, by number, pull requests: GitHub serves both under /issues).
-  route('POST', '/issues', 'issues', { operation: 'create', human: 'text' }),
-  route('PATCH', `/issues/${n}`, 'shared', { human: 'text' }),
-  route('POST', `/issues/${n}/comments`, 'shared', { operation: 'reply', human: 'text' }),
-  route('PATCH', `/issues/comments/${n}`, 'comment', { operation: 'reply', human: 'text' }),
-  route('DELETE', `/issues/comments/${n}`, 'comment', { operation: 'reply' }),
-  route('POST|PUT|DELETE', `/issues/${n}/labels`, 'shared', { operation: 'labels' }),
-  route('DELETE', `/issues/${n}/labels/${segment}`, 'shared', { operation: 'labels' }),
-  route('POST|DELETE', `/issues/${n}/assignees`, 'shared'),
-  route('PUT|DELETE', `/issues/${n}/lock`, 'shared'),
-  route('POST', '/labels', 'issues'), route('PATCH|DELETE', `/labels/${segment}`, 'issues'),
-  route('POST', '/milestones', 'issues'), route('PATCH|DELETE', `/milestones/${n}`, 'issues'),
+  route('POST', '/issues', 'issues', 'issue', { operation: 'create', human: 'text' }),
+  route('PATCH', `/issues/${n}`, 'shared', 'issue', { human: 'text' }),
+  route('POST', `/issues/${n}/comments`, 'shared', 'comment', { operation: 'reply', human: 'text' }),
+  route('PATCH', `/issues/comments/${n}`, 'comment', 'comment', { operation: 'reply', human: 'text' }),
+  route('DELETE', `/issues/comments/${n}`, 'comment', 'comment', { operation: 'reply' }),
+  route('POST|PUT|DELETE', `/issues/${n}/labels`, 'shared', 'issue', { operation: 'labels' }),
+  route('DELETE', `/issues/${n}/labels/${segment}`, 'shared', 'issue', { operation: 'labels' }),
+  route('POST|DELETE', `/issues/${n}/assignees`, 'shared', 'issue'),
+  route('PUT|DELETE', `/issues/${n}/lock`, 'shared', 'issue'),
+  route('POST', '/labels', 'issues', 'issue'), route('PATCH|DELETE', `/labels/${segment}`, 'issues', 'issue'),
+  route('POST', '/milestones', 'issues', 'issue'), route('PATCH|DELETE', `/milestones/${n}`, 'issues', 'issue'),
   // Pull requests.
-  route('POST', '/pulls', 'pull_requests', { operation: 'create', human: 'text' }),
-  route('PATCH', `/pulls/${n}`, 'pull_requests', { human: 'text' }),
-  route('POST', `/pulls/${n}/reviews`, 'pull_requests', { operation: 'reply', human: 'review' }),
-  route('PUT', `/pulls/${n}/reviews/${n}`, 'pull_requests', { operation: 'reply', human: 'text' }),
-  route('POST', `/pulls/${n}/reviews/${n}/events`, 'pull_requests', { operation: 'reply', human: 'text' }),
-  route('PUT', `/pulls/${n}/reviews/${n}/dismissals`, 'pull_requests'),
-  route('POST', `/pulls/${n}/comments`, 'pull_requests', { operation: 'reply', human: 'text' }),
-  route('POST', `/pulls/${n}/comments/${n}/replies`, 'pull_requests', { operation: 'reply', human: 'text' }),
-  route('PATCH', `/pulls/comments/${n}`, 'pull_requests', { operation: 'reply', human: 'text' }),
-  route('DELETE', `/pulls/comments/${n}`, 'pull_requests', { operation: 'reply' }),
-  route('POST|DELETE', `/pulls/${n}/requested_reviewers`, 'pull_requests'),
-  route('PUT', `/pulls/${n}/update-branch`, 'pull_requests'),
-  // Contents: files, Git objects and refs, merges. Merging a pull request is a Contents write on GitHub; here it also needs
-  // Pull requests write, which its merge queue takes (#1170).
-  route('PUT', '/contents/.+', 'contents', { base64: 'always', move: 'contents' }), route('DELETE', '/contents/.+', 'contents', { move: 'contents' }),
-  route('POST', '/git/blobs', 'contents', { base64: 'encoding' }), route('POST', '/git/(?:trees|commits|tags|refs)', 'contents'),
-  route('PATCH|DELETE', '/git/refs/.+', 'contents', { move: 'ref' }),
-  route('PUT', `/pulls/${n}/merge`, 'contents', { merge: true }), route('POST', '/merges', 'contents', { move: 'merges' }),
-  // Actions: start a workflow by its file name or id (#1072), or rerun/cancel workflow runs and jobs (#1168).
-  route('POST', `/actions/workflows/${segment}/dispatches`, 'actions', { dispatch: true }),
-  route('POST', `/actions/runs/${n}/rerun`, 'actions'),
-  route('POST', `/actions/runs/${n}/rerun-failed-jobs`, 'actions'),
-  route('POST', `/actions/runs/${n}/rerun-pending-jobs`, 'actions'),
-  route('POST', `/actions/runs/${n}/cancel`, 'actions'),
-  route('POST', `/actions/runs/${n}/force-cancel`, 'actions'),
-  route('POST', `/actions/jobs/${n}/rerun`, 'actions'),
+  route('POST', '/pulls', 'pull_requests', 'develop', { operation: 'create', human: 'text', projectOnly: true }),
+  route('PATCH', `/pulls/${n}`, 'pull_requests', body => retargets(body) ? 'develop' : 'issue', { human: 'text', projectOnly: retargets }),
+  route('POST', `/pulls/${n}/reviews`, 'pull_requests', 'comment', { operation: 'reply', human: 'review' }),
+  route('PUT', `/pulls/${n}/reviews/${n}`, 'pull_requests', 'comment', { operation: 'reply', human: 'text' }),
+  route('POST', `/pulls/${n}/reviews/${n}/events`, 'pull_requests', 'comment', { operation: 'reply', human: 'text' }),
+  route('PUT', `/pulls/${n}/reviews/${n}/dismissals`, 'pull_requests', 'develop', { projectOnly: true }),
+  route('POST', `/pulls/${n}/comments`, 'pull_requests', 'comment', { operation: 'reply', human: 'text' }),
+  route('POST', `/pulls/${n}/comments/${n}/replies`, 'pull_requests', 'comment', { operation: 'reply', human: 'text' }),
+  route('PATCH', `/pulls/comments/${n}`, 'pull_requests', 'comment', { operation: 'reply', human: 'text' }),
+  route('DELETE', `/pulls/comments/${n}`, 'pull_requests', 'comment', { operation: 'reply' }),
+  route('POST|DELETE', `/pulls/${n}/requested_reviewers`, 'pull_requests', 'issue'),
+  route('PUT', `/pulls/${n}/update-branch`, 'pull_requests', 'develop', { projectOnly: true }),
+  // Contents: files, Git objects and refs, merges. Merging a pull request is a Contents write on GitHub; its token also
+  // takes Pull requests write, which its merge queue needs (#1170).
+  route('PUT', '/contents/.+', 'contents', 'merge', { base64: 'always', move: 'contents', ...branchWrite }), route('DELETE', '/contents/.+', 'contents', 'merge', { move: 'contents', ...branchWrite }),
+  route('POST', '/git/blobs', 'contents', 'merge', { base64: 'encoding', ...branchWrite }), route('POST', '/git/(?:trees|commits|tags|refs)', 'contents', 'merge', branchWrite),
+  route('PATCH|DELETE', '/git/refs/.+', 'contents', 'merge', { move: 'ref', ...branchWrite }),
+  route('PUT', `/pulls/${n}/merge`, 'contents', 'merge', { merge: true }), route('POST', '/merges', 'contents', 'merge', { move: 'merges', ...branchWrite }),
+  // Actions: start a workflow by its file name or id (#1072), or rerun/cancel workflow runs and jobs (#1168). A rerun
+  // repeats what already ran; starting or cancelling one changes what runs.
+  route('POST', `/actions/workflows/${segment}/dispatches`, 'actions', 'develop', { dispatch: true }),
+  route('POST', `/actions/runs/${n}/rerun`, 'actions', 'issue'),
+  route('POST', `/actions/runs/${n}/rerun-failed-jobs`, 'actions', 'issue'),
+  route('POST', `/actions/runs/${n}/rerun-pending-jobs`, 'actions', 'issue'),
+  route('POST', `/actions/runs/${n}/cancel`, 'actions', 'develop'),
+  route('POST', `/actions/runs/${n}/force-cancel`, 'actions', 'develop'),
+  route('POST', `/actions/jobs/${n}/rerun`, 'actions', 'issue'),
 ];
+const bodyOf = (body: unknown): Record<string, unknown> => body && typeof body === 'object' && !Array.isArray(body) ? body as Record<string, unknown> : {};
+/** The tier a write needs, with its body. */
+export const routeTier = (entry: Route, body: unknown): WriteTier => typeof entry.tier === 'function' ? entry.tier(bodyOf(body)) : entry.tier;
+/** Whether a write is one assistants and groups are never offered. */
+export const projectOnlyRoute = (entry: Route, body: unknown): boolean => typeof entry.projectOnly === 'function' ? entry.projectOnly(bodyOf(body)) : !!entry.projectOnly;
 
 const fn = (name: string, description: string, properties: any, required: string[]) => ({ type: 'function', function: { name, description, parameters: { type: 'object', properties, required, additionalProperties: false } } });
 const taskMediaGuidance = 'By default, attach workspace screenshots or recordings via platform-hosted media: pass media with repository-relative paths and reference them in body with ![Screenshot](workspace:path) or [Recording](workspace:path). If a maintainer explicitly requests storing media elsewhere (such as inside the repository or another location), follow their request; if reviewers disagree, weigh repository conventions and explain clearly.';
 const assistantMediaGuidance = 'By default, attach screenshots or recordings via platform-hosted media: pass media with authorized Feishu attachments ("resource:<resource_id>") and/or assistant computer files ("workspace:<path>" under /workspace, /tmp or ~/) and reference them in body with ![Screenshot](resource:<id>) / ![Screenshot](workspace:<path>) for images (PNG/JPEG/GIF/WebP, up to 5 MiB) or [Recording](resource:<id>) / [Recording](workspace:<path>) for videos (MP4/WebM, up to 20 MiB; 30 MiB total, up to 8 files). If a maintainer explicitly requests another storage location, follow their request.';
-const ownBodyMaintenanceGuidance = 'For any PR or Issue created by the bot itself, always keep its body updated to the latest complete state (current goal/approach, conclusions, verification evidence, latest screenshots/media, and status) via PATCH /pulls/{n} or PATCH /issues/{n} whenever progress brings meaningful changes worth preserving, while using comments below for stage updates and discussion replies. Never edit another author\'s Issue or PR body unless its author or a maintainer explicitly asks in that GitHub thread. Never cite unpushed local commit SHAs in PR bodies, comments, captions, or links; push via push_bot_branch first and cite only the confirmed remote SHA.';
-const writeDescription = (repoNote: string, mediaGuidance: string) =>
+const ownBodyMaintenanceGuidance = 'For any PR or Issue created by the bot itself, always keep its body updated to the latest complete state (current goal/approach, conclusions, verification evidence, latest screenshots/media, and status) via PATCH /pulls/{n} or PATCH /issues/{n} whenever progress brings meaningful changes worth preserving, while using comments below for stage updates and discussion replies. Never edit another author\'s Issue or PR body unless its author or a maintainer explicitly asks in that GitHub thread.';
+const unpushedShaGuidance = ' Never cite unpushed local commit SHAs in PR bodies, comments, captions, or links; push via push_bot_branch first and cite only the confirmed remote SHA.';
+/** The route tiers (#1540), the same for every holder; whose tier counts is said by the holder's variant. */
+const routeTierGuidance = 'Each route needs a tier: comment for comments, reviews and review comments; issue for new Issues, title/body/state edits of Issues and pull requests, labels, assignees, milestones, locks, requested reviewers and Actions reruns; develop for opening a pull request, changing its base, updating its branch, dismissing reviews, and starting or cancelling workflows; merge for merging and for direct branch writes (files, Git objects, refs, POST /merges), which the project must also allow (they are off by default). ';
+const assistantLimit = 'You never open pull requests, change their base, update their branches, dismiss reviews or write files, Git objects or refs yourself, even where the project allows direct branch writes: code changes go to the repository\'s project team as a task, which pushes a bot branch and opens the pull request. ';
+type Holder = 'role' | 'task' | 'assistant';
+const allowedBy: Record<Holder, string> = {
+  role: 'Allowed only where both your role\'s GitHub write tier and the project\'s capability ceiling reach the route\'s tier; other repositories, other routes and changes to .github/workflows/ are refused. ',
+  task: 'Offered because this task was granted GitHub writes, pull_request delivery or the review write; without full github write, calls may change the assignees of this task\'s own Issue or pull request (POST or DELETE /issues/{n}/assignees), and with pull_request also run this task\'s own bot pull request lifecycle (POST /pulls from this task\'s pushed bot branch, PATCH /pulls/{n}, and comments/labels/assignees on that bot PR—never merge or edits to other PRs/Issues). With full github write, each call is allowed where the tiers of the task\'s source and executing role and the project\'s capability ceiling all reach the route\'s tier; other repositories, other routes and changes to .github/workflows/ are refused. ',
+  assistant: 'Allowed only where your tier (the group\'s or yours) and the repository\'s capability ceiling both reach the route\'s tier; other repositories, other routes and changes to .github/workflows/ are refused. ',
+};
+const writeDescription = (repoNote: string, mediaGuidance: string, holder: Holder) =>
   `Write to GitHub through the control plane, exactly like the GitHub REST API: method and a path relative to the repository ${repoNote}, with the REST JSON body. `
-  + 'Examples: POST /issues {title, body}; POST /issues/12/comments {body}; POST /issues/12/labels {labels}; PATCH /issues/12 {state}; POST /pulls {title, head, base, body}; PATCH /pulls/7 {title?, body?, state?}; '
-  + 'POST /pulls/7/reviews {event, body, comments}; PUT /pulls/7/merge; PUT /contents/docs/a.md {message, content (base64), sha?, branch?}; POST /git/refs {ref, sha}; '
+  + (holder === 'assistant'
+    ? 'Examples: POST /issues {title, body}; POST /issues/12/comments {body}; POST /issues/12/labels {labels}; PATCH /issues/12 {state}; PATCH /pulls/7 {title?, body?, state?}; POST /pulls/7/reviews {event, body, comments}; PUT /pulls/7/merge; '
+    : 'Examples: POST /issues {title, body}; POST /issues/12/comments {body}; POST /issues/12/labels {labels}; PATCH /issues/12 {state}; POST /pulls {title, head, base, body}; PATCH /pulls/7 {title?, body?, state?, base?}; '
+      + 'POST /pulls/7/reviews {event, body, comments}; PUT /pulls/7/merge; PUT /contents/docs/a.md {message, content (base64), sha?, branch?}; POST /git/refs {ref, sha}; ')
   + 'POST /actions/workflows/nightly.yml/dispatches {ref, inputs?} starts a workflow that declares workflow_dispatch and returns its workflow_run_id and html_url (read its runs first: do not start one that is already queued or running unless asked); '
   + 'POST /actions/runs/99/rerun, POST /actions/runs/99/rerun-failed-jobs, POST /actions/runs/99/rerun-pending-jobs, POST /actions/runs/99/cancel, POST /actions/runs/99/force-cancel, or POST /actions/jobs/88/rerun manage Actions runs and jobs. '
-  + 'PUT /pulls/7/merge {sha?, merge_method?} merges the pull request, or adds it to the merge queue when its base branch requires one (the answer says queued); it needs Contents and Pull requests write and is allowed only as the project\'s auto-merge policy says (your instructions state it). Writes that move the default branch without a pull request follow the same policy. '
+  + 'PUT /pulls/7/merge {sha?, merge_method?} merges the pull request, or adds it to the merge queue when its base branch requires one (the answer says queued); it needs the merge tier and is allowed only as the project\'s auto-merge policy says (your instructions state it). '
+  + (holder === 'assistant' ? '' : 'Writes that move the default branch without a pull request follow the same policy. ')
   // #1446: assigning is ordinary Issue write; when to use it is the rule below, not a separate permission. Any instruction
   // the agent follows may carry the rule; no kind of task or source is singled out.
   + 'POST or DELETE /issues/12/assignees {assignees} adds or removes assignees of an Issue or pull request: set or change them when a person asks for it (in the Issue or pull request body, a comment or a conversation), or when an instruction you follow (a role or Manager prompt, project instructions, a platform or repository skill, repository docs) gives a rule that determines the assignee, and cite that request or rule; otherwise leave assignees as they are. '
-  + 'Allowed only where your role has write on the route\'s GitHub resource (Issues, Pull requests, Contents or Actions) and the project\'s capability ceiling allows it (comment for Issues, pull requests and Actions, develop for Contents); other repositories, other routes and changes to .github/workflows/ are refused. '
-  + `Text is sent as written: an @mention notifies that person, so mention someone only when the task asks for it; secrets are removed. ${mediaGuidance} ${ownBodyMaintenanceGuidance} key: a short stable name for this write (for example "triage-comment"); calling again with the same key returns the earlier result instead of writing twice, so keep it when retrying and use a new key for a different write. `
+  + routeTierGuidance + (holder === 'assistant' ? assistantLimit : '') + allowedBy[holder]
+  + `Text is sent as written: an @mention notifies that person, so mention someone only when the task asks for it; secrets are removed. ${mediaGuidance} ${ownBodyMaintenanceGuidance}${holder === 'assistant' ? '' : unpushedShaGuidance} key: a short stable name for this write (for example "triage-comment"); calling again with the same key returns the earlier result instead of writing twice, so keep it when retrying and use a new key for a different write. `
   + 'Use github_read to check state before writing; write only what your task needs.';
-const description = writeDescription('(/repos/{owner}/{repo} is implied)', taskMediaGuidance);
+const description = writeDescription('(/repos/{owner}/{repo} is implied)', taskMediaGuidance, 'role');
 const properties = { method: { type: 'string', enum: [...writeMethods] }, path: { type: 'string', description: 'Repository-relative REST path, such as /issues/12/comments. No query string.' },
   body: { type: 'object', description: 'The REST request body. Omit when the route takes none.' }, key: { type: 'string', maxLength: 120 },
   media: commentMediaSchema,
@@ -148,10 +192,9 @@ export const githubWriteTool = fn('github_write', description, properties, ['met
 export const withMergePolicy = <T extends { function: { name: string; description: string } }>(tools: T[], policy: AutoMergePolicy): T[] =>
   tools.map(tool => tool.function.name === 'github_write' ? { ...tool, function: { ...tool.function, description: tool.function.description + ' ' + mergeBoundary(policy) } } : tool);
 /** github_write as a generic task's delivery tool (#814): the task's grant and its source govern it, not the executing role. */
-export const grantedGithubWriteTool = fn('github_write', description.replace("Allowed only where your role has write on the route's GitHub resource (Issues, Pull requests, Contents or Actions)",
-  "Offered because this task was granted GitHub writes, pull_request delivery or the review write; without full github write, calls may change the assignees of this task's own Issue or pull request (POST or DELETE /issues/{n}/assignees), and with pull_request also run this task's own bot pull request lifecycle (POST /pulls from this task's pushed bot branch, PATCH /pulls/{n}, and comments/labels/assignees on that bot PR—never merge or edits to other PRs/Issues). With full github write, each call is allowed where the task's source has write on the route's GitHub resource (Issues, Pull requests, Contents or Actions)"), properties, ['method', 'path', 'key']);
+export const grantedGithubWriteTool = fn('github_write', writeDescription('(/repos/{owner}/{repo} is implied)', taskMediaGuidance, 'task'), properties, ['method', 'path', 'key']);
 /** The tool of assistants that serve several repositories: the repository is chosen per call and checked against their scope. */
-export const scopedGithubWriteTool = fn('github_write', writeDescription('of the selected repository', assistantMediaGuidance)
+export const scopedGithubWriteTool = fn('github_write', writeDescription('of the selected repository', assistantMediaGuidance, 'assistant')
   + ' The repository argument selects one repository you may use; any other is refused.',
   { repository: { type: 'string', description: 'Repository full name (owner/name).' }, ...properties, media: assistantCommentMediaSchema }, ['repository', 'method', 'path', 'key']);
 
@@ -312,12 +355,6 @@ export async function githubWrite(context: WriteContext, args: unknown): Promise
   const audit = (state: string, status: number | null, url: string | null) => store.audit(auditActor(context.actor), 'github.write.' + state,
     `${method} ${path}${status ? ' ' + status : ''}${url ? ' ' + url : ''}`, String(repository.id));
   const refuse = (error: string, detail?: string, extra: Record<string, unknown> = {}) => { record('refused', { error }); return { error, ...extra, ...(detail ? { detail } : {}) }; };
-  // The project's capability ceiling (#850) bounds every caller's writes: Issues, pull requests and Actions need comment,
-  // Contents (files, refs, merging) develop. It is read live, like the caller's own permission.
-  const aboveCeiling = (resource: WriteResource) => {
-    const ceiling = projectCeiling(store, String(repository.id)), needed = resourceLevel(resource);
-    return covers(ceiling, needed) ? null : refuse('capability_ceiling', `This project's capability ceiling is ${ceiling}; ${resourceName(resource)} writes need ${needed}. Nothing was sent; a project administrator can raise the ceiling.`, { needed, ceiling });
-  };
   if (!entry) return refuse('github_write_route_unsupported', `${method} ${path} is not a supported repository write. Supported: Issues, comments, labels, assignees, milestones, pull requests, reviews, review comments, files and Git refs, merges, workflow dispatches, and Actions run/job reruns or cancellations.`);
   if (input.merge_request !== undefined && !entry.merge && !entry.move) return { error: 'invalid_arguments', detail: 'merge_request goes only with PUT /pulls/{n}/merge or a write that moves the default branch.' };
   // CI changes are bot pull requests that people review and merge. github_write's token never has the Workflows
@@ -325,6 +362,24 @@ export async function githubWrite(context: WriteContext, args: unknown): Promise
   // matched on the decoded path GitHub will see (writePath already refused segments that do not decode).
   if (entry.resource === 'contents' && /^\/contents\/\.github\/workflows(?:\/|$)/i.test(decodedPath(path)))
     return refuse('github_workflow_write_forbidden', 'github_write never changes .github/workflows/. A CI change is delivered as a bot pull request through a development task, reviewed and merged by people.');
+  // Assistants and groups change code only through project tasks (#1540), whatever their tier and the project's settings.
+  if ((context.actor.kind === 'service' || context.actor.kind === 'management') && projectOnlyRoute(entry, input.body))
+    return refuse('github_write_route_unavailable', `${method} ${path} is not offered to assistants and groups: they never open pull requests, change their base, update their branches, dismiss reviews or write files, Git objects or refs, even where the project allows direct branch writes. Ask the repository's project team for code changes with a task; nothing was sent.`);
+  // The ladder (#1540): the project's capability ceiling and the caller's own tier must both reach the route's tier, and a
+  // direct branch write needs the project to allow it. All three are read live, here and again right before sending.
+  const needed = routeTier(entry, input.body), repositoryId = String(repository.id);
+  const aboveCeiling = () => {
+    const ceiling = projectCeiling(store, repositoryId);
+    return covers(ceiling, needed) ? null : refuse('capability_ceiling', `This project's capability ceiling is ${ceiling} (${ceilingTitles[ceiling]}); ${method} ${path} needs ${needed} (${ceilingTitles[needed]}). Nothing was sent; a project administrator can raise the ceiling.`, { needed, ceiling });
+  };
+  const permits = (resource: WriteResource) => context.allowed ? context.allowed({ resource, operation: entry.operation, needed, method, path }) : covers(context.tier(), needed);
+  const belowTier = (detail?: string) => {
+    const tier = context.tier();
+    return refuse('github_write_tier_insufficient', detail ?? `Your GitHub write tier is ${tier} (${ceilingTitles[tier]}); ${method} ${path} needs ${needed} (${ceilingTitles[needed]}). Nothing was sent.`, { needed, tier });
+  };
+  const directlyRefused = () => entry.direct && !directBranchWrites(store, repositoryId)
+    ? refuse('direct_branch_writes_disabled', `This project does not allow direct branch writes, so ${method} ${path} was not sent. Deliver code changes as a bot branch and pull request (push_bot_branch, then open the pull request); a project administrator can allow direct branch writes in the project settings.`)
+    : null;
   const mediaMode: MediaPlanMode = (context.actor.kind === 'service' || context.actor.kind === 'management') && context.mediaMode === 'assistant'
     ? 'assistant'
     : 'task_workspace';
@@ -359,17 +414,16 @@ export async function githubWrite(context: WriteContext, args: unknown): Promise
   };
   const previous = earlier();
   if (previous) return previous;
+  const ceilingRefusal = aboveCeiling();
+  if (ceilingRefusal) return ceilingRefusal;
   // The resources this caller may write for the route; an Issue-or-PR route is narrowed to its object's kind below.
   const candidates: WriteResource[] = entry.resource === 'shared' || entry.resource === 'comment' ? ['issues', 'pull_requests'] : [entry.resource];
-  const permitted = candidates.filter(resource => context.allowed(resource, entry.operation));
-  if (!permitted.length) return refuse('github_resource_forbidden', `Your role has no write on ${candidates.map(resourceName).join(' or ')} for ${method} ${path}.`);
-  // A merge also takes Pull requests write (#1170): GitHub's merge queue is a pull request operation.
+  const permitted = candidates.filter(permits);
+  if (!permitted.length) return belowTier();
+  const directRefusal = directlyRefused();
+  if (directRefusal) return directRefusal;
+  // A merge's token also takes Pull requests write (#1170): GitHub's merge queue is a pull request operation.
   const writing: WriteResource[] = entry.merge ? ['contents', 'pull_requests'] : [];
-  if (entry.merge && !context.allowed('pull_requests', entry.operation)) return refuse('github_resource_forbidden', 'Merging a pull request needs write on Contents and Pull requests; your role has no write on Pull requests.');
-  // Issues and pull requests share one level, so a route on either is checked before its object is read.
-  const ceilingRefusal = aboveCeiling(permitted[0]!);
-  if (ceilingRefusal) return ceilingRefusal;
-  const repositoryId = String(repository.id);
   const policyRefusal = (policy: AutoMergePolicy, own: boolean, number: number, reason: string) => refuse('auto_merge_not_allowed',
     `This project's auto-merge policy is ${policy}${policy === 'non_bot_only' ? ` and #${number} is the bot's own pull request` : ''}, so merging it needs a maintainer's explicit request for it. ${reason} Nothing was sent.`,
     { policy, bot_pull_request: own });
@@ -396,7 +450,7 @@ export async function githubWrite(context: WriteContext, args: unknown): Promise
       const object = await reader.request('GET', reader.path('/issues/' + number), undefined, true);
       if (!object) return refuse('github_write_target_missing', `Issue or pull request #${number} was not found in this repository.`);
       resource = object.pull_request ? 'pull_requests' : 'issues';
-      if (!permitted.includes(resource)) return refuse('github_resource_forbidden', `#${number} is ${resource === 'pull_requests' ? 'a pull request' : 'an Issue'}; your role has no write on ${resourceName(resource)}.`);
+      if (!permitted.includes(resource)) return belowTier(`#${number} is ${resource === 'pull_requests' ? 'a pull request' : 'an Issue'}; this write is not allowed on it for you. Nothing was sent.`);
     }
     // A merge (#1170): read the pull request, apply the auto-merge policy (checking the maintainer's request where it needs
     // one) and learn whether its base branch requires a merge queue, all before any write token exists.
@@ -446,10 +500,12 @@ export async function githubWrite(context: WriteContext, args: unknown): Promise
     if (github.expiresAt && Object.entries(github.permissions).some(([name, level]) => name !== 'metadata' && !(wanted as string[]).includes(name) || (wanted as string[]).includes(name) && level !== 'write'))
       return refuse('github_write_token_scope_invalid', 'GitHub returned a token with other permissions than the one write requested; nothing was sent.');
     await context.guard();
-    // Authority is live: a permission revoked while the token was issued refuses the write.
-    for (const name of wanted) if (!context.allowed(name, entry.operation)) return refuse('github_resource_forbidden', `Your role no longer has write on ${resourceName(name)}.`);
-    const lowered = aboveCeiling(resource);
+    // Authority is live: a tier, ceiling or setting lowered while the token was issued refuses the write.
+    const lowered = aboveCeiling();
     if (lowered) return lowered;
+    if (!permits(resource)) return belowTier();
+    const closed = directlyRefused();
+    if (closed) return closed;
     // So is the auto-merge policy: a stricter level saved meanwhile refuses a merge that rested on the looser one.
     if (merging && !merging.request) {
       const policy = autoMergePolicy(store, repositoryId);
@@ -551,7 +607,6 @@ export async function githubWrite(context: WriteContext, args: unknown): Promise
     for (const github of issued) await github.revokeTokens('github_write');
   }
 }
-const resourceName = (resource: WriteResource) => ({ issues: 'Issues', pull_requests: 'Pull requests', contents: 'Contents', actions: 'Actions' })[resource];
 /** The branch a move route writes: a file's branch (the default branch when none is named), a ref's branch, a merge's base. */
 function movedBranch(entry: Route, path: string, body: unknown, defaultBranch: string): string | null {
   const fields = body && typeof body === 'object' && !Array.isArray(body) ? body as Record<string, unknown> : {};

@@ -3,7 +3,7 @@ import type { ReadStore } from '../storage/sql-telemetry.js';
 import { type Actor, repository, scope } from '../app/auth.js';
 import { fail, type Json } from '../core/security.js';
 import { explainFailure } from '../agent/failures.js';
-import { projectCeiling, type Ceiling } from '../projects/ceiling.js';
+import { ceilingTitles, covers, projectCeiling, type Ceiling } from '../projects/ceiling.js';
 import { readDispatchThread } from '../dispatch/store.js';
 
 export type IssueDevStatus =
@@ -40,7 +40,6 @@ const attentionStates = new Set([
 ]);
 const doneStates = new Set(['succeeded', 'completed', 'pr_opened']);
 const autoStopCodes = new Set(['object_closed_or_draft', 'obsolete_closed', 'obsolete_superseded', 'obsolete_expired', 'user_cancel', 'manager_cancel', 'bot_pr_closed']);
-const ceilingNames: Record<Ceiling, string> = { read: '只读问答', comment: '可评论和打标签', develop: '可开发并开 PR' };
 const devStateNames: Record<string, string> = {
   queued: '排队中', running: '执行中', preparing: '准备环境', implementing: '修改代码',
   validating: '运行验证', publishing: '准备发布 PR', retry_wait: '等待自动重试',
@@ -167,10 +166,10 @@ function deriveIssueRow(
     } else if (conclusion === 'no_code_change') {
       status = 'skipped';
       reason = rec || '检视结论为无需修改代码';
-    } else if (ceiling !== 'develop') {
+    } else if (!covers(ceiling, 'develop')) {
       status = 'skipped';
-      reason = `项目能力上限为「${ceilingNames[ceiling]}」，未开启自动开发`;
-      nextStep = '如需自动开发，请在项目「监听与触发」将能力上限调至「可开发并开 PR」';
+      reason = `项目能力上限为「${ceilingTitles[ceiling]}」，未开启自动开发`;
+      nextStep = '如需自动开发，请在项目「监听与触发」将能力上限调至「可开 PR」或更高';
     } else if (activeReviewDispatch && String(activeReviewDispatch.decision) === 'ignore') {
       status = 'skipped';
       reason = clip(activeReviewDispatch.reason, 220) || 'Manager 决定暂不开发';
@@ -516,7 +515,7 @@ export function queryBoardIssuesList(store: ReadStore, input: BoardIssuesListQue
         maps.latestReviewDispatch.get(key),
         maps.latestIntakeDispatch.get(key),
         dev ? (maps.progressByTask.get(String(dev.task_id)) ?? null) : null,
-        maps.ceilings.get(String(obj.repository_id)) ?? 'comment',
+        maps.ceilings.get(String(obj.repository_id)) ?? 'issue',
       );
       const st = String(item.status) as IssueDevStatus;
       counts.all = (counts.all ?? 0) + 1;
@@ -578,7 +577,7 @@ export function queryBoardIssueDetail(store: ReadStore, { repoId, issueNumber }:
       maps.latestReviewDispatch.get(key),
       maps.latestIntakeDispatch.get(key),
       dev ? (maps.progressByTask.get(String(dev.task_id)) ?? null) : null,
-      maps.ceilings.get(repoId) ?? 'comment',
+      maps.ceilings.get(repoId) ?? 'issue',
     );
 
     const roleByTask = new Map<string, string>();

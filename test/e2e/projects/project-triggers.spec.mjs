@@ -27,7 +27,7 @@ for (const role of ['super_admin', 'project_admin']) test(`${role} configures pr
     await page.getByLabel('密码', { exact: true }).fill(role === 'super_admin' ? password : memberPassword);
     await page.getByRole('button', { name: '登录', exact: true }).click();
     const entry = page.getByRole('link', { name: /监听与触发设置/ });
-    await expect(entry).toBeVisible(); await expect(page.getByLabel('可开发并开 PR', { exact: true })).toHaveCount(0);
+    await expect(entry).toBeVisible(); await expect(page.getByLabel('可开 PR', { exact: true })).toHaveCount(0);
     await screenshots(page, role, 'basic', entry);
     await entry.focus(); await page.keyboard.press('Enter');
     await expect(page).toHaveURL(/\/triggers$/);
@@ -35,9 +35,10 @@ for (const role of ['super_admin', 'project_admin']) test(`${role} configures pr
     await expect(page.getByRole('heading', { name: '监听的事件来源', exact: true })).toBeVisible();
     expect(roleReads).toEqual([]); // Project listeners do not need to load any role definition.
     await expect(page.getByLabel('Manager 提示词', { exact: true })).toHaveCount(0);
-    // The capability ceiling (#850): the test repository starts at read.
-    const readOnly = page.getByLabel('只读问答', { exact: true }), development = page.getByLabel('可开发并开 PR', { exact: true });
-    await expect(readOnly).toBeChecked(); await expect(page.getByLabel('可评论和打标签', { exact: true })).not.toBeChecked();
+    // The capability ceiling (#850): the test repository starts at read; the ladder has five tiers (#1540).
+    const readOnly = page.getByLabel('只读', { exact: true }), development = page.getByLabel('可开 PR', { exact: true });
+    await expect(readOnly).toBeChecked();
+    for (const tier of ['可评论', '可提 Issue', '可合并']) await expect(page.getByLabel(tier, { exact: true })).not.toBeChecked();
     await development.check(); await page.getByRole('button', { name: '保存能力上限', exact: true }).click();
     await expect(page.locator('.flash')).toHaveText('已保存');
     expect((await admin('/api/repositories/101/policy')).value.policy.capability_ceiling).toBe('develop');
@@ -51,6 +52,16 @@ for (const role of ['super_admin', 'project_admin']) test(`${role} configures pr
     await expect(nonBot).toBeChecked(); await expect(disallow).not.toBeChecked();
     expect((await admin('/api/repositories/101/policy')).value.policy.capability_ceiling).toBe('develop');
     await expect(autoMerge).toBeVisible(); await screenshots(page, role, 'auto-merge', nonBot);
+    // #1540: "allow direct branch writes" sits beside it, off by default, saved on its own; below merge it says it has no effect yet.
+    const directWrites = page.getByLabel('允许直接写分支', { exact: true });
+    await expect(page.getByRole('heading', { name: '直接写分支', exact: true })).toBeVisible();
+    await expect(directWrites).not.toBeChecked();
+    await expect(page.getByText('当前能力上限是「可开 PR」，低于「可合并」，打开后也不会直接写分支。', { exact: true })).toBeVisible();
+    await directWrites.check(); await page.getByRole('button', { name: '保存直接写分支设置', exact: true }).click();
+    await expect(page.locator('.flash')).toHaveText('已保存');
+    expect((await admin('/api/repositories/101/policy')).value.policy.direct_branch_writes).toBe(1);
+    expect((await admin('/api/repositories/101/policy')).value.policy.auto_merge_policy).toBe('non_bot_only');
+    await screenshots(page, role, 'direct-writes', directWrites);
     const actions = page.getByLabel('接收默认分支和版本标签的 Actions 失败事件', { exact: true });
     await expect(actions).not.toBeChecked(); await actions.check();
     await page.getByLabel('PR 推送新提交', { exact: true }).uncheck();

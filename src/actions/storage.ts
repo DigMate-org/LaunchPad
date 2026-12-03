@@ -53,8 +53,9 @@ export function actionsWebhook(store: Store, id: string, event: string, payload:
   // failed round's ten-minute pause. Only a delivery brings the retry forward, so a lasting fault is not retried every tick.
   store.run('UPDATE actions_failure_scans SET next_scan=0 WHERE repository_id=? AND error IS NOT NULL', id);
 }
-// Actions failure handling runs while the project, its switch and its comment ceiling are on.
+// Actions failure handling runs while the project and its switch are on and its ceiling reaches issue (#1540): the handling
+// reruns a run and files an Issue, both issue-tier writes.
 export function actionsWorkflowOn(store: Store, id: string) {
   const policy = store.get('SELECT * FROM policies WHERE repository_id=?', id);
-  return !!policy?.enabled && !!policy.actions_failures_enabled && covers(projectCeiling(store, id, policy), 'comment');
+  return !!policy?.enabled && !!policy.actions_failures_enabled && covers(projectCeiling(store, id, policy), 'issue');
 }

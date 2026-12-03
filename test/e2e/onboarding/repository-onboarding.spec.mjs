@@ -135,7 +135,7 @@ for (const width of [1440, 390]) test(`在 ${width} 宽度下通过管理助手�
     await adminPage.getByRole('button', { name: '登录', exact: true }).click();
     const requestCard = adminPage.getByTestId('start-requests').locator('.start-request');
     await expect(requestCard).toContainText('fixture/project-103');
-    await expect(requestCard).toContainText('可开发并开 PR');
+    await expect(requestCard).toContainText('可开 PR');
     await expect(requestCard).toContainText('@administrator 于');
     await requestCard.locator('.start-request-profile summary').click();
     await expect(requestCard.locator('.start-request-profile')).toContainText('Node.js 命令行工具');

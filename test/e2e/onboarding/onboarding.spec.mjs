@@ -26,7 +26,7 @@ test('接入向导验证地址、准备 manifest、跳过安装、保存模型�
   await expect(page.getByText('行为指南 · guide · 内置文本',{exact:true})).toBeVisible();await expect(page.locator('#onboarding-panel')).not.toContainText('.bot/guide.md');
   await captureWizardStep(page,'wizard-rules');
   await page.getByRole('button',{name:'7. 完成',exact:true}).click();
-  await expect(page.locator('#onboarding-panel')).toContainText('自动开发默认关闭，在对应项目的「监听与触发」把能力上限设为「可开发并开 PR」');
+  await expect(page.locator('#onboarding-panel')).toContainText('自动开发默认关闭，在对应项目的「监听与触发」把能力上限设为「可开 PR」或更高');
   await captureWizardStep(page,'wizard-complete');
   const a=await account(admin);await repository(admin,a.id,'101');const rules=new RuleService(h.store);rules.cache('101','a'.repeat(40),{'.bot/guide.md':'','.agents/skills/demo/SKILL.md':'Demo skill'});
   await page.goto(h.admin+'/#/projects/101/workflows/rules.files');await expect(page).toHaveURL(/#\/projects\/101\/roles$/);await goRolePage(page, { role: 'Manager' });await expect(page.getByRole('table',{name:'仓库 skill',exact:true})).toContainText('.agents/skills/demo/SKILL.md');await expect(page.locator('[data-retired-rules]')).toContainText('.bot/guide.md');await expect(page.getByRole('dialog')).toHaveCount(0);

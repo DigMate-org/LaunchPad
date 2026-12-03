@@ -72,11 +72,11 @@ flowchart TD
 
 ## 4. Feature development and bug fixes（特性开发与缺陷修复）
 
-Implement Issues as pull requests from bot branches, and revise the bot's own pull requests when asked or when checks fail or conflicts arise, only with a verified basis and at `capability_ceiling = "develop"`.
+Implement Issues as pull requests from bot branches, and revise the bot's own pull requests when asked or when checks fail or conflicts arise, only with a verified basis and at `capability_ceiling` develop or merge.
 
 ```mermaid
 flowchart TD
-  trig["标签、维护者要求<br>或检视结论可开发"] --> ceil{"上限是 develop？"}
+  trig["标签、维护者要求<br>或检视结论可开发"] --> ceil{"上限 ≥ develop？"}
   ceil -->|否| explain["Manager 团队<br>说明缺什么"]
   ceil -->|是| basis{"依据成立<br>且无人认领？"}
   basis -->|否| explain

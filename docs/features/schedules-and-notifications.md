@@ -19,7 +19,7 @@ launchpad 区分 **项目定时任务**、**飞书会话定时任务** 与 **事
   - **个人计划**：以当前用户自身项目权限运行，失权时自动暂停。
   - **项目服务计划**：由项目管理员或超管在高级选项创建项目服务身份（Service Principal）并指定维护人运行，不依赖创建人保持登录（创建人/维护人失权或委托撤销时自动暂停）。管理助手登记项目计划时执行身份可填 `"auto"`：使用项目已有的服务身份，没有时在保存时按当前用户在本项目的权限新建；预览同样接受 `"auto"`，按保存时的规则校验但不创建任何东西。执行身份不是本项目的服务身份时报 `project_service_identity_missing`（并说明可用 `"auto"`），只有服务身份本身已停用才报 `service_paused`。
 - **报告型交付与允许创建 Issue 开关（`manager.check` / `schedule.due`）**：项目定时任务的交付终点固定为报告（不直接改代码或开 PR）。计划的 `file_issues` 开关可显式设为「允许」（即使执行角色无 GitHub 写权限也允许创建或回复本仓 Issue）、「拒绝」（即使角色有写权限也拒绝）或「跟随角色」；所有写入仍受项目能力上限（至少 `comment`）硬约束。
-- **准点触发 GitHub Actions Workflow**：为避免 GitHub 自带 `on.schedule` 高峰期延迟或丢触发，可直接选用「定时触发 workflow」模板，让 Manager 按计划通过 `github_write` 调用 `workflow_dispatch`（要求能力上限至少 `comment` 且 App 具备 `actions: write`）。若同一计划上一次到期运行尚未结束，新到期会自动跳过防重叠。
+- **准点触发 GitHub Actions Workflow**：为避免 GitHub 自带 `on.schedule` 高峰期延迟或丢触发，可直接选用「定时触发 workflow」模板，让 Manager 按计划通过 `github_write` 调用 `workflow_dispatch`（要求能力上限至少 `develop`（可开 PR）、Manager 的 GitHub 写入档位也到「可开 PR」，且 App 具备 `actions: write`）。若同一计划上一次到期运行尚未结束，新到期会自动跳过防重叠。
 
 ## 3. 飞书会话定时任务
 

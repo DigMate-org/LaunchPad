@@ -280,11 +280,11 @@ test('github_write from a task files an Issue once per key, sends mentions and c
   // Unsupported routes and other resources are refused before anything reaches GitHub; so is a revoked permission.
   const before = requests.length;
   assert.equal((await write({ method: 'POST', path: '/releases', key: 'release', body: { tag_name: 'v1' } })).error, 'github_write_route_unsupported');
-  assert.equal((await write({ method: 'PUT', path: '/contents/a.md', key: 'file', body: { message: 'm', content: 'YQ==' } })).error, 'github_resource_forbidden');
+  assert.equal((await write({ method: 'PUT', path: '/contents/a.md', key: 'file', body: { message: 'm', content: 'YQ==' } })).error, 'github_write_tier_insufficient');
   for (const path of ['/issues?x=1', '/../repos/other/issues', 'https://api.github.com/repos/other/x/issues', '/issues/%2e%2e/1'])
     assert.equal((await write({ method: 'POST', path, key: 'bad', body })).error, 'invalid_arguments', path);
   save('reviewer', { github_issues: 'read' });
-  assert.equal((await write({ method: 'POST', path: '/issues', key: 'report-3', body })).error, 'github_resource_forbidden');
+  assert.equal((await write({ method: 'POST', path: '/issues', key: 'report-3', body })).error, 'github_write_tier_insufficient');
   assert.equal(requests.length, before);
   assert.equal(s.get("SELECT count(*) n FROM github_writes WHERE state='refused'").n, 3);
 });
@@ -296,12 +296,18 @@ test('software request endpoint is explicit, bounded by project capability ceili
   assert.throws(()=>create(caller(),'Deliver a PR',{endpoint:'reviewable_pull_request'}),{code:'capability_ceiling'});
   assert.equal(s.get('SELECT count(*) n FROM tasks').n,before,'rejected admission rolls back task/origin/config records');
   s.run("UPDATE policies SET capability_ceiling='develop' WHERE repository_id='r'");
+  // The source must reach develop too (#1540, replacing #381): a reviewer that only reads cannot ask for a PR.
+  assert.throws(()=>create(caller(),'Deliver a PR',{endpoint:'reviewable_pull_request'}),{code:'task_external_write_forbidden'});
+  save('reviewer',{github_pull_requests:'write'});
   const id=create(caller(),'Deliver an explicitly authorized PR',{endpoint:'reviewable_pull_request',execute:false}).id;
   const task=s.get('SELECT * FROM tasks WHERE id=?',id);assert.equal(JSON.parse(task.input).contract.endpoint,'reviewable_pull_request');assertRequestPullRequest(s,task);
   await assert.rejects(publishRequestPullRequest(s,task,new Redactor(),async()=>{},()=>{},'http://127.0.0.1:1'),{code:'acceptance_required'});
   assert.equal(s.get('SELECT executor_role FROM task_origins WHERE task_id=?',id).executor_role,'reviewer');
-  // The PR is a framework delivery (#381): revoking the executor's PR permission changes nothing; disabling the source/executor stops it.
-  save('reviewer',{pull_request:'deny',delegation:'allow'});assertRequestPullRequest(s,task);
+  // The PR is a framework delivery: the executing role needs no PR write of its own, but its source's tier is read live
+  // (#1540): the reviewer created it, so dropping the reviewer to issue stops it, and restoring develop lets it go on.
+  save('reviewer',{github_pull_requests:'read',github_issues:'write'});
+  assert.throws(()=>assertRequestPullRequest(s,task),{code:'task_external_write_forbidden'});
+  save('reviewer',{github_pull_requests:'write'});assertRequestPullRequest(s,task);
   save('reviewer',{},{enabled:false});
   assert.throws(()=>assertRequestPullRequest(s,task),{code:'task_management_forbidden'});
   save('reviewer',{},{enabled:true});

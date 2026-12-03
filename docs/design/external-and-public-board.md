@@ -13,7 +13,7 @@
 - **按客户端配置的令牌权限（`src/external/permissions.ts`）**：
   - `external_clients.permissions` 保存 `contents`、`issues`、`pull_requests`、`actions`、`checks`、`statuses` 中取 `read`/`write` 的项（`none` 不存）。列默认值即旧的固定权限，升级时存量客户端按此迁移；新建不传权限时也用它。管理 API 的 `POST`/`PATCH .../clients` 接受 `permissions`（整体替换，未列出视为 `none`），写入仍要求 `config.write`。
   - 兑换把 `metadata: read` 加上客户端权限作为 `GitHub.connect` 的必需权限：安装缺少任何一项时在签发前拒绝，Broker 按安装实际权限算出缺口，返回 `409 external_permissions_insufficient`（`detail.missing`）。显式带上 `metadata` 让全部为 `none` 的客户端也不会发出空权限请求（GitHub 会把空对象当作全部权限）。响应的 `permissions` 是 GitHub 签发响应里实际授予的权限。
-  - Contents `write` 是唯一受项目能力上限约束的权限：保存时与兑换守卫里都要求能力上限为 `develop`，否则 `403 capability_ceiling`；其余写权限（Issues、Pull requests 与新增的 Actions、Checks、Statuses）不依赖能力上限，只由 `config.write` 按客户端显式授予。客户端视图另给出 `installation_missing`（按安装同步最近读到的授权计算，未读到时为 `null`）和 `ceiling_blocked`，供控制台提示。
+  - Contents `write` 是唯一受项目能力上限约束的权限：保存时与兑换守卫里都要求能力上限至少为 `develop`，否则 `403 capability_ceiling`；其余写权限（Issues、Pull requests 与新增的 Actions、Checks、Statuses）不依赖能力上限，只由 `config.write` 按客户端显式授予。客户端视图另给出 `installation_missing`（按安装同步最近读到的授权计算，未读到时为 `null`）和 `ceiling_blocked`，供控制台提示。
   - 修改权限与换公钥、启停一样递增 `external_clients.version`，签发前后的守卫按版本拒绝在途兑换并撤销已签发的令牌；早先签发的令牌不受影响，直到撤销或到期。权限修改不取消待发送的转发（转发不使用令牌）。
 - **Webhook 签名转发**：
   - Webhook 验签归档与转发任务入队在同一事务完成；后台按「至少一次」语义投递，携带 `X-Bot-Delivery`、`X-Bot-Event` 与原始字节 HMAC-SHA256 `X-Bot-Signature-256`，剥离原 GitHub 认证头。

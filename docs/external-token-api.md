@@ -179,7 +179,7 @@ unset SIGNATURE SIGNING_INPUT PAYLOAD HEADER REQUEST_ID
 | `400 invalid_request_id` | request_id 应为 16–128 位字母、数字、下划线或短横线 |
 | `409 identity_already_exchanged` | 该证明／请求已使用，不可重放；确需另一令牌时生成新 jti 并重新签名 |
 | `429 external_rate_limited` | 每客户端每小时最多 20 次兑换，失败签发也计入；稍后再试 |
-| `403 capability_ceiling` | 客户端配置了 Contents 读写，而项目能力上限低于「可开发并开 PR」(`develop`)；请管理员调高能力上限或把 Contents 改为只读 |
+| `403 capability_ceiling` | 客户端配置了 Contents 读写，而项目能力上限低于「可开 PR」(`develop`)；请管理员调高能力上限或把 Contents 改为只读 |
 | `409 external_permissions_insufficient` | GitHub App 安装缺少客户端配置的权限，`detail.missing` 列出 `permission`、`required` 和安装当前的 `current`；请管理员更新安装授权或修改客户端权限。该请求已消耗，重试时重新签名 |
 | `502 external_token_unavailable` | 检查 App 安装和上游状态；兑换期间客户端被停用或改了公钥、权限时也会这样失败。可能已消耗该请求，不能原样重发 |
 | `502 external_revoke_unavailable` | 保存本次 grant_id 与 token，稍后重试撤销 |

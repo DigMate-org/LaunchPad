@@ -8,7 +8,6 @@ import { covers, projectCeiling, withinCeiling } from '../projects/ceiling.js';
 import { resolveRules } from '../rules/service.js';
 import { roleConfiguration } from '../roles/definition.js';
 import { grantedWrites, effectiveWrites } from './grants.js';
-import { sourcePolicies } from './management.js';
 
 export interface TaskPermissions {
   writes: string[];
@@ -152,7 +151,7 @@ export function taskPermissions(store: Store, task: Row): TaskPermissions {
   const isReleaseNotes = adapter === 'release.notes';
 
   if (grantedWrites(store, String(task.id ?? ''))) {
-    const effective = adapter === 'actions.failures' ? [] : effectiveWrites(store, task, sourcePolicies(store, task));
+    const effective = adapter === 'actions.failures' ? [] : effectiveWrites(store, task);
     const writes = isEventAdapter
       ? [...effective, ...(isReleaseNotes ? ['release_notes'] : [])]
       : [...(covers(ceiling, 'develop') || effective.includes('pull_request') ? ['code'] : []), ...effective];

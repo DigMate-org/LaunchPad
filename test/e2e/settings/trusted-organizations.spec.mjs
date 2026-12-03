@@ -63,9 +63,10 @@ test('a trusted organization lets its repository administrator start a repositor
     await page.goto(f.h.admin + '/#/projects');
     await page.locator('[data-key="105"]').first().getByRole('button', { name: '启动', exact: true }).click();
     await expect(page.locator('#activation-trust')).toContainText('信任 other-org');
-    // The start chooses the project's capability ceiling; it reviews by default.
+    // The start chooses the project's capability ceiling; it reviews and writes Issues by default (#1540).
     const ceiling = page.locator('#activation-form').getByLabel(/^能力上限：/);
-    await expect(ceiling).toHaveValue('comment');
+    await expect(ceiling).toHaveValue('issue');
+    await expect(ceiling.locator('option')).toHaveText(['只读', '可评论', '可提 Issue', '可开 PR', '可合并']);
     await ceiling.selectOption('read');
     await expect(page.locator('#activation-ceiling-detail')).toContainText('不在 GitHub 上写任何内容');
     await page.locator('#activation-trust').getByRole('checkbox').check();

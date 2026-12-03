@@ -63,7 +63,7 @@ export const startRepositoryTool = { type: 'function', function: { name: startRe
   parameters: obj({
     action: { type: 'string', enum: ['start', 'status', 'withdraw'] },
     repository: { type: 'string', minLength: 1, maxLength: 256, description: 'Authorized repository full_name (owner/name) or numeric id.' },
-    capability_ceiling: { type: 'string', enum: ['read', 'comment', 'develop'], description: 'Confirmed capability ceiling for the newly started project.' },
+    capability_ceiling: { type: 'string', enum: ['read', 'comment', 'issue', 'develop', 'merge'], description: 'Confirmed capability ceiling for the newly started project.' },
     model_id: { type: 'string', minLength: 1, maxLength: 128, description: 'Shared model id to assign at start (super administrator only).' },
     trust_organization: { type: 'boolean', description: 'Also mark the repository owner organization as trusted (super administrator only).' },
     summary: { type: 'string', maxLength: 4000, description: 'Concise summary of the repository profile and intended setup, shown to super administrators when a start request is filed.' },

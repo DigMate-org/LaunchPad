@@ -3,7 +3,6 @@ import { blobValue, taskInput } from '../storage/payloads.js';
 import { isBotPullRequest, resolveBotIdentity } from '../github/identity.js';
 import { changedWorkflowPaths, type CandidateFileEntry } from '../github/workflow-changes.js';
 import { effectiveWrites, grantedWrites } from './grants.js';
-import { sourcePolicies } from './management.js';
 import { genericTask, softwareRequest } from './pull-request.js';
 import { TaskRecords, type Candidate } from './service.js';
 import { taskPermissions } from './configuration.js';
@@ -151,7 +150,7 @@ export function checkWorkspaceHeadDrift(
 
 function resolveTaskWrites(store: Store, task: Row): string[] {
   try {
-    if (genericTask(task)) return effectiveWrites(store, task, sourcePolicies(store, task));
+    if (genericTask(task)) return effectiveWrites(store, task);
   } catch { /* fall back below */ }
   try {
     const granted = grantedWrites(store, String(task.id));

@@ -28,7 +28,7 @@
 - **可配资源与档位**：`contents`、`issues`、`pull_requests`、`actions`、`checks`、`statuses` 各自选择「无」「只读」「读写」。`metadata: read` 由 GitHub 自动附带，不用配置。
 - **默认值**：新客户端默认 `contents: read`、`issues: write`、`pull_requests: write`；升级前已有的客户端迁移为同一组权限，行为不变。
 - **上限一：GitHub App 安装**：客户端不能超过安装实际授予的权限。保存后，安装缺少的权限会在客户端列表和详情页标出；兑换时安装仍缺少的话返回 `409 external_permissions_insufficient` 并列出缺少的权限，需要先在 GitHub 更新安装授权。
-- **上限二：Contents 读写需要能力上限为 `develop`**：Contents 读写可以推送代码，只在项目能力上限为「可开发并开 PR」时允许保存和兑换；能力上限调低后，这类客户端的兑换返回 `403 capability_ceiling`，页面上也会提示。其他写权限不依赖能力上限：Issues、Pull requests 写与原来的固定权限一致；Actions、Checks、Statuses 写是这次新增的可配资源，同样只由有 `config.write` 的管理员按客户端显式开启。Actions 写可以触发工作流，Checks、Statuses 写可以给提交写检查结果（可能满足分支保护的必需检查），只给受信任的执行端。
+- **上限二：Contents 读写需要能力上限至少为 `develop`**：Contents 读写可以推送代码，只在项目能力上限为「可开 PR」或更高时允许保存和兑换；能力上限调低后，这类客户端的兑换返回 `403 capability_ceiling`，页面上也会提示。其他写权限不依赖能力上限：Issues、Pull requests 写与原来的固定权限一致；Actions、Checks、Statuses 写是这次新增的可配资源，同样只由有 `config.write` 的管理员按客户端显式开启。Actions 写可以触发工作流，Checks、Statuses 写可以给提交写检查结果（可能满足分支保护的必需检查），只给受信任的执行端。
 - **修改何时生效**：保存后客户端配置版本加一，正在进行的兑换会失败，之后的兑换按新权限申请。**已签发的令牌在撤销或到期（最长 1 小时）之前保持原权限**；需要立即生效时，让执行端撤销旧令牌。
 
 ## 4. 获取 GitHub 事件的两种方式

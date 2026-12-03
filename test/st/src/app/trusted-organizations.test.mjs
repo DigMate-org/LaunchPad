@@ -46,10 +46,11 @@ test('project administrators start repositories of a trusted organization with i
   const trusted = await admin('/api/trusted-organizations/10', 'PUT', { model_id: model.id, development_enabled: true });
   assert.equal(trusted.status, 200, JSON.stringify(trusted.value));
   assert.deepEqual({ ...trusted.value.organization, trusted_at: undefined, updated_at: undefined },
-    { owner_id: '10', owner_login: 'fixture', trusted_by: 'administrator', trusted_at: undefined, updated_at: undefined, model: { id: model.id, name: 'Shared fixture' }, capability_ceiling: 'develop', development_enabled: true });
+    { owner_id: '10', owner_login: 'fixture', trusted_by: 'administrator', trusted_at: undefined, updated_at: undefined, model: { id: model.id, name: 'Shared fixture' }, capability_ceiling: 'merge', development_enabled: true });
   assert.deepEqual(audits(f, 'organization.trusted').map(row => row.resource_id), ['10']);
-  // Changing the defaults (#850): the capability ceiling replaces the development choice, which is still accepted.
-  for (const change of [{ capability_ceiling: 'merge' }, { capability_ceiling: 'read', development_enabled: false }])
+  // Changing the defaults (#850): the capability ceiling replaces the development choice, which is still accepted and
+  // means what it did before the ladder (#1540): development on merges too.
+  for (const change of [{ capability_ceiling: 'admin' }, { capability_ceiling: 'read', development_enabled: false }])
     assert.equal((await admin('/api/trusted-organizations/10', 'PUT', change)).value.error, 'invalid_capability_ceiling', JSON.stringify(change));
   const updated = await admin('/api/trusted-organizations/10', 'PUT', { model_id: model.id, capability_ceiling: 'comment' });
   assert.deepEqual([updated.value.organization.capability_ceiling, updated.value.organization.development_enabled], ['comment', false]);
@@ -89,7 +90,7 @@ test('project administrators start repositories of a trusted organization with i
   assert.equal(list.find(repo => repo.id === '104').organization_trusted, false);
   assert.equal((await admin('/api/installations/104/activate', 'POST', { model_id: model.id, development_enabled: false, trust_organization: true })).status, 201);
   const again = (await admin('/api/trusted-organizations')).value;
-  assert.deepEqual(again.organizations.map(o => [o.owner_id, o.model?.id, o.capability_ceiling, o.development_enabled]), [['10', model.id, 'comment', false]]);
+  assert.deepEqual(again.organizations.map(o => [o.owner_id, o.model?.id, o.capability_ceiling, o.development_enabled]), [['10', model.id, 'issue', false]]);
   assert.equal((await admin('/api/installations')).value.repositories.find(repo => repo.id === '104').organization_trusted, true);
 });
 
@@ -101,10 +102,12 @@ test('saved trust defaults become a capability ceiling without widening them (#8
   store.db.exec('ALTER TABLE trusted_organizations DROP COLUMN capability_ceiling');
   for (const [owner, development] of [['10', 1], ['20', 0]])
     store.run("INSERT INTO trusted_organizations(owner_id,owner_login,trusted_by,trusted_at,development_enabled,updated_at) VALUES(?,?,'admin','now',?,'now')", owner, 'org-' + owner, development);
+  // A database that old was not on the ladder either (#1540).
+  store.run("DELETE FROM settings WHERE key='migration:1540:capability-ceiling-ladder'");
   store.close(); store = new Store(database, key); t.after(() => store.close());
-  // Starting always reviewed: development on is develop, off is comment.
+  // Starting always reviewed: development on was develop (merge on the ladder), off comment (issue on the ladder).
   assert.deepEqual(store.all('SELECT owner_id,capability_ceiling,development_enabled FROM trusted_organizations ORDER BY owner_id').map(row => ({ ...row })),
-    [{ owner_id: '10', capability_ceiling: 'develop', development_enabled: 1 }, { owner_id: '20', capability_ceiling: 'comment', development_enabled: 0 }]);
+    [{ owner_id: '10', capability_ceiling: 'merge', development_enabled: 1 }, { owner_id: '20', capability_ceiling: 'issue', development_enabled: 0 }]);
 });
 
 test('a new project of a GitHub App installation starts with Actions failure handling on, unless it starts read-only (#851)', async t => {

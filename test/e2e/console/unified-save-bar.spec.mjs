@@ -228,8 +228,8 @@ test('基本设置放弃分支草稿时保留 监听与触发页的策略草稿'
     expect(widths[0]).toBeGreaterThan(widths[1] * 0.9);
     await page.getByRole('link', { name: /监听与触发设置/ }).click();
     // A choice of the capability ceiling (#850) is a draft of its own: the test repository starts at read.
-    const develop = page.getByLabel('可开发并开 PR', { exact: true });
-    await expect(page.getByLabel('只读问答', { exact: true })).toBeChecked(); await develop.check();
+    const develop = page.getByLabel('可开 PR', { exact: true });
+    await expect(page.getByLabel('只读', { exact: true })).toBeChecked(); await develop.check();
     await page.locator('.project-nav a[href="#/projects/101/basic"]').click();
     await expect(branch).toHaveValue('feature/group-discard');
     await page.getByRole('button', { name: '放弃「分支」的更改', exact: true }).click();

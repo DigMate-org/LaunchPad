@@ -243,9 +243,10 @@ test('upgrading relaxes older NOT NULL application_id schemas and preserves appr
   h.store.run("INSERT INTO onboarding_requests(id,repository_id,application_id,requested_by,requested_at,state,updated_at) VALUES(?,'103','leg-a',?,?,'pending',?)",
     legacyReqId, requester.principal, ts, ts);
 
-  const approved = await admin(`/api/management/onboarding-requests/${legacyReqId}/approve`, 'POST', { capability_ceiling: 'comment' });
+  // Label definitions are issue-tier writes (#1540), what comment allowed before the ladder.
+  const approved = await admin(`/api/management/onboarding-requests/${legacyReqId}/approve`, 'POST', { capability_ceiling: 'issue' });
   assert.equal(approved.status, 201, JSON.stringify(approved.value));
-  assert.equal(projectCeiling(h.store, '103'), 'comment');
+  assert.equal(projectCeiling(h.store, '103'), 'issue');
   assert.equal(h.store.get("SELECT test_command FROM policies WHERE repository_id='103'").test_command, '');
   assert.deepEqual(github.created.map(c => c.body.name), ['kind/bug']);
   const states = Object.fromEntries(h.store.all("SELECT item,state FROM onboarding_receipts WHERE application_id='leg-a'").map(r => [r.item, r.state]));

@@ -64,8 +64,8 @@ for (const width of [1440, 390]) test(`maintainer binds a group to the repositor
     await expect(page.locator('#feishu-group-editor')).toBeVisible();
     await expect(page.getByRole('checkbox', { name: 'fixture/project-101', exact: true })).toBeChecked();
     await expect(page.getByRole('checkbox', { name: 'fixture/project-102', exact: true })).toBeChecked();
-    // #1072: GitHub write tier explains workflow_dispatch ("跑一下 Nightly").
-    await expect(github).toContainText('并触发、重跑或取消 Actions 工作流（例如「跑一下 Nightly」）');
+    // #1540: the comment preset is the issue tier; with task creation the group counts as develop.
+    await expect(github).toContainText('并重跑 Actions，按「可提 Issue」档计；群里自己不开 PR。同时允许新增项目任务（「只读 + 可新增」以上）时，本群按「可开 PR」档计');
     // Orthogonal preset: GitHub read + project tasks create (#1206), without forcing GitHub write.
     await page.getByRole('button', { name: '只读 + 可派活', exact: true }).click();
     await expect(github.getByLabel('只读', { exact: true })).toBeChecked();

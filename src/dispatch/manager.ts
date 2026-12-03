@@ -8,7 +8,7 @@ import { composeRoleSkillFiles, extractRepositorySkillFiles, resolveSkillBundleF
 import { materializeSkillSet, NATIVE_SKILL_HARNESSES, projectSkillMountReady, projectSkillScope, resolveSkillStoreRoot } from '../roles/skill-store.js';
 import { harnessAccess } from '../harness/access.js';
 import { covers, projectCeiling, withinCeiling } from '../projects/ceiling.js';
-import { githubReadScopes, githubWriteAllowed, permitsTool } from '../roles/permissions.js';
+import { githubReadScopes, githubWriteTier, permitsTool } from '../roles/permissions.js';
 import type { Row, Store } from '../storage/database.js';
 import { dispatchScope } from '../storage/trajectories.js';
 import { Redactor, TaskError } from '../agent/common.js';
@@ -287,7 +287,7 @@ export async function managerDecision(store: Store, context: DispatchContext, gi
         apiUrl: githubUrl,
         scope: writeScope,
         actor: { kind: 'manager', role: 'manager', event_id: String(event.id) },
-        allowed: (resource, operation) => githubWriteAllowed(live(), resource, operation),
+        tier: () => githubWriteTier(live()),
       },
       args,
     );

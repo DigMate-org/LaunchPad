@@ -8,7 +8,7 @@ import {priorityInstructions,priorities} from './priority.js';
 import {traceEvent} from './trace.js';
 import {Redactor} from '../agent/common.js';
 import {roleConfiguration} from '../roles/definition.js';
-import {permitsTool,githubWriteAllowed} from '../roles/permissions.js';
+import {permitsTool,githubWriteTier} from '../roles/permissions.js';
 import {covers,projectCeiling} from '../projects/ceiling.js';
 
 type ObjectRef={type:'issue'|'pull_request';number:number};
@@ -91,7 +91,7 @@ export function followupExecutor(s:Store,repo:string,target:ObjectRef|null,kind=
  const canEditCode=covers(projectCeiling(s,repo),'develop')&&!/^(review|workflow)\./.test(kind);
  return {edit_files:!!dev&&canEditCode&&permitsTool(p,'write_file'),
   run_commands:!!dev&&permitsTool(p,'run_command'),
-  github_write:!!dev&&(target?.type==='issue'?githubWriteAllowed(p,'issues'):target?githubWriteAllowed(p,'pull_requests')||githubWriteAllowed(p,'contents'):permitsTool(p,'github_write'))};
+  github_write:!!dev&&covers(githubWriteTier(p),'comment')};
 }
 /**
  * Why the control plane refuses a planned follow-up; empty when it may be created or supplemented. Claims that only refuse

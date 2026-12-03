@@ -13,7 +13,7 @@ function projectTriggersSection() {
       if (!live()) return;
       const intro = card('监听与触发');
       intro.append(note('这些设置决定项目整体接收哪些事件、允许启动哪些自动任务。接收后由 Manager 安排处理；关闭的来源保持关闭，项目启停、权限、预算及独立 QA 和发布检查继续生效。'));
-      holder.replaceChildren(intro, projectWorkPolicyCard(), projectAutoMergeCard(), projectEventFiltersCard(manager, target, live), message);
+      holder.replaceChildren(intro, projectWorkPolicyCard(), projectAutoMergeCard(), projectDirectWritesCard(), projectEventFiltersCard(manager, target, live), message);
       message.textContent = '';
     } catch (err) {
       if (!live()) return;
@@ -41,7 +41,7 @@ function projectWorkPolicyCard() {
   const gate = checkbox('pull_request_qa', qa, '普通任务开 PR 前需要独立 QA 通过');
   return settingsForm('能力上限', [choices, gate,
     note('关闭后，普通任务的候选在通过控制面确定性安全与冲突预检后即可开或更新 PR，不再等待独立 QA。Issue 开发、bot PR 修订和已经创建的任务仍按原来的流程验收。'),
-    note('工作类型的写入、角色的 GitHub 写、飞书群档位和私聊个人权限都以这一档为上限，只能更窄。调低后，受影响的任务在下一个工具调用前停下并写明原因，不会被取消；调回后可以重试。事件来源只决定哪些 GitHub 事件交给 Manager，不增加写权限。')],
+    note('角色、飞书群和私聊个人的 GitHub 写入档位都以这一档为上限，只能更窄；飞书群和助手派出的任务还受它们自己档位的限制。调低后，受影响的任务在下一个工具调用前停下并写明原因，不会被取消；调回后可以重试。事件来源只决定哪些 GitHub 事件交给 Manager，不增加写权限。')],
     async form => { const level = form.elements.capability_ceiling.value, gated = form.elements.pull_request_qa.checked;
       if (level !== saved || gated !== qa) await api(`/api/repositories/${id}/policy`, 'PATCH', { ...(level !== saved ? { capability_ceiling: level } : {}), ...(gated !== qa ? { delivery_gates: { pull_request_qa: gated } } : {}) }); },
     { editable: target.canConfigure !== false, draftKey: 'automation', caption: '保存能力上限' });
@@ -57,12 +57,25 @@ function projectAutoMergeCard() {
     choices.append(label, note(detail));
   }
   const nodes = [choices,
-    note('合并和送入合并队列是同一个动作：目标分支要求合并队列时送入队列，否则直接合并。需要能力上限为「可开发并开 PR」，并且执行的角色（默认是 Manager）对 Contents 和 Pull Request 都有读写。'),
+    note('合并和送入合并队列是同一个动作：目标分支要求合并队列时送入队列，否则直接合并。需要能力上限和执行者（默认是 Manager；飞书群和管理助手在维护人明确要求时）的 GitHub 写入档位都到「可合并」。'),
     note('需要哪些检查、批准或标签由仓库的分支保护、规则集和项目提示词决定；平台只拦下违反本策略的合并，并把当前档位写进 Manager、工作角色和助手的提示词。')];
-  if (projectCeilingOf(policy) !== 'develop') nodes.push(note('当前能力上限低于「可开发并开 PR」，Agent 现在不能合并任何 PR；调高上限后按这里的策略执行。'));
+  if (!projectCeilingCovers(projectCeilingOf(policy), 'merge')) nodes.push(note(`当前能力上限是「${projectCeilingTitle(projectCeilingOf(policy))}」，低于「可合并」，Agent 现在不能合并任何 PR；调高上限后按这里的策略执行。`));
   return settingsForm('自动合并', nodes,
     async form => { const level = form.elements.auto_merge_policy.value; if (level !== saved) await api(`/api/repositories/${id}/policy`, 'PATCH', { auto_merge_policy: level }); },
     { editable: target.canConfigure !== false, draftKey: 'auto-merge', caption: '保存自动合并策略' });
+}
+
+// #1540: whether project roles may write files, Git objects and refs directly through github_write, beside the auto-merge
+// policy and off by default. The bot/* branches the control plane pushes for a task's pull request are not such writes.
+function projectDirectWritesCard() {
+  const target = current, policy = target.policy, id = target.id, saved = Number(policy.direct_branch_writes ?? 0) === 1;
+  const nodes = [checkbox('direct_branch_writes', saved, '允许直接写分支'),
+    note('打开后，「可合并」档的项目角色（默认是 Manager）可以不经 PR 直接写文件、建 Git 对象、改分支或合并分支；写默认分支仍按上方的自动合并策略。关闭时这些写入一律拒绝，任务照常推 bot 分支、开 PR，不受影响。'),
+    note('飞书群和助手无论这里怎么设置都不会直接写分支或自己开 PR，改代码一律派任务给项目团队。')];
+  if (!projectCeilingCovers(projectCeilingOf(policy), 'merge')) nodes.push(note(`当前能力上限是「${projectCeilingTitle(projectCeilingOf(policy))}」，低于「可合并」，打开后也不会直接写分支。`));
+  return settingsForm('直接写分支', nodes,
+    async form => { const allowed = form.elements.direct_branch_writes.checked; if (allowed !== saved) await api(`/api/repositories/${id}/policy`, 'PATCH', { direct_branch_writes: allowed }); },
+    { editable: target.canConfigure !== false, draftKey: 'direct-writes', caption: '保存直接写分支设置' });
 }
 
 function projectEventFiltersCard(manager, target, live) {

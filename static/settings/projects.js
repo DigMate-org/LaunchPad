@@ -137,7 +137,7 @@ async function trustedOrganizations(request) {
     model.add(new Option('不设默认模型（项目会等待模型配置）', '')); shared.forEach(m => model.add(new Option(modelChoiceName(m), m.id))); model.value = value?.model?.id || '';
     // #850: projects started under the organization get this capability ceiling.
     const ceiling = document.createElement('select'); ceiling.setAttribute('aria-label', `${owner} 的默认能力上限`);
-    projectCeilingOptions.forEach(([level, title]) => ceiling.add(new Option(title, level))); ceiling.value = value?.capability_ceiling || 'comment';
+    projectCeilingOptions.forEach(([level, title]) => ceiling.add(new Option(title, level))); ceiling.value = value?.capability_ceiling || 'issue';
     return { model, ceiling, controls: [field('默认模型', model), field('默认能力上限', ceiling)] };
   };
   const save = async (owner, form) => {

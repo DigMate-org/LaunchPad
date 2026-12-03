@@ -337,8 +337,8 @@ export class OnboardingApply {
       if (existing.has(String(label.name).toLowerCase())) { results.push({ name: label.name, state: 'exists' }); continue; }
       const sent = await githubWrite({ store: this.store, repository, redactor, guard, apiUrl: this.host.service.githubUrl, scope: `onboarding:${c.application.id}`,
         actor: { kind: 'management', principal_id: c.actor.principal_id, source_message: String(c.application.id) },
-        // Only the label route: issues is the resource GitHub files labels under.
-        allowed: resource => resource === 'issues' }, { method: 'POST', path: '/labels', body: { name: label.name, color: label.color, ...(label.description ? { description: label.description } : {}) }, key: 'label:' + String(label.name).toLowerCase() });
+        // Only the label route (issue tier): issues is the resource GitHub files labels under.
+        tier: () => 'issue', allowed: check => check.resource === 'issues' }, { method: 'POST', path: '/labels', body: { name: label.name, color: label.color, ...(label.description ? { description: label.description } : {}) }, key: 'label:' + String(label.name).toLowerCase() });
       results.push(sent?.error ? { name: label.name, state: 'failed', error: sent.error } : { name: label.name, state: 'created' });
     }
     const failed = results.filter(r => r.state === 'failed');

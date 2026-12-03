@@ -50,7 +50,7 @@ export const startRequestsTool = { type: 'function', function: { name: startRequ
     + 'Decide only when the person says so in this conversation, for example 同意 or 拒绝 with a reason in answer to a start request notice; when several are pending and it is unclear which one they mean, ask instead of choosing.',
   parameters: { type: 'object', additionalProperties: false, required: ['action'], properties: {
     action: { type: 'string', enum: ['list', 'approve', 'reject'] }, request_id: { type: 'string', maxLength: 64 }, reason: { type: 'string', maxLength: 2000 },
-    capability_ceiling: { type: 'string', enum: ['read', 'comment', 'develop'] }, model_id: { type: 'string', maxLength: 128 }, trust_organization: { type: 'boolean' } } } } };
+    capability_ceiling: { type: 'string', enum: ['read', 'comment', 'issue', 'develop', 'merge'] }, model_id: { type: 'string', maxLength: 128 }, trust_organization: { type: 'boolean' } } } } };
 
 export class OnboardingRequests {
   /**

@@ -50,8 +50,8 @@ async function fixture(t, respond, app = false) {
   else store.run("INSERT INTO accounts VALUES('a','a','bot_account',NULL,?,'now')", store.secrets.seal({ token: 'fixture-github-token' }, 'account:a'));
   store.run("INSERT INTO repositories VALUES('101','fixture/project-101','10','a')");
   store.run('INSERT INTO models(id,repository_id,api_url,model_name,api_key,updated_at) VALUES(?,?,?,?,?,?)', 'm', '101', `http://127.0.0.1:${model.address().port}/v1`, 'fixture', store.secrets.seal({ value: 'fixture-model-key' }, 'model:m'), 'now');
-  // The comment ceiling is enough to start a workflow.
-  store.run("INSERT INTO policies(repository_id,model_id,enabled,capability_ceiling) VALUES('101','m',1,'comment')");
+  // Starting a workflow needs the develop ceiling (#1540).
+  store.run("INSERT INTO policies(repository_id,model_id,enabled,capability_ceiling) VALUES('101','m',1,'develop')");
   roleApi(store, { id: 'owner', role: 'project_admin', repositories: ['101'] }, 'PUT', new URL('http://local/api/repositories/101/roles'), { expected_revision: 0, enabled: true,
     controller: { entries: { review: true, development: true, request: true } }, roles: ['manager', 'dev', 'qa'].map(role_id => ({ role_id, harness_ref: { id: 'scripted' } })) });
   const environment = await manager.call('PUT', '/v1/projects/101');

@@ -38,15 +38,19 @@ function parseEnv(text) {
   });
   return env;
 }
-// The project's capability ceiling (#850): the one setting of what the bot may write here. Work-type writes, role GitHub
-// writes, Feishu group levels and personal grants all stay at or below it.
+// The project's capability ceiling (#850): the one setting of what the bot may write here, on the GitHub write ladder
+// (#1540) that roles, Feishu groups and personal grants share. Each tier includes the one above it in this list.
 const projectCeilingOptions = [
-  ['read', '只读问答', '在飞书和控制台里回答、检视讨论；不在 GitHub 上写任何内容。'],
-  ['comment', '可评论和打标签', '在 GitHub 上写 Issue 和 PR：评论、加删标签、改标题和正文、指派负责人（assignees）、关闭或重开、提 Issue、发检视；Actions 失败可以重跑一次，也可以触发 Actions 工作流（例如定时触发 Nightly）。不改代码。'],
-  ['develop', '可开发并开 PR', '还可以改代码、交付 bot PR；Manager 默认还能直接写分支（Contents 写），合并 PR 按下方的自动合并策略。']];
+  ['read', '只读', '在飞书和控制台里回答、检视讨论；不在 GitHub 上写任何内容。'],
+  ['comment', '可评论', '在 Issue 和 PR 上评论、发检视和行内评论。'],
+  ['issue', '可提 Issue', '另外可以新建 Issue，改 Issue 和 PR 的标题、正文、开关状态，加删标签、指派负责人（assignees）、里程碑、请求检视人；Actions 失败可以重跑。不改代码。'],
+  ['develop', '可开 PR', '另外可以改代码、交付 bot PR、更新 PR 分支，触发或取消 Actions 工作流（例如定时触发 Nightly）。飞书群和助手自己不开 PR，派出的任务可以。'],
+  ['merge', '可合并', '另外可以按下方的自动合并策略合并 PR；打开「允许直接写分支」时，项目角色还可以直接写文件和分支。']];
+const projectCeilingTitle = level => projectCeilingOptions.find(([value]) => value === level)?.[1] || level;
+const projectCeilingCovers = (level, needed) => projectCeilingOptions.findIndex(([value]) => value === level) >= projectCeilingOptions.findIndex(([value]) => value === needed);
 // The auto-merge policy (#1170): whether agents merge pull requests on their own. The API value is the first entry.
 const projectAutoMergeOptions = [
   ['disallow', '不允许自动合并', 'Agent 不自行合并或送入合并队列，bot 自己的 PR 也一样；只有对仓库有写权限的维护者在 GitHub 评论、飞书或管理会话里明确要求合并某条 PR 时才合并。默认是这一档。'],
   ['non_bot_only', '不自动合并 bot 开发的 PR', 'bot 开发的 PR 仍要维护者明确要求才合并；其他 PR 满足仓库规则时，Agent 可以自动合并。'],
   ['allow_all', '允许所有自动合并', '包括 bot 自己的 PR，满足仓库规则时 Agent 都可以自动合并。']];
-const projectCeilingOf = policy => policy.capability_ceiling || (policy.development_enabled ? 'develop' : policy.review_enabled ? 'comment' : 'read');
+const projectCeilingOf = policy => policy.capability_ceiling || (policy.development_enabled ? 'merge' : policy.review_enabled ? 'issue' : 'read');

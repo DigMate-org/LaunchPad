@@ -4,7 +4,6 @@ import { historyData, logContent, unreadable } from '../storage/payloads.js';
 import { taskDispatch } from '../dispatch/store.js';
 import { taskWritesDetail } from '../tasks/grants.js';
 import { taskBasis } from '../dispatch/basis.js';
-import { sourcePolicies } from '../tasks/management.js';
 import { taskTrace, traceClean } from '../tasks/trace.js';
 import { TaskRecords } from '../tasks/service.js';
 import { type Row, type Store } from '../storage/database.js';
@@ -219,7 +218,7 @@ export function queries(store: Store, user: Actor, url: URL): Json | undefined {
       event_subscriptions:taskEventSubscriptionsDetail(store,row.id),
       browser_evidence:listBrowserEvidence(store,row.id),
       // The writes a generic task holds and the delivery tools each run had (#814); null for older tasks.
-      writes:taskWritesDetail(store,row,sourcePolicies(store,row)),
+      writes:taskWritesDetail(store,row),
       // Why this development was allowed to start (#815); null when none was recorded.
       basis:taskBasis(store,row.id) };
   }

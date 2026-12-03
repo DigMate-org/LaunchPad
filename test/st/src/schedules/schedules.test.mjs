@@ -425,15 +425,15 @@ test('a Manager check plan hands its occurrence to the Manager once; the report 
   assert.equal(f.h.store.get('SELECT principal_id FROM task_authorizations WHERE task_id=?', task.id).principal_id, f.principal);
   assert.equal(requests(), 1, 'one occurrence, one event, one task');
   // #851: the task runs as the Manager, which may write Issues and comments, so a check that finds a problem files an Issue
-  // through github_write within the project's capability ceiling: refused at read before anything is sent, sent at comment
-  // (here to an unreachable GitHub). It delivers no code: its contract ends in a report.
+  // through github_write within the project's capability ceiling: refused below the issue tier (#1540) before anything is
+  // sent, sent at issue (here to an unreachable GitHub). It delivers no code: its contract ends in a report.
   const write = key => taskGithubWrite(f.h.store, task, new Redactor(), async () => {}, 'http://127.0.0.1:9')({ method: 'POST', path: '/issues', key, body: { title: 'main CI failed', body: 'The check found a failed run.' } });
   assert.equal(taskActingRole(f.h.store, task), 'manager'); assert.equal(JSON.parse(task.input).contract.endpoint, 'report');
-  f.h.store.run("UPDATE policies SET capability_ceiling='read' WHERE repository_id='101'");
-  const refused = await write('check-issue-read'); assert.deepEqual([refused.error, refused.needed], ['capability_ceiling', 'comment']);
   f.h.store.run("UPDATE policies SET capability_ceiling='comment' WHERE repository_id='101'");
-  const sent = await write('check-issue-comment'); assert.ok(!['capability_ceiling', 'github_resource_forbidden'].includes(sent.error), JSON.stringify(sent));
-  const recorded = f.h.store.get("SELECT state,actor FROM github_writes WHERE key='check-issue-comment'"); assert.ok(recorded, 'the write was recorded'); assert.notEqual(recorded.state, 'refused');
+  const refused = await write('check-issue-comment'); assert.deepEqual([refused.error, refused.needed], ['capability_ceiling', 'issue']);
+  f.h.store.run("UPDATE policies SET capability_ceiling='issue' WHERE repository_id='101'");
+  const sent = await write('check-issue-issue'); assert.ok(!['capability_ceiling', 'github_write_tier_insufficient'].includes(sent.error), JSON.stringify(sent));
+  const recorded = f.h.store.get("SELECT state,actor FROM github_writes WHERE key='check-issue-issue'"); assert.ok(recorded, 'the write was recorded'); assert.notEqual(recorded.state, 'refused');
   // Handing the check over completes the occurrence, so the plan is not held up by the task it started.
   assert.equal(f.h.store.get('SELECT state FROM schedule_business_runs').state, 'succeeded');
   assert.equal(JSON.parse(task.input).file_issues, undefined);
@@ -519,7 +519,7 @@ test('a due manager.check with an instruction starts once on the timer, and file
   assert.deepEqual(JSON.parse(task.input).contract.criteria, scheduledCheckCriteria(false));
   assert.equal(scheduledIssueWrite(task), 'deny');
   assert.equal(scheduledIssueOperationAllowed(task, 'issues', 'create'), false);
-  assert.equal(taskWriteAllowed(f.h.store, task, 'issues', 'create'), false);
+  assert.equal(taskWriteAllowed(f.h.store, task, { resource: 'issues', operation: 'create', needed: 'issue', method: 'POST', path: '/issues' }), false);
   // The flag must not grant Contents; Contents still follows role policy.
   assert.equal(scheduledIssueOperationAllowed(task, 'contents', 'create'), null);
   // A second timer tick while the check is still queued is skipped, not started again.

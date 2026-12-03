@@ -329,7 +329,7 @@ test('每个客户端单独配置令牌权限：新建只读与 Actions 读写�
     await page.getByLabel('客户端名称',{exact:true}).fill('Actions runner');await page.getByLabel('RSA 公钥（PEM）',{exact:true}).fill(key);
     await permission('Actions').selectOption('write');await permission('Contents（代码）').selectOption('write');
     await visibleButton(page,page.locator('#external-form').getByRole('button',{name:'保存',exact:true}));await noOverflow(page);await save(page);
-    await expect(page.locator('#external-error')).toContainText('可开发并开 PR');expect(h.store.get("SELECT count(*) n FROM external_clients WHERE name='Actions runner'").n).toBe(0);
+    await expect(page.locator('#external-error')).toContainText('可开 PR');expect(h.store.get("SELECT count(*) n FROM external_clients WHERE name='Actions runner'").n).toBe(0);
     await permission('Contents（代码）').selectOption('read');await save(page);
     const runner=row('Actions runner');await expect(runner).toContainText('令牌权限：contents: read、issues: write、pull_requests: write、actions: write');
     await expect(runner.locator('.external-permission-warning')).toContainText('GitHub App 安装缺少 actions: write（当前无）');await noOverflow(page);

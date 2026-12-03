@@ -225,6 +225,26 @@ test('project and Manager permission changes fence delivery using standard grant
   assert.equal(f.reruns().length, 0);
 });
 
+test('a failure recorded before the ceiling dropped to comment is not dispatched: handling one reruns and files Issues, issue-tier writes (#1540)', async t => {
+  const f = await fixture(t);
+  await f.hook();
+  await f.scan();
+  const [event] = f.events(), decision = { decision: 'create', option_ids: [], role: 'dev', writes: ['github', 'actions_rerun'], reason: event.summary };
+  await f.policy({ capability_ceiling: 'comment' });
+  applyDecision(f.h.store, event, decision, null);
+  assert.equal(f.tasks().length, 0);
+  const [refusal] = JSON.parse(f.events()[0].refusals);
+  assert.equal(refusal.code, 'capability_ceiling');
+  assert.match(refusal.reason, /不到「可提 Issue」（issue），不能重跑 Actions 或提报 Issue。/);
+  // At issue another workflow's failure is handled.
+  await f.policy({ capability_ceiling: 'issue' });
+  f.state.runs.push(run({ id: 801, workflow_id: 11, name: 'Release' }));
+  await f.hook(f.state.runs[1]); await f.scan();
+  const next = f.events().find(row => row.state === 'pending');
+  applyDecision(f.h.store, next, { ...decision, reason: next.summary }, null);
+  assert.equal(f.tasks().length, 1);
+});
+
 test('a pending legacy decision is converted and stored history survives restart without replaying publication', async t => {
   const f = await fixture(t);
   f.state.runs.push(run({ id: 801 }));

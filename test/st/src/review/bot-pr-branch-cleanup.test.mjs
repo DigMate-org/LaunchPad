@@ -21,7 +21,7 @@ import {
   setBotPrBranchCleanupConfigForTest,
 } from '../../../../dist/review/bot-pr-branch-cleanup.js';
 import { githubWrite } from '../../../../dist/github/write.js';
-import { defaultPermissions, githubWriteAllowed } from '../../../../dist/roles/permissions.js';
+import { defaultPermissions, githubWriteTier } from '../../../../dist/roles/permissions.js';
 import { Redactor } from '../../../../dist/agent/common.js';
 import { deleteProjectRecords } from '../../../../dist/projects/removal.js';
 
@@ -793,7 +793,8 @@ test('transient 503 and rate-limit failures retry with backoff and succeed once 
 
 test('github_write PATCH close and PUT merge sync branch cleanup schedule, and deleteProjectRecords cleans extended rows', async t => {
   const f = await createCleanupFixture(t, { accountType: 'bot_account' });
-  f.h.store.run("UPDATE policies SET auto_merge_policy='allow_all' WHERE repository_id='101'");
+  // Merging needs the merge tier (#1540).
+  f.h.store.run("UPDATE policies SET auto_merge_policy='allow_all',capability_ceiling='merge' WHERE repository_id='101'");
   f.seedBotPr(501, { branch: 'bot/issue-501', prState: 'open' });
   f.seedBotPr(502, { branch: 'bot/issue-502', prState: 'open' });
 
@@ -807,7 +808,7 @@ test('github_write PATCH close and PUT merge sync branch cleanup schedule, and d
     apiUrl: f.githubUrl,
     scope: 'task:cleanup-test',
     actor: { kind: 'task', role: 'manager', task_id: 'task-cleanup-test' },
-    allowed: (resource, op) => githubWriteAllowed(role, resource, op),
+    tier: () => githubWriteTier(role),
   }, args);
 
   // 1. Closing Bot PR #501 via github_write schedules 48h retention.

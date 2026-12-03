@@ -28,7 +28,7 @@ for(const scenario of ['report','reviewable_pull_request','revoked_after_qa'])te
     // Legacy test_command column value is silently ignored even if present in an upgraded DB.
     f.h.store.run("UPDATE policies SET capability_ceiling=?,development_enabled=?,test_command=?,work_settings=? WHERE repository_id='101'",software?'develop':'comment',software?1:0,software?'exit 1':'',JSON.stringify({'task.request':{writes:software?['code','pull_request']:[]}}));
     roleApi(f.h.store,{id:f.principal,role:'super_admin',repositories:[]},'PUT',new URL('http://local/api/repositories/101/roles'),{expected_revision:0,enabled:false,roles:[
-      {role_id:role,harness_ref:{id:'scripted'},permissions:{task_management:'write',delegation:'deny',...(software?{}:{commands:'deny'})}},
+      {role_id:role,harness_ref:{id:'scripted'},permissions:{task_management:'write',delegation:'deny',...(software?{github_pull_requests:'write'}:{commands:'deny'})}},
       {role_id:'qa',harness_ref:{id:'scripted'}}]});
     const discovery=inGroup('Discover for actual execution');discovery.event.message.mentions=[];await post(f.h,f.id,discovery);
     const chat=f.h.store.get("SELECT * FROM channel_chats WHERE chat_id='oc_group'");
