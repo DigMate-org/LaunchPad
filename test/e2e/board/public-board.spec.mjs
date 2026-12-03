@@ -391,7 +391,7 @@ test('independent public board origin redirects console board routes and isolate
     await expect(page.locator('#settings-panel')).toContainText(boardOrigin);
     expect((await page.context().cookies(f.h.admin)).length).toBeGreaterThan(0);
 
-    // Visiting a public board path on the console origin redirects 308 to the independent board origin.
+    // Visiting a public board path on the console origin redirects 307 to the independent board origin.
     await page.goto(f.h.admin + '/boards/octo/hello/?tab=ci');
     await expect(page).toHaveURL(new RegExp(`^http://localhost:${port}/boards/octo/hello/\\?tab=ci`));
     await expect(page.locator('#repo-link')).toHaveText('octo/hello');

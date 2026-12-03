@@ -29,9 +29,10 @@ function rawRequest(origin, path, { method = 'GET', headers = {}, body } = {}) {
   });
 }
 
-test('independent public board origin enforces strict Host isolation, zero cookies, console 308 redirects, and probe verification', async t => {
+test('independent public board origin enforces strict Host isolation, zero cookies, console 307 redirects, and probe verification', async t => {
   let listenerUrl = '';
   const f = await publicBoardFixture(t, undefined, {}, store => ({
+    publicOrigin: 'https://deploy-bot.example.com',
     onboarding: new Onboarding(store, {
       probe: async raw => {
         const target = new URL(raw);
@@ -59,10 +60,13 @@ test('independent public board origin enforces strict Host isolation, zero cooki
   const setConsole = await admin('/api/onboarding/address', 'POST', { origin: 'https://bot.example.com' });
   assert.equal(setConsole.status, 201);
 
-  // Rejects same hostname as console, redirects, forged proofs, and malformed URLs via real HTTP API.
+  // Rejects same hostname as verified console origin OR deployment BOT_PUBLIC_ORIGIN, plus redirects, forged proofs, and malformed URLs.
   const sameHost = await admin('/api/onboarding/board-origin', 'POST', { origin: 'https://bot.example.com' });
   assert.equal(sameHost.status, 400);
   assert.equal(sameHost.value.error, 'board_origin_must_differ_from_console');
+  const sameDeployHost = await admin('/api/onboarding/board-origin', 'POST', { origin: 'https://deploy-bot.example.com' });
+  assert.equal(sameDeployHost.status, 400);
+  assert.equal(sameDeployHost.value.error, 'board_origin_must_differ_from_console');
   const sameHostPort = await admin('/api/onboarding/board-origin', 'POST', { origin: 'https://bot.example.com:8443' });
   assert.equal(sameHostPort.status, 400);
   assert.equal(sameHostPort.value.error, 'board_origin_must_differ_from_console');
@@ -82,7 +86,7 @@ test('independent public board origin enforces strict Host isolation, zero cooki
   assert.equal(collideConsole.status, 400);
   assert.equal(collideConsole.value.error, 'board_origin_must_differ_from_console');
 
-  // 1. Console host redirects /dashboard/* and /boards/* (with query string) via 308 to the independent board origin.
+  // 1. Console host redirects /dashboard/* and /boards/* (with query string) via 307 (non-permanent, safe to clear/change) to the independent board origin.
   for (const [path, expected] of [
     ['/dashboard/', 'https://boards.example.com/dashboard/'],
     ['/dashboard/data/index.json?ts=1', 'https://boards.example.com/dashboard/data/index.json?ts=1'],
@@ -90,7 +94,7 @@ test('independent public board origin enforces strict Host isolation, zero cooki
     ['/boards/octo/hello/', 'https://boards.example.com/boards/octo/hello/'],
   ]) {
     const res = await rawRequest(h.webhook, path, { headers: { Host: 'bot.example.com' } });
-    assert.equal(res.status, 308, `console host ${path}`);
+    assert.equal(res.status, 307, `console host ${path}`);
     assert.equal(res.headers.location, expected);
   }
   // Non-GET/HEAD on board paths returns 404.

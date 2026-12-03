@@ -56,7 +56,7 @@ function boardOriginBody(view, redraw) {
   ];
   return [
     facts(rows),
-    note('配置独立公开看板 HTTPS 域名（如 https://boards.example.com）后，公开看板（/dashboard/*、/boards/*）将与控制台在浏览器 Origin 层面完全隔离：访问独立域名时不读写登录 Cookie、拒绝 /api/* 与后台页面，访问控制台域名的看板路径会自动 308 跳转至独立域名。反向代理或 Cloudflare Tunnel 将控制台域名与看板域名都指向 8791 端口并保留原始 Host 头即可；主机名必须与控制台公网地址不同。'),
+    note('配置独立公开看板 HTTPS 域名（如 https://boards.example.com）后，公开看板（/dashboard/*、/boards/*）将与控制台在浏览器 Origin 层面完全隔离：访问独立域名时不读写登录 Cookie、拒绝 /api/* 与后台页面，访问控制台域名的看板路径会自动 307 跳转至独立域名。反向代理或 Cloudflare Tunnel 将控制台域名与看板域名都指向 8791 端口并保留原始 Host 头即可；主机名必须与控制台公网地址不同。'),
     actionForm([field('公开看板独立 HTTPS 域名', origin)], '检查并保存', async () => {
       if (!origin.value.trim()) throw new Error('先填写公开看板独立 HTTPS 域名');
       try {

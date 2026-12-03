@@ -28,6 +28,7 @@ import {
   independentBoardOrigin,
   publishedRepositories,
 } from '../../../../dist/public-board/state.js';
+import { Onboarding } from '../../../../dist/onboarding/service.js';
 
 test('BOT_PUBLIC_BOARD_ORIGIN validates format, rejects console hostname collisions, and is wired in compose.yaml', () => {
   assert.equal(deploymentBoardOrigin({}), undefined);
@@ -196,7 +197,7 @@ test('parseProjectBoardConfigInput validates bounds, rejects invalid fields, and
   assert.equal(allOff.config.builtin_tabs[0].enabled, true, 'corrupt all-disabled tabs keep first tab visible');
 });
 
-test('upgrading legacy public_board_settings preserves explicit visibility and separates config-only edits from visibility overrides', t => {
+test('upgrading legacy public_board_settings preserves explicit visibility and separates config-only edits from visibility overrides', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'board-migration-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const dbPath = join(dir, 'control.sqlite');
@@ -258,4 +259,20 @@ test('upgrading legacy public_board_settings preserves explicit visibility and s
   assert.equal(independentBoardOrigin(store), 'https://saved-boards.example.com');
   assert.equal(boardOriginView(store).source, 'console');
   assert.equal(boardStatus(store, '101').url, 'https://saved-boards.example.com/boards/octo/explicit-on/');
+
+  // F2 regression: when onboarding.public differs from deployment BOT_PUBLIC_ORIGIN (e.g. during domain migration),
+  // neither checkBoardOrigin nor boardOriginView may treat BOT_PUBLIC_ORIGIN's hostname as an independent board origin.
+  configurePublicBoard(store, { publicOrigin: 'https://deploy-console.example.com', publicBoardOrigin: 'https://env-boards.example.com' });
+  const onboarding = new Onboarding(store, { probe: async () => ({ status: 200, body: '{}' }) });
+  await assert.rejects(
+    () => onboarding.checkBoardOrigin('https://deploy-console.example.com', ['https://bot.example.com']),
+    err => err?.status === 400 && err?.code === 'board_origin_must_differ_from_console',
+  );
+  // Even if an old settings row matches BOT_PUBLIC_ORIGIN, boardOriginView refuses it and falls back cleanly.
+  store.run(
+    "INSERT OR REPLACE INTO settings(key, value) VALUES('public_board.origin', ?)",
+    JSON.stringify({ origin: 'https://deploy-console.example.com', checked_at: now }),
+  );
+  assert.equal(independentBoardOrigin(store), 'https://env-boards.example.com');
+  assert.equal(boardOriginView(store).source, 'deployment');
 });

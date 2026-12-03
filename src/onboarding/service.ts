@@ -5,7 +5,7 @@ import type { Store } from '../storage/database.js';
 import { type Actor, superAdmin } from '../app/auth.js';
 import { fail, fields, randomId, text, type Json } from '../core/security.js';
 import { publicOrigin, probeGet, registrationPath, sameOriginHostname, setupPath } from './public-url.js';
-import { boardOriginView } from '../public-board/state.js';
+import { boardOriginView, consoleOriginCandidates } from '../public-board/state.js';
 import { appJwt, appPermissions } from '../github/client.js';
 import { allEvents } from '../app/access.js';
 import { defaults } from '../rules/service.js';
@@ -71,7 +71,7 @@ export class Onboarding {
     this.save('public', { origin, checked_at: new Date().toISOString() }); return this.saved('public');
   }
   async checkBoardOrigin(origin: string, consoleOrigins: readonly (string | undefined)[] = []) {
-    const candidates = [this.saved('public')?.origin, ...consoleOrigins];
+    const candidates = [this.saved('public')?.origin, ...consoleOriginCandidates(this.store), ...consoleOrigins];
     for (const candidate of candidates) {
       if (candidate && sameOriginHostname(origin, candidate)) {
         return fail(400, 'board_origin_must_differ_from_console');
@@ -168,7 +168,7 @@ export class Onboarding {
     return value;
   }
   /** consoleOrigin is where the administrator uses the console; it only receives the one-time manifest return. */
-  async api(user: Actor, method: string, url: URL, input: Json, consoleOrigin: string): Promise<Json | undefined> {
+  async api(user: Actor, method: string, url: URL, input: Json, consoleOrigin: string, extraConsoleOrigins: readonly (string | undefined)[] = []): Promise<Json | undefined> {
     if (!url.pathname.startsWith('/api/onboarding')) return undefined; superAdmin(user);
     if (method === 'GET' && url.pathname === '/api/onboarding') {
       const tunnel = await this.tunnelStatus(), readiness = this.readiness();
@@ -218,7 +218,7 @@ export class Onboarding {
       const result = await this.checkBoardOrigin(normalized, [
         this.options.githubLogin?.entry,
         this.options.githubLogin?.savedOrigin,
-        boardOriginView(this.store).console_origin ?? undefined,
+        ...extraConsoleOrigins,
         consoleOrigin,
       ]);
       this.store.audit(user.id, 'public_board.origin_updated', normalized);

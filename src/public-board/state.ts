@@ -140,18 +140,31 @@ export function publicOrigin(store: Store): string {
   if (!row) return '';
   try { return String(JSON.parse(row.value).origin || ''); } catch { return ''; }
 }
+/** All configured console origins for this store (verified wizard origin plus deployment BOT_PUBLIC_ORIGIN). */
+export function consoleOriginCandidates(store: Store): string[] {
+  const runtime = runtimeOptions.get(store);
+  const out: string[] = [];
+  const push = (value: string | undefined) => {
+    if (value && !out.includes(value)) out.push(value);
+  };
+  push(publicOrigin(store) || undefined);
+  push(runtime?.publicOrigin);
+  return out;
+}
 /** Resolved independent public-board origin: saved global setting takes precedence over BOT_PUBLIC_BOARD_ORIGIN. */
 export function boardOriginView(store: Store): BoardOriginView {
   const runtime = runtimeOptions.get(store);
-  const consoleOrigin = publicOrigin(store) || runtime?.publicOrigin || null;
+  const consoleOrigins = consoleOriginCandidates(store);
+  const consoleOrigin = consoleOrigins[0] || null;
+  const collidesConsole = (candidate: string) => consoleOrigins.some(existing => sameOriginHostname(candidate, existing));
   const saved = savedBoardOriginRecord(store);
   const deployment = runtime?.publicBoardOrigin || null;
   let origin: string | null = null;
   let source: 'console' | 'deployment' | 'none' = 'none';
-  if (saved && (!consoleOrigin || !sameOriginHostname(saved.origin, consoleOrigin))) {
+  if (saved && !collidesConsole(saved.origin)) {
     origin = saved.origin;
     source = 'console';
-  } else if (deployment && (!consoleOrigin || !sameOriginHostname(deployment, consoleOrigin))) {
+  } else if (deployment && !collidesConsole(deployment)) {
     origin = deployment;
     source = 'deployment';
   }

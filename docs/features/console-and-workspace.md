@@ -64,7 +64,7 @@
 
 launchpad 随同一业务端口（`8791`）内置托管公开看板，**无需控制台登录**即可访问，也不依赖 GitHub Pages：
 
-- **独立公开看板域名（可选，推荐）**：超级管理员可通过环境变量 `BOT_PUBLIC_BOARD_ORIGIN` 或控制台「全局设置 → 公网接入 → 公开看板独立域名」配置独立的 HTTPS 公开看板域名（主机名须与控制台公网地址严格不同，反向代理或 Cloudflare Tunnel 将两个域名都转发到 `8791` 端口并保留原始 `Host` 头即可）。启用后，控制面按 `Host` 严格分流：独立看板域名仅提供 `/dashboard/*`、`/boards/*` 与 `/`→`/dashboard/` 跳转，拒绝 `/api/*`、`/auth/*`、`/hooks/*`、`/external/*` 与控制台页，永不读写 `bot_session` Cookie；访问控制台域名的 `/dashboard/*`、`/boards/*` 会自动 308 跳转至独立看板域名。未配置独立域名时保持同域兼容模式（仅提供内置页签与声明式内容，拒绝自定义静态子应用路径）。
+- **独立公开看板域名（可选，推荐）**：超级管理员可通过环境变量 `BOT_PUBLIC_BOARD_ORIGIN` 或控制台「全局设置 → 公网接入 → 公开看板独立域名」配置独立的 HTTPS 公开看板域名（主机名须与控制台公网地址严格不同，反向代理或 Cloudflare Tunnel 将两个域名都转发到 `8791` 端口并保留原始 `Host` 头即可）。启用后，控制面按 `Host` 严格分流：独立看板域名仅提供 `/dashboard/*`、`/boards/*` 与 `/`→`/dashboard/` 跳转，拒绝 `/api/*`、`/auth/*`、`/hooks/*`、`/external/*` 与控制台页，永不读写 `bot_session` Cookie；访问控制台域名的 `/dashboard/*`、`/boards/*` 会自动 307 跳转至独立看板域名。未配置独立域名时保持同域兼容模式（仅提供内置页签与声明式内容，拒绝自定义静态子应用路径）。
 - **公共 Dashboard（`<看板入口>/dashboard/`）**：汇总所有开启看板的仓库的社区统计指标（Issue、PR、贡献者、增长与版本）。
 - **单仓看板（`<看板入口>/boards/<owner>/<repo>/`）**：展示单仓的 Issue/PR 概览、发版记录、近 30 天 Actions 运行态势、多分支线 CI 切换，以及各 workflow/job 成功率、耗时中位数/P90 与定时运行趋势图（自动从 Check Run 输出的 Markdown 表格、JUnit XML 或简单 JSON 产物提取指标）。
 - **项目级看板设置（`#/projects/<id>/board`）**：
