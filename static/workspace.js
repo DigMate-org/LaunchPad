@@ -629,9 +629,11 @@ function workspaceOverview() {
     numbers.set(key, count);
     metrics.append(a);
   }
-  const scheduledFilter = button('定时触发', () => {
+  const scheduledFilter = button('', () => {
     location.hash = taskAddress(group, 0, !scheduledOnly);
   }, 'quiet workbench-filter-pill');
+  const scheduledCount = element('strong', '—');
+  scheduledFilter.append(element('span', '定时触发'), scheduledCount);
   scheduledFilter.setAttribute('aria-pressed', String(scheduledOnly));
   metrics.append(scheduledFilter);
 
@@ -966,9 +968,12 @@ function workspaceOverview() {
         limit: viewMode === 'tasks' ? String(size) : '1',
         offset: viewMode === 'tasks' ? String(offset) : '0',
       });
-      if (viewMode === 'tasks') params.set('flow', '1');
-      if (scheduledOnly) params.set('trigger', 'scheduled');
-      if (viewMode === 'tasks' && searchQuery) params.set('q', searchQuery);
+      if (viewMode === 'tasks') {
+        params.set('flow', '1');
+        if (scheduledOnly) params.set('trigger', 'scheduled');
+        else params.set('scheduled_count', '1');
+        if (searchQuery) params.set('q', searchQuery);
+      }
       const data = await api('/api/tasks?' + params);
       if (!alive() || req !== taskReqSeq) return;
       lastTasks = data.summary.sampled_at;
@@ -982,6 +987,7 @@ function workspaceOverview() {
       taskStatus.classList.remove('view-error');
       taskStatus.setAttribute('role', 'status');
       const total = group === 'completed' ? (data.completed_count ?? 0) : data.summary[group];
+      scheduledCount.textContent = String((scheduledOnly ? total : data.scheduled_count) ?? '—');
       taskStatus.textContent = `${total} 项任务记录 · ${data.tasks.length ? `显示 ${offset + 1}–${offset + data.tasks.length} 项 · ` : ''}更新于 ${timestamp(lastTasks)}`;
 
       const nextSignature = JSON.stringify(data.tasks.map(rowKey));

@@ -79,16 +79,6 @@ function parseTasksListQuery(store: Store, user: Actor, url: URL): TasksListQuer
   const repositoryScope = clauses.join(' AND '), repositoryArgs = [...args];
   const trigger = url.searchParams.get('trigger');
   if (trigger && trigger !== 'scheduled') fail(400, 'invalid_task_trigger');
-  // Both timers and run-now emit schedule.due. Start from matching events so the filtered
-  // counts and pages seek by task ID instead of walking all of the project's task rows.
-  const taskRows = trigger === 'scheduled'
-    ? `(SELECT DISTINCT link.task_id, event.repository_id AS trigger_repository_id FROM dispatch_events event
-      JOIN schedule_occurrences occurrence ON occurrence.id=CASE WHEN json_valid(event.facts) THEN json_extract(event.facts,'$.occurrence_id') END
-        AND occurrence.project_id=event.repository_id AND occurrence.source='timer'
-      JOIN task_events link ON link.event_id=event.id AND link.relation='created'
-      WHERE event.type='schedule.due' AND event.source='schedule' AND ${repositoryScope}) scheduled
-      CROSS JOIN tasks ON tasks.id=scheduled.task_id AND tasks.repository_id=scheduled.trigger_repository_id`
-    : 'tasks';
   // Filter before pagination: an old blocked task must not disappear behind newer completed work.
   const attention = url.searchParams.get('attention');
   if (attention && attention !== '1') fail(400, 'invalid_attention_filter');
@@ -107,6 +97,8 @@ function parseTasksListQuery(store: Store, user: Actor, url: URL): TasksListQuer
   if(attention && group && group!=='attention') fail(400,'conflicting_task_filters');
   const summaryRequested=url.searchParams.get('summary');
   if(summaryRequested && summaryRequested!=='1') fail(400,'invalid_task_summary');
+  const scheduledCountRequested = url.searchParams.get('scheduled_count');
+  if (scheduledCountRequested && scheduledCountRequested !== '1') fail(400, 'invalid_scheduled_task_count');
   const flowRequested=url.searchParams.get('flow');
   if(flowRequested && flowRequested!=='1') fail(400,'invalid_task_flow');
   const rawSearch=url.searchParams.get('q')?.trim().slice(0,200) ?? '';
@@ -119,18 +111,17 @@ function parseTasksListQuery(store: Store, user: Actor, url: URL): TasksListQuer
   const selected=attention?'attention':group;
   const limit=Math.min(100,Math.max(1,Number(url.searchParams.get('limit'))||50)),offset=Math.max(0,Number(url.searchParams.get('offset'))||0);
   if(!Number.isSafeInteger(limit)||!Number.isSafeInteger(offset))fail(400,'invalid_pagination');
-  const listArgs = trigger === 'scheduled' ? [...repositoryArgs, ...args] : args;
   return {
     clauses,
-    listArgs,
+    filterArgs: args,
     repositoryScope,
     repositoryArgs,
-    taskRows,
     repo,
     trigger,
     rawSearch,
     selected,
     summaryRequested: Boolean(summaryRequested),
+    scheduledCountRequested: summaryRequested === '1' && scheduledCountRequested === '1',
     flowRequested: Boolean(flowRequested),
     limit,
     offset,

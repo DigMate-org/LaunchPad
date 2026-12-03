@@ -50,15 +50,15 @@ export const faultDetail = "(SELECT json_extract(content,'$.detail') FROM task_l
 
 export interface TasksListQueryInput {
   clauses: string[];
-  listArgs: (string | number)[];
+  filterArgs: (string | number)[];
   repositoryScope: string;
   repositoryArgs: (string | number)[];
-  taskRows: string;
   repo: string | null;
   trigger: string | null;
   rawSearch: string;
   selected: string | null;
   summaryRequested: boolean;
+  scheduledCountRequested: boolean;
   flowRequested: boolean;
   limit: number;
   offset: number;
@@ -67,13 +67,26 @@ export interface TasksListQueryInput {
 
 /** Pure read-only SQLite execution for `GET /api/tasks` inside a read snapshot (`BEGIN DEFERRED`). */
 export function readTasksList(store: ReadStore, input: TasksListQueryInput): Json {
+  // Both timers and run-now emit schedule.due. Seek by task ID from timer events in scope.
+  const scheduledTaskRows = `(SELECT DISTINCT link.task_id, event.repository_id AS trigger_repository_id FROM dispatch_events event
+    JOIN schedule_occurrences occurrence ON occurrence.id=CASE WHEN json_valid(event.facts) THEN json_extract(event.facts,'$.occurrence_id') END
+      AND occurrence.project_id=event.repository_id AND occurrence.source='timer'
+    JOIN task_events link ON link.event_id=event.id AND link.relation='created'
+    WHERE event.type='schedule.due' AND event.source='schedule' AND ${input.repositoryScope}) scheduled
+    CROSS JOIN tasks ON tasks.id=scheduled.task_id AND tasks.repository_id=scheduled.trigger_repository_id`;
+  const scheduledArgs = [...input.repositoryArgs, ...input.filterArgs];
+  const scheduledOnly = input.trigger === 'scheduled';
+  const taskRows = scheduledOnly ? scheduledTaskRows : 'tasks';
+  const listArgs = scheduledOnly ? scheduledArgs : input.filterArgs;
+  const filters = input.clauses.join(' AND ');
+  const selected = input.selected && input.selected !== 'all' ? `${filters} AND ${taskListGroups[input.selected]}` : filters;
   const execute = () => {
     const summary = input.summaryRequested
       ? {
           ...store.get(
             `SELECT COUNT(*) AS "all",${Object.entries(taskGroupSQL).map(([key, sql]) => `COALESCE(SUM(CASE WHEN ${sql} THEN 1 ELSE 0 END),0) AS ${key}`).join(',')}
-             FROM ${input.taskRows} WHERE ${input.clauses.join(' AND ')}`,
-            ...input.listArgs,
+             FROM ${taskRows} WHERE ${filters}`,
+            ...listArgs,
           ),
           sampled_at: new Date().toISOString(),
         }
@@ -82,15 +95,16 @@ export function readTasksList(store: ReadStore, input: TasksListQueryInput): Jso
       ? Number(store.get(`SELECT COUNT(*) AS n FROM tasks WHERE ${input.repositoryScope}`, ...input.repositoryArgs)?.n ?? 0)
       : undefined;
     const completedCount = input.flowRequested
-      ? Number(store.get(`SELECT COUNT(*) AS n FROM ${input.taskRows} WHERE ${[...input.clauses, completedGroupSQL].join(' AND ')}`, ...input.listArgs)?.n ?? 0)
+      ? Number(store.get(`SELECT COUNT(*) AS n FROM ${taskRows} WHERE ${filters} AND ${completedGroupSQL}`, ...listArgs)?.n ?? 0)
       : undefined;
-    const selectedClauses = [...input.clauses];
-    if (input.selected && input.selected !== 'all') selectedClauses.push(taskListGroups[input.selected]!);
+    const scheduledCount = input.scheduledCountRequested
+      ? Number(store.get(`SELECT COUNT(*) AS n FROM ${scheduledTaskRows} WHERE ${selected}`, ...scheduledArgs)?.n ?? 0)
+      : undefined;
     const rows = store.all(
       `SELECT ${publicTaskColumns},${repositoryName},${pushedSha},${taskTargetMeta},CASE WHEN error_code='model_unavailable' THEN ${faultDetail} END AS error_detail
-       FROM ${input.taskRows} WHERE ${selectedClauses.join(' AND ')}
+       FROM ${taskRows} WHERE ${selected}
        ORDER BY ${input.selected === 'attention' ? 'updated_at ASC,id ASC' : 'created_at DESC,id DESC'} LIMIT ? OFFSET ?`,
-      ...input.listArgs,
+      ...listArgs,
       input.limit,
       input.offset,
     );
@@ -102,6 +116,7 @@ export function readTasksList(store: ReadStore, input: TasksListQueryInput): Jso
       execution_available: true,
       ...(summary ? { summary } : {}),
       ...(completedCount !== undefined ? { completed_count: completedCount } : {}),
+      ...(scheduledCount !== undefined ? { scheduled_count: scheduledCount } : {}),
       ...(projectTotal !== undefined ? { project_total: projectTotal } : {}),
     };
   };

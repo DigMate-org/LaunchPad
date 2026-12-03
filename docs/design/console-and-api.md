@@ -44,7 +44,7 @@
 
 `GET /api/installations` 在超管可见的安装与注册记录中应用可选参数 `q`，去除关键词首尾空白后，与所有者登录名和仓库全名做不区分大小写的子串匹配，再按 `offset` 和 `limit` 分页。全局项目管理仅对当前页的待启动仓库按 `owner_id` 分组，并在分页地址中保留 `q`。
 
-`GET /api/tasks?trigger=scheduled` 在现有授权范围内，沿 `task_events` 的 `created` 关系匹配 `schedule.due` 事件及其 `source='timer'` 的项目调度实例。查询先按项目索引定位调度事件，再按实例和事件关联查找任务，筛选先于计数和分页，无需回填历史记录。指定 `repository_id` 和 `summary=1` 时，触发或搜索筛选下的 `project_total` 提供任务视图标签使用的项目总数。
+`GET /api/tasks?trigger=scheduled` 在现有授权范围内，沿 `task_events` 的 `created` 关系匹配 `schedule.due` 事件及其 `source='timer'` 的项目调度实例。查询先按项目索引定位调度事件，再按实例和事件关联查找任务，筛选先于计数和分页，无需回填历史记录。定时筛选关闭时，任务视图通过 `summary=1&scheduled_count=1` 在同一读取快照中获取当前状态分组和搜索条件下的 `scheduled_count`，此计数独立于 `limit` 和 `offset`。开启后，徽标复用筛选后的分组计数。指定 `repository_id` 和 `summary=1` 时，触发或搜索筛选下的 `project_total` 提供任务视图标签使用的项目总数。
 
 ## 4. 模型供应商与接口协议（`src/app/models.ts`、`src/models/`）
 

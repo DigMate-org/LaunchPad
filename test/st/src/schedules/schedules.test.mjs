@@ -579,7 +579,20 @@ test('the task list filters timer-created tasks before counts and pagination', a
   assert.deepEqual((await f.admin(path + '&limit=1&offset=1')).value.tasks.map(task => task.id), [old]);
   assert.deepEqual((await f.admin(path + '&group=completed&q=Nightly')).value.tasks.map(task => task.id), [old]);
   assert.equal((await f.admin(path + '&q=missing')).value.summary.all, 0);
-  assert.equal((await f.admin('/api/tasks?repository_id=101&summary=1')).value.summary.all, 7);
+  const unfiltered = '/api/tasks?repository_id=101&summary=1';
+  const plain = await f.admin(unfiltered);
+  assert.equal(plain.value.summary.all, 7);
+  assert.equal(plain.value.scheduled_count, undefined);
+  const withBadge = unfiltered + '&scheduled_count=1';
+  const page = await f.admin(withBadge + '&limit=1&offset=1');
+  assert.equal(page.value.tasks.length, 1);
+  assert.equal(page.value.summary.all, 7);
+  assert.equal(page.value.scheduled_count, 2);
+  const completed = await f.admin(withBadge + '&group=completed&q=Nightly');
+  assert.ok(completed.value.tasks.some(task => task.id === manual));
+  assert.equal(completed.value.scheduled_count, 1);
+  assert.equal((await f.admin(withBadge + '&group=attention')).value.scheduled_count, 0);
+  assert.equal((await f.admin(withBadge + '&q=missing')).value.scheduled_count, 0);
   assert.equal((await f.admin('/api/tasks?trigger=unknown')).value.error, 'invalid_task_trigger');
 
   const other = await f.member('other-project-task-filter', { repository_ids: ['102'] });
@@ -587,6 +600,8 @@ test('the task list filters timer-created tasks before counts and pagination', a
   assert.equal(scoped.status, 200);
   assert.equal(scoped.value.summary.all, 0);
   assert.equal((await other.client(path)).status, 403);
+  assert.equal((await other.client('/api/tasks?summary=1&scheduled_count=1')).value.scheduled_count, 0);
+  assert.equal((await other.client(withBadge)).status, 403);
 });
 
 test('a completed scheduled check no longer counts as busy, so the next due run starts (#905)', async t => {

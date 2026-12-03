@@ -58,21 +58,30 @@ test('user previews and creates a timezone-aware project scheduled task, then ex
 
     await page.goto(f.h.admin + '/#/projects/101/overview');
     await page.getByRole('link', { name: /^任务视图/ }).click();
-    const badge = page.getByRole('button', { name: '定时触发', exact: true });
+    const badge = page.getByRole('button', { name: /^定时触发/ });
     const manualRow = page.locator(`.workbench-task-row[data-task-id="${manual}"]`);
     const timedRow = page.locator(`.workbench-task-row[data-task-id="${timed}"]`);
     await expect(manualRow).toBeVisible();
     await expect(badge).toHaveAttribute('aria-pressed', 'false');
+    await expect(badge.locator('strong')).toHaveText('1');
+    await page.locator('[data-task-group="queued"]').click();
+    await expect(badge.locator('strong')).toHaveText('0');
+    await page.locator('[data-task-group="all"]').click();
+    await expect(badge.locator('strong')).toHaveText('1');
     await badge.press('Enter');
     await expect(badge).toHaveAttribute('aria-pressed', 'true');
     await expect(timedRow).toBeVisible();
+    await expect(badge.locator('strong')).toHaveText('1');
     await expect(manualRow).toHaveCount(0);
     await expect(page.locator('[data-task-group="completed"] strong')).toHaveText('1');
     await expect(page.locator('[data-workbench-view="tasks"] .workbench-tab-count')).toHaveText('3');
 
     const search = page.getByRole('searchbox', { name: '搜索任务' });
+    await search.fill('No matching task');
+    await expect(badge.locator('strong')).toHaveText('0');
     await search.fill('Nightly');
     await expect(page).toHaveURL(/trigger=scheduled&q=Nightly$/);
+    await expect(badge.locator('strong')).toHaveText('1');
     await page.locator('[data-task-group="completed"]').click();
     await expect(page).toHaveURL(/overview\/completed\?trigger=scheduled&q=Nightly$/);
     await timedRow.locator('[data-attention-task]').click();
