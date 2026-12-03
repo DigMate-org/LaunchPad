@@ -8,6 +8,7 @@ import { queryBoardPrDetail, queryBoardPrsList, type BoardPrDetailQuery, type Bo
 import { computeStorageDbSnapshot, type StorageDbSnapshotInput, type StorageDbSnapshotResult } from '../app/storage-snapshot.js';
 import { planWorkspaceSweep, type WorkspaceSweepPlanInput, type WorkspaceSweepPlanResult } from '../projects/workspace-cleanup.js';
 import { readAuditList, readTasksList, type AuditListQueryInput, type TasksListQueryInput } from '../app/queries-read.js';
+import { recentProjectLogs, type RecentProjectLogsInput } from '../projects/recent-logs.js';
 
 export interface RawReadQueryInput {
   mode: 'get' | 'all';
@@ -25,6 +26,7 @@ export interface ReadWorkerJobMap {
   'workspace.plan': { input: WorkspaceSweepPlanInput; output: WorkspaceSweepPlanResult };
   'queries.tasks': { input: TasksListQueryInput; output: Json };
   'queries.audit': { input: AuditListQueryInput; output: Json };
+  'projects.recent_logs': { input: RecentProjectLogsInput; output: Row[] };
   'query.raw': { input: RawReadQueryInput; output: unknown };
 }
 
@@ -176,6 +178,8 @@ function executeJob(store: WorkerReadStore, kind: ReadWorkerJobKind, payload: un
       return readTasksList(store, payload as TasksListQueryInput);
     case 'queries.audit':
       return readAuditList(store, payload as AuditListQueryInput);
+    case 'projects.recent_logs':
+      return recentProjectLogs(store, payload as RecentProjectLogsInput);
     case 'query.raw': {
       const req = payload as RawReadQueryInput;
       const args = Array.isArray(req.args) ? req.args : [];

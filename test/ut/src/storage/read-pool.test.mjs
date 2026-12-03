@@ -10,6 +10,8 @@ import { StorageReport } from '../../../../dist/app/storage.js';
 import { costsApi } from '../../../../dist/metrics/api.js';
 import { boardApi } from '../../../../dist/board/api.js';
 import { queriesAsync } from '../../../../dist/app/queries.js';
+import { ProjectService } from '../../../../dist/projects/service.js';
+import { recentProjectLogs } from '../../../../dist/projects/recent-logs.js';
 
 function fileStore(t, options = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'read-pool-'));
@@ -242,4 +244,29 @@ test('Store.readTransaction enforces read-only contract against nested writes, t
   });
   assert.equal(committed, true);
   assert.equal(store.get("SELECT value FROM settings WHERE key='after_ro'")?.value, 'yes');
+});
+
+// #1527: a project with thousands of tasks that has just gone quiet reads its recent commands with one cold index seek per
+// task (seconds in production), so the environment page runs that read on the pool instead of the control plane's thread.
+test("the environment page reads a project's recent commands on the read pool", async t => {
+  const { store } = fileStore(t, { readWorkers: 1 });
+  store.db.exec('PRAGMA foreign_keys=OFF');
+  store.run("INSERT INTO repositories(id,full_name,owner_id,account_id) VALUES('repo','o/r','o','a')");
+  store.run("INSERT INTO policies(repository_id) VALUES('repo')");
+  store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,object_number) VALUES('task','repo','review.pr','succeeded','s',7)");
+  for (let i = 0; i < 40; i++) store.run('INSERT INTO task_logs(id,task_id,content,created_at) VALUES(?,?,?,?)', `log-${i}`, 'task',
+    JSON.stringify(i % 2 ? { type: 'phase', phase: 'run' } : { type: 'command', command: `make ${i}`, exit_code: 0 }), `t${i}`);
+  assert.equal(store.canUseReadPool(), true);
+  const jobs = [], run = store.readPool.run.bind(store.readPool);
+  store.readPool.run = (kind, ...rest) => { jobs.push(kind); return run(kind, ...rest); };
+  // Spying on store.all would turn the pool off (canUseReadPool), so watch the main connection's statements instead.
+  const prepare = store.db.prepare.bind(store.db), mainReads = [];
+  store.db.prepare = sql => { if (/FROM task_logs\b/.test(sql)) mainReads.push(sql); return prepare(sql); };
+  const detail = await new ProjectService(store, { call: async () => null }).detail('repo');
+  delete store.db.prepare;
+  assert.deepEqual(jobs, ['projects.recent_logs']);
+  assert.deepEqual(mainReads, [], 'no task_logs statement runs on the main thread');
+  assert.deepEqual(detail.commands.map(entry => entry.command), Array.from({ length: 20 }, (_, i) => `make ${38 - i * 2}`));
+  assert.deepEqual(detail.commands[0], { task_id: 'task', kind: 'review.pr', object_number: 7, created_at: 't38', command: 'make 38', exit_code: 0, timed_out: false, error: null });
+  assert.equal(recentProjectLogs(store, { repository_id: 'repo' }).length, 40, 'the same read runs synchronously without a pool');
 });
