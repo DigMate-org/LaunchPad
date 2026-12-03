@@ -582,19 +582,26 @@ test('the dispatch level hands work to a project only through its Manager: creat
   await done(f, await post(f.h, f.id, groupMessage('补充：优先修手机端')));
   const [, instruction] = observations(f.requests.at(-1));
   assert.equal(instruction.state, 'succeeded', JSON.stringify(instruction)); assert.equal(instruction.operation, 'task.instructions');
-  script = (body, res, seen) => !seen.length ? call(res, 'read_project_task', { repository: repo(101), task_id: task.id })
-    : seen.length === 1 ? call(res, 'manage_project_task', { repository: repo(101), task_id: task.id, operation: 'contract', contract: { ...contract, criteria: ['链接在桌面和手机上都能打开', '有回归测试'] }, expected_revision: seen[0].revision })
-    : seen.length === 2 ? call(res, 'read_project_task', { repository: repo(101), task_id: task.id })
-    : seen.length === 3 ? call(res, 'manage_project_task', { repository: repo(101), task_id: task.id, operation: 'cancel', expected_revision: seen[2].revision })
-    : say(res, '已取消。');
+  script = (body, res, seen) => {
+    const req = String(JSON.parse(body.messages[1].content).request ?? '');
+    if (req.includes('"event_type": "project_task_result"')) {
+      return say(res, `${repo(101)} 的「修复群聊卡片链接无法点击的问题」任务已取消。`);
+    }
+    return !seen.length ? call(res, 'read_project_task', { repository: repo(101), task_id: task.id })
+      : seen.length === 1 ? call(res, 'manage_project_task', { repository: repo(101), task_id: task.id, operation: 'contract', contract: { ...contract, criteria: ['链接在桌面和手机上都能打开', '有回归测试'] }, expected_revision: seen[0].revision })
+      : seen.length === 2 ? call(res, 'read_project_task', { repository: repo(101), task_id: task.id })
+      : seen.length === 3 ? call(res, 'manage_project_task', { repository: repo(101), task_id: task.id, operation: 'cancel', expected_revision: seen[2].revision })
+      : say(res, '已取消。');
+  };
   await done(f, await post(f.h, f.id, groupMessage('加上回归测试的要求，然后取消吧')));
-  const [, changed, , cancelled] = observations(f.requests.at(-1));
+  const [, changed, , cancelled] = observations(f.requests.find(r => observations(r).length === 4));
   assert.equal(changed.error, 'operation_not_allowed');
   assert.equal(cancelled.state, 'succeeded', JSON.stringify(cancelled)); assert.equal(cancelled.operation, 'task.cancel');
   assert.equal(f.h.store.get('SELECT status FROM tasks WHERE id=?', task.id).status, 'cancelled');
-  // The finished task reports back to the group that created it, and that report joins only this binding's context.
+  // The finished task wakes the group assistant to report back to the group, and that report joins only this binding's context.
   const report = await until(() => f.wire.sent.find(s => JSON.stringify(s.content).includes('已取消') && JSON.stringify(s.content).includes(repo(101))));
   assert.match(JSON.stringify(report.content), /修复群聊卡片链接|卡片/);
+  assert.ok(f.h.store.get("SELECT 1 FROM channel_service_turns WHERE chat_id=? AND source_message LIKE 'task_result:%' AND state='completed'", f.chat.id));
   // The local Feishu fixture names each sent message remote-<position>; read the scope of this report, not of earlier replies.
   const remote = 'remote-' + (f.wire.sent.indexOf(report) + 1);
   const scoped = await until(() => f.h.store.get('SELECT * FROM channel_message_scopes WHERE chat_id=? AND message_id=?', f.chat.id, remote));
@@ -713,7 +720,13 @@ test('a group timer hands work to the Manager like a message would; the task is 
   assert.equal(command.source_message, 'feishu:schedule:' + run.id); assert.equal(command.source_conversation, f.chat.id); assert.equal(command.principal_id, binding.principal_id);
   assert.equal(f.h.store.get('SELECT chat_id FROM channel_service_tasks WHERE task_id=?', receipt.result.id).chat_id, f.chat.id);
   await until(() => f.wire.sent.find(s => JSON.stringify(s.content).includes('定时任务「每周派活」') && JSON.stringify(s.content).includes('已交给 Manager')));
-  // The finished task reports back to the group although no message started it.
+  // The finished task wakes the group assistant to report back to the group although no message started it.
+  f.modelState.respond = async (body, res) => {
+    const req = String(JSON.parse(body.messages[1].content).request ?? '');
+    assert.match(req, /"event_type": "project_task_result"/);
+    assert.match(req, /"kind": "group_schedule"/);
+    return say(res, `${repo(101)} 的定时派发任务已取消。`);
+  };
   const task = receipt.result.id, current = (await f.admin('/api/management/query', 'POST', { operation: 'get_task', target: { project_id: '101', task_id: task }, arguments: {} })).value;
   const cancel = await f.admin('/api/management/commands', 'POST', { operation: 'task.cancel', target: { project_id: '101', task_id: task }, arguments: {}, expected_revision: current.revision,
     idempotency_key: 'cancel-scheduled-task', source_conversation: 'web', source_message: 'cancel-scheduled-task' });

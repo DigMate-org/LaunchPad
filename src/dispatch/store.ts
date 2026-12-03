@@ -23,6 +23,7 @@ import { assertManagedTask, assertTaskCaller, createManagedTask, eventTaskCaller
 import { ownIssue, recordBasis, type Basis } from './basis.js';
 import { scheduledCheckCriteria } from '../tasks/schedule-write.js';
 import { actionsDevelopmentAllowed } from '../actions/safety.js';
+import { summarizeTaskTitle } from '../tasks/summary.js';
 
 /**
  * Unified Object Manager dispatch (#1122).
@@ -1262,7 +1263,7 @@ function createGenericDispatchedTask(store: Store, event: Row, checked: Decision
   store.run(
     `INSERT INTO tasks(id,repository_id,kind,status,summary,unique_key,input,object_number,head_sha,source_delivery_id,created_at,updated_at)
      VALUES(?,?,'task.request','queued',?,?,?,?,?,?,?,?)`,
-    id, repo, goal.slice(0, 160), key, storedInput(store, savedInput, repo), objectNumber, headSha, event.delivery_id ?? null, now, now,
+    id, repo, summarizeTaskTitle(goal, 160), key, storedInput(store, savedInput, repo), objectNumber, headSha, event.delivery_id ?? null, now, now,
   );
   new TaskRecords(store).contract(id, contract as any);
   store.run('UPDATE tasks SET input=? WHERE id=?', storedInput(store, { ...savedInput, contract: new TaskRecords(store).get(id).contract }, repo), id);
@@ -1310,7 +1311,7 @@ function createOptionTask(store: Store, event: Row, option: CreateOption, decisi
   };
   const id = randomId(), now = new Date().toISOString();
   store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,unique_key,input,created_at,updated_at) VALUES(?,?,'task.request','queued',?,?,?,?,?)",
-    id, repo, goal.slice(0, 160), key, storedInput(store, { request: spec.request, contract, manager, ...issueFlag }, repo), now, now);
+    id, repo, summarizeTaskTitle(goal, 160), key, storedInput(store, { request: spec.request, contract, manager, ...issueFlag }, repo), now, now);
   new TaskRecords(store).contract(id, contract as any);
   store.run('UPDATE tasks SET input=? WHERE id=?', storedInput(store, { request: spec.request, contract: new TaskRecords(store).get(id).contract, manager, ...issueFlag }, repo), id);
   captureTaskConfiguration(store, id);

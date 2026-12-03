@@ -59,10 +59,12 @@ export function channelStorage(store: Store): void {
   // Serialize the migration for independent workers opening the same existing database.
   store.transaction(()=>{
     const resultColumns = store.all('PRAGMA table_info(channel_task_results)');
-    for (const [name, definition] of Object.entries({ state: "TEXT NOT NULL DEFAULT 'pending'", attempts: 'INTEGER NOT NULL DEFAULT 0', next_attempt: 'INTEGER NOT NULL DEFAULT 0', last_error: 'TEXT', outbox_id: 'TEXT' }))
+    for (const [name, definition] of Object.entries({ state: "TEXT NOT NULL DEFAULT 'pending'", attempts: 'INTEGER NOT NULL DEFAULT 0', next_attempt: 'INTEGER NOT NULL DEFAULT 0', last_error: 'TEXT', outbox_id: 'TEXT', turn_id: 'TEXT', snapshot_key: 'TEXT' }))
       if (!resultColumns.some(column => column.name === name)) store.db.exec(`ALTER TABLE channel_task_results ADD COLUMN ${name} ${definition}`);
     store.db.exec(`CREATE INDEX IF NOT EXISTS channel_task_result_pending ON channel_task_results(state,next_attempt,id);
-      CREATE INDEX IF NOT EXISTS channel_task_result_outbox ON channel_task_results(outbox_id) WHERE outbox_id IS NOT NULL;`);
+      CREATE INDEX IF NOT EXISTS channel_task_result_outbox ON channel_task_results(outbox_id) WHERE outbox_id IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS channel_task_result_task ON channel_task_results(task_id,id);
+      CREATE INDEX IF NOT EXISTS channel_task_result_turn ON channel_task_results(turn_id) WHERE turn_id IS NOT NULL;`);
   });
   if (!store.all('PRAGMA table_info(channel_sessions)').some(c => c.name === 'context_revision'))
     store.db.exec('ALTER TABLE channel_sessions ADD COLUMN context_revision INTEGER NOT NULL DEFAULT 0');

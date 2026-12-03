@@ -14,6 +14,7 @@ import type { Store } from '../storage/database.js';
 import { randomId } from '../core/security.js';
 import {retryContext} from './retries.js';
 import { TASK_STEP_HISTORY_TYPES, taskStepFacts } from './step-history.js';
+import { summarizeTaskTitle } from './summary.js';
 import { createHash } from 'node:crypto';
 
 export interface Contract { goal: string; scope: string[]; constraints?: string[]; criteria: string[]; endpoint: string | null; source: unknown; completeness?: string }
@@ -235,7 +236,7 @@ export class TaskRecords {
           child=randomId();const now=new Date().toISOString();
           const input={request:residual.goal,contract:{goal:residual.goal,scope:current.contract.scope,criteria:residual.criteria,endpoint:'artifact',completeness:'inherited',source:{parent_task:id,parent_revision:current.revision,candidate_id:candidateId,residual:residual.key}},
             parent_task:id,residual,followup_plan:{...decision,...(target&&completedFollowupTarget(target)?{action:'recurrence'}:{})},authorization:'inherited; no additional publication or merge rights'};
-          this.store.run(`INSERT INTO tasks(id,repository_id,kind,status,summary,unique_key,input,source_task_id,created_at,updated_at,priority) VALUES(?,?,'task.request','queued',?,?,?,?,?,?,?)`,child,task.repository_id,residual.goal,`residual:${id}:${candidateId}:${residual.key}`,storedInput(this.store,input,String(task.repository_id)),id,now,now,decision.priority);
+          this.store.run(`INSERT INTO tasks(id,repository_id,kind,status,summary,unique_key,input,source_task_id,created_at,updated_at,priority) VALUES(?,?,'task.request','queued',?,?,?,?,?,?,?)`,child,task.repository_id,summarizeTaskTitle(residual.goal,160),`residual:${id}:${candidateId}:${residual.key}`,storedInput(this.store,input,String(task.repository_id)),id,now,now,decision.priority);
           this.store.run('UPDATE task_records SET contract=? WHERE task_id=?',JSON.stringify(input.contract),child);
           captureTaskConfiguration(this.store,child);
           const assessed=!String(followupPlan?.manager_ref).startsWith('framework:');

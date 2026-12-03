@@ -22,6 +22,7 @@ import { assertCeiling } from '../projects/ceiling.js';
 import { recordBasis, requestBasis } from '../dispatch/basis.js';
 import { cancelTaskEventSubscription } from './event-subscriptions.js';
 import { resolvedTaskCandidate, storedInput, taskInput } from '../storage/payloads.js';
+import { summarizeTaskTitle } from './summary.js';
 
 export interface NormalizedTaskTarget {
   type: 'issue' | 'pr' | 'branch' | 'commit';
@@ -254,7 +255,7 @@ export class TaskCommands {
       this.store.transaction(()=>{createManagedTask(this.store,caller??operatorTaskCaller(this.store,user,String(input.repository_id)),requestedExecutor,executor=>{
         // A unified team task stores no executor_role (optional suggested_role is advisory only).
         const saved={generic:true,delivery:null,...(input.intent?{intent:input.intent}:{}),...(taskTarget?{target:taskTarget}:{}),...(suggestedRole&&team?{suggested_role:suggestedRole}:{}),...(executor&&!team?{executor_role:executor}:{})};
-        this.store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,input,unique_key,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)",id,input.repository_id as string,kind,input.execute===false?'paused':'queued',(input.request as string).slice(0,160),objectNumber,storedInput(this.store,{request:input.request,contract,...saved},input.repository_id as string),key,now,now);
+        this.store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,input,unique_key,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)",id,input.repository_id as string,kind,input.execute===false?'paused':'queued',summarizeTaskTitle(input.request,160),objectNumber,storedInput(this.store,{request:input.request,contract,...saved},input.repository_id as string),key,now,now);
         try {new TaskRecords(this.store).contract(id,{...contract,source:{type:'request',actor:user.id},completeness:'explicit'});}catch{fail(400,'invalid_task_contract');}
         // Persist the authoritative validated contract for executor recovery.
         this.store.run('UPDATE tasks SET input=? WHERE id=?',storedInput(this.store,{request:input.request,contract:new TaskRecords(this.store).get(id).contract,...saved},input.repository_id as string),id);

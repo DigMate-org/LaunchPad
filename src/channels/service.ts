@@ -34,6 +34,7 @@ import { ChannelMembers } from './members.js';
 import { MentionGate } from './mentions.js';
 import { chatProfile } from './profiles.js';
 import { isPaused, safeShutdown } from '../maintenance/safe-shutdown.js';
+import { buildServiceTaskCallbackRequest, formatTaskResultCardText, isNonRetryableAssistantError, MAX_SERVICE_TASK_CALLBACK_ATTEMPTS, type ServiceTaskSourceRef } from './task-results.js';
 
 const errorCode = (error: unknown) => error instanceof HttpError || error instanceof TaskError ? error.code : 'channel_processing_failed';
 const privateMessageText = (content: string) => content.length > 14000 ? content.slice(0, 14000)
@@ -80,6 +81,7 @@ export class ChannelService {
   readonly members: ChannelMembers;
   readonly cards: ChannelInteractiveCards;
   private readonly business = new Map<string,Promise<void>>();
+  private readonly taskResultRuns = new Map<number,Promise<void>>();
   // GitHub checks Feishu turns started (#846), and when the latest one of each principal ended.
   private readonly renewals = new Map<string,Promise<void>>();
   private readonly renewed = new Map<string,number>();
@@ -242,9 +244,10 @@ export class ChannelService {
       const binding = store.get('SELECT * FROM channel_service_bindings WHERE principal_id=?', command.principal_id);
       const source = store.get(`SELECT * FROM channel_inbox WHERE conversation_id=? AND ${binding ? '' : 'message_id IS NOT NULL AND '}id=?`,
         command.source_conversation, String(command.source_message).replace(/^feishu:/, ''));
-      // A group's timer run (#330) is its source the way a message is: the run must be live and belong to this group.
+      // A group's timer run (#330) or task-result callback (#1544) is its source the way a message is: the run must be live and belong to this group.
       const run = String(command.source_message).replace(/^feishu:/, '');
       if (binding && !source && run.startsWith('schedule:')) { this.schedules.sourceOfCommand(command, run.slice(9)); this.serviceBindings.guardCommand(binding, command); return; }
+      if (binding && !source && run.startsWith('task_result:')) { this.sourceOfTaskResultCommand(command, run); this.serviceBindings.guardCommand(binding, command); return; }
       if (!source) fail(403, 'channel_command_source_required');
       const e = store.secrets.open(source!.payload, 'channel-event:' + source!.id) as unknown as ChannelEvent;
       this.source(e);
@@ -263,6 +266,18 @@ export class ChannelService {
     // An interrupted model turn must be inspected in Web, never submitted again on restart.
     store.run("UPDATE channel_inbox SET state='failed',error='interrupted_check_operation' WHERE state='running'");
     store.run("UPDATE channel_outbox SET state='retry',last_error='delivery_interrupted' WHERE state='sending'");
+    // Recover group task-result callbacks left in flight across a restart (#1544): completed/paused turns replay or resume
+    // without spending an attempt; interrupted turns retry within the bounded budget before degrading to a structured card.
+    for (const row of store.all("SELECT id,turn_id FROM channel_task_results WHERE state='running'")) {
+      const latestTurn = (row.turn_id ? store.get('SELECT state FROM channel_service_turns WHERE id=?', row.turn_id) : undefined)
+        ?? store.get('SELECT state FROM channel_service_turns WHERE source_message=? OR source_message LIKE ? ORDER BY created_at DESC,rowid DESC LIMIT 1',
+          'task_result:' + row.id, 'task_result:' + row.id + ':r%');
+      if (latestTurn && ['completed', 'paused'].includes(String(latestTurn.state))) {
+        store.run("UPDATE channel_task_results SET state='pending',next_attempt=0 WHERE id=? AND state='running'", row.id);
+      } else {
+        store.run("UPDATE channel_task_results SET state='pending',attempts=attempts+1,last_error='task_result_interrupted',next_attempt=0 WHERE id=? AND state='running'", row.id);
+      }
+    }
   }
   start(): void {
     for (const chat of this.store.all("SELECT h.id FROM channel_chats h JOIN channel_connectors c ON c.id=h.connector_id WHERE h.state='active' AND c.enabled=1 AND c.app_id=h.app_id AND c.installation_tenant=h.installation_tenant")) this.ledger.resync(chat.id);
@@ -325,7 +340,7 @@ export class ChannelService {
     console.warn(`[channels] missed message ${message.message_id} in chat ${chat.id} recovered by history sync ${Math.round(age / 1000)} s after it was sent: ${fresh ? 'answering it late' : 'too old to answer'}`);
   }
   close(): void { this.stopped = true; this.topicSummaries.close(); this.schedules.close(); this.reactions.close(); this.serviceSessions.stop(); this.historySync.close(); this.employees.close(); clearInterval(this.timer); clearInterval(this.syncTimer); }
-  async drain():Promise<void>{await Promise.allSettled([...this.business.values(),this.topicSummaries.drain(),this.reactions.drain(),this.schedules.drain()]);}
+  async drain():Promise<void>{await Promise.allSettled([...this.business.values(),...this.taskResultRuns.values(),this.topicSummaries.drain(),this.reactions.drain(),this.schedules.drain()]);}
   /** Console readers of a chat's local history: platform managers, its binding's managers, the personal owner or a legacy maintainer. */
   authorizeHistory(actor:ActorContext,id:string):void{
     if(this.serviceBindings.canView(actor,id))return;
@@ -580,7 +595,9 @@ export class ChannelService {
       chat_id: chat.chat_id, chat_type: chat.chat_type, message_id: '', event_id: '', thread_id: '', created_at: Date.now(), kind: 'message', content: '' };
   }
   /** Queues a card to a chat once per key; the protection is checked again right before sending. */
-  post(chat: Row, message: string, key: string, source: string, protection: Json): string { return this.queue(this.chatEvent(chat), card(message), key, source, protection); }
+  post(chat: Row, message: string, key: string, source: string, protection: Json, replyTarget?: ResolvedReplyTarget): string {
+    return this.queue(this.chatEvent(chat), card(message), key, source, protection, false, false, undefined, [], replyTarget);
+  }
   personalCardFence(chat: Row, principalId: string): string {
     return digest(JSON.stringify(['personal-card', chat.id, principalId, revision(this.store, principalId), chat.context_revision]));
   }
@@ -597,7 +614,7 @@ export class ChannelService {
     return { content: rendered.card, fallback_text: staged.fallback_text || rendered.summary };
   }
   /** Queues a rich Feishu Card JSON 2.0 (static or interactive) to a chat once per key. */
-  postCard(chat: Row, staged: StagedFeishuCard, key: string, source: string, protection: Json, owner: { kind: 'personal' | 'group'; id: string; fence: string }, options?: { footerNote?: string; consoleUrl?: string }): string {
+  postCard(chat: Row, staged: StagedFeishuCard, key: string, source: string, protection: Json, owner: { kind: 'personal' | 'group'; id: string; fence: string }, options?: { footerNote?: string; consoleUrl?: string; replyTarget?: ResolvedReplyTarget }): string {
     return this.queueRichCard(this.chatEvent(chat), chat, staged, key, source, protection, owner, options);
   }
   private queueRichCard(e: ChannelEvent, chat: Row, staged: StagedFeishuCard, key: string, source: string, protection: Json, owner: { kind: 'personal' | 'group'; id: string; fence: string }, options?: { resources?: string[]; replyTarget?: ResolvedReplyTarget; footerNote?: string; consoleUrl?: string }): string {
@@ -1046,6 +1063,10 @@ export class ChannelService {
           this.serviceBindings.assertUsable(binding!);
           if(!this.serviceBindings.reachable(binding!,protection.project_id,['tasks.read']))fail(403,'channel_service_scope_paused');
           const task=this.store.get('SELECT * FROM tasks WHERE id=?',protection.task_id);if(!task)fail(404,'task_not_found');this.resultAuthority(task!);
+          if(protection.turn_id){
+            if(binding!.revision!==protection.binding_revision)fail(409,'conversation_source_changed');
+            this.serviceTurnLive(protection);
+          }
           return;
         }
         // Groups are no longer sent a capability card when their binding changes (#1123 follow-up): the bot speaks in a group
@@ -1077,7 +1098,7 @@ export class ChannelService {
         const rootId=part.reply_to?String(replied?.root_id||part.reply_to):'';
         const threadId=part.reply_to&&part.reply_in_thread?String(part.reply_thread_id||replied?.thread_id||''):'';
         this.ledger.merge(chat,{message_id:remote,sender_id:c.bot_open_id,sender_tenant:c.installation_tenant,sender_type:'app',message_type:part.message_type??'interactive',content,raw_content:JSON.stringify(part.content),created_at:Date.now(),updated_at:Date.now(),parent_id:parentId,root_id:rootId,thread_id:threadId,deleted:false},'live');
-        const fence=protection.kind==='service_task'?this.serviceBindings.fence(chat.id):protection.source_fence;
+        const fence=protection.source_fence??this.serviceBindings.fence(chat.id);
         this.store.run('INSERT OR REPLACE INTO channel_message_scopes VALUES(?,?,?,?)',chat.id,remote,['service_binding','service_task','channel_schedule'].includes(protection.kind)?bindingScope(protection.binding_id):protection.project_id,fence);
       });
       // A private timer's result is a personal reply: it is not part of any group's context.
@@ -1112,9 +1133,15 @@ export class ChannelService {
    * gate that admits nobody, so their mentions read as plain text.
    */
   private async mentionGate(event: ChannelEvent, protection: Json | undefined, text: string): Promise<MentionGate> {
-    const own = protection?.kind === 'service_binding' || protection?.kind === 'channel_schedule' && !!protection.binding_id;
+    const own = protection?.kind === 'service_binding'
+      || protection?.kind === 'channel_schedule' && !!protection.binding_id
+      || protection?.kind === 'service_task' && !!protection.turn_id;
     const chat = own && event.chat_type === 'group' ? this.store.get('SELECT * FROM channel_chats WHERE id=?', String(protection!.chat_id)) : undefined;
-    return chat ? this.members.mentionGate(chat, event.actor_id ? { id: event.actor_id, tenant: event.actor_tenant } : undefined, text) : new MentionGate();
+    const req = protection?.requester && typeof protection.requester === 'object' ? protection.requester as { id?: unknown; tenant?: unknown } : undefined;
+    const sender = event.actor_id
+      ? { id: event.actor_id, tenant: event.actor_tenant }
+      : (typeof req?.id === 'string' && req.id ? { id: req.id, tenant: String(req.tenant ?? '') } : undefined);
+    return chat ? this.members.mentionGate(chat, sender, text) : new MentionGate();
   }
   /** One durable receipt and UUID per text chunk/resource. Uploading again is safe; sending an unknown part outside its dedup window is not. */
   private async sendParts(row:Row,event:ChannelEvent,delivery:ChannelDelivery,protection:Json|undefined,guard:()=>void,record?:(remote:string,part:ChannelDelivery)=>void):Promise<string>{
@@ -1317,9 +1344,22 @@ export class ChannelService {
       this.processTaskResults();
     } finally { this.busy = false; }
   }
-  /** Pending results have independent retry clocks; a failing old result never blocks later cards. */
+  /** Pending results have independent retry clocks; a failing old result never blocks later cards or other groups. */
   private processTaskResults():void {
     for(const event of this.store.all("SELECT * FROM channel_task_results WHERE id>(SELECT sequence FROM channel_result_cursor WHERE id=1) AND state='pending' AND next_attempt<=? ORDER BY id LIMIT 50",Date.now())){
+      if(this.stopped)break;
+      const serviceLink=this.store.get('SELECT * FROM channel_service_tasks WHERE task_id=?',event.task_id);
+      if(serviceLink){
+        let launch:(()=>void)|undefined;
+        try{this.store.transaction(()=>{launch=this.prepareServiceTaskResult(event,serviceLink);});}
+        catch(error){
+          try{this.resultFailure(event,error,!this.retryResult(error),'queue');}
+          catch{console.error('channel_result_failure_record_failed',{task_id:event.task_id,result_id:event.id,error_code:errorCode(error)});break;}
+        }
+        // Start immediately so exclusive(chat.id) marks this group busy before any later event for the same chat runs.
+        if(launch&&!this.stopped)launch();
+        continue;
+      }
       try{this.store.transaction(()=>{
         const outbox=this.queueTaskResult(event);
         this.store.run('UPDATE channel_task_results SET state=?,outbox_id=?,last_error=NULL WHERE id=?',outbox?'queued':'suppressed',outbox??null,event.id);
@@ -1337,7 +1377,7 @@ export class ChannelService {
       this.store.run("UPDATE channel_task_results SET state='delivered' WHERE state='queued' AND outbox_id IN (SELECT id FROM channel_outbox WHERE state='sent')");
       this.store.run("UPDATE channel_task_results SET state='suppressed' WHERE state='queued' AND outbox_id IN (SELECT id FROM channel_outbox WHERE state='failed')");
       this.store.run(`UPDATE channel_result_cursor SET sequence=max(sequence,coalesce(
-        (SELECT min(id)-1 FROM channel_task_results WHERE id>sequence AND state IN ('pending','queued')),
+        (SELECT min(id)-1 FROM channel_task_results WHERE id>sequence AND state IN ('pending','running','queued')),
         (SELECT max(id) FROM channel_task_results),sequence)) WHERE id=1`);
     });
   }
@@ -1358,11 +1398,16 @@ export class ChannelService {
     // A private-chat result (#844) stops for reasons its creator can act on; name them instead of the bare code.
     const personal=this.store.get('SELECT 1 FROM channel_personal_tasks WHERE task_id=?',event.task_id)?personalResultReasons[code]:undefined;
     new TaskRecords(this.store).history(event.task_id,'channel_result_delivery',{result_id:event.id,task_id:event.task_id,channel:destination?.id??null,connector_id:destination?.connector_id??null,state,error_code:code||null,phase,
-      message:state==='delivered'?'结果已发送到飞书'+(destination?.chat_type==='p2p'?'私聊':'群'):state==='retry'?'结果投递失败，稍后重试':personal?'结果未投递：'+personal:code==='task_result_authority_changed'?'结果未投递：权限已变化':code==='task_result_destination_unavailable'?'结果未投递：目标或权限不可用':'结果未投递：'+code+'（已停止自动重试）'});
+      message:state==='delivered'?'结果已发送到飞书'+(destination?.chat_type==='p2p'?'私聊':'群')
+        :state==='silent'?'群聊助手已接收任务结果并选择静默（未打扰群聊）'
+        :state==='fallback'?'群聊助手回报失败，已降级发送结构化结果卡片'+(code?'（'+code+'）':'')
+        :state==='retry'?'结果投递失败，稍后重试'
+        :personal?'结果未投递：'+personal
+        :code==='task_result_authority_changed'?'结果未投递：权限已变化'
+        :code==='task_result_destination_unavailable'?'结果未投递：目标或权限不可用'
+        :'结果未投递：'+code+'（已停止自动重试）'});
   }
   private queueTaskResult(event:Row):string|undefined {
-    const link=this.store.get('SELECT * FROM channel_service_tasks WHERE task_id=?',event.task_id);
-    if(link)return this.serviceTaskResult(link);
     const personal=this.store.get('SELECT * FROM channel_personal_tasks WHERE task_id=?',event.task_id);
     if(personal)return this.personalTaskResult(personal);
     const task=this.store.get(`SELECT t.*,o.conversation_id,o.principal_id,o.source_message FROM tasks t JOIN task_origins o ON o.task_id=t.id
@@ -1383,30 +1428,288 @@ export class ChannelService {
     let summary='';try{const result=JSON.parse(task.result??'null');summary=String(result?.summary??result?.report?.summary??result?.pr_url??'');}catch{}
     return this.queue(source,card(`任务 ${task.id}\n状态：${task.status}\n${summary||task.summary}${task.error_code?'\n原因：'+task.error_code:''}`,`${this.options.origin??''}/#/tasks/${encodeURIComponent(task.id)}`),key,task.source_message,protection);
   }
-  /** A task a group delegated reports back to that group, only while the binding may still see its repository. */
-  private serviceTaskResult(link:Row):string|undefined{
+  private serviceTaskSnapshotKey(task:Row):string {
+    return 'service-task-result:'+task.id+':'+digest(JSON.stringify([task.status,task.result,task.error_code,this.store.get('SELECT revision FROM task_records WHERE task_id=?',task.id)?.revision]));
+  }
+  /** Authorizes a management command issued during a live task-result callback turn (#1544). */
+  private sourceOfTaskResultCommand(command:Row,run:string):void {
+    const match=/^task_result:(\d+)(?::r\d+)?$/.exec(run);
+    if(!match)fail(403,'channel_command_source_required');
+    const row=this.store.get(`SELECT r.id,r.state,r.task_id,s.chat_id,s.binding_id FROM channel_task_results r
+      JOIN channel_service_tasks s ON s.task_id=r.task_id WHERE r.id=?`,Number(match![1]));
+    if(!row||row.state!=='running'||row.chat_id!==command.source_conversation)fail(403,'channel_command_source_required');
+    const chat=this.store.get("SELECT * FROM channel_chats WHERE id=? AND state='active'",row!.chat_id);
+    if(!chat)fail(403,'channel_chat_inactive');
+    const binding=this.serviceBindings.get(chat!.id);
+    if(!binding||binding.id!==row!.binding_id)fail(403,'channel_service_binding_disabled');
+    this.serviceBindings.assertUsable(binding!);
+  }
+  private verifyServiceTaskAuthority(link:Row):{task:Row;chat:Row;binding:Row} {
+    const chat=this.store.get("SELECT * FROM channel_chats WHERE id=? AND state='active'",link.chat_id);
+    if(!chat)return fail(403,'channel_chat_inactive');
+    this.connector(chat.connector_id);
+    const binding=this.serviceBindings.get(chat.id);
+    if(!binding||binding.id!==link.binding_id)return fail(403,'channel_service_binding_disabled');
+    this.serviceBindings.assertUsable(binding);
+    const task=this.store.get("SELECT * FROM tasks WHERE id=? AND status IN ('completed','succeeded','pr_opened','cancelled','failed')",link.task_id);
+    if(!task)return fail(404,'task_not_found');
+    if(!this.serviceBindings.reachable(binding,task.repository_id,['tasks.read']))return fail(403,'channel_service_scope_paused');
+    this.resultAuthority(task);
+    return {task,chat,binding};
+  }
+  private resolveTaskResultSourceMessage(chatId:string,eventId:number,bindingId:string,fence:string):string {
+    const base='task_result:'+eventId;
+    const turns=this.store.all(
+      'SELECT source_message,binding_id,fence,state,reply FROM channel_service_turns WHERE chat_id=? AND (source_message=? OR source_message LIKE ?) ORDER BY created_at DESC,rowid DESC',
+      chatId,base,base+':r%',
+    );
+    if(!turns.length)return base;
+    const latest=turns[0]!;
+    if(latest.binding_id===bindingId&&latest.fence===fence&&((latest.state==='completed'&&latest.reply)||latest.state==='paused')){
+      return String(latest.source_message);
+    }
+    return `${base}:r${turns.length}`;
+  }
+  private resolveServiceTaskSourceRef(chat:Row,link:Row):{ref:ServiceTaskSourceRef;requester?:{id:string;tenant:string}} {
+    const source=String(link.source_message??'');
+    if(source.startsWith('schedule:')){
+      const runId=source.slice(9);
+      const row=this.store.get('SELECT s.name FROM channel_schedule_runs r JOIN channel_schedules s ON s.id=r.schedule_id WHERE r.id=?',runId);
+      return {ref:{kind:'group_schedule',schedule_run_id:runId,schedule_name:row?.name?String(row.name):null}};
+    }
+    if(source.startsWith('task_result:'))return {ref:{kind:'task_result'}};
+    const receipt=this.store.get('SELECT payload FROM channel_inbox WHERE id=?',source);
+    if(!receipt)return {ref:{kind:'unknown'}};
+    try{
+      const original=this.store.secrets.open(receipt.payload,'channel-event:'+source) as unknown as ChannelEvent;
+      const stored=original.message_id
+        ? this.store.get('SELECT parent_id,root_id,thread_id,deleted,sensitive FROM channel_messages WHERE chat_id=? AND message_id=?',chat.id,original.message_id)
+        : undefined;
+      const visible=Boolean(stored&&!stored.deleted&&!stored.sensitive);
+      const senderName=original.actor_id?this.members.namer(chat)({id:original.actor_id,tenant:original.actor_tenant}):undefined;
+      const relations=messageRelationFields({
+        parent_id:stored?.parent_id||original.parent_id,
+        root_id:stored?.root_id||original.root_id,
+        thread_id:stored?.thread_id||original.thread_id,
+      });
+      return {
+        ref:{
+          kind:'group_message',
+          ...(original.message_id?{message_id:original.message_id}:{}),
+          ...(original.actor_id?{sender_id:original.actor_id}:{}),
+          ...(senderName?{sender_name:senderName}:{}),
+          ...relations,
+          visible_in_ledger:visible,
+        },
+        ...(original.actor_id?{requester:{id:original.actor_id,tenant:original.actor_tenant}}:{}),
+      };
+    }catch{
+      return {ref:{kind:'unknown'}};
+    }
+  }
+  /** Synchronous pre-flight check & atomic claim for a group-delegated task result callback (#1544). */
+  private prepareServiceTaskResult(event:Row,link:Row):(()=>void)|undefined {
     const task=this.store.get("SELECT * FROM tasks WHERE id=? AND status IN ('completed','succeeded','pr_opened','cancelled','failed')",link.task_id);
     const chat=this.store.get("SELECT * FROM channel_chats WHERE id=? AND state='active'",link.chat_id);
-    if(!task||!chat)return;
-    const key='service-task-result:'+task.id+':'+digest(JSON.stringify([task.status,task.result,task.error_code,this.store.get('SELECT revision FROM task_records WHERE task_id=?',task.id)?.revision]));
-    const existing=this.store.get('SELECT id FROM channel_outbox WHERE idempotency_key=?',key);if(existing)return existing.id;
+    const suppress=(code='task_result_destination_unavailable')=>{
+      this.store.run("UPDATE channel_task_results SET state='suppressed',outbox_id=NULL,last_error=? WHERE id=?",code==='task_result_destination_unavailable'?null:code,event.id);
+      this.resultHistory(event,'suppressed',code,'queue');
+    };
+    if(!task||!chat){suppress();return;}
+    const snapshotKey=this.serviceTaskSnapshotKey(task);
+    const existingOutbox=this.store.get('SELECT id,state FROM channel_outbox WHERE idempotency_key=?',snapshotKey);
+    if(existingOutbox){
+      const nextState=existingOutbox.state==='sent'?'delivered':existingOutbox.state==='failed'?'suppressed':'queued';
+      this.store.run('UPDATE channel_task_results SET state=?,outbox_id=?,snapshot_key=?,last_error=NULL WHERE id=?',nextState,existingOutbox.id,snapshotKey,event.id);
+      return;
+    }
+    const sibling=this.store.get(
+      "SELECT id,state,outbox_id,turn_id FROM channel_task_results WHERE task_id=? AND snapshot_key=? AND id<>? AND state IN ('running','queued','delivered','silent') ORDER BY id ASC LIMIT 1",
+      task.id,snapshotKey,event.id,
+    );
+    if(sibling){
+      if(sibling.state==='running')return;
+      if(sibling.state==='silent'){
+        this.store.run("UPDATE channel_task_results SET state='silent',turn_id=?,snapshot_key=?,last_error=NULL WHERE id=?",sibling.turn_id??null,snapshotKey,event.id);
+        return;
+      }
+      this.store.run('UPDATE channel_task_results SET state=?,outbox_id=?,turn_id=?,snapshot_key=?,last_error=NULL WHERE id=?',
+        sibling.state,sibling.outbox_id??null,sibling.turn_id??null,snapshotKey,event.id);
+      return;
+    }
     const binding=this.serviceBindings.get(chat.id);
-    if(!binding||binding.id!==link.binding_id)return;
+    if(!binding||binding.id!==link.binding_id){suppress();return;}
     this.serviceBindings.assertUsable(binding);
-    if(!this.serviceBindings.reachable(binding,task.repository_id,['tasks.read']))return;
+    if(!this.serviceBindings.reachable(binding,task.repository_id,['tasks.read'])){suppress();return;}
     this.resultAuthority(task);
-    // A task a group's timer delegated (#330) has no source message; its result goes to the same group.
-    const receipt=this.store.get('SELECT payload FROM channel_inbox WHERE id=?',link.source_message);if(!receipt&&!String(link.source_message).startsWith('schedule:'))return;
-    const original=receipt?this.store.secrets.open(receipt.payload,'channel-event:'+link.source_message) as unknown as ChannelEvent:this.chatEvent(chat),c=this.connector(chat.connector_id);
-    return this.queue({...original,connector_id:c.id,connector_revision:c.revision},this.taskResultCard(task),
-      key,link.source_message,{kind:'service_task',chat_id:chat.id,binding_id:binding.id,project_id:task.repository_id,task_id:task.id,source_message:link.source_message});
+    this.connector(chat.connector_id);
+    const isSystemSource=String(link.source_message).startsWith('schedule:')||String(link.source_message).startsWith('task_result:');
+    const receipt=isSystemSource?undefined:this.store.get('SELECT payload FROM channel_inbox WHERE id=?',link.source_message);
+    if(!isSystemSource&&!receipt){suppress();return;}
+    // Safe shutdown (#1463) and per-chat serialization: defer cleanly until idle without counting as a retry failure.
+    if(safeShutdown.pausing||this.chatBusy(chat.id)||this.taskResultRuns.has(Number(event.id)))return;
+    const claimed=this.store.run("UPDATE channel_task_results SET state='running',snapshot_key=?,last_error=NULL WHERE id=? AND state='pending'",snapshotKey,event.id);
+    if(!claimed.changes)return;
+    return ()=>this.startServiceTaskResult({...event,state:'running',snapshot_key:snapshotKey},link,chat,snapshotKey);
   }
-  /** What a group or private chat is told about a finished task: its repository, title, state, summary, PR and failure code. */
-  private taskResultCard(task:Row):Json{
-    const name=this.store.get('SELECT full_name FROM repositories WHERE id=?',task.repository_id)?.full_name??task.repository_id;
-    const state=({completed:'已完成',succeeded:'已完成',pr_opened:'已提交 PR',cancelled:'已取消',failed:'失败'} as Record<string,string>)[task.status]??task.status;
-    let summary='',pr='';try{const result=JSON.parse(task.result??'null');summary=String(result?.summary??result?.report?.summary??result?.pr_url??'');pr=String(result?.pr_url??'');}catch{}
-    return card(`${name} 的任务「${task.summary}」${state}${summary?'\n'+summary:''}${pr&&pr!==summary?'\nPR：'+pr:''}${task.error_code?'\n原因：'+task.error_code:''}`,`${this.options.origin??''}/#/tasks/${encodeURIComponent(task.id)}`);
+  private startServiceTaskResult(event:Row,link:Row,chat:Row,snapshotKey:string):void {
+    const eventId=Number(event.id);
+    const run=this.exclusive(String(chat.id),()=>this.executeServiceTaskResult(event,link,snapshotKey))
+      .catch(error=>{
+        if(this.stopped)return;
+        console.error('channel_service_task_callback_unexpected_error',{task_id:link.task_id,result_id:eventId,error_code:errorCode(error)});
+      })
+      .finally(()=>{this.taskResultRuns.delete(eventId);});
+    this.taskResultRuns.set(eventId,run);
+  }
+  /** Runs one group assistant callback turn for a delegated project task result, with graceful fallback card (#1544). */
+  private async executeServiceTaskResult(event:Row,link:Row,initialSnapshotKey:string):Promise<void> {
+    const eventId=Number(event.id);
+    let completedTurnId:string|null=null;
+    try{
+      const initial=this.verifyServiceTaskAuthority(link);
+      await this.renewal(this.serviceBindings.grants(initial.binding).map(g=>String(g.grantor_id)));
+      if(this.stopped)return;
+      const {task,chat,binding}=this.verifyServiceTaskAuthority(link);
+      const snapshotKey=this.serviceTaskSnapshotKey(task);
+      if(snapshotKey!==initialSnapshotKey){
+        this.store.run("UPDATE channel_task_results SET snapshot_key=? WHERE id=? AND state='running'",snapshotKey,eventId);
+      }
+      const existingOutbox=this.store.get('SELECT id,state FROM channel_outbox WHERE idempotency_key=?',snapshotKey);
+      if(existingOutbox){
+        const nextState=existingOutbox.state==='sent'?'delivered':existingOutbox.state==='failed'?'suppressed':'queued';
+        this.store.run("UPDATE channel_task_results SET state=?,outbox_id=?,snapshot_key=?,last_error=NULL WHERE id=? AND state='running'",
+          nextState,existingOutbox.id,snapshotKey,eventId);
+        return;
+      }
+      const sibling=this.store.get(
+        "SELECT id,state,outbox_id,turn_id FROM channel_task_results WHERE task_id=? AND snapshot_key=? AND id<>? AND state IN ('queued','delivered','silent') ORDER BY id ASC LIMIT 1",
+        task.id,snapshotKey,eventId,
+      );
+      if(sibling){
+        this.store.run("UPDATE channel_task_results SET state=?,outbox_id=?,turn_id=?,snapshot_key=?,last_error=NULL WHERE id=? AND state='running'",
+          sibling.state,sibling.state==='silent'?null:sibling.outbox_id??null,sibling.turn_id??null,snapshotKey,eventId);
+        return;
+      }
+      const guard=()=>{
+        if(this.stopped)fail(409,'channel_stopped');
+        const currentEvent=this.store.get('SELECT state FROM channel_task_results WHERE id=?',eventId);
+        if(!currentEvent||currentEvent.state!=='running')fail(409,'task_result_run_inactive');
+        const current=this.verifyServiceTaskAuthority(link);
+        if(current.binding.revision!==binding.revision)fail(409,'conversation_source_changed');
+      };
+      guard();
+
+      const priorCounts=this.store.get(
+        `SELECT count(*) AS total, sum(CASE WHEN state IN ('delivered','queued') THEN 1 ELSE 0 END) AS posted
+         FROM channel_task_results
+         WHERE task_id=? AND id<? AND state IN ('delivered','queued','silent')
+           AND (snapshot_key IS NULL OR snapshot_key<>?)`,
+        task.id,eventId,snapshotKey,
+      );
+      const previousReports=Number(priorCounts?.total??0);
+      const previousPostedReports=Number(priorCounts?.posted??0);
+      const {ref:sourceRef,requester}=this.resolveServiceTaskSourceRef(chat,link);
+      const callback=buildServiceTaskCallbackRequest({
+        store:this.store,task,origin:this.options.origin,previousReports,previousPostedReports,sourceRef,
+      });
+
+      const fence=this.serviceBindings.fence(chat.id);
+      const turnSource=this.resolveTaskResultSourceMessage(String(chat.id),eventId,String(binding.id),fence);
+      const result=await this.serviceSessions.run({
+        chat,binding,source_message:turnSource,request:callback.request,allowSilence:true,
+        taskResult:{event_id:eventId,task_id:String(task.id),repository:callback.repoName,guard,...(requester?{requester}:{})},
+      });
+      completedTurnId=result.id;
+      this.store.run("UPDATE channel_task_results SET turn_id=? WHERE id=? AND state='running'",result.id,eventId);
+
+      guard();
+      if(!result.silent&&!result.message.trim()&&!result.card)fail(502,'conversation_reply_invalid');
+      const replyTarget=!result.silent&&result.reply_target
+        ? revalidateReplyTarget(this.store,String(chat.id),result.reply_target,{projects:[bindingScope(String(binding.id))],fence:result.fence})
+        : undefined;
+      const protection:Json={kind:'service_task',chat_id:chat.id,binding_id:binding.id,binding_revision:binding.revision,
+        project_id:task.repository_id,task_id:task.id,source_message:link.source_message,turn_id:result.id,source_fence:result.fence,
+        ...(requester?{requester}:{})};
+
+      this.store.transaction(()=>{
+        guard();
+        let outbox:string|undefined;
+        if(result.silent){
+          this.store.run("UPDATE channel_task_results SET state='silent',outbox_id=NULL,turn_id=?,snapshot_key=?,last_error=NULL WHERE id=? AND state='running'",
+            result.id,snapshotKey,eventId);
+          this.resultHistory(event,'silent','','assistant');
+        }else if(result.card){
+          outbox=this.postCard(chat,result.card,snapshotKey,turnSource,protection,
+            {kind:'group',id:String(binding.id),fence:result.fence},
+            {...(replyTarget?{replyTarget}:{}),...(this.options.origin?{consoleUrl:`${this.options.origin}/#/tasks/${encodeURIComponent(String(task.id))}`}:{})});
+          this.store.run("UPDATE channel_task_results SET state='queued',outbox_id=?,turn_id=?,snapshot_key=?,last_error=NULL WHERE id=? AND state='running'",
+            outbox,result.id,snapshotKey,eventId);
+        }else{
+          outbox=this.post(chat,result.message,snapshotKey,turnSource,protection,replyTarget);
+          this.store.run("UPDATE channel_task_results SET state='queued',outbox_id=?,turn_id=?,snapshot_key=?,last_error=NULL WHERE id=? AND state='running'",
+            outbox,result.id,snapshotKey,eventId);
+        }
+        this.turnMessages.complete(result.id,outbox);
+      });
+      completedTurnId=null;
+    }catch(error){
+      if(completedTurnId)this.turnMessages.release(completedTurnId);
+      if(this.stopped)return;
+      const code=errorCode(error);
+      if(isPaused(error)){
+        this.store.run("UPDATE channel_task_results SET state='pending',last_error=?,next_attempt=0 WHERE id=? AND state='running'",code,eventId);
+        return;
+      }
+      if(code==='conversation_stopped'){
+        this.store.run("UPDATE channel_task_results SET state='suppressed',last_error=? WHERE id=? AND state='running'",code,eventId);
+        this.resultHistory(event,'suppressed',code,'assistant');
+        return;
+      }
+      // Re-verify authority before retrying or degrading: an unauthorized group never receives a fallback card.
+      try{this.verifyServiceTaskAuthority(link);}catch(authError){
+        const authCode=errorCode(authError),terminal=!this.retryResult(authError);
+        this.store.run("UPDATE channel_task_results SET state=?,attempts=attempts+1,last_error=?,next_attempt=? WHERE id=? AND state='running'",
+          terminal?'suppressed':'pending',authCode,terminal?0:Date.now()+Math.min(300000,1000*2**Math.min(Number(event.attempts??0),9)),eventId);
+        this.resultHistory(event,terminal?'suppressed':'retry',authCode,'assistant');
+        return;
+      }
+      const nextAttempts=Number(event.attempts??0)+1;
+      const shouldFallback=isNonRetryableAssistantError(error)||nextAttempts>=MAX_SERVICE_TASK_CALLBACK_ATTEMPTS;
+      if(!shouldFallback){
+        const backoff=Math.min(10000,1000*2**Math.min(Number(event.attempts??0),3));
+        this.store.run("UPDATE channel_task_results SET state='pending',attempts=attempts+1,last_error=?,next_attempt=? WHERE id=? AND state='running'",
+          code,Date.now()+backoff,eventId);
+        this.resultHistory(event,'retry',code,'assistant');
+        return;
+      }
+      try{
+        this.store.transaction(()=>{
+          const current=this.verifyServiceTaskAuthority(link);
+          const snapshotKey=this.serviceTaskSnapshotKey(current.task);
+          const outbox=this.queue(
+            this.chatEvent(current.chat),
+            this.taskResultCard(current.task,{concise:true}),
+            snapshotKey,
+            link.source_message,
+            {kind:'service_task',chat_id:current.chat.id,binding_id:current.binding.id,project_id:current.task.repository_id,task_id:current.task.id,source_message:link.source_message},
+          );
+          this.store.run("UPDATE channel_task_results SET state='queued',outbox_id=?,snapshot_key=?,attempts=attempts+1,last_error=? WHERE id=? AND state='running'",
+            outbox,snapshotKey,code,eventId);
+          this.resultHistory(event,'fallback',code,'assistant');
+        });
+      }catch(fallbackError){
+        const fbCode=errorCode(fallbackError),terminal=!this.retryResult(fallbackError);
+        this.store.run("UPDATE channel_task_results SET state=?,attempts=attempts+1,last_error=?,next_attempt=? WHERE id=? AND state='running'",
+          terminal?'suppressed':'pending',fbCode,terminal?0:Date.now()+Math.min(300000,1000*2**Math.min(nextAttempts,9)),eventId);
+        this.resultHistory(event,terminal?'suppressed':'retry',fbCode,'assistant');
+      }
+    }
+  }
+  /** What a private chat (or a degraded group fallback) is told about a finished task: repository, clean title, state, summary, PR/Issue links and failure code. */
+  private taskResultCard(task:Row,options?:{concise?:boolean}):Json{
+    const formatted=formatTaskResultCardText(this.store,task,options);
+    return card(formatted.text,this.options.origin?`${this.options.origin}/#/tasks/${encodeURIComponent(task.id)}`:undefined);
   }
   /**
    * A task the management assistant created in a private chat (#844) is linked to that chat and the message that asked for it,

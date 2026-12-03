@@ -83,6 +83,11 @@ export const replyTargetInstructions =
   + ` Call ${replyTargetToolName} to set or clear the target for your final reply (plain Markdown, attachments, or staged card), or pass optional reply_to_message_id / thread_id / reply_in_thread directly on set_feishu_card or send_message.`
   + ' Only real, non-recalled messages in this chat\'s local visible history may be targeted; synthetic card-act-* IDs cannot be replied to directly (use the card message\'s parent_id or post directly to the main stream).';
 
+export const callbackReplyTargetInstructions =
+  ' Feishu reply targeting: the platform never automatically attaches your reply to a specific message or thread—without an explicit target, your final reply posts directly to the main chat stream.'
+  + ` You may call ${replyTargetToolName} (or pass optional reply_to_message_id / thread_id / reply_in_thread directly on set_feishu_card) to reply to the original triggering message or inside its Feishu thread when helpful, or leave the target unset to post directly to the main stream.`
+  + ' Only real, non-recalled messages in this chat\'s local visible history may be targeted.';
+
 const isUsableRow = (row?: Row): row is Row =>
   !!row && !row.deleted && !row.sensitive && !String(row.message_id).startsWith('card-act-');
 

@@ -162,7 +162,10 @@ export class ChannelConsole {
     const conversation = this.view(actor, chat, pageOffset(url.searchParams.get('turn_offset'))) as any;
     conversation.turns = conversation.turns.map((turn: Json) => {
       const source = String(turn.source_message).replace(/^feishu:/, ''), suffix = conversation.mode === 'service' ? ':business-result' : ':result';
-      const delivery = this.service.store.get('SELECT state,last_error FROM channel_outbox WHERE connector_id=? AND idempotency_key=?', chat.connector_id, source + suffix);
+      const delivery = this.service.store.get('SELECT state,last_error FROM channel_outbox WHERE connector_id=? AND idempotency_key=?', chat.connector_id, source + suffix)
+        ?? (conversation.mode === 'service' && source.startsWith('task_result:')
+          ? this.service.store.get('SELECT o.state,o.last_error FROM channel_task_results r JOIN channel_outbox o ON o.id=r.outbox_id WHERE r.turn_id=? ORDER BY r.id DESC LIMIT 1', String(turn.id))
+          : undefined);
       const rawState = conversation.mode === 'management' ? this.service.store.get('SELECT state FROM management_messages WHERE id=?', String(turn.id))?.state : undefined;
       const progress = ((turn.messages ?? []) as (string | Json)[]).map((message, index) => {
         const sequence = typeof message === 'string' ? index + 1 : Number(message.sequence);

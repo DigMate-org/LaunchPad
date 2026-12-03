@@ -340,6 +340,7 @@ test('cleanup during an in-flight model erases derived content and cannot restor
 
 
 for (const serviceTask of [false, true]) {
+  const drive = async f => { await f.service.tick(); await f.service.drain(); };
   async function resultsFixture(t) {
     const f=await fixture(t),first=await legacyTask(f,'First result');
     const caller=f.service.employees.caller(f.chat.id,'101',first.receipt.value.operation_id);
@@ -349,6 +350,11 @@ for (const serviceTask of [false, true]) {
     if(serviceTask){
       const binding=f.service.serviceBindings.get(f.chat.id);
       for(const task of [first.task,second])f.h.store.run('INSERT INTO channel_service_tasks VALUES(?,?,?,?,?,?)',task.id,binding.id,f.chat.id,first.receipt.value.operation_id,'fixture-command',Date.now());
+      f.modelState.respond=async(body,res)=>{
+        const req=String(JSON.parse(body.messages[1].content).request??'');
+        const marker=req.includes('FIRST_RESULT_CONTENT')?'FIRST_RESULT_CONTENT':req.includes('SECOND_RESULT_CONTENT')?'SECOND_RESULT_CONTENT':'UNKNOWN';
+        return say(res,`任务已完成：${marker}`);
+      };
     }
     for(const [task,summary] of [[first.task,'FIRST_RESULT_CONTENT'],[second,'SECOND_RESULT_CONTENT']])
       f.h.store.run("UPDATE tasks SET status='completed',result=? WHERE id=?",JSON.stringify({summary}),task.id);
@@ -357,14 +363,14 @@ for (const serviceTask of [false, true]) {
   test(`result queue retries a transient failure without blocking later results (service=${serviceTask})`,async t=>{
     const f=await resultsFixture(t),authority=f.service.resultAuthority.bind(f.service);let blocked=true;
     f.service.resultAuthority=task=>{if(blocked&&task.id===f.first.id)throw new HttpError(503,'fixture_authority_temporarily_unavailable');return authority(task);};
-    await f.service.tick();
+    await drive(f);
     assert.equal(f.h.store.get('SELECT sequence FROM channel_result_cursor').sequence,0);
     assert.equal(f.h.store.get('SELECT state FROM channel_task_results WHERE task_id=?',f.first.id).state,'pending');
-    await f.service.tick();assert.ok(JSON.stringify(f.wire.sent).includes('SECOND_RESULT_CONTENT'));assert.ok(!JSON.stringify(f.wire.sent).includes('FIRST_RESULT_CONTENT'));
+    await drive(f);assert.ok(JSON.stringify(f.wire.sent).includes('SECOND_RESULT_CONTENT'));assert.ok(!JSON.stringify(f.wire.sent).includes('FIRST_RESULT_CONTENT'));
     const trace=f.h.store.get("SELECT data FROM task_history WHERE task_id=? AND type='channel_result_delivery'",f.first.id);
     assert.equal(JSON.parse(trace.data).error_code,'fixture_authority_temporarily_unavailable');assert.equal(JSON.parse(trace.data).channel,f.chat.id);
     blocked=false;f.h.store.run('UPDATE channel_task_results SET next_attempt=0');
-    await f.service.tick();await f.service.tick();
+    await drive(f);await drive(f);
     assert.equal(f.wire.sent.filter(s=>JSON.stringify(s.content).includes('FIRST_RESULT_CONTENT')).length,1);
     assert.equal(f.wire.sent.filter(s=>JSON.stringify(s.content).includes('SECOND_RESULT_CONTENT')).length,1);
     assert.equal(f.h.store.get('SELECT sequence FROM channel_result_cursor').sequence,f.h.store.get('SELECT max(id) n FROM channel_task_results').n);
@@ -376,18 +382,19 @@ for (const serviceTask of [false, true]) {
       if(failure==='network')throw new TypeError('fixture connection reset before sending');
       return Response.json({code:999,msg:'retry later'},{status:failure==='rate'?429:503});
     };
-    await f.service.tick();await f.service.tick();
+    await drive(f);await drive(f);if(serviceTask)await drive(f);
     const pending=f.h.store.get("SELECT * FROM channel_outbox WHERE idempotency_key LIKE ? AND state='retry'",serviceTask?'service-task-result:%':'task-result:%');assert.ok(pending);
     assert.equal(f.h.store.get('SELECT sequence FROM channel_result_cursor').sequence,0);
     assert.ok(JSON.stringify(f.wire.sent).includes('SECOND_RESULT_CONTENT'));
     f.h.store.run('UPDATE channel_outbox SET attempts=9,next_attempt=0 WHERE id=?',pending.id);
     for(const problem of ['server','network']){
       failure=problem;f.h.store.run('UPDATE channel_outbox SET next_attempt=0 WHERE id=?',pending.id);
-      await f.service.tick();assert.equal(f.h.store.get('SELECT state FROM channel_outbox WHERE id=?',pending.id).state,'retry','result retries survive the ordinary outbox retry cap: '+problem);
+      await drive(f);assert.equal(f.h.store.get('SELECT state FROM channel_outbox WHERE id=?',pending.id).state,'retry','result retries survive the ordinary outbox retry cap: '+problem);
     }
     failure='';f.h.store.run('UPDATE channel_outbox SET next_attempt=0 WHERE id=?',pending.id);
-    await f.service.tick();await f.service.tick();
+    await drive(f);await drive(f);
     assert.equal(f.wire.sent.filter(s=>JSON.stringify(s.content).includes('FIRST_RESULT_CONTENT')).length,1);
+    assert.equal(f.wire.sent.filter(s=>JSON.stringify(s.content).includes('SECOND_RESULT_CONTENT')).length,1);
     assert.equal(f.h.store.get('SELECT sequence FROM channel_result_cursor').sequence,f.h.store.get('SELECT max(id) n FROM channel_task_results').n);
     const traces=f.h.store.all("SELECT data FROM task_history WHERE task_id=? AND type='channel_result_delivery'",f.first.id).map(r=>JSON.parse(r.data));
     assert.ok(traces.some(r=>r.phase==='delivery'&&r.state==='retry'&&r.error_code));
@@ -395,7 +402,7 @@ for (const serviceTask of [false, true]) {
   test(`real authority withdrawal records why the result was withheld and advances the cursor (service=${serviceTask})`,async t=>{
     const f=await resultsFixture(t),task=f.h.store.get('SELECT * FROM tasks WHERE id=?',f.first.id),instance=roleInstance(f.h.store,task,'reviewer');
     f.h.store.run('UPDATE role_instances SET source_fence=? WHERE id=?','withdrawn-fixture-fence',instance.id);
-    await f.service.tick();await f.service.tick();
+    await drive(f);await drive(f);
     assert.ok(!JSON.stringify(f.wire.sent).includes('FIRST_RESULT_CONTENT'));assert.ok(JSON.stringify(f.wire.sent).includes('SECOND_RESULT_CONTENT'));
     assert.equal(f.h.store.get('SELECT state FROM channel_task_results WHERE task_id=?',f.first.id).state,'suppressed');
     const trace=f.h.store.all("SELECT data FROM task_history WHERE task_id=? AND type='channel_result_delivery'",f.first.id).map(r=>JSON.parse(r.data));
