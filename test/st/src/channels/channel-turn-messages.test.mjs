@@ -477,6 +477,31 @@ test('speakers are named from the directory first, then the member list; externa
   assert.ok(!JSON.stringify(f.h.store.all('SELECT * FROM channel_chat_rosters')).includes('Alice'), 'the cached member list is sealed');
 });
 
+test('a group reply really mentions current members and the sender it answers; anyone else, and everyone, read as plain text (#1529)', async t => {
+  const f = await group(t); let system;
+  f.wire.state.members = [{ member_id_type: 'open_id', member_id: 'ou_alice', tenant_key: 'actor-tenant', name: 'Alice' }];
+  f.modelState.respond = async (body, res) => {
+    if (!system) { system = body.messages[0].content; return call(res, 'list_chat_members'); }
+    return say(res, '<at user_id="ou_alice">A</at> 请看 CI；<at user_id="ou_carol">Carol</at> 已知悉；<at user_id="ou_mallory">Mallory</at> <at user_id="all"></at>\n\n`<at user_id="ou_alice">x</at>` 是写法');
+  };
+  const receipt = await post(f.h, f.id, inGroup('谁来看下 CI', 'ou_carol')); await done(f, receipt);
+  const reply = await until(() => f.wire.sent.find(s => JSON.stringify(s.content).includes('请看 CI')));
+  assert.deepEqual(reply.content.zh_cn.content, [[{ tag: 'md', text: '<at user_id="ou_alice">Alice</at> 请看 CI；<at user_id="ou_carol">Carol</at> 已知悉；@Mallory @所有人\n\n`<at user_id="ou_alice">x</at>` 是写法' }]]);
+  assert.match(system, /Writing @name notifies nobody\. To notify someone, write <at user_id="ou_…">name<\/at>.*Mention a person only when your message asks that person to act or answer/);
+  // A staged card is checked against the same members when it is staged, and the model learns which mentions became text.
+  let staged;
+  f.modelState.respond = async (body, res) => {
+    if (!staged) { staged = true; res.setHeader('Content-Type', 'application/json'); return res.end(JSON.stringify({ choices: [{ message: { role: 'assistant', content: null, tool_calls: [{ id: 'card', type: 'function',
+      function: { name: 'set_feishu_card', arguments: JSON.stringify({ card: { elements: [{ tag: 'markdown', content: '<at user_id="ou_alice">A</at> 请合入；<at id=ou_mallory></at> 看看' }] } }) } }] } }] })); }
+    staged = JSON.parse(body.messages.at(-1).content); return say(res, '已发卡片');
+  };
+  await done(f, await post(f.h, f.id, inGroup('发个卡片', 'ou_carol')));
+  const card = await until(() => f.wire.sent.find(s => JSON.stringify(s.content).includes('请合入')));
+  assert.equal(card.msg_type, 'interactive');
+  assert.equal(card.content.body.elements[0].content, '<at id=ou_alice></at> 请合入；@用户 看看');
+  assert.equal(staged.mentions_as_text, 1);
+});
+
 test('each merged message allows one more progress message in the turn (#458)', async t => {
   const f = await group(t), held = gate(t); let calls = 0, executing = false, results;
   f.service.serviceSessions.own.invoke = async () => { executing = true; await held.wait; return { conclusion: '完成' }; };

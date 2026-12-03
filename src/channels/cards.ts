@@ -1,6 +1,7 @@
 import type { Row, Store } from '../storage/database.js';
 import { fail, HttpError, randomId, type Json } from '../core/security.js';
 import { cardText } from './format.js';
+import { MentionGate, mentionLimit, mentionTarget } from './mentions.js';
 import { cardSpecFileMarker, readEncryptedCardSpec, removeCardSpecFile, removeCardSpecFiles, writeEncryptedCardSpec } from './card-storage.js';
 import { formatReplyTargetObservation, replyTargetProperties, replyTargetToolName, type ReplyTargetTurn } from './reply-target.js';
 
@@ -298,8 +299,11 @@ function requireSafeUrl(value: unknown, origin: string, path: string): string {
   return url;
 }
 
-/** Sanitize Markdown used inside Card JSON 2.0: allow only safe http(s) links, block raw img_key and unsafe HTML tags. */
-export function sanitizeCardMarkdown(raw: string, origin = '', clean: (s: string) => string = s => s): string {
+/**
+ * Sanitize Markdown used inside Card JSON 2.0: allow only safe http(s) links, block raw img_key and unsafe HTML tags. A mention
+ * `mentions` admits becomes the card's native `<at id=…></at>` (#1529); any other mention becomes plain @Name text.
+ */
+export function sanitizeCardMarkdown(raw: string, origin = '', clean: (s: string) => string = s => s, mentions = new MentionGate()): string {
   let out = clean(raw);
   // Block Markdown image syntax (prevents forged img_key like ![x](img_v2_...) with or without optional title) and turn web images into safe links.
   out = out.replace(/!\[([^\]]*)\]\(([^)]+)\)/g, (_m, alt: string, target: string) => {
@@ -314,8 +318,13 @@ export function sanitizeCardMarkdown(raw: string, origin = '', clean: (s: string
     const url = safeCardUrl(href, origin);
     return url ? `[${label}](${url})` : label;
   });
-  // Block raw HTML <img>, <at>, <script> and unsafe <link> tags; allow only harmless Feishu <font color='...'> and <text_tag color='...'>.
-  out = out.replace(/<(\/?)([a-zA-Z][a-zA-Z0-9_-]*)([^>]*)>/g, (full, slash: string, tag: string, attrs: string) => {
+  // Block raw HTML <img>, <script> and unsafe <link> tags; allow only harmless Feishu <font color='...'> and <text_tag color='...'>,
+  // and a whole <at …>Name</at> only as a mention the gate admits.
+  out = out.replace(/(<at\s[^<>]*>)([^<>]{0,200})<\/at\s*>|<(\/?)([a-zA-Z][a-zA-Z0-9_-]*)([^>]*)>/gi, (full, at: string | undefined, name: string, slash: string, tag: string, attrs: string) => {
+    if (at !== undefined) {
+      const id = mentionTarget(at);
+      return id === undefined ? (at + name + '</at>').replace(/</g, '&lt;').replace(/>/g, '&gt;') : mentions.card(id, name);
+    }
     const lower = tag.toLowerCase();
     if (lower === 'font' || lower === 'text_tag') {
       if (slash) return `</${lower}>`;
@@ -366,13 +375,13 @@ function plainTextNode(value: unknown, clean: (s: string) => string, maxLen: num
   return out;
 }
 
-function textOrMarkdownNode(value: unknown, origin: string, clean: (s: string) => string, maxLen: number, path: string): Json {
+function textOrMarkdownNode(value: unknown, origin: string, clean: (s: string) => string, maxLen: number, path: string, mentions?: MentionGate): Json {
   if (typeof value === 'string') return { tag: 'plain_text', content: cleanText(value, clean, maxLen, path) };
   const obj = asObject(value, path);
   const tag = obj.tag === 'lark_md' || obj.tag === 'markdown' ? 'lark_md' : obj.tag === 'plain_text' || obj.tag === undefined ? 'plain_text' : '';
   if (!tag) cardFail('card_invalid', `${path}.tag must be "plain_text" or "lark_md".`);
   const raw = cleanText(obj.content, clean, maxLen, `${path}.content`);
-  const content = tag === 'lark_md' ? sanitizeCardMarkdown(raw, origin, s => s) : raw;
+  const content = tag === 'lark_md' ? sanitizeCardMarkdown(raw, origin, s => s, mentions) : raw;
   const out: Json = { tag, content };
   if (obj.lines !== undefined) {
     if (!Number.isSafeInteger(obj.lines) || Number(obj.lines) < 1 || Number(obj.lines) > 20) cardFail('card_invalid', `${path}.lines must be an integer between 1 and 20.`);
@@ -730,6 +739,8 @@ interface SanitizeCtx {
   origin: string;
   clean: (s: string) => string;
   seenListIds: Set<string>;
+  /** Admits mentions in markdown and lark_md text; table cells and list items, which are data, always show plain names. */
+  mentions: MentionGate;
 }
 
 function sanitizeElements(raw: unknown, ctx: SanitizeCtx, depth: number, rootLevel: boolean, path: string): Json[] {
@@ -747,7 +758,7 @@ function sanitizeElements(raw: unknown, ctx: SanitizeCtx, depth: number, rootLev
       cardFail('card_callback_not_allowed', `${loc}: raw interactive tag "${tag}" is not allowed; use card.views, paginated_list, or card.actions for platform-managed interaction.`);
     }
     if (tag === 'markdown' || tag === 'lark_md') {
-      const content = sanitizeCardMarkdown(cleanText(el.content, ctx.clean, 12000, `${loc}.content`), ctx.origin, s => s);
+      const content = sanitizeCardMarkdown(cleanText(el.content, ctx.clean, 12000, `${loc}.content`), ctx.origin, s => s, ctx.mentions);
       const node: Json = { tag: 'markdown', content };
       if (el.text_align !== undefined) {
         if (!alignValues.has(String(el.text_align))) cardFail('card_invalid', `${loc}.text_align is invalid.`);
@@ -780,12 +791,12 @@ function sanitizeElements(raw: unknown, ctx: SanitizeCtx, depth: number, rootLev
     }
     if (tag === 'div') {
       const node: Json = { tag: 'div' };
-      if (el.text !== undefined) node.text = textOrMarkdownNode(el.text, ctx.origin, ctx.clean, 6000, `${loc}.text`);
+      if (el.text !== undefined) node.text = textOrMarkdownNode(el.text, ctx.origin, ctx.clean, 6000, `${loc}.text`, ctx.mentions);
       if (el.fields !== undefined) {
         if (!Array.isArray(el.fields) || el.fields.length > 20) cardFail('card_invalid', `${loc}.fields must be an array of at most 20 items.`);
         node.fields = el.fields.map((f, fi) => {
           const fo = asObject(f, `${loc}.fields[${fi}]`);
-          return { is_short: !!fo.is_short, text: textOrMarkdownNode(fo.text, ctx.origin, ctx.clean, 2000, `${loc}.fields[${fi}].text`) };
+          return { is_short: !!fo.is_short, text: textOrMarkdownNode(fo.text, ctx.origin, ctx.clean, 2000, `${loc}.fields[${fi}].text`, ctx.mentions) };
         });
       }
       if (!node.text && !node.fields) cardFail('card_invalid', `${loc} must include text or fields.`);
@@ -807,7 +818,7 @@ function sanitizeElements(raw: unknown, ctx: SanitizeCtx, depth: number, rootLev
         if (typeof child === 'string') return ctx.clean(child).trim();
         const co = asObject(child, `${loc}.elements[${ci}]`);
         if (co.tag === 'img' || co.img_key !== undefined) cardFail('card_img_key_forbidden', `${loc}.elements[${ci}]: img is not allowed inside note.`);
-        const node = textOrMarkdownNode(co, ctx.origin, ctx.clean, 500, `${loc}.elements[${ci}]`);
+        const node = textOrMarkdownNode(co, ctx.origin, ctx.clean, 500, `${loc}.elements[${ci}]`, ctx.mentions);
         return String(node.content ?? '');
       }).filter(Boolean);
       const node: Json = { tag: 'markdown', content: parts.join(' · '), text_size: 'notation' };
@@ -1387,8 +1398,11 @@ function validateRenderedBudgets(spec: SanitizedCardSpec, cardIdPreview: string)
   return primary!;
 }
 
-/** Validate, sanitize, redact and budget-check a Card JSON 2.0 tool payload. */
-export function buildFeishuCard(args: unknown, options: { origin?: string; clean?: (s: string) => string } = {}): StagedFeishuCard {
+/**
+ * Validate, sanitize, redact and budget-check a Card JSON 2.0 tool payload. Mentions are decided here, once: the stored spec is
+ * what every later re-render of an interactive card shows.
+ */
+export function buildFeishuCard(args: unknown, options: { origin?: string; clean?: (s: string) => string; mentions?: MentionGate } = {}): StagedFeishuCard {
   const origin = options.origin ?? '';
   const clean = options.clean ?? (s => s);
   const input = asObject(args, 'arguments');
@@ -1397,7 +1411,7 @@ export function buildFeishuCard(args: unknown, options: { origin?: string; clean
   if (cardInput.schema !== undefined && cardInput.schema !== '2.0') cardFail('card_invalid', 'card.schema must be "2.0".');
 
   const rawElements = cardInput.elements ?? (cardInput.body && typeof cardInput.body === 'object' ? (cardInput.body as Json).elements : undefined);
-  const ctx: SanitizeCtx = { origin, clean, seenListIds: new Set() };
+  const ctx: SanitizeCtx = { origin, clean, seenListIds: new Set(), mentions: options.mentions ?? new MentionGate() };
   const elements = rawElements === undefined ? [] : sanitizeElements(rawElements, ctx, 0, true, 'card.elements');
 
   let views: SanitizedCardView[] = [];
@@ -1497,6 +1511,8 @@ export class FeishuCardTurn {
     private readonly origin = '',
     private readonly clean: (s: string) => string = s => s,
     private readonly replyTarget?: ReplyTargetTurn,
+    // Who this chat's cards may mention (#1529), read at each staging; without it every mention shows as plain text.
+    private readonly mentionable?: () => (id: string) => string | undefined,
   ) {}
   get staged(): StagedFeishuCard | null { return this.current; }
   reset(): void { this.current = null; }
@@ -1528,7 +1544,8 @@ export class FeishuCardTurn {
       if ('error' in resolvedTarget) return resolvedTarget;
     }
     try {
-      const staged = buildFeishuCard(input, { origin: this.origin, clean: this.clean });
+      const mentions = new MentionGate(this.mentionable?.());
+      const staged = buildFeishuCard(input, { origin: this.origin, clean: this.clean, mentions });
       this.current = staged;
       if (resolvedTarget && !('error' in resolvedTarget) && resolvedTarget.target) {
         this.replyTarget!.apply(resolvedTarget.target);
@@ -1544,6 +1561,7 @@ export class FeishuCardTurn {
         ...(staged.spec.actions.length ? { actions: staged.spec.actions.map(a => a.id) } : {}),
         ...(activeTarget ? { reply_target: formatReplyTargetObservation(activeTarget) } : {}),
         summary: staged.summary.slice(0, 500),
+        ...(this.mentionable && mentions.refused ? { mentions_as_text: mentions.refused, mention_notice: `These mentions show as plain @name and notify nobody: only current members of this group (list_chat_members) or the sender can be mentioned, at most ${mentionLimit} people per message.` } : {}),
         notice: 'Feishu Card JSON 2.0 validated and staged. Finish with a brief text summary as fallback.',
       };
     } catch (error) {

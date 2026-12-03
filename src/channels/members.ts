@@ -1,6 +1,7 @@
 import type { Row, Store } from '../storage/database.js';
 import { fail } from '../core/security.js';
 import type { FeishuAdapter } from './feishu.js';
+import { MentionGate, mentionIds } from './mentions.js';
 
 // Display names of the people in a chat, best effort, so an assistant can tell its speakers apart by name. The open_id is the
 // identity; a name is display data only: it can repeat, change, or be missing (external members outside the installation's
@@ -40,6 +41,30 @@ export class ChannelMembers {
     if (!row || !members) return undefined;
     const name = this.namer(chat);
     return { members: members.map(m => { const known = name(m); return known ? { ...m, name: known } : m; }), refreshed_at: row.refreshed_at, ...(row.last_error ? { last_error: row.last_error } : {}) };
+  }
+  /**
+   * Who a message to this group may really mention (#1529): its members as last read from Feishu, and the sender being
+   * answered. Returns the best known name ('' when unnamed), or undefined for anyone else. Reads the cache once.
+   */
+  mentionable(chat: Row, sender?: ChatPerson): (id: string) => string | undefined {
+    const members = chat.chat_type === 'group' ? this.roster(chat)?.members ?? [] : [], name = this.namer(chat);
+    return id => {
+      const member = members.find(m => m.id === id);
+      if (member) return member.name ?? '';
+      return sender?.id && sender.id === id ? name(sender) ?? '' : undefined;
+    };
+  }
+  /**
+   * A gate for one outgoing message: when it names someone the cached list does not know, re-read a stale list first (at
+   * most once per rosterTtl), so a person who just joined can be mentioned. A failed read leaves the cached list in charge.
+   */
+  async mentionGate(chat: Row, sender: ChatPerson | undefined, text: string): Promise<MentionGate> {
+    let known = this.mentionable(chat, sender);
+    if (chat.chat_type === 'group' && mentionIds(text).some(id => known(id) === undefined)) {
+      await this.members(chat).catch(() => {});
+      known = this.mentionable(chat, sender);
+    }
+    return new MentionGate(known);
   }
   /** Mark a group's member list stale (members changed, bot removed); names stay usable until the next read. */
   stale(chat: string): void { this.store.run('UPDATE channel_chat_rosters SET refreshed_at=0,attempted_at=0 WHERE chat_id=?', chat); }

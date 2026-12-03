@@ -147,7 +147,8 @@ test('buildFeishuCard blocks unsafe URLs, forged img_key, raw callbacks, nested 
   assert.ok(!md.includes('<at '));
   assert.match(md, /\[ok\]\(https:\/\/example\.com\/\)/);
   assert.match(md, /&lt;img/);
-  assert.match(md, /&lt;at id=all&gt;/);
+  // A mention of everyone is never rendered: it reads as plain text (#1529).
+  assert.match(md, /&lt;img src="x"&gt; @所有人 /);
   assert.match(md, /<font color='red'>hi<\/font>/);
   assert.match(md, /<font>plain<\/font>/);
   assert.match(md, /<text_tag color='neutral'>g<\/text_tag>/);

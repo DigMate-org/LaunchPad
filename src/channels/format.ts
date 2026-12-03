@@ -1,5 +1,6 @@
 import { marked } from 'marked';
 import type { Json } from '../core/security.js';
+import { MentionGate, mentionTarget, plainPostMentions } from './mentions.js';
 
 const label = (value: string) => value.replace(/[\\[\]]/g, '\\$&');
 const literal = (value: string) => value.replace(/</g, '&lt;').replace(/>/g, '&gt;');
@@ -11,9 +12,26 @@ function webLink(value: string, origin: string): string | undefined {
   } catch { /* Non-web links remain readable labels. */ }
 }
 
-/** Native post Markdown supports CommonMark/GFM, with a few documented exceptions. Never trust native tags or image keys from a model. */
-export function feishuMarkdown(value: string, origin = ''): string {
-  const inline = (tokens: any[]): string => tokens.map(t => {
+/**
+ * Native post Markdown supports CommonMark/GFM, with a few documented exceptions. Never trust native tags or image keys from a
+ * model: the only tag kept is a mention `mentions` admits (#1529); any other mention becomes plain @Name text.
+ */
+export function feishuMarkdown(value: string, origin = '', mentions = new MentionGate()): string {
+  const inline = (tokens: any[]): string => {
+    let out = '';
+    for (let i = 0; i < tokens.length; i++) {
+      const id = tokens[i].type === 'html' ? mentionTarget(tokens[i].raw) : undefined;
+      if (id !== undefined) {
+        // <at …>Name</at>: the name is the plain text up to the closing tag; code spans never reach this branch.
+        let j = i + 1, name = '';
+        while (tokens[j]?.type === 'text' || tokens[j]?.type === 'escape') name += tokens[j++].text;
+        if (tokens[j]?.type === 'html' && /^<\/at\s*>$/i.test(tokens[j].raw)) { out += mentions.post(id, name); i = j; continue; }
+      }
+      out += token(tokens[i]);
+    }
+    return out;
+  };
+  const token = (t: any): string => {
     switch (t.type) {
       case 'link': { const url = webLink(t.href, origin), text = inline(t.tokens); return url ? `[${text}](${url.replace(/[()<>\s]/g, (c: string) => encodeURIComponent(c))})` : text; }
       case 'image': { const url = webLink(t.href, origin), text = label(t.text || '图片'); return url ? `[图片：${text}](${url.replace(/[()<>\s]/g, (c: string) => encodeURIComponent(c))})` : `\\[图片：${text}\\]`; }
@@ -25,7 +43,7 @@ export function feishuMarkdown(value: string, origin = ''): string {
       case 'br': return '  \n';
       default: return t.tokens ? inline(t.tokens) : literal(t.raw ?? t.text ?? '');
     }
-  }).join('');
+  };
   const blocks = (tokens: any[]): string => tokens.map(t => {
     switch (t.type) {
       case 'space': case 'def': case 'checkbox': return '';
@@ -54,9 +72,12 @@ export function feishuMarkdown(value: string, origin = ''): string {
   catch { return literal(value); }
 }
 
-/** Bound the serialized (twice-escaped) request below Feishu's 30 KB post limit, including CJK and emoji. */
-export function markdownPosts(value: string, origin = ''): Json[] {
-  const markdown = feishuMarkdown(value, origin), chunks: {text:string;plain?:boolean}[] = [];
+/**
+ * Bound the serialized (twice-escaped) request below Feishu's 30 KB post limit, including CJK and emoji. Chunks end between
+ * blocks, so a mention stays whole; a chunk sent as plain text writes its mentions as @Name.
+ */
+export function markdownPosts(value: string, origin = '', mentions?: MentionGate): Json[] {
+  const markdown = feishuMarkdown(value, origin, mentions), chunks: {text:string;plain?:boolean}[] = [];
   let blocks:string[],plain=false;
   try{blocks=marked.lexer(markdown).filter(t=>t.type!=='space').map(t=>t.raw.trimEnd());}
   catch{blocks=[markdown];plain=true;}
@@ -67,7 +88,7 @@ export function markdownPosts(value: string, origin = ''): Json[] {
     if (Buffer.byteLength(JSON.stringify(JSON.stringify(block))) <= 18000) { current = block; continue; }
     // A single oversized block is preserved verbatim as readable text, rather than cutting a fence/table in half.
     let piece = '', bytes=6;
-    for (const char of block) {
+    for (const char of plainPostMentions(block)) {
       const size=Buffer.byteLength(JSON.stringify(JSON.stringify(char)))-6;
       if (bytes+size > 17000) { chunks.push({text:piece,plain:true}); piece = '';bytes=6; }
       piece += char;bytes+=size;
@@ -75,7 +96,7 @@ export function markdownPosts(value: string, origin = ''): Json[] {
     if (piece) chunks.push({text:piece,plain:true});
   }
   if (current) chunks.push({text:current,plain});
-  return chunks.map(({text,plain}) => ({ zh_cn: { title: '', content: [[{ tag: plain?'text':'md', text }]] } }));
+  return chunks.map(({text,plain}) => ({ zh_cn: { title: '', content: [[{ tag: plain?'text':'md', text: plain ? plainPostMentions(text) : text }]] } }));
 }
 
 /** Keep native post paragraphs, inline styles, links, mentions and code boundaries on ingress. */

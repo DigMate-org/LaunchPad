@@ -31,6 +31,7 @@ import { applyInteractiveCardAction, ChannelInteractiveCards, FeishuCardTurn, re
 import { messageRelationFields, ReplyTargetTurn, revalidateReplyTarget, type ResolvedReplyTarget } from './reply-target.js';
 import { asksForHelp, assistantMessage, ChannelTurnMessages } from './turn-messages.js';
 import { ChannelMembers } from './members.js';
+import { MentionGate } from './mentions.js';
 import { chatProfile } from './profiles.js';
 import { isPaused, safeShutdown } from '../maintenance/safe-shutdown.js';
 
@@ -1105,12 +1106,23 @@ export class ChannelService {
     const adapter = this.adapter(c, guard), remote = delivery.message_id ? await adapter.update(delivery) : await this.sendParts(row,event,delivery,protection,guard);
     if (!this.stopped) this.store.run("UPDATE channel_outbox SET state='sent',last_error=NULL,remote_message_id=? WHERE id=?", remote, row.id);
   }
+  /**
+   * Who an outgoing message may really mention (#1529): only the group assistant's own writing in its group (replies, progress
+   * messages, timer results) mentions current members or the sender it answers. Private chats, task results and notices get a
+   * gate that admits nobody, so their mentions read as plain text.
+   */
+  private async mentionGate(event: ChannelEvent, protection: Json | undefined, text: string): Promise<MentionGate> {
+    const own = protection?.kind === 'service_binding' || protection?.kind === 'channel_schedule' && !!protection.binding_id;
+    const chat = own && event.chat_type === 'group' ? this.store.get('SELECT * FROM channel_chats WHERE id=?', String(protection!.chat_id)) : undefined;
+    return chat ? this.members.mentionGate(chat, event.actor_id ? { id: event.actor_id, tenant: event.actor_tenant } : undefined, text) : new MentionGate();
+  }
   /** One durable receipt and UUID per text chunk/resource. Uploading again is safe; sending an unknown part outside its dedup window is not. */
   private async sendParts(row:Row,event:ChannelEvent,delivery:ChannelDelivery,protection:Json|undefined,guard:()=>void,record?:(remote:string,part:ChannelDelivery)=>void):Promise<string>{
-    const store=this.store;
-    if(!store.get('SELECT 1 FROM channel_outbox_parts WHERE outbox_id=?',row.id))store.transaction(()=>{
+    const store=this.store,elements=delivery.content.elements as any[]|undefined;
+    // Mentions are decided once, when the parts are first written; a retry sends exactly those parts.
+    const mentions=!store.get('SELECT 1 FROM channel_outbox_parts WHERE outbox_id=?',row.id)?await this.mentionGate(event,protection,String(elements?.[0]?.text?.content??'')):undefined;
+    if(mentions&&!store.get('SELECT 1 FROM channel_outbox_parts WHERE outbox_id=?',row.id))store.transaction(()=>{
       const parts:{delivery:ChannelDelivery;resource_id?:string;legacy?:boolean;card_id?:string;fallback?:string}[]=[];
-      const elements=delivery.content.elements as any[]|undefined;
       // A pre-upgrade send may already have reached Feishu with the old UUID and interactive payload.
       if(row.attempts>0&&delivery.format_version!==2){parts.push({delivery:{...delivery,resources:undefined,message_type:'interactive'},legacy:true});}
       else if(delivery.rich_card){parts.push({delivery:{...delivery,resources:undefined,message_type:'interactive'},...(delivery.card_id?{card_id:delivery.card_id}:{}),...(delivery.card_fallback?{fallback:delivery.card_fallback}:{})});}
@@ -1118,7 +1130,7 @@ export class ChannelService {
       else{
         let value=String(elements?.[0]?.text?.content??'');
         for(const el of elements??[])for(const action of el.actions??[])if(typeof action.url==='string'&&/^https?:\/\//.test(action.url))value+='\n\n[登录后台查看]('+action.url+')';
-        for(const content of markdownPosts(publicText(value, configuredRedactor(store)),this.options.origin))parts.push({delivery:{...delivery,resources:undefined,content,message_type:'post'}});
+        for(const content of markdownPosts(publicText(value, configuredRedactor(store)),this.options.origin,mentions))parts.push({delivery:{...delivery,resources:undefined,content,message_type:'post'}});
       }
       for(const id of delivery.resources??[])parts.push({delivery:{...delivery,resources:undefined,content:{}},resource_id:id});
       parts.forEach((part,i)=>store.run('INSERT INTO channel_outbox_parts(outbox_id,part,payload,first_attempt) VALUES(?,?,?,?)',row.id,i,store.secrets.seal(part,'channel-outbox-part:'+row.id+':'+i),part.legacy?row.created_at:null));
@@ -1223,7 +1235,7 @@ export class ChannelService {
           // If Feishu definitively rejected a rich Card JSON 2.0 (HTTP 400 / card schema error), degrade gracefully to native post Markdown.
           if (!(error instanceof HttpError && error.code === 'channel_card_rejected' && targetDelivery.rich_card)) throw error;
           const fallbackText = String(payload.fallback || cardText(targetDelivery.content));
-          const fallbackPosts = markdownPosts(publicText(fallbackText, configuredRedactor(store)), this.options.origin);
+          const fallbackPosts = markdownPosts(publicText(fallbackText, configuredRedactor(store)), this.options.origin, await this.mentionGate(event, protection, fallbackText));
           const sentFallbacks: { id: string; part: ChannelDelivery }[] = [];
           for (let fi = 0; fi < fallbackPosts.length; fi++) {
             const fallbackPart: ChannelDelivery = { ...targetDelivery, rich_card: undefined, card_id: undefined, card_fallback: undefined, content: fallbackPosts[fi]!, message_type: 'post' };
