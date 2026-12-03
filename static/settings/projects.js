@@ -72,15 +72,10 @@ async function globalProjectSettings(request, id) {
       const table = element('div', '', 'global-project-table' + (hidden ? ' is-hidden' : ''));
       table.setAttribute('role', 'list'); table.setAttribute('aria-label', hidden ? '已隐藏仓库' : '全局项目列表');
       table.append(projectTableHead(hidden ? ['project', 'actions'] : projectColumnLabels));
-      const pending = [], pendingLines = [];
-      for (const row of installed) {
-        const line = globalProjectRow(row, hidden);
-        if (!hidden && row.installed && !row.registered) { pending.push(row); pendingLines.push(line); }
-        else table.append(line);
-      }
-      if (pending.length) table.append(...groupProjectRows(pending, pendingLines, {
+      const lines = installed.map(row => globalProjectRow(row, hidden));
+      table.append(...(hidden ? lines : groupProjectRows(installed, lines, {
         folding: value ? new Map() : ownerFoldState('global-projects'), headingTag: 'h3'
-      }));
+      })));
       results.replaceChildren(table);
       void integrations?.then(items => updateIntegrationChips(items ?? installed.map(row => ({ repository_id: row.id, gate_state: 'unknown' })), table));
     } else results.replaceChildren(value

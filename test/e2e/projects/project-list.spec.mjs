@@ -276,6 +276,8 @@ test('全局设置的项目管理复用紧凑表格，保留管理操作且宽�
   const row = id => page.locator(`.global-project-row[data-repository-id="${id}"]`);
   const lefts = id => row(id).locator(':scope > .project-cell').evaluateAll(cells => cells.map(cell => Math.round(cell.getBoundingClientRect().left)));
   try {
+    h.store.run(`INSERT INTO installed_repositories(account_id,repository_id,full_name,owner_id,owner_login,installed,synced_at)
+      VALUES(?,'202','sasha/started','20','',1,?)`, a.id, new Date().toISOString());
     for (const id of ['101', '202']) await repository(admin, a.id, id);
     h.store.run(`INSERT INTO installed_repositories(account_id,repository_id,full_name,owner_id,owner_login,private,installed,synced_at)
       VALUES(?,'501','fixture/unstarted','10','fixture',0,1,?)`, a.id, new Date().toISOString());
@@ -286,6 +288,11 @@ test('全局设置的项目管理复用紧凑表格，保留管理操作且宽�
     await page.getByRole('button', {name: '登录', exact: true}).click();
     const table = page.locator('.global-project-table');
     await expect(table).toBeVisible(); await expect(page.locator('.global-project-row')).toHaveCount(3);
+    const organization = table.getByRole('list', {name: 'fixture', exact: true});
+    const personalOwner = table.getByRole('list', {name: 'sasha', exact: true});
+    const ownerToggle = table.getByRole('button', {name: 'fixture', exact: true});
+    await expect(organization.locator('.row-title')).toHaveText(['fixture/project-101', 'fixture/unstarted']);
+    await expect(personalOwner.locator('.row-title')).toHaveText(['sasha/started']);
     await expect(table.locator('.project-table-head .project-cell')).toHaveText(['项目', '启用', '检视', '开发', '权限', '门禁', '看板', '任务', '操作']);
     await expect(page.getByLabel('全局设置中的项目')).toHaveCount(0);
     for (const id of ['101', '202', '501']) await expect(row(id).locator(':scope > .project-cell')).toHaveCount(9);
@@ -296,6 +303,13 @@ test('全局设置的项目管理复用紧凑表格，保留管理操作且宽�
     await expect(row('501').getByRole('button', {name: '删除', exact: true})).toBeVisible();
     await expect(row('501').getByRole('link', {name: /项目设置/})).toHaveCount(0);
     await page.setViewportSize({width: 1440, height: 900});
+    await ownerToggle.press('Enter');
+    await expect(ownerToggle).toHaveAttribute('aria-expanded', 'false');
+    await expect(row('101')).toBeHidden();
+    await expect(row('501')).toBeHidden();
+    await expect(row('202')).toBeVisible();
+    await ownerToggle.press('Enter');
+    await expect(row('101')).toBeVisible();
     expect(await lefts('202')).toEqual(await lefts('101'));
     const directButtons = row('501').locator('.project-cell[data-label="actions"] button');
     expect(await directButtons.evaluateAll(buttons => new Set(buttons.map(button => Math.round(button.getBoundingClientRect().top))).size), 'unstarted actions stay on one desktop row').toBe(1);
@@ -322,7 +336,12 @@ test('全局设置的项目管理复用紧凑表格，保留管理操作且宽�
       expect(await page.locator('.global-project-row').evaluateAll(rows => rows.every(line => line.scrollWidth <= line.clientWidth + 1))).toBe(true);
       await expect(row('101').locator('.project-cell[data-label="access"]')).toBeVisible();
       if (label === 'mobile') {
-        await toggle.click();
+        await ownerToggle.press('Space');
+        await expect(row('101')).toBeHidden();
+        await expect(row('202')).toBeVisible();
+        await ownerToggle.press('Space');
+        await toggle.press('Enter');
+        await expect(actions.getByRole('button', {name: '禁用', exact: true})).toBeVisible();
         const panel = await actions.locator('.project-actions-panel').boundingBox();
         expect(panel.x).toBeGreaterThanOrEqual(0); expect(panel.x + panel.width).toBeLessThanOrEqual(width);
         await page.keyboard.press('Escape');
@@ -357,6 +376,7 @@ test('全局项目管理跨页搜索，并可在桌面和手机用键盘折叠�
       insert.run(a.id, '1300', 'sasha/widget', '30', '', 0, synced);
       insert.run(a.id, '1400', 'zeta-tools/widget-hidden', '20', 'zeta-tools', 1, synced);
     });
+    await repository(admin, a.id, '1100');
     await page.setViewportSize({width: 1440, height: 900});
     await page.goto(h.admin + '/#/projects');
     await page.getByLabel('用户名', {exact: true}).fill('administrator');
@@ -379,13 +399,15 @@ test('全局项目管理跨页搜索，并可在桌面和手机用键盘折叠�
     await expect(row('zeta-tools/widget')).toHaveCount(0);
     await search.pressSequentially('ALPHA-LABS');
     await expect(page.getByRole('status').filter({hasText: '搜索结果 · 第 1 页 · 本页 50 个'})).toBeVisible();
+    await expect(table.getByRole('list', {name: 'alpha-labs', exact: true})
+      .getByRole('link', {name: /项目设置/})).toBeVisible();
     await next.press('Enter');
     await expect(search).toHaveValue('ALPHA-LABS');
     await expect(page.getByRole('status').filter({hasText: '搜索结果 · 第 2 页 · 本页 2 个'})).toBeVisible();
-    await expect(row('alpha-labs/widget')).toBeVisible();
+    await expect(row('alpha-labs/repo-150')).toBeVisible();
     await expect(next).toHaveCount(0);
     await group('alpha-labs').press('Space');
-    await expect(row('alpha-labs/widget')).toBeHidden();
+    await expect(row('alpha-labs/repo-150')).toBeHidden();
 
     for (const width of [1440, 390]) {
       if (width === 390) {
