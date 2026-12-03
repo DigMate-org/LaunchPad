@@ -165,12 +165,85 @@ test("one task's logs are read through task_logs_task, never by scanning task_lo
     assert.match(plan(sql), /SEARCH task_logs USING (COVERING )?INDEX task_logs_task \(task_id=/, `${sql}\n${plan(sql)}`);
     assert.doesNotMatch(plan(sql), /\bSCAN task_logs\b/, `${sql}\n${plan(sql)}`);
   }
-  // A computer's recent commands walk the newest logs of all tasks until 500 of this project: with the task index the
-  // planner would instead gather every log of the project's tasks and sort them.
-  const [recent] = seen.filter(sql => /FROM task_logs l\b/.test(sql));
-  assert.ok(recent, 'the computer detail reads its recent commands');
-  assert.match(plan(recent), /^SCAN l\b/, plan(recent));
-  assert.doesNotMatch(plan(recent), /TEMP B-TREE/, plan(recent));
+});
+
+// Production (#1527): a computer's recent commands walked task_logs newest first until 500 logs of the project turned
+// up. A quiet project has hardly any of the newest logs, so for one with 123 tasks the walk read the whole table (3.4M
+// rows) and blocked the control plane for 130 s. Reading every task's logs instead would sort hundreds of thousands of
+// rows for a busy project. The walk now stops after a budget of rows, and the logs it did not find come from each task's
+// task_logs_task entries; the page still gets the same 500 newest logs of the project, in the same order.
+test('recent commands walk a bounded tail of task_logs, then read each task by index, and keep the same logs', async t => {
+  // Production has planner statistics since #1402 (PRAGMA optimize); a fresh Store has none. Both must keep the plans.
+  const productionStats = [['tasks', 'tasks_repo_created', '11034 267 1 1'], ['tasks', 'board_task_object', '11034 267 9 9 1'],
+    ['tasks', 'board_task_latest', '11034 267 9 9 1 1'], ['tasks', 'board_task_cover', '11034 81 45 2 1 1 1 1'],
+    ['tasks', 'sqlite_autoindex_tasks_1', '11034 1'], ['task_logs', 'task_logs_task', '3408218 81'],
+    ['task_logs', 'task_logs_run', '3408218 81 51'], ['task_logs', 'sqlite_autoindex_task_logs_1', '3408218 1']];
+  const store = new Store(':memory:', Buffer.alloc(32, 3)); t.after(() => store.close());
+  store.db.exec('PRAGMA foreign_keys=OFF');
+  // The 500 logs of busy and quiet each span more than the 20 newest tasks the page lists.
+  const repos = { busy: 60, mixed: 10, quiet: 30, other: 20 };
+  for (const [repo, count] of Object.entries(repos)) {
+    store.run('INSERT INTO repositories(id,full_name,owner_id,account_id) VALUES(?,?,?,?)', repo, 'o/' + repo, 'o', 'a');
+    store.run('INSERT INTO policies(repository_id) VALUES(?)', repo);
+    for (let i = 0; i < count; i++) store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,object_number) VALUES(?,?,'review.pr','succeeded','s',?)", `${repo}-${i}`, repo, i);
+  }
+  // Every third log is a command; the others are events the page skips.
+  const insert = store.db.prepare('INSERT INTO task_logs(id,task_id,content,created_at) VALUES(?,?,?,?)');
+  let n = 0;
+  const log = (repo, task) => { n++; insert.run(`log-${n}`, `${repo}-${task % repos[repo]}`,
+    JSON.stringify(n % 3 ? { type: 'phase', phase: 'run' } : { type: 'command', command: `${repo} ${n}`, exit_code: 0 }), `t${n}`); };
+  store.db.exec('BEGIN');
+  // Oldest: the quiet project's and part of the mixed project's logs, and older busy logs that must not show.
+  for (let i = 0; i < 700; i++) log('quiet', i * 7);
+  for (let i = 0; i < 1000; i++) log('mixed', i);
+  for (let i = 0; i < 200; i++) log('busy', i);
+  // Then more of other projects' logs than the largest walk.
+  for (let i = 0; i < 30_000; i++) log('other', i);
+  // Newest: busy writes every other log, the mixed project one in twelve.
+  for (let i = 0; i < 1200; i++) log(i % 2 === 0 ? 'busy' : i % 12 === 1 ? 'mixed' : 'other', i);
+  store.db.exec('COMMIT');
+  const newest = store.get('SELECT max(rowid) AS id FROM task_logs').id;
+  const service = new ProjectService(store, { call: async () => null });
+  const plan = (sql, args) => store.all('EXPLAIN QUERY PLAN ' + sql, ...args).map(row => row.detail).join(' | ');
+  for (const stats of [false, true]) {
+    if (stats) {
+      store.db.exec('ANALYZE; DELETE FROM sqlite_stat1');
+      if (store.hasTable('sqlite_stat4')) store.db.exec('DELETE FROM sqlite_stat4');
+      for (const row of productionStats) store.run('INSERT INTO sqlite_stat1(tbl,idx,stat) VALUES(?,?,?)', ...row);
+      store.db.exec('ANALYZE sqlite_schema');
+    }
+    for (const [repo, budget, perTask] of [['busy', 1500, false], ['mixed', 1000, true], ['quiet', 1000, true]]) {
+      // The 500 newest logs of the project, as the unbounded walk read them.
+      const expected = store.all(`SELECT l.rowid AS id,l.task_id,l.content FROM task_logs l CROSS JOIN tasks t ON t.id=l.task_id
+        WHERE t.repository_id=? ORDER BY l.rowid DESC LIMIT 500`, repo);
+      if (repo !== 'mixed') assert.ok(new Set(expected.map(row => row.task_id)).size > 20, repo);
+      const seen = [], all = store.all.bind(store);
+      store.all = (sql, ...args) => { seen.push({ sql, args }); return all(sql, ...args); };
+      const detail = await service.detail(repo).finally(() => { store.all = all; });
+      const label = `${repo}${stats ? ' with statistics' : ''}`;
+
+      const walk = seen.filter(entry => /FROM task_logs WHERE rowid>\?/.test(entry.sql));
+      assert.equal(walk.length, 1, label);
+      assert.equal(walk[0].args[0], newest - budget, `${label}: the walk stops after ${budget} rows`);
+      assert.match(plan(walk[0].sql, walk[0].args), /^SEARCH task_logs USING INTEGER PRIMARY KEY \(rowid>\?\)/, label);
+      assert.match(plan(walk[0].sql, walk[0].args), /SEARCH tasks USING COVERING INDEX tasks_repo_created \(repository_id=\?\)/, label);
+      assert.doesNotMatch(plan(walk[0].sql, walk[0].args), /TEMP B-TREE|\bSCAN\b|task_logs_task/, label);
+      const byTask = seen.filter(entry => /FROM tasks t CROSS JOIN task_logs l/.test(entry.sql));
+      assert.equal(byTask.length, perTask ? 1 : 0, `${label}: a busy project finds its logs in the walk`);
+      for (const entry of byTask) {
+        assert.match(plan(entry.sql, entry.args),
+          /^SEARCH t USING COVERING INDEX tasks_repo_created \(repository_id=\?\) \| SEARCH l USING COVERING INDEX task_logs_task \(task_id=\? AND rowid<\?\)/, label);
+        assert.doesNotMatch(plan(entry.sql, entry.args), /\bSCAN\b/, label);
+      }
+
+      const [read] = seen.filter(entry => /WHERE l\.rowid IN \(/.test(entry.sql));
+      assert.deepEqual(read.args, expected.map(row => row.id), `${label}: the same 500 logs, newest first`);
+      assert.match(plan(read.sql, read.args), /^SEARCH l USING INTEGER PRIMARY KEY \(rowid=\?\)/, label);
+      const commands = expected.map(row => JSON.parse(row.content)).filter(entry => entry.type === 'command').slice(0, 30);
+      assert.deepEqual(detail.commands.map(entry => entry.command), commands.map(entry => entry.command), label);
+      assert.equal(detail.commands.length, 30, label);
+    }
+  }
 });
 
 // Production (#1350): the dispatch worker's thread lookups also filtered by repository_id. SQLite then read them through
