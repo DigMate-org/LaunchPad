@@ -5,6 +5,7 @@ import {
   BOARD_EXTENSION_LIMITS,
   computeExtensionContentHash,
   createBoardExtension,
+  listBoardExtensionVersions,
   parseBoardExtensionRuntimeInput,
   parseBoardExtensionTriggersInput,
   updateBoardExtension,
@@ -30,7 +31,7 @@ import {
   matchesWorkflowPattern,
 } from '../../../../dist/public-board/extension-triggers.js';
 import { finalizeBoardStaging, BoardStagingSecurityError } from '../../../../dist/public-board/redaction-worker.js';
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -338,6 +339,51 @@ test('finalizeBoardStaging enforces failClosedPrefixes on extension outputs with
     }),
     err => err instanceof BoardStagingSecurityError && err.code === 'board_output_secret_blocked',
   );
+
+  // With isolateFailClosedSlugs: true, fullRedaction drops ONLY the tainted slug (plus its cache & manifest published flag)
+  // while keeping built-in snapshot.json and healthy sibling extensions intact.
+  const prevMixed = join(dir, 'prev-mixed');
+  mkdirSync(join(prevMixed, 'board/data/ext/bad-ext'), { recursive: true });
+  mkdirSync(join(prevMixed, 'board/data/ext/good-ext'), { recursive: true });
+  writeFileSync(join(prevMixed, 'board/data/snapshot.json'), JSON.stringify({ repository: { name: 'octo/hello' } }));
+  writeFileSync(
+    join(prevMixed, 'board/data/ext/bad-ext/chart.png'),
+    Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x00]), Buffer.from('k=abcd%2fefghTAIL')]),
+  );
+  writeFileSync(join(prevMixed, 'board/data/ext/bad-ext/tab.json'), JSON.stringify({ ok: true }));
+  writeFileSync(join(prevMixed, 'board/data/ext/good-ext/tab.json'), JSON.stringify({ ok: true, clean: 1 }));
+  const stateRoot = join(dir, 'state');
+  mkdirSync(join(stateRoot, 'published-ext/bad-ext'), { recursive: true });
+  writeFileSync(join(stateRoot, 'published-ext/bad-ext/tab.json'), JSON.stringify({ ok: true }));
+  const stagingIsolated = join(dir, 'staging-isolated');
+  mkdirSync(join(stagingIsolated, 'board/data'), { recursive: true });
+  writeFileSync(join(stagingIsolated, 'board/data/snapshot.json'), JSON.stringify({ repository: { name: 'octo/hello' } }));
+  writeFileSync(
+    join(stagingIsolated, 'board/data/manifest.json'),
+    JSON.stringify({
+      schema: 'launchpad.board-manifest/v1',
+      extensions: [
+        { slug: 'bad-ext', published: true },
+        { slug: 'good-ext', published: true },
+      ],
+    }),
+  );
+  const isolatedRes = await finalizeBoardStaging({
+    stagingDir: stagingIsolated,
+    prevDir: prevMixed,
+    redactorValues: ['abcd%2FefghTAIL'],
+    fullRedaction: true,
+    failClosedPrefixes: ['board/data/ext/', 'board/apps/'],
+    isolateFailClosedSlugs: true,
+    stateRoot,
+  });
+  assert.deepEqual(isolatedRes.droppedExtensionSlugs, ['bad-ext']);
+  assert.equal(existsSync(join(stagingIsolated, 'board/data/ext/bad-ext')), false);
+  assert.equal(existsSync(join(stateRoot, 'published-ext/bad-ext')), false);
+  assert.equal(existsSync(join(stagingIsolated, 'board/data/ext/good-ext/tab.json')), true);
+  const updatedManifest = JSON.parse(readFileSync(join(stagingIsolated, 'board/data/manifest.json'), 'utf8'));
+  assert.equal(updatedManifest.extensions.find(e => e.slug === 'bad-ext').published, false);
+  assert.equal(updatedManifest.extensions.find(e => e.slug === 'good-ext').published, true);
 });
 
 test('webhook matching, cooldown coalescing, and cron skip-misfire scheduling work deterministically', t => {
@@ -486,4 +532,42 @@ test('updateBoardExtension updates active version summary on summary-only and sa
     () => updateBoardExtension(store, '101', 'perf', { expected_revision: 3, summary: 'x'.repeat(501) }, 'u1'),
     err => err?.code === 'invalid_board_extension_summary',
   );
+
+  // Content-only PUTs omitting `summary` MUST create new versions with summary='' (never violating NOT NULL).
+  const updFilesOnly = updateBoardExtension(store, '101', 'perf', {
+    expected_revision: 3,
+    files: [
+      { path: 'collect.mjs', content: 'console.log(2)', encoding: 'utf8' },
+      { path: 'helper.mjs', content: 'export const x = 1;', encoding: 'utf8' },
+    ],
+  }, 'u1');
+  assert.equal(updFilesOnly.versionCreated, true);
+  assert.equal(updFilesOnly.detail.active_version, 2);
+  assert.equal(updFilesOnly.detail.current_version.summary, '');
+  assert.equal(updFilesOnly.detail.current_version.file_count, 2);
+  assert.equal(
+    updFilesOnly.detail.current_version.total_bytes,
+    Buffer.byteLength('console.log(2)') + Buffer.byteLength('export const x = 1;'),
+  );
+
+  const updCmdOnly = updateBoardExtension(store, '101', 'perf', {
+    expected_revision: 4,
+    entry_command: 'node collect.mjs --fast',
+  }, 'u1');
+  assert.equal(updCmdOnly.versionCreated, true);
+  assert.equal(updCmdOnly.detail.active_version, 3);
+  assert.equal(updCmdOnly.detail.current_version.summary, '');
+  assert.equal(updCmdOnly.detail.current_version.file_count, 2);
+  assert.equal(updCmdOnly.detail.current_version.total_bytes, updFilesOnly.detail.current_version.total_bytes);
+
+  // listBoardExtensionVersions uses persisted file_count/total_bytes columns without parsing files_json.
+  const listed = listBoardExtensionVersions(store, created.id, 10);
+  assert.equal(listed.length, 3);
+  assert.equal(listed[0].version, 3);
+  assert.equal(listed[0].file_count, 2);
+  assert.equal(listed[0].total_bytes, updFilesOnly.detail.current_version.total_bytes);
+  assert.equal(listed[0].files, undefined);
+  assert.equal(listed[2].version, 1);
+  assert.equal(listed[2].file_count, 1);
+  assert.equal(listed[2].total_bytes, Buffer.byteLength('console.log(1)'));
 });

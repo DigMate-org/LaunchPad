@@ -32,6 +32,7 @@ import {
   runFinalizeBoardStagingWorker,
   type FinalizeBoardStagingInput,
   type FinalizeBoardStagingResult,
+  type SeedExtensionCacheEntry,
 } from './redaction-worker.js';
 import {
   ACTIVE_WEB_CONTENT_EXTENSIONS,
@@ -122,70 +123,6 @@ async function pathExists(target: string): Promise<boolean> {
   } catch {
     return false;
   }
-}
-
-async function copyTreeInto(sourceDir: string, targetDir: string): Promise<boolean> {
-  let entries;
-  try { entries = await readdir(sourceDir, { withFileTypes: true }); }
-  catch (err) { if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') return false; throw err; }
-  let copied = false;
-  for (const entry of entries) {
-    const src = join(sourceDir, entry.name);
-    const dst = join(targetDir, entry.name);
-    if (entry.isDirectory()) {
-      if (await copyTreeInto(src, dst)) copied = true;
-    } else if (entry.isFile()) {
-      await mkdir(dirname(dst), { recursive: true });
-      await writeFile(dst, await readFile(src));
-      copied = true;
-    }
-  }
-  return copied;
-}
-
-async function readTreeFilesForScan(sourceDir: string): Promise<Array<{ rel: string; bytes: Buffer }> | null> {
-  if (!(await pathExists(sourceDir))) return null;
-  const files: Array<{ rel: string; bytes: Buffer }> = [];
-  const walk = async (dir: string, prefix: string): Promise<void> => {
-    let entries;
-    try { entries = await readdir(dir, { withFileTypes: true }); }
-    catch (err) { if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') return; throw err; }
-    for (const entry of entries) {
-      const full = join(dir, entry.name);
-      const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
-      if (entry.isDirectory()) {
-        await walk(full, rel);
-      } else if (entry.isFile()) {
-        files.push({ rel, bytes: await readFile(full) });
-      }
-    }
-  };
-  await walk(sourceDir, '');
-  return files;
-}
-
-function isCachedTreeSafe(
-  files: ReadonlyArray<{ rel: string; bytes: Buffer }>,
-  allowedExtensions: ReadonlySet<string>,
-  redactor: Redactor,
-): boolean {
-  const redactorValues = [...redactor.values];
-  for (const file of files) {
-    const ext = extname(file.rel).toLowerCase();
-    if (!allowedExtensions.has(ext)) return false;
-    if (scanPublicBoardBuffer(file.bytes, file.rel, redactorValues)) return false;
-    const text = file.bytes.toString('utf8');
-    if (publicText(text, redactor) !== text) return false;
-    if (ext === '.json') {
-      try {
-        const parsed = JSON.parse(text);
-        if (JSON.stringify(publicContent(parsed, redactor)) !== JSON.stringify(parsed)) return false;
-      } catch {
-        return false;
-      }
-    }
-  }
-  return true;
 }
 
 function boardRedactorForRepo(store: Store, repositoryId: string, base = new Redactor()): Redactor {
@@ -379,15 +316,14 @@ export class PublicBoards {
           const redactor = boardRedactorForRepo(this.store, repositoryId);
           const removedSet = options.removeSlug ? new Set([options.removeSlug]) : new Set<string>();
           const prunedApps = options.pruneAppSlug ? new Set([options.pruneAppSlug]) : new Set<string>();
-          const blockedSlugs = await this.seedMissingPublishedExtensions(repositoryId, prevDir, root, staging, redactor, removedSet, prunedApps);
-          const excludedSlugs = new Set([...removedSet, ...blockedSlugs]);
+          const seedCaches = await this.collectSeedCaches(repositoryId, prevDir, root, removedSet, prunedApps);
           const skipPrevPaths = await this.computeSkipPrevPaths(
             repositoryId,
             prevDir,
             options.removeSlug ? [options.removeSlug] : [],
             options.pruneAppSlug ? [options.pruneAppSlug] : [],
           );
-          const publishedSlugs = await this.detectPublishedSlugs(repositoryId, prevDir, root, excludedSlugs);
+          const publishedSlugs = await this.detectPublishedSlugs(repositoryId, prevDir, root, removedSet);
           await this.writeMergedManifest(staging, repositoryId, fullName, prevDir, publishedSlugs);
           const finalize = this.options.finalizer ?? runFinalizeBoardStagingWorker;
           await finalize({
@@ -397,6 +333,8 @@ export class PublicBoards {
             fullRedaction: false,
             skipPrevPaths,
             failClosedPrefixes: ['board/data/ext/', 'board/apps/'],
+            seedCaches,
+            stateRoot: join(root, 'state'),
           });
           this.store.run(
             'UPDATE public_board_jobs SET active_path=? WHERE account_id=? AND repository_id=?',
@@ -475,47 +413,35 @@ export class PublicBoards {
     }
     return [...skip];
   }
-  private async seedMissingPublishedExtensions(
+  private async collectSeedCaches(
     repositoryId: string,
     prevDir: string | undefined,
     boardRoot: string,
-    stagingDir: string,
-    redactor: Redactor,
     excludedSlugs: ReadonlySet<string> = new Set(),
     excludedAppSlugs: ReadonlySet<string> = new Set(),
-  ): Promise<Set<string>> {
-    const blockedSlugs = new Set<string>();
+  ): Promise<SeedExtensionCacheEntry[]> {
+    const seeds: SeedExtensionCacheEntry[] = [];
     const hasIndependentOrigin = Boolean(independentBoardOrigin(this.store));
     for (const ext of listBoardExtensions(this.store, repositoryId)) {
       if (!ext.enabled || excludedSlugs.has(ext.slug)) continue;
       const prevHasExt = prevDir ? await pathExists(join(prevDir, 'board/data/ext', ext.slug)) : false;
       const cacheDir = join(boardRoot, 'state/published-ext', ext.slug);
-      const cachedExt = !prevHasExt ? await readTreeFilesForScan(cacheDir) : null;
+      const extCacheDir = !prevHasExt && (await pathExists(cacheDir)) ? cacheDir : undefined;
+
       const shouldCheckApp = hasIndependentOrigin && !excludedAppSlugs.has(ext.slug);
       const prevHasApp = shouldCheckApp && prevDir ? await pathExists(join(prevDir, 'board/apps', ext.slug)) : false;
-      const appCacheDir = join(boardRoot, 'state/published-apps', ext.slug);
-      const cachedApp = shouldCheckApp && !prevHasApp ? await readTreeFilesForScan(appCacheDir) : null;
-      let tainted = false;
-      if (cachedExt && !isCachedTreeSafe(cachedExt, ALLOWED_DATA_EXT_OUTPUT_EXTENSIONS, redactor)) {
-        tainted = true;
-        await rm(cacheDir, { recursive: true, force: true }).catch(() => {});
-      }
-      if (cachedApp && !isCachedTreeSafe(cachedApp, ALLOWED_APP_OUTPUT_EXTENSIONS, redactor)) {
-        tainted = true;
-        await rm(appCacheDir, { recursive: true, force: true }).catch(() => {});
-      }
-      if (tainted) {
-        blockedSlugs.add(ext.slug);
-        continue;
-      }
-      if (cachedExt) {
-        await copyTreeInto(cacheDir, join(stagingDir, 'board/data/ext', ext.slug));
-      }
-      if (cachedApp) {
-        await copyTreeInto(appCacheDir, join(stagingDir, 'board/apps', ext.slug));
+      const appDir = join(boardRoot, 'state/published-apps', ext.slug);
+      const appCacheDir = shouldCheckApp && !prevHasApp && (await pathExists(appDir)) ? appDir : undefined;
+
+      if (extCacheDir || appCacheDir) {
+        seeds.push({
+          slug: ext.slug,
+          ...(extCacheDir ? { extCacheDir } : {}),
+          ...(appCacheDir ? { appCacheDir } : {}),
+        });
       }
     }
-    return blockedSlugs;
+    return seeds;
   }
   private async detectPublishedSlugs(
     repositoryId: string,
@@ -650,9 +576,9 @@ export class PublicBoards {
             }
           }
           const seedRedactor = boardRedactorForRepo(this.store, input.repositoryId);
-          const blockedSlugs = await this.seedMissingPublishedExtensions(input.repositoryId, prevDir, boardRoot, staging, seedRedactor, new Set([input.slug]));
+          const seedCaches = await this.collectSeedCaches(input.repositoryId, prevDir, boardRoot, new Set([input.slug]));
           const skipPrevPaths = await this.computeSkipPrevPaths(input.repositoryId, prevDir, [input.slug]);
-          const publishedSlugs = await this.detectPublishedSlugs(input.repositoryId, prevDir, boardRoot, blockedSlugs, input.slug);
+          const publishedSlugs = await this.detectPublishedSlugs(input.repositoryId, prevDir, boardRoot, new Set(), input.slug);
           await this.writeMergedManifest(staging, input.repositoryId, input.fullName, prevDir, publishedSlugs, {
             slug: input.slug,
             lastCollectedAt: input.finishedAt,
@@ -667,6 +593,8 @@ export class PublicBoards {
             fullRedaction: false,
             skipPrevPaths,
             failClosedPrefixes: ['board/data/ext/', 'board/apps/'],
+            seedCaches,
+            stateRoot: join(boardRoot, 'state'),
           });
           if (String(finalized.snapshotRepoName || '').toLowerCase() !== input.fullName.toLowerCase()) {
             throw new Error('snapshot_scope_changed');
@@ -737,14 +665,14 @@ export class PublicBoards {
           );
           const prevDirectory = freshJob?.active_path ? String(freshJob.active_path) : undefined;
           const redactor = boardRedactorForRepo(this.store, String(repo.repository_id), github.redactor);
-          // Seed any extension published before the first built-in snapshot (or re-enabled since prevDirectory),
-          // validating cached trees fail-closed before copying into staging.
-          const blockedSlugs = await this.seedMissingPublishedExtensions(String(repo.repository_id), prevDirectory, root, staging!, redactor);
+          // Collect cached extension directories to scan fail-closed off the main thread inside the finalizer worker.
+          const seedCaches = await this.collectSeedCaches(String(repo.repository_id), prevDirectory, root);
           const skipPrevPaths = await this.computeSkipPrevPaths(String(repo.repository_id), prevDirectory);
-          const publishedSlugs = await this.detectPublishedSlugs(String(repo.repository_id), prevDirectory, root, blockedSlugs);
+          const publishedSlugs = await this.detectPublishedSlugs(String(repo.repository_id), prevDirectory, root);
           await this.writeMergedManifest(staging!, String(repo.repository_id), String(repo.full_name), prevDirectory, publishedSlugs);
 
-          // Redact new files, reuse unchanged historical shards & extensions via hard links, and validate snapshot scope off the main thread.
+          // Redact new files, scan/seed caches & reuse unchanged historical shards off the main thread.
+          // During fullRedaction, isolate any tainted historical extension slug rather than wedging built-in tabs.
           const fingerprint = configuredRedactorFingerprint(this.store);
           const fullRedaction = !prevDirectory || freshJob?.redaction_fingerprint !== fingerprint;
           const finalize = this.options.finalizer ?? runFinalizeBoardStagingWorker;
@@ -755,6 +683,9 @@ export class PublicBoards {
             fullRedaction,
             skipPrevPaths,
             failClosedPrefixes: ['board/data/ext/', 'board/apps/'],
+            seedCaches,
+            isolateFailClosedSlugs: fullRedaction,
+            stateRoot: join(root, 'state'),
           });
           this.options.onFinalized?.({ repositoryId: String(repo.repository_id), fullName: String(repo.full_name), fullRedaction, result: finalized });
           if (String(finalized.snapshotRepoName || '').toLowerCase() !== String(repo.full_name).toLowerCase()) throw new Error('snapshot_scope_changed');
@@ -851,6 +782,7 @@ export class PublicBoards {
     let file: string;
     let matchedRepo: Row | undefined;
     let isExportedAsset = false;
+    let isExtDataAsset = false;
     let isAppAsset = false;
     if (community || board) {
       const key = (community?.[1] || board?.[1] || '').toLowerCase(), repo = repos.find(row => String(row.full_name).toLowerCase() === key);
@@ -901,6 +833,7 @@ export class PublicBoards {
             if (!ALLOWED_DATA_EXT_OUTPUT_EXTENSIONS.has(extLower)) return fail(404, 'not_found');
             const extRow = getBoardExtensionRow(this.store, String(repo.repository_id), extDataMatch[1]!);
             if (!extRow || Number(extRow.enabled) !== 1) return fail(404, 'not_found');
+            isExtDataAsset = true;
           }
           if (!repo.active_path) return fail(503, 'board_collecting');
           file = join(repo.active_path, 'board', asset);
@@ -942,7 +875,11 @@ export class PublicBoards {
         const redactor = serveRedactor();
         if (scanPublicBoardBuffer(bytes, file, [...redactor.values])) return fail(404, 'not_found');
       }
-      const body = isExportedAsset && redactTextExts.includes(fileExt)
+      // Extension outputs under data/ext/ and apps/ already passed fail-closed scanFailClosed (including publicText)
+      // in the off-main-thread finalizer under this exact credential fingerprint; serve bytes directly when it matches,
+      // matching the JSON fast path so anonymous GETs never run whole-file text redaction on the main event loop.
+      const prevalidatedExtensionAsset = fingerprintMatches && (isExtDataAsset || isAppAsset);
+      const body = isExportedAsset && redactTextExts.includes(fileExt) && !prevalidatedExtensionAsset
         ? publicText(bytes.toString('utf8'), serveRedactor()) : bytes;
       const mime: Record<string, string> = {
         '.html': 'text/html; charset=utf-8', '.htm': 'text/html; charset=utf-8',

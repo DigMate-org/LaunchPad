@@ -1,5 +1,5 @@
 import { extname } from 'node:path';
-import { Redactor, decodePercentWithMap, publicText } from '../../runner/credential-redaction.mjs';
+import { Redactor, forEachPercentDecodedChunk, publicText } from '../../runner/credential-redaction.mjs';
 
 export type SecurityViolationCode =
   | 'board_output_private_key_blocked'
@@ -189,8 +189,10 @@ export function scanPublicBoardText(
     }
   }
   const valueRedactor = new Redactor();
+  let maxSecretLen = 0;
   for (const secret of redactorValues) {
     if (typeof secret === 'string' && secret.length >= 6) {
+      if (secret.length > maxSecretLen) maxSecretLen = secret.length;
       if (text.includes(secret)) {
         return {
           code: 'board_output_secret_blocked',
@@ -210,16 +212,22 @@ export function scanPublicBoardText(
         reason: 'registered_credential_encoded_match',
       };
     }
-    const { decoded } = decodePercentWithMap(text);
-    if (decoded !== text) {
-      valueRedactor.publicationPattern.lastIndex = 0;
-      if (valueRedactor.publicationPattern.test(decoded)) {
-        return {
-          code: 'board_output_secret_blocked',
-          file,
-          reason: 'registered_credential_encoded_match',
-        };
+    const overlap = Math.max(4096, Math.min(262144, maxSecretLen * 3 + 256));
+    let decodedHit = false;
+    forEachPercentDecodedChunk(text, overlap, decoded => {
+      valueRedactor.publicationPattern!.lastIndex = 0;
+      if (valueRedactor.publicationPattern!.test(decoded)) {
+        decodedHit = true;
+        return true;
       }
+      return false;
+    });
+    if (decodedHit) {
+      return {
+        code: 'board_output_secret_blocked',
+        file,
+        reason: 'registered_credential_encoded_match',
+      };
     }
   }
   if (options.checkPatternTokens !== false) {

@@ -68,3 +68,25 @@ test('longest-first publicationPattern prevents shorter percent forms from shado
   assert.equal(publicText('abcd/efghTAIL', preEncoded), '[REDACTED]');
   assert.equal(publicText('%61bcd%2fefghTAIL', preEncoded), '[REDACTED]');
 });
+
+test('publicText handles multi-megabyte text containing %XX without whole-file mapping overhead and redacts across chunk boundaries', () => {
+  const redactor = new Redactor();
+  redactor.add('secret/cross+chunk=9988');
+  const row = '2026-12-04,suite,case%20name,pass,12.3,https://example.com/run/1\n';
+  const largeClean = row.repeat(Math.ceil((2 * 1024 * 1024) / row.length));
+  const t0 = performance.now();
+  assert.equal(publicText(largeClean, redactor), largeClean);
+  const elapsedClean = performance.now() - t0;
+  assert.ok(elapsedClean < 2000, `clean 2 MiB %XX scan unexpectedly slow: ${elapsedClean.toFixed(1)} ms`);
+
+  // Secret placed right across the 64 KiB chunk boundary in lowercase/over-encoded percent form must still be redacted.
+  const prefix = row.repeat(Math.floor(65530 / row.length));
+  const tainted = prefix + 'k=%73ecret%2fcross%2bchunk%3d9988\n' + row.repeat(200);
+  const redacted = publicText(tainted, redactor);
+  assert.ok(!redacted.includes('%73ecret'), 'percent-encoded secret across chunk boundary must be redacted');
+  assert.ok(redacted.includes('k=[REDACTED]\n'));
+
+  // Multi-chunk PEM block (> 70 KiB between percent-encoded BEGIN and literal END) must still be redacted end-to-end.
+  const bigPem = 'before -----%42EGIN RSA PRIVATE KEY-----\n' + 'A'.repeat(75000) + '\n-----END RSA PRIVATE KEY----- after';
+  assert.equal(publicText(bigPem, redactor), 'before [REDACTED] after');
+});

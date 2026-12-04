@@ -15,6 +15,7 @@ import { configuredRedactor, configuredRedactorFingerprint } from '../../../dist
 import { sshAccess } from '../../../dist/projects/ssh-access.js';
 import { createProjectSecretEnvironment } from '../../../dist/projects/secrets.js';
 import { RunnerClient } from '../../../manager/runner-client.mjs';
+import { validateCall } from '../../../manager/project-runner-calls.mjs';
 
 const botSecretBin = fileURLToPath(new URL('../../../runner/bot-secret.mjs', import.meta.url));
 const daemonModulePath = fileURLToPath(new URL('../../../runner/daemon.mjs', import.meta.url));
@@ -105,6 +106,8 @@ async function realRunnerManagerFixture(t, repositoryId) {
         return { repository_id: repositoryId, state: control.computerState, generation: 1, revision: 1 };
       }
       if (method === 'POST' && path === `/v1/projects/${repositoryId}/execute`) {
+        // Enforce the real manager request schema validator on every runner call from extension-runner.ts.
+        validateCall(input.request);
         if (input?.request?.type === 'workspace_command') {
           recordedCommands.push({
             command: input.request.command,
@@ -1102,7 +1105,15 @@ test('bumping redactionFingerprintVersion invalidates v1 snapshots: serve redact
   const v2Fingerprint = configuredRedactorFingerprint(h.store);
   assert.notEqual(v2Fingerprint, v1Fingerprint, 'v2 fingerprint must differ from v1 fingerprint for identical credentials');
 
-  // Simulate an existing snapshot written under v1 containing a lowercase %2f leak in both JSON and binary PNG.
+  // Simulate an existing snapshot written under v1 containing BOTH a tainted `legacy` extension
+  // (lowercase %2f leak in JSON and PNG) and a healthy sibling `healthy` extension + large 2 MiB CSV with %20.
+  const healthyExt = await admin('/api/repositories/101/board/extensions', 'POST', {
+    slug: 'healthy',
+    title: 'Healthy Extension',
+    entry_command: 'node collect.mjs',
+    files: [{ path: 'collect.mjs', encoding: 'utf8', content: 'console.log(1)' }],
+  });
+  assert.equal(healthyExt.status, 201);
   const job = h.store.get('SELECT active_path FROM public_board_jobs WHERE account_id=? AND repository_id=?', owner.id, '101');
   assert.ok(job?.active_path);
   mkdirSync(join(job.active_path, 'board/data/ext/legacy'), { recursive: true });
@@ -1114,6 +1125,14 @@ test('bumping redactionFingerprintVersion invalidates v1 snapshots: serve redact
     join(job.active_path, 'board/data/ext/legacy/chart.png'),
     Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x00]), Buffer.from('k=abcd%2fefghTAIL')]),
   );
+  const largeRow = '2026-12-04,suite,case%20name,pass,10.5,https://example.com/run/1\n';
+  const largeCsv = largeRow.repeat(Math.ceil((2 * 1024 * 1024) / largeRow.length)) + 'tail,later%2fsecret%2bval%3d4455\n';
+  mkdirSync(join(job.active_path, 'board/data/ext/healthy'), { recursive: true });
+  writeFileSync(
+    join(job.active_path, 'board/data/ext/healthy/tab.json'),
+    JSON.stringify({ schema: 'launchpad.board-tab/v1', generated_at: '2026-12-04T00:00:00Z', sections: [] }),
+  );
+  writeFileSync(join(job.active_path, 'board/data/ext/healthy/large.csv'), largeCsv);
   h.store.run(
     'UPDATE public_board_jobs SET redaction_fingerprint=? WHERE account_id=? AND repository_id=?',
     v1Fingerprint,
@@ -1129,28 +1148,53 @@ test('bumping redactionFingerprintVersion invalidates v1 snapshots: serve redact
   const servedBin = await fetch(h.webhook + '/boards/octo/hello/data/ext/legacy/chart.png');
   assert.equal(servedBin.status, 404);
 
-  // 2. Full-redaction rebuild triggered by the v1 -> v2 mismatch rejects the reused tainted binary/JSON under board/data/ext/!
+  // 2. Full-redaction rebuild triggered by the v1 -> v2 mismatch isolates and drops ONLY the tainted `legacy` extension,
+  //    allowing built-in tabs and the healthy sibling extension to advance cleanly to v2 without wedging the board!
   await f.hook('rebuild-with-tainted-v1');
   await boards.drain();
-  const jobAfterReject = h.store.get(
+  const jobAfterRebuild = h.store.get(
     'SELECT last_error, redaction_fingerprint FROM public_board_jobs WHERE account_id=? AND repository_id=?',
     owner.id,
     '101',
   );
-  assert.equal(jobAfterReject.last_error, 'collection_failed');
-  assert.equal(jobAfterReject.redaction_fingerprint, v1Fingerprint);
+  assert.equal(jobAfterRebuild.last_error, null);
+  assert.equal(jobAfterRebuild.redaction_fingerprint, v2Fingerprint);
+  assert.equal((await fetch(h.webhook + '/boards/octo/hello/data/ext/legacy/chart.png')).status, 404);
+  assert.equal((await fetch(h.webhook + '/boards/octo/hello/data/ext/legacy/leak.json')).status, 404);
+  const manifestAfterIsolate = await f.get('/boards/octo/hello/data/manifest.json');
+  assert.equal(manifestAfterIsolate.data.extensions.find(e => e.slug === 'legacy')?.published, false);
+  assert.equal(manifestAfterIsolate.data.extensions.find(e => e.slug === 'healthy')?.published, true);
 
-  // 3. Once the tainted extension is removed, full-redaction rebuild succeeds and advances redaction_fingerprint to v2!
-  assert.equal((await admin('/api/repositories/101/board/extensions/legacy', 'DELETE', {})).status, 200);
-  h.store.run('UPDATE public_board_jobs SET next_attempt=0 WHERE account_id=? AND repository_id=?', owner.id, '101');
-  await boards.drain();
-  const jobAfterClean = h.store.get(
-    'SELECT last_error, redaction_fingerprint FROM public_board_jobs WHERE account_id=? AND repository_id=?',
-    owner.id,
-    '101',
-  );
-  assert.equal(jobAfterClean.last_error, null);
-  assert.equal(jobAfterClean.redaction_fingerprint, v2Fingerprint);
+  // 3. Large (~2 MiB) text asset with %20 on every row:
+  //    (a) under matching v2 fingerprint, serve uses the fast path without main-thread publicText overhead;
+  //    (b) after registering a new secret (fingerprint mismatch), fallback redaction stays bounded & masks the tail secret.
+  const tFast0 = performance.now();
+  const fastCsvRes = await fetch(h.webhook + '/boards/octo/hello/data/ext/healthy/large.csv');
+  assert.equal(fastCsvRes.status, 200);
+  const fastCsvText = await fastCsvRes.text();
+  const fastMs = performance.now() - tFast0;
+  assert.equal(fastCsvText.length, largeCsv.length);
+  assert.ok(fastCsvText.endsWith('tail,later%2fsecret%2bval%3d4455\n'));
+  assert.ok(fastMs < 1500, `fast-path 2 MiB CSV serve unexpectedly slow: ${fastMs.toFixed(1)} ms`);
+
+  createProjectSecretEnvironment(h.store, '101', {
+    name: 'large-csv-late-secret',
+    variables: [{ name: 'TAIL_SECRET', is_secret: true, value: 'later/secret+val=4455' }],
+  }, 'admin');
+  const v2AfterLateSecret = configuredRedactorFingerprint(h.store);
+  assert.notEqual(v2AfterLateSecret, v2Fingerprint);
+  const tFallback0 = performance.now();
+  const fallbackCsvRes = await fetch(h.webhook + '/boards/octo/hello/data/ext/healthy/large.csv');
+  assert.equal(fallbackCsvRes.status, 200);
+  const fallbackCsvText = await fallbackCsvRes.text();
+  const fallbackMs = performance.now() - tFallback0;
+  assert.ok(!fallbackCsvText.includes('later%2fsecret%2bval%3d4455'), 'fallback serve must redact tail secret in 2 MiB CSV');
+  assert.ok(fallbackCsvText.endsWith('tail,[REDACTED]\n'));
+  assert.ok(fallbackMs < 3000, `fallback 2 MiB CSV redaction unexpectedly slow: ${fallbackMs.toFixed(1)} ms`);
+
+  // Clean up late secret env so Step 4's baseline matches v2Fingerprint cleanly.
+  h.store.run("DELETE FROM project_secret_environments WHERE repository_id='101' AND name='large-csv-late-secret'");
+  assert.equal(configuredRedactorFingerprint(h.store), v2Fingerprint);
 
   // 4. Stale tainted binary cache under state/published-ext/<slug> (and state/published-apps/<slug>) MUST NOT bypass v2
   //    when disabled -> v2 fingerprint advances -> re-enabled!

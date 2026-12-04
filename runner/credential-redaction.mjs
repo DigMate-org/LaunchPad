@@ -33,6 +33,76 @@ function literalPattern(forms) {
 }
 
 const percentEscapeRe = /%[0-9A-Fa-f]{2}/;
+const percentRunRe = /(?:%[0-9A-Fa-f]{2})+/g;
+const hexNib = c => (c >= 48 && c <= 57 ? c - 48 : c >= 65 && c <= 70 ? c - 55 : c >= 97 && c <= 102 ? c - 87 : -1);
+
+function fastDecodePercentRun(run) {
+  if (run.length === 3) {
+    const b = (hexNib(run.charCodeAt(1)) << 4) | hexNib(run.charCodeAt(2));
+    return b < 0x80 ? String.fromCharCode(b) : run;
+  }
+  const count = run.length / 3;
+  const bytes = new Uint8Array(count);
+  for (let i = 0; i < count; i++) {
+    bytes[i] = (hexNib(run.charCodeAt(i * 3 + 1)) << 4) | hexNib(run.charCodeAt(i * 3 + 2));
+  }
+  let out = '';
+  let bi = 0;
+  while (bi < count) {
+    const first = bytes[bi];
+    if (first < 0x80) {
+      out += String.fromCharCode(first);
+      bi++;
+      continue;
+    }
+    let seqLen = 0;
+    if ((first & 0xe0) === 0xc0 && bi + 1 < count && (bytes[bi + 1] & 0xc0) === 0x80) seqLen = 2;
+    else if ((first & 0xf0) === 0xe0 && bi + 2 < count && (bytes[bi + 1] & 0xc0) === 0x80 && (bytes[bi + 2] & 0xc0) === 0x80) seqLen = 3;
+    else if ((first & 0xf8) === 0xf0 && bi + 3 < count && (bytes[bi + 1] & 0xc0) === 0x80 && (bytes[bi + 2] & 0xc0) === 0x80 && (bytes[bi + 3] & 0xc0) === 0x80) seqLen = 4;
+    if (seqLen > 0) {
+      const ch = Buffer.from(bytes.subarray(bi, bi + seqLen)).toString('utf8');
+      const isReplacement = ch === '\ufffd' && !(seqLen === 3 && bytes[bi] === 0xef && bytes[bi + 1] === 0xbf && bytes[bi + 2] === 0xbd);
+      if (!isReplacement) {
+        out += ch;
+        bi += seqLen;
+        continue;
+      }
+    }
+    out += run.slice(bi * 3, bi * 3 + 3);
+    bi++;
+  }
+  return out;
+}
+
+/** Fast percent-UTF-8 decode without per-code-unit offset arrays; returns `value` unchanged when no valid escape is decoded. */
+export function fastDecodePercent(value) {
+  if (!percentEscapeRe.test(value)) return value;
+  return value.replace(percentRunRe, fastDecodePercentRun);
+}
+
+/**
+ * Iterates percent-decoded fixed-size chunks with overlap so scanning multi-megabyte text containing `%XX`
+ * never allocates whole-file index maps or multi-hundred-MB transient buffers. Stops early if `visitor` returns true.
+ */
+export function forEachPercentDecodedChunk(value, overlap, visitor) {
+  if (!percentEscapeRe.test(value)) return;
+  const safeOverlap = Math.max(512, Math.min(262144, Math.floor(overlap || 4096)));
+  const chunkSize = Math.max(65536, safeOverlap * 2);
+  if (value.length <= chunkSize + safeOverlap) {
+    const decoded = fastDecodePercent(value);
+    if (decoded !== value) visitor(decoded, value, 0);
+    return;
+  }
+  for (let offset = 0; offset < value.length; offset += chunkSize) {
+    const sliceStart = offset === 0 ? 0 : Math.max(0, offset - 12);
+    const sliceEnd = Math.min(value.length, offset + chunkSize + safeOverlap);
+    const slice = value.slice(sliceStart, sliceEnd);
+    if (!percentEscapeRe.test(slice)) continue;
+    const decoded = fastDecodePercent(slice);
+    if (decoded === slice) continue;
+    if (visitor(decoded, slice, sliceStart) === true) return;
+  }
+}
 
 /**
  * Decodes valid percent-encoded UTF-8 sequences while tracking each output UTF-16 code unit's
@@ -46,9 +116,7 @@ export function decodePercentWithMap(value) {
   const ends = [];
   const hexByteAt = idx => {
     if (idx + 2 >= value.length || value.charCodeAt(idx) !== 37) return -1;
-    const h1 = value.charCodeAt(idx + 1), h2 = value.charCodeAt(idx + 2);
-    const nib = c => (c >= 48 && c <= 57 ? c - 48 : c >= 65 && c <= 70 ? c - 55 : c >= 97 && c <= 102 ? c - 87 : -1);
-    const a = nib(h1), b = nib(h2);
+    const a = hexNib(value.charCodeAt(idx + 1)), b = hexNib(value.charCodeAt(idx + 2));
     return a >= 0 && b >= 0 ? (a << 4) | b : -1;
   };
   let i = 0;
@@ -159,7 +227,7 @@ export class Redactor {
       for (const value of this.values) {
         addVariants(value);
         if (percentEscapeRe.test(value)) {
-          const { decoded } = decodePercentWithMap(value);
+          const decoded = fastDecodePercent(value);
           if (decoded !== value && decoded.length >= 6) {
             addVariants(decoded);
           }
@@ -174,33 +242,84 @@ export class Redactor {
   }
 }
 
-function collectPublicSpans(text, redactor, mapSpan) {
-  const spans = [];
+function redactorOverlap(redactor) {
+  let maxLen = 0;
+  if (redactor?.values) {
+    for (const v of redactor.values) {
+      if (typeof v === 'string' && v.length > maxLen) maxLen = v.length;
+    }
+  }
+  return Math.max(4096, Math.min(262144, maxLen * 3 + 256));
+}
+
+function collectPatternMatches(text, redactor, mapSpan, spans, pemMarkers) {
   for (const pattern of [tokens, redactor.publicationPattern]) {
     if (!pattern) continue;
+    pattern.lastIndex = 0;
     for (const m of text.matchAll(pattern)) {
       if (!m[0].length) continue;
       spans.push(mapSpan(m.index, m.index + m[0].length));
     }
+    pattern.lastIndex = 0;
   }
-  let start;
+  pemDelimiter.lastIndex = 0;
   for (const m of text.matchAll(pemDelimiter)) {
-    if (m[1] === 'BEGIN') start = m;
-    else if (start?.[2] === m[2]) {
-      spans.push(mapSpan(start.index, m.index + m[0].length));
-      start = undefined;
-    }
+    const [start, end] = mapSpan(m.index, m.index + m[0].length);
+    pemMarkers.push({ kind: m[1], label: m[2], start, end });
   }
-  return spans;
+  pemDelimiter.lastIndex = 0;
+}
+
+function testAnyPublicPattern(text, redactor) {
+  tokens.lastIndex = 0;
+  const tokHit = tokens.test(text);
+  tokens.lastIndex = 0;
+  if (tokHit) return true;
+  if (redactor.publicationPattern) {
+    redactor.publicationPattern.lastIndex = 0;
+    const pubHit = redactor.publicationPattern.test(text);
+    redactor.publicationPattern.lastIndex = 0;
+    if (pubHit) return true;
+  }
+  pemDelimiter.lastIndex = 0;
+  const pemHit = pemDelimiter.test(text);
+  pemDelimiter.lastIndex = 0;
+  return pemHit;
 }
 
 // Coalesce overlapping matches so a registered value inside a token (or vice versa) cannot leave a suffix visible.
 export function publicText(value, redactor) {
-  const spans = collectPublicSpans(value, redactor, (from, to) => [from, to]);
+  const spans = [];
+  const pemMarkers = [];
+  collectPatternMatches(value, redactor, (from, to) => [from, to], spans, pemMarkers);
   if (percentEscapeRe.test(value)) {
-    const { decoded, starts, ends } = decodePercentWithMap(value);
-    if (decoded !== value && starts && ends) {
-      spans.push(...collectPublicSpans(decoded, redactor, (from, to) => [starts[from], ends[to - 1]]));
+    forEachPercentDecodedChunk(value, redactorOverlap(redactor), (decoded, slice, sliceStart) => {
+      if (!testAnyPublicPattern(decoded, redactor)) return;
+      const mapped = decodePercentWithMap(slice);
+      if (mapped.decoded !== slice && mapped.starts && mapped.ends) {
+        collectPatternMatches(
+          mapped.decoded,
+          redactor,
+          (from, to) => [sliceStart + mapped.starts[from], sliceStart + mapped.ends[to - 1]],
+          spans,
+          pemMarkers,
+        );
+      }
+    });
+  }
+  if (pemMarkers.length >= 2) {
+    pemMarkers.sort((a, b) => a.start - b.start || a.end - b.end);
+    const seen = new Set();
+    let startMarker;
+    for (const m of pemMarkers) {
+      const key = `${m.kind}:${m.start}:${m.end}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      if (m.kind === 'BEGIN') startMarker = m;
+      else if (startMarker?.label === m.label && m.end >= startMarker.start) {
+        spans.push([startMarker.start, m.end]);
+        startMarker = undefined;
+      }
     }
   }
   if (!spans.length) return value;

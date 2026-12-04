@@ -356,6 +356,8 @@ export class Store implements ReadStore {
         content_hash TEXT NOT NULL,
         entry_command TEXT NOT NULL,
         files_json TEXT NOT NULL,
+        file_count INTEGER NOT NULL DEFAULT 0,
+        total_bytes INTEGER NOT NULL DEFAULT 0,
         summary TEXT NOT NULL DEFAULT '',
         created_by TEXT NOT NULL,
         created_at TEXT NOT NULL,
@@ -392,6 +394,10 @@ export class Store implements ReadStore {
       PRAGMA user_version=5;`);
     // wait_count: how many times in a row the task stopped for the same reason, so each automatic wait lasts longer.
     extend('tasks', { wait_count: 'INTEGER NOT NULL DEFAULT 0' });
+    extend('public_board_extension_versions', {
+      file_count: 'INTEGER NOT NULL DEFAULT 0',
+      total_bytes: 'INTEGER NOT NULL DEFAULT 0',
+    });
     // rate_limit_bucket: the GitHub window (github_rate_limits.bucket) that refused the task's last request, while it waits.
     extend('tasks', { rate_limit_bucket: 'TEXT' });
     extend('tasks', { review_update_cursor: 'INTEGER NOT NULL DEFAULT 0', model_started: 'INTEGER NOT NULL DEFAULT 0', publication_started: 'INTEGER NOT NULL DEFAULT 0' });

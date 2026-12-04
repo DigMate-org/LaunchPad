@@ -642,9 +642,34 @@ export function parseStoredExtensionFiles(raw: unknown): BoardExtensionFile[] {
 }
 
 export function projectExtensionVersionRow(row: Row, includeFiles: boolean): BoardExtensionVersionView {
+  if (!includeFiles) {
+    let fileCount = Number(row.file_count ?? 0);
+    let totalBytes = Number(row.total_bytes ?? 0);
+    // Fallback only for rows created before file_count/total_bytes columns were populated.
+    if (fileCount <= 0 && typeof row.files_json === 'string') {
+      const files = parseStoredExtensionFiles(row.files_json);
+      fileCount = files.length;
+      totalBytes = 0;
+      for (const f of files) totalBytes += decodeExtensionFileBytes(f).length;
+    }
+    return {
+      extension_id: String(row.extension_id),
+      version: Number(row.version),
+      content_hash: String(row.content_hash),
+      entry_command: String(row.entry_command),
+      summary: String(row.summary ?? ''),
+      file_count: fileCount,
+      total_bytes: totalBytes,
+      created_by: String(row.created_by),
+      created_at: String(row.created_at),
+    };
+  }
   const files = parseStoredExtensionFiles(row.files_json);
-  let totalBytes = 0;
-  for (const f of files) totalBytes += decodeExtensionFileBytes(f).length;
+  let totalBytes = Number(row.total_bytes ?? 0);
+  if (totalBytes <= 0 && files.length > 0) {
+    totalBytes = 0;
+    for (const f of files) totalBytes += decodeExtensionFileBytes(f).length;
+  }
   return {
     extension_id: String(row.extension_id),
     version: Number(row.version),
@@ -655,7 +680,7 @@ export function projectExtensionVersionRow(row: Row, includeFiles: boolean): Boa
     total_bytes: totalBytes,
     created_by: String(row.created_by),
     created_at: String(row.created_at),
-    ...(includeFiles ? { files } : {}),
+    files,
   };
 }
 
@@ -713,7 +738,8 @@ export function getBoardExtensionRow(store: Store, repositoryId: string, slug: s
 export function listBoardExtensionVersions(store: Store, extensionId: string, limit = 50): BoardExtensionVersionView[] {
   const safeLimit = Math.max(1, Math.min(200, Math.floor(limit)));
   return store.all(
-    `SELECT * FROM public_board_extension_versions
+    `SELECT extension_id, version, content_hash, entry_command, file_count, total_bytes, summary, created_by, created_at
+       FROM public_board_extension_versions
       WHERE extension_id=?
       ORDER BY version DESC
       LIMIT ?`,
@@ -729,11 +755,10 @@ export function getBoardExtensionVersion(
   includeFiles = true,
 ): BoardExtensionVersionView | null {
   if (!Number.isSafeInteger(version) || version < 1) return null;
-  const row = store.get(
-    'SELECT * FROM public_board_extension_versions WHERE extension_id=? AND version=?',
-    extensionId,
-    version,
-  );
+  const sql = includeFiles
+    ? 'SELECT * FROM public_board_extension_versions WHERE extension_id=? AND version=?'
+    : 'SELECT extension_id, version, content_hash, entry_command, file_count, total_bytes, summary, created_by, created_at FROM public_board_extension_versions WHERE extension_id=? AND version=?';
+  const row = store.get(sql, extensionId, version);
   return row ? projectExtensionVersionRow(row, includeFiles) : null;
 }
 
@@ -849,7 +874,7 @@ export function createBoardExtension(
   assertBoardExtensionGithubReadSupported(store, repositoryId, runtime.github_read, 'runtime.github_read');
   const redactorValues = collectRedactorValues(store, repositoryId);
   const entryCommand = validateBoardExtensionEntryCommand(input.entry_command, redactorValues, 'entry_command');
-  const { files } = validateBoardExtensionFiles(input.files, redactorValues, 'files');
+  const { files, totalBytes } = validateBoardExtensionFiles(input.files, redactorValues, 'files');
   const summary = validateBoardExtensionSummary(input.summary, 'summary');
   const contentHash = computeExtensionContentHash(entryCommand, files);
 
@@ -896,12 +921,14 @@ export function createBoardExtension(
     );
     store.run(
       `INSERT INTO public_board_extension_versions
-        (extension_id, version, content_hash, entry_command, files_json, summary, created_by, created_at)
-       VALUES (?, 1, ?, ?, ?, ?, ?, ?)`,
+        (extension_id, version, content_hash, entry_command, files_json, file_count, total_bytes, summary, created_by, created_at)
+       VALUES (?, 1, ?, ?, ?, ?, ?, ?, ?, ?)`,
       id,
       contentHash,
       entryCommand,
       JSON.stringify(files),
+      files.length,
+      totalBytes,
       summary,
       actorId,
       nowIso,
@@ -985,9 +1012,17 @@ export function updateBoardExtension(
       const nextCommand = input.entry_command !== undefined
         ? validateBoardExtensionEntryCommand(input.entry_command, redactorValues, 'entry_command')
         : String(activeVersionRow.entry_command);
-      const nextFiles = input.files !== undefined
-        ? validateBoardExtensionFiles(input.files, redactorValues, 'files').files
+      const validatedFiles = input.files !== undefined
+        ? validateBoardExtensionFiles(input.files, redactorValues, 'files')
+        : null;
+      const nextFiles = validatedFiles
+        ? validatedFiles.files
         : parseStoredExtensionFiles(activeVersionRow.files_json);
+      const nextTotalBytes = validatedFiles
+        ? validatedFiles.totalBytes
+        : (Number(activeVersionRow.total_bytes ?? 0) > 0
+            ? Number(activeVersionRow.total_bytes)
+            : nextFiles.reduce((sum, f) => sum + decodeExtensionFileBytes(f).length, 0));
       const nextHash = computeExtensionContentHash(nextCommand, nextFiles);
       if (nextHash !== String(activeVersionRow.content_hash)) {
         nextLatestVersion = current.latest_version + 1;
@@ -995,14 +1030,16 @@ export function updateBoardExtension(
         versionCreated = true;
         store.run(
           `INSERT INTO public_board_extension_versions
-            (extension_id, version, content_hash, entry_command, files_json, summary, created_by, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+            (extension_id, version, content_hash, entry_command, files_json, file_count, total_bytes, summary, created_by, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           current.id,
           nextLatestVersion,
           nextHash,
           nextCommand,
           JSON.stringify(nextFiles),
-          validatedSummary ?? null,
+          nextFiles.length,
+          nextTotalBytes,
+          validatedSummary ?? '',
           actorId,
           nowIso,
         );

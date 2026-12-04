@@ -1,8 +1,14 @@
 import { Worker, isMainThread, parentPort, workerData } from 'node:worker_threads';
 import { copyFile, link, mkdir, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
-import { dirname, join, posix } from 'node:path';
+import { dirname, extname, join, posix } from 'node:path';
 import { Redactor, publicContent, publicText } from '../../runner/credential-redaction.mjs';
-import { scanPublicBoardBuffer, scanPublicBoardText, type SecurityViolationCode } from './security-scan.js';
+import {
+  ALLOWED_APP_OUTPUT_EXTENSIONS,
+  ALLOWED_DATA_EXT_OUTPUT_EXTENSIONS,
+  scanPublicBoardBuffer,
+  scanPublicBoardText,
+  type SecurityViolationCode,
+} from './security-scan.js';
 
 // Retired outputs from the removed gate and E2E views (#938) are dropped when inheriting an older snapshot.
 export const RETIRED_PREV_PATHS = ['gate.json', 'board/e2e', 'board/data/e2e'] as const;
@@ -18,6 +24,12 @@ export class BoardStagingSecurityError extends Error {
   }
 }
 
+export interface SeedExtensionCacheEntry {
+  slug: string;
+  extCacheDir?: string;
+  appCacheDir?: string;
+}
+
 export interface FinalizeBoardStagingInput {
   stagingDir: string;
   prevDir?: string;
@@ -28,6 +40,16 @@ export interface FinalizeBoardStagingInput {
   skipPrevPaths?: readonly string[];
   /** Relative path prefixes (POSIX) whose staged files must pass fail-closed secret/PEM/presigned-URL scanning. */
   failClosedPrefixes?: readonly string[];
+  /** Optional published-ext/published-apps caches to scan fail-closed off the main thread before seeding into staging. */
+  seedCaches?: readonly SeedExtensionCacheEntry[];
+  /**
+   * When true during fullRedaction, a reused historical extension file under board/data/ext/<slug>/ or
+   * board/apps/<slug>/ that fails fail-closed scanning drops only that extension slug (and updates manifest.json)
+   * instead of failing the entire repository's built-in board snapshot.
+   */
+  isolateFailClosedSlugs?: boolean;
+  /** Optional board state root (`public-boards/<account>/<repo>/state`) for purging caches of isolated tainted slugs. */
+  stateRoot?: string;
 }
 
 export interface FinalizeBoardStagingResult {
@@ -35,6 +57,7 @@ export interface FinalizeBoardStagingResult {
   redactedFiles: number;
   reusedFiles: number;
   rewrittenFiles: number;
+  droppedExtensionSlugs: string[];
 }
 
 const linkFallbackCodes = new Set(['EXDEV', 'EPERM', 'ENOTSUP', 'ENOSYS', 'EMLINK']);
@@ -73,19 +96,118 @@ function matchesPrefix(rel: string, prefixes: readonly string[]): boolean {
   return false;
 }
 
+function extractExtensionSlug(rel: string): string | null {
+  const match = /^board\/(?:data\/ext|apps)\/([^/]+)\//.exec(rel);
+  return match ? match[1]! : null;
+}
+
+async function readTreeFilesForScan(sourceDir: string): Promise<Array<{ rel: string; bytes: Buffer }> | null> {
+  const files: Array<{ rel: string; bytes: Buffer }> = [];
+  let rootMissing = false;
+  const walk = async (dir: string, prefix: string): Promise<void> => {
+    let list;
+    try { list = await readdir(dir, { withFileTypes: true }); }
+    catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
+        if (!prefix) rootMissing = true;
+        return;
+      }
+      throw err;
+    }
+    for (const entry of list) {
+      const full = join(dir, entry.name);
+      const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
+      if (entry.isDirectory()) {
+        await walk(full, rel);
+      } else if (entry.isFile()) {
+        files.push({ rel, bytes: await readFile(full) });
+      }
+    }
+  };
+  await walk(sourceDir, '');
+  return rootMissing ? null : files;
+}
+
+function isCachedTreeSafe(
+  files: ReadonlyArray<{ rel: string; bytes: Buffer }>,
+  allowedExtensions: ReadonlySet<string>,
+  redactor: Redactor,
+  redactorValues: readonly string[],
+): boolean {
+  for (const file of files) {
+    const ext = extname(file.rel).toLowerCase();
+    if (!allowedExtensions.has(ext)) return false;
+    if (scanPublicBoardBuffer(file.bytes, file.rel, redactorValues)) return false;
+    const text = file.bytes.toString('utf8');
+    if (publicText(text, redactor) !== text) return false;
+    if (ext === '.json') {
+      try {
+        const parsed = JSON.parse(text);
+        if (JSON.stringify(publicContent(parsed, redactor)) !== JSON.stringify(parsed)) return false;
+      } catch {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+async function writeTreeFiles(targetDir: string, files: ReadonlyArray<{ rel: string; bytes: Buffer }>): Promise<void> {
+  for (const file of files) {
+    const dst = join(targetDir, ...file.rel.split('/'));
+    await mkdir(dirname(dst), { recursive: true });
+    await writeFile(dst, file.bytes);
+  }
+}
+
 /**
  * Redacts newly written JSON files in `stagingDir`, enforces fail-closed security scans on extension
- * output prefixes, merges unchanged files from `prevDir` via hard links (re-redacting historical JSON
- * files only when `fullRedaction` is true), and extracts the repository name from `board/data/snapshot.json`
- * without touching the control-plane main event loop.
+ * output prefixes, scans & seeds cached extension outputs off the main thread, merges unchanged files
+ * from `prevDir` via hard links (re-redacting historical JSON & extension files when `fullRedaction` is true),
+ * and extracts the repository name from `board/data/snapshot.json` without touching the main event loop.
  */
 export async function finalizeBoardStaging(input: FinalizeBoardStagingInput): Promise<FinalizeBoardStagingResult> {
   const redactor = new Redactor();
   for (const value of input.redactorValues) redactor.addExact(value);
   const failClosedPrefixes = input.failClosedPrefixes ?? [];
   const written = new Set<string>();
+  const alreadyValidated = new Set<string>();
+  const droppedExtensionSlugs = new Set<string>();
   let snapshotRepoName: string | null | undefined;
   let redactedFiles = 0, reusedFiles = 0, rewrittenFiles = 0;
+
+  // Off-main-thread fail-closed scan and seeding of cached published-ext / published-apps trees.
+  if (input.seedCaches?.length) {
+    for (const seed of input.seedCaches) {
+      const cachedExt = seed.extCacheDir ? await readTreeFilesForScan(seed.extCacheDir) : null;
+      const cachedApp = seed.appCacheDir ? await readTreeFilesForScan(seed.appCacheDir) : null;
+      let tainted = false;
+      if (cachedExt && !isCachedTreeSafe(cachedExt, ALLOWED_DATA_EXT_OUTPUT_EXTENSIONS, redactor, input.redactorValues)) {
+        tainted = true;
+        await rm(seed.extCacheDir!, { recursive: true, force: true }).catch(() => {});
+      }
+      if (cachedApp && !isCachedTreeSafe(cachedApp, ALLOWED_APP_OUTPUT_EXTENSIONS, redactor, input.redactorValues)) {
+        tainted = true;
+        await rm(seed.appCacheDir!, { recursive: true, force: true }).catch(() => {});
+      }
+      if (tainted) {
+        droppedExtensionSlugs.add(seed.slug);
+        continue;
+      }
+      if (cachedExt && cachedExt.length > 0) {
+        await writeTreeFiles(join(input.stagingDir, 'board/data/ext', seed.slug), cachedExt);
+        for (const f of cachedExt) {
+          alreadyValidated.add(posix.join('board/data/ext', seed.slug, f.rel));
+        }
+      }
+      if (cachedApp && cachedApp.length > 0) {
+        await writeTreeFiles(join(input.stagingDir, 'board/apps', seed.slug), cachedApp);
+        for (const f of cachedApp) {
+          alreadyValidated.add(posix.join('board/apps', seed.slug, f.rel));
+        }
+      }
+    }
+  }
 
   async function scanFailClosed(sourcePath: string, rel: string): Promise<void> {
     const bytes = await readFile(sourcePath);
@@ -136,6 +258,10 @@ export async function finalizeBoardStaging(input: FinalizeBoardStagingInput): Pr
         await walkStaging(fullPath, rel);
       } else if (entry.isFile()) {
         written.add(rel);
+        if (alreadyValidated.has(rel)) {
+          if (entry.name.endsWith('.json')) redactedFiles++;
+          continue;
+        }
         const failClosed = matchesPrefix(rel, failClosedPrefixes);
         if (entry.name.endsWith('.json')) {
           await redactJson(fullPath, fullPath, rel, true, failClosed);
@@ -164,12 +290,32 @@ export async function finalizeBoardStaging(input: FinalizeBoardStagingInput): Pr
           if (written.has(rel)) continue;
           const targetPath = join(input.stagingDir, ...rel.split('/'));
           const failClosed = matchesPrefix(rel, failClosedPrefixes);
+          const extSlug = failClosed ? extractExtensionSlug(rel) : null;
+          if (extSlug && droppedExtensionSlugs.has(extSlug)) continue;
           if (input.fullRedaction && entry.name.endsWith('.json')) {
-            await redactJson(prevPath, targetPath, rel, false, failClosed);
+            if (failClosed && input.isolateFailClosedSlugs && extSlug) {
+              try {
+                await redactJson(prevPath, targetPath, rel, false, true);
+              } catch {
+                droppedExtensionSlugs.add(extSlug);
+              }
+            } else {
+              await redactJson(prevPath, targetPath, rel, false, failClosed);
+            }
           } else if (input.fullRedaction && failClosed) {
-            await scanFailClosed(prevPath, rel);
-            await linkOrCopy(prevPath, targetPath);
-            reusedFiles++;
+            if (input.isolateFailClosedSlugs && extSlug) {
+              try {
+                await scanFailClosed(prevPath, rel);
+                await linkOrCopy(prevPath, targetPath);
+                reusedFiles++;
+              } catch {
+                droppedExtensionSlugs.add(extSlug);
+              }
+            } else {
+              await scanFailClosed(prevPath, rel);
+              await linkOrCopy(prevPath, targetPath);
+              reusedFiles++;
+            }
           } else {
             await linkOrCopy(prevPath, targetPath);
             reusedFiles++;
@@ -180,12 +326,41 @@ export async function finalizeBoardStaging(input: FinalizeBoardStagingInput): Pr
     await walkPrev(input.prevDir, '');
   }
 
+  // Remove any isolated tainted extension outputs from staging & caches, and reflect published: false in manifest.json.
+  if (droppedExtensionSlugs.size > 0) {
+    for (const slug of droppedExtensionSlugs) {
+      await rm(join(input.stagingDir, 'board/data/ext', slug), { recursive: true, force: true }).catch(() => {});
+      await rm(join(input.stagingDir, 'board/apps', slug), { recursive: true, force: true }).catch(() => {});
+      if (input.stateRoot) {
+        await rm(join(input.stateRoot, 'published-ext', slug), { recursive: true, force: true }).catch(() => {});
+        await rm(join(input.stateRoot, 'published-apps', slug), { recursive: true, force: true }).catch(() => {});
+      }
+    }
+    const manifestPath = join(input.stagingDir, 'board/data/manifest.json');
+    try {
+      const manifestRaw = await readFile(manifestPath, 'utf8');
+      const manifest = JSON.parse(manifestRaw);
+      if (manifest && typeof manifest === 'object' && Array.isArray(manifest.extensions)) {
+        let changed = false;
+        for (const entry of manifest.extensions) {
+          if (entry && typeof entry === 'object' && typeof entry.slug === 'string' && droppedExtensionSlugs.has(entry.slug) && entry.published !== false) {
+            entry.published = false;
+            changed = true;
+          }
+        }
+        if (changed) {
+          await writeAtomic(manifestPath, JSON.stringify(manifest));
+        }
+      }
+    } catch { /* manifest may not exist in minimal unit test fixtures */ }
+  }
+
   if (snapshotRepoName === undefined) {
     const snapshot = JSON.parse(await readFile(join(input.stagingDir, 'board/data/snapshot.json'), 'utf8'));
     snapshotRepoName = snapshot?.repository?.name != null ? String(snapshot.repository.name) : null;
   }
 
-  return { snapshotRepoName, redactedFiles, reusedFiles, rewrittenFiles };
+  return { snapshotRepoName, redactedFiles, reusedFiles, rewrittenFiles, droppedExtensionSlugs: [...droppedExtensionSlugs] };
 }
 
 type WorkerResponse =
