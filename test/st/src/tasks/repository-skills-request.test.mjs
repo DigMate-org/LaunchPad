@@ -511,7 +511,9 @@ test('#1171 untrusted PR/branch/commit targets never load untrusted skills; in-p
     const toolOutputs = messages.filter(m => m.role === 'tool').map(m => { try { return JSON.parse(m.content); } catch { return {}; } });
 
     let reply;
-    if (tools.includes('submit_acceptance')) {
+    if (tools.includes('finish_consolidation')) {
+      reply = callTool('finish_consolidation', { summary: 'No project notes needed changes.' });
+    } else if (tools.includes('submit_acceptance')) {
       reply = callTool('submit_acceptance', {
         outcome: 'pass',
         reason: 'Verified report.',

@@ -308,10 +308,13 @@ test('#1122 GitHub PR webhook & Feishu review/test requests run unified task.req
     const tools = (body.tools || []).map(x => x.function.name);
     const called = messages.filter(m => m.role === 'assistant').flatMap(m => m.tool_calls || []).map(c => c.function.name);
     const toolOutputs = messages.filter(m => m.role === 'tool').map(m => { try { return JSON.parse(m.content); } catch { return {}; } });
-    modelCalls.push({ system: String(messages[0]?.content || '').slice(0, 120), tools });
+    const isConsolidation = tools.includes('finish_consolidation');
+    if (!isConsolidation) modelCalls.push({ system: String(messages[0]?.content || '').slice(0, 120), tools });
 
     let reply;
-    if (tools.includes('submit_acceptance')) {
+    if (isConsolidation) {
+      reply = toolCall('finish_consolidation', { summary: 'No project notes needed changes.' });
+    } else if (tools.includes('submit_acceptance')) {
       reply = toolCall('submit_acceptance', {
         pass: true,
         issues: [],
