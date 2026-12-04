@@ -18,7 +18,7 @@ flowchart TD
   Manager --> Continue["continue_task (merge updates / next round)"]
 ```
 
-- **确定性线程键**：
+- **确定性线程键**（`src/dispatch/threads.ts`）：该模块统一解析 Issue 与 bot PR 的线程归属、读取线程记录并写入滚动摘要。看板和知识整理直接读取线程记录，分派决策仍在原事务内调用写入。
   - 根 Issue 及其关联的 bot PR 共用 `<repo>:issue:<issueNumber>`（使 Issue 检视、开发、bot PR 检查失败 `pull_request.checks_failed`、合并冲突 `pull_request.conflicted` 与内部巡检 `pull_request.patrol` 在同一上下文中闭环决策）；
   - 独立 PR 使用 `<repo>:pr:<prNumber>`；
   - Actions 失败、发版本与定时检查归入各自确定性线程。

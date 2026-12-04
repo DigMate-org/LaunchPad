@@ -11,7 +11,7 @@ import { loadDevelopmentCandidateMeta, logContent, taskInput } from '../storage/
 import { dispatchUpdateData } from '../storage/dispatch-payloads.js';
 import { historyBodyCharactersSql, historyBodyNeedsSourceSql } from '../storage/history-bodies.js';
 import { traceClean, traceSource } from '../tasks/trace.js';
-import { readDispatchThread } from '../dispatch/store.js';
+import { readDispatchThread } from '../dispatch/threads.js';
 import {
   knowledgePath,
   projectNoteVersions,

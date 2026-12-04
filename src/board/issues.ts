@@ -4,7 +4,7 @@ import { type Actor, repository, scope } from '../app/auth.js';
 import { fail, type Json } from '../core/security.js';
 import { explainFailure } from '../agent/failures.js';
 import { ceilingTitles, covers, projectCeiling, type Ceiling } from '../projects/ceiling.js';
-import { readDispatchThread } from '../dispatch/store.js';
+import { readDispatchThread } from '../dispatch/threads.js';
 
 export type IssueDevStatus =
   | 'pr_opened'
