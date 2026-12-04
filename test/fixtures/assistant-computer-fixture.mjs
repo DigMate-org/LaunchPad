@@ -92,11 +92,18 @@ export async function assistantManager(t) {
     } catch (error) { return { ok: false, error: 'runner_operation_failed', detail: `${input.type} ${input.path ?? ''}: ${error.message}` }; }
     return { ok: false, error: 'runner_operation_failed' };
   };
-  const db = new DatabaseSync(':memory:'), computers = new AssistantComputers({ docker, db, deployment: 'fixture', image: 'approved', homes });
   const projects = new Projects({ database: join(directory, 'manager.sqlite'), docker, deployment: 'fixture', image: 'approved' });
+  const computers = new AssistantComputers({
+    docker,
+    db: projects.db,
+    deployment: 'fixture',
+    image: 'approved',
+    homes,
+    globalEnvironment: () => projects.assistantGlobalEnvironment(),
+  });
   const token = randomBytes(32), created = createManagerServer({ projects, token, assistants: computers });
   created.server.listen(0, '127.0.0.1'); await new Promise(r => created.server.once('listening', r)); await created.recovered;
-  t.after(async () => { await new Promise(r => created.server.close(r)); projects.db.close(); db.close(); rmSync(directory, { recursive: true, force: true }); });
-  return { manager: new ManagerClient('http://127.0.0.1:' + created.server.address().port, token), computers, docker, homes, commands, directory,
+  t.after(async () => { await new Promise(r => created.server.close(r)); projects.db.close(); rmSync(directory, { recursive: true, force: true }); });
+  return { manager: new ManagerClient('http://127.0.0.1:' + created.server.address().port, token), projects, computers, docker, homes, commands, directory,
     realHomes: await realpath(homes) };
 }

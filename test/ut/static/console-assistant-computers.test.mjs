@@ -6,8 +6,10 @@ import { loadConsole } from '../../fixtures/console-page.mjs';
 const scripts = ['static/app.js', 'static/views.js', 'static/project.js', 'static/settings.js', 'static/onboarding.js'];
 const settle = () => new Promise(resolve => setTimeout(resolve, 30));
 const gib = 1024 ** 3;
-const defaults = { idle_minutes: 5, max_containers: 20, max_lifetime_minutes: 240, cpus: 1, memory_mb: 16384, pids: 512, tmp_mb: 20480, workspace_mb: 20480, egress: true };
-const computers = { settings: { ...defaults }, defaults,
+const defaults = { idle_minutes: 5, max_containers: 20, max_lifetime_minutes: 240, cpus: 2, memory_mb: 16384, pids: 1024, tmp_mb: 20480, workspace_mb: 20480, egress: true };
+const ownDefaults = { idle_minutes: 30, max_containers: 20, max_lifetime_minutes: 240, tmp_mb: 20480, workspace_mb: 20480 };
+const computers = { settings: { ...defaults }, defaults, own_defaults: ownDefaults, inherited_from_global: ['cpus', 'memory_mb', 'pids', 'egress'],
+  global_environment: { image_tag: 'launchpad-global:abc', packages_count: 2, has_setup_script: true, env_keys: ['NODE_ENV'] },
   bounds: { idle_minutes: [1, 120], max_containers: [1, 500], max_lifetime_minutes: [10, 10080], cpus: [0.25, 16], memory_mb: [256, 65536], pids: [64, 16384], tmp_mb: [16, 65536], workspace_mb: [16, 65536] },
   host: { cpus: 4, memory_mb: 16384 }, usage: { computers: 2, busy: 1, waiting: 0 } };
 const homes = { settings: { home_limit_gb: 5, retention_days: 30, total_alert_gb: 50 }, defaults: { home_limit_gb: 5, retention_days: 30, total_alert_gb: 50 },
@@ -18,7 +20,7 @@ const overview = alert => ({ totals: { bytes: alert ? 60 * gib : 2 * gib, alert_
     sealed: [{ generation: 1, sealed_at: Date.UTC(2026, 10, 1), reason: 'scope_narrowed', bytes: gib }] },
   { owner: 'b'.repeat(32), kind: 'person', subject: 'principal-1', name: 'alice', generation: 1, bytes: 1024, files: 3, active_at: Date.UTC(2026, 10, 10), read_only: false, computer: null, sealed: [] }] });
 
-test('the assistant computer category saves timers and HOME limits together, each computer\'s resources on their own, and clears a HOME after confirmation', async () => {
+test('the assistant computer category saves timers and HOME limits together, inherits global baseline resources while editing scratch limits, and clears a HOME after confirmation', async () => {
   let saved = null, cleared = null, alert = true;
   const page = loadConsole(scripts, (method, path, body) => {
     if (path === '/api/settings' && method === 'PATCH') { saved = body; return [200, { settings: { assistant_computers: { computers: { ...computers, settings: { ...computers.settings, ...body.assistant_computers } }, homes } } }]; }
@@ -32,7 +34,7 @@ test('the assistant computer category saves timers and HOME limits together, eac
   const panel = page.$('settings-panel'), text = node => [node.textContent, ...node.children.flatMap(text)].join(' ');
   // #1039: settings card titles are h2 now; sub-sections inside them stay h3.
   const section = title => panel.querySelectorAll('section').find(node => (node.querySelector('h2') || node.querySelector('h3'))?.textContent === title);
-  assert.deepEqual(panel.querySelectorAll('h2').map(node => node.textContent), ['助手电脑设置', '每台电脑的资源', 'HOME 占用']);
+  assert.deepEqual(panel.querySelectorAll('h2').map(node => node.textContent), ['助手电脑设置', '资源与临时目录', 'HOME 占用']);
   assert.equal(panel.querySelector('nav a[aria-current=page]').textContent, '助手电脑');
   const form = section('助手电脑设置').querySelector('form'), value = name => form.querySelectorAll('input').find(i => i.name === name);
   assert.deepEqual(['idle_minutes', 'max_containers', 'max_lifetime_minutes', 'home_limit_gb', 'retention_days', 'total_alert_gb'].map(name => String(value(name).value)), ['5', '20', '240', '5', '30', '50']);
@@ -40,27 +42,27 @@ test('the assistant computer category saves timers and HOME limits together, eac
   value('idle_minutes').value = '10'; value('home_limit_gb').value = '8';
   await form.listeners.submit[0]({ preventDefault() {} });
   assert.deepEqual(saved, { assistant_computers: { idle_minutes: 10, home_limit_gb: 8 } });
-  // Each computer's resources, in the same fields as the work computers' defaults plus the working directory; no runtime choice.
-  const resources = section('每台电脑的资源'), select = name => resources.querySelectorAll('select').find(node => node.name === name);
-  assert.deepEqual(resources.querySelectorAll('select').map(node => node.name), ['cpus', 'memory_mb', 'pids', 'tmp_mb', 'workspace_mb']);
-  assert.deepEqual(select('cpus').querySelectorAll('option').map(node => node.textContent), ['0.5 核', '1 核（默认）', '2 核', '4 核'], 'no size above the host');
+  // #1555: Baseline CPU/memory/PIDs/egress are shown read-only as inherited from global defaults; only /tmp & /workspace soft limits are editable here.
+  const resources = section('资源与临时目录'), select = name => resources.querySelectorAll('select').find(node => node.name === name);
+  assert.deepEqual(resources.querySelectorAll('select').map(node => node.name), ['tmp_mb', 'workspace_mb']);
+  assert.equal(resources.querySelectorAll('input').find(node => node.name === 'egress'), undefined);
+  assert.match(text(resources), /继承自全局默认环境/);
   assert.match(text(resources), /4 CPU · 16 GB 内存/);
+  assert.match(text(resources), /2 核 CPU · 16 GB 内存 · 1024 进程/);
   assert.match(text(resources), /可访问外网（独立隔离网络）/);
+  assert.match(text(resources), /预编译镜像 launchpad-global:abc/);
+  assert.equal(resources.querySelectorAll('a').find(a => a.href === '#/settings/work-computers')?.textContent, '在「工作电脑 → 默认资源」中修改 →');
   assert.match(text(resources), /工作目录大小（软限额）/);
   assert.match(text(resources), /应用层软限额/);
   assert.doesNotMatch(text(panel), /运行时/);
-  const egressBox = resources.querySelectorAll('input').find(node => node.name === 'egress');
-  assert.equal(egressBox.checked, true);
-  assert.equal(select('memory_mb').value, '16384');
   assert.equal(select('workspace_mb').value, '20480');
   assert.equal(select('tmp_mb').value, '20480');
   assert.ok(select('workspace_mb').querySelectorAll('option').some(node => node.value === '20480' && /20 GB（默认）/.test(node.textContent)));
   assert.ok(select('workspace_mb').querySelectorAll('option').some(node => node.value === '65536'));
-  select('memory_mb').value = '4096'; select('workspace_mb').value = '1024'; egressBox.checked = false;
+  select('tmp_mb').value = '4096'; select('workspace_mb').value = '1024';
   await resources.querySelector('form').listeners.submit[0]({ preventDefault() {} }); await settle();
-  assert.deepEqual(saved, { assistant_computers: { memory_mb: 4096, workspace_mb: 1024, egress: false } });
-  assert.match(text(section('每台电脑的资源')), /已保存：新建的电脑立即使用，已有的在下一个回合重建/);
-  assert.match(text(section('每台电脑的资源')), /无外网/);
+  assert.deepEqual(saved, { assistant_computers: { tmp_mb: 4096, workspace_mb: 1024 } });
+  assert.match(text(section('资源与临时目录')), /已保存：新建的电脑立即使用，已有的在下一个回合重建/);
   // The HOME list: the total over the alert threshold is an alert, each HOME shows its use, state and sealed generations.
   const list = section('HOME 占用');
   assert.match(text(list), /所有 HOME 合计 60\.00 GB，超过告警值 50\.00 GB/);

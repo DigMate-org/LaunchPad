@@ -17,7 +17,7 @@ function machineSection(globalSettings = false) {
     network_policy:effective.egress===undefined?pc.network_policy:effective.egress?'internet egress':'internal, no egress'};
   // A resource left empty follows the global default; own() is the value the project sets.
   const own = name => current.rules?.computer ? current.rules.computer[name] : pc.inherited?.includes(name) ? undefined : pc[name];
-  const names = { cpus: 'CPU', memory_mb: '内存', pids: '进程数', tmp_mb: '/tmp', packages: '软件包', setup_script: '初始化脚本', rebuild: '重新预编译镜像', rerun_setup: '重新预编译镜像', egress: '网络', env: '环境变量' };
+  const names = { cpus: 'CPU', memory_mb: '内存', pids: '进程数', tmp_mb: '/tmp', packages: '软件包', setup_script: '初始化脚本', rebuild: '重新预编译镜像', rerun_setup: '重新预编译镜像', egress: '网络', env: '容器兼容环境变量' };
   // An entry the field cannot accept must be reported, never read as「empty → follow the global default」. The four
   // resource fields are decimal-input text (#865): a number input silently drops text it cannot parse, so a typo left
   // .value empty and the save wrote null, clearing the project override. Text keeps what was typed, and the value is
@@ -136,15 +136,41 @@ function machineSection(globalSettings = false) {
       + (pc.host_memory_cap_mb != null ? ` 当前宿主机单容器内存安全上限为 ${pc.host_memory_cap_mb} MB（预留 25% 给宿主机与控制面）` : '')
       + (pc.host_clamped ? `，已将原目标 ${pc.configured_memory_mb} MB 自动收紧至 ${pc.memory_mb} MB 生效。` : pc.host_memory_cap_mb != null ? '。' : '')
     : '资源上限由超级管理员统一管控，留空跟随全局默认；构建预编译镜像时按此处生效上限执行。';
+  const legacyEnvCount = Object.keys(shown.env || {}).length;
+  const secretsCallout = element('div', '', 'machine-secrets-callout');
+  secretsCallout.dataset.testid = 'machine-secrets-entry';
+  const secretsCopy = element('div', '', 'machine-secrets-copy');
+  secretsCopy.append(
+    element('strong', '项目运行变量与密钥'),
+    note('普通运行变量与加密密钥请统一在「环境与密钥」按环境分组维护（支持密文遮蔽、待填写占位与任务按需注入）。'),
+  );
+  const secretsLink = element('a', '管理环境与密钥 →', 'button-link quiet');
+  secretsLink.href = `#/projects/${current.id}/secrets`;
+  secretsLink.dataset.testid = 'machine-secrets-link';
+  secretsCallout.append(secretsCopy, secretsLink);
+
+  const legacyEnvFold = document.createElement('details');
+  legacyEnvFold.className = 'machine-legacy-env';
+  legacyEnvFold.dataset.testid = 'machine-legacy-env';
+  if (legacyEnvCount > 0) legacyEnvFold.open = true;
+  legacyEnvFold.append(
+    element('summary', legacyEnvCount > 0
+      ? `高级：容器构建与兼容环境变量（已配置 ${legacyEnvCount} 项）`
+      : '高级：容器构建与兼容环境变量（仅构建期与旧兼容使用）'),
+    note('仅用于非敏感的构建期（setup_script）或容器级兼容变量；对仓库代码可见，同名项覆盖全局默认值，切勿在此填写密钥。'),
+    configField('容器兼容环境变量', textarea('env', envText(shown.env), { rows: 3, spellcheck: false, placeholder: '每行 名称=值。仅用于非敏感构建期/容器兼容变量，切勿填写密钥' }), 'env'),
+  );
+
   fields.append(group('资源上限', resourceNote, resourceGrid),
     group('软件与初始化', pc.build?.toolchain ? '基础镜像已包含：' + pc.build.toolchain + '。本项目填写的软件包与初始化脚本会叠加在全局默认之上自动预编译并缓存；初始化脚本始终以非特权用户（UID 10001）安装到 /opt/preinstalled，不可修改系统目录。' : '本项目软件包与初始化脚本叠加在全局默认之上自动预编译并缓存；初始化脚本始终以非特权用户（UID 10001）运行。',
       globalBaseline,
       configField('额外系统软件包', textarea('packages', packagesText(shown.packages), { rows: 2, spellcheck: false, placeholder: 'Debian 包名，空格或换行分隔，例如 ffmpeg libpq-dev（自动叠加在全局包之上）' }), 'packages'),
       configField('初始化脚本', textarea('setup_script', shown.setup_script || '', { rows: 5, spellcheck: false, className: 'code', placeholder: '以 UID 10001 在构建期运行，工具安装到 /opt/preinstalled（uv/pip/npm -g/cargo/go/$HOME/.local/bin 已自动指向并加入 PATH）' }), 'setup_script'),
       checkbox('rebuild', false, '强制重新预编译镜像（忽略已有缓存层）')),
-    group('网络与环境变量', '环境变量对仓库代码可见，不要填写密钥；同名变量会覆盖全局默认值。' + (isSuper ? '' : '网络开关由超级管理员管控。'),
+    group('网络与运行变量', isSuper ? '控制项目电脑外网访问；项目运行时普通变量与密钥统一在「环境与密钥」管理。' : '网络开关由超级管理员管控；项目运行时普通变量与密钥统一在「环境与密钥」管理。',
       configField('网络访问', egressControl, 'egress'),
-      configField('环境变量', textarea('env', envText(shown.env), { rows: 3, spellcheck: false, placeholder: '每行 名称=值。对仓库代码可见，不要填写密钥' }), 'env')));
+      secretsCallout,
+      legacyEnvFold));
   const impact = element('aside', '', 'machine-config-impact'), draft = element('p', '', 'machine-config-draft'); draft.setAttribute('role', 'status');
   impact.append(element('h4', '保存影响'), draft,
     note(!canConfigure ? '只有项目管理员或超级管理员可修改机器配置。' : isSuper ? '保存后若需要预编译镜像，构建将在后台串行队列（并发=1，无超时）自动执行，上方卡片实时显示构建日志且可随时手动停止；构建完成前当前运行中的虚拟电脑不受影响。' : '项目管理员可配置本项目增量软件包、初始化脚本与环境变量，并实时查看构建进展或手动停止构建；资源上限与网络开关由超级管理员维护。'),

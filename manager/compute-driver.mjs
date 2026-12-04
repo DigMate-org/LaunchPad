@@ -129,7 +129,10 @@ export class DockerComputeDriver {
       skillStoreVolume: () => this.projects.skillStoreVolume(),
       image: this.assistantImage || this.projects.image,
       homes: this.assistantHomesDir,
-      globalEnvironment: this.assistantImage ? null : () => this.projects.assistantGlobalEnvironment(),
+      globalEnvironment: () => {
+        const g = this.projects.assistantGlobalEnvironment();
+        return this.assistantImage ? { ...g, image: this.assistantImage, tag: null } : g;
+      },
     });
   }
 
@@ -260,7 +263,11 @@ export class DockerComputeDriver {
       return await projects.reclaimNotes(path.split('/')[3]);
     }
     if (method === 'GET' && path === '/v1/defaults') return await projects.defaultsView();
-    if (method === 'PUT' && path === '/v1/defaults') return await projects.setDefaults(input);
+    if (method === 'PUT' && path === '/v1/defaults') {
+      const updated = await projects.setDefaults(input);
+      if (input?.egress === false) await assistants?.cleanupEgressNetworkIfUnused?.();
+      return updated;
+    }
     if (method === 'POST' && path === '/v1/defaults/build/cancel') return projects.cancelGlobalBuild();
     if (method === 'GET' && path === '/v1/storage') return await projects.storage();
     if (method === 'PUT' && path === '/v1/storage/retention') return projects.setRetention(input);

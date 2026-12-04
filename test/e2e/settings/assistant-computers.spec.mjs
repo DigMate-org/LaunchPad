@@ -4,7 +4,7 @@ import { harness, setup } from '../../fixtures/helpers.mjs';
 import { assistantManager } from '../../fixtures/assistant-computer-fixture.mjs';
 import { TaskEngine } from '../../../dist/agent/engine.js';
 
-test('#1214 助手电脑全局设置：默认开放外网，可切换并持久化，窄屏无溢出', async ({ page }) => {
+test('#1214 #1555 助手电脑继承全局默认资源与外网，仅单独维护临时目录软限额，窄屏无溢出', async ({ page }) => {
   const errors = [];
   page.on('pageerror', error => errors.push(error.message));
   const cleanups = [];
@@ -24,27 +24,49 @@ test('#1214 助手电脑全局设置：默认开放外网，可切换并持久�
     await expect(page.locator('body.console-ready')).toHaveCount(1);
 
     await page.goto(h.admin + '/#/settings/assistant-computers');
-    const resources = page.locator('section.side-card').filter({ has: page.getByRole('heading', { name: '每台电脑的资源', level: 2, exact: true }) });
+    const resources = page.locator('section.side-card').filter({ has: page.getByRole('heading', { name: '资源与临时目录', level: 2, exact: true }) });
     await expect(resources).toBeVisible();
-    await expect(resources.getByText('可访问外网（独立隔离网络）')).toBeVisible();
-    const egress = resources.getByRole('checkbox', { name: /允许访问外网/ });
-    await expect(egress).toBeChecked();
+    const inherited = resources.getByTestId('assistant-inherited-defaults');
+    await expect(inherited).toBeVisible();
+    await expect(inherited).toContainText('2 核 CPU · 16 GB 内存 · 1024 进程');
+    await expect(inherited).toContainText('可访问外网（独立隔离网络）');
+    // Duplicate CPU/memory/PIDs/egress controls are removed from assistant computers settings (#1555).
+    await expect(resources.locator('select')).toHaveCount(2);
+    await expect(resources.locator('input[name=egress]')).toHaveCount(0);
 
-    await egress.uncheck();
+    // Save assistant-specific ephemeral /workspace soft limit.
+    await resources.locator('select[name=workspace_mb]').selectOption('4096');
     await resources.getByRole('button', { name: '保存', exact: true }).click();
     await expect(resources.getByText('已保存：新建的电脑立即使用，已有的在下一个回合重建')).toBeVisible();
-    await expect(resources.getByText('无外网', { exact: true })).toBeVisible();
-    await expect(egress).not.toBeChecked();
+    await expect(resources.locator('select[name=workspace_mb]')).toHaveValue('4096');
 
-    await egress.check();
-    await resources.getByRole('button', { name: '保存', exact: true }).click();
-    await expect(resources.getByText('可访问外网（独立隔离网络）')).toBeVisible();
-    await expect(egress).toBeChecked();
+    // Navigate via the link to unified global defaults (#/settings/work-computers), disable egress and raise CPUs to 4.
+    await resources.getByTestId('assistant-global-defaults-link').click();
+    await expect(page).toHaveURL(/#\/settings\/work-computers$/);
+    const defaultsCard = page.locator('#settings-panel section').filter({ has: page.getByRole('heading', { name: '默认资源', exact: true }) });
+    await defaultsCard.locator('select[name=cpus]').selectOption('4');
+    const globalEgress = defaultsCard.getByRole('checkbox', { name: /默认允许访问外网/ });
+    await expect(globalEgress).toBeChecked();
+    await globalEgress.uncheck();
+    await defaultsCard.getByRole('button', { name: '保存', exact: true }).click();
+    await expect(defaultsCard).toContainText('已保存');
+
+    // Return to assistant computers: inherited baseline reflects 4 CPUs and no egress immediately.
+    await page.goto(h.admin + '/#/settings/assistant-computers');
+    await expect(inherited).toContainText('4 核 CPU · 16 GB 内存 · 1024 进程');
+    await expect(inherited).toContainText('无外网');
+
+    // Re-enable global egress and verify 390px layout + short viewport save button visibility.
+    await resources.getByTestId('assistant-global-defaults-link').click();
+    await globalEgress.check();
+    await defaultsCard.getByRole('button', { name: '保存', exact: true }).click();
+    await expect(defaultsCard).toContainText('已保存');
 
     await page.setViewportSize({ width: 390, height: 844 });
+    await page.goto(h.admin + '/#/settings/assistant-computers');
     await resources.scrollIntoViewIfNeeded();
     await expect(resources).toBeVisible();
-    await expect(egress).toBeVisible();
+    await expect(inherited).toContainText('可访问外网（独立隔离网络）');
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
 
     // On a short mobile viewport, scrolling the save button into view keeps it clear of any fixed bottom bar.

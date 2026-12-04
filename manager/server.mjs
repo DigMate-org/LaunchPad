@@ -49,7 +49,11 @@ export function createManagerServer({ projects, token, assistants = null }) {
       }
       // The window of the manager's copies of runner-call bodies, set from the control plane's storage settings (#671).
       else if (req.method === 'PUT' && path === '/v1/storage/retention') result = projects.setRetention(await json(req));
-      else if (req.method === 'PUT' && path === '/v1/defaults') result = await projects.setDefaults(await json(req));
+      else if (req.method === 'PUT' && path === '/v1/defaults') {
+        const input = await json(req);
+        result = await projects.setDefaults(input);
+        if (input?.egress === false) await assistants?.cleanupEgressNetworkIfUnused?.();
+      }
       else if (req.method === 'POST' && path === '/v1/defaults/build/cancel') result = projects.cancelGlobalBuild();
       else if (req.method === 'GET' && path === '/v1/precompiled-images') result = await projects.listPrecompiledImages(assistants?.activeImages());
       else if (req.method === 'POST' && path === '/v1/precompiled-images/prune') result = await projects.prunePrecompiledImages(assistants?.activeImages(), { force: true });

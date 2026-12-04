@@ -6,7 +6,7 @@ const commonSizes = { cpus: [0.5, 1, 2, 4, 6, 8, 12, 16], memory_mb: [512, 1024,
 commonSizes.workspace_mb = commonSizes.tmp_mb;
 const megabytes = value => value >= 1024 ? `${Number((value / 1024).toFixed(1))} GB` : `${value} MB`;
 const resourceFields = [['cpus', 'CPU', value => `${value} 核`], ['memory_mb', '内存', megabytes], ['pids', '进程数上限', value => `${value} 个`], ['tmp_mb', '/tmp 大小', megabytes]];
-const assistantResourceFields = [['cpus', 'CPU', value => `${value} 核`], ['memory_mb', '内存', megabytes], ['pids', '进程数上限', value => `${value} 个`], ['tmp_mb', '/tmp 大小（软限额）', megabytes], ['workspace_mb', '工作目录大小（软限额）', megabytes]];
+const assistantScratchFields = [['tmp_mb', '/tmp 大小（软限额）', megabytes], ['workspace_mb', '工作目录大小（软限额）', megabytes]];
 // The selects of `fields` set to `values`; `marked` is the value labelled `mark` (the built-in default). changes() lists
 // the fields whose choice differs from `values`.
 function resourceSelects(fields, { values, bounds, host, hostMemoryCapMb = null, tmpMaxMb = null, marked, mark }) {
@@ -28,11 +28,11 @@ function resourceDefaultsBody(view, redraw) {
   const { defaults, configured_defaults: configuredDefaults, host_clamped: hostClamped, host_memory_cap_mb: hostMemoryCapMb, builtin, bounds, host, allocated, environment = {}, build, global_image: globalImage, toolchain } = view.computer;
   const { grid, changes: changed } = resourceSelects(resourceFields, { values: defaults, bounds, host, hostMemoryCapMb, tmpMaxMb: defaults.memory_mb, marked: builtin, mark: '（内置默认）' });
   const egressEnabled = environment.egress !== false;
-  const egressWrap = checkbox('egress', egressEnabled, '默认允许访问外网（项目与助手电脑默认继承）');
+  const egressWrap = checkbox('egress', egressEnabled, '默认允许访问外网（工作电脑与助手电脑统一继承）');
   const egressInput = egressWrap.querySelector('input');
   const packagesInput = textarea('packages', packagesText(environment.packages || []), { rows: 2, spellcheck: false, placeholder: '全局预装 Debian 软件包，空格或换行分隔，例如 ripgrep jq shellcheck' });
-  const scriptInput = textarea('setup_script', environment.setup_script || '', { rows: 5, spellcheck: false, className: 'code', placeholder: '以非特权用户（UID 10001）在构建期执行，安装到 /opt/preinstalled；管理助手、群助手与所有项目电脑共用此预编译镜像' });
-  const envInput = textarea('env', envText(environment.env || {}), { rows: 3, spellcheck: false, placeholder: '每行 名称=值。管理助手、群助手与项目电脑默认继承，不要填写密钥' });
+  const scriptInput = textarea('setup_script', environment.setup_script || '', { rows: 5, spellcheck: false, className: 'code', placeholder: '以非特权用户（UID 10001）在构建期执行，安装到 /opt/preinstalled；工作电脑与助手电脑共用此预编译镜像' });
+  const envInput = textarea('env', envText(environment.env || {}), { rows: 3, spellcheck: false, placeholder: '每行 名称=值。构建期与容器默认继承，不要填写密钥（项目运行变量与密钥请到各项目「环境与密钥」配置）' });
   const rebuildWrap = checkbox('rebuild', false, '保存后强制重新预编译全局镜像');
   const rebuildInput = rebuildWrap.querySelector('input');
 
@@ -42,7 +42,7 @@ function resourceDefaultsBody(view, redraw) {
       ['运行中的项目电脑', `${allocated.computers} 台，共分配 ${allocated.cpus} CPU · ${megabytes(allocated.memory_mb)} 内存`],
       ['当前全局预编译镜像', globalImage?.tag ? `${globalImage.tag}（${timestamp(globalImage.finished_at) || '已就绪'}）` : '基础镜像（无全局增量）'],
     ]),
-    note('管理助手电脑、群助手电脑与所有项目电脑共用此全局默认环境（默认 CPU/内存/进程数、外网开关、预装软件包、非特权初始化脚本与环境变量）；各项目可在自己的「机器配置」页叠加项目专属包与脚本。单台容器内存受宿主机 75% 安全上限约束（预留 25% 给宿主机与控制面）；项目电脑的 /workspace 为持久化磁盘卷，/tmp 为内存型 tmpfs（默认 4 GB，计入并受限于容器生效内存上限，防止 OOM）；助手电脑的 /workspace 与 /tmp 则是独立的临时磁盘卷（默认 20 GB 软限额）。' + (toolchain ? ` 基础镜像已包含：${toolchain}。` : '')),
+    note('工作电脑（各项目可覆盖）与助手电脑统一继承此处的 CPU、内存、进程数、外网开关、预装软件包、初始化脚本与全局容器变量；助手电脑的 /workspace 与 /tmp 临时目录软限额在「助手电脑」页单独配置。单容器内存受宿主机 75% 安全上限约束；项目电脑 /tmp 为内存型 tmpfs（受限于容器内存），助手电脑 /workspace 与 /tmp 为独立临时磁盘卷。' + (toolchain ? ` 基础镜像已包含：${toolchain}。` : '')),
     ...(hostClamped ? [note(`当前主机总内存为 ${host ? megabytes(host.memory_mb) : '未知'}，单容器安全上限为 ${megabytes(hostClamped.host_cap_mb ?? defaults.memory_mb)}（预留 25% 给宿主机与控制面），低于已配置/内置默认内存（${megabytes(configuredDefaults?.memory_mb ?? builtin.memory_mb)}），实际生效上限已自动收紧至 ${megabytes(defaults.memory_mb)}。`)] : []),
   ];
 

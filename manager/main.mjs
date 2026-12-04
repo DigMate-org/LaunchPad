@@ -35,7 +35,10 @@ const assistants = new AssistantComputers({ docker: projects.docker, db: project
   projectToolsMount: projects.projectToolsMount, projectToolsVolume: () => projects.projectToolsVolume(),
   skillStoreMount: projects.skillStoreMount, skillStoreVolume: () => projects.skillStoreVolume(),
   image: process.env.BOT_ASSISTANT_IMAGE || projects.image, homes: process.env.BOT_ASSISTANT_HOMES || '/assistant-homes',
-  globalEnvironment: process.env.BOT_ASSISTANT_IMAGE ? null : () => projects.assistantGlobalEnvironment() });
+  globalEnvironment: () => {
+    const g = projects.assistantGlobalEnvironment();
+    return process.env.BOT_ASSISTANT_IMAGE ? { ...g, image: process.env.BOT_ASSISTANT_IMAGE, tag: null } : g;
+  } });
 const { server, recovered } = createManagerServer({ projects, token, assistants });
 server.listen(8793, '0.0.0.0');
 // Bound HTTP draining and teardown below compose.yaml stop_grace_period (100s) so deployments never hit Docker SIGKILL.

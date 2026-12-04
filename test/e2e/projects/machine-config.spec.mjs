@@ -45,12 +45,19 @@ test('each machine field names its own source and target, and the same groups re
     await expect(page.locator('.machine-config-impact')).toContainText('工作卷、笔记和代次保留');
     await expect(page.locator('.machine-config-card')).toContainText('仓库里的 .bot/computer.yaml 不再读取');
     await expect(page.locator('#project-page')).not.toContainText('仓库文件');
+    await expect(page.getByTestId('machine-secrets-entry')).toBeVisible();
+    await expect(page.getByTestId('machine-secrets-link')).toHaveAttribute('href', '#/projects/101/secrets');
+    const legacyFold = page.getByTestId('machine-legacy-env');
+    await expect(legacyFold).toBeVisible();
+    expect(await legacyFold.evaluate(el => el.open)).toBe(false);
+    await legacyFold.locator('summary').click();
+    expect(await legacyFold.evaluate(el => el.open)).toBe(true);
     for (const width of [320, 390, 768, 1024, 1440, 1920]) {
       await page.setViewportSize({ width, height: 1000 });
-      for (const name of ['资源上限', '软件与初始化', '网络与环境变量', '保存影响']) await expect(page.getByRole('heading', { name, exact: true })).toBeVisible();
+      for (const name of ['资源上限', '软件与初始化', '网络与运行变量', '保存影响']) await expect(page.getByRole('heading', { name, exact: true })).toBeVisible();
       expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
-      await page.getByLabel('环境变量', { exact: true }).fill('MODE=test');
-      await expect(page.locator('.machine-config-draft')).toContainText('环境变量');
+      await page.getByLabel('容器兼容环境变量', { exact: true }).fill('MODE=test');
+      await expect(page.locator('.machine-config-draft')).toContainText('容器兼容环境变量');
     }
     await page.getByLabel('CPU（核）', { exact: true }).fill('4');
     await expect(page.locator('.machine-config-draft')).toContainText('CPU');
@@ -58,6 +65,12 @@ test('each machine field names its own source and target, and the same groups re
     await page.getByRole('button', { name: '刷新电脑状态', exact: true }).click();
     await expect(page.getByLabel('CPU（核）', { exact: true })).toHaveValue('4');
     await expect(page.locator('.machine-config-draft')).toContainText('CPU');
+    await consoleSave(page).click();
+    await expect(page.locator('#project-page')).toContainText('已保存，虚拟电脑已按新配置重建');
+    await page.reload();
+    await expect(page.getByTestId('machine-legacy-env')).toContainText('已配置 1 项');
+    expect(await page.getByTestId('machine-legacy-env').evaluate(el => el.open)).toBe(true);
+    await expect(page.getByLabel('容器兼容环境变量', { exact: true })).toHaveValue('MODE=test');
     expect(errors).toEqual([]);
   } finally { await f.close(); }
 });

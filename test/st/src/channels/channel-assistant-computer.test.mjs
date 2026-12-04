@@ -19,9 +19,10 @@ const done = (f, receipt) => until(() => f.h.store.get('SELECT * FROM channel_in
 
 async function fixture(t) {
   const assistant = await assistantManager(t);
-  const manager = { call: (method, path, input, timeout) => path.startsWith('/v1/assistant-computers') ? assistant.manager.call(method, path, input, timeout)
+  const manager = { call: (method, path, input, timeout) => (path.startsWith('/v1/assistant-computers') || path.startsWith('/v1/defaults'))
+    ? assistant.manager.call(method, path, input, timeout)
     : Promise.resolve(method === 'GET' ? { generation: 1, state: 'ready' } : { ok: true, result: {} }) };
-  const f = await channelFixture(t, store => ({ engine: new TaskEngine(store, manager), assistantHomes: assistant.homes }));
+  const f = await channelFixture(t, store => ({ engine: new TaskEngine(store, manager), assistantHomes: assistant.homes }), manager);
   await shareAssistantModel(f);
   f.groupModelId = f.assistantModel.id;
   // Every group bound below may use its assistant computer (#849: an item of the binding's level).
@@ -90,16 +91,21 @@ test('two groups on one role get separate computers and HOMEs; the next turn reu
 test('global settings and the console show and change assistant computers; clearing removes a HOME and its computer', async t => {
   const f = await fixture(t), a = await boundGroup(f, ['101'], 'oc_group'), owner = ownerId({ kind: 'group', subject: a.id, tenant: a.installation_tenant });
   const settings = (await f.admin('/api/settings')).value.settings.assistant_computers;
-  assert.deepEqual(settings.computers.settings, { idle_minutes: 30, max_containers: 20, max_lifetime_minutes: 240, cpus: 1, memory_mb: 16384, pids: 512, tmp_mb: 20480, workspace_mb: 20480, egress: true });
+  assert.deepEqual(settings.computers.settings, { idle_minutes: 30, max_containers: 20, max_lifetime_minutes: 240, cpus: 2, memory_mb: 16384, pids: 1024, tmp_mb: 20480, workspace_mb: 20480, egress: true });
+  assert.deepEqual(settings.computers.inherited_from_global, ['cpus', 'memory_mb', 'pids', 'egress']);
   assert.deepEqual(settings.homes.settings, { home_limit_gb: 5, retention_days: 30, total_alert_gb: 50 });
   // Whether a harness turn can get a computer, for the console's backend choice (#1254).
   assert.deepEqual([settings.computers.homes, (await f.admin('/api/assistant-computers/status')).value], [true, { available: true }]);
-  const saved = await f.admin('/api/settings', 'PATCH', { assistant_computers: { idle_minutes: 10, memory_mb: 1024, egress: false, home_limit_gb: 8, retention_days: 7 } });
+  // Assistant-specific policies save via assistant_computers; baseline CPU/memory/PIDs/egress save via unified computer_defaults (#1555).
+  const saved = await f.admin('/api/settings', 'PATCH', {
+    computer_defaults: { memory_mb: 4096, egress: false },
+    assistant_computers: { idle_minutes: 10, workspace_mb: 4096, home_limit_gb: 8, retention_days: 7 },
+  });
   assert.equal(saved.status, 200, JSON.stringify(saved.value));
   const savedComputers = saved.value.settings.assistant_computers.computers.settings;
-  assert.deepEqual([savedComputers.idle_minutes, savedComputers.memory_mb, savedComputers.egress, saved.value.settings.assistant_computers.homes.settings.home_limit_gb], [10, 1024, false, 8]);
-  // The container runtime is no longer a setting: Docker's default runs every computer.
-  for (const bad of [{ home_limit_gb: 0 }, { retention_days: 1.5 }, { idle_minutes: 0 }, { memory_mb: 100 }, { cpus: 0.333 }, { egress: 'true' }, { runtime: 'runc' }, { other: 1 }]) {
+  assert.deepEqual([savedComputers.idle_minutes, savedComputers.memory_mb, savedComputers.workspace_mb, savedComputers.egress, saved.value.settings.assistant_computers.homes.settings.home_limit_gb], [10, 4096, 4096, false, 8]);
+  // Baseline keys (cpus/memory_mb/pids/egress) and removed runtime are rejected under assistant_computers.
+  for (const bad of [{ home_limit_gb: 0 }, { retention_days: 1.5 }, { idle_minutes: 0 }, { memory_mb: 1024 }, { cpus: 2 }, { pids: 512 }, { egress: false }, { tmp_mb: 8 }, { runtime: 'runc' }, { other: 1 }]) {
     const refused = await f.admin('/api/settings', 'PATCH', { assistant_computers: bad });
     assert.equal(refused.status, 400, JSON.stringify(bad));
   }

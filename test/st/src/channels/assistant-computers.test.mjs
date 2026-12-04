@@ -43,8 +43,8 @@ test('an assistant computer is a hardened container with isolated egress by defa
   });
   assert.ok(!('Runtime' in host), 'Docker\'s default runtime, never one named by a setting');
   assert.equal(host.Memory, host.MemorySwap, 'no swap beyond the memory limit');
-  // The default resources: 1 CPU, 16384 MiB RAM, 512 processes, 20480 MiB each for /tmp and /workspace ephemeral disk volumes.
-  assert.deepEqual([host.NanoCpus, host.Memory, host.PidsLimit], [1e9, 16384 * 1024 ** 2, 512]);
+  // The default resources: unified global baseline (2 CPUs, 16384 MiB RAM, 1024 processes) + 20480 MiB each for /tmp and /workspace ephemeral disk volumes.
+  assert.deepEqual([host.NanoCpus, host.Memory, host.PidsLimit], [2e9, 16384 * 1024 ** 2, 1024]);
   assert.deepEqual(host.Mounts, [
     { Type: 'volume', Source: 'fixture-assistant-homes', Target: '/home/assistant', ReadOnly: false, VolumeOptions: { NoCopy: true, Subpath: `${id}/home-1` } },
     { Type: 'volume', Source: f.computers.workspaceVolumeName(id), Target: '/workspace', ReadOnly: false },
@@ -172,7 +172,8 @@ test('idle, lifetime and abandoned computers are removed; a busy one is never cu
 });
 
 test('same-owner concurrent turns share one container with scoped reap, per-holder timeout/reconcile, and concurrency cap (#1491)', async t => {
-  const f = fixture(t, { maxHoldersPerOwner: 3 }), id = f.owner();
+  const globalBaseline = { cpus: 2, memory_mb: 16384, pids: 1024, egress: true };
+  const f = fixture(t, { maxHoldersPerOwner: 3, globalEnvironment: () => ({ image: 'approved', env: {}, defaults: { ...globalBaseline } }) }), id = f.owner();
   const wsConsole = opId(), wsFeishu = opId(), wsTimer = opId();
   assert.equal(maxHoldersPerOwner, 8);
 
@@ -222,8 +223,9 @@ test('same-owner concurrent turns share one container with scoped reap, per-hold
   assert.equal(f.computers.renew(id, { turn: 'feishu-turn' }).state, 'busy');
   assert.equal((await f.computers.execute(id, { turn: 'feishu-turn', operation_id: opId(), request: { type: 'command', command: 'true' } })).ok, true);
 
-  // 3. Ordinary config changes (resources/egress) while busy are deferred; new concurrent holder still joins safely.
-  await f.computers.setSettings({ cpus: 2, egress: false });
+  // 3. Ordinary config changes (unified global resources/egress) while busy are deferred; new concurrent holder still joins safely.
+  globalBaseline.cpus = 4;
+  globalBaseline.egress = false;
   const joinedWhileSettingsChanged = await f.acquire(id, 'cron-turn', { workspace_id: opId() });
   assert.deepEqual([joinedWhileSettingsChanged.state, joinedWhileSettingsChanged.reused, joinedWhileSettingsChanged.computer.egress], ['ready', true, true]);
   assert.equal(f.docker.created, createdAfterFirst);
@@ -249,9 +251,9 @@ test('same-owner concurrent turns share one container with scoped reap, per-hold
   assert.deepEqual(await f.computers.release(id, { turn: 'live-turn' }), { state: 'idle', released: true });
   assert.deepEqual(f.docker.runs.slice(runsBeforeFinal).map(r => [r.type, r.workspace_id ?? null]), [['reap', null], ['journal_clear', null]]);
 
-  // Now that container is idle, the deferred settings change (cpus=2, egress=false) takes effect on next acquire.
+  // Now that container is idle, the deferred global baseline change (cpus=4, egress=false) takes effect on next acquire.
   const afterIdle = await f.acquire(id, 'next-turn', { exclusive: true });
-  assert.deepEqual([afterIdle.reused, afterIdle.computer.egress, afterIdle.computer.resources.cpus], [false, false, 2]);
+  assert.deepEqual([afterIdle.reused, afterIdle.computer.egress, afterIdle.computer.resources.cpus], [false, false, 4]);
   assert.equal(f.docker.created, createdAfterFirst + 1);
   // While an exclusive holder owns the container, an incoming interactive turn queues with owner_exclusive (never discards).
   assert.deepEqual(await f.acquire(id, 'interactive-waiter'), { state: 'queued', reason: 'owner_exclusive', position: 1 });
@@ -379,18 +381,19 @@ test('an idle computer stays half an hour; a stored old default follows the new 
   await f.computers.release(id, { turn: 'b' });
   f.computers.leases.get(id).used -= 30 * 60_000;
   assert.equal(await f.computers.check(), 1);
-  // Earlier versions stored every value on any save, defaults included: their idle 5 minutes was no choice and follows the
-  // new default once; the other stored values stay.
+  // Earlier versions stored every value on any save, defaults included: their idle 5 minutes follows the new 30m default,
+  // and #1555 migrates legacy per-assistant baseline keys (cpus/memory_mb/pids/egress) out so assistant computers inherit unified global defaults.
   const db = new DatabaseSync(':memory:'); t.after(() => db.close());
   db.exec('CREATE TABLE settings(key TEXT PRIMARY KEY,value TEXT NOT NULL)');
-  db.prepare("INSERT INTO settings VALUES('assistant_computers',?)").run(JSON.stringify({ ...assistantDefaults, idle_minutes: 5, memory_mb: 1024 }));
+  db.prepare("INSERT INTO settings VALUES('assistant_computers',?)").run(JSON.stringify({ ...assistantDefaults, idle_minutes: 5, memory_mb: 1024, tmp_mb: 4096 }));
   const start = () => new AssistantComputers({ docker: f.docker, db, deployment: 'fixture', image: 'approved', homes: f.homes });
-  assert.deepEqual([start().settings().idle_minutes, start().settings().memory_mb], [30, 1024]);
+  assert.deepEqual([start().settings().idle_minutes, start().settings().memory_mb, start().settings().tmp_mb], [30, 16384, 4096]);
   assert.equal(JSON.parse(db.prepare("SELECT value FROM settings WHERE key='assistant_idle_default'").get().value).replaced, 5, 'the replaced value is kept');
-  // A value saved from now on is kept across restarts, five minutes included, and only the values someone set are stored.
+  assert.deepEqual(JSON.parse(db.prepare("SELECT value FROM settings WHERE key='assistant_unified_computer_defaults'").get().value).migrated_overrides, { cpus: 2, memory_mb: 1024, pids: 1024, egress: true });
+  // A value saved from now on is kept across restarts, five minutes included, and only assistant-unique keys are persisted.
   await start().setSettings({ idle_minutes: 5 });
   assert.equal(start().settings().idle_minutes, 5);
-  assert.deepEqual(JSON.parse(db.prepare("SELECT value FROM settings WHERE key='assistant_computers'").get().value), { ...assistantDefaults, idle_minutes: 5, memory_mb: 1024 });
+  assert.deepEqual(JSON.parse(db.prepare("SELECT value FROM settings WHERE key='assistant_computers'").get().value), { idle_minutes: 5, max_containers: 20, max_lifetime_minutes: 240, tmp_mb: 4096, workspace_mb: 20480 });
   const fresh = fixture(t);
   await fresh.computers.setSettings({ max_containers: 30 });
   assert.deepEqual(JSON.parse(fresh.db.prepare("SELECT value FROM settings WHERE key='assistant_computers'").get().value), { max_containers: 30 });
@@ -405,37 +408,41 @@ test('an idle computer stays half an hour; a stored old default follows the new 
   assert.equal((await noVolume.computers.settingsView()).homes, false);
 });
 
-test('settings are bounded and resources apply from the next turn; removal during creation removes the new container', async t => {
-  const f = fixture(t);
+test('settings are bounded and unified global defaults + scratch limits apply from the next turn; removal during creation removes the new container', async t => {
+  const globalBaseline = { cpus: 2, memory_mb: 16384, pids: 1024, egress: true };
+  const f = fixture(t, { globalEnvironment: () => ({ image: 'approved', env: {}, defaults: { ...globalBaseline } }) });
   const view = await f.computers.settingsView();
-  assert.deepEqual([view.settings, view.host], [assistantDefaults, { cpus: 8, memory_mb: 32768 }]);
-  for (const bad of [{}, { idle_minutes: 0 }, { max_containers: 1.5 }, { max_lifetime_minutes: 5 }, { cpus: 0.1 }, { cpus: 1.234 }, { memory_mb: 100 }, { pids: 10 },
-    { tmp_mb: 1.5 }, { workspace_mb: 70000 }, { egress: 'yes' }, { runtime: 'runc' }, { other: 1 }])
+  assert.deepEqual([view.settings, view.host, view.inherited_from_global], [assistantDefaults, { cpus: 8, memory_mb: 32768 }, ['cpus', 'memory_mb', 'pids', 'egress']]);
+  for (const bad of [{}, { idle_minutes: 0 }, { max_containers: 1.5 }, { max_lifetime_minutes: 5 }, { cpus: 2 }, { memory_mb: 4096 }, { pids: 512 }, { egress: false },
+    { tmp_mb: 1.5 }, { workspace_mb: 70000 }, { runtime: 'runc' }, { other: 1 }])
     await assert.rejects(f.computers.setSettings(bad), /invalid_assistant_settings/, JSON.stringify(bad));
-  await assert.rejects(f.computers.setSettings({ cpus: 12 }), /cpus_exceed_host/);
-  // A runtime saved by an earlier version is dropped: every computer runs on Docker's default runtime.
-  f.db.prepare("INSERT INTO settings VALUES('assistant_computers',?)").run(JSON.stringify({ idle_minutes: 7, runtime: 'io.containerd.runc.v2' }));
+  // A runtime or legacy baseline key saved by an earlier version is dropped: every computer runs on Docker's default runtime and unified baseline.
+  f.db.prepare("INSERT INTO settings VALUES('assistant_computers',?)").run(JSON.stringify({ idle_minutes: 7, runtime: 'io.containerd.runc.v2', cpus: 1 }));
   assert.deepEqual(f.computers.settings(), { ...assistantDefaults, idle_minutes: 7 });
   assert.equal((await f.computers.setSettings({ idle_minutes: 10 })).settings.idle_minutes, 10);
-  assert.ok(!JSON.parse(f.db.prepare("SELECT value FROM settings WHERE key='assistant_computers'").get().value).runtime);
-  // New resources and egress: the running turn keeps its computer; the owner's next turn replaces the idle one with the new limits.
+  const storedAfterSave = JSON.parse(f.db.prepare("SELECT value FROM settings WHERE key='assistant_computers'").get().value);
+  assert.equal(storedAfterSave.runtime, undefined);
+  assert.equal(storedAfterSave.cpus, undefined);
+  // New global baseline resources/egress + assistant scratch limits: the running turn keeps its computer; the owner's next turn replaces the idle one with the new limits.
   const id = f.owner(), host = () => f.docker.containers.get(f.computers.name(id)).HostConfig;
   await f.acquire(id, 't1');
-  await f.computers.setSettings({ cpus: 2, memory_mb: 1024, pids: 256, tmp_mb: 256, workspace_mb: 1024, egress: false });
-  assert.deepEqual((await f.acquire(id, 't1')).computer.resources, { cpus: 1, memory_mb: 16384, pids: 512, tmp_mb: 20480, workspace_mb: 20480 });
+  Object.assign(globalBaseline, { cpus: 4, memory_mb: 1024, pids: 256, egress: false });
+  await f.computers.setSettings({ tmp_mb: 256, workspace_mb: 1024 });
+  assert.deepEqual((await f.acquire(id, 't1')).computer.resources, { cpus: 2, memory_mb: 16384, pids: 1024, tmp_mb: 20480, workspace_mb: 20480 });
   assert.equal((await f.acquire(id, 't1')).computer.egress, true);
   await f.computers.release(id, { turn: 't1' });
   const next = await f.acquire(id, 't2');
   await Promise.all([...f.computers.removing.values()]);
-  assert.deepEqual([next.reused, next.computer.egress, next.computer.resources], [false, false, { cpus: 2, memory_mb: 1024, pids: 256, tmp_mb: 256, workspace_mb: 1024 }]);
-  assert.deepEqual([host().NanoCpus, host().Memory, host().MemorySwap, host().PidsLimit, host().NetworkMode], [2e9, 1024 * 1024 ** 2, 1024 * 1024 ** 2, 256, 'none']);
+  await f.computers.cleanupEgressNetworkIfUnused();
+  assert.deepEqual([next.reused, next.computer.egress, next.computer.resources], [false, false, { cpus: 4, memory_mb: 1024, pids: 256, tmp_mb: 256, workspace_mb: 1024 }]);
+  assert.deepEqual([host().NanoCpus, host().Memory, host().MemorySwap, host().PidsLimit, host().NetworkMode], [4e9, 1024 * 1024 ** 2, 1024 * 1024 ** 2, 256, 'none']);
   assert.equal(f.docker.networks.has(f.computers.networkName()), false, 'idle egress network is removed once no egress containers remain');
   const nextEnv = f.docker.containers.get(f.computers.name(id)).Config.Env;
   assert.ok(nextEnv.includes('BOT_TMP_LIMIT_MB=256') && nextEnv.includes('BOT_WORKSPACE_LIMIT_MB=1024'));
   await f.computers.release(id, { turn: 't2' });
   assert.equal((await f.acquire(id, 't3')).reused, true, 'unchanged resources and egress keep the idle computer');
   await f.computers.release(id, { turn: 't3' });
-  await f.computers.setSettings({ egress: true });
+  globalBaseline.egress = true;
   const backOnline = await f.acquire(id, 't4');
   assert.deepEqual([backOnline.reused, backOnline.computer.egress, host().NetworkMode], [false, true, f.computers.networkName()]);
   // A reconcile while the container is being created.

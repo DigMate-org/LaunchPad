@@ -194,7 +194,7 @@ WorkSwarm 的 ACP 桥不接受客户端注入的 HTTP MCP。runner 用 WorkSwarm
 
 ### 统一环境与两级预编译镜像（`manager/precompiled-images.mjs`）
 
-- **一套全局默认环境 + 项目增量叠加**：全局 `computer_defaults`（默认资源、外网开关、全局 `packages`、全局 `setup_script` 与全局 `env`）同时驱动管理助手电脑、群助手电脑与项目电脑；项目级软件配置自动叠加在全局默认之上。
+- **一套全局默认环境 + 项目增量叠加**：全局 `computer_defaults`（默认 CPU/内存/进程数、外网开关、全局 `packages`、全局 `setup_script` 与全局容器 `env`）作为单一事实源同时驱动工作电脑与助手电脑（助手电脑不再维护独立的 CPU/内存/进程数/外网覆写，启动迁移 `assistant_unified_computer_defaults` 一次性清理旧库中独立的助手基线覆盖并记录日志；`PUT /v1/assistant-computers/settings` 仅接受助手专属策略 `idle_minutes`/`max_containers`/`max_lifetime_minutes`/`tmp_mb`/`workspace_mb`）；项目级软件配置自动叠加在全局默认之上，运行时业务变量与密钥统一沉淀在「环境与密钥」（`project_secret_*`），机器配置原始 `env` 折叠为构建期/容器兼容高级项。
 - **两级内容寻址镜像缓存**：Level 1 构建全局基座镜像（`department-bot-computer-precompiled:<global_key>`，由管理助手、群助手与无增量项目直接复用），Level 2 以全局基座为 `FROM` 仅叠加项目增量包与增量脚本；重置项目或新起助手容器直接命中缓存镜像，零重复安装。`precompiled_images` 台账跟踪状态与占用，GC 自动保护全局当前镜像、活跃项目镜像、存活助手容器镜像及其父层。
 - **串行构建队列与可控性**：全局构建并发固定为 `1`（FIFO 排队 + 同 `image_key` single-flight 订阅去重）；构建不设超时（`timeout = 0`），内存（禁 swap）与 CPU 上限与目标项目（或全局默认）一致；构建在项目独占锁外异步执行，流式刷新输出日志，并支持超管与项目管理员随时通过 `AbortSignal` 取消（不影响正在运行的容器）。
 - **四项构建期硬防护**：

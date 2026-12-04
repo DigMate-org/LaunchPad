@@ -27,7 +27,8 @@ const hex = n => randomBytes(n).toString('hex');
 // container as the computers' user, the way the control plane makes them in its own container.
 class HostDocker extends Docker { async volumeName() { return volume; } }
 const docker = new HostDocker(), db = new DatabaseSync(':memory:'), resultOwners=new Set();
-let computers = new AssistantComputers({ docker, db, deployment, image, homes: null, resultMount:async owner=>resultOwners.has(owner)?[{Type:'volume',Source:resultVolume,Target:'/results',ReadOnly:true,VolumeOptions:{NoCopy:true,Subpath:computerResultOwner('assistant',owner)}}]:[] });
+const globalBaseline = { cpus: 2, memory_mb: 16384, pids: 1024, egress: true };
+let computers = new AssistantComputers({ docker, db, deployment, image, homes: null, globalEnvironment: () => ({ image, env: {}, defaults: { ...globalBaseline } }), resultMount:async owner=>resultOwners.has(owner)?[{Type:'volume',Source:resultVolume,Target:'/results',ReadOnly:true,VolumeOptions:{NoCopy:true,Subpath:computerResultOwner('assistant',owner)}}]:[] });
 const fence = 'a'.repeat(64), other = 'b'.repeat(64);
 // As the control plane would: create (or list) directories in the HOME volume as uid 10001.
 const homes = script => sh('docker', ['run', '--rm', '--network', 'none', '--user', '10001:10001', '--label', 'department.bot.deployment=' + deployment,
@@ -173,8 +174,9 @@ try {
   passed('a new HOME generation starts empty and the sealed one is not mounted');
   await run(A, 'ta4', 'echo kept > ~/kept.txt');
   await computers.release(A, { turn: 'ta4' });
-  // 6. New resources apply from the owner's next turn: the idle computer is replaced with the new limits, HOME kept.
-  await computers.setSettings({ cpus: 0.5, memory_mb: 1024, pids: 256, tmp_mb: 128, workspace_mb: 256 });
+  // 6. New unified global baseline resources + assistant scratch limits apply from the owner's next turn: the idle computer is replaced with the new limits, HOME kept.
+  Object.assign(globalBaseline, { cpus: 0.5, memory_mb: 1024, pids: 256 });
+  await computers.setSettings({ tmp_mb: 128, workspace_mb: 256 });
   assert.equal((await acquire(A, 'ta5', { fence: other, home_generation: 2 })).reused, false);
   const resized = await run(A, 'ta5', 'cat /sys/fs/cgroup/memory.max /sys/fs/cgroup/memory.swap.max /sys/fs/cgroup/pids.max /sys/fs/cgroup/cpu.max; echo "$BOT_TMP_LIMIT_MB"; echo "$BOT_WORKSPACE_LIMIT_MB"; stat -f -c %T /workspace; stat -f -c %T /tmp; df -Pk /workspace | awk "NR==2 {print \\$4}"; cat ~/kept.txt');
   const resizedLines = resized.output.trim().split('\n');
@@ -185,15 +187,16 @@ try {
   assert.equal(resizedLines[9], 'kept');
   passed('new resources replace the idle computer at the next turn: 1 GiB without swap, 256 pids, 0.5 CPU, disk-backed /workspace & /tmp volumes with 128/256 MiB soft limits, HOME kept', resizedLines);
   await computers.release(A, { turn: 'ta5' });
-  // 6b. Turning egress off replaces the idle container with NetworkMode: none.
-  await computers.setSettings({ cpus: 1, memory_mb: 2048, pids: 512, tmp_mb: 512, workspace_mb: 512, egress: false });
+  // 6b. Turning global egress off replaces the idle container with NetworkMode: none.
+  Object.assign(globalBaseline, { cpus: 1, memory_mb: 2048, pids: 512, egress: false });
+  await computers.setSettings({ tmp_mb: 512, workspace_mb: 512 });
   assert.equal((await acquire(A, 'ta6', { fence: other, home_generation: 2 })).reused, false);
   const offline = await run(A, 'ta6', `ls /sys/class/net; node -e "require('net').connect(80,'1.1.1.1').on('error',e=>console.log('net',e.code))"`);
   assert.match(offline.output, /^lo\nnet E(NETUNREACH|NOTFOUND|AI_AGAIN|CONNREFUSED)/);
   assert.equal(computers.facts(await computers.inspect(A)).network_policy, 'none');
   passed('disabling egress replaces the idle container with NetworkMode: none (lo only, outbound blocked)', offline.output.trim().split('\n'));
   await computers.release(A, { turn: 'ta6' });
-  await computers.setSettings({ egress: true });
+  globalBaseline.egress = true;
 
   // 7. Idle timeout and fence removal take the container away with its processes.
   computers.leases.get(A).used -= 10 * 60_000; await computers.check(); await Promise.all([...computers.removing.values()]);

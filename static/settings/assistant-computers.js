@@ -18,7 +18,7 @@ function assistantSettingsBody(view, redraw) {
     missing.setAttribute('role', 'alert'); nodes.push(missing);
   }
   return [...nodes, facts([['当前电脑', `${usage.computers} 台（使用中 ${usage.busy} 台，排队 ${usage.waiting} 个）`]]),
-    note('群按群、私信按人各有一台电脑，回合第一次用到时创建（Pi、Codex、Claude Code 后端的回合一开始就创建）；最终回复交出后开始空闲计时，到时删除，/tmp 和工作目录随之清空。HOME 持久保存：超过上限后下一回合只读，不活跃满保留期后删除；所有 HOME 合计没有硬上限，超过告警值时这里和日志提示。'),
+    note('群按群、私信按人分配独立助手电脑，空闲到期后自动回收并清空临时目录。HOME 持久保存：超限后转为只读，不活跃满保留期自动清理，总量超过告警值时提示。'),
     actionForm([grid], '保存', async () => {
       const changes = {};
       for (const [key, , part] of assistantFields) { const value = Number(controls[key].value); if (!Number.isInteger(value)) throw new Error('请填写整数'); if (value !== (part === 'computers' ? computers : homes).settings[key]) changes[key] = value; }
@@ -27,25 +27,50 @@ function assistantSettingsBody(view, redraw) {
       redraw('已保存：计时与上限立即按新值执行');
     })];
 }
-// Every assistant computer gets the same resources; unlike a work computer there is no per-project value over them.
+// Assistant computers inherit baseline CPU, memory, PIDs, egress, precompiled image and global env from global
+// `computer_defaults` (#1555); only ephemeral disk-backed /tmp & /workspace soft limits are configured here.
 function assistantResourcesBody(view, redraw) {
   const { computers } = view.settings;
   if (!computers) return [note('暂时读不到 manager，无法显示助手电脑的资源，稍后再试。')];
-  const { settings, configured_settings: configuredSettings, host_clamped: hostClamped, host_memory_cap_mb: hostMemoryCapMb, defaults, bounds, host } = computers;
-  const { grid, changes: changed } = resourceSelects(assistantResourceFields, { values: settings, bounds, host, hostMemoryCapMb, marked: defaults, mark: '（默认）' });
+  const { settings, configured_settings: configuredSettings, host_clamped: hostClamped, host_memory_cap_mb: hostMemoryCapMb, defaults, own_defaults: ownDefaults, global_environment: globalEnv, bounds, host } = computers;
+  const markedDefaults = ownDefaults || defaults;
+  const { grid, changes: changed } = resourceSelects(assistantScratchFields, { values: settings, bounds, host, hostMemoryCapMb, marked: markedDefaults, mark: '（默认）' });
   const egressEnabled = settings.egress !== false;
-  const egress = checkbox('egress', egressEnabled, '允许访问外网（自由使用预装浏览器访问网页、安装依赖；与控制面内网隔离）');
-  const egressInput = egress.querySelector('input');
-  return [facts([['这台主机', host ? `${host.cpus} CPU · ${megabytes(host.memory_mb)} 内存` : '读不到'], ['网络', egressEnabled ? '可访问外网（独立隔离网络）' : '无外网']]),
-    note('/workspace 工作目录与 /tmp 临时目录使用随容器生命周期自动创建与销毁的临时磁盘卷，不计入容器内存上限（默认 20 GB 应用层软限额、16 GB 内存，互不挤占）；受控检出与文件写入按软限额校验，同时受宿主机数据盘剩余空间安全预留门禁保护（普通命令无文件系统硬配额，但数据盘低于安全预留时自动拒写）。单容器内存受宿主机 75% 安全上限约束（预留 25% 给宿主机与控制面），并发忙碌助手容器内存突发上限之和不超过安全上限的 2 倍（约 1.5 倍宿主机内存，扣除运行中项目电脑后准入排队）。容器空闲回收或重建时自动清空并删除临时卷，不影响持久化 HOME。助手电脑自动共用「工作电脑 → 虚拟电脑默认环境」中的全局 CPU/内存/进程数、预装软件包、预编译镜像与全局环境变量。'),
-    ...(hostClamped ? [note(`当前主机总内存为 ${host ? megabytes(host.memory_mb) : '未知'}，单容器安全上限为 ${megabytes(hostClamped.host_cap_mb ?? settings.memory_mb)}（预留 25% 给宿主机与控制面），低于已配置/默认内存（${megabytes(configuredSettings?.memory_mb ?? defaults.memory_mb)}），实际生效内存上限已自动收紧至 ${megabytes(settings.memory_mb)}。`)] : []),
-    actionForm([grid, egress, note('保存后新建的电脑立即使用新值；已有的电脑在它的下一个回合开始时按新值重建，HOME 保留，/tmp 和工作目录清空，进行中的回合不受影响。')], '保存', async () => {
+  const envSummaryParts = [];
+  if (globalEnv?.image_tag) envSummaryParts.push(`预编译镜像 ${globalEnv.image_tag}`);
+  else envSummaryParts.push('基础镜像');
+  if (globalEnv?.packages_count) envSummaryParts.push(`${globalEnv.packages_count} 个全局包`);
+  if (globalEnv?.has_setup_script) envSummaryParts.push('含全局初始化脚本');
+  if (globalEnv?.env_keys?.length) envSummaryParts.push(`${globalEnv.env_keys.length} 项全局变量`);
+
+  const inheritedBox = element('div', '', 'assistant-inherited-box');
+  inheritedBox.dataset.testid = 'assistant-inherited-defaults';
+  const inheritedHead = element('div', '', 'assistant-inherited-head');
+  const globalLink = element('a', '在「工作电脑 → 默认资源」中修改 →', 'button-link quiet');
+  globalLink.href = '#/settings/work-computers';
+  globalLink.dataset.testid = 'assistant-global-defaults-link';
+  inheritedHead.append(element('h3', '继承自全局默认环境'), globalLink);
+  inheritedBox.append(
+    inheritedHead,
+    facts([
+      ['这台主机', host ? `${host.cpus} CPU · ${megabytes(host.memory_mb)} 内存` : '读不到'],
+      ['容器资源（继承全局）', `${settings.cpus} 核 CPU · ${megabytes(settings.memory_mb)} 内存 · ${settings.pids} 进程`],
+      ['外网访问（继承全局）', egressEnabled ? '可访问外网（独立隔离网络）' : '无外网'],
+      ['镜像与全局变量（继承全局）', envSummaryParts.join(' · ')],
+    ]),
+    ...(hostClamped ? [note(`当前主机单容器安全上限为 ${megabytes(hostClamped.host_cap_mb ?? settings.memory_mb)}（预留 25% 给宿主机与控制面），实际生效内存上限已收紧至 ${megabytes(settings.memory_mb)}（原目标 ${megabytes(configuredSettings?.memory_mb ?? defaults.memory_mb)}）。`)] : []),
+  );
+
+  return [
+    inheritedBox,
+    note('/workspace 与 /tmp 是随助手容器创建和销毁的独立临时磁盘卷，不计入容器内存上限（应用层软限额 + 宿主机数据盘安全预留保护），回收或重建时清空，不影响持久 HOME。'),
+    actionForm([grid, note('保存后新建的电脑立即使用新限额；空闲电脑在下一回合重建生效，进行中的回合不受影响。')], '保存', async () => {
       const changes = changed();
-      if (egressInput.checked !== egressEnabled) changes.egress = egressInput.checked;
       if (!Object.keys(changes).length) { redraw('没有改动'); return; }
       view.settings = (await api('/api/settings', 'PATCH', { assistant_computers: changes })).settings.assistant_computers;
       redraw('已保存：新建的电脑立即使用，已有的在下一个回合重建');
-    })];
+    }),
+  ];
 }
 function assistantHomesBody(view, redraw, request) {
   const overview = view.overview;

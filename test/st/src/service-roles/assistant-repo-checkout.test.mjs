@@ -645,27 +645,33 @@ test('assistant computers enforce small-host memory clamping, aggregate admissio
     globalEnvironment: () => projects.assistantGlobalEnvironment(),
   });
 
-  // 1. One-time legacy default migration drops old 2048/512/512 defaults while preserving custom idle_minutes=15 & cpus=2.
+  // 1. One-time migrations drop legacy 2048/512/512 defaults and per-assistant baseline keys (cpus/memory_mb/pids/egress)
+  // while preserving custom idle_minutes=15; assistant computers inherit unified global computer_defaults (#1279, #1555).
   const raw = assistants.settings();
   assert.equal(raw.idle_minutes, 15);
   assert.equal(raw.cpus, 2);
   assert.equal(raw.memory_mb, 16384);
   assert.equal(raw.tmp_mb, 20480);
   assert.equal(raw.workspace_mb, 20480);
+  assert.deepEqual(
+    JSON.parse(projects.db.prepare("SELECT value FROM settings WHERE key='assistant_unified_computer_defaults'").get().value).migrated_overrides,
+    { cpus: 2 },
+  );
 
-  // 2. Small host (8 GiB) clamps effective memory_mb to 6144 MiB (75% reserve) and rejects explicit equal-to-host (8192) and 16384.
+  // 2. Small host (8 GiB) clamps effective memory_mb to 6144 MiB (75% reserve); baseline limits are validated via unified projects.setDefaults().
   const view = await assistants.settingsView();
   assert.equal(view.settings.memory_mb, 6144);
   assert.deepEqual(view.host_clamped, { memory_mb: 6144, host_cap_mb: 6144 });
-  await assert.rejects(assistants.setSettings({ memory_mb: 8192 }), /memory_exceeds_host/);
-  await assert.rejects(assistants.setSettings({ memory_mb: 16384 }), /memory_exceeds_host/);
+  await assert.rejects(assistants.setSettings({ memory_mb: 8192 }), /invalid_assistant_settings/);
+  await assert.rejects(projects.setDefaults({ memory_mb: 8192 }), /memory_exceeds_host/);
+  await assert.rejects(projects.setDefaults({ memory_mb: 16384 }), /memory_exceeds_host/);
 
-  // 2b. 16 GiB boundary host also clamps 16 GiB default to 12 GiB (75% reserve) and rejects explicit 16384.
+  // 2b. 16 GiB boundary host also clamps 16 GiB default to 12 GiB (75% reserve) and rejects explicit 16384 on unified defaults.
   docker.info = { NCPU: 4, MemTotal: 16384 * 1024 * 1024 };
   const boundaryView = await assistants.settingsView();
   assert.equal(boundaryView.settings.memory_mb, 12288);
   assert.deepEqual(boundaryView.host_clamped, { memory_mb: 12288, host_cap_mb: 12288 });
-  await assert.rejects(assistants.setSettings({ memory_mb: 16384 }), /memory_exceeds_host/);
+  await assert.rejects(projects.setDefaults({ memory_mb: 16384 }), /memory_exceeds_host/);
   docker.info = { NCPU: 4, MemTotal: 8192 * 1024 * 1024 };
 
   // 3. Container receives clamped 6144 MiB; aggregate busy memory admission allows up to 2x 75% safe cap (= 12288 MiB) and queues the 3rd (18432 > 12288).
@@ -699,8 +705,8 @@ test('assistant computers enforce small-host memory clamping, aggregate admissio
     const coldAssistants = new AssistantComputers({ docker: coldDocker, db: projects.db, deployment: `cold-${mode}`, image: 'approved', homes });
     const coldView = await coldAssistants.settingsView();
     assert.equal(coldView.settings.memory_mb, 4096, mode);
-    await assert.rejects(coldAssistants.setSettings({ memory_mb: 8192 }), /memory_exceeds_host/);
-    await assert.rejects(coldAssistants.setSettings({ cpus: 16 }), /cpus_exceed_host/);
+    await assert.rejects(coldAssistants.setSettings({ memory_mb: 8192 }), /invalid_assistant_settings/);
+    await assert.rejects(coldAssistants.setSettings({ cpus: 16 }), /invalid_assistant_settings/);
     const coldAcq = await coldAssistants.acquire(ownerC, { turn: `t-cold-${mode}`, fence: 'f'.repeat(64), home_generation: 1, home_mode: 'rw' });
     assert.equal(coldAcq.state, 'ready');
     assert.equal(coldDocker.containers.get(coldAssistants.name(ownerC)).HostConfig.Memory, 4096 * 1024 * 1024, mode);

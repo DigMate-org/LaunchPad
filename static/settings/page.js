@@ -11,7 +11,7 @@ const settingsCards = {
     const view = { settings: settings.assistant_computers, overview };
     if (!view.settings) return [consoleState('助手电脑不可用', '这个部署没有挂载助手 HOME 卷或连不上 manager，群聊助手和管理助手的电脑工具不会提供。', { tone: 'error' })];
     const homes = liveCard('HOME 占用', redraw => assistantHomesBody(view, redraw, request));
-    return [liveCard('助手电脑设置', redraw => assistantSettingsBody(view, redraw)).section, liveCard('每台电脑的资源', redraw => assistantResourcesBody(view, redraw)).section, homes.section];
+    return [liveCard('助手电脑设置', redraw => assistantSettingsBody(view, redraw)).section, liveCard('资源与临时目录', redraw => assistantResourcesBody(view, redraw)).section, homes.section];
   },
   async external(request) {
     const { settings } = await api('/api/external/settings'), section = settingsCard('外部执行兑换地址');

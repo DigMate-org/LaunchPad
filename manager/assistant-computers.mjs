@@ -41,13 +41,19 @@ const mib = 1024 * 1024, ownerPattern = /^[a-f0-9]{32}$/, idPattern = /^[a-f0-9]
 export const assistantHome = '/home/assistant';
 // Maximum concurrent turns sharing a single owner's assistant computer container (#1491).
 export const maxHoldersPerOwner = 8;
-// Timers and capacity, then each computer's resources and egress: the project computers' resources in the same bounds,
-// plus the working directory limit. /workspace and /tmp are ephemeral disk-backed Docker volumes so large checkouts and
-// builds (default 20 GiB) do not consume the container's 16 GiB RAM limit (#1279).
+// Timers, capacity, and ephemeral disk-backed /workspace & /tmp soft limits belong to assistant computers;
+// baseline CPU, memory, PIDs, egress, precompiled image and global env are inherited from global `computer_defaults` (#1555).
+// /workspace and /tmp are ephemeral disk-backed Docker volumes so large checkouts and builds (default 20 GiB)
+// do not consume the container's 16 GiB RAM limit (#1279).
 // An idle computer stays half an hour (#1254): a harness turn (Pi, Codex, Claude Code) needs one every turn, and an idle
 // container costs a few MiB; when capacity is full the one used longest ago still gives way.
-export const assistantDefaults = { idle_minutes: 30, max_containers: 20, max_lifetime_minutes: 240, cpus: 1, memory_mb: 16384, pids: 512, tmp_mb: 20480, workspace_mb: 20480, egress: true };
+export const assistantOwnDefaults = { idle_minutes: 30, max_containers: 20, max_lifetime_minutes: 240, tmp_mb: 20480, workspace_mb: 20480 };
+export const assistantBaselineDefaults = { cpus: 2, memory_mb: 16384, pids: 1024, egress: true };
+export const assistantDefaults = { ...assistantOwnDefaults, ...assistantBaselineDefaults };
+export const assistantOwnKeys = Object.keys(assistantOwnDefaults);
+export const assistantSharedKeys = Object.keys(assistantBaselineDefaults);
 const timerBounds = { idle_minutes: [1, 120], max_containers: [1, 500], max_lifetime_minutes: [10, 7 * 24 * 60] };
+const scratchBounds = { tmp_mb: resourceBounds.tmp_mb, workspace_mb: resourceBounds.tmp_mb }, scratchKeys = Object.keys(scratchBounds);
 const sizeBounds = { ...resourceBounds, workspace_mb: resourceBounds.tmp_mb }, resourceKeys = Object.keys(sizeBounds);
 const bounds = { ...timerBounds, ...sizeBounds };
 const resourcesOf = settings => Object.fromEntries(resourceKeys.map(key => [key, settings[key]]));
@@ -128,19 +134,10 @@ function normalizeAssistantProjectTools(input) {
 // the host/control plane while keeping multi-user concurrency on 16-32 GiB hosts (#1279).
 export const AGGREGATE_MEMORY_OVERCOMMIT = 2;
 
-export function validateAssistantSettings(input, host = null) {
-  if (!input || typeof input !== 'object' || Array.isArray(input) || !Object.keys(input).length || Object.keys(input).some(k => !Object.hasOwn(assistantDefaults, k))) throw new ManagerError('invalid_assistant_settings', 400);
+export function validateAssistantSettings(input) {
+  if (!input || typeof input !== 'object' || Array.isArray(input) || !Object.keys(input).length || Object.keys(input).some(k => !Object.hasOwn(assistantOwnDefaults, k))) throw new ManagerError('invalid_assistant_settings', 400);
   for (const [key, [min, max]] of Object.entries(timerBounds)) if (input[key] !== undefined && (!Number.isSafeInteger(input[key]) || input[key] < min || input[key] > max)) throw new ManagerError('invalid_assistant_settings', 400);
-  for (const key of resourceKeys) if (input[key] !== undefined && !validResource(key, input[key], sizeBounds)) throw new ManagerError('invalid_assistant_settings', 400);
-  if (input.egress !== undefined && typeof input.egress !== 'boolean') throw new ManagerError('invalid_assistant_settings', 400);
-  // Docker refuses to create a container that is given more CPUs than the host has, and memory must stay within the
-  // unified 75% host reserve cap (reserving 25% for the host OS, manager and control plane).
-  const hostCpus = typeof host === 'number' ? host : (host?.cpus ?? host?.fallback_cpus ?? null);
-  const hostCapMb = typeof host === 'object' && host
-    ? (host.memory_mb ? hostMemoryCap(host.memory_mb) : (host.fallback_cap_mb ?? null))
-    : null;
-  if (hostCpus !== null && input.cpus !== undefined && input.cpus > hostCpus) throw new ManagerError('cpus_exceed_host', 400);
-  if (hostCapMb !== null && input.memory_mb !== undefined && input.memory_mb > hostCapMb) throw new ManagerError('memory_exceeds_host', 400);
+  for (const key of scratchKeys) if (input[key] !== undefined && !validResource(key, input[key], scratchBounds)) throw new ManagerError('invalid_assistant_settings', 400);
   return input;
 }
 
@@ -179,6 +176,29 @@ export class AssistantComputers {
       }
       this.db.prepare("INSERT INTO settings VALUES('assistant_resource_defaults_20g_16g',?)").run(JSON.stringify({ replaced, at: new Date().toISOString() }));
     }
+    // #1555: Unify baseline CPU, memory, PIDs and egress under global `computer_defaults`.
+    // Drop any legacy per-assistant baseline overrides once so upgraded deployments inherit the single global source of truth,
+    // while preserving assistant-unique timers, capacity, and ephemeral /workspace & /tmp soft limits.
+    if (!this.db.prepare("SELECT 1 FROM settings WHERE key='assistant_unified_computer_defaults'").get()) {
+      const saved = this.db.prepare("SELECT value FROM settings WHERE key='assistant_computers'").get(), values = saved ? JSON.parse(saved.value) : null;
+      const migrated = {};
+      if (values && typeof values === 'object') {
+        for (const key of assistantSharedKeys) {
+          if (Object.hasOwn(values, key)) {
+            migrated[key] = values[key];
+            delete values[key];
+          }
+        }
+        if (Object.keys(migrated).length) {
+          this.db.prepare("UPDATE settings SET value=? WHERE key='assistant_computers'").run(JSON.stringify(values));
+        }
+      }
+      this.db.prepare("INSERT INTO settings VALUES('assistant_unified_computer_defaults',?)").run(JSON.stringify({ migrated_overrides: migrated, at: new Date().toISOString() }));
+      if (Object.keys(migrated).length) {
+        const summary = Object.entries(migrated).map(([k, v]) => `${k}=${v}`).join(', ');
+        console.log(`[manager] assistant computers: migrated legacy per-assistant overrides (${summary}) to inherit unified global computer_defaults`);
+      }
+    }
   }
   effectiveGlobal() {
     const g = this.globalEnvironment?.();
@@ -187,6 +207,8 @@ export class AssistantComputers {
       tag: g?.tag || null,
       base_image_id: g?.base_image_id || null,
       env: g?.env && typeof g.env === 'object' ? g.env : {},
+      packages_count: Number.isSafeInteger(g?.packages_count) ? g.packages_count : 0,
+      has_setup_script: g?.has_setup_script === true,
       defaults: g?.defaults || null,
       onStaleImage: g?.onStaleImage ?? null,
     };
@@ -194,13 +216,14 @@ export class AssistantComputers {
   activeImages() {
     return [...new Set([...this.leases.values()].map(l => l.image).filter(Boolean))];
   }
-  // Only the current keys: a value an earlier version saved (the container runtime) is dropped, and the next save forgets it.
-  // When wired to unified global defaults, resource and egress keys fall back to the shared global computer defaults.
+  // Assistant-unique settings (timers, capacity, ephemeral /workspace & /tmp soft limits) live in `assistant_computers`;
+  // baseline CPU, memory, PIDs and egress are always inherited from unified global `computer_defaults` (#1555).
   settings() {
     const saved = this.db.prepare("SELECT value FROM settings WHERE key='assistant_computers'").get(), values = saved ? JSON.parse(saved.value) : {};
     const shared = this.effectiveGlobal().defaults;
-    const base = shared ? { ...assistantDefaults, ...shared } : assistantDefaults;
-    return Object.fromEntries(Object.entries(base).map(([key, value]) => [key, values[key] ?? value]));
+    const baseline = { ...assistantBaselineDefaults, ...(shared ? Object.fromEntries(assistantSharedKeys.filter(k => shared[k] !== undefined).map(k => [k, shared[k]])) : {}) };
+    const own = Object.fromEntries(assistantOwnKeys.map(key => [key, values[key] ?? assistantOwnDefaults[key]]));
+    return { ...own, ...baseline };
   }
   // The host's CPUs and memory, for the console to offer only sizes the host has.
   // Caches the last valid reading; if Docker /info transiently errors without a prior reading, returns a conservative
@@ -223,26 +246,47 @@ export class AssistantComputers {
     const host = await this.host();
     const publicHost = host?.cpus ? { cpus: host.cpus, memory_mb: host.memory_mb } : null;
     const hostCapMb = host?.memory_mb ? hostMemoryCap(host.memory_mb) : (host?.fallback_cap_mb ?? null);
+    const globalEnv = this.effectiveGlobal();
     const configured = this.settings();
     const effectiveMemoryMb = clampMemoryToHost(configured.memory_mb, host);
     const effective = { ...configured, memory_mb: effectiveMemoryMb };
     const hostClamped = effectiveMemoryMb !== configured.memory_mb ? { memory_mb: effectiveMemoryMb, host_cap_mb: hostCapMb } : null;
-    return { settings: effective, configured_settings: configured, host_clamped: hostClamped, host_memory_cap_mb: hostCapMb, defaults: assistantDefaults, bounds, host: publicHost, homes: await this.volume().then(() => true, () => false),
-      usage: { computers: this.leases.size, busy: [...this.leases.values()].filter(l => l.state === 'busy').length, waiting: this.waiting.length } };
+    const sharedBaseline = { ...assistantBaselineDefaults, ...(globalEnv.defaults ? Object.fromEntries(assistantSharedKeys.filter(k => globalEnv.defaults[k] !== undefined).map(k => [k, globalEnv.defaults[k]])) : {}) };
+    return {
+      settings: effective,
+      configured_settings: configured,
+      host_clamped: hostClamped,
+      host_memory_cap_mb: hostCapMb,
+      defaults: { ...assistantOwnDefaults, ...sharedBaseline },
+      own_defaults: assistantOwnDefaults,
+      inherited_from_global: [...assistantSharedKeys],
+      global_environment: {
+        image_tag: globalEnv.tag,
+        packages_count: globalEnv.packages_count,
+        has_setup_script: globalEnv.has_setup_script,
+        env_keys: Object.keys(globalEnv.env || {}).sort(),
+      },
+      bounds,
+      host: publicHost,
+      homes: await this.volume().then(() => true, () => false),
+      usage: { computers: this.leases.size, busy: [...this.leases.values()].filter(l => l.state === 'busy').length, waiting: this.waiting.length },
+    };
+  }
+  async cleanupEgressNetworkIfUnused() {
+    if (!this.settings().egress && !this.removing.size && ![...this.leases.values()].some(l => l.egress)) {
+      await this.removeNetwork();
+    }
   }
   /**
-   * New values apply at once: timers on the next check, capacity on the next creation. Resources apply to containers
-   * created from now on; an idle container with other resources is replaced when its owner's next turn takes it.
+   * New values apply at once: timers on the next check, capacity on the next creation. Ephemeral scratch limits apply to
+   * containers created from now on; an idle container with older limits is replaced when its owner's next turn takes it.
    */
   async setSettings(input) {
-    const host = input && (input.cpus !== undefined || input.memory_mb !== undefined) ? await this.host() : null;
-    validateAssistantSettings(input, host);
-    // Only the values someone set, of the current keys: the others keep following their defaults, and a key an earlier
-    // version saved is forgotten.
+    validateAssistantSettings(input);
+    // Persist only assistant-unique keys; baseline CPU/memory/PIDs/egress are owned by global `computer_defaults`.
     const row = this.db.prepare("SELECT value FROM settings WHERE key='assistant_computers'").get(), saved = row ? JSON.parse(row.value) : {};
-    const kept = Object.fromEntries(Object.entries(saved).filter(([key]) => key in assistantDefaults));
+    const kept = Object.fromEntries(Object.entries(saved).filter(([key]) => key in assistantOwnDefaults));
     this.db.prepare("INSERT INTO settings VALUES('assistant_computers',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(JSON.stringify({ ...kept, ...input }));
-    if (input.egress === false && !this.removing.size && ![...this.leases.values()].some(l => l.egress)) await this.removeNetwork();
     return this.settingsView();
   }
   validate(owner) { if (!ownerPattern.test(owner || '')) throw new ManagerError('invalid_assistant_owner', 400); }

@@ -190,6 +190,8 @@ export class Projects {
       tag: validBase ? (globalImg?.tag || null) : null,
       base_image_id: this.approvedImageId || globalImg?.base_image_id || null,
       env: envDefaults.env,
+      packages_count: envDefaults.packages.length,
+      has_setup_script: !!normalizeScript(envDefaults.setup_script),
       defaults: { cpus: res.cpus, memory_mb: res.memory_mb, pids: res.pids, egress: envDefaults.egress },
       onStaleImage: () => { void this.reconcileGlobalImage().catch(error => logFailure('reconciling stale global image failed', error)); },
     };
