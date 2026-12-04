@@ -316,6 +316,28 @@ test('finalizeBoardStaging enforces failClosedPrefixes on extension outputs with
     }),
     err => err instanceof BoardStagingSecurityError && err.code === 'board_output_secret_blocked',
   );
+
+  // Full-redaction rebuild MUST re-scan reused historical binary and JSON outputs under failClosedPrefixes (not silently hard-link them).
+  const prevWithBinary = join(dir, 'prev-with-binary');
+  mkdirSync(join(prevWithBinary, 'board/data/ext/e2e'), { recursive: true });
+  writeFileSync(join(prevWithBinary, 'board/data/snapshot.json'), JSON.stringify({ repository: { name: 'octo/hello' } }));
+  writeFileSync(
+    join(prevWithBinary, 'board/data/ext/e2e/chart.png'),
+    Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x00]), Buffer.from('k=abcd%2fefghTAIL')]),
+  );
+  const stagingRebuild = join(dir, 'staging-rebuild');
+  mkdirSync(join(stagingRebuild, 'board/data'), { recursive: true });
+  writeFileSync(join(stagingRebuild, 'board/data/snapshot.json'), JSON.stringify({ repository: { name: 'octo/hello' } }));
+  await assert.rejects(
+    () => finalizeBoardStaging({
+      stagingDir: stagingRebuild,
+      prevDir: prevWithBinary,
+      redactorValues: ['abcd%2FefghTAIL'],
+      fullRedaction: true,
+      failClosedPrefixes: ['board/data/ext/', 'board/apps/'],
+    }),
+    err => err instanceof BoardStagingSecurityError && err.code === 'board_output_secret_blocked',
+  );
 });
 
 test('webhook matching, cooldown coalescing, and cron skip-misfire scheduling work deterministically', t => {

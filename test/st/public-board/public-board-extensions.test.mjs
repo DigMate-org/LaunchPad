@@ -11,6 +11,7 @@ import { fileURLToPath } from 'node:url';
 import { publicBoardFixture } from '../../fixtures/public-board-fixtures.mjs';
 import { account, repository, testPassword } from '../../fixtures/helpers.mjs';
 import { createModelGatewayHub } from '../../../dist/harness/model-gateway.js';
+import { configuredRedactor, configuredRedactorFingerprint } from '../../../dist/core/redaction.js';
 import { sshAccess } from '../../../dist/projects/ssh-access.js';
 import { createProjectSecretEnvironment } from '../../../dist/projects/secrets.js';
 import { RunnerClient } from '../../../manager/runner-client.mjs';
@@ -1066,4 +1067,88 @@ ${writeStmt}
   assert.equal(deleted.status, 200);
   assert.equal((await fetchBoardHost('/boards/octo/hello/apps/prod-metrics/index.html')).status, 404);
   assert.equal(existsSync(join(boards.directory, owner.id, '101', 'state/published-apps/prod-metrics')), false);
+});
+
+test('bumping redactionFingerprintVersion invalidates v1 snapshots: serve redacts JSON / blocks tainted binaries, and fullRedaction rebuild rejects reused tainted binaries', async t => {
+  const runnerEnv = await realRunnerManagerFixture(t, '101');
+  const f = await publicBoardFixture(t, stubBuiltInCollector, {
+    manager: runnerEnv.manager,
+    cooldownMs: 0,
+  });
+  const { h, boards, admin, owner } = f;
+  await repository(admin, owner.id, '101');
+  await f.hook('seed-v1-upgrade');
+  await boards.drain();
+
+  const preEncodedSecret = 'abcd%2FefghTAIL';
+  createProjectSecretEnvironment(h.store, '101', {
+    name: 'v1-upgrade-env',
+    variables: [{ name: 'LEGACY_PCT_SECRET', is_secret: true, value: preEncodedSecret }],
+  }, 'admin');
+
+  // Create an enabled declarative extension so /data/ext/legacy/* is routable.
+  const ext = await admin('/api/repositories/101/board/extensions', 'POST', {
+    slug: 'legacy',
+    title: 'Legacy Extension',
+    entry_command: 'node collect.mjs',
+    files: [{ path: 'collect.mjs', encoding: 'utf8', content: 'console.log(1)' }],
+  });
+  assert.equal(ext.status, 201);
+
+  // Compute the exact legacy v1 fingerprint for the current registered credential set and confirm v2 invalidated it!
+  const v1Hash = createHash('sha256').update('public-board-redaction:v1');
+  for (const value of [...configuredRedactor(h.store).values].sort()) v1Hash.update('\0').update(value);
+  const v1Fingerprint = v1Hash.digest('hex');
+  const v2Fingerprint = configuredRedactorFingerprint(h.store);
+  assert.notEqual(v2Fingerprint, v1Fingerprint, 'v2 fingerprint must differ from v1 fingerprint for identical credentials');
+
+  // Simulate an existing snapshot written under v1 containing a lowercase %2f leak in both JSON and binary PNG.
+  const job = h.store.get('SELECT active_path FROM public_board_jobs WHERE account_id=? AND repository_id=?', owner.id, '101');
+  assert.ok(job?.active_path);
+  mkdirSync(join(job.active_path, 'board/data/ext/legacy'), { recursive: true });
+  writeFileSync(
+    join(job.active_path, 'board/data/ext/legacy/leak.json'),
+    JSON.stringify({ leaked: 'abcd%2fefghTAIL', ok: true }),
+  );
+  writeFileSync(
+    join(job.active_path, 'board/data/ext/legacy/chart.png'),
+    Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x00]), Buffer.from('k=abcd%2fefghTAIL')]),
+  );
+  h.store.run(
+    'UPDATE public_board_jobs SET redaction_fingerprint=? WHERE account_id=? AND repository_id=?',
+    v1Fingerprint,
+    owner.id,
+    '101',
+  );
+
+  // 1. Before any rebuild runs, serve-time JSON falls through to live publicContent (redacting abcd%2fefghTAIL)
+  //    and serve-time binary fails closed with 404 on fingerprint mismatch!
+  const servedJson = await f.get('/boards/octo/hello/data/ext/legacy/leak.json');
+  assert.equal(servedJson.status, 200);
+  assert.equal(servedJson.data.leaked, '[REDACTED]');
+  const servedBin = await fetch(h.webhook + '/boards/octo/hello/data/ext/legacy/chart.png');
+  assert.equal(servedBin.status, 404);
+
+  // 2. Full-redaction rebuild triggered by the v1 -> v2 mismatch rejects the reused tainted binary/JSON under board/data/ext/!
+  await f.hook('rebuild-with-tainted-v1');
+  await boards.drain();
+  const jobAfterReject = h.store.get(
+    'SELECT last_error, redaction_fingerprint FROM public_board_jobs WHERE account_id=? AND repository_id=?',
+    owner.id,
+    '101',
+  );
+  assert.equal(jobAfterReject.last_error, 'collection_failed');
+  assert.equal(jobAfterReject.redaction_fingerprint, v1Fingerprint);
+
+  // 3. Once the tainted extension is removed, full-redaction rebuild succeeds and advances redaction_fingerprint to v2!
+  assert.equal((await admin('/api/repositories/101/board/extensions/legacy', 'DELETE', {})).status, 200);
+  h.store.run('UPDATE public_board_jobs SET next_attempt=0 WHERE account_id=? AND repository_id=?', owner.id, '101');
+  await boards.drain();
+  const jobAfterClean = h.store.get(
+    'SELECT last_error, redaction_fingerprint FROM public_board_jobs WHERE account_id=? AND repository_id=?',
+    owner.id,
+    '101',
+  );
+  assert.equal(jobAfterClean.last_error, null);
+  assert.equal(jobAfterClean.redaction_fingerprint, v2Fingerprint);
 });

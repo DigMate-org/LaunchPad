@@ -37,6 +37,7 @@ import {
   ACTIVE_WEB_CONTENT_EXTENSIONS,
   ALLOWED_APP_OUTPUT_EXTENSIONS,
   ALLOWED_DATA_EXT_OUTPUT_EXTENSIONS,
+  scanPublicBoardBuffer,
 } from './security-scan.js';
 import {
   buildManifestExtensions,
@@ -679,6 +680,7 @@ export class PublicBoards {
             redactorValues: [...redactor.values],
             fullRedaction,
             skipPrevPaths,
+            ...(fullRedaction ? { failClosedPrefixes: ['board/data/ext/', 'board/apps/'] } : {}),
           });
           this.options.onFinalized?.({ repositoryId: String(repo.repository_id), fullName: String(repo.full_name), fullRedaction, result: finalized });
           if (String(finalized.snapshotRepoName || '').toLowerCase() !== String(repo.full_name).toLowerCase()) throw new Error('snapshot_scope_changed');
@@ -839,9 +841,13 @@ export class PublicBoards {
     try {
       const bytes = await readFile(file);
       const fileExt = extname(file).toLowerCase();
+      const fingerprintMatches = Boolean(
+        matchedRepo?.redaction_fingerprint
+        && matchedRepo.redaction_fingerprint === configuredRedactorFingerprint(this.store),
+      );
       if (isExportedAsset && fileExt === '.json') {
         // Exported JSON already passed publicContent() under this exact credential fingerprint; serve without re-parsing on the main thread.
-        if (matchedRepo?.redaction_fingerprint && matchedRepo.redaction_fingerprint === configuredRedactorFingerprint(this.store)) {
+        if (fingerprintMatches) {
           res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'X-Content-Type-Options': 'nosniff' });
           res.end(req.method === 'HEAD' ? undefined : bytes);
           return true;
@@ -851,6 +857,10 @@ export class PublicBoards {
       const redactTextExts = isAppAsset
         ? ['.txt', '.log', '.csv', '.tsv', '.md', '.html', '.htm', '.js', '.mjs', '.css', '.svg']
         : ['.txt', '.log', '.csv', '.tsv', '.md'];
+      if (isExportedAsset && !fingerprintMatches && !redactTextExts.includes(fileExt)) {
+        const redactor = configuredRedactor(this.store);
+        if (scanPublicBoardBuffer(bytes, file, [...redactor.values])) return fail(404, 'not_found');
+      }
       const body = isExportedAsset && redactTextExts.includes(fileExt)
         ? publicText(bytes.toString('utf8'), configuredRedactor(this.store)) : bytes;
       const mime: Record<string, string> = {

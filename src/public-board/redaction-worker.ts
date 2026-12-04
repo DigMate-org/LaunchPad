@@ -163,8 +163,13 @@ export async function finalizeBoardStaging(input: FinalizeBoardStagingInput): Pr
         } else if (entry.isFile()) {
           if (written.has(rel)) continue;
           const targetPath = join(input.stagingDir, ...rel.split('/'));
+          const failClosed = matchesPrefix(rel, failClosedPrefixes);
           if (input.fullRedaction && entry.name.endsWith('.json')) {
-            await redactJson(prevPath, targetPath, rel, false, false);
+            await redactJson(prevPath, targetPath, rel, false, failClosed);
+          } else if (input.fullRedaction && failClosed) {
+            await scanFailClosed(prevPath, rel);
+            await linkOrCopy(prevPath, targetPath);
+            reusedFiles++;
           } else {
             await linkOrCopy(prevPath, targetPath);
             reusedFiles++;

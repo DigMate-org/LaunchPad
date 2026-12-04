@@ -16,7 +16,7 @@ const fields: Record<string, string[]> = {
 const cache = new WeakMap<Store, Map<string, { revision: string; redactor: Redactor; fingerprint: string }>>();
 const cachedProjects = 256;
 // Bump if built-in public-board redaction rules change so unchanged historical shards re-redact once.
-const redactionFingerprintVersion = 'public-board-redaction:v1';
+const redactionFingerprintVersion = 'public-board-redaction:v2';
 
 function loadConfiguredRedactor(store: Store, project: string | null = null) {
   const rows = store.all(`SELECT 'account' AS kind,id,credentials AS sealed FROM accounts WHERE credentials!='{}'
