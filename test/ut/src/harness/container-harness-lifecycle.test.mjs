@@ -99,10 +99,13 @@ test('M1: restarting harness in the same workspace reaps prior harness and child
     cliScript,
     `#!/usr/bin/env node
 import { spawn } from 'node:child_process';
-import { writeFileSync } from 'node:fs';
+import { renameSync, writeFileSync } from 'node:fs';
 const marker = process.env.FIXTURE_CLI_MARKER_FILE;
 const bg = spawn(process.execPath, ['-e', 'setInterval(()=>{}, 1000)'], { stdio: 'ignore' });
-writeFileSync(marker, JSON.stringify({ cliPid: process.pid, bgPid: bg.pid }));
+const pendingMarker = marker + '.tmp';
+writeFileSync(pendingMarker, JSON.stringify({ cliPid: process.pid, bgPid: bg.pid }));
+// The test treats the marker's existence as a signal that its JSON is complete.
+renameSync(pendingMarker, marker);
 process.stdout.write(JSON.stringify({ ready: process.env.FIXTURE_CLI_TAG, pid: process.pid, bg: bg.pid }) + '\\n');
 process.stdin.on('data', chunk => {
   process.stdout.write('ECHO:' + chunk.toString('utf8'));
