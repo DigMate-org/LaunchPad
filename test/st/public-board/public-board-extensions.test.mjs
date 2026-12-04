@@ -963,6 +963,47 @@ ${writeStmt}
   assert.match(scriptAsset.text, /prod-metrics-ready/);
   assert.match(String(scriptAsset.headers['content-type']), /^text\/javascript/);
 
+  const detailPage = await fetchBoardHost('/boards/octo/hello/apps/prod-metrics/pages/detail.html');
+  assert.equal(detailPage.status, 200);
+  assert.match(detailPage.text, /ok-detail/);
+
+  const dataJson = await fetchBoardHost('/boards/octo/hello/data/ext/prod-metrics/metrics.json');
+  assert.equal(dataJson.status, 200);
+  assert.equal(JSON.parse(dataJson.text).latency_ms, 42);
+
+  // Path traversal & disallowed extension under /apps/ return 404.
+  assert.equal((await fetchBoardHost('/boards/octo/hello/apps/prod-metrics/..%2F..%2Fdata%2Fsnapshot.json')).status, 404);
+  assert.equal((await fetchBoardHost('/boards/octo/hello/apps/prod-metrics/archive.zip')).status, 404);
+
+  // Console host redirects /boards/.../apps/... to independent origin (307) rather than serving on console origin.
+  const consoleReq = await fetch(h.webhook + '/boards/octo/hello/apps/prod-metrics/index.html', { redirect: 'manual' });
+  assert.equal(consoleReq.status, 307);
+  assert.equal(consoleReq.headers.get('location'), `${boardOrigin}/boards/octo/hello/apps/prod-metrics/index.html`);
+
+  // Disabling the extension immediately makes /apps/ return 404; re-enabling clean cached outputs immediately restores 200!
+  const disabled = await admin('/api/repositories/101/board/extensions/prod-metrics', 'PUT', {
+    expected_revision: created.value.extension.revision,
+    enabled: false,
+  });
+  assert.equal(disabled.status, 200);
+  assert.equal((await fetchBoardHost('/boards/octo/hello/apps/prod-metrics/index.html')).status, 404);
+
+  const reenabled = await admin('/api/repositories/101/board/extensions/prod-metrics', 'PUT', {
+    expected_revision: disabled.value.extension.revision,
+    enabled: true,
+  });
+  assert.equal(reenabled.status, 200);
+  assert.equal((await fetchBoardHost('/boards/octo/hello/apps/prod-metrics/index.html')).status, 200);
+
+  // Removing the independent public board origin immediately blocks /apps/* with 404 on shared host.
+  h.store.run("DELETE FROM settings WHERE key='public_board.origin'");
+  assert.equal((await fetch(h.webhook + '/boards/octo/hello/apps/prod-metrics/index.html')).status, 404);
+  h.store.run(
+    "INSERT OR REPLACE INTO settings(key,value) VALUES('public_board.origin',?)",
+    JSON.stringify({ origin: boardOrigin, checked_at: new Date().toISOString() }),
+  );
+  assert.equal((await fetchBoardHost('/boards/octo/hello/apps/prod-metrics/index.html')).status, 200);
+
   // Registering a secret AFTER publish still redacts raw, lowercase, mixed-case, and pre-encoded %XX forms
   // across BOTH /apps/* and /data/ext/* even via percent-encoded %61pps/... and %64ata/... URLs!
   const lateSecretVal = 'late/added+secret=778899';
@@ -988,47 +1029,6 @@ ${writeStmt}
     assert.ok(!res.text.includes('pre%2fenc%2bval%3d9900'), `lowercase hex of pre-encoded %XX secret must be redacted on ${servedUrl}: ${res.text}`);
     assert.ok(res.text.includes('[REDACTED]'), `expected [REDACTED] marker on ${servedUrl}`);
   }
-
-  const detailPage = await fetchBoardHost('/boards/octo/hello/apps/prod-metrics/pages/detail.html');
-  assert.equal(detailPage.status, 200);
-  assert.match(detailPage.text, /ok-detail/);
-
-  const dataJson = await fetchBoardHost('/boards/octo/hello/data/ext/prod-metrics/metrics.json');
-  assert.equal(dataJson.status, 200);
-  assert.equal(JSON.parse(dataJson.text).latency_ms, 42);
-
-  // Path traversal & disallowed extension under /apps/ return 404.
-  assert.equal((await fetchBoardHost('/boards/octo/hello/apps/prod-metrics/..%2F..%2Fdata%2Fsnapshot.json')).status, 404);
-  assert.equal((await fetchBoardHost('/boards/octo/hello/apps/prod-metrics/archive.zip')).status, 404);
-
-  // Console host redirects /boards/.../apps/... to independent origin (307) rather than serving on console origin.
-  const consoleReq = await fetch(h.webhook + '/boards/octo/hello/apps/prod-metrics/index.html', { redirect: 'manual' });
-  assert.equal(consoleReq.status, 307);
-  assert.equal(consoleReq.headers.get('location'), `${boardOrigin}/boards/octo/hello/apps/prod-metrics/index.html`);
-
-  // Disabling the extension immediately makes /apps/ return 404; re-enabling immediately restores 200!
-  const disabled = await admin('/api/repositories/101/board/extensions/prod-metrics', 'PUT', {
-    expected_revision: created.value.extension.revision,
-    enabled: false,
-  });
-  assert.equal(disabled.status, 200);
-  assert.equal((await fetchBoardHost('/boards/octo/hello/apps/prod-metrics/index.html')).status, 404);
-
-  const reenabled = await admin('/api/repositories/101/board/extensions/prod-metrics', 'PUT', {
-    expected_revision: disabled.value.extension.revision,
-    enabled: true,
-  });
-  assert.equal(reenabled.status, 200);
-  assert.equal((await fetchBoardHost('/boards/octo/hello/apps/prod-metrics/index.html')).status, 200);
-
-  // Removing the independent public board origin immediately blocks /apps/* with 404 on shared host.
-  h.store.run("DELETE FROM settings WHERE key='public_board.origin'");
-  assert.equal((await fetch(h.webhook + '/boards/octo/hello/apps/prod-metrics/index.html')).status, 404);
-  h.store.run(
-    "INSERT OR REPLACE INTO settings(key,value) VALUES('public_board.origin',?)",
-    JSON.stringify({ origin: boardOrigin, checked_at: new Date().toISOString() }),
-  );
-  assert.equal((await fetchBoardHost('/boards/octo/hello/apps/prod-metrics/index.html')).status, 200);
 
   // Switching custom_app -> declarative immediately prunes old /apps/<slug>/* & state/published-apps/<slug>,
   // omits app_path from manifest, and stays 404 after disable/re-enable AND built-in re-collect!
@@ -1151,4 +1151,89 @@ test('bumping redactionFingerprintVersion invalidates v1 snapshots: serve redact
   );
   assert.equal(jobAfterClean.last_error, null);
   assert.equal(jobAfterClean.redaction_fingerprint, v2Fingerprint);
+
+  // 4. Stale tainted binary cache under state/published-ext/<slug> (and state/published-apps/<slug>) MUST NOT bypass v2
+  //    when disabled -> v2 fingerprint advances -> re-enabled!
+  const cachedExt = await admin('/api/repositories/101/board/extensions', 'POST', {
+    slug: 'cached-leak',
+    title: 'Cached Leak',
+    entry_command: 'node collect.mjs',
+    files: [{ path: 'collect.mjs', encoding: 'utf8', content: 'console.log(1)' }],
+  });
+  assert.equal(cachedExt.status, 201);
+  // Seed a stale v1-era published-ext cache containing a tainted PNG, then disable the extension.
+  const boardRoot = join(boards.directory, owner.id, '101');
+  mkdirSync(join(boardRoot, 'state/published-ext/cached-leak'), { recursive: true });
+  writeFileSync(
+    join(boardRoot, 'state/published-ext/cached-leak/tab.json'),
+    JSON.stringify({ schema: 'launchpad.board-tab/v1', generated_at: '2026-12-04T00:00:00Z', sections: [] }),
+  );
+  writeFileSync(
+    join(boardRoot, 'state/published-ext/cached-leak/chart.png'),
+    Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x00]), Buffer.from('k=abcd%2fefghTAIL')]),
+  );
+  const disCached = await admin('/api/repositories/101/board/extensions/cached-leak', 'PUT', {
+    expected_revision: cachedExt.value.extension.revision,
+    enabled: false,
+  });
+  assert.equal(disCached.status, 200);
+  // While disabled, full rebuild succeeds and maintains the v2 fingerprint.
+  await f.hook('rebuild-while-cached-disabled');
+  await boards.drain();
+  const jobAtV2 = h.store.get('SELECT redaction_fingerprint FROM public_board_jobs WHERE account_id=? AND repository_id=?', owner.id, '101');
+  assert.equal(jobAtV2.redaction_fingerprint, v2Fingerprint);
+
+  // Re-enabling triggers syncManifestAndPruneExtension: the tainted cache MUST be rejected (not copied into the v2 snapshot)
+  // so /data/ext/cached-leak/chart.png returns 404 and manifest reports published: false!
+  const reenCached = await admin('/api/repositories/101/board/extensions/cached-leak', 'PUT', {
+    expected_revision: disCached.value.extension.revision,
+    enabled: true,
+  });
+  assert.equal(reenCached.status, 200);
+  assert.equal((await fetch(h.webhook + '/boards/octo/hello/data/ext/cached-leak/chart.png')).status, 404);
+  assert.equal((await fetch(h.webhook + '/boards/octo/hello/data/ext/cached-leak/tab.json')).status, 404);
+  assert.equal(existsSync(join(boardRoot, 'state/published-ext/cached-leak')), false);
+  const manifestAfterReenable = await f.get('/boards/octo/hello/data/manifest.json');
+  const cachedEntry = manifestAfterReenable.data.extensions.find(e => e.slug === 'cached-leak');
+  assert.ok(cachedEntry);
+  assert.equal(cachedEntry.published, false);
+
+  // Also verify tainted state/published-apps/<slug> cache is rejected on re-enable under an independent board origin.
+  const boardOrigin = 'https://boards.cached-v2.example.test';
+  h.store.run(
+    "INSERT OR REPLACE INTO settings(key,value) VALUES('public_board.origin',?)",
+    JSON.stringify({ origin: boardOrigin, checked_at: new Date().toISOString() }),
+  );
+  const cachedAppExt = await admin('/api/repositories/101/board/extensions', 'POST', {
+    slug: 'cached-app-leak',
+    title: 'Cached App Leak',
+    render_mode: 'custom_app',
+    entry_command: 'node collect.mjs',
+    files: [{ path: 'collect.mjs', encoding: 'utf8', content: 'console.log(1)' }],
+  });
+  assert.equal(cachedAppExt.status, 201);
+  mkdirSync(join(boardRoot, 'state/published-apps/cached-app-leak'), { recursive: true });
+  writeFileSync(join(boardRoot, 'state/published-apps/cached-app-leak/index.html'), '<h1>App</h1>');
+  writeFileSync(
+    join(boardRoot, 'state/published-apps/cached-app-leak/logo.png'),
+    Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x00]), Buffer.from('k=abcd%2fefghTAIL')]),
+  );
+  const disCachedApp = await admin('/api/repositories/101/board/extensions/cached-app-leak', 'PUT', {
+    expected_revision: cachedAppExt.value.extension.revision,
+    enabled: false,
+  });
+  assert.equal(disCachedApp.status, 200);
+  const reenCachedApp = await admin('/api/repositories/101/board/extensions/cached-app-leak', 'PUT', {
+    expected_revision: disCachedApp.value.extension.revision,
+    enabled: true,
+  });
+  assert.equal(reenCachedApp.status, 200);
+  assert.equal(existsSync(join(boardRoot, 'state/published-apps/cached-app-leak')), false);
+  const activeSnapAfterAppReenable = h.store.get(
+    'SELECT active_path FROM public_board_jobs WHERE account_id=? AND repository_id=?',
+    owner.id,
+    '101',
+  ).active_path;
+  assert.equal(existsSync(join(activeSnapAfterAppReenable, 'board/apps/cached-app-leak/logo.png')), false);
+  assert.equal(existsSync(join(activeSnapAfterAppReenable, 'board/apps/cached-app-leak/index.html')), false);
 });
