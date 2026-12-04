@@ -27,9 +27,57 @@ function percentCaseInsensitivePattern(encoded) {
   });
 }
 
-function literalPattern(forms) {
-  const escaped = [...forms].sort((a, b) => b.length - a.length).map(escapeRegex);
-  return new RegExp(escaped.join('|'), 'g');
+const MAX_REGEX_BRANCH_CHARS = 256;
+const MAX_REGEX_BRANCH_SRC = 512;
+const MAX_REGEX_SOURCE_LEN = 16384;
+const upperPercentHexRe = /%(?:[A-F][0-9A-Fa-f]|[0-9a-f][A-F])/g;
+
+function normalizePercentHexLower(value) {
+  upperPercentHexRe.lastIndex = 0;
+  const hasUpper = upperPercentHexRe.test(value);
+  upperPercentHexRe.lastIndex = 0;
+  if (!hasUpper) return value;
+  return value.replace(upperPercentHexRe, match => match.toLowerCase());
+}
+
+function compileChunkedRegexes(sortedBranches) {
+  const regexes = [];
+  let batch = [];
+  let batchLen = 0;
+  for (const [src] of sortedBranches) {
+    const addLen = batch.length ? src.length + 1 : src.length;
+    if (batch.length && batchLen + addLen > MAX_REGEX_SOURCE_LEN) {
+      regexes.push(new RegExp(batch.join('|'), 'g'));
+      batch = [src];
+      batchLen = src.length;
+    } else {
+      batch.push(src);
+      batchLen += addLen;
+    }
+  }
+  if (batch.length) regexes.push(new RegExp(batch.join('|'), 'g'));
+  return regexes;
+}
+
+function collectIndexOfSpans(haystack, needle, mapSpan, spans) {
+  const len = needle.length;
+  if (!len || haystack.length < len) return;
+  let idx = haystack.indexOf(needle, 0);
+  while (idx !== -1) {
+    spans.push(mapSpan(idx, idx + len));
+    idx = haystack.indexOf(needle, idx + len);
+  }
+}
+
+function replaceSpans(value, spans) {
+  if (!spans.length) return value;
+  spans.sort((a, b) => a[0] - b[0] || b[1] - a[1]);
+  let result = '', end = 0;
+  for (const [from, to] of spans) {
+    if (from >= end) { result += value.slice(end, from) + marker; end = to; }
+    else if (to > end) { end = to; }
+  }
+  return result + value.slice(end);
 }
 
 const percentEscapeRe = /%[0-9A-Fa-f]{2}/;
@@ -203,29 +251,61 @@ export class Redactor {
     this.values.add(value);
     this.#raw = this.#public = undefined;
   }
-  // Internal tools exchange Base64 protocol frames. Only publication examines encoded representations.
-  text(value) {
-    if (!this.values.size) return value;
-    this.#raw ??= literalPattern(this.values);
-    return value.replace(this.#raw, marker);
+  #getRawMatcher() {
+    if (!this.#raw && this.values.size) {
+      const smallBranches = [];
+      const largeLiterals = [];
+      for (const value of this.values) {
+        if (value.length <= MAX_REGEX_BRANCH_CHARS) {
+          const src = escapeRegex(value);
+          if (src.length <= MAX_REGEX_BRANCH_SRC) {
+            smallBranches.push([src, value.length]);
+            continue;
+          }
+        }
+        largeLiterals.push(value);
+      }
+      smallBranches.sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+      largeLiterals.sort((a, b) => b.length - a.length);
+      this.#raw = {
+        regexes: compileChunkedRegexes(smallBranches),
+        largeLiterals,
+        minLargeLen: largeLiterals.length ? largeLiterals[largeLiterals.length - 1].length : Infinity,
+      };
+    }
+    return this.#raw;
   }
-  clean(value) { return mapStrings(value, text => this.text(text)); }
-  contains(bytes) { return [...this.values].some(value => bytes.includes(Buffer.from(value))); }
-  get publicationPattern() {
+  #getPublicMatcher() {
     if (!this.#public && this.values.size) {
-      // Track each regex branch alongside the exact string length it matches so alternation
-      // is strictly longest-first across both percent-encoded and literal forms (preventing a
-      // shorter percent form from shadowing a longer registered literal and exposing its suffix).
-      const branches = new Map();
+      // Short variants stay in bounded (<= 16 KiB source) chunked RegExps sorted strictly longest-first;
+      // long variants (> 256 chars or > 512 regex source chars) are matched via O(n) indexOf / percent-normalized
+      // indexOf so legal credentials up to 64 KiB (ASCII or multi-byte UTF-8) never hit V8's RegExp size limit.
+      const smallBranches = new Map();
+      const largeLiteralSet = new Set();
+      const largePercentSet = new Set();
       const addLiteral = str => {
-        const src = escapeRegex(str);
-        const prev = branches.get(src);
-        if (prev === undefined || str.length > prev) branches.set(src, str.length);
+        if (!str.length) return;
+        if (str.length <= MAX_REGEX_BRANCH_CHARS) {
+          const src = escapeRegex(str);
+          if (src.length <= MAX_REGEX_BRANCH_SRC) {
+            const prev = smallBranches.get(src);
+            if (prev === undefined || str.length > prev) smallBranches.set(src, str.length);
+            return;
+          }
+        }
+        largeLiteralSet.add(str);
       };
       const addPercent = encoded => {
-        const src = percentCaseInsensitivePattern(encoded);
-        const prev = branches.get(src);
-        if (prev === undefined || encoded.length > prev) branches.set(src, encoded.length);
+        if (!encoded.length) return;
+        if (encoded.length <= MAX_REGEX_BRANCH_CHARS) {
+          const src = percentCaseInsensitivePattern(encoded);
+          if (src.length <= MAX_REGEX_BRANCH_SRC) {
+            const prev = smallBranches.get(src);
+            if (prev === undefined || encoded.length > prev) smallBranches.set(src, encoded.length);
+            return;
+          }
+        }
+        largePercentSet.add(normalizePercentHexLower(encoded));
       };
       const addVariants = raw => {
         const text = raw.toWellFormed(), base64 = Buffer.from(text).toString('base64');
@@ -253,12 +333,96 @@ export class Redactor {
           }
         }
       }
-      const combined = [...branches.entries()]
-        .sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))
-        .map(([src]) => src);
-      this.#public = new RegExp(combined.join('|'), 'g');
+      const sortedSmall = [...smallBranches.entries()]
+        .sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+      const largeLiterals = [...largeLiteralSet].sort((a, b) => b.length - a.length);
+      const largePercents = [...largePercentSet].sort((a, b) => b.length - a.length);
+      this.#public = {
+        regexes: compileChunkedRegexes(sortedSmall),
+        largeLiterals,
+        minLargeLiteralLen: largeLiterals.length ? largeLiterals[largeLiterals.length - 1].length : Infinity,
+        largePercents,
+        minLargePercentLen: largePercents.length ? largePercents[largePercents.length - 1].length : Infinity,
+      };
     }
     return this.#public;
+  }
+  // Internal tools exchange Base64 protocol frames. Only publication examines encoded representations.
+  text(value) {
+    if (!this.values.size) return value;
+    const matcher = this.#getRawMatcher();
+    if (!matcher) return value;
+    if (matcher.largeLiterals.length === 0 && matcher.regexes.length === 1) {
+      matcher.regexes[0].lastIndex = 0;
+      const out = value.replace(matcher.regexes[0], marker);
+      matcher.regexes[0].lastIndex = 0;
+      return out;
+    }
+    const spans = [];
+    for (const pattern of matcher.regexes) {
+      pattern.lastIndex = 0;
+      for (const m of value.matchAll(pattern)) {
+        if (!m[0].length) continue;
+        spans.push([m.index, m.index + m[0].length]);
+      }
+      pattern.lastIndex = 0;
+    }
+    if (matcher.largeLiterals.length && value.length >= matcher.minLargeLen) {
+      for (const needle of matcher.largeLiterals) {
+        collectIndexOfSpans(value, needle, (from, to) => [from, to], spans);
+      }
+    }
+    return replaceSpans(value, spans);
+  }
+  clean(value) { return mapStrings(value, text => this.text(text)); }
+  contains(bytes) { return [...this.values].some(value => bytes.includes(Buffer.from(value))); }
+  hasPublicMatch(text) {
+    const matcher = this.#getPublicMatcher();
+    if (!matcher) return false;
+    for (const pattern of matcher.regexes) {
+      pattern.lastIndex = 0;
+      const hit = pattern.test(text);
+      pattern.lastIndex = 0;
+      if (hit) return true;
+    }
+    if (matcher.largeLiterals.length && text.length >= matcher.minLargeLiteralLen) {
+      for (const needle of matcher.largeLiterals) {
+        if (text.length >= needle.length && text.indexOf(needle) !== -1) return true;
+      }
+    }
+    if (matcher.largePercents.length && text.length >= matcher.minLargePercentLen && percentEscapeRe.test(text)) {
+      const normalized = normalizePercentHexLower(text);
+      for (const needle of matcher.largePercents) {
+        if (normalized.length >= needle.length && normalized.indexOf(needle) !== -1) return true;
+      }
+    }
+    return false;
+  }
+  collectPublicSpans(text, mapSpan, spans) {
+    const matcher = this.#getPublicMatcher();
+    if (!matcher) return;
+    for (const pattern of matcher.regexes) {
+      pattern.lastIndex = 0;
+      for (const m of text.matchAll(pattern)) {
+        if (!m[0].length) continue;
+        spans.push(mapSpan(m.index, m.index + m[0].length));
+      }
+      pattern.lastIndex = 0;
+    }
+    if (matcher.largeLiterals.length && text.length >= matcher.minLargeLiteralLen) {
+      for (const needle of matcher.largeLiterals) {
+        collectIndexOfSpans(text, needle, mapSpan, spans);
+      }
+    }
+    if (matcher.largePercents.length && text.length >= matcher.minLargePercentLen && percentEscapeRe.test(text)) {
+      const normalized = normalizePercentHexLower(text);
+      for (const needle of matcher.largePercents) {
+        collectIndexOfSpans(normalized, needle, mapSpan, spans);
+      }
+    }
+  }
+  get publicationPattern() {
+    return this.#getPublicMatcher()?.regexes[0];
   }
 }
 
@@ -267,14 +431,21 @@ function redactorOverlap(redactor) {
 }
 
 function collectPatternMatches(text, redactor, mapSpan, spans, pemMarkers) {
-  for (const pattern of [tokens, redactor.publicationPattern]) {
-    if (!pattern) continue;
-    pattern.lastIndex = 0;
-    for (const m of text.matchAll(pattern)) {
+  tokens.lastIndex = 0;
+  for (const m of text.matchAll(tokens)) {
+    if (!m[0].length) continue;
+    spans.push(mapSpan(m.index, m.index + m[0].length));
+  }
+  tokens.lastIndex = 0;
+  if (typeof redactor?.collectPublicSpans === 'function') {
+    redactor.collectPublicSpans(text, mapSpan, spans);
+  } else if (redactor?.publicationPattern) {
+    redactor.publicationPattern.lastIndex = 0;
+    for (const m of text.matchAll(redactor.publicationPattern)) {
       if (!m[0].length) continue;
       spans.push(mapSpan(m.index, m.index + m[0].length));
     }
-    pattern.lastIndex = 0;
+    redactor.publicationPattern.lastIndex = 0;
   }
   pemDelimiter.lastIndex = 0;
   for (const m of text.matchAll(pemDelimiter)) {
@@ -289,7 +460,9 @@ function testAnyPublicPattern(text, redactor) {
   const tokHit = tokens.test(text);
   tokens.lastIndex = 0;
   if (tokHit) return true;
-  if (redactor.publicationPattern) {
+  if (typeof redactor?.hasPublicMatch === 'function') {
+    if (redactor.hasPublicMatch(text)) return true;
+  } else if (redactor?.publicationPattern) {
     redactor.publicationPattern.lastIndex = 0;
     const pubHit = redactor.publicationPattern.test(text);
     redactor.publicationPattern.lastIndex = 0;
@@ -336,14 +509,7 @@ export function publicText(value, redactor) {
       }
     }
   }
-  if (!spans.length) return value;
-  spans.sort((a, b) => a[0] - b[0] || b[1] - a[1]);
-  let result = '', end = 0;
-  for (const [from, to] of spans) {
-    if (from >= end) { result += value.slice(end, from) + marker; end = to; }
-    else if (to > end) { end = to; }
-  }
-  return result + value.slice(end);
+  return replaceSpans(value, spans);
 }
 
 export function publicContent(value, redactor) { return mapStrings(value, text => publicText(text, redactor), true); }

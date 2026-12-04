@@ -113,3 +113,35 @@ test('publicText handles multi-megabyte text containing %XX without whole-file m
     assert.equal(publicText(straddling, unicodeRedactor), 'x'.repeat(65436) + '[REDACTED] tail');
   }
 });
+
+test('near-64 KiB ASCII/non-ASCII credentials and large secret sets never throw Regular expression too large', () => {
+  const longAscii25k = 'a'.repeat(25000) + 'Z';
+  const longAscii64k = 'b'.repeat(65500) + 'Q';
+  const longLatin20k = 'é'.repeat(10000) + 'a';
+  const longCjk60k = '中'.repeat(20000) + 'z';
+
+  const r = new Redactor();
+  r.add(longAscii25k);
+  r.add(longAscii64k);
+  r.add(longLatin20k);
+  r.add(longCjk60k);
+  // Also register 250 shorter secrets so small regex chunks split across multiple RegExp objects.
+  for (let i = 0; i < 250; i++) {
+    r.add(`secret_batch_${String(i).padStart(4, '0')}_${'k'.repeat(80)}/end`);
+  }
+
+  // Clean inputs must never throw SyntaxError: Regular expression too large.
+  assert.equal(publicText('hello', r), 'hello');
+  assert.equal(r.text('hello'), 'hello');
+  assert.doesNotThrow(() => r.publicationPattern);
+
+  // Raw, base64, lowercase percent-encoded, and over-encoded forms of near-limit credentials must all redact cleanly.
+  assert.equal(r.text(`pre ${longAscii25k} post`), 'pre [REDACTED] post');
+  assert.equal(publicText(`pre ${longAscii25k} post`, r), 'pre [REDACTED] post');
+  assert.equal(publicText(`pre ${longAscii64k} post`, r), 'pre [REDACTED] post');
+  assert.equal(publicText(`pre ${Buffer.from(longAscii25k, 'utf8').toString('base64')} post`, r), 'pre [REDACTED] post');
+  assert.equal(publicText(`pre ${'%c3%a9'.repeat(10000)}a post`, r), 'pre [REDACTED] post');
+  assert.equal(publicText(`pre ${'%C3%a9'.repeat(10000)}%61 post`, r), 'pre [REDACTED] post');
+  assert.equal(publicText(`pre ${'%e4%b8%ad'.repeat(20000)}z post`, r), 'pre [REDACTED] post');
+  assert.equal(publicText(`pre secret_batch_0249_${'k'.repeat(80)}%2fend post`, r), 'pre [REDACTED] post');
+});

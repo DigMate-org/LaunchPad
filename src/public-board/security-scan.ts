@@ -201,11 +201,8 @@ export function scanPublicBoardText(
       valueRedactor.addExact(secret);
     }
   }
-  if (valueRedactor.publicationPattern) {
-    valueRedactor.publicationPattern.lastIndex = 0;
-    const rawHit = valueRedactor.publicationPattern.test(text);
-    valueRedactor.publicationPattern.lastIndex = 0;
-    if (rawHit) {
+  if (valueRedactor.values.size > 0) {
+    if (valueRedactor.hasPublicMatch(text)) {
       return {
         code: 'board_output_secret_blocked',
         file,
@@ -215,10 +212,7 @@ export function scanPublicBoardText(
     const overlap = percentChunkOverlap(valueRedactor.values);
     let decodedHit = false;
     forEachPercentDecodedChunk(text, overlap, decoded => {
-      valueRedactor.publicationPattern!.lastIndex = 0;
-      const hit = valueRedactor.publicationPattern!.test(decoded);
-      valueRedactor.publicationPattern!.lastIndex = 0;
-      if (hit) {
+      if (valueRedactor.hasPublicMatch(decoded)) {
         decodedHit = true;
         return true;
       }

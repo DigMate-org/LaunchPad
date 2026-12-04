@@ -404,6 +404,27 @@ test('finalizeBoardStaging enforces failClosedPrefixes on extension outputs with
     }),
     err => err instanceof BoardStagingSecurityError && err.code === 'board_output_secret_blocked',
   );
+
+  // Legal long secrets up to 64 KiB (ASCII and non-ASCII) must never crash scanPublicBoardBuffer or finalizeBoardStaging
+  // with V8 "Regular expression too large", and must still fail closed when leaked.
+  const hugeAscii = 'a'.repeat(25000) + 'Z';
+  const hugeLatin = 'é'.repeat(10000) + 'a';
+  assert.equal(scanPublicBoardBuffer(Buffer.from('hello world', 'utf8'), 'clean.txt', [hugeAscii, hugeLatin]), null);
+  assert.equal(
+    scanPublicBoardBuffer(Buffer.from(`x ${'%c3%a9'.repeat(10000)}%61 y`, 'utf8'), 'leak.txt', [hugeAscii, hugeLatin])?.code,
+    'board_output_secret_blocked',
+  );
+  const stagingHugeClean = join(dir, 'staging-huge-clean');
+  mkdirSync(join(stagingHugeClean, 'board/data/ext/e2e'), { recursive: true });
+  writeFileSync(join(stagingHugeClean, 'board/data/snapshot.json'), JSON.stringify({ repository: { name: 'octo/hello' } }));
+  writeFileSync(join(stagingHugeClean, 'board/data/ext/e2e/notes.txt'), 'hello clean output');
+  const hugeOk = await finalizeBoardStaging({
+    stagingDir: stagingHugeClean,
+    redactorValues: [hugeAscii, hugeLatin],
+    fullRedaction: false,
+    failClosedPrefixes: ['board/data/ext/e2e/'],
+  });
+  assert.equal(hugeOk.snapshotRepoName, 'octo/hello');
 });
 
 test('webhook matching, cooldown coalescing, and cron skip-misfire scheduling work deterministically', t => {
