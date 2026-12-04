@@ -125,26 +125,39 @@ export class Redactor {
   contains(bytes) { return [...this.values].some(value => bytes.includes(Buffer.from(value))); }
   get publicationPattern() {
     if (!this.#public && this.values.size) {
-      const literalForms = new Set(this.values);
-      const percentForms = new Set();
+      // Track each regex branch alongside the exact string length it matches so alternation
+      // is strictly longest-first across both percent-encoded and literal forms (preventing a
+      // shorter percent form from shadowing a longer registered literal and exposing its suffix).
+      const branches = new Map();
+      const addLiteral = str => {
+        const src = escapeRegex(str);
+        const prev = branches.get(src);
+        if (prev === undefined || str.length > prev) branches.set(src, str.length);
+      };
+      const addPercent = encoded => {
+        const src = percentCaseInsensitivePattern(encoded);
+        const prev = branches.get(src);
+        if (prev === undefined || encoded.length > prev) branches.set(src, encoded.length);
+      };
       for (const value of this.values) {
+        addLiteral(value);
         const text = value.toWellFormed(), base64 = Buffer.from(text).toString('base64');
         for (const pct of [
           encodeURIComponent(text),
           text.split('/').map(encodeURIComponent).join('/'),
           new URLSearchParams([['', text]]).toString().slice(1),
         ]) {
-          if (pct.includes('%')) percentForms.add(percentCaseInsensitivePattern(pct));
-          else literalForms.add(pct);
+          if (pct.includes('%')) addPercent(pct);
+          else addLiteral(pct);
         }
         for (const encoded of [base64, base64.replace(/\+/g, '-').replace(/\//g, '_')]) {
-          literalForms.add(encoded); literalForms.add(encoded.replace(/=+$/, ''));
+          addLiteral(encoded);
+          addLiteral(encoded.replace(/=+$/, ''));
         }
       }
-      const combined = [
-        ...[...percentForms].sort((a, b) => b.length - a.length),
-        ...[...literalForms].sort((a, b) => b.length - a.length).map(escapeRegex),
-      ];
+      const combined = [...branches.entries()]
+        .sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))
+        .map(([src]) => src);
       this.#public = new RegExp(combined.join('|'), 'g');
     }
     return this.#public;

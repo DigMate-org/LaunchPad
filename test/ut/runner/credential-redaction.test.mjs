@@ -45,3 +45,18 @@ test('identifiers, public certificates, incomplete PEM and arbitrary Base64 keep
   redactor.add('sk-abcdefghijk');
   assert.equal(publicText('x sk-abcdefghijklmnopqrstuvwxyz y', redactor), 'x [REDACTED] y');
 });
+
+test('longest-first publicationPattern prevents shorter percent forms from shadowing longer registered literals', () => {
+  const redactor = new Redactor();
+  redactor.add('abcd/efgh');
+  redactor.add('abcd%2FefghTAIL');
+  assert.equal(publicText('abcd%2FefghTAIL', redactor), '[REDACTED]');
+  assert.equal(publicText('prefix abcd%2FefghTAIL suffix', redactor), 'prefix [REDACTED] suffix');
+  assert.equal(publicText('abcd%2fefgh', redactor), '[REDACTED]');
+
+  const overlapping = new Redactor();
+  overlapping.add('secret/part');
+  overlapping.add('secret/part+longer=tail');
+  assert.equal(publicText('secret%2fpart%2blonger%3dtail', overlapping), '[REDACTED]');
+  assert.equal(publicText('secret%2Fpart%2Blonger%3Dtail', overlapping), '[REDACTED]');
+});
