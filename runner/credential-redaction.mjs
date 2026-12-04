@@ -81,12 +81,32 @@ export function fastDecodePercent(value) {
 }
 
 /**
+ * Computes the worst-case percent-encoded character length across all registered credential values:
+ * `encodeURIComponent(value)` expands up to 3x UTF-8 byte length (raw or base64 <= 4/3x), and one layer
+ * of percent-encoding over that variant expands up to 3x again (9x UTF-8 bytes total). Sizing chunk
+ * overlap to `utf8Bytes * 9 + 256` guarantees no match of `publicationPattern` over percent-decoded text
+ * can ever be split across chunk boundaries.
+ */
+export function percentChunkOverlap(values) {
+  let maxEncoded = 0;
+  if (values) {
+    for (const v of values) {
+      if (typeof v !== 'string' || !v.length) continue;
+      const utf8Bytes = Buffer.byteLength(v.toWellFormed(), 'utf8');
+      const worstCase = utf8Bytes * 9 + 256;
+      if (worstCase > maxEncoded) maxEncoded = worstCase;
+    }
+  }
+  return Math.max(4096, maxEncoded);
+}
+
+/**
  * Iterates percent-decoded fixed-size chunks with overlap so scanning multi-megabyte text containing `%XX`
  * never allocates whole-file index maps or multi-hundred-MB transient buffers. Stops early if `visitor` returns true.
  */
 export function forEachPercentDecodedChunk(value, overlap, visitor) {
   if (!percentEscapeRe.test(value)) return;
-  const safeOverlap = Math.max(512, Math.min(262144, Math.floor(overlap || 4096)));
+  const safeOverlap = Math.max(512, Math.floor(overlap || 4096));
   const chunkSize = Math.max(65536, safeOverlap * 2);
   if (value.length <= chunkSize + safeOverlap) {
     const decoded = fastDecodePercent(value);
@@ -243,13 +263,7 @@ export class Redactor {
 }
 
 function redactorOverlap(redactor) {
-  let maxLen = 0;
-  if (redactor?.values) {
-    for (const v of redactor.values) {
-      if (typeof v === 'string' && v.length > maxLen) maxLen = v.length;
-    }
-  }
-  return Math.max(4096, Math.min(262144, maxLen * 3 + 256));
+  return percentChunkOverlap(redactor?.values);
 }
 
 function collectPatternMatches(text, redactor, mapSpan, spans, pemMarkers) {

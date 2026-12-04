@@ -89,4 +89,27 @@ test('publicText handles multi-megabyte text containing %XX without whole-file m
   // Multi-chunk PEM block (> 70 KiB between percent-encoded BEGIN and literal END) must still be redacted end-to-end.
   const bigPem = 'before -----%42EGIN RSA PRIVATE KEY-----\n' + 'A'.repeat(75000) + '\n-----END RSA PRIVATE KEY----- after';
   assert.equal(publicText(bigPem, redactor), 'before [REDACTED] after');
+
+  // Long non-ASCII credentials whose percent-encoded UTF-8 or percent-encoded base64 exceeds UTF-16 length * 3
+  // must still be redacted when straddling the 64 KiB chunk boundary.
+  const latinSecret = 'é'.repeat(2000) + 'a';
+  const cjkSecret = '中'.repeat(2000) + 'z';
+  const unicodeRedactor = new Redactor();
+  unicodeRedactor.add(latinSecret);
+  unicodeRedactor.add(cjkSecret);
+  const overEncodedLatin = '%C3%A9'.repeat(2000) + '%61';
+  const overEncodedCjk = '%E4%B8%AD'.repeat(2000) + '%7a';
+  const overEncodedB64 = Buffer.from(latinSecret, 'utf8')
+    .toString('base64')
+    .split('')
+    .map(ch => `%${ch.charCodeAt(0).toString(16).padStart(2, '0')}`)
+    .join('');
+  const doubleEncodedLatin = encodeURIComponent(latinSecret)
+    .split('')
+    .map(ch => `%${ch.charCodeAt(0).toString(16).padStart(2, '0')}`)
+    .join('');
+  for (const payload of [overEncodedLatin, overEncodedCjk, overEncodedB64, doubleEncodedLatin]) {
+    const straddling = 'x'.repeat(65436) + payload + ' tail';
+    assert.equal(publicText(straddling, unicodeRedactor), 'x'.repeat(65436) + '[REDACTED] tail');
+  }
 });

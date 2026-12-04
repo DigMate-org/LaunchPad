@@ -9,6 +9,7 @@ export class Redactor {
   contains(bytes: Buffer): boolean;
 }
 export function fastDecodePercent(value: string): string;
+export function percentChunkOverlap(values?: Iterable<string>): number;
 export function forEachPercentDecodedChunk(
   value: string,
   overlap: number,

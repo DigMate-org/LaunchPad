@@ -384,6 +384,26 @@ test('finalizeBoardStaging enforces failClosedPrefixes on extension outputs with
   const updatedManifest = JSON.parse(readFileSync(join(stagingIsolated, 'board/data/manifest.json'), 'utf8'));
   assert.equal(updatedManifest.extensions.find(e => e.slug === 'bad-ext').published, false);
   assert.equal(updatedManifest.extensions.find(e => e.slug === 'good-ext').published, true);
+
+  // Long non-ASCII credential over-percent-encoded across the 64 KiB chunk boundary must be rejected by both
+  // scanPublicBoardBuffer and finalizeBoardStaging (UTF-8 byte-based overlap, never UTF-16 code-unit length * 3).
+  const longUnicodeSecret = 'é'.repeat(2000) + 'a';
+  const straddlingPayload = 'x'.repeat(65436) + '%C3%A9'.repeat(2000) + '%61 tail';
+  const unicodeScan = scanPublicBoardBuffer(Buffer.from(straddlingPayload, 'utf8'), 'notes.txt', [longUnicodeSecret]);
+  assert.equal(unicodeScan?.code, 'board_output_secret_blocked');
+  const stagingUnicode = join(dir, 'staging-unicode');
+  mkdirSync(join(stagingUnicode, 'board/data/ext/e2e'), { recursive: true });
+  writeFileSync(join(stagingUnicode, 'board/data/snapshot.json'), JSON.stringify({ repository: { name: 'octo/hello' } }));
+  writeFileSync(join(stagingUnicode, 'board/data/ext/e2e/notes.txt'), straddlingPayload);
+  await assert.rejects(
+    () => finalizeBoardStaging({
+      stagingDir: stagingUnicode,
+      redactorValues: [longUnicodeSecret],
+      fullRedaction: false,
+      failClosedPrefixes: ['board/data/ext/e2e/'],
+    }),
+    err => err instanceof BoardStagingSecurityError && err.code === 'board_output_secret_blocked',
+  );
 });
 
 test('webhook matching, cooldown coalescing, and cron skip-misfire scheduling work deterministically', t => {

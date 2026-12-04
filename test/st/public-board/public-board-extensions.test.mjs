@@ -1126,7 +1126,9 @@ test('bumping redactionFingerprintVersion invalidates v1 snapshots: serve redact
     Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x00]), Buffer.from('k=abcd%2fefghTAIL')]),
   );
   const largeRow = '2026-12-04,suite,case%20name,pass,10.5,https://example.com/run/1\n';
-  const largeCsv = largeRow.repeat(Math.ceil((2 * 1024 * 1024) / largeRow.length)) + 'tail,later%2fsecret%2bval%3d4455\n';
+  const longUnicodeSecret = 'é'.repeat(2000) + 'a';
+  const straddlingUnicode = 'x'.repeat(65436) + '%C3%A9'.repeat(2000) + '%61';
+  const largeCsv = straddlingUnicode + '\n' + largeRow.repeat(Math.ceil((2 * 1024 * 1024) / largeRow.length)) + 'tail,later%2fsecret%2bval%3d4455\n';
   mkdirSync(join(job.active_path, 'board/data/ext/healthy'), { recursive: true });
   writeFileSync(
     join(job.active_path, 'board/data/ext/healthy/tab.json'),
@@ -1179,7 +1181,10 @@ test('bumping redactionFingerprintVersion invalidates v1 snapshots: serve redact
 
   createProjectSecretEnvironment(h.store, '101', {
     name: 'large-csv-late-secret',
-    variables: [{ name: 'TAIL_SECRET', is_secret: true, value: 'later/secret+val=4455' }],
+    variables: [
+      { name: 'TAIL_SECRET', is_secret: true, value: 'later/secret+val=4455' },
+      { name: 'LONG_UNICODE_SECRET', is_secret: true, value: longUnicodeSecret },
+    ],
   }, 'admin');
   const v2AfterLateSecret = configuredRedactorFingerprint(h.store);
   assert.notEqual(v2AfterLateSecret, v2Fingerprint);
@@ -1189,12 +1194,22 @@ test('bumping redactionFingerprintVersion invalidates v1 snapshots: serve redact
   const fallbackCsvText = await fallbackCsvRes.text();
   const fallbackMs = performance.now() - tFallback0;
   assert.ok(!fallbackCsvText.includes('later%2fsecret%2bval%3d4455'), 'fallback serve must redact tail secret in 2 MiB CSV');
+  assert.ok(!fallbackCsvText.includes('%C3%A9'.repeat(2000) + '%61'), 'fallback serve must redact long over-encoded non-ASCII secret across 64 KiB boundary');
+  assert.ok(fallbackCsvText.startsWith('x'.repeat(65436) + '[REDACTED]\n'));
   assert.ok(fallbackCsvText.endsWith('tail,[REDACTED]\n'));
   assert.ok(fallbackMs < 3000, `fallback 2 MiB CSV redaction unexpectedly slow: ${fallbackMs.toFixed(1)} ms`);
 
-  // Clean up late secret env so Step 4's baseline matches v2Fingerprint cleanly.
+  // And a full rebuild while LONG_UNICODE_SECRET is registered MUST isolate & drop healthy/large.csv (fail-closed)
+  // rather than serving the straddling non-ASCII secret under the new fingerprint!
+  await f.hook('rebuild-with-long-unicode-secret');
+  await boards.drain();
+  assert.equal((await fetch(h.webhook + '/boards/octo/hello/data/ext/healthy/large.csv')).status, 404);
+
+  // Clean up late secret env and advance back to v2Fingerprint cleanly for Step 4.
   h.store.run("DELETE FROM project_secret_environments WHERE repository_id='101' AND name='large-csv-late-secret'");
   assert.equal(configuredRedactorFingerprint(h.store), v2Fingerprint);
+  await f.hook('rebuild-after-cleanup-for-step4');
+  await boards.drain();
 
   // 4. Stale tainted binary cache under state/published-ext/<slug> (and state/published-apps/<slug>) MUST NOT bypass v2
   //    when disabled -> v2 fingerprint advances -> re-enabled!

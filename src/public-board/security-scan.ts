@@ -1,5 +1,5 @@
 import { extname } from 'node:path';
-import { Redactor, forEachPercentDecodedChunk, publicText } from '../../runner/credential-redaction.mjs';
+import { Redactor, forEachPercentDecodedChunk, percentChunkOverlap, publicText } from '../../runner/credential-redaction.mjs';
 
 export type SecurityViolationCode =
   | 'board_output_private_key_blocked'
@@ -189,10 +189,8 @@ export function scanPublicBoardText(
     }
   }
   const valueRedactor = new Redactor();
-  let maxSecretLen = 0;
   for (const secret of redactorValues) {
     if (typeof secret === 'string' && secret.length >= 6) {
-      if (secret.length > maxSecretLen) maxSecretLen = secret.length;
       if (text.includes(secret)) {
         return {
           code: 'board_output_secret_blocked',
@@ -205,18 +203,22 @@ export function scanPublicBoardText(
   }
   if (valueRedactor.publicationPattern) {
     valueRedactor.publicationPattern.lastIndex = 0;
-    if (valueRedactor.publicationPattern.test(text)) {
+    const rawHit = valueRedactor.publicationPattern.test(text);
+    valueRedactor.publicationPattern.lastIndex = 0;
+    if (rawHit) {
       return {
         code: 'board_output_secret_blocked',
         file,
         reason: 'registered_credential_encoded_match',
       };
     }
-    const overlap = Math.max(4096, Math.min(262144, maxSecretLen * 3 + 256));
+    const overlap = percentChunkOverlap(valueRedactor.values);
     let decodedHit = false;
     forEachPercentDecodedChunk(text, overlap, decoded => {
       valueRedactor.publicationPattern!.lastIndex = 0;
-      if (valueRedactor.publicationPattern!.test(decoded)) {
+      const hit = valueRedactor.publicationPattern!.test(decoded);
+      valueRedactor.publicationPattern!.lastIndex = 0;
+      if (hit) {
         decodedHit = true;
         return true;
       }
