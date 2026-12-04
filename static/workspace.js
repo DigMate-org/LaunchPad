@@ -1,8 +1,9 @@
-// Project workbench (#952, #1215, #1222): four focused views under #/projects/:id/overview —
-// 1. Default "角色视图" (Role View): live occupancy, configured capacity limits, running tasks and genuinely attributable queues per role.
-// 2. "任务视图" (Task List View): single-row task list with associated Issue/PR/Actions badges and inline Role Flow Diagram.
-// 3. "Issue 进展" (Issue Auto-Development View): per-Issue lifecycle status, linked PRs, why an Issue could not be developed, and expandable dispatch/task chain.
-// 4. "PR 进展" (Pull Request Progress View): per-PR review/revision/CI status, Bot PR & source Issue badges, and expandable dispatch/task chain.
+// Project workbench (#952, #1215, #1222, #1564): five focused views under #/projects/:id/overview —
+// 1. Default "仓库概览" (Repository Overview & Daily Caretaking): 6-dim native SVG health radar, trend, findings, unified roadmap goals, and prefilled management assistant CTA.
+// 2. "角色视图" (Role View, overview/roles): live occupancy, configured capacity limits, running tasks and genuinely attributable queues per role.
+// 3. "任务视图" (Task List View, overview/tasks): single-row task list with associated Issue/PR/Actions badges and inline Role Flow Diagram.
+// 4. "Issue 进展" (Issue Auto-Development View, overview/issues): per-Issue lifecycle status, linked PRs, why an Issue could not be developed, and expandable dispatch/task chain.
+// 5. "PR 进展" (Pull Request Progress View, overview/prs): per-PR review/revision/CI status, Bot PR & source Issue badges, and expandable dispatch/task chain.
 
 const workspaceTaskGroups = [
   ['all', '全部'],
@@ -70,7 +71,8 @@ const roleDutyLabels = {
 };
 
 function parseWorkbenchRoute(item) {
-  if (!item || item === 'roles') return { view: 'roles', group: 'all', offset: 0 };
+  if (!item || item === 'summary') return { view: 'summary', group: 'all', offset: 0 };
+  if (item === 'roles') return { view: 'roles', group: 'all', offset: 0 };
   if (item === 'tasks') return { view: 'tasks', group: 'all', offset: 0 };
   if (item === 'issues') return { view: 'issues', group: 'all', offset: 0 };
   if (item === 'prs') return { view: 'prs', group: 'all', offset: 0 };
@@ -571,8 +573,16 @@ function workspaceOverview() {
   viewTabs.setAttribute('aria-label', '项目工作台视图');
   viewTabs.dataset.projectId = id;
 
+  const summaryTab = element('a', '', 'workbench-tab');
+  summaryTab.href = `#/projects/${id}/overview`;
+  summaryTab.dataset.workbenchView = 'summary';
+  const summaryScoreBadge = element('span', '', 'workbench-tab-score');
+  summaryScoreBadge.hidden = true;
+  summaryTab.append(element('span', '仓库概览'), summaryScoreBadge);
+  if (viewMode === 'summary') summaryTab.setAttribute('aria-current', 'page');
+
   const roleTab = element('a', '', 'workbench-tab');
-  roleTab.href = `#/projects/${id}/overview`;
+  roleTab.href = `#/projects/${id}/overview/roles`;
   roleTab.dataset.workbenchView = 'roles';
   const roleCountBadge = element('span', '—', 'workbench-tab-count');
   roleTab.append(element('span', '角色视图'), roleCountBadge);
@@ -599,7 +609,7 @@ function workspaceOverview() {
   prTab.append(element('span', 'PR 进展'), prTotalBadge);
   if (viewMode === 'prs') prTab.setAttribute('aria-current', 'page');
 
-  viewTabs.append(roleTab, taskTab, issueTab, prTab);
+  viewTabs.append(summaryTab, roleTab, taskTab, issueTab, prTab);
 
   const rightBar = element('div', '', 'workbench-right-bar');
   const liveSummary = element('div', '', 'workbench-live-stats');
@@ -608,7 +618,7 @@ function workspaceOverview() {
   const statSlots = element('span', '项目并发槽位：—', 'workbench-stat');
   liveSummary.append(statRunning, statQueued, statSlots);
 
-  const refresh = button('刷新总览', () => void update(), 'quiet');
+  const refresh = button('刷新总览', () => void update({ manual: true }), 'quiet');
   const newTaskBtn = element('a', '+ 新建任务', 'button-link btn-primary workbench-new-task');
   newTaskBtn.href = consolePageAddress('new-task', id);
   rightBar.append(liveSummary, refresh, newTaskBtn);
@@ -663,6 +673,11 @@ function workspaceOverview() {
 
   const taskToolbar = element('div', '', 'workbench-task-toolbar');
   taskToolbar.append(metrics, searchInput);
+
+  // Repository Overview & Caretaking Summary Section (#1564, default view)
+  const summarySection = element('section', '', 'workbench-summary-section');
+  summarySection.dataset.testid = 'project-caretaking-overview';
+  summarySection.hidden = viewMode !== 'summary';
 
   // Role View Section
   const roleSection = element('section', '', 'workbench-role-section');
@@ -877,6 +892,7 @@ function workspaceOverview() {
   footer.append(healthStatus, quickLinks);
 
   root.append(
+    ...(viewMode === 'summary' ? [summarySection] : []),
     roleSection,
     taskSection,
     ...(viewMode === 'issues' ? [issueSection] : []),
@@ -1224,11 +1240,54 @@ function workspaceOverview() {
     }
   }
 
-  async function update() {
+  const applyLiveCapacity = live => {
+    if (!live) return;
+    const running = Number(live.running ?? 0);
+    const queued = Number(live.queued ?? 0);
+    const slots = live.slots ?? '—';
+    statRunning.textContent = `正在执行：${running} 项任务`;
+    statQueued.textContent = `排队中：${queued} 项`;
+    statSlots.textContent = `项目并发槽位：${running} / ${slots}`;
+  };
+
+  const summaryCtrl = viewMode === 'summary' && typeof createCaretakingOverviewController === 'function'
+    ? createCaretakingOverviewController({
+        repositoryId: id,
+        container: summarySection,
+        alive,
+        onRevoke: revoke,
+        onLiveCapacity: applyLiveCapacity,
+        onSummaryBadge: text => {
+          if (text && text !== '—') {
+            summaryScoreBadge.textContent = text;
+            summaryScoreBadge.hidden = false;
+          } else {
+            summaryScoreBadge.textContent = '';
+            summaryScoreBadge.hidden = true;
+          }
+        },
+      })
+    : null;
+
+  let initialLoaded = false;
+
+  async function update({ manual = false } = {}) {
     if (!alive() || pending) return;
     pending = true; refresh.disabled = true;
-    try { await Promise.all([loadRoleBoard(), tasks(), loadIssues(), loadPrs(), environment()]); }
-    finally { pending = false; refresh.disabled = false; }
+    try {
+      if (viewMode === 'summary' && summaryCtrl) {
+        if (!initialLoaded || manual) {
+          initialLoaded = true;
+          await Promise.all([summaryCtrl.loadFull(), loadRoleBoard(), tasks(), loadIssues(), loadPrs(), environment()]);
+        } else {
+          // 5s background poll in summary mode strictly hits ONLY GET /api/repositories/:id/overview/status (zero disk JSON IO).
+          await summaryCtrl.pollStatus();
+        }
+      } else {
+        initialLoaded = true;
+        await Promise.all([loadRoleBoard(), tasks(), loadIssues(), loadPrs(), environment()]);
+      }
+    } finally { pending = false; refresh.disabled = false; }
   }
 
   const poll = async () => { if (!alive()) return; if (!document.hidden) await update(); if (alive()) setTimeout(poll, 5000); };

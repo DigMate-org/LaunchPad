@@ -17,7 +17,7 @@
 - **`ScheduleService.register(workflow, handler)`**：所有项目定时处理器必须显式注册（当前生产注册 `manager.check`）。处理器在短同步事务内以 `occurrence_id` / `run_id` 持久化业务运行并返回真实状态，严禁在事务中发网络请求或调用模型。
 - **`authorizeAction` 运行期重验**：业务运行在每次模型/工具动作前调用 `ScheduleService.authorizeAction`，复核原始快照、当前授权（个人计划检查本人，项目服务计划检查服务身份 + 显式委托 + 维护人状态）、安装范围与累计预算；任何一项失效即暂停或终止。
 - **执行身份解析**：新计划的 `owner_id`/`maintainer_id` 为 `self`、个人计划 `actor_id` 为 `self`、项目计划 `actor_id` 为 `auto` 时，由 `resolveIdentities` 统一展开，`schedule.register` 与 `preview_schedule` 共用。`auto` 指项目第一个仍在维护的服务身份，没有时 `schedule.register` 调用 `createProjectServicePrincipal` 新建；`preview_schedule` 在 SAVEPOINT 内同样新建并完整校验（授权、委托、维护人与执行范围），随后回滚，返回 `service_identity.created_on_register`，不留下任何身份、授权或审计记录。`grants()` 遇到不属于本项目的执行身份报 409 `project_service_identity_missing`（detail 说明 `auto`），与真正停用的服务身份 `service_paused` 区分；用 409 是因为控制台计划面板把 403 当作访问权限失效。
-- **防重叠与项目任务衔接**：`manager.check` 到期写入 `schedule.due` 分派事件——计划已有明确指令时直接发起 `task.request` 报告任务，否则交由项目 Manager 决策；同一计划已有未结束到期或运行中任务时新到期记为 `skipped / overlap`。
+- **防重叠与项目任务衔接**：`manager.check` 到期写入 `schedule.due` 分派事件——计划已有明确指令时直接发起 `task.request` 报告任务，否则交由项目 Manager 决策；当 `parameters.mode === 'overview_caretaking'`（已在 `ScheduleService.validatePlan` 白名单校验，不新增独立调度工作流类型）时，在短本地事务内先检查 `project_caretaking_settings.enabled`（关闭则返回 `cancelled` 且不入队）与同仓活跃评估去重键，再零远程调用写入默认指向只读 `caretaking.evaluate` 的 `schedule.due` 事件并按规则直接入队；同一计划已有未结束到期或运行中任务时新到期记为 `skipped / overlap`。
 
 ## 3. 会话定时任务（`src/channels/schedules.ts`）
 

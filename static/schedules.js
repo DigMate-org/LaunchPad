@@ -139,6 +139,9 @@ async function renderSchedules(panel, project) {
   };
 
   const start = input('有效期开始', new Date().toISOString(), 'text'), end = input('有效期结束（可留空）', '', 'text');
+  const checkMode = select('执行模式', [['default', '常规项目定时任务'], ['overview_caretaking', '仓库概览与日常看护评估']]);
+  const checkModeField = field('执行模式', checkMode);
+  checkModeField.append(note('选择「仓库概览与日常看护评估」时，到点会只读评估可信基准分支 6 维健康度与目标进展，不改代码、不自动发 Issue；可在「项目总览 → 仓库概览」查看最新快照。'));
   const instruction=document.createElement('textarea');instruction.rows=3;instruction.setAttribute('aria-label','要做什么');instruction.dataset.scheduleField='要做什么';
   instruction.placeholder='例如：检查 Nightly 的结果，指标变差就分析原因并提 Issue。';
   const instructionField=field('要做什么',instruction);
@@ -159,8 +162,9 @@ async function renderSchedules(panel, project) {
   const time = (value,zone) => value == null ? '无记录' : stamped(value,zone);
   for (const item of plans.schedules) {
     const legacy = item.spec.workflow !== 'manager.check';
+    const isCaretaking = !legacy && item.spec.parameters?.mode === 'overview_caretaking';
     const row = element('article', '', 'schedule-row'); row.append(element('strong',item.spec.name),note((states[item.state] || item.state) + (item.reason ? ' · '+(reasons[item.reason] || item.reason) : '')),
-      facts([['执行内容',legacy ? (item.spec.workflow==='report.daily' ? '项目日报（已停用）' : item.spec.workflow + '（不支持）') : '项目定时任务'],['身份',item.spec.kind === 'personal' ? '个人计划' : '项目服务计划'],['时区',item.spec.timezone],['下次触发',item.next_at == null ? '无下次触发' : time(item.next_at,item.spec.timezone)],['最近成功',item.last_success == null ? '尚无成功记录' : time(item.last_success,item.spec.timezone)],['维护人',(destinations.maintainers || []).find(person=>person.id===item.spec.maintainer_id)?.name || item.spec.maintainer_id],...(legacy?[]:[['创建 Issue',item.spec.parameters?.file_issues===true?'允许（覆盖角色）':item.spec.parameters?.file_issues===false?'拒绝（覆盖角色）':'跟随角色']]),...(item.migration?[['迁移',item.migration.outcome==='migrated'?'已迁成'+(item.migration.chat_type==='group'?'群聊':'私聊')+'的会话定时任务':'未迁移（见下方迁移记录）']]:[])]));
+      facts([['执行内容',legacy ? (item.spec.workflow==='report.daily' ? '项目日报（已停用）' : item.spec.workflow + '（不支持）') : (isCaretaking ? '仓库概览与日常看护评估' : '项目定时任务')],['身份',item.spec.kind === 'personal' ? '个人计划' : '项目服务计划'],['时区',item.spec.timezone],['下次触发',item.next_at == null ? '无下次触发' : time(item.next_at,item.spec.timezone)],['最近成功',item.last_success == null ? '尚无成功记录' : time(item.last_success,item.spec.timezone)],['维护人',(destinations.maintainers || []).find(person=>person.id===item.spec.maintainer_id)?.name || item.spec.maintainer_id],...(legacy || isCaretaking?[]:[['创建 Issue',item.spec.parameters?.file_issues===true?'允许（覆盖角色）':item.spec.parameters?.file_issues===false?'拒绝（覆盖角色）':'跟随角色']]),...(item.migration?[['迁移',item.migration.outcome==='migrated'?'已迁成'+(item.migration.chat_type==='group'?'群聊':'私聊')+'的会话定时任务':'未迁移（见下方迁移记录）']]:[])]));
     if (editable(item)) row.append(button('编辑计划：'+item.spec.name,()=>{chosen.value=item.id;chosen.dispatchEvent(new Event('change'));},'quiet'));
     summary.append(row);
   }
@@ -192,13 +196,14 @@ async function renderSchedules(panel, project) {
     if (maintainer.parentElement) maintainer.parentElement.hidden = kind.value === 'personal';
     if (cron.parentElement) cron.parentElement.hidden = recurrence.value !== 'cron';
     if (interval.parentElement) interval.parentElement.hidden = recurrence.value !== 'interval';
+    fileIssuesField.hidden = checkMode.value === 'overview_caretaking';
   };
-  kind.onchange = syncFields; recurrence.onchange = () => { syncFields(); syncPreset(); };
+  kind.onchange = syncFields; checkMode.onchange = syncFields; recurrence.onchange = () => { syncFields(); syncPreset(); };
   for (const node of [cron, interval]) { node.addEventListener('input', () => syncPreset()); node.addEventListener('change', () => syncPreset()); }
   preset.onchange=()=>{if(preset.value!=='custom'){recurrence.value='cron';cron.value=preset.value;}timeRules.open=preset.value==='custom';syncFields();};
   const spec = () => ({ ...(original?.spec ?? {}), destination_id: undefined, name: name.value, kind: kind.value, actor_id: kind.value === 'personal' ? me.id : actor.value,
     owner_id: original?.spec.owner_id ?? me.id, maintainer_id: kind.value === 'personal' ? me.id : maintainer.value,
-    workflow: 'manager.check', parameters: (()=>{const parameters={...(original?.spec.parameters ?? {})};parameters.instruction=instruction.value;if(fileIssues.value==='allow')parameters.file_issues=true;else if(fileIssues.value==='deny')parameters.file_issues=false;else delete parameters.file_issues;return parameters;})(), timezone: zone.value,
+    workflow: 'manager.check', parameters: (()=>{const parameters={...(original?.spec.parameters ?? {})};parameters.instruction=instruction.value;if(checkMode.value==='overview_caretaking'){parameters.mode='overview_caretaking';delete parameters.file_issues;}else{delete parameters.mode;if(fileIssues.value==='allow')parameters.file_issues=true;else if(fileIssues.value==='deny')parameters.file_issues=false;else delete parameters.file_issues;}return parameters;})(), timezone: zone.value,
     cron: recurrence.value === 'cron' ? cron.value : undefined, interval_ms: recurrence.value === 'interval' ? Number(interval.value) * 60000 : undefined,
     start_at: Date.parse(start.value), end_at: end.value ? Date.parse(end.value) : undefined, enabled: original ? original.state === 'active' : true,
     misfire: misfire.value, grace_ms: Number(grace.value) * 60000,
@@ -214,7 +219,7 @@ async function renderSchedules(panel, project) {
     start.value = new Date(p.start_at).toISOString(); end.value = p.end_at ? new Date(p.end_at).toISOString() : '';
     misfire.value = p.misfire; grace.value = String(p.grace_ms / 60000); for (const [k, v] of Object.entries(p.limits)) limits[k].value = String(v);
     parsed.textContent = original.state + (original.reason ? ' · ' + original.reason : '') + '\n时区：' + p.timezone + '\n下次触发：' + (original.next_at ? new Date(original.next_at).toISOString() : '无') + '\n最近成功：' + (original.last_success ? new Date(original.last_success).toISOString() : '尚无') + '\n处理器：' + (original.supported ? '可用' : '不支持') + '\n维护人：' + p.maintainer_id;
-    instruction.value=p.parameters?.instruction || ''; fileIssues.value=p.parameters?.file_issues===true?'allow':p.parameters?.file_issues===false?'deny':'inherit'; syncPreset(true); syncFields(); updateMeta();
+    checkMode.value=p.parameters?.mode==='overview_caretaking'?'overview_caretaking':'default'; instruction.value=p.parameters?.instruction || ''; fileIssues.value=p.parameters?.file_issues===true?'allow':p.parameters?.file_issues===false?'deny':'inherit'; syncPreset(true); syncFields(); updateMeta();
   };
   chosen.onchange = async () => {
     const id = chosen.value;
@@ -243,7 +248,7 @@ async function renderSchedules(panel, project) {
   window.addEventListener('resize',onFoldResize);
   syncFoldsForViewport();
   const sections = [
-    ['content','要做什么',[field('计划名称',name),instructionField,fileIssuesField]],
+    ['content','要做什么',[field('计划名称',name),checkModeField,instructionField,fileIssuesField]],
     ['identity','身份与维护人',[identityFold]],
     ['time','触发时间',[field('常用触发时间',preset),note('先选每天或每周的常用时间；Cron、时区和有效期在「高级时间规则」里。'),timeRules]],
     ['limits','运行限制',[budgetBox]],
@@ -294,17 +299,25 @@ async function renderSchedules(panel, project) {
   renderSubscriptionEditor(panel, {project,destinations,read,command,model:state.subscription,busy:()=>state.sending || !!state.envelope,invalidate:revoked,active:live});
   const applyFailureNotice=()=>{ void state.subscription.applyFailureTemplate?.(); };
   const applyCustomCheck=()=>{
-    name.value='项目定时任务'; kind.value='personal';
+    name.value='项目定时任务'; kind.value='personal'; checkMode.value='default';
     zone.value=zone.value||'Asia/Shanghai'; recurrence.value='cron'; cron.value='0 9 * * *';
     instruction.value=instruction.value||''; fileIssues.value='inherit';
     dirty=true; state.selected=''; state.fields=capture(); state.templateNotice='已套用项目定时任务模板：每天 09:00 生成一个项目任务。请写明要做什么。创建 Issue 的权限默认跟随执行角色；如需明确允许或拒绝，请在保存前选择。';
     if (chosen.value) { dirty=false; chosen.value=''; void renderSchedules(container,project); return; }
     syncPreset(true); syncFields(); updateMeta(); status.textContent=state.templateNotice; state.templateNotice=null;
   };
+  const applyCaretakingCheck=()=>{
+    name.value='每日仓库概览看护'; kind.value=(destinations.services ?? []).length ? 'project' : 'personal'; checkMode.value='overview_caretaking';
+    zone.value=zone.value||'Asia/Shanghai'; recurrence.value='cron'; cron.value='0 2 * * *';
+    instruction.value=''; fileIssues.value='inherit';
+    dirty=true; state.selected=''; state.fields=capture(); state.templateNotice='已套用仓库概览看护模板：每天 02:00 只读评估可信基准分支 6 维健康度与目标进展（结果展示在「项目总览 → 仓库概览」，不改代码、不自动发 Issue）。可按需调整 Cron 或补充关注重点后保存。';
+    if (chosen.value) { dirty=false; chosen.value=''; void renderSchedules(container,project); return; }
+    syncPreset(true); syncFields(); updateMeta(); status.textContent=state.templateNotice; state.templateNotice=null;
+  };
   // #1072: a project scheduled task can start a workflow on time when GitHub's own schedule runs late. The example tells the
   // agent to check for a queued or running run first; GitHub decides the rest (workflow_dispatch declared, ref, permissions).
   const applyDispatchCheck=()=>{
-    name.value='定时触发 Nightly'; kind.value='personal';
+    name.value='定时触发 Nightly'; kind.value='personal'; checkMode.value='default';
     zone.value=zone.value||'Asia/Shanghai'; recurrence.value='cron'; cron.value='0 0 * * *';
     instruction.value=scheduleDispatchExample; fileIssues.value='inherit';
     dirty=true; state.selected=''; state.fields=capture(); state.templateNotice='已套用定时触发 workflow 模板：每天 00:00 触发 nightly.yml。请把 workflow 文件名、分支和时间改成你的；workflow 需要声明 workflow_dispatch，项目能力上限至少「可开 PR」（触发工作流属于这一档），执行的 Manager 的 GitHub 写入档位也要到「可开 PR」。';
@@ -317,6 +330,7 @@ async function renderSchedules(panel, project) {
     element('h4','常用模板'),
     note('先选用一个模板，再按需要修改。不必先填完整高级表单。'),
     button('使用项目定时任务模板',applyCustomCheck),
+    button('使用仓库概览看护模板',applyCaretakingCheck),
     button('使用定时触发 workflow 模板',applyDispatchCheck),
     button('使用失败时通知模板',applyFailureNotice)
   );

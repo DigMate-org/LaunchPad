@@ -439,7 +439,7 @@ export function createControlPlane(options: Options, security: { trustedProxies?
       '/channel-console.js': ['channel-console.js', 'text/javascript'], '/channel-console.css': ['channel-console.css', 'text/css'],
       '/schedules.css': ['schedules.css','text/css'],
       '/access.css': ['access.css', 'text/css'],
-      '/workspace.js': ['workspace.js', 'text/javascript'], '/workspace.css': ['workspace.css', 'text/css'],
+      '/workspace.js': ['workspace.js', 'text/javascript'], '/workspace.css': ['workspace.css', 'text/css'], '/overview.js': ['overview.js', 'text/javascript'], '/overview.css': ['overview.css', 'text/css'],
       '/task-create.js': ['task-create.js', 'text/javascript'], '/task-create.css': ['task-create.css', 'text/css'],
       '/scope-picker.js': ['scope-picker.js', 'text/javascript'], '/shell.js': ['shell.js', 'text/javascript'], '/shell.css': ['shell.css', 'text/css'], '/models.css': ['models.css', 'text/css'], '/management.css': ['management.css', 'text/css'], '/vendor/marked.js': ['../node_modules/marked/lib/marked.umd.js', 'text/javascript'], '/vendor/purify.js': ['../node_modules/dompurify/dist/purify.min.js', 'text/javascript'],
       // Fetched by management/diagrams.js on the first Mermaid block only (#1123).

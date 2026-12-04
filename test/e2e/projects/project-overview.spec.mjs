@@ -18,15 +18,21 @@ async function login(page,h,password,username='administrator',hash='#/projects/1
 }
 const metric=(page,key)=>page.locator(`[data-task-group=${key}] strong`);
 
-test('project defaults to role view and switches cleanly to task view with real totals and pagination',async({page})=>{
+test('project defaults to repository overview and switches cleanly to role and task views with real totals and pagination',async({page})=>{
   const {h,password,seed}=await fixture(),errors=[];page.on('pageerror',e=>errors.push(e.message));
   try {
     await login(page,h,password);
-    // Default project view is Role View (#952)
-    await expect(page.locator('[data-workbench-view="roles"]')).toHaveAttribute('aria-current','page');
-    await expect(page.getByTestId('project-role-board')).toBeVisible();
+    // Default project view is Repository Overview (#1564)
+    await expect(page.locator('[data-workbench-view="summary"]')).toHaveAttribute('aria-current','page');
+    await expect(page.getByTestId('project-caretaking-overview')).toBeVisible();
     await expect(page.locator('.workbench-top .workbench-tabs')).toBeVisible();
     await expect(page.locator('#console-project-header .workbench-tabs')).toHaveCount(0);
+
+    // Switch to Role View (#952)
+    await page.locator('[data-workbench-view="roles"]').click();
+    await expect(page).toHaveURL(/overview\/roles$/);
+    await expect(page.locator('[data-workbench-view="roles"]')).toHaveAttribute('aria-current','page');
+    await expect(page.getByTestId('project-role-board')).toBeVisible();
     await expect(page.locator('[data-role-row="manager"]')).toContainText('排队 12');
 
     // Switch to Task View

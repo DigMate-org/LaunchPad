@@ -117,7 +117,7 @@ test('role view, task flow list view, and #/tasks/:id two-level collapsible deta
 
   try {
     await page.setViewportSize({ width: 1440, height: 920 });
-    await page.goto(f.h.admin + '/#/projects/101/overview');
+    await page.goto(f.h.admin + '/#/projects/101/overview/roles');
     await page.getByLabel('用户名', { exact: true }).fill('administrator');
     await page.getByLabel('密码', { exact: true }).fill(f.password);
     await page.getByRole('button', { name: '登录', exact: true }).click();
@@ -286,7 +286,7 @@ test('role view, task flow list view, and #/tasks/:id two-level collapsible deta
     expect(await page.locator('.workspace-overview').evaluate(el => el.querySelectorAll('[style]').length)).toBe(0);
 
     await page.locator('[data-workbench-view="roles"]').click();
-    await expect(page).toHaveURL(/#\/projects\/101\/overview$/);
+    await expect(page).toHaveURL(/#\/projects\/101\/overview\/roles$/);
     await expect(page.locator('[data-role-row="dev"]')).toContainText('gpt-5.4');
     await expect(page.locator('.workbench-top [data-workbench-view="roles"]')).toHaveAttribute('aria-current', 'page');
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
@@ -297,7 +297,7 @@ test('role view, task flow list view, and #/tasks/:id two-level collapsible deta
     await page.getByLabel('用户名', { exact: true }).fill('ro-viewer');
     await page.getByLabel('密码', { exact: true }).fill(f.viewerPassword);
     await page.getByRole('button', { name: '登录', exact: true }).click();
-    await page.goto(f.h.admin + '/#/projects/101/overview');
+    await page.goto(f.h.admin + '/#/projects/101/overview/roles');
     await expect(page.getByTestId('project-role-board')).toBeVisible();
     await expect(page.locator('.workbench-new-task')).toBeHidden();
     await page.setViewportSize({ width: 390, height: 844 });
