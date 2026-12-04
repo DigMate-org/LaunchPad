@@ -39,6 +39,20 @@ launchpad 把单个仓库的行为集中收敛在控制台的项目配置里（�
 - 合并需要执行者的档位和项目能力上限都到 `merge`。
 - 平台不替代仓库的分支保护和必需检查；若完全不希望 Agent 合并，把能力上限设为 `develop` 或更低。
 
+### 新手示例：同一条 bot PR 的三档结局
+
+虚构仓库 `example/widgets` 的项目能力上限与 Manager 档位都是 `merge`。机器人从 `bot/issue-42` 开出 PR #57：检查全绿、无冲突、无未解决评审意见，仓库规则不额外要求人工批准。同一条 #57 的结局如下：
+
+| 策略 | 谁最终合并 | 何时合并 | 何时必须人工介入 |
+| --- | --- | --- | --- |
+| `disallow` | 维护者本人，或维护者明确要求后由机器人执行 | 维护者在 GitHub 直接合并；或维护者在评论/评审中明确要求、控制面核实请求来源后由机器人合并 | 机器人不能自行发起合并；没有维护者的明确请求就始终要人工 |
+| `non_bot_only` | 这条 bot PR 与 `disallow` 相同；他人 PR 可由机器人按仓库规则合并 | 这条 bot PR 与 `disallow` 相同；他人 PR 在仓库规则满足时自行合并 | 这条 bot PR 与 `disallow` 相同；他人 PR 只在仓库规则要求人工操作时 |
+| `allow_all` | 机器人（维护者也可随时直接合并） | 机器人经 `github_write` 合并；仓库规则（分支保护、必需检查、评审、标签与规则集）满足后执行，目标分支要求 Merge Queue 时改为入队 | 仓库规则要求人工批准、PR 触及 `.github/workflows/`、无法核实 PR 文件列表或无法确认是否要求队列时 |
+
+- `disallow` 与 `non_bot_only` 对这条 bot PR 完全一样，两档的差别只在**他人开的 PR**。
+- 谁来合并还取决于执行者档位与项目能力上限是否都到 `merge`；不足时三档都不会让机器人合并。
+- **红线**：修改 `.github/workflows/` 的 PR 即使在 `allow_all` 下也永不自动合并或入队，必须由人类维护者在 GitHub 检视合并；无法核实 PR 文件列表时同样失败关闭拒绝。
+
 ### 允许直接写分支
 
 「自动合并」旁边的「直接写分支」卡片设置 `direct_branch_writes`（默认关闭）：打开后，`merge` 档的项目角色（默认是 Manager）可以经 `github_write` 不走 PR 直接写文件（`PUT`/`DELETE /contents`）、建 Git 对象（`POST /git/*`）、改分支引用（`PATCH`/`DELETE /git/refs`）或 `POST /merges`；写默认分支仍按上方自动合并策略。关闭时这些写入一律以 `direct_branch_writes_disabled` 拒绝。任务经控制面推送的 `bot/*` 分支（`push_bot_branch`）和开 PR 不算直接写，不受此开关影响；飞书群和助手无论开关如何都不能直接写分支。
