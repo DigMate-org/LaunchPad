@@ -1,5 +1,5 @@
 import { extname } from 'node:path';
-import { Redactor, publicText } from '../../runner/credential-redaction.mjs';
+import { Redactor, decodePercentWithMap, publicText } from '../../runner/credential-redaction.mjs';
 
 export type SecurityViolationCode =
   | 'board_output_private_key_blocked'
@@ -209,6 +209,17 @@ export function scanPublicBoardText(
         file,
         reason: 'registered_credential_encoded_match',
       };
+    }
+    const { decoded } = decodePercentWithMap(text);
+    if (decoded !== text) {
+      valueRedactor.publicationPattern.lastIndex = 0;
+      if (valueRedactor.publicationPattern.test(decoded)) {
+        return {
+          code: 'board_output_secret_blocked',
+          file,
+          reason: 'registered_credential_encoded_match',
+        };
+      }
     }
   }
   if (options.checkPatternTokens !== false) {

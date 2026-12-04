@@ -139,13 +139,21 @@ test('scanPublicBoardText / scanPublicBoardBuffer fail-closed on PEM keys, presi
   const nulToken = Buffer.concat([Buffer.from([0x00, 0x01, 0x02]), Buffer.from('ghp_abcdefghijklmnopqrstuvwxyz123456')]);
   assert.equal(scanPublicBoardBuffer(nulToken, 'chart.png')?.code, 'board_output_secret_blocked');
 
-  // Encoded forms (base64, unpadded base64url, URL-encoded) of registered secrets MUST be blocked fail-closed in non-JSON files too.
+  // Encoded forms (base64, unpadded base64url, uppercase/lowercase/mixed-case/over-encoded URL percent-encoding)
+  // of registered secrets MUST be blocked fail-closed in non-JSON files too.
   const b64Secret = Buffer.from(secret, 'utf8').toString('base64');
   const b64UrlUnpadded = b64Secret.replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
-  const urlEncodedSecret = encodeURIComponent('secret/with+chars=');
+  const specialSecret = 'secret/with+chars=';
+  const urlEncodedUpper = encodeURIComponent(specialSecret);
+  const urlEncodedLower = 'secret%2fwith%2bchars%3d';
+  const urlEncodedMixed = 'secret%2Fwith%2bchars%3D';
+  const urlEncodedOver = '%73ecret%2fwith%2bchars%3d';
   assert.equal(scanPublicBoardBuffer(Buffer.from(`const x = "${b64Secret}";`), 'pages/leak.js', [secret])?.code, 'board_output_secret_blocked');
   assert.equal(scanPublicBoardBuffer(Buffer.from(`token=${b64UrlUnpadded}`), 'leak.txt', [secret])?.code, 'board_output_secret_blocked');
-  assert.equal(scanPublicBoardBuffer(Buffer.from(`q=${urlEncodedSecret}`), 'leak.txt', ['secret/with+chars='])?.code, 'board_output_secret_blocked');
+  for (const variant of [urlEncodedUpper, urlEncodedLower, urlEncodedMixed, urlEncodedOver]) {
+    assert.equal(scanPublicBoardBuffer(Buffer.from(`q=${variant}`), 'leak.txt', [specialSecret])?.code, 'board_output_secret_blocked', variant);
+    assert.equal(scanPublicBoardBuffer(Buffer.from(`window.q="${variant}";`), 'pages/leak.js', [specialSecret])?.code, 'board_output_secret_blocked', variant);
+  }
 
   // Clean public JSON passes cleanly.
   assert.equal(scanPublicBoardText(JSON.stringify({ url: 'https://github.com/octo/hello/actions/runs/123', ok: true }), 'tab.json', [secret]), null);
@@ -268,7 +276,7 @@ test('finalizeBoardStaging enforces failClosedPrefixes on extension outputs with
     err => err instanceof BoardStagingSecurityError && err.code === 'board_output_presigned_url_blocked',
   );
 
-  // Non-JSON app/page files containing base64-encoded ephemeral credentials are also rejected fail-closed by finalizeBoardStaging.
+  // Non-JSON app/page files containing base64 or lowercase percent-encoded credentials are rejected fail-closed by finalizeBoardStaging.
   const stagingAppDir = join(dir, 'staging-app');
   mkdirSync(join(stagingAppDir, 'board/apps/e2e/pages'), { recursive: true });
   const ephemeralTok = 'ghs_ephemeral_token_998877665544332211';
@@ -283,6 +291,23 @@ test('finalizeBoardStaging enforces failClosedPrefixes on extension outputs with
       redactorValues: [ephemeralTok],
       fullRedaction: false,
       failClosedPrefixes: ['board/apps/e2e/'],
+    }),
+    err => err instanceof BoardStagingSecurityError && err.code === 'board_output_secret_blocked',
+  );
+
+  const stagingPctDir = join(dir, 'staging-pct');
+  mkdirSync(join(stagingPctDir, 'board/data/ext/e2e'), { recursive: true });
+  writeFileSync(
+    join(stagingPctDir, 'board/data/ext/e2e/leak.txt'),
+    'url=https://example.test/?k=secret%2fwith%2bchars%3d\n',
+  );
+  await assert.rejects(
+    () => finalizeBoardStaging({
+      stagingDir: stagingPctDir,
+      prevDir,
+      redactorValues: ['secret/with+chars='],
+      fullRedaction: false,
+      failClosedPrefixes: ['board/data/ext/e2e/'],
     }),
     err => err instanceof BoardStagingSecurityError && err.code === 'board_output_secret_blocked',
   );

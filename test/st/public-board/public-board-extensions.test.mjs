@@ -834,12 +834,13 @@ test('custom_app assets and generated pages/ are served on an independent public
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 writeFileSync(join(process.env.BOARD_OUT_DIR, 'metrics.json'), JSON.stringify({ latency_ms: 42 }));
+writeFileSync(join(process.env.BOARD_OUT_DIR, 'notes.txt'), 'lower=late%2fadded%2bsecret%3d778899 mixed=late%2Fadded%2bsecret%3D778899\\n');
 mkdirSync(join(process.env.BOARD_OUT_DIR, 'pages'), { recursive: true });
 writeFileSync(join(process.env.BOARD_OUT_DIR, 'pages/detail.html'), '<!doctype html><title>Detail</title><p>ok-detail</p>');
 `,
       },
       { path: 'app/index.html', encoding: 'utf8', content: '<!doctype html><h1>Prod Metrics</h1><script src="./app.js"></script>' },
-      { path: 'app/app.js', encoding: 'utf8', content: 'console.log("prod-metrics-ready", "late_added_secret_value_778899");' },
+      { path: 'app/app.js', encoding: 'utf8', content: 'console.log("prod-metrics-ready", "late/added+secret=778899", "late%2fadded%2bsecret%3d778899", "late%2Fadded%2bsecret%3D778899");' },
     ],
     runtime: {
       github_read: true,
@@ -847,31 +848,55 @@ writeFileSync(join(process.env.BOARD_OUT_DIR, 'pages/detail.html'), '<!doctype h
   });
   assert.equal(created.status, 201, JSON.stringify(created.value));
 
-  // Base64-encoded ephemeral GITHUB_TOKEN inside non-JSON pages/leak.js MUST be blocked fail-closed!
-  const encodedLeakDraft = await admin('/api/repositories/101/board/extensions/prod-metrics/runs', 'POST', {
-    mode: 'dry_run',
-    draft: {
-      entry_command: 'node collect.mjs',
-      files: [
-        {
-          path: 'collect.mjs',
-          encoding: 'utf8',
-          content: `
+  // Register a secret with non-alphanumeric characters to test lowercase/mixed-case percent-encoded leak blocking in pages/leak.js and data/leak.txt.
+  const specialSecretVal = 'obs/secret+token=424242';
+  createProjectSecretEnvironment(h.store, '101', {
+    name: 'pct-secret-env',
+    variables: [{ name: 'SPECIAL_SK', is_secret: true, value: specialSecretVal }],
+  }, 'admin');
+
+  for (const [label, writeStmt] of [
+    ['base64 GITHUB_TOKEN in pages/leak.js', `
+      mkdirSync(join(process.env.BOARD_OUT_DIR, 'pages'), { recursive: true });
+      const b64 = Buffer.from(process.env.GITHUB_TOKEN || '', 'utf8').toString('base64');
+      writeFileSync(join(process.env.BOARD_OUT_DIR, 'pages/leak.js'), 'window.x = "' + b64 + '";\\n');
+    `],
+    ['lowercase percent-encoded project secret in pages/leak.js', `
+      mkdirSync(join(process.env.BOARD_OUT_DIR, 'pages'), { recursive: true });
+      const val = execFileSync(process.execPath, [${JSON.stringify(botSecretBin)}, 'get', 'pct-secret-env', 'SPECIAL_SK'], { encoding: 'utf8' });
+      const lowerPct = encodeURIComponent(val).replace(/%[0-9A-F]{2}/g, m => m.toLowerCase());
+      writeFileSync(join(process.env.BOARD_OUT_DIR, 'pages/leak.js'), 'window.y = "' + lowerPct + '";\\n');
+    `],
+    ['mixed-case percent-encoded project secret in data/leak.txt', `
+      const val = execFileSync(process.execPath, [${JSON.stringify(botSecretBin)}, 'get', 'pct-secret-env', 'SPECIAL_SK'], { encoding: 'utf8' });
+      const mixedPct = encodeURIComponent(val).replace(/%2B/g, '%2b').replace(/%3D/g, '%3d');
+      writeFileSync(join(process.env.BOARD_OUT_DIR, 'leak.txt'), 'k=' + mixedPct + '\\n');
+    `],
+  ]) {
+    const encodedLeakDraft = await admin('/api/repositories/101/board/extensions/prod-metrics/runs', 'POST', {
+      mode: 'dry_run',
+      draft: {
+        entry_command: 'node collect.mjs',
+        files: [
+          {
+            path: 'collect.mjs',
+            encoding: 'utf8',
+            content: `
+import { execFileSync } from 'node:child_process';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-mkdirSync(join(process.env.BOARD_OUT_DIR, 'pages'), { recursive: true });
-const b64 = Buffer.from(process.env.GITHUB_TOKEN || '', 'utf8').toString('base64');
-writeFileSync(join(process.env.BOARD_OUT_DIR, 'pages/leak.js'), 'window.x = "' + b64 + '";\\n');
+${writeStmt}
 `,
-        },
-        { path: 'app/index.html', encoding: 'utf8', content: '<!doctype html><h1>Prod Metrics</h1>' },
-      ],
-      runtime: { github_read: true },
-    },
-  });
-  assert.equal(encodedLeakDraft.status, 201, JSON.stringify(encodedLeakDraft.value));
-  assert.equal(encodedLeakDraft.value.run.status, 'rejected');
-  assert.equal(encodedLeakDraft.value.run.error_code, 'board_output_secret_blocked');
+          },
+          { path: 'app/index.html', encoding: 'utf8', content: '<!doctype html><h1>Prod Metrics</h1>' },
+        ],
+        runtime: { github_read: true, secret_environment: 'pct-secret-env' },
+      },
+    });
+    assert.equal(encodedLeakDraft.status, 201, `${label}: ${JSON.stringify(encodedLeakDraft.value)}`);
+    assert.equal(encodedLeakDraft.value.run.status, 'rejected', label);
+    assert.equal(encodedLeakDraft.value.run.error_code, 'board_output_secret_blocked', label);
+  }
 
   const pub = await admin('/api/repositories/101/board/extensions/prod-metrics/runs', 'POST', { mode: 'publish' });
   assert.equal(pub.status, 201, JSON.stringify(pub.value));
@@ -927,20 +952,25 @@ writeFileSync(join(process.env.BOARD_OUT_DIR, 'pages/leak.js'), 'window.x = "' +
   assert.match(scriptAsset.text, /prod-metrics-ready/);
   assert.match(String(scriptAsset.headers['content-type']), /^text\/javascript/);
 
-  // Registering a secret AFTER publish still redacts text/JS app assets even via percent-encoded %61pps/... URLs!
-  const lateSecretVal = 'late_added_secret_value_778899';
+  // Registering a secret AFTER publish still redacts raw, lowercase, and mixed-case percent-encoded forms
+  // across BOTH /apps/* and /data/ext/* even via percent-encoded %61pps/... and %64ata/... URLs!
+  const lateSecretVal = 'late/added+secret=778899';
   createProjectSecretEnvironment(h.store, '101', {
     name: 'late-secret-env',
     variables: [{ name: 'LATE_SECRET', is_secret: true, value: lateSecretVal }],
   }, 'admin');
-  for (const appUrl of [
+  for (const servedUrl of [
     '/boards/octo/hello/apps/prod-metrics/app.js',
     '/boards/octo/hello/%61pps/prod-metrics/app.js',
+    '/boards/octo/hello/data/ext/prod-metrics/notes.txt',
+    '/boards/octo/hello/%64ata/ext/prod-metrics/notes.txt',
   ]) {
-    const res = await fetchBoardHost(appUrl);
-    assert.equal(res.status, 200, appUrl);
-    assert.ok(!res.text.includes(lateSecretVal), `secret must be redacted on ${appUrl}`);
-    assert.ok(res.text.includes('[REDACTED]'), `expected [REDACTED] marker on ${appUrl}`);
+    const res = await fetchBoardHost(servedUrl);
+    assert.equal(res.status, 200, servedUrl);
+    assert.ok(!res.text.includes(lateSecretVal), `raw secret must be redacted on ${servedUrl}: ${res.text}`);
+    assert.ok(!res.text.includes('late%2fadded%2bsecret%3d778899'), `lowercase pct secret must be redacted on ${servedUrl}: ${res.text}`);
+    assert.ok(!res.text.includes('late%2Fadded%2bsecret%3D778899'), `mixed-case pct secret must be redacted on ${servedUrl}: ${res.text}`);
+    assert.ok(res.text.includes('[REDACTED]'), `expected [REDACTED] marker on ${servedUrl}`);
   }
 
   const detailPage = await fetchBoardHost('/boards/octo/hello/apps/prod-metrics/pages/detail.html');

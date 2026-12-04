@@ -8,5 +8,6 @@ export class Redactor {
   clean<T>(value: T): T;
   contains(bytes: Buffer): boolean;
 }
+export function decodePercentWithMap(value: string): { decoded: string; starts: number[] | null; ends: number[] | null };
 export function publicText(value: string, redactor: Pick<Redactor, 'publicationPattern'>): string;
 export function publicContent<T>(value: T, redactor: Pick<Redactor, 'publicationPattern'>): T;

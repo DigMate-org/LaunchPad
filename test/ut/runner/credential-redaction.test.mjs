@@ -6,7 +6,15 @@ import { exampleJwt, installationToken, maskedInstallation, pgpBlock } from '../
 test('only exact registered values and complete allowlisted formats are masked in public text', () => {
   const redactor = new Redactor(), value = 'deployed/+credential&';
   redactor.add(value);
-  const forms = [value, encodeURIComponent(value), Buffer.from(value).toString('base64'), Buffer.from(value).toString('base64url')];
+  const forms = [
+    value,
+    encodeURIComponent(value),
+    encodeURIComponent(value).toLowerCase(),
+    'deployed%2F%2bcredential%26',
+    '%64eployed%2f%2bcredential%26',
+    Buffer.from(value).toString('base64'),
+    Buffer.from(value).toString('base64url'),
+  ];
   const tokenShapes = [...'pousr'].map(c => 'gh'+c+'_'+'X'.repeat(30)).concat([
     'github_pat_'+'0'.repeat(22), 'sk-'+'a'.repeat(20), 'AKIA'+'X'.repeat(16), 'ASIA'+'0'.repeat(16), 'AIza'+'_'.repeat(35),
     ...[...'baprs'].map(c => 'xox'+c+'-'+'A'.repeat(10)), 'glpat-'+'Z'.repeat(20), 'rrt_'+'_'.repeat(16),
