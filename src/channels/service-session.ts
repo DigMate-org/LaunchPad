@@ -1,17 +1,17 @@
 import {serviceHarnessTurn,type ServiceTurnControl} from '../harness/service-session.js';
 import {steersServiceTurns} from '../roles/harness.js';
 import {CallIdentities,piNativeTools,ProgressBudget,type ServiceProgress} from '../harness/service-progress.js';
-import { ResultSession, assistantResultOwner, resultScope, readToolResult } from '../agent/tool-results.js';
+import { ResultSession, assistantResultOwner, resultScope } from '../agent/tool-results.js';
 import type { Store, Row } from '../storage/database.js';
 import { digest, fail, fields, HttpError, randomId, text, type Json } from '../core/security.js';
 import { runAgent } from '../agent/runtime.js';
 import { Redactor, TaskError } from '../agent/common.js';
 import { isPaused, maintenanceResumeMessage, safeShutdown } from '../maintenance/safe-shutdown.js';
-import { RepositoryExplorer, repositoryTools } from '../agent/exploration.js';
+import { RepositoryExplorer } from '../agent/exploration.js';
 import { ReadTokens } from '../agent/read-token.js';
 import { conversationHistoryTools } from '../roles/conversation.js';
 import { permitsTool, githubReadScopes, githubWriteTier, type RolePermissions } from '../roles/permissions.js';
-import { githubWrite, scopedGithubWriteTool } from '../github/write.js';
+import { githubWrite } from '../github/write.js';
 import { resolveBotIdentity } from '../github/identity.js';
 import { collectAssistantMedia } from '../github/pull-request-media.js';
 import { autoMergePolicy, scopedMergeBoundary } from '../github/merge-policy.js';
@@ -19,74 +19,36 @@ import { projectCeiling } from '../projects/ceiling.js';
 import { groupAssistant, groupBindingModel, modelGaps } from '../service-roles/roles.js';
 import type { ManagementService } from '../management/service.js';
 import { pausedGroupNotice } from '../management/presentation.js';
-import { assistantComputerNames, assistantComputerTools, computerInstructions, computerPermission, ownerId } from '../service-roles/assistant-computers.js';
-import { checkoutRepositoryName, checkoutRepositoryTool, executeCheckoutRepository } from '../service-roles/checkout.js';
-import { commands, managementTools, validate, contractSchema, taskCreationContractSchema } from '../management/catalog.js';
-import { OwnTasks, ownTaskNames, ownTaskTools, type OwnTaskHost } from '../service-roles/own-tasks.js';
+import { assistantComputerNames, computerInstructions, ownerId } from '../service-roles/assistant-computers.js';
+import { checkoutRepositoryName, executeCheckoutRepository } from '../service-roles/checkout.js';
+import { commands, managementTools, validate } from '../management/catalog.js';
+import { OwnTasks, ownTaskNames, type OwnTaskHost } from '../service-roles/own-tasks.js';
 import { bindingScope, bindingWebSearch, groupRepositoryTier, scopeProjects, type ChannelServiceBindings } from './service-bindings.js';
-import { searchServiceUrl, WebSearchTurn, webSearchName, webSearchTool } from '../service-roles/web-search.js';
+import { searchServiceUrl, WebSearchTurn, webSearchName } from '../service-roles/web-search.js';
 import { feishuPrincipal } from './binding.js';
 import type { ChannelLedger } from './ledger.js';
 import { queryTopicSummaries, recentTopicSummaryIndex } from './topic-summaries.js';
 import type { ChannelEvent, ChannelMention } from './types.js';
-import { ChannelMedia, computerMediaTools, MediaTurn, mediaTools, mediaPermission } from './media.js';
-import { credentialSafetyInstructions, feishuSendMessageTool, sendMessageName, sendMessageTool, stageMessage, stageMessageInstructions, stageMessageLimit } from '../service-roles/stage-messages.js';
+import { ChannelMedia, MediaTurn, mediaTools } from './media.js';
+import { credentialSafetyInstructions, feishuSendMessageTool, sendMessageName, stageMessage, stageMessageInstructions, stageMessageLimit } from '../service-roles/stage-messages.js';
 import { staySilent, staySilentInstructions, staySilentName, staySilentTool } from '../service-roles/stay-silent.js';
 import { directMention, groupTurnMessageInstructions, groupWorkingMode, type TurnMessages } from './turn-messages.js';
 import type { ChannelMembers } from './members.js';
-import { conversationScheduleName, conversationScheduleTool, type ChannelSchedules } from './schedules.js';
+import { conversationScheduleName, type ChannelSchedules } from './schedules.js';
 import { lateSchedules } from '../actions/late-schedules.js';
 import { makeReadSkillTool, parseStoredServiceSkillIds, readSkill, readSkillName, resolveServiceRoleSkills } from '../service-roles/skills.js';
 import { materializeSkillSet, NATIVE_SKILL_HARNESSES, resolveSkillStoreRoot, serviceSkillScope } from '../roles/skill-store.js';
-import { feishuCardPrompt, feishuCardTool, feishuCardToolName, feishuCardToolWithReplyTarget, FeishuCardTurn, type StagedFeishuCard } from './cards.js';
-import { callbackReplyTargetInstructions, messageRelationFields, replyTargetInstructions, replyTargetTool, replyTargetToolName, ReplyTargetTurn, type ResolvedReplyTarget } from './reply-target.js';
+import { feishuCardPrompt, feishuCardToolName, feishuCardToolWithReplyTarget, FeishuCardTurn, type StagedFeishuCard } from './cards.js';
+import { callbackReplyTargetInstructions, messageRelationFields, replyTargetInstructions, replyTargetToolName, ReplyTargetTurn, type ResolvedReplyTarget } from './reply-target.js';
 import { configuredRedactor, publicContent, publicText } from '../core/redaction.js';
 import { activeProjectToolsForProjects } from '../projects/tools.js';
-import { executeSubmitFeedback, feedbackGuidance, isFeedbackEnabled, SUBMIT_FEEDBACK_TOOL_NAME, submitFeedbackTool } from '../feedback/tool.js';
+import { executeSubmitFeedback, feedbackGuidance, isFeedbackEnabled, SUBMIT_FEEDBACK_TOOL_NAME } from '../feedback/tool.js';
 import { RecentToolTracker } from '../feedback/snapshot.js';
 import { assistantSshInstructions, sshAccess, toAssistantSshTarget, type AssistantSshProvider, type SshGrantPayload } from '../projects/ssh-access.js';
+import { computerTool, listChatMembers, offered, serviceTools } from './service-tool-catalog.js';
 
-const fn = (name: string, description: string, properties: Json, required: string[] = []) => ({ type: 'function', function: { name, description,
-  parameters: { type: 'object', properties, required, additionalProperties: false } } });
-const repository = { type: 'string', description: 'Repository full name (owner/name) as returned by list_projects.' };
-const listChatMembers = 'list_chat_members';
-// The task-scoped exploration tools, with the repository chosen per call and checked against the group's scope.
-const scoped = (name: string) => {
-  const tool = repositoryTools.find(t => t.function.name === name)!.function;
-  return fn(name, tool.description.replace(/\s*Call github_read_token first\./g, '') + ' The repository argument selects one repository from list_projects; any other repository is refused.',
-    { repository, ...tool.parameters.properties }, ['repository', ...tool.parameters.required]);
-};
-export const serviceTools = [readToolResult,
-  fn('list_projects', 'List the repositories this group may use now, with full names, GitHub links, each project\'s capability_ceiling ("read", "comment", "issue", "develop" or "merge"), github_write (the tier this group may write there: its own tier capped by that ceiling), and its configured GitHub bot identity (bot_login, bot_actor_id). Every other repository tool takes one of these full names.', {}),
-  fn(listChatMembers, 'List the members of this group: id (open_id, the stable identity) and display name when known, from a cache refreshed at most every 10 minutes. Names can be missing (for example external members) or shared by several people: tell people apart by id. query filters by name or id.',
-    { query: { type: 'string', maxLength: 100 }, offset: { type: 'integer', minimum: 0 }, limit: { type: 'integer', minimum: 1, maximum: 200 } }),
-  ...conversationHistoryTools,
-  scoped('github_read'), scoped('github_search'), scoped('read_job_log'), scopedGithubWriteTool,
-  fn('list_project_tasks', 'List recent tasks of one repository in scope, newest first, with status and the revision needed to change them.',
-    { repository, offset: { type: 'integer', minimum: 0 }, limit: { type: 'integer', minimum: 1, maximum: 20 } }, ['repository']),
-  fn('read_project_task', 'Read one task of a repository in scope: detail (default), logs, runs or events, with pagination.',
-    { repository, task_id: { type: 'string' }, section: { type: 'string', enum: ['detail', 'logs', 'runs', 'events'] }, offset: { type: 'integer', minimum: 0 }, limit: { type: 'integer', minimum: 1, maximum: 50 } }, ['repository', 'task_id']),
-  fn('manage_project_task', 'Change a task of a repository in scope through the management service, after reading its current revision: add an instruction for the task (instructions), change its goal, scope or acceptance criteria (contract), cancel, pause or retry it. Which operations you may use depends on your permissions; you never direct a single role. The receipt alone proves the effect. A management_revision_conflict refusal carries the task\'s current revision in detail.current_revision: check that the change still fits the task, then retry once with it.',
-    { repository, task_id: { type: 'string' }, operation: { type: 'string', enum: ['pause', 'cancel', 'retry', 'instructions', 'contract'] }, instruction: { type: 'string', maxLength: 8000 },
-      contract: contractSchema, expected_revision: { type: 'string' } },
-    ['repository', 'task_id', 'operation', 'expected_revision']),
-  fn('create_project_task', 'Hand new work to the project team of one repository in scope. Give a clear request, goal, scope, acceptance criteria and endpoint; contract.endpoint is report (a written report), review (a formal GitHub review) or reviewable_pull_request (working code delivered as a pull request), and a development task must use reviewable_pull_request. When the request is about a specific PR, Issue, branch or commit, pass target (for example {type:"pr",number:123} or {type:"branch",ref:"feat/x"}) so the workspace checks out that ref and prepares its context, and set intent ("review" for a formal GitHub review, "test" to check out and run tests/diagnosis, "development" to make code changes and open a PR, or "report" for general analysis). The management service applies its revision check, idempotency and an auditable receipt: only a succeeded receipt proves the task exists.',
-    { repository, request: { type: 'string', maxLength: 16000 }, contract: taskCreationContractSchema,
-      target: { type: 'object', properties: { type: { type: 'string', enum: ['issue', 'pr', 'branch', 'commit'] }, number: { type: 'integer', minimum: 1 }, ref: { type: 'string', maxLength: 256 } }, required: ['type'], additionalProperties: false },
-      intent: { type: 'string', enum: ['report', 'development', 'review', 'test'] },
-      writes: { type: 'array', items: { type: 'string', enum: ['pull_request', 'review', 'github', 'actions_rerun'] }, maxItems: 4 } }, ['repository', 'request', 'contract']),
-  ...ownTaskTools, ...assistantComputerTools, checkoutRepositoryTool, ...managementTools, ...mediaTools, sendMessageTool, conversationScheduleTool,
-  makeReadSkillTool(resolveServiceRoleSkills(undefined, null, groupAssistant, 'feishu')), feishuCardTool, replyTargetTool, submitFeedbackTool, webSearchTool,
-];
-// Delegation reaches a project only through its Manager: create a task, find it again, change or cancel it as a whole.
-// Every other tool is governed by a permission item of the binding's level (#849); the scope listing, progress messages
-// (#435) and the role's own independent tasks need none (own tasks only lend the tools this turn already has).
-// Tools that need the conversation's assistant computer (#457), including attachments moved to or from it.
-const computerTool = (name: string) => assistantComputerNames.includes(name) || computerMediaTools.has(name) || name === checkoutRepositoryName;
-// Conversation timers (#851, #1206) are available to every bound group: any member may manage this group's timers,
-// separate from project-level schedules and independent of GitHub write permissions.
-// Web search (#1533) is governed by the binding's own switch and the deployment's search service, checked per turn.
-const offered = (permissions: RolePermissions, name: string) => name === webSearchName || name === conversationScheduleName || name === 'list_projects' || name === listChatMembers || name === sendMessageName || name === readSkillName || name === feishuCardToolName || name === replyTargetToolName || name === SUBMIT_FEEDBACK_TOOL_NAME || ownTaskNames.includes(name) || (name === checkoutRepositoryName ? githubReadScopes(permissions).includes('contents') : mediaTools.some(t=>t.function.name===name) ? !mediaPermission(name)||permitsTool(permissions,mediaPermission(name)!) : permitsTool(permissions, computerPermission(name)));
+export { serviceTools } from './service-tool-catalog.js';
+
 // Cold-start & incremental prompt window bounds (#1508). Synchronous pre-reply folding is retired in favor of
 // Pi native compaction + asynchronous background topic summaries.
 const COLD_START_RECENT_LIMIT = 120;
