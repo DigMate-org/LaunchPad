@@ -146,11 +146,12 @@ test('Skill Library CRUD/import, legacy ?view=skills redirect, direct role skill
     await expect(mgmtSkills).toBeVisible({ timeout: 15000 });
     await expect(mgmtSkills.locator('input[data-skill-id="layered-ci-gates"]')).toBeChecked();
     await expect(mgmtSkills.locator('input[data-skill-id="feishu-cards"]')).toBeChecked();
+    await expect(mgmtSkills.locator('input[data-skill-id="public-board-customization"]')).toBeChecked();
     await mgmtSkills.locator('input[data-skill-id="feishu-cards"]').uncheck();
     await page.getByRole('button', { name: '保存', exact: true }).click();
     await expect(page.locator('main')).toContainText('已保存');
     const srAfter = (await admin('/api/service-roles')).value;
-    expect(srAfter.service_roles[0].skill_ids).toEqual(['layered-ci-gates']);
+    expect(srAfter.service_roles[0].skill_ids).toEqual(['layered-ci-gates', 'public-board-customization']);
 
     // Mobile 390px overflow check on management assistant skills.
     await page.setViewportSize({ width: 390, height: 844 });

@@ -217,6 +217,7 @@ export function createControlPlane(options: Options, security: { trustedProxies?
   sharedManagement.assistants = assistants;
   sharedManagement.projectTools = projectTools;
   sharedManagement.gitCache = options.gitCache ?? options.engine?.gitCache;
+  sharedManagement.boards = options.boards;
   sharedManagement.reconcileProjects = () => {
     void options.projects?.reconcile().catch(() => {});
     githubLogin.identity?.scheduleMemberSync();
@@ -488,7 +489,8 @@ export function createControlPlane(options: Options, security: { trustedProxies?
         || (method === 'PUT' && /^\/api\/repositories\/[^/]+\/skills\/[^/]+$/.test(path));
       const boardExtensionWrite = (method === 'POST' && /^\/api\/repositories\/[^/]+\/board\/extensions$/.test(path))
         || (method === 'PUT' && /^\/api\/repositories\/[^/]+\/board\/extensions\/[^/]+$/.test(path))
-        || (method === 'POST' && /^\/api\/repositories\/[^/]+\/board\/extensions\/[^/]+\/runs$/.test(path));
+        || (method === 'POST' && /^\/api\/repositories\/[^/]+\/board\/extensions\/[^/]+\/runs$/.test(path))
+        || (method === 'POST' && path === '/api/management/commands');
       const secretWrite = /^\/api\/repositories\/[^/]+\/secrets(?:\/.*)?$/.test(path);
       const raw = await body(req, noteWrite ? Infinity : (skillWrite || boardExtensionWrite) ? 12 * 1024 * 1024 : secretWrite ? 8 * 1024 * 1024 : 1024 * 1024);
       if (!raw.complete) fail(413, 'payload_too_large');
@@ -647,6 +649,7 @@ export function createControlPlane(options: Options, security: { trustedProxies?
       respond(res, method === 'POST' ? 201 : 200, result); return;
     }
     if(path.startsWith('/api/management/')){
+      if(method==='POST'&&path==='/api/management/commands'&&input.operation==='board.extension.run')res.setTimeout(960_000);
       const managementActor=resolveActor(store,sessionToken(req),{channel:path.includes('/conversations')?'web':'api'});
       if(method==='GET'&&url.searchParams.get('stream')==='1')await managementApi.stream(managementActor,url,res);
       else respond(res,method==='POST'?201:200,(await managementApi.api(managementActor,method,url,input))!);

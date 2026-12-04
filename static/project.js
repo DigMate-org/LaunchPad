@@ -6,6 +6,7 @@
  * project/page.js
  * project/basic.js
  * project/board.js
+ * project/board-extensions.js
  * project/triggers.js
  * project/ssh-targets.js
  * project/machine.js

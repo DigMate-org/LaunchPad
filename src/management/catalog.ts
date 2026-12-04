@@ -3,6 +3,9 @@ import { str, obj } from './catalog-base.js';
 import { planSchema, subscriptionSchema, schedulingCommands } from '../schedules/schema.js';
 import { MAX_SKILL_BUNDLES, SKILL_MAX_FILES } from '../roles/builtin-skills.js';
 import { taskEndpoints, taskEndpointDescription } from '../tasks/endpoints.js';
+import { BOARD_CONFIG_LIMITS, BUILTIN_BOARD_TABS } from '../public-board/config.js';
+import { BOARD_EXTENSION_LIMITS } from '../public-board/extensions.js';
+import { BOARD_MANAGEMENT_QUERIES } from '../public-board/management.js';
 
 export { str, obj } from './catalog-base.js';
 const bool = { type: 'boolean' }, integer = { type: 'integer', minimum: 0 };
@@ -17,6 +20,48 @@ const skillFileSchema = obj({
   encoding: { type: 'string', enum: ['utf8', 'base64'] },
   executable: bool,
 }, ['path', 'content']);
+const boardExtensionFileSchema = obj({
+  path: { type: 'string', minLength: 1, maxLength: 240 },
+  content: { type: 'string' },
+  encoding: { type: 'string', enum: ['utf8', 'base64'] },
+  executable: bool,
+}, ['path', 'content']);
+const boardExtensionWebhookSchema = obj({
+  event: { type: 'string', enum: ['workflow_run', 'release', 'push'] },
+  action: { anyOf: [{ type: 'string', maxLength: 64 }, { type: 'null' }] },
+  workflow: { anyOf: [{ type: 'string', maxLength: 200 }, { type: 'null' }] },
+  branch: { anyOf: [{ type: 'string', maxLength: 160 }, { type: 'null' }] },
+  conclusions: { anyOf: [{ type: 'array', maxItems: 12, items: { type: 'string', maxLength: 32 } }, { type: 'null' }] },
+}, ['event']);
+const boardExtensionTriggersSchema = obj({
+  webhooks: { type: 'array', maxItems: BOARD_EXTENSION_LIMITS.max_webhooks_per_extension, items: boardExtensionWebhookSchema },
+  schedule: { anyOf: [obj({ cron: { ...str, maxLength: 120 }, timezone: { anyOf: [{ type: 'string', maxLength: 80 }, { type: 'null' }] } }, ['cron']), { type: 'null' }] },
+  cooldown_ms: { type: 'integer', minimum: 0, maximum: BOARD_EXTENSION_LIMITS.max_cooldown_ms },
+});
+const boardExtensionRuntimeSchema = obj({
+  timeout_seconds: { type: 'integer', minimum: BOARD_EXTENSION_LIMITS.min_timeout_seconds, maximum: BOARD_EXTENSION_LIMITS.max_timeout_seconds },
+  secret_environment: { anyOf: [{ type: 'string', maxLength: 64 }, { type: 'null' }] },
+  ssh_target_aliases: { type: 'array', maxItems: BOARD_EXTENSION_LIMITS.max_ssh_targets_per_extension, items: { ...str, maxLength: 64 } },
+  github_read: bool,
+  checkout_default_branch: bool,
+  max_output_bytes: { type: 'integer', minimum: BOARD_EXTENSION_LIMITS.min_max_output_bytes, maximum: BOARD_EXTENSION_LIMITS.max_output_bytes_super_admin },
+});
+const boardBranchLineSchema = obj({
+  key: { ...str, maxLength: 31 },
+  ref: { ...str, maxLength: 128 },
+  historical_refs: {
+    type: 'array',
+    maxItems: BOARD_CONFIG_LIMITS.max_historical_refs_per_line,
+    items: obj({
+      ref: { ...str, maxLength: 128 },
+      before: { ...str, maxLength: 40 },
+    }, ['ref', 'before']),
+  },
+}, ['key', 'ref']);
+const boardBuiltinTabSchema = obj({
+  id: { type: 'string', enum: ['overview', 'issues', 'prs', 'ci'] },
+  enabled: bool,
+}, ['id', 'enabled']);
 const computerArgs = obj({
   cpus: nullableNum,
   memory_mb: nullableInt,
@@ -77,11 +122,70 @@ export const commands: Record<string, { capability: string; arguments: Json; des
     }, ['environment', 'variables']),
     description: '为项目新建环境或在已有环境中新增变量（仅项目管理员与超管个人管理助手可用）。支持不填 value（或填 null）只登记名称待人在控制台补填；永不覆盖已填变量，密文值不写入回执或审计。',
   },
+  'board.settings.update': {
+    capability: 'config.write',
+    arguments: obj({
+      title_label: { anyOf: [{ type: 'string', maxLength: 64 }, { type: 'null' }] },
+      stale_days: { type: 'integer', minimum: 1, maximum: 3650 },
+      review_sla_days: { type: 'integer', minimum: 1, maximum: 365 },
+      pr_idle_days: { type: 'integer', minimum: 1, maximum: 3650 },
+      branch_lines: { type: 'array', maxItems: 20, items: boardBranchLineSchema },
+      internal_contributors: { anyOf: [{ type: 'array', maxItems: 500, items: { ...str, maxLength: 64 } }, { type: 'null' }] },
+      builtin_tabs: { type: 'array', minItems: BUILTIN_BOARD_TABS.length, maxItems: BUILTIN_BOARD_TABS.length, items: boardBuiltinTabSchema },
+    }),
+    description: '更新项目公开看板的基础配置（副标题、Issue/PR 阈值、多分支线、内部贡献者名单与内置 4 页签显隐顺序）；仅项目管理员与超管个人管理助手可用。',
+  },
+  'board.extension.save': {
+    capability: 'config.write',
+    arguments: obj({
+      slug: { ...str, maxLength: BOARD_EXTENSION_LIMITS.slug_max_length },
+      title: { ...str, maxLength: BOARD_EXTENSION_LIMITS.title_max_length },
+      sort_order: { type: 'integer', minimum: 0, maximum: 10000 },
+      enabled: bool,
+      render_mode: { type: 'string', enum: ['declarative', 'custom_app'] },
+      triggers: boardExtensionTriggersSchema,
+      runtime: boardExtensionRuntimeSchema,
+      entry_command: { ...str, maxLength: BOARD_EXTENSION_LIMITS.entry_command_max_length },
+      files: { type: 'array', minItems: 1, maxItems: BOARD_EXTENSION_LIMITS.max_files_per_version, items: boardExtensionFileSchema },
+      summary: { anyOf: [{ type: 'string', maxLength: BOARD_EXTENSION_LIMITS.summary_max_length }, { type: 'null' }] },
+    }, ['slug']),
+    description: '创建或更新项目公开看板扩展页签的配置与采集脚本/静态文件包；代码或入口命令变化时自动生成不可变新版本并执行凭据防泄漏校验（仅个人管理助手可用）。',
+  },
+  'board.extension.run': {
+    capability: 'config.write',
+    arguments: obj({
+      slug: { ...str, maxLength: BOARD_EXTENSION_LIMITS.slug_max_length },
+      mode: { type: 'string', enum: ['dry_run', 'publish'] },
+      version: { type: 'integer', minimum: 1 },
+      draft: obj({
+        entry_command: { ...str, maxLength: BOARD_EXTENSION_LIMITS.entry_command_max_length },
+        files: { type: 'array', minItems: 1, maxItems: BOARD_EXTENSION_LIMITS.max_files_per_version, items: boardExtensionFileSchema },
+        runtime: boardExtensionRuntimeSchema,
+        render_mode: { type: 'string', enum: ['declarative', 'custom_app'] },
+      }),
+    }, ['slug']),
+    description: '在项目电脑隔离工作区确定性执行看板扩展采集（零 LLM Token）：mode=dry_run 试跑返回脱敏日志与协议校验预览且不改线上快照；mode=publish 执行并原子发布上线（仅个人管理助手可用）。',
+  },
+  'board.extension.rollback': {
+    capability: 'config.write',
+    arguments: obj({
+      slug: { ...str, maxLength: BOARD_EXTENSION_LIMITS.slug_max_length },
+      version: { type: 'integer', minimum: 1 },
+    }, ['slug', 'version']),
+    description: '将项目公开看板扩展页签的生效版本回滚到指定的历史不可变版本（仅个人管理助手可用）。',
+  },
+  'board.extension.delete': {
+    capability: 'config.write',
+    arguments: obj({
+      slug: { ...str, maxLength: BOARD_EXTENSION_LIMITS.slug_max_length },
+    }, ['slug']),
+    description: '删除项目公开看板扩展页签及其全部版本、运行记录、私有增量状态目录与线上公开数据（仅个人管理助手可用）。',
+  },
   ...schedulingCommands,
 };
 export const schedulingQueries = ['list_schedules','list_subscriptions','list_occurrences','list_notification_deliveries','list_schedule_audit','list_schedule_destinations','preview_schedule','preview_subscription','list_schedule_migrations'];
-export const queries = ['list_projects','list_tasks','get_task','get_effective_config','list_skills','get_skill','list_skill_versions','get_usage','list_audit','get_capabilities','search_knowledge','read_knowledge','knowledge_versions','get_computer_defaults','get_environment','list_precompiled_images','list_project_secrets', ...schedulingQueries] as const;
-export const querySchema = obj({ operation: { type:'string', enum: queries }, target: obj({ project_id: str, task_id: str }), arguments: obj({ offset: integer, limit: { type:'integer',minimum:1,maximum:100 }, section: { type:'string',enum:['detail','logs','runs','events','roles','source'] }, source: str, query: str, id:str, environment: { ...str, maxLength: 64 }, revision:{type:'integer',minimum:1}, version:{type:'integer',minimum:1}, origin:{type:'string',enum:['builtin','repository','console']}, include_builtin:bool, include_content:bool, baseline:str, plan: planSchema, subscription: subscriptionSchema, schedule_id: str }) }, ['operation','target','arguments']);
+export const queries = ['list_projects','list_tasks','get_task','get_effective_config','list_skills','get_skill','list_skill_versions','get_usage','list_audit','get_capabilities','search_knowledge','read_knowledge','knowledge_versions','get_computer_defaults','get_environment','list_precompiled_images','list_project_secrets',...BOARD_MANAGEMENT_QUERIES, ...schedulingQueries] as const;
+export const querySchema = obj({ operation: { type:'string', enum: queries }, target: obj({ project_id: str, task_id: str }), arguments: obj({ offset: integer, limit: { type:'integer',minimum:1,maximum:100 }, section: { type:'string',enum:['detail','logs','runs','events','roles','source'] }, source: str, query: str, id:str, slug: { ...str, maxLength: BOARD_EXTENSION_LIMITS.slug_max_length }, environment: { ...str, maxLength: 64 }, revision:{type:'integer',minimum:1}, version:{type:'integer',minimum:1}, origin:{type:'string',enum:['builtin','repository','console']}, include_builtin:bool, include_content:bool, include_files:bool, baseline:str, plan: planSchema, subscription: subscriptionSchema, schedule_id: str }) }, ['operation','target','arguments']);
 export const commandSchema = obj({ operation: { type:'string',enum:Object.keys(commands) }, target: targetSchema, arguments: { type:'object' }, expected_revision: str,
   idempotency_key: { ...str,maxLength:240 }, source_conversation: { ...str,maxLength:240 }, source_message: { ...str,maxLength:240 } }, ['operation','target','arguments','expected_revision','idempotency_key','source_conversation','source_message']);
 

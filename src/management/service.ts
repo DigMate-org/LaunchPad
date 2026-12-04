@@ -46,6 +46,15 @@ import type { ProjectToolsService } from '../projects/tools.js';
 import type { GitCache } from '../agent/git-cache.js';
 import { schedulingCommands } from '../schedules/schema.js';
 import { sameRepositoryName } from './repository-name.js';
+import type { PublicBoards } from '../public-board/service.js';
+import {
+  assertHumanBoardAdminActor,
+  BOARD_MANAGEMENT_COMMAND_SET,
+  BOARD_MANAGEMENT_QUERY_SET,
+  executeBoardManagementCommand,
+  runBoardManagementQuery,
+  sanitizeBoardExtensionCommandArgs,
+} from '../public-board/management.js';
 
 export interface ManagementCommand {
   operation: string; target: {project_id:string;task_id?:string}; arguments: Json; expected_revision: string;
@@ -78,6 +87,8 @@ export class ManagementService {
   projectTools?: ProjectToolsService;
   /** Shared control-plane bare mirror cache for checkout_repository (#1279). */
   gitCache?: GitCache;
+  /** Public board service for extension manifest sync and deterministic dry-run / publish runs (#1541). */
+  boards?: PublicBoards;
   /** Reconciles project environments after starting a repository through the management assistant or start requests. */
   reconcileProjects?: () => void;
   constructor(readonly store: Store, readonly rules: RuleService, readonly tasks: TaskCommands, readonly computer?:Manager, readonly githubUrl?:string) {}
@@ -174,6 +185,8 @@ export class ManagementService {
       roles:this.store.get('SELECT value FROM settings WHERE key=?','roles:'+target.project_id),
       skills:this.store.hasTable('skills')?this.store.all('SELECT id,latest_version FROM skills WHERE repository_id=? ORDER BY id',target.project_id):[],
       secrets:this.store.hasTable('project_secret_environments')?this.store.all('SELECT id,version FROM project_secret_environments WHERE repository_id=? ORDER BY id',target.project_id):[],
+      board_settings:this.store.hasTable('public_board_settings')?this.store.get('SELECT revision FROM public_board_settings WHERE repository_id=?',target.project_id):null,
+      board_extensions:this.store.hasTable('public_board_extensions')?this.store.all('SELECT slug,revision,active_version,latest_version FROM public_board_extensions WHERE repository_id=? ORDER BY slug',target.project_id):[],
       sources:this.store.get('SELECT sha,files FROM repository_rule_sources WHERE repository_id=?',target.project_id),
       models:this.store.all(`SELECT id,version,model_name,api_url,api_key FROM models WHERE repository_id=? OR (repository_id IS NULL AND (models.restricted=0 OR EXISTS
         (SELECT 1 FROM model_projects WHERE model_id=models.id AND repository_id=?))) ORDER BY id`,target.project_id,target.project_id)});
@@ -212,12 +225,17 @@ export class ManagementService {
       return;
     }
     if(operation==='project_secrets.add')this.assertHumanProjectSecretsActor(actor);
+    if(BOARD_MANAGEMENT_COMMAND_SET.has(operation))assertHumanBoardAdminActor(this.store,actor);
     const project=this.scope(actor,target.project_id,capability);
     if(target.task_id&&!this.store.get('SELECT 1 FROM tasks WHERE id=? AND repository_id=?',target.task_id!,target.project_id))fail(404,'task_not_found');
     if(operation.startsWith('task.')&&operation!=='task.create'&&!target.task_id!)fail(400,'task_target_required');
     if(!operation.startsWith('task.')&&target.task_id)fail(400,'invalid_management_target');
     if(operation==='task.create'&&target.task_id!)fail(400,'invalid_management_target');
     if(operation==='project_secrets.add')return;
+    if(BOARD_MANAGEMENT_COMMAND_SET.has(operation)){
+      if(operation==='board.extension.run'&&!this.boards)fail(503,'board_service_unavailable');
+      return;
+    }
     if(environmentOperations.has(operation)){
       if(!this.computer)fail(503,'manager_not_configured');
       if(operation==='environment.configure')authorizeComputerSpec(this.user(actor),command.arguments);
@@ -313,6 +331,12 @@ export class ManagementService {
         environments:listProjectSecretEnvironments(this.store,repo.id,{trusted:true,environment:envFilter}),
       });
     }
+    if(BOARD_MANAGEMENT_QUERY_SET.has(operation)){
+      if(!target.project_id||target.project_id==='platform')fail(400,'project_target_required');
+      assertHumanBoardAdminActor(this.store,actor);
+      this.scope(actor,target.project_id,'config.write');
+      return traceClean(runBoardManagementQuery(this.store,actor,this.user(actor),operation,target.project_id,args,this.revision({project_id:target.project_id})));
+    }
     if(operation==='search_knowledge'){if(!target.project_id)fail(400,'project_target_required');if(!this.knowledgeSearch)fail(409,'knowledge_not_registered');return this.knowledgeSearch!(actor,target.project_id,args.query??'',offset,limit);}
     if(['read_knowledge','knowledge_versions'].includes(operation)){if(!target.project_id||typeof args.id!=='string')fail(400,'knowledge_target_required');if(!this.knowledgeRead)fail(409,'knowledge_not_registered');return this.knowledgeRead!(actor,target.project_id,args.id,args.revision,operation==='knowledge_versions',args.baseline);}
     const marks=ids.map(()=>'?').join(',')||'NULL';
@@ -397,9 +421,15 @@ export class ManagementService {
     validate(commandSchema,normalizedInput);const submitted=normalizedInput as unknown as ManagementCommand,entry=commands[submitted.operation]!;
     validate(entry.arguments,submitted.arguments);
     if(submitted.operation==='project_secrets.add')this.assertHumanProjectSecretsActor(actor);
+    if(BOARD_MANAGEMENT_COMMAND_SET.has(submitted.operation))assertHumanBoardAdminActor(this.store,actor);
     if(!platformComputerOperations.has(submitted.operation))this.scope(actor,submitted.target.project_id,entry.capability);
+    const usesRawBoardFiles=submitted.operation==='board.extension.save'||(submitted.operation==='board.extension.run'&&submitted.arguments.draft!==undefined);
     const cleanedArgs=configuredRedactor(this.store).clean(submitted.arguments);
-    const persistedArgs=submitted.operation==='project_secrets.add'?sanitizeProjectSecretsAddArguments(cleanedArgs):cleanedArgs;
+    const persistedArgs=submitted.operation==='project_secrets.add'
+      ? sanitizeProjectSecretsAddArguments(cleanedArgs)
+      : usesRawBoardFiles
+        ? sanitizeBoardExtensionCommandArgs(this.store,submitted.target.project_id,submitted.operation,cleanedArgs,submitted.arguments)
+        : cleanedArgs;
     const command={...submitted, arguments:persistedArgs};
     const hash=parameterHash(command);
     const previous=this.store.get('SELECT * FROM management_commands WHERE principal_id=? AND idempotency_key=?',actor.principal_id,command.idempotency_key);
@@ -413,7 +443,7 @@ export class ManagementService {
         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,id,actor.principal_id,tenantId,command.target.project_id,actor.channel,command.operation,JSON.stringify(command.target),JSON.stringify(command.arguments),command.expected_revision,command.idempotency_key,hash,actor.authorization_revision,this.fence(actor,command.target.project_id),command.source_conversation,command.source_message,'pending',current,time,time);
       return this.store.get('SELECT * FROM management_commands WHERE id=?',id)!;
     });
-    return this.execute(actor,row.id,command,submitted.operation==='project_secrets.add'?submitted:undefined);
+    return this.execute(actor,row.id,command,(submitted.operation==='project_secrets.add'||usesRawBoardFiles)?submitted:undefined);
   }
   private command(row:Row):ManagementCommand{return {operation:row.operation,target:JSON.parse(row.target),arguments:JSON.parse(row.arguments),expected_revision:row.expected_revision,idempotency_key:row.idempotency_key,source_conversation:row.source_conversation,source_message:row.source_message};}
   async resume(actor:ActorContext,id:string):Promise<Json>{
@@ -442,6 +472,26 @@ export class ManagementService {
           this.expectRevision(command.target,command.expected_revision);
           this.store.run("UPDATE management_commands SET state='executing',updated_at=? WHERE id=?",now(),id);
           const result=await extension.execute(actor,command,id);this.sourceGuard?.(row);this.check(actor,command);this.finish(id,'succeeded',result);
+        }
+      }else if(BOARD_MANAGEMENT_COMMAND_SET.has(command.operation)){
+        const needsRaw=(command.operation==='board.extension.save'||(command.operation==='board.extension.run'&&command.arguments.draft!==undefined));
+        if(needsRaw&&!rawCommand)fail(409,'board_extension_command_not_resumable');
+        this.expectRevision(command.target,command.expected_revision);
+        this.store.run("UPDATE management_commands SET state='executing',updated_at=? WHERE id=?",now(),id);
+        const repoRedactor=configuredRedactor(this.store,command.target.project_id);
+        try{
+          const result=await executeBoardManagementCommand(
+            this.store,
+            actor,
+            this.user(actor),
+            command.operation,
+            command.target.project_id,
+            needsRaw?rawCommand!.arguments:command.arguments,
+            this.boards,
+          );
+          this.finish(id,'succeeded',repoRedactor.clean(result) as Json);
+        }catch(error){
+          this.finish(id,'failed',repoRedactor.clean({error:error instanceof HttpError||error instanceof TaskError?error.code:'management_tool_failed',http_status:error instanceof HttpError?error.status:503,...(error instanceof HttpError&&error.field?{field:error.field}:{}),...(error instanceof HttpError&&error.detail?{detail:error.detail}:{})}) as Json);
         }
       }else if(asyncComputerOperations.has(command.operation)){
         this.expectRevision(command.target,command.expected_revision);

@@ -732,6 +732,13 @@ export class ManagementAgent {
           // #1123: explain a flow from the project's own Manager prompt; change it only after a before/after flowchart is confirmed.
           +'\n\n'+managerFlowInstructions
           +'\n\n'+projectToolsPriorityGuidance+(offeredProjectToolTools.length?' Use project_tools_list, project_tools_publish, and project_tools_rollback for authorized projects\' read-only tool volumes; never attempt to write to live project computers or store secrets/credentials in project tools.':'')
+          +(resolvedSkills.skills.some(s=>s.slug==='public-board-customization')
+            ? '\n\nWhen asked to configure or customize a project\'s public board (thresholds, branch lines, built-in tabs, or custom declarative/app collector extensions), '
+              +(nativeServiceSkills
+                ? 'consult the natively loaded public-board-customization skill (public-board-customization/SKILL.md) '
+                : 'read public-board-customization/SKILL.md via read_skill ')
+              +'before authoring collector scripts or running board.* management commands. Always validate new or changed scripts with board.extension.run (mode "dry_run") before publishing.'
+            : '')
           +(timer?' This message was sent by one of the user\'s timers, not by the user: the request is the timer\'s task. There is no progress-message channel in a timer turn: finish all tool queries, data collection and verification first, then deliver one complete, self-contained final result in your final reply (plain Markdown or a single staged set_feishu_card). Never output opening announcements, status preambles or split updates such as announcing that you are about to start or fetch data. Stay silent only if the task allows it when there is nothing to report, and there is nothing.'+staySilentInstructions:'')
           +(media?'\nThis Feishu message may contain real attachments: call list_message_resources, then read_message_resource or view_message_image to inspect them. If an image is unsupported in format or rejected for size/resolution/context limits, use import_message_resource and your assistant computer (Python Pillow or ImageMagick) to resize, compress, crop or convert it, then call view_workspace_image to inspect the processed image. Other binary inputs also need import_message_resource and computer tools. Use attach_message_resource, attach_workspace_file or create_reply_file to send actual attachments with your final answer. Never invent paths or resource IDs or claim unsupported or omitted inputs were inspected; selecting an attachment is not delivery.':'')
           +(cardTurn?'\n'+feishuCardPrompt(nativeServiceSkills,!!replyTarget,resolvedSkills.skills.some(s=>s.slug==='feishu-cards')):'')

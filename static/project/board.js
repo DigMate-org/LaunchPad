@@ -529,6 +529,16 @@ function projectBoardSection() {
 
     configCard.append(form);
     nodes.push(configCard);
+    if (typeof projectBoardExtensionsSection === 'function') {
+      nodes.push(projectBoardExtensionsSection({
+        repoId: id,
+        board,
+        boardOrigin: origin,
+        canConfigure,
+        isSuperAdmin: me?.role === 'super_admin',
+        live,
+      }));
+    }
     host.replaceChildren(...nodes);
   };
 

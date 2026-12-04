@@ -8,6 +8,7 @@ import { githubResources, githubWriteTier, groupPermissionItems, groupTaskModes,
 import { githubWriteTierOptions } from '../roles/catalog.js';
 import { isCeiling, lowestTier, projectCeiling, type WriteTier } from '../projects/ceiling.js';
 import { commands } from '../management/catalog.js';
+import { BOARD_MANAGEMENT_COMMAND_SET, BOARD_MANAGEMENT_QUERY_SET } from '../public-board/management.js';
 import type { ChannelEmployees } from './employees.js';
 import type { ChannelEvent } from './types.js';
 import { tenantName } from './applications.js';
@@ -413,8 +414,13 @@ export class ChannelServiceBindings {
   }
   /** Shared by both tool interfaces and by the execution fence of persisted commands. */
   checkOperation(binding: Row, operation: string, write: boolean, taskId?: unknown, denied = 'operation_not_allowed'): void {
-    // Project environments & secrets are restricted to project administrators' management assistant, never Feishu group assistants (#1464).
-    if (operation === 'list_project_secrets' || operation === 'project_secrets.add') fail(403, denied);
+    // Project environments & secrets and public-board management queries/commands are restricted to project administrators' personal management assistant, never Feishu group assistants (#1464, #1541).
+    if (
+      operation === 'list_project_secrets'
+      || operation === 'project_secrets.add'
+      || BOARD_MANAGEMENT_QUERY_SET.has(operation)
+      || BOARD_MANAGEMENT_COMMAND_SET.has(operation)
+    ) fail(403, denied);
     const permissions = this.permissions(binding);
     if (permissions.project_tasks === 'create') {
       if (['list_tasks', 'get_task', 'task.create'].includes(operation)) return;

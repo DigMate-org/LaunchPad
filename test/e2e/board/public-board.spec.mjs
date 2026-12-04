@@ -1,4 +1,6 @@
 import { test, expect } from '@playwright/test';
+import { mkdir, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
 import { calendarRuns, publicBoardFixture, scheduledNightly } from '../../fixtures/public-board-fixtures.mjs';
 import { testPassword } from '../../fixtures/helpers.mjs';
 import { Onboarding } from '../../../dist/onboarding/service.js';
@@ -423,6 +425,200 @@ test('independent public board origin redirects console board routes and isolate
     await page.goto(boardOrigin + '/');
     await expect(page).toHaveURL(boardOrigin + '/dashboard/');
     await expect(page.getByRole('link', { name: /octo\/hello/ }).first()).toBeVisible();
+    expect(errors).toEqual([]);
+  } finally { for (const fn of cleanup.reverse()) await fn(); }
+});
+
+test('console multi-file board extension editor and single-repo launchpad.board-tab/v1 declarative renderer work end-to-end (#1541)', async ({ page }) => {
+  const cleanup = [];
+  const f = await publicBoardFixture({ after: fn => cleanup.push(fn) });
+  const errors = []; page.on('pageerror', error => errors.push(error.message));
+  await page.route('**/*', route => ['127.0.0.1', 'localhost'].includes(new URL(route.request().url()).hostname) ? route.continue() : route.abort());
+  try {
+    const activated = await f.admin('/api/installations/101/activate', 'POST', { account_id: f.owner.id });
+    expect(activated.status).toBe(201);
+    await f.hook('ext-phase3-init');
+    await f.boards.drain();
+
+    // 1. Log in as admin and create, edit (v2), and roll back (v1) a multi-file board extension in #/projects/101/board.
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.goto(f.h.admin + '/#/projects/101/board');
+    await page.getByLabel('用户名', { exact: true }).fill('administrator');
+    await page.getByLabel('密码', { exact: true }).fill(f.password);
+    await page.getByRole('button', { name: '登录', exact: true }).click();
+    await expect(page.getByTestId('board-extensions-card')).toBeVisible();
+
+    await page.getByTestId('board-ext-create-btn').click();
+    await expect(page.getByTestId('board-extension-editor')).toBeVisible();
+    await page.locator('input[name="ext_slug"]').fill('e2e');
+    await page.locator('input[name="ext_title"]').fill('E2E 回归');
+    await page.locator('input[name="ext_cron"]').fill('30 2 * * *');
+    await page.locator('input[name="ext_new_file_path"]').fill('helper.py');
+    await page.getByRole('button', { name: '新建文件', exact: true }).click();
+    await page.locator('textarea[name="ext_file_content"]').fill('def score(): return 4.6\n');
+
+    for (const [width, height] of [[390, 844], [1440, 900]]) {
+      await page.setViewportSize({ width, height });
+      expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `ext-editor-${width}`).toBe(true);
+    }
+
+    await page.getByTestId('board-ext-save-btn').click();
+    await expect(page.getByTestId('board-extension-editor')).toContainText('已创建（v1）');
+
+    // Modify file to generate immutable v2, then roll back to v1 via version history.
+    await page.locator('textarea[name="ext_file_content"]').fill('print("v2")\n');
+    await page.locator('input[name="ext_summary"]').fill('Add v2 matrix output');
+    await page.getByTestId('board-ext-save-btn').click();
+    await expect(page.getByTestId('board-extension-editor')).toContainText('生成新版本 v2');
+    await expect(page.getByTestId('board-ext-versions')).toContainText('Add v2 matrix output');
+
+    await page.getByTestId('board-ext-versions').getByRole('button', { name: '回滚至此版本', exact: true }).click();
+    await page.getByRole('dialog').getByRole('button', { name: '确认回滚', exact: true }).click();
+    await expect(page.getByTestId('board-extension-editor')).toContainText('已回滚至 v1');
+
+    // 2. Seed a validated declarative tab.json covering all 5 components + filters and sync manifest.json.
+    const activeJob = f.h.store.get('SELECT active_path FROM public_board_jobs WHERE repository_id=?', '101');
+    const extDir = join(String(activeJob.active_path), 'board/data/ext/e2e');
+    await mkdir(extDir, { recursive: true });
+    const tabDoc = {
+      schema: 'launchpad.board-tab/v1',
+      generated_at: '2026-12-04T04:00:00Z',
+      summary: '最近 7 天夜间 E2E 回归（涵盖 5 类声明式组件）',
+      filters: [
+        { id: 'branch', label: '分支', options: ['main', 'release/1.2'], default: 'main' },
+      ],
+      sections: [
+        {
+          id: 'overview-kpi',
+          type: 'kpi_strip',
+          title: '最新运行概览',
+          items: [
+            { label: '严格通过率', value: 94.3, unit: '%', delta: '+2.8%', tone: 'good' },
+            { label: 'AI 综合评分', value: 4.52, unit: '/5', tone: 'good' },
+            { label: '新增退化', value: 1, tone: 'bad' },
+          ],
+        },
+        {
+          id: 'main-trend',
+          type: 'timeseries',
+          title: '主干通过率趋势',
+          filter_values: { branch: 'main' },
+          x_labels: ['12/01', '12/02', '12/03', '12/04'],
+          series: [
+            { name: '通过率', values: [88.6, 90.0, 91.5, 94.3], unit: '%', tone: 'good' },
+          ],
+          runs: [
+            { conclusion: 'success', sha: '1111111' },
+            { conclusion: 'success', sha: '2222222' },
+            { conclusion: 'failure', sha: '3333333', detail: '1 项超时' },
+            { conclusion: 'success', sha: '4444444' },
+          ],
+        },
+        {
+          id: 'release-kpi',
+          type: 'kpi_strip',
+          title: '发布分支回归摘要',
+          filter_values: { branch: 'release/1.2' },
+          items: [{ label: '发布阻塞数', value: 0, tone: 'good' }],
+        },
+        {
+          id: 'scenario-matrix',
+          type: 'matrix',
+          title: '核心场景每日矩阵',
+          columns: ['12/03', '12/04'],
+          rows: [
+            {
+              group: '核心对话',
+              name: '多轮工具调用',
+              cells: [
+                { status: 'fail', text: '2.1', detail: '工具执行超时 30s' },
+                { status: 'pass', text: '4.7' },
+              ],
+            },
+            {
+              group: '文档处理',
+              name: 'PDF 报告导出',
+              cells: [
+                { status: 'pass', text: '4.6' },
+                { status: 'pass', text: '4.8' },
+              ],
+            },
+          ],
+        },
+        {
+          id: 'issues-table',
+          type: 'grouped_table',
+          title: '异常与退化分列',
+          groups: [
+            {
+              name: '产品失败',
+              tone: 'bad',
+              columns: ['场景', '耗时(s)', '原因'],
+              rows: [
+                ['PDF 导出', 12, '字体回退'],
+                ['多轮工具调用', 30, { text: '超时', tone: 'bad', detail: '等待外部响应超 30 秒' }],
+              ],
+            },
+          ],
+        },
+        {
+          id: 'cov-tree',
+          type: 'breakdown_tree',
+          title: '模块覆盖率目录树',
+          metrics: [{ id: 'lines', label: '行覆盖率', unit: '%' }],
+          entries: [
+            {
+              path: 'src',
+              label: 'src/',
+              values: { lines: 88.5 },
+              children: [
+                { path: 'src/core', label: 'core/', values: { lines: 94.2 }, tone: 'good' },
+              ],
+            },
+          ],
+        },
+      ],
+    };
+    await writeFile(join(extDir, 'tab.json'), JSON.stringify(tabDoc), 'utf8');
+    await f.boards.syncManifestAndPruneExtension('101');
+
+    // 3. Open the public board directly at #e2e and verify dynamic tab nav, all 5 components, interactive controls, and mobile layout.
+    await page.goto(f.h.webhook + '/boards/octo/hello/#e2e');
+    await expect(page.locator('#tabs a[data-tab="e2e"]')).toHaveText('E2E 回归');
+    await expect(page.locator('#tabs a[data-tab="e2e"]')).toHaveAttribute('aria-current', 'page');
+    const panel = page.locator('#tab-e2e');
+    await expect(panel).toBeVisible();
+    await expect(panel.locator('.ext-toc')).toBeVisible();
+    await expect(panel.locator('#ext-e2e-sec-main-trend svg .trend-line')).toHaveCount(1);
+    await expect(panel.locator('#ext-e2e-sec-release-kpi')).toHaveCount(0);
+
+    // Filter switching swaps visible sections cleanly.
+    await panel.locator('select[data-ext-filter="branch"]').selectOption('release/1.2');
+    await expect(panel.locator('#ext-e2e-sec-release-kpi')).toBeVisible();
+    await expect(panel.locator('#ext-e2e-sec-main-trend')).toHaveCount(0);
+    await panel.locator('select[data-ext-filter="branch"]').selectOption('main');
+    await expect(panel.locator('#ext-e2e-sec-main-trend')).toBeVisible();
+
+    // Clicking a matrix cell opens the detail drawer; closing hides it.
+    await panel.locator('button.ext-cell.fail').click();
+    await expect(page.locator('#drawer')).toBeVisible();
+    await expect(page.locator('#drawer')).toContainText('工具执行超时 30s');
+    await page.locator('#drawer [data-ext-drawer-close]').click();
+    await expect(page.locator('#drawer')).toBeHidden();
+
+    // Breakdown tree collapse/expand works cleanly.
+    await expect(panel.locator('.ext-tree')).toContainText('core/');
+    await panel.locator('.ext-tree-toggle').first().click();
+    await expect(panel.locator('.ext-tree')).not.toContainText('core/');
+    await panel.locator('.ext-tree-toggle').first().click();
+    await expect(panel.locator('.ext-tree')).toContainText('core/');
+
+    for (const [width, height] of [[1440, 900], [390, 844]]) {
+      await page.setViewportSize({ width, height });
+      await page.waitForTimeout(250);
+      expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `declarative-tab-${width}`).toBe(true);
+    }
+
     expect(errors).toEqual([]);
   } finally { for (const fn of cleanup.reverse()) await fn(); }
 });

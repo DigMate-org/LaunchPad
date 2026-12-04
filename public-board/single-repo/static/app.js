@@ -56,7 +56,7 @@
   const VIEW_KEY = 'gsb.list.view', LINE_KEY = 'gsb.line';
   const loadViews = () => { try { return { issues: 'table', prs: 'table', ...JSON.parse(localStorage.getItem(VIEW_KEY) || '{}') }; } catch (e) { return { issues: 'table', prs: 'table' }; } };
   const loadLine = () => { try { return localStorage.getItem(LINE_KEY); } catch (e) { return null; } };
-  const STATE = { snap: null, manifest: null, status: null, tab: 'overview', views: loadViews(), line: loadLine(), sort: {}, filters: { issueQ: '', issueLabel: '', issueAssignee: '', runBranch: '' }, ageFilter: { issues: null, prs: null }, pollTimer: null };
+  const STATE = { snap: null, manifest: null, manifestLoaded: false, status: null, tab: 'overview', hashSection: null, ext: {}, views: loadViews(), line: loadLine(), sort: {}, filters: { issueQ: '', issueLabel: '', issueAssignee: '', runBranch: '' }, ageFilter: { issues: null, prs: null }, pollTimer: null };
 
   // ------------------------------------------------------------ components
   const badge = (text, tone = '', extra = '') => `<span class="badge ${tone}"${extra}>${esc(text)}</span>`;
@@ -687,27 +687,57 @@
   }
 
   // ------------------------------------------------------------ shell
+  const manifestExtensions = () => {
+    const list = STATE.manifest?.extensions;
+    if (!Array.isArray(list)) return [];
+    return list
+      .filter((ext) => ext && typeof ext === 'object' && typeof ext.slug === 'string' && /^[a-z0-9][a-z0-9-]{0,31}$/.test(ext.slug) && !BUILTIN_TAB_MAP[ext.slug])
+      .slice()
+      .sort((a, b) => (Number(a.sort_order ?? 100) - Number(b.sort_order ?? 100)) || (a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0));
+  };
   const visibleTabs = () => {
     const configured = STATE.manifest?.builtin_tabs;
-    if (!Array.isArray(configured) || !configured.length) return BUILTIN_TABS;
-    const seen = new Set();
-    const out = [];
-    for (const entry of configured) {
-      if (!entry || typeof entry !== 'object') continue;
-      const meta = BUILTIN_TAB_MAP[entry.id];
-      if (!meta || seen.has(meta.id)) continue;
-      seen.add(meta.id);
-      if (entry.enabled !== false) out.push(meta);
+    const builtins = [];
+    if (Array.isArray(configured) && configured.length) {
+      const seen = new Set();
+      for (const entry of configured) {
+        if (!entry || typeof entry !== 'object') continue;
+        const meta = BUILTIN_TAB_MAP[entry.id];
+        if (!meta || seen.has(meta.id)) continue;
+        seen.add(meta.id);
+        if (entry.enabled !== false) builtins.push({ ...meta, extension: null });
+      }
     }
-    return out.length ? out : BUILTIN_TABS;
+    const base = builtins.length ? builtins : BUILTIN_TABS.map((t) => ({ ...t, extension: null }));
+    const extTabs = manifestExtensions().map((ext) => ({ id: ext.slug, label: ext.title || ext.slug, extension: ext }));
+    return [...base, ...extTabs];
+  };
+  const syncTabPanels = (tabs) => {
+    const mainEl = $('#main');
+    if (!mainEl) return;
+    const extIds = new Set(tabs.filter((t) => t.extension).map((t) => t.id));
+    mainEl.querySelectorAll('section.tab-extension').forEach((sec) => {
+      if (!extIds.has(sec.dataset.extSlug)) sec.remove();
+    });
+    for (const tab of tabs) {
+      if (!tab.extension) continue;
+      if (!$(`#tab-${tab.id}`)) {
+        const sec = document.createElement('section');
+        sec.id = `tab-${tab.id}`;
+        sec.className = 'tab tab-extension';
+        sec.dataset.extSlug = tab.id;
+        mainEl.appendChild(sec);
+      }
+    }
   };
   const syncTabNav = () => {
     const nav = $('#tabs');
-    if (!nav) return visibleTabs();
     const tabs = visibleTabs();
-    const currentIds = [...nav.querySelectorAll('a[data-tab]')].map((a) => a.dataset.tab);
-    const nextIds = tabs.map((t) => t.id);
-    if (currentIds.length !== nextIds.length || currentIds.some((id, i) => id !== nextIds[i])) {
+    syncTabPanels(tabs);
+    if (!nav) return tabs;
+    const currentSig = [...nav.querySelectorAll('a[data-tab]')].map((a) => `${a.dataset.tab}:${a.textContent}`);
+    const nextSig = tabs.map((t) => `${t.id}:${t.label}`);
+    if (currentSig.length !== nextSig.length || currentSig.some((sig, i) => sig !== nextSig[i])) {
       nav.innerHTML = tabs.map((t) => `<a href="#${esc(t.id)}" data-tab="${esc(t.id)}">${esc(t.label)}</a>`).join('');
     }
     return tabs;
@@ -715,19 +745,92 @@
   const activeTab = () => {
     const tabs = visibleTabs();
     const fallback = tabs[0]?.id || 'overview';
-    const requested = location.hash.slice(1);
+    const raw = location.hash.slice(1);
+    const slash = raw.indexOf('/');
+    const requested = slash >= 0 ? raw.slice(0, slash) : raw;
+    const sectionAnchor = slash >= 0 ? raw.slice(slash + 1) : null;
     const known = tabs.some((t) => t.id === requested);
-    if (known) return requested;
-    if (requested) history.replaceState(history.state, '', location.pathname + location.search + '#' + fallback);
+    if (known) {
+      STATE.hashSection = sectionAnchor || null;
+      return requested;
+    }
+    STATE.hashSection = null;
+    if (STATE.manifestLoaded && raw) history.replaceState(history.state, '', location.pathname + location.search + '#' + fallback);
     return fallback;
   };
+
+  function extStateOf(slug) {
+    if (!STATE.ext[slug]) {
+      STATE.ext[slug] = { key: null, doc: null, loading: false, error: null, ui: window.GSBDeclarative?.createExtUiState() || null };
+    }
+    return STATE.ext[slug];
+  }
+
+  function renderSingleExtension(extMeta) {
+    const panel = $(`#tab-${extMeta.slug}`);
+    if (!panel || !window.GSBDeclarative) return;
+    const st = extStateOf(extMeta.slug);
+    try {
+      panel.innerHTML = window.GSBDeclarative.renderExtensionTab(extMeta, st, { date, ago });
+      if (STATE.tab === extMeta.slug) {
+        window.GSBDeclarative.drawCharts(panel, extMeta.slug, st, showTip);
+        if (STATE.hashSection) {
+          const target = $(`#ext-${extMeta.slug}-sec-${CSS.escape ? CSS.escape(STATE.hashSection) : STATE.hashSection}`);
+          if (target) {
+            STATE.hashSection = null;
+            target.scrollIntoView({ behavior: 'smooth', block: 'start' });
+          }
+        }
+      }
+    } catch (err) {
+      console.error(err);
+      panel.innerHTML = `<div class="banner error"><span class="icon">⛔</span><div><div class="title">该扩展标签页渲染出错</div><div class="mono">${esc(err && err.stack ? err.stack.split('\n').slice(0, 2).join(' | ') : String(err))}</div><div class="hint">其他标签页不受影响；请检查扩展输出的 tab.json 或反馈给维护者。</div></div></div>`;
+    }
+  }
+
+  async function ensureExtensionLoaded(extMeta, force = false) {
+    if (!extMeta || extMeta.render_mode !== 'declarative' || !extMeta.published || !extMeta.data_path) return;
+    const st = extStateOf(extMeta.slug);
+    const cacheKey = `${extMeta.active_version}:${extMeta.last_collected_at ?? ''}:${extMeta.data_path}`;
+    if (!force && st.key === cacheKey && (st.doc || st.loading)) return;
+    st.key = cacheKey;
+    st.loading = true;
+    st.error = null;
+    renderSingleExtension(extMeta);
+    try {
+      const sep = extMeta.data_path.includes('?') ? '&' : '?';
+      const doc = await fetchJson(`${extMeta.data_path}${sep}ts=${Date.now()}`);
+      if (st.key !== cacheKey) return;
+      st.doc = doc;
+      st.error = null;
+    } catch (err) {
+      if (st.key !== cacheKey) return;
+      st.error = err.name === 'AbortError'
+        ? `读取扩展数据超时（${FETCH_TIMEOUT_MS / 1000} 秒）`
+        : `读取扩展数据失败：${err.message}`;
+    } finally {
+      if (st.key === cacheKey) {
+        st.loading = false;
+        const freshMeta = manifestExtensions().find((e) => e.slug === extMeta.slug) || extMeta;
+        renderSingleExtension(freshMeta);
+      }
+    }
+  }
+
+  function drawActiveExtCharts() {
+    const extMeta = manifestExtensions().find((e) => e.slug === STATE.tab);
+    if (!extMeta || extMeta.render_mode !== 'declarative' || !window.GSBDeclarative) return;
+    const panel = $(`#tab-${extMeta.slug}`);
+    const st = STATE.ext[extMeta.slug];
+    if (panel && st?.doc) window.GSBDeclarative.drawCharts(panel, extMeta.slug, st, showTip);
+  }
 
   function renderShell() {
     const snap=STATE.snap, btn=$('#refresh-btn'), banner=$('#global-banner');
     const tabs = syncTabNav();
     if (!tabs.some((t) => t.id === STATE.tab)) {
       STATE.tab = tabs[0]?.id || 'overview';
-      if (location.hash) history.replaceState(history.state, '', location.pathname + location.search + '#' + STATE.tab);
+      if (STATE.manifestLoaded && location.hash) history.replaceState(history.state, '', location.pathname + location.search + '#' + STATE.tab);
     }
     btn.disabled=!!STATE.status?.refreshing;
     btn.textContent=btn.disabled?'读取中…':'刷新视图';
@@ -785,11 +888,17 @@
     safe('prs', () => renderPRs(snap.sections.prs));
     const line = currentLine(snap);
     safe('ci', () => lineBar(snap) + renderCI(lineSection(snap, 'ci'), line) + renderScheduled(lineSection(snap, 'scheduled')));
+    for (const extMeta of manifestExtensions()) {
+      if (!enabledSet.has(extMeta.slug)) continue;
+      renderSingleExtension(extMeta);
+      if (STATE.tab === extMeta.slug) void ensureExtensionLoaded(extMeta);
+    }
     restoreCalendarOffset();
     try { if (window.GSBBoard) window.GSBBoard.onSnapshot(snap); } catch (err) { console.error(err); }
     mountBoard();
     drawTrends();
     drawScheduled();
+    drawActiveExtCharts();
   }
 
   function renderAll() { renderShell(); renderTabs(); }
@@ -821,6 +930,7 @@
       if(!doc.sections || !doc.board)throw new Error('快照格式尚未更新，请稍后刷新');
       STATE.snap=doc;
       STATE.manifest=manifest && typeof manifest === 'object' ? manifest : null;
+      STATE.manifestLoaded=true;
       STATE.tab=activeTab();
       STATE.status={refreshing:false};
       window.GSBLocalBoard?.setSnapshot(doc);
@@ -848,6 +958,7 @@
   async function refresh() {
     if(STATE.status?.refreshing)return;
     STATE.status={refreshing:true};renderShell();
+    for (const st of Object.values(STATE.ext)) st.key = null;
     await load();
   }
   function showRenderError(err) {
@@ -893,9 +1004,114 @@
       return;
     }
     const act = ev.target.closest('[data-action="refresh"]');
-    if (act) { ev.preventDefault(); refresh(); }
+    if (act) { ev.preventDefault(); refresh(); return; }
+    const extJump = ev.target.closest('[data-ext-jump]');
+    if (extJump) {
+      const targetId = extJump.dataset.extJump;
+      const el = document.getElementById(targetId);
+      if (el) el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      return;
+    }
+    const extRetry = ev.target.closest('[data-ext-retry]');
+    if (extRetry) {
+      const extMeta = manifestExtensions().find((e) => e.slug === extRetry.dataset.extRetry);
+      if (extMeta) void ensureExtensionLoaded(extMeta, true);
+      return;
+    }
+    const extDetail = ev.target.closest('[data-ext-detail]');
+    if (extDetail) {
+      const st = STATE.ext[extDetail.dataset.extSlug];
+      const payload = st?.ui?.details?.get(extDetail.dataset.extDetail);
+      if (payload && window.GSBDeclarative) window.GSBDeclarative.renderDetailDrawer($('#drawer'), payload);
+      return;
+    }
+    const extDrawerClose = ev.target.closest('[data-ext-drawer-close]');
+    if (extDrawerClose) {
+      $('#drawer')?.classList.add('hidden');
+      return;
+    }
+    const extMatStatus = ev.target.closest('[data-ext-matrix-status]');
+    if (extMatStatus) {
+      const slug = extMatStatus.dataset.extSlug;
+      const extMeta = manifestExtensions().find((e) => e.slug === slug);
+      if (extMeta) {
+        const st = extStateOf(slug);
+        st.ui.matrixStatus[extMatStatus.dataset.extMatrixStatus] = extMatStatus.dataset.val || '';
+        renderSingleExtension(extMeta);
+      }
+      return;
+    }
+    const extSort = ev.target.closest('[data-ext-sort]');
+    if (extSort) {
+      const slug = extSort.dataset.extSlug;
+      const key = extSort.dataset.extSort;
+      const col = Number(extSort.dataset.extCol);
+      const extMeta = manifestExtensions().find((e) => e.slug === slug);
+      if (extMeta && Number.isFinite(col)) {
+        const st = extStateOf(slug);
+        const cur = st.ui.tableSort[key];
+        st.ui.tableSort[key] = cur && cur.col === col
+          ? { col, dir: cur.dir === 'asc' ? 'desc' : 'asc' }
+          : { col, dir: 'desc' };
+        renderSingleExtension(extMeta);
+      }
+      return;
+    }
+    const extTreeToggle = ev.target.closest('[data-ext-tree-toggle]');
+    if (extTreeToggle) {
+      const slug = extTreeToggle.dataset.extSlug;
+      const key = extTreeToggle.dataset.extTreeToggle;
+      const extMeta = manifestExtensions().find((e) => e.slug === slug);
+      if (extMeta) {
+        const st = extStateOf(slug);
+        st.ui.treeCollapsed[key] = !st.ui.treeCollapsed[key];
+        renderSingleExtension(extMeta);
+      }
+      return;
+    }
+    const extTsBtn = ev.target.closest('[data-ext-ts-series]');
+    if (extTsBtn) {
+      const slug = extTsBtn.dataset.extSlug;
+      const secId = extTsBtn.dataset.extTsSec;
+      const idx = Number(extTsBtn.dataset.extTsSeries);
+      const extMeta = manifestExtensions().find((e) => e.slug === slug);
+      if (extMeta && Number.isFinite(idx)) {
+        const st = extStateOf(slug);
+        if (!st.ui.tsHidden[secId]) st.ui.tsHidden[secId] = new Set();
+        if (st.ui.tsHidden[secId].has(idx)) st.ui.tsHidden[secId].delete(idx);
+        else st.ui.tsHidden[secId].add(idx);
+        renderSingleExtension(extMeta);
+      }
+      return;
+    }
+  });
+  document.addEventListener('change', (ev) => {
+    const extFilter = ev.target.closest('[data-ext-filter]');
+    if (!extFilter) return;
+    const slug = extFilter.dataset.extSlug;
+    const extMeta = manifestExtensions().find((e) => e.slug === slug);
+    if (!extMeta) return;
+    const st = extStateOf(slug);
+    st.ui.filters[extFilter.dataset.extFilter] = extFilter.value;
+    renderSingleExtension(extMeta);
   });
   document.addEventListener('input', (ev) => {
+    const extSearch = ev.target.closest('[data-ext-matrix-q], [data-ext-table-q], [data-ext-tree-q]');
+    if (extSearch) {
+      const slug = extSearch.dataset.extSlug;
+      const extMeta = manifestExtensions().find((e) => e.slug === slug);
+      if (!extMeta) return;
+      const st = extStateOf(slug);
+      let attr; let secId;
+      if (extSearch.dataset.extMatrixQ != null) { attr = 'data-ext-matrix-q'; secId = extSearch.dataset.extMatrixQ; st.ui.matrixSearch[secId] = extSearch.value; }
+      else if (extSearch.dataset.extTableQ != null) { attr = 'data-ext-table-q'; secId = extSearch.dataset.extTableQ; st.ui.tableSearch[secId] = extSearch.value; }
+      else { attr = 'data-ext-tree-q'; secId = extSearch.dataset.extTreeQ; st.ui.treeSearch[secId] = extSearch.value; }
+      const pos = extSearch.selectionStart;
+      renderSingleExtension(extMeta);
+      const again = document.querySelector(`[data-ext-slug="${slug}"][${attr}="${secId}"]`);
+      if (again) { again.focus(); try { again.setSelectionRange(pos, pos); } catch (e) {} }
+      return;
+    }
     const el = ev.target.closest('[data-filter]');
     if (!el) return;
     STATE.filters[el.dataset.filter] = el.value;
@@ -909,7 +1125,21 @@
   // Browsers throttle timers in background tabs; re-sync as soon as the tab is visible again.
   document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') { clearTimeout(STATE.pollTimer); load(); } });
 
-  window.addEventListener('hashchange', () => { STATE.tab = activeTab(); renderShell(); mountBoard(); document.querySelectorAll('.tab').forEach((t) => t.classList.toggle('active', !t.hidden && t.id === `tab-${STATE.tab}`)); restoreCalendarOffset(); drawTrends(); drawScheduled(); });
+  window.addEventListener('hashchange', () => {
+    STATE.tab = activeTab();
+    renderShell();
+    mountBoard();
+    document.querySelectorAll('.tab').forEach((t) => t.classList.toggle('active', !t.hidden && t.id === `tab-${STATE.tab}`));
+    const activeExt = manifestExtensions().find((e) => e.slug === STATE.tab);
+    if (activeExt) {
+      renderSingleExtension(activeExt);
+      void ensureExtensionLoaded(activeExt);
+    }
+    restoreCalendarOffset();
+    drawTrends();
+    drawScheduled();
+    drawActiveExtCharts();
+  });
   // Tooltip layer: any element with data-tip.
   const tipEl = $('#tooltip');
   // Beside an element (for keyboard focus); a trend chart anchors it to its crosshair instead.
@@ -937,7 +1167,7 @@
   });
   document.addEventListener('focusout', () => tipEl.classList.add('hidden'));
   let trendResize = null;
-  window.addEventListener('resize', () => { clearTimeout(trendResize); trendResize = setTimeout(() => { drawTrends(); drawScheduled(); }, 150); });
+  window.addEventListener('resize', () => { clearTimeout(trendResize); trendResize = setTimeout(() => { drawTrends(); drawScheduled(); drawActiveExtCharts(); }, 150); });
   // Trend controls: range presets, custom dates and series toggles redraw only that chart.
   document.addEventListener('click', (ev) => {
     const control = ev.target.closest('[data-trend-kind] button');

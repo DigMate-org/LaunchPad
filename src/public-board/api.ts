@@ -1,12 +1,12 @@
 import type { Store } from '../storage/database.js';
 import { type Actor, repository } from '../app/auth.js';
 import { authorize } from '../identity/authorization.js';
-import { configuredRedactor } from '../core/redaction.js';
-import { fail, fields, object, type Json } from '../core/security.js';
+import { fail, fields, type Json } from '../core/security.js';
 import {
   BOARD_CONFIG_LIMITS,
   parseProjectBoardConfigInput,
   readProjectBoardSettings,
+  type ProjectBoardConfig,
 } from './config.js';
 import {
   boardOriginView,
@@ -15,7 +15,6 @@ import {
   queueBoard,
 } from './state.js';
 import {
-  assertBoardExtensionGithubReadSupported,
   BOARD_EXTENSION_LIMITS,
   createBoardExtension,
   deleteBoardExtensionRecord,
@@ -26,16 +25,12 @@ import {
   listBoardExtensionRuns,
   listBoardExtensionVersions,
   listBoardExtensions,
-  parseBoardExtensionRuntimeInput,
-  projectExtensionRow,
+  parseBoardExtensionDraftOverride,
   rollbackBoardExtension,
   updateBoardExtension,
-  validateBoardExtensionEntryCommand,
-  validateBoardExtensionFiles,
-  validateBoardExtensionRenderMode,
+  type BoardExtensionDraftOverride,
   type BoardExtensionRunMode,
 } from './extensions.js';
-import type { BoardExtensionDraftOverride } from './extension-runner.js';
 import type { PublicBoards } from './service.js';
 
 function canConfigureRepository(user: Actor, repositoryId: string): boolean {
@@ -89,44 +84,63 @@ function projectBoardView(store: Store, user: Actor, repositoryId: string): Json
   };
 }
 
-function parseDraftOverride(
+export interface SaveProjectBoardSettingsResult {
+  revision: number;
+  config: ProjectBoardConfig;
+  queued: boolean;
+}
+
+export function saveProjectBoardSettings(
   store: Store,
   repositoryId: string,
-  extSlug: string,
-  rawDraft: unknown,
-  isSuperAdmin: boolean,
-): BoardExtensionDraftOverride {
-  const draft = object(rawDraft);
-  fields(draft, ['entry_command', 'files', 'runtime', 'render_mode']);
-  const extRow = getBoardExtensionRow(store, repositoryId, extSlug);
-  if (!extRow) return fail(404, 'board_extension_not_found');
-  const ext = projectExtensionRow(extRow);
-  const activeVersion = getBoardExtensionVersion(store, ext.id, ext.active_version, true);
-  if (!activeVersion) return fail(500, 'board_extension_version_missing');
+  input: Json,
+  actorId: string,
+  options: { expectedRevision?: number } = {},
+): SaveProjectBoardSettingsResult {
+  const repo = store.get('SELECT id, full_name FROM repositories WHERE id=?', repositoryId);
+  if (!repo) return fail(404, 'repository_not_found');
+  const fullName = String(repo.full_name);
 
-  const redactorValues = [
-    ...new Set([...configuredRedactor(store).values, ...configuredRedactor(store, repositoryId).values]),
-  ];
-  const entryCommand = draft.entry_command !== undefined
-    ? validateBoardExtensionEntryCommand(draft.entry_command, redactorValues, 'draft.entry_command')
-    : activeVersion.entry_command;
-  const files = draft.files !== undefined
-    ? validateBoardExtensionFiles(draft.files, redactorValues, 'draft.files').files
-    : (activeVersion.files ?? []);
-  const runtime = draft.runtime !== undefined
-    ? parseBoardExtensionRuntimeInput(draft.runtime, ext.runtime, { isSuperAdmin, field: 'draft.runtime' })
-    : ext.runtime;
-  assertBoardExtensionGithubReadSupported(store, repositoryId, runtime.github_read, 'draft.runtime.github_read');
-  const renderMode = draft.render_mode !== undefined
-    ? validateBoardExtensionRenderMode(draft.render_mode, 'draft.render_mode')
-    : ext.render_mode;
-
-  return {
-    entry_command: entryCommand,
-    files,
-    runtime,
-    render_mode: renderMode,
-  };
+  return store.transaction(() => {
+    const current = readProjectBoardSettings(store, repositoryId, fullName);
+    if (options.expectedRevision !== undefined && current.revision !== options.expectedRevision) {
+      fail(409, 'board_config_revision_conflict');
+    }
+    const nextConfig = parseProjectBoardConfigInput(input, current.config, fullName);
+    const nextRevision = current.revision + 1;
+    const now = new Date().toISOString();
+    const internalExplicit = input.internal_contributors === null
+      ? false
+      : input.internal_contributors !== undefined
+        ? true
+        : current.internal_contributors_explicit;
+    const persisted: Record<string, unknown> = { ...nextConfig };
+    if (!internalExplicit) delete persisted.internal_contributors;
+    store.run(
+      `INSERT INTO public_board_settings(repository_id, enabled, enabled_explicit, config_json, revision, updated_at, updated_by)
+       VALUES(?, 0, 0, ?, ?, ?, ?)
+       ON CONFLICT(repository_id) DO UPDATE SET
+         config_json = excluded.config_json,
+         revision = excluded.revision,
+         updated_at = excluded.updated_at,
+         updated_by = excluded.updated_by`,
+      repositoryId,
+      JSON.stringify(persisted),
+      nextRevision,
+      now,
+      actorId,
+    );
+    store.audit(actorId, 'repository.board.config_updated', repositoryId, repositoryId);
+    const published = publishedRepositories(store).find(row => String(row.repository_id) === repositoryId);
+    if (published) {
+      queueBoard(store, String(published.account_id), repositoryId, { immediate: true, scopes: ['all'] });
+    }
+    return {
+      revision: nextRevision,
+      config: nextConfig,
+      queued: Boolean(published),
+    };
+  });
 }
 
 export async function publicBoardApi(
@@ -152,49 +166,10 @@ export async function publicBoardApi(
       if (user.context) authorize(user.context, 'config.write', { project_id: repoId });
       const expectedRevision = input.expected_revision;
       if (typeof expectedRevision !== 'number' || !Number.isSafeInteger(expectedRevision) || expectedRevision < 1) {
-        fail(400, 'expected_revision_required', 'expected_revision');
+        return fail(400, 'expected_revision_required', 'expected_revision');
       }
-      const repo = store.get('SELECT id, full_name FROM repositories WHERE id=?', repoId);
-      if (!repo) return fail(404, 'repository_not_found');
-      const fullName = String(repo.full_name);
-
-      return store.transaction(() => {
-        const current = readProjectBoardSettings(store, repoId, fullName);
-        if (current.revision !== expectedRevision) {
-          fail(409, 'board_config_revision_conflict');
-        }
-        const nextConfig = parseProjectBoardConfigInput(input, current.config, fullName);
-        const nextRevision = current.revision + 1;
-        const now = new Date().toISOString();
-        const internalExplicit = input.internal_contributors === null
-          ? false
-          : input.internal_contributors !== undefined
-            ? true
-            : current.internal_contributors_explicit;
-        const persisted: Record<string, unknown> = { ...nextConfig };
-        if (!internalExplicit) delete persisted.internal_contributors;
-        const serialized = JSON.stringify(persisted);
-        store.run(
-          `INSERT INTO public_board_settings(repository_id, enabled, enabled_explicit, config_json, revision, updated_at, updated_by)
-           VALUES(?, 0, 0, ?, ?, ?, ?)
-           ON CONFLICT(repository_id) DO UPDATE SET
-             config_json = excluded.config_json,
-             revision = excluded.revision,
-             updated_at = excluded.updated_at,
-             updated_by = excluded.updated_by`,
-          repoId,
-          serialized,
-          nextRevision,
-          now,
-          user.id,
-        );
-        store.audit(user.id, 'repository.board.config_updated', repoId, repoId);
-        const published = publishedRepositories(store).find(row => String(row.repository_id) === repoId);
-        if (published) {
-          queueBoard(store, String(published.account_id), repoId, { immediate: true, scopes: ['all'] });
-        }
-        return projectBoardView(store, user, repoId);
-      });
+      saveProjectBoardSettings(store, repoId, input, user.id, { expectedRevision });
+      return projectBoardView(store, user, repoId);
     }
 
     if (sub === 'collect' && method === 'POST') {
@@ -344,7 +319,7 @@ export async function publicBoardApi(
       let draft: BoardExtensionDraftOverride | undefined;
       if (input.draft !== undefined) {
         if (mode !== 'dry_run') return fail(400, 'board_extension_draft_dry_run_only', 'draft');
-        draft = parseDraftOverride(store, repoId, slug, input.draft, user.role === 'super_admin');
+        draft = parseBoardExtensionDraftOverride(store, repoId, slug, input.draft, user.role === 'super_admin');
       }
       if (!boards) return fail(503, 'board_service_unavailable');
       store.audit(user.id, `repository.board.extension_${mode}_requested`, `${repoId}/${slug}`, repoId);

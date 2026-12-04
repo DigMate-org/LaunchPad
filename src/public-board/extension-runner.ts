@@ -18,6 +18,7 @@ import {
   getBoardExtensionVersion,
   projectExtensionRow,
   pruneBoardExtensionRuns,
+  type BoardExtensionDraftOverride,
   type BoardExtensionFile,
   type BoardExtensionRenderMode,
   type BoardExtensionRunMode,
@@ -56,12 +57,7 @@ export interface CollectedBoardFile {
   bytes: Buffer;
 }
 
-export interface BoardExtensionDraftOverride {
-  entry_command: string;
-  files: BoardExtensionFile[];
-  runtime?: BoardExtensionRuntime;
-  render_mode?: BoardExtensionRenderMode;
-}
+export type { BoardExtensionDraftOverride };
 
 export interface RunBoardExtensionRequest {
   repositoryId: string;

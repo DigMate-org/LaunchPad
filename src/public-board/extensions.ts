@@ -48,6 +48,13 @@ export interface BoardExtensionFile {
   executable?: boolean;
 }
 
+export interface BoardExtensionDraftOverride {
+  entry_command: string;
+  files: BoardExtensionFile[];
+  runtime?: BoardExtensionRuntime;
+  render_mode?: BoardExtensionRenderMode;
+}
+
 export interface BoardExtensionVersionView {
   extension_id: string;
   version: number;
@@ -735,16 +742,23 @@ export function getBoardExtensionRow(store: Store, repositoryId: string, slug: s
   );
 }
 
-export function listBoardExtensionVersions(store: Store, extensionId: string, limit = 50): BoardExtensionVersionView[] {
-  const safeLimit = Math.max(1, Math.min(200, Math.floor(limit)));
+export function listBoardExtensionVersions(
+  store: Store,
+  extensionId: string,
+  limit = 50,
+  offset = 0,
+): BoardExtensionVersionView[] {
+  const safeLimit = Math.max(1, Math.min(201, Math.floor(limit)));
+  const safeOffset = Math.max(0, Math.floor(offset));
   return store.all(
     `SELECT extension_id, version, content_hash, entry_command, file_count, total_bytes, summary, created_by, created_at
        FROM public_board_extension_versions
       WHERE extension_id=?
       ORDER BY version DESC
-      LIMIT ?`,
+      LIMIT ? OFFSET ?`,
     extensionId,
     safeLimit,
+    safeOffset,
   ).map(row => projectExtensionVersionRow(row, false));
 }
 
@@ -762,16 +776,63 @@ export function getBoardExtensionVersion(
   return row ? projectExtensionVersionRow(row, includeFiles) : null;
 }
 
-export function listBoardExtensionRuns(store: Store, extensionId: string, limit = 25): BoardExtensionRunView[] {
-  const safeLimit = Math.max(1, Math.min(100, Math.floor(limit)));
+export function listBoardExtensionRuns(
+  store: Store,
+  extensionId: string,
+  limit = 25,
+  offset = 0,
+): BoardExtensionRunView[] {
+  const safeLimit = Math.max(1, Math.min(101, Math.floor(limit)));
+  const safeOffset = Math.max(0, Math.floor(offset));
   return store.all(
     `SELECT * FROM public_board_extension_runs
       WHERE extension_id=?
       ORDER BY COALESCE(started_at, 0) DESC, created_at DESC, id DESC
-      LIMIT ?`,
+      LIMIT ? OFFSET ?`,
     extensionId,
     safeLimit,
+    safeOffset,
   ).map(projectExtensionRunRow);
+}
+
+export function parseBoardExtensionDraftOverride(
+  store: Store,
+  repositoryId: string,
+  slug: string,
+  rawDraft: unknown,
+  isSuperAdmin: boolean,
+): BoardExtensionDraftOverride {
+  const draft = object(rawDraft);
+  fields(draft, ['entry_command', 'files', 'runtime', 'render_mode']);
+  const extRow = getBoardExtensionRow(store, repositoryId, slug);
+  if (!extRow) return fail(404, 'board_extension_not_found');
+  const ext = projectExtensionRow(extRow);
+  const activeVersion = getBoardExtensionVersion(store, ext.id, ext.active_version, true);
+  if (!activeVersion) return fail(500, 'board_extension_version_missing');
+
+  const redactorValues = [
+    ...new Set([...configuredRedactor(store).values, ...configuredRedactor(store, repositoryId).values]),
+  ];
+  const entryCommand = draft.entry_command !== undefined
+    ? validateBoardExtensionEntryCommand(draft.entry_command, redactorValues, 'draft.entry_command')
+    : activeVersion.entry_command;
+  const files = draft.files !== undefined
+    ? validateBoardExtensionFiles(draft.files, redactorValues, 'draft.files').files
+    : (activeVersion.files ?? []);
+  const runtime = draft.runtime !== undefined
+    ? parseBoardExtensionRuntimeInput(draft.runtime, ext.runtime, { isSuperAdmin, field: 'draft.runtime' })
+    : ext.runtime;
+  assertBoardExtensionGithubReadSupported(store, repositoryId, runtime.github_read, 'draft.runtime.github_read');
+  const renderMode = draft.render_mode !== undefined
+    ? validateBoardExtensionRenderMode(draft.render_mode, 'draft.render_mode')
+    : ext.render_mode;
+
+  return {
+    entry_command: entryCommand,
+    files,
+    runtime,
+    render_mode: renderMode,
+  };
 }
 
 export function getBoardExtensionRun(store: Store, extensionId: string, runId: string): BoardExtensionRunView | null {

@@ -97,6 +97,10 @@ const BUILTIN_SKILL_LABELS: Record<string, { name: string; description: string }
     name: '飞书互动卡片',
     description: '飞书 Card JSON 2.0 布局、VChart 图表与交互卡片规范（仅飞书渠道生效）。',
   },
+  'public-board-customization': {
+    name: '公开看板定制',
+    description: '配置项目公开看板基础参数、编写确定性扩展采集脚本、占位登记密钥并经试跑验证后发布。',
+  },
 };
 
 export interface ResolvedBuiltinBundle {
@@ -198,9 +202,9 @@ export function loadBuiltinBundles(root?: string | URL): BuiltinBundleSpec[] {
   return bundles;
 }
 
-/** Built-in bundles offered to project roles (`planning`, `ci-gates`, `dev-practices`). */
+/** Built-in bundles offered to project roles (`planning`, `ci-gates`, `dev-practices`). Excludes channel-scoped and service-role-only bundles. */
 export function projectBuiltinBundles(root?: string | URL): BuiltinBundleSpec[] {
-  return loadBuiltinBundles(root).filter(b => !b.channels?.length);
+  return loadBuiltinBundles(root).filter(b => !b.channels?.length && (b.default_roles.length > 0 || !b.service_roles.length));
 }
 
 /** Built-in bundles offered to service roles (management assistant & Feishu group assistants). */
