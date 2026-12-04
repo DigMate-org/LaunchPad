@@ -190,7 +190,7 @@ test('移动「当前页面」选择器保留分组，深链仍然打开对应�
     await login(page, h, password, '#/projects/101/overview');
     await expect(page.locator('#project-page')).toBeVisible();
     const labels = await page.locator('#console-section optgroup').evaluateAll(groups => groups.map(group => group.label));
-    expect(labels).toEqual(['项目工作', '设置']);
+    expect(labels).toEqual(['项目工作', '设置', '超管管控']);
     // Every option keeps its address, so a deep link opens the page it names.
     const options = await page.locator('#console-section option').evaluateAll(rows => rows.map(row => [row.textContent.trim(), row.value]));
     expect(options).toContainEqual(['项目总览', '#/projects/101/overview']);
@@ -205,7 +205,7 @@ test('移动「当前页面」选择器保留分组，深链仍然打开对应�
     await page.locator('#console-section').selectOption('#/projects/101/overview');
     await expect(page).toHaveURL(/#\/projects\/101\/overview$/);
     await expect(page.locator('.workspace-overview')).toBeVisible();
-    await expect(page.locator('#console-section optgroup')).toHaveCount(2);
+    await expect(page.locator('#console-section optgroup')).toHaveCount(3);
     // The picker opens settings while the desktop category row is hidden on a phone.
     await expect(page.locator('#console-secondary-nav')).toBeHidden();
     await page.locator('#console-section').selectOption('#/projects/101/basic');

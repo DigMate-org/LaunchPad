@@ -1,7 +1,9 @@
 function modelsSection() {
   // Models are configured in two layers (#1122): Project Default Model + Per-Role Model overrides on #/projects/:id/roles.
+  // CLI local model configuration (Claude Code / Codex) lives here alongside project models (#1555).
   const draft = { defaultId: current.policy.model_id || '', initialDefault: current.policy.model_id || '' };
   const isDirty = () => draft.defaultId !== draft.initialDefault;
+  const canConfigure = isSuperAdminUser() || current.canConfigure === true || current.environment?.can_configure === true;
   const page = element('div', '', 'models-settings');
   const bar = consoleSaveBar({
     status: '已保存',
@@ -25,7 +27,7 @@ function modelsSection() {
   const catalog = element('details', '', 'fold model-catalog');
   catalog.dataset.testid = 'model-catalog';
   catalog.open = Boolean(catalogWasOpen);
-  catalog.append(element('summary', '模型目录'), modelCatalogPanel(), ...modelManagementSections());
-  page.append(bar, projectDefaultModelCard(current.policy, current.models, draft, sync), catalog);
+  catalog.append(element('summary', '模型目录'), modelCatalogPanel('h4', { allowRefresh: false }), ...modelManagementSections());
+  page.append(bar, projectDefaultModelCard(current.policy, current.models, draft, sync), cliConfigCard(canConfigure), catalog);
   return [page];
 }

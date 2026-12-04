@@ -4,7 +4,7 @@ launchpad 把单个仓库的行为集中收敛在控制台的项目配置里（�
 
 ## 1. 项目能力上限（最高写闸门）
 
-在「项目设置 → 监听与触发」（`#/projects/<id>/triggers`）设置项目的能力上限（`capability_ceiling`），它是全项目唯一的最高写边界，任何提示词、角色配置或群绑定都不能越过它。能力上限、角色、飞书群和管理助手共用同一条 GitHub 写入阶梯，每档包含上一档：
+在「项目设置 → 自动化与权限」（`#/projects/<id>/basic`，旧地址 `#/projects/<id>/triggers` 兼容跳转）统一设置项目的能力上限（`capability_ceiling`）、自动合并策略、直接写分支开关、分支/标签与事件来源；能力上限是全项目唯一的最高写边界，任何提示词、角色配置或群绑定都不能越过它。能力上限、角色、飞书群和管理助手共用同一条 GitHub 写入阶梯，每档包含上一档：
 
 | 档位 | 适用场景 | 允许的 GitHub 写入 |
 | --- | --- | --- |
@@ -26,7 +26,7 @@ launchpad 把单个仓库的行为集中收敛在控制台的项目配置里（�
 
 ## 2. 项目自动合并策略
 
-在「项目设置 → 监听与触发」的「自动合并」卡片设置 `auto_merge_policy`，控制 Agent（包括 Manager、工作角色、管理助手与群聊助手）经 `github_write` 合并 PR 或直接写默认分支的权限：
+在「项目设置 → 自动化与权限」的「能力与交付权限」卡片设置 `auto_merge_policy`，控制 Agent（包括 Manager、工作角色、管理助手与群聊助手）经 `github_write` 合并 PR 或直接写默认分支的权限：
 
 | 档位 | 行为 |
 | --- | --- |
@@ -55,24 +55,24 @@ launchpad 把单个仓库的行为集中收敛在控制台的项目配置里（�
 
 ### 允许直接写分支
 
-「自动合并」旁边的「直接写分支」卡片设置 `direct_branch_writes`（默认关闭）：打开后，`merge` 档的项目角色（默认是 Manager）可以经 `github_write` 不走 PR 直接写文件（`PUT`/`DELETE /contents`）、建 Git 对象（`POST /git/*`）、改分支引用（`PATCH`/`DELETE /git/refs`）或 `POST /merges`；写默认分支仍按上方自动合并策略。关闭时这些写入一律以 `direct_branch_writes_disabled` 拒绝。任务经控制面推送的 `bot/*` 分支（`push_bot_branch`）和开 PR 不算直接写，不受此开关影响；飞书群和助手无论开关如何都不能直接写分支。
+同卡片中的「允许直接写分支」设置 `direct_branch_writes`（默认关闭）：打开后，`merge` 档的项目角色（默认是 Manager）可以经 `github_write` 不走 PR 直接写文件（`PUT`/`DELETE /contents`）、建 Git 对象（`POST /git/*`）、改分支引用（`PATCH`/`DELETE /git/refs`）或 `POST /merges`；写默认分支仍按上方自动合并策略。关闭时这些写入一律以 `direct_branch_writes_disabled` 拒绝。任务经控制面推送的 `bot/*` 分支（`push_bot_branch`）和开 PR 不算直接写，不受此开关影响；飞书群和助手无论开关如何都不能直接写分支。
 - 人类用户在控制台界面发起的合并（`POST /api/tasks/:id/merge`）走独立校验流程，不受自动合并策略限制。
 
 ## 3. Manager 流程、提示词与常设规则
 
-在「项目设置 → 角色 → Manager」管理项目级决策行为：
+在「项目设置 → 角色与工作流 → Manager 提示词与规则」（`#/projects/<id>/roles?tab=manager`）管理项目级分派提示词与常设规则（与「团队角色」保存栏隔离；最近分派记录位于项目「运行状态」`#/projects/<id>/activity`）：
 
 - **内置六大场景提示词**：未自定义的仓库默认使用 [`docs/prompts/manager-dispatch.md`](../prompts/manager-dispatch.md)，覆盖六大场景：① 代码仓问答与调研、② Issue/PR 日常管理、③ Issue/PR 检视、④ 特性开发与缺陷修复、⑤ 分支/PR 自主测试、⑥ CI 失败与定时主动发现。每章配有可视化 Mermaid 流程图与边界准则。
 - **可视化阅读与对话改流程**：提示词卡片默认展示排版与流程图阅读视图，可切换「编辑源码」直接编辑，也可点击「在管理助手中用对话改流程」——助手会先讲清变更背景，存在多种可行方案时给出推荐方案、备选与各自优缺点并展示修改前后两张流程图，经你确认后再写回。
 - **统一 Manager 团队协作模式**：旧单 Agent 流程已彻底退役，所有新创建的项目任务统一进入 Task Manager 团队模式执行——对于问答、常规检视/回复、分类整理、偶发 CI 重跑或文案/文档小改等简单任务，Manager 可在自身有效权限和 QA 门禁内直接完成、不强制委派；对于功能开发、缺陷修复、多文件改动或需要独立检视/验证的复杂任务，Manager 按需委派 `dev`、`reviewer`、`test` 或 `ux` 并可提名任意委派角色的最新成果交给独立 QA（只改文案、注释或文档的小改动可跳过观察者并在 `checks_note` 说明，详见 [GitHub 自动化](github-automation.md#开发过程与状态反馈)）。平台没有检视阶段门禁，不再提供硬性项目策略 `test_command` 配置，由 Agent 按仓库规范自行执行验证并在交付说明中汇报，控制面强制执行的只有确定性安全/冲突预检和独立 QA 门禁。
-- **常设规则（`standing_rules`）**：对固定例行事件（如 Issue/PR 打开创建检视任务、PR 新提交优先续接检视、普通更新并入活跃任务）直接确定性执行，不消耗 Manager 模型调用；新建类规则默认路由至 Manager 团队（`role` 可省略或仅作提示，按 `writes` 授权），且常设规则永不直接触发开发。
+- **常设规则（`standing_rules`）**：通过结构化规则列表支持逐条启停、增删改与排序（底层 JSON 收在「高级模式（JSON）」折叠区），对固定例行事件（如 Issue/PR 打开创建检视任务、PR 新提交优先续接检视、普通更新并入活跃任务）直接确定性执行，不消耗 Manager 模型调用；新建类规则默认路由至 Manager 团队（`role` 可省略或仅作提示，按 `writes` 授权），且常设规则永不直接触发开发。
 
 ## 4. 项目角色池与默认配置
 
-在「项目设置 → 角色」配置项目协作角色（默认角色池为 `Manager`、`Developer`、`Tester`、`Reviewer`、`UX reviewer` 与 `Independent QA`；原独立 `Task Coordinator` 已退役，项目事件分派、任务内多角色编排与跨任务排期/依赖等待统一由 `Manager` 承担）：
+在「项目设置 → 角色与工作流 → 团队角色」（`#/projects/<id>/roles`）配置项目协作角色（默认角色池为 `Manager`、`Developer`、`Tester`、`Reviewer`、`UX reviewer` 与 `Independent QA`；原独立 `Task Coordinator` 已退役，项目事件分派、任务内多角色编排与跨任务排期/依赖等待统一由 `Manager` 承担）：
 
 - **跟随默认与自定义**：未修改过的项目自动跟随当前版本的推荐配置（默认推荐 `Pi` 后端）；`native` 后端已删除：升级时，自定义配置和任务里冻结的配置快照中选了 `native` 的角色一次性改为 `pi`（角色覆写的模型要求 `text_json` 输出时改为工具调用输出，模型不变），迁移数量写进控制面启动日志；一旦保存自定义修改即转为项目独立版本，随时可点击「恢复默认」回到跟随内置默认（历史版本保留可查）。升级前保存过 `coordinator` 的旧项目配置读取与重存时会自动平滑过滤，历史修订与任务详情快照保持只读可读。
-- **单页表单编辑**：支持按角色配置名称、启停状态、职责说明、完整可编辑提示词、Agent 后端（`pi`、`claude_code`、`codex`、`icode`、`workswarm`；Manager 与 QA 固定使用 `pi`，表单只显示不提供选择）、角色覆写模型（所有平台模型统一经控制面透传网关调用，不做跨协议格式转换；各后端支持的模型协议为：`pi`、`icode` 支持 Chat Completions / Responses / Anthropic Messages，`codex` 仅支持 Responses，`claude_code` 仅支持 Anthropic Messages，`workswarm` 支持 Chat Completions / Anthropic Messages；所选模型协议与后端不匹配时在保存和启动阶段直接拒绝并返回 `harness_model_api_unsupported`；Claude Code 与 Codex 还支持切换模型来源为「项目电脑内自行配置（不注入模型配置）」，在「项目设置 → 机器配置」只写维护 `/workspace/home` 下的配置文件）、直接勾选 Skill（附一键勾选推荐组合与内置版本升级提示）、预算（沿用默认限制 / 自定义轮次、输出 token 与累计用量上限）与逐项权限。Manager 与 QA 为必需角色，不可停用或删除。
+- **单页表单编辑**：支持按角色配置名称、启停状态、职责说明、完整可编辑提示词、Agent 后端（`pi`、`claude_code`、`codex`、`icode`、`workswarm`；Manager 与 QA 固定使用 `pi`，表单只显示不提供选择）、角色覆写模型（所有平台模型统一经控制面透传网关调用，不做跨协议格式转换；各后端支持的模型协议为：`pi`、`icode` 支持 Chat Completions / Responses / Anthropic Messages，`codex` 仅支持 Responses，`claude_code` 仅支持 Anthropic Messages，`workswarm` 支持 Chat Completions / Anthropic Messages；所选模型协议与后端不匹配时在保存和启动阶段直接拒绝并返回 `harness_model_api_unsupported`；Claude Code 与 Codex 还支持切换模型来源为「项目电脑内自行配置（不注入模型配置）」，在「项目设置 → 模型」（`#/projects/<id>/model`）只写维护 `/workspace/home` 下的配置文件）、直接勾选 Skill（附一键勾选推荐组合与内置版本升级提示）、预算（沿用默认限制 / 自定义轮次、输出 token 与累计用量上限）与逐项权限。Manager 与 QA 为必需角色，不可停用或删除。
 - **Manager 与 QA 固定使用 Pi**：保存时为这两个角色选其他后端会被拒绝（`harness_role_unsupported`），检视、Actions 等入口也不能让它们换到其他后端运行；Dev、Test、Reviewer、UX 和自定义角色可选的后端不变。升级时，自定义配置、任务里冻结的配置快照和角色实例中这两个角色的其他后端一次性改为 `pi`（`migration:1337`，数量写进控制面启动日志）；原先固定的角色模型保留，Pi 不支持它的模型 API 时角色停在「等待配置」，需改选模型。
 - **Process 后端已删除**：角色配置提交 `process` 返回 `unknown_role_harness`，后端列表和角色编辑器不再出现 Process。升级时，已保存配置、任务里冻结的配置快照和角色实例中的 `process` 一次性改为 `pi`（`migration:1338`，数量写进控制面启动日志），模型不变；原先要求 `text_json` 输出的角色改为工具调用输出，等待中的任务能继续运行。只有 Process 读取 `text_json`，现在保存 `text_json` 返回 `harness_structured_output_unsupported`。
 - **通用容器 ACP 已删除**：ACP 产品只保留 iCode 和 WorkSwarm，后端列表只剩 Pi、Claude Code、Codex、iCode 和 WorkSwarm。角色配置提交 `container_acp` 返回 `unknown_role_harness`。升级时，已保存配置、任务里冻结的配置快照和角色实例中的 `container_acp`（以及更早的 `acp`）一次性改为 `pi`（`migration:1339`，数量写进控制面启动日志），模型不变，等待中的任务能继续运行。
@@ -94,27 +94,27 @@ launchpad 把单个仓库的行为集中收敛在控制台的项目配置里（�
 代码仓库可在基准分支的 `.agents/skills/<名称>/` 目录下放置 `SKILL.md` 及同目录配套文件（`references/`、`scripts/`、`assets/` 等），平台同时提供按项目隔离的**独立 Skill 版本库**（覆盖平台内置 `builtin`、仓库整目录导入 `repository` 与控制台自定义 `console` 三类来源），角色直接按版本勾选所需 Skill（无需经过中间技能包）：
 
 - **可信来源与自动挂载**：任务与 Manager 事件分派始终从项目的**基准分支**（未配置时为默认分支）读取 `.agents/skills/` 并按需提供给 Agent，非 QA 角色即便显式勾选了 Skill 也会自动叠加可信基准分支的仓库 Skill（同名以显式勾选优先）；控制面统一物化后通过只读卷 `/opt/bot-skills` 供 Pi、Claude Code、Codex 与 iCode 原生按需读取（WorkSwarm 及无文件读取权限场景保留受控 `read_skill`），绝不从外部 PR 或未合入分支自动加载检出内 Skill（防止提示词/规则投毒）。
-- **独立版本库与整目录导入（`#/projects/<id>/roles?view=library`）**：
+- **独立版本库与整目录导入（`#/projects/<id>/roles?tab=library`）**：
   - 平台内置 Skill 在控制面启动时自动按内容哈希登记为不可变版本（内容未变不重复出版本，内置升级自动递增版本且历史版本保持可读）。
-  - 具备 `roles.edit` 权限的项目管理员可在「角色 → 技能库」或通过接口、管理助手浏览内置/仓库/控制台三类 Skill 及其历史版本与正文，从受信任基准分支整目录导入 `.agents/skills/<名称>/**`（实时导入完整保留 `references/`、`scripts/` Git 可执行位与受控静态资源如常见图片/PDF/字体，缓存模式导入已校验的 UTF-8 文本快照，均记录可信提交 SHA），或按标准 `SKILL.md`（必填合法 YAML frontmatter `name` 与 `description`）新建与迭代项目自有控制台 Skill（自动脱敏已登记凭据，带 `expected_version` 并发校验；被活跃角色引用时拒绝删除 `409 skill_in_use`）。
+  - 具备 `roles.edit` 权限的项目管理员可在「角色与工作流 → 技能」或通过接口、管理助手浏览内置/仓库/控制台三类 Skill 及其历史版本与正文，从受信任基准分支整目录导入 `.agents/skills/<名称>/**`（实时导入完整保留 `references/`、`scripts/` Git 可执行位与受控静态资源如常见图片/PDF/字体，缓存模式导入已校验的 UTF-8 文本快照，均记录可信提交 SHA），或按标准 `SKILL.md`（必填合法 YAML frontmatter `name` 与 `description`）新建与迭代项目自有控制台 Skill（自动脱敏已登记凭据，带 `expected_version` 并发校验；被活跃角色引用时拒绝删除 `409 skill_in_use`）。
 - **角色直接勾选、推荐预设与生效预览**：
-  - 单个角色在「高级设置 → 技能」中直接勾选技能库内的 Skill 并选择锁定版本（单角色上限 64 项 / 512 文件 / 16 MiB），同时提供「一键勾选推荐技能」与「恢复本角色默认」快捷按钮，实时展示**当前草稿生效技能**（含可信 `.agents/skills/` 自动叠加说明）与同名冲突提示；同一角色引用同名 slug 的不同版本或来源时，保存返回 `400 skill_version_conflict`。历史旧地址 `#/projects/<id>/roles?view=skills` 自动平滑跳转至技能库（`view=library`）。
+  - 单个角色在「高级设置 → 技能」中直接勾选技能库内的 Skill 并选择锁定版本（单角色上限 64 项 / 512 文件 / 16 MiB），同时提供「一键勾选推荐技能」与「恢复本角色默认」快捷按钮，实时展示**当前草稿生效技能**（含可信 `.agents/skills/` 自动叠加说明）与同名冲突提示；同一角色引用同名 slug 的不同版本或来源时，保存返回 `400 skill_version_conflict`。历史旧地址 `#/projects/<id>/roles?view=skills` 与 `?view=library` 自动平滑跳转至技能页签（`?tab=library`）。
 - **限制与边界**：独立技能库支持普通 UTF-8 文本与白名单受控静态资源（拒绝符号链接、子模块、路径逃逸、文件/目录前缀冲突及未知二进制），单文件上限 512 KiB、单 Skill 上限 8 MiB 且最多 256 个文件；仓库自动挂载规则缓存（`.agents/skills/`）维持最多 256 个文本文件、单文件 512 KiB、总计 1 MiB 边界，仓库其他业务目录里的 `SKILL.md` 不当作协作 Skill 加载。Skill 只指导工作方法，不能扩大权限或绕过控制面规则。
-- **刷新与查看**：在「角色 → Manager」的「仓库 skill」区查看当前已加载列表并手动刷新，在「角色」顶栏进入「技能库」，或通过 `/api/repositories/:id/skills*` 及管理助手 `list_skills`/`get_skill`/`list_skill_versions` 与 `skill.save`/`skill.import`/`skill.delete` 管理版本库。
+- **刷新与查看**：在「角色与工作流 → Manager 提示词与规则」的「仓库 skill」区查看当前已加载列表并手动刷新，在顶栏切至「技能」页签，或通过 `/api/repositories/:id/skills*` 及管理助手 `list_skills`/`get_skill`/`list_skill_versions` 与 `skill.save`/`skill.import`/`skill.delete` 管理版本库。
 
 ## 6. 标签与虚拟电脑规格
 
-- **项目标签**（「项目设置 → 基本设置 → 标签」）：
+- **项目标签**（「项目设置 → 自动化与权限 → 分支与标签」）：
   - 检视标签（默认 `bot-reviewed`，可留空不加）
   - 开发标签（默认 `bot-develop`，不可留空；关闭自动开发请调低能力上限）
   - 开发中标签（默认 `bot-developing`，可留空）
   - 需人工标签（默认 `bot-needs-human`，可留空）
   - 已开 PR 标签（固定保留 `bot-developed`）
-- **机器配置**（「项目设置 → 机器配置」与「全局设置 → 工作电脑 → 虚拟电脑默认环境」）：
-  - **并发任务数**：单台项目电脑允许同时运行的任务数（1–32，留空跟随全局默认 1），项目管理员可自行调整。
+- **运行环境与超管算力管控**（「项目设置 → 运行环境」`#/projects/<id>/machine`、「项目设置 → 超管设置 → 资源与节点」`#/projects/<id>/admin?tab=compute` 与「全局设置 → 工作电脑 → 虚拟电脑默认环境」）：
+  - **并发任务数**：单台项目电脑允许同时运行的任务数（1–32，留空跟随全局默认 1），项目管理员可在「运行环境 → 电脑与构建」自行调整。
   - **统一全局默认环境（超级管理员）**：在「全局设置 → 工作电脑 → 虚拟电脑默认环境」维护全局默认 CPU（0.25–16 核，默认 2 核）、内存（256–65536 MiB，默认 16384 MiB / 16 GB；单容器受宿主机 75% 安全上限约束以预留 25% 给宿主机与控制面，继承默认超限时自动收紧至安全上限，禁止显式保存超过单容器安全上限的值；空闲项目容器仅占用极少量常驻内存，多仓库部署可同时保持就绪）、进程数（64–16384，默认 1024）、项目 `/tmp` 大小（16–65536 MiB，默认 4096 MiB / 4 GB 内存型 `tmpfs`，计入并受限于容器生效内存上限；项目 `/workspace` 为持久化磁盘卷）、默认外网开关（`egress`）、全局预装 Debian 软件包、非特权初始化脚本（`setup_script`）与非机密环境变量。管理助手电脑、群助手电脑与所有项目电脑共用此处全局默认 CPU/内存/进程数、外网开关、预编译镜像与环境变量；助手电脑拥有独立的临时磁盘卷 `/workspace` 与 `/tmp`（各默认 20480 MiB / 20 GB 应用层软限额，随容器生命周期自动创建与回收、不计入容器内存上限，并受宿主机数据盘安全预留门禁与并发忙碌容器 `2×` 安全上限（约 `1.5×` 宿主机内存，严格扣除正在执行任务的忙碌项目电脑后准入排队）突发上限准入保护）。
-  - **单项目增量叠加与权限分层**：
-    - **项目管理员**可配置本项目的增量 Debian 软件包、增量初始化脚本（`setup_script`）与强制重新预编译，并可实时查看构建进度/日志及随时点击 **「停止构建」**；项目配置自动叠加在全局默认之上，无需重复配置全局工具。项目运行时普通变量与加密密钥统一在 **「环境与密钥」**（`#/projects/:id/secrets`）按环境维护，机器配置中的原始 `env` 仅作为折叠的「高级：容器构建与兼容环境变量」供构建期 `setup_script` 与旧兼容使用（已有历史配置时自动展开）。
-    - **超级管理员**额外控制单项目的 CPU、内存、进程数、`/tmp` 大小与外网出口开关（`egress`），并在「全局设置 → 存储」查看和清理无引用预编译镜像缓存。
+  - **单项目增量叠加与超管隔离**：
+    - **项目管理员**在「运行环境 → 电脑与构建」配置本项目的增量 Debian 软件包、增量初始化脚本（`setup_script`）、项目工具卷与强制重新预编译，并可实时查看构建进度/日志及随时点击 **「停止构建」**；项目配置自动叠加在全局默认之上，页面不展示任何超管禁灰控件。项目运行时普通变量与加密密钥统一在同页 **「环境与密钥」** 页签（`#/projects/<id>/machine?tab=secrets`，旧 `#/projects/<id>/secrets` 兼容跳转）按环境维护，构建配置中的原始 `env` 仅作为折叠的「高级：容器构建与兼容环境变量」供构建期 `setup_script` 与旧兼容使用（已有历史配置时自动展开）。
+    - **超级管理员**在独立隔离的「超管设置 → 资源与节点」（`#/projects/<id>/admin?tab=compute`）控制单项目的 CPU、内存、进程数、`/tmp` 大小、外网出口开关（`egress`）与计算节点改绑，并在「全局设置 → 存储」查看和清理无引用预编译镜像缓存。
   - **自动预编译镜像与安全防护**：软件包与初始化脚本在构建期自动预编译为两级内容寻址镜像（全局基座层 + 项目增量层）并缓存复用（重置项目或新建助手容器零重复安装）；`setup_script` 始终以非特权用户（UID `10001`）通过独立 tar 文件运行并安装到 `/opt/preinstalled`（自动加入 `PATH`），绝不以 `root` 执行，构建期按项目生效资源上限执行、全局并发固定为 1、不设超时且失败或手动停止均不中断运行中容器。运行期 `/workspace` 由项目工作卷挂载遮蔽，因此构建期向 `/workspace/home` 写入的内容会输出构建告警并从镜像层清理（保证升级与重置行为一致；持久工具请安装到 `$HOME` 或 `/opt/preinstalled`）。服务升级重启遇到缓存未命中时，项目电脑先以匹配当前基础镜像的镜像快速就绪，同时在后台串行队列异步预编译新镜像；在延后构建排队/进行中以及构建完成等待空闲切换（`image_pending`）期间，项目统一标记 `toolchain_pending` 并暂缓认领新任务，待控制面确认空闲经排他刷新切到新镜像后再恢复认领；若延后构建最终失败或被管理员停止，则自动解除 `toolchain_pending` 门禁并改以 `toolchain_missing` 提示降级运行（任务可继续认领，避免项目饿死，可在下次重启或管理员保存/重建时重试）。
   - **预装工具链**：批准的基础镜像自带 Node.js 22、Python 3.11（含 `uv`/Pillow）、ImageMagick、`gcc`/`g++`/`make`、`git`/`gh`、`ripgrep`、`jq`、`sqlite3`，以及 Chromium（`/usr/local/bin/bot-chromium`）和 X11 虚拟桌面套件（`/usr/local/bin/bot-desktop`、`xvfb`、`openbox`、`xdotool`、`scrot`、`ffmpeg`），供 Agent 直接完成界面测试、截图与录屏。

@@ -41,19 +41,20 @@ export function roleHash(name, view) {
   return `#/projects/101/roles/${id}`;
 }
 
-/** Navigate within the current project to the role list, a role form, or skills/stages. */
-export async function goRolePage(page, { role, view } = {}) {
+/** Navigate within the current project to the role list, a role form, or an in-page tab (manager/library). */
+export async function goRolePage(page, { role, view, tab } = {}) {
   const project = await page.evaluate(() => {
     const m = location.hash.match(/#\/projects\/([^/]+)/);
     return m ? m[1] : '101';
   });
   const id = roleIds[role] || role;
-  const next = view ? `#/projects/${project}/roles?view=${view}`
+  const activeTab = tab || view;
+  const next = activeTab ? `#/projects/${project}/roles?tab=${activeTab}`
     : role ? `#/projects/${project}/roles/${id}`
     : `#/projects/${project}/roles`;
   await page.evaluate(h => { location.hash = h; }, next);
   if (role) await expect(page.getByTestId('role-form')).toBeVisible({ timeout: 15000 });
-  else if (!view) {
+  else if (!activeTab) {
     await expect(page.getByRole('heading', { name: '角色概览', exact: true }).or(page.getByRole('heading', { name: 'Roles', exact: true }))).toBeVisible({ timeout: 15000 });
   }
 }

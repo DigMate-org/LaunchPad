@@ -47,18 +47,18 @@ test('Skill Library CRUD/import, legacy ?view=skills redirect, direct role skill
     await page.getByLabel('密码', { exact: true }).fill(password);
     await page.getByRole('button', { name: '登录', exact: true }).click();
 
-    // 1. Roles Overview: no 技能包目录 nav link; shows built-in skill upgrade banner with one-click upgrade + link to 技能库.
+    // 1. Roles Overview: no 技能包目录 nav link; shows built-in skill upgrade banner with one-click upgrade + tab 技能.
     await expect(page.getByRole('heading', { name: '角色概览', exact: true })).toBeVisible({ timeout: 15000 });
-    await expect(page.getByTestId('role-skill-library-link')).toBeVisible();
+    await expect(page.getByTestId('roles-tab-library')).toBeVisible();
     await expect(page.getByTestId('role-skills-link')).toHaveCount(0);
     await expect(page.getByTestId('overview-skill-upgrades')).toContainText('test-driven-development');
     await expect(page.getByTestId('upgrade-all-builtin-skills')).toBeVisible();
 
-    // Legacy ?view=skills URL redirects cleanly to ?view=library without 404.
+    // Legacy ?view=skills URL redirects cleanly to ?tab=library without 404.
     await page.evaluate(() => { location.hash = '#/projects/101/roles?view=skills'; });
     const lib = page.getByTestId('skill-library-workspace');
     await expect(lib).toBeVisible({ timeout: 15000 });
-    await expect(page).toHaveURL(/view=library$/);
+    await expect(page).toHaveURL(/tab=library$/);
     await expect(lib).toContainText('test-driven-development');
     await expect(lib).toContainText('roadmap-decomposition');
 

@@ -4,10 +4,10 @@
 
 ## 1. Issue 与 PR 自动检视
 
-仓库启用且能力上限至少为「可评论」（`comment`）时，bot 自动处理以下事件（打标签、提报 Issue 和重跑 Actions 还需要「可提 Issue」（`issue`））（各事件可在「项目设置 → 监听与触发」独立开关）：
+仓库启用且能力上限至少为「可评论」（`comment`）时，bot 自动处理以下事件（打标签、提报 Issue 和重跑 Actions 还需要「可提 Issue」（`issue`））（各事件可在「项目设置 → 自动化与权限」独立开关）：
 
 - **Issue 检视**：新开 Issue、编辑标题/正文、作者或仓库成员发表/编辑评论（正文实际变化时），或评论中（含编辑后新增）`@bot` / `@agent-ci-infra-bot`（由 `BOT_MENTION_NAMES` 配置）时触发。
-- **PR 检视与他人 PR CI 失败分析**：PR 打开、从草稿转为 Ready for review、推送新提交（`synchronize`）、作者/成员发表或编辑评论/评审/行内意见（正文实际变化时，供 Manager 对比前后内容决定跟进或忽略纯错别字修改）、或 `@` 提及 bot 时触发。草稿 PR 与已关闭对象不触发。对于他人开启的开放非草稿 PR，当项目启用、能力上限至少为 `comment` 且事件开关 `pull_request.checks_failed`（默认随 PR 检视开关开启，可在「项目设置 → 监听与触发」独立开关）打开时，普通 PR 分支或 Merge Queue 上的 Actions / Check Run / Check Suite 失败也会聚合唤醒 Manager（通过系统初始化 manifest 新建的 GitHub App 默认订阅 `check_run`、`check_suite`、`workflow_run`；已有 App 可通过「检查权限和事件订阅」补齐订阅）：禁止写他人分支，由 Manager 直接查日志或派发只读分析任务区分代码/测试问题与偶发 runner 故障并回复具体修复建议（同一次运行严格去重并对同一未变更 head 的反复重跑做短窗节流，避免刷屏与预算空烧）。
+- **PR 检视与他人 PR CI 失败分析**：PR 打开、从草稿转为 Ready for review、推送新提交（`synchronize`）、作者/成员发表或编辑评论/评审/行内意见（正文实际变化时，供 Manager 对比前后内容决定跟进或忽略纯错别字修改）、或 `@` 提及 bot 时触发。草稿 PR 与已关闭对象不触发。对于他人开启的开放非草稿 PR，当项目启用、能力上限至少为 `comment` 且事件开关 `pull_request.checks_failed`（默认随 PR 检视开关开启，可在「项目设置 → 自动化与权限」独立开关）打开时，普通 PR 分支或 Merge Queue 上的 Actions / Check Run / Check Suite 失败也会聚合唤醒 Manager（通过系统初始化 manifest 新建的 GitHub App 默认订阅 `check_run`、`check_suite`、`workflow_run`；已有 App 可通过「检查权限和事件订阅」补齐订阅）：禁止写他人分支，由 Manager 直接查日志或派发只读分析任务区分代码/测试问题与偶发 runner 故障并回复具体修复建议（同一次运行严格去重并对同一未变更 head 的反复重跑做短窗节流，避免刷屏与预算空烧）。
 - **单条总结评论原位更新**：每个 Issue 或 PR 只维护**一条总结讨论评论**，后续再次检视（新提交、讨论更新、提及）直接更新该评论并递增检视次数，不刷屏；行内问题仅在可核对到真实 diff 位置时发表行内 Review，事件固定为 `COMMENT`（不批准、不请求变更、不自行合并）。
 - **已修复讨论串自动关闭**：PR 再次检视时，若作者已修复本 bot 先前发表的行内意见，bot 会关闭对应讨论串并在总结评论中列出；仍未修复的意见引用原评论链接，不重复刷屏。
 - **需要人工处理醒目提示**：模型标明需人工决定的发现，或 PR 修改了 `.agents/skills/`、`.pi/skills/`、根目录 `AGENTS.md`/`CLAUDE.md` 等影响 bot 行为的文件时，评论开头以 `[!IMPORTANT]` 提醒人裁定；凡需人类参与、确认或拍板的场景（检视结论需决策、开发受阻停止、Manager 求助或助手询问方案），内置提示词统一要求先讲清背景与阻塞点，存在多个可行方案时给出含推荐项的具体备选方案及各方案优缺点（单一路径阻塞则直接写明所需人工动作而不编造备选），方便维护者快速决策。
@@ -69,7 +69,7 @@
 
 ## 4. Actions 失败排查与提报
 
-在「项目设置 → 监听与触发」启用「接收默认分支和版本标签的 Actions 失败事件」（前提：GitHub App 拥有 Actions 读权限且订阅了 `workflow_run` 事件；经 App 首次以 `issue`（可提 Issue）及以上启动的项目默认开启；能力上限低于 `issue` 时不扫描也不处理，因为重跑和提报 Issue 都需要这一档）：
+在「项目设置 → 自动化与权限」启用「接收默认分支和版本标签的 Actions 失败事件」（前提：GitHub App 拥有 Actions 读权限且订阅了 `workflow_run` 事件；经 App 首次以 `issue`（可提 Issue）及以上启动的项目默认开启；能力上限低于 `issue` 时不扫描也不处理，因为重跑和提报 Issue 都需要这一档）：
 
 - **覆盖范围**：监控默认分支以及指向默认分支历史提交的版本标签上结论为 `failure` 的运行（忽略 PR 运行、取消与跳过），`workflow_run` Webhook 送达的运行在下一次 5 秒轮询中处理（上一轮出错的仓库也会因这次投递提前重试），后台另每 10 分钟按固定时间窗补扫一次以防投递丢失，同一 `(仓库, run_id, attempt)` 去重。
 - **调查与处理**：Manager 分派通用任务检出失败提交并读取失败 job 日志与相关代码：

@@ -196,13 +196,13 @@ try {
     await page.getByRole('button',{name:'项目',exact:true}).click();await page.locator('#rows .row').first().waitFor();assert.equal(await page.locator('#rows .row').count(),1);
     assert.ok((await page.locator('#rows').innerText()).includes('project-101'));assert.ok(!(await page.locator('#rows').innerText()).includes('project-202'));
     // The project page's machine section carries the computer's lifecycle actions.
-    // Settings opens 基本设置; its category nav lists every settings page, so 机器配置 is one click away (#707).
+    // Settings opens 自动化与权限; its category nav lists the 6 project-admin settings pages, so 运行环境 is one click away (#1555).
     await page.locator('#rows .row').first().getByRole('button',{name:'设置',exact:true}).click();
     const categories=page.getByRole('navigation',{name:'项目设置类别'});await categories.waitFor();
-    assert.deepEqual((await categories.getByRole('link').allInnerTexts()).map(text=>text.trim()),['基本设置','监听与触发','机器配置','环境与密钥','角色','模型','定时任务与通知','外部执行','成员','看板']);
-    await categories.getByRole('link',{name:'机器配置',exact:true}).click();
+    assert.deepEqual((await categories.getByRole('link').allInnerTexts()).map(text=>text.trim()),['自动化与权限','角色与工作流','模型','运行环境','定时与通知','成员与集成']);
+    await categories.getByRole('link',{name:'运行环境',exact:true}).click();
     const machine=page.locator('#machine-status');await machine.waitFor();
-    assert.equal((await categories.locator('[aria-current=page]').innerText()).trim(),'机器配置');
+    assert.equal((await categories.locator('[aria-current=page]').innerText()).trim(),'运行环境');
     // Check the live observation, not the same text in the folded persistent record.
     const liveState=machine.locator('.side-card').filter({has:page.getByRole('heading',{name:'机器',exact:true})}).locator(':scope > .facts .status');
     await machine.getByRole('button',{name:'停止',exact:true}).click();await liveState.filter({hasText:'已停止'}).waitFor();

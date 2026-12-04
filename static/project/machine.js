@@ -1,125 +1,151 @@
-function machineSection(globalSettings = false) {
-  const { environment } = current, pc = environment?.environment.computer, isSuper = me.role === 'super_admin';
-  const canConfigure = isSuper || environment?.can_configure === true, editable = canConfigure && !!pc;
+// Shared decimal-text resource input with #865/#903/#944 refusal, bounds/step validation and explicit clear-to-global-default.
+function buildMachineResourceControl(pc, own, name, step) {
+  const rawMax = pc.bounds?.[name]?.[1];
+  const effectiveMax = name === 'memory_mb' && pc.host_memory_cap_mb != null
+    ? Math.min(rawMax ?? Infinity, pc.host_memory_cap_mb)
+    : name === 'cpus' && pc.host_cpus != null
+      ? Math.min(rawMax ?? Infinity, pc.host_cpus)
+      : name === 'tmp_mb' && (own('memory_mb') ?? pc.memory_mb) != null
+        ? Math.min(rawMax ?? Infinity, own('memory_mb') ?? pc.memory_mb)
+        : rawMax;
+  const control = input(name, own(name) ?? '', {
+    type: 'text', inputMode: 'decimal', autocomplete: 'off', spellcheck: false,
+    placeholder: `留空使用全局默认（${pc.defaults?.[name] ?? pc[name]}）`,
+  });
+  const emptyNote = () => '留空即跟随全局默认';
+  const invalidNote = () => '这个字段只能填数字';
+  const valueError = text => {
+    if (text === '') return '';
+    if (!/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/.test(text) || !Number.isFinite(Number(text))) return invalidNote();
+    const value = Number(text), [min] = pc.bounds?.[name] ?? [];
+    if (min != null && value < min) return `需不小于 ${min}`;
+    if (effectiveMax != null && value > effectiveMax) return `需不大于 ${effectiveMax}`;
+    const size = Number(step);
+    if (size > 0) { const steps = (value - (min ?? 0)) / size; if (Math.abs(steps - Math.round(steps)) > 1e-9) return `取值步长是 ${step}`; }
+    return '';
+  };
+  const error = element('span', '', 'machine-config-error'), follow = element('span', '', 'machine-config-follow');
+  error.id = `machine-${name}-error`; error.hidden = true; follow.textContent = emptyNote(); follow.hidden = control.value.trim() !== '';
+  control.setAttribute('aria-describedby', error.id);
+  let rejected = false;
+  const render = () => {
+    const text = control.value.trim(), reason = valueError(text), accepted = text !== '' && reason === '';
+    control.dataset.invalidNumber = rejected ? '1' : '';
+    control.setCustomValidity(rejected && !accepted ? reason || invalidNote() : '');
+    control.setAttribute('aria-invalid', rejected ? 'true' : 'false');
+    error.textContent = rejected ? reason || invalidNote() : '';
+    error.hidden = !rejected; clear.hidden = !rejected;
+    follow.textContent = emptyNote();
+    follow.hidden = rejected || control.value.trim() !== '';
+  };
+  const reject = () => { rejected = true; render(); control.dispatchEvent(new Event('change', { bubbles: true })); };
+  const release = () => { rejected = false; render(); };
+  control.machineReleaseIfAccepted = () => {
+    const text = control.value.trim();
+    if (rejected && text !== '' && !valueError(text)) release();
+  };
+  const clear = button('清空并跟随全局默认', () => { release(); control.value = ''; control.dispatchEvent(new Event('input', { bubbles: true })); control.focus(); }, 'quiet');
+  clear.hidden = true;
+  control.addEventListener('beforeinput', event => {
+    const data = event.data ?? '';
+    if ((event.inputType === 'insertText' || event.inputType === 'insertFromPaste') && data && !/^[0-9.eE+\-]+$/.test(data)) reject();
+    else if ((event.inputType === 'deleteContentBackward' || event.inputType === 'deleteContentForward') && control.value.trim() !== '') release();
+  });
+  control.addEventListener('input', () => {
+    const text = control.value.trim();
+    if (valueError(text)) reject();
+    else if (rejected && text !== '') release();
+    else render();
+  });
+  control.machineValueError = valueError;
+  control.machineExtras = [error, clear, follow];
+  return control;
+}
+
+function machineConfigField(label, control, name, pc, own, unread) {
+  const wrap = element('div', '', 'machine-config-field'), source = current.rules?.computer_sources?.[name];
+  const inherited = specFields.includes(name) && own(name) == null;
+  const origin = source ? layerNames[source] : specFields.includes(name) ? '全局默认' : '内置默认';
+  const hint = element('span', unread ? '来源暂未读取' : `已保存来源：${origin}${inherited && source ? '，跟随全局默认' : ''}`, 'machine-config-origin');
+  if (specFields.includes(name)) {
+    const target = own(name) ?? pc.defaults?.[name];
+    hint.append(` · ${unread ? '临时值' : '配置目标'} ${target ?? '未知'} · 电脑报告 ${pc[name] ?? '未知'}`);
+  }
+  wrap.append(control.tagName === 'LABEL' ? control : field(label, control), ...(control.machineExtras ?? []), hint);
+  return wrap;
+}
+
+// Concise read-only list of verified SSH aliases on ordinary project pages (hidden when no verified alias exists; zero admin controls).
+function projectSshAliasesSummaryCard(projectId) {
+  const target = current, token = typeof renderToken === 'number' ? renderToken : 0;
+  const section = card('可用 SSH 远程主机');
+  section.dataset.testid = 'machine-ssh-readonly-summary';
+  section.hidden = true;
+  const bodyHost = element('div', '');
+  section.append(bodyHost);
+  const live = () => current === target && (typeof renderToken !== 'number' || renderToken === token) && section.isConnected !== false;
+  api(`/api/repositories/${encodeURIComponent(projectId)}/ssh-targets`).then(data => {
+    if (!live()) return;
+    const rows = (Array.isArray(data?.targets) ? data.targets : []).filter(row => row?.verified === true);
+    if (!rows.length) return;
+    section.hidden = false;
+    const { table, body } = projectTable(['别名', '范围', '验证状态', '通道'], '可用 SSH 远程主机');
+    table.classList.add('ssh-target-table', 'ssh-target-table-summary');
+    for (const row of rows) {
+      const tr = document.createElement('tr');
+      tr.dataset.sshId = row.id;
+      tr.dataset.sshAlias = row.alias;
+      tableCell(tr, '别名', element('strong', row.alias));
+      tableCell(tr, '范围', note(row.owner_project ? '项目专属' : '全局绑定'));
+      tableCell(tr, '验证状态', sshTargetStatusCell(row));
+      tableCell(tr, '通道', sshTargetChannelCell(row));
+      body.append(tr);
+    }
+    bodyHost.replaceChildren(
+      note('任务内可直接使用下方已验证的别名连接 ssh / scp / sftp / rsync（真实地址与密钥由控制面托管）。'),
+      table,
+    );
+  }).catch(() => {});
+  return section;
+}
+
+function machineSection() {
+  const id = String(current.id);
+  const activeTab = projectQueryParams().get('tab') === 'secrets' ? 'secrets' : 'computer';
+  const tabs = projectSubTabs('运行环境页签', [
+    { key: 'computer', label: '电脑与构建', href: `#/projects/${id}/machine`, testId: 'machine-tab-computer' },
+    { key: 'secrets', label: '环境与密钥', href: `#/projects/${id}/machine?tab=secrets`, testId: 'machine-tab-secrets' },
+  ], activeTab);
+  if (activeTab === 'secrets') return [tabs, ...secretsSection()];
+
+  const { environment } = current, pc = environment?.environment.computer;
+  const canConfigure = isSuperAdminUser() || environment?.can_configure === true || current.canConfigure === true;
+  const editable = canConfigure && !!pc;
   const status = element('div', '', 'status-grid computer-status-grid'); status.id = 'machine-status'; status.append(...machineStatus());
-  const sshCard = !globalSettings && (canConfigure || me.role === 'super_admin') ? sshTargetsCard(current.id, isSuper) : null;
-  if (!pc) return [status, ...(sshCard ? [sshCard] : []), ...(globalSettings ? [] : [concurrencyPage()]), note('暂时读不到虚拟电脑规格。连接恢复后可重新读取本页配置；未保存改动请先保存。'),button('重新读取电脑配置',()=>reloadProject().catch(error))];
-  // The saved spec is the project's own layer (#935: no repository file adds to it); without it the form cannot tell
-  // the project's values from the defaults.
+  const sshSummary = projectSshAliasesSummaryCard(id);
+  const projectTools = projectToolsCard(canConfigure);
+  if (!pc) {
+    return [tabs, status, concurrencyPage(), sshSummary, projectTools,
+      note('暂时读不到虚拟电脑规格。连接恢复后可重新读取本页配置；未保存改动请先保存。'),
+      button('重新读取电脑配置', () => reloadProject().catch(error))];
+  }
   const unread = !current.rules;
-  const effective=current.rules?.computer||pc;
+  const effective = current.rules?.computer || pc;
   const ownOverlay = pc.own || {};
   const globalDefaults = pc.global_defaults || { packages: [], setup_script: '', env: {} };
-  const shown={...pc,...effective,
+  const shown = {
+    ...pc, ...effective,
     packages: current.rules?.computer ? (effective.packages || []) : (pc.own ? (ownOverlay.packages || []) : (effective.packages || [])),
     setup_script: current.rules?.computer ? (effective.setup_script || '') : (pc.own ? (ownOverlay.setup_script || '') : (effective.setup_script || '')),
     env: current.rules?.computer ? (effective.env || {}) : (pc.own ? (ownOverlay.env || {}) : (effective.env || {})),
-    network_policy:effective.egress===undefined?pc.network_policy:effective.egress?'internet egress':'internal, no egress'};
-  // A resource left empty follows the global default; own() is the value the project sets.
+  };
   const own = name => current.rules?.computer ? current.rules.computer[name] : pc.inherited?.includes(name) ? undefined : pc[name];
-  const names = { cpus: 'CPU', memory_mb: '内存', pids: '进程数', tmp_mb: '/tmp', packages: '软件包', setup_script: '初始化脚本', rebuild: '重新预编译镜像', rerun_setup: '重新预编译镜像', egress: '网络', env: '容器兼容环境变量' };
-  // An entry the field cannot accept must be reported, never read as「empty → follow the global default」. The four
-  // resource fields are decimal-input text (#865): a number input silently drops text it cannot parse, so a typo left
-  // .value empty and the save wrote null, clearing the project override. Text keeps what was typed, and the value is
-  // checked here — the same bounds and step the number input enforced natively. The invalid state is still captured
-  // while typing, so a later submit cannot mistake it for an explicit clear.
-  const number = (name, step) => {
-    const rawMax = pc.bounds?.[name]?.[1];
-    const effectiveMax = name === 'memory_mb' && pc.host_memory_cap_mb != null
-      ? Math.min(rawMax ?? Infinity, pc.host_memory_cap_mb)
-      : name === 'cpus' && pc.host_cpus != null
-        ? Math.min(rawMax ?? Infinity, pc.host_cpus)
-        : name === 'tmp_mb' && (own('memory_mb') ?? pc.memory_mb) != null
-          ? Math.min(rawMax ?? Infinity, own('memory_mb') ?? pc.memory_mb)
-          : rawMax;
-    const control = input(name, own(name) ?? '', { type: 'text', inputMode: 'decimal', autocomplete: 'off', spellcheck: false,
-      placeholder: `留空使用全局默认（${pc.defaults?.[name] ?? pc[name]}）` });
-    const emptyNote = () => '留空即跟随全局默认';
-    const invalidNote = () => '这个字段只能填数字';
-    // '' (an empty field) is not an error: it follows the global default unless it was refused while holding text.
-    const valueError = text => {
-      if (text === '') return '';
-      if (!/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/.test(text) || !Number.isFinite(Number(text))) return invalidNote();
-      const value = Number(text), [min] = pc.bounds?.[name] ?? [];
-      if (min != null && value < min) return `需不小于 ${min}`;
-      if (effectiveMax != null && value > effectiveMax) return `需不大于 ${effectiveMax}`;
-      const size = Number(step);
-      if (size > 0) { const steps = (value - (min ?? 0)) / size; if (Math.abs(steps - Math.round(steps)) > 1e-9) return `取值步长是 ${step}`; }
-      return '';
-    };
-    const error = element('span', '', 'machine-config-error'), follow = element('span', '', 'machine-config-follow');
-    error.id = `machine-${name}-error`; error.hidden = true; follow.textContent = emptyNote(); follow.hidden = control.value.trim() !== '';
-    control.setAttribute('aria-describedby', error.id);
-    // A refused entry stays refused until the user clears the field, deletes content it actually held, or enters a value
-    // it now accepts. An empty value alone cannot be told apart from an explicit clear, and reading it as one is the
-    // #865 defect: a paste fires `insertFromPaste` and then `input` with an empty value, and Backspace in an already
-    // empty field fires only a delete, so neither may reset the rejection.
-    let rejected = false;
-    const render = () => {
-      const text = control.value.trim(), reason = valueError(text), accepted = text !== '' && reason === '';
-      control.dataset.invalidNumber = rejected ? '1' : '';
-      // A refused entry the field can still accept is released by the submit (#944); until then the message stays, but it
-      // must not let the browser reject that submit before readSpec has had the chance to release it.
-      control.setCustomValidity(rejected && !accepted ? reason || invalidNote() : '');
-      control.setAttribute('aria-invalid', rejected ? 'true' : 'false');
-      error.textContent = rejected ? reason || invalidNote() : '';
-      error.hidden = !rejected; clear.hidden = !rejected;
-      follow.textContent = emptyNote();
-      follow.hidden = rejected || control.value.trim() !== '';
-    };
-    // A refusal is unsaved state: announce it through the form's change so the dirty bar appears even when the browser
-    // discarded the entry without firing an input event (a letter typed into a number input that already holds a value).
-    const reject = () => { rejected = true; render(); control.dispatchEvent(new Event('change', { bubbles: true })); };
-    const release = () => { rejected = false; render(); };
-    // Saving asks every refused field to step aside when its current text is one it accepts (#944); a refused field that
-    // still holds the saved value therefore saves without clearing, and one that holds a new number saves that number.
-    control.machineReleaseIfAccepted = () => {
-      const text = control.value.trim();
-      if (rejected && text !== '' && !valueError(text)) release();
-    };
-    const clear = button('清空并跟随全局默认', () => { release(); control.value = ''; control.dispatchEvent(new Event('input', { bubbles: true })); control.focus(); }, 'quiet');
-    clear.hidden = true;
-    // Letters reach a text field, unlike the number input this replaced; beforeinput still reports a paste of characters
-    // the field cannot mean, so the refusal is raised before the value is read.
-    control.addEventListener('beforeinput', event => {
-      const data = event.data ?? '';
-      if ((event.inputType === 'insertText' || event.inputType === 'insertFromPaste') && data && !/^[0-9.eE+\-]+$/.test(data)) reject();
-      // Deleting content the field actually held is an explicit clear; Backspace in an already empty field is not.
-      else if ((event.inputType === 'deleteContentBackward' || event.inputType === 'deleteContentForward') && control.value.trim() !== '') release();
-    });
-    control.addEventListener('input', () => {
-      const text = control.value.trim();
-      // Out of range and off-step text is refused like text that is not a number: the browser no longer does it for us.
-      if (valueError(text)) reject();
-      // Only text the field actually holds releases the refusal. An empty value is not a replacement: emptying the field
-      // with Backspace deletes content it held, while an empty value alone is not an explicit clear (#903 review B1).
-      else if (rejected && text !== '') release();
-      else render();
-    });
-    control.machineValueError = valueError;
-    control.machineExtras = [error, clear, follow];
-    return control;
-  };
-  const configField = (label, control, name) => {
-    const wrap = element('div', '', 'machine-config-field'), source = current.rules?.computer_sources?.[name];
-    const inherited = specFields.includes(name) && own(name) == null;
-    const origin = source ? layerNames[source] : specFields.includes(name) ? '全局默认' : '内置默认';
-    const hint = element('span', unread ? '来源暂未读取' : `已保存来源：${origin}${inherited && source ? '，跟随全局默认' : ''}`, 'machine-config-origin');
-    if (specFields.includes(name)) {
-      const target = own(name) ?? pc.defaults?.[name];
-      hint.append(` · ${unread ? '临时值' : '配置目标'} ${target ?? '未知'} · 电脑报告 ${pc[name] ?? '未知'}`);
-    }
-    wrap.append(control.tagName === 'LABEL' ? control : field(label, control), ...(control.machineExtras ?? []), hint); return wrap;
-  };
+  const names = { packages: '软件包', setup_script: '初始化脚本', rebuild: '重新预编译镜像', env: '容器兼容环境变量' };
+  const configField = (label, control, name) => machineConfigField(label, control, name, pc, own, unread);
   const group = (title, text, ...fields) => {
     const section = element('section', '', 'machine-config-group');
     section.append(element('h4', title), note(text), ...fields); return section;
   };
-  const resourceGrid = element('div', '', 'field-grid');
-  const cpusControl = number('cpus', '0.25'), memoryControl = number('memory_mb', '128'), pidsControl = number('pids', '1'), tmpControl = number('tmp_mb', '16');
-  if (!isSuper) for (const ctrl of [cpusControl, memoryControl, pidsControl, tmpControl]) ctrl.disabled = true;
-  resourceGrid.append(configField('CPU（核）', cpusControl, 'cpus'), configField('内存（MB）', memoryControl, 'memory_mb'),
-    configField('进程数上限', pidsControl, 'pids'), configField('/tmp 大小（MB）', tmpControl, 'tmp_mb'));
   const globalPkgList = globalDefaults.packages?.length ? globalDefaults.packages.join(' ') : '无';
   const globalEnvKeys = Array.isArray(globalDefaults.env_keys) ? globalDefaults.env_keys : Object.keys(globalDefaults.env || {});
   const hasGlobalSetup = globalDefaults.has_setup_script ?? !!globalDefaults.setup_script?.trim();
@@ -128,14 +154,6 @@ function machineSection(globalSettings = false) {
     ['全局初始化脚本（自动继承）', hasGlobalSetup ? '已配置（本项目脚本将叠加在其之后执行）' : '无'],
     ['全局环境变量（自动继承）', globalEnvKeys.length ? globalEnvKeys.join('、') : '无'],
   ]);
-  const egressControl = checkbox('egress', shown.network_policy === 'internet egress', '允许访问外网（安装依赖、访问测试地址）');
-  if (!isSuper) egressControl.querySelector('input').disabled = true;
-  const fields = element('div', '', 'machine-config-fields');
-  const resourceNote = isSuper
-    ? '留空跟随全局默认（全局设置 → 工作电脑）。构建预编译镜像时也按此项目的 CPU 与内存上限执行。'
-      + (pc.host_memory_cap_mb != null ? ` 当前宿主机单容器内存安全上限为 ${pc.host_memory_cap_mb} MB（预留 25% 给宿主机与控制面）` : '')
-      + (pc.host_clamped ? `，已将原目标 ${pc.configured_memory_mb} MB 自动收紧至 ${pc.memory_mb} MB 生效。` : pc.host_memory_cap_mb != null ? '。' : '')
-    : '资源上限由超级管理员统一管控，留空跟随全局默认；构建预编译镜像时按此处生效上限执行。';
   const legacyEnvCount = Object.keys(shown.env || {}).length;
   const secretsCallout = element('div', '', 'machine-secrets-callout');
   secretsCallout.dataset.testid = 'machine-secrets-entry';
@@ -145,7 +163,7 @@ function machineSection(globalSettings = false) {
     note('普通运行变量与加密密钥请统一在「环境与密钥」按环境分组维护（支持密文遮蔽、待填写占位与任务按需注入）。'),
   );
   const secretsLink = element('a', '管理环境与密钥 →', 'button-link quiet');
-  secretsLink.href = `#/projects/${current.id}/secrets`;
+  secretsLink.href = `#/projects/${id}/machine?tab=secrets`;
   secretsLink.dataset.testid = 'machine-secrets-link';
   secretsCallout.append(secretsCopy, secretsLink);
 
@@ -161,46 +179,32 @@ function machineSection(globalSettings = false) {
     configField('容器兼容环境变量', textarea('env', envText(shown.env), { rows: 3, spellcheck: false, placeholder: '每行 名称=值。仅用于非敏感构建期/容器兼容变量，切勿填写密钥' }), 'env'),
   );
 
-  fields.append(group('资源上限', resourceNote, resourceGrid),
-    group('软件与初始化', pc.build?.toolchain ? '基础镜像已包含：' + pc.build.toolchain + '。本项目填写的软件包与初始化脚本会叠加在全局默认之上自动预编译并缓存；初始化脚本始终以非特权用户（UID 10001）安装到 /opt/preinstalled，不可修改系统目录。' : '本项目软件包与初始化脚本叠加在全局默认之上自动预编译并缓存；初始化脚本始终以非特权用户（UID 10001）运行。',
+  const fields = element('div', '', 'machine-config-fields');
+  fields.append(
+    group('软件与初始化', pc.build?.toolchain ? '基础镜像已包含：' + pc.build.toolchain + '。本项目软件包与初始化脚本叠加在全局默认之上自动预编译并缓存（UID 10001 安装至 /opt/preinstalled）。' : '本项目软件包与初始化脚本叠加在全局默认之上自动预编译并缓存（UID 10001 安装至 /opt/preinstalled）。',
       globalBaseline,
       configField('额外系统软件包', textarea('packages', packagesText(shown.packages), { rows: 2, spellcheck: false, placeholder: 'Debian 包名，空格或换行分隔，例如 ffmpeg libpq-dev（自动叠加在全局包之上）' }), 'packages'),
       configField('初始化脚本', textarea('setup_script', shown.setup_script || '', { rows: 5, spellcheck: false, className: 'code', placeholder: '以 UID 10001 在构建期运行，工具安装到 /opt/preinstalled（uv/pip/npm -g/cargo/go/$HOME/.local/bin 已自动指向并加入 PATH）' }), 'setup_script'),
       checkbox('rebuild', false, '强制重新预编译镜像（忽略已有缓存层）')),
-    group('网络与运行变量', isSuper ? '控制项目电脑外网访问；项目运行时普通变量与密钥统一在「环境与密钥」管理。' : '网络开关由超级管理员管控；项目运行时普通变量与密钥统一在「环境与密钥」管理。',
-      configField('网络访问', egressControl, 'egress'),
+    group('运行变量与兼容环境变量', '项目运行时普通变量与密钥统一在「环境与密钥」页签管理；构建期兼容变量可展开下方高级区。',
       secretsCallout,
-      legacyEnvFold));
+      legacyEnvFold),
+  );
   const impact = element('aside', '', 'machine-config-impact'), draft = element('p', '', 'machine-config-draft'); draft.setAttribute('role', 'status');
   impact.append(element('h4', '保存影响'), draft,
-    note(!canConfigure ? '只有项目管理员或超级管理员可修改机器配置。' : isSuper ? '保存后若需要预编译镜像，构建将在后台串行队列（并发=1，无超时）自动执行，上方卡片实时显示构建日志且可随时手动停止；构建完成前当前运行中的虚拟电脑不受影响。' : '项目管理员可配置本项目增量软件包、初始化脚本与环境变量，并实时查看构建进展或手动停止构建；资源上限与网络开关由超级管理员维护。'),
-    note('工作卷、笔记和代次保留。项目任务并发在另一组单独保存，不会重建电脑。'));
-  if (pc.resources_pending) impact.append(note('全局默认已变化，电脑等待空闲后重建。电脑报告的资源是配置目标，不能据此确认运行中容器已使用新上限。'));
-  if (pc.image_pending) impact.append(note('新的预编译镜像已就绪，电脑将在当前运行任务全部空闲后自动平滑切换，不会中断正在执行的任务。'));
-  if (pc.tools_pending) impact.append(note('项目工具卷已发布新版本，电脑将在当前运行任务全部空闲后自动整卷轮换，不会中断正在执行的任务。'));
-  if (pc.toolchain_pending) impact.append(note('预编译工具链正在构建或等待切换，新任务将暂缓认领直到新镜像切换到位。'));
-  if (pc.toolchain_missing) impact.append(note('预编译构建失败或已停止，当前电脑缺少项目预装软件包/初始化脚本（降级运行中），任务可继续认领；请修复配置后保存或重新预编译。'));
+    note(!canConfigure ? '当前账号仅有只读权限。' : '保存后若需要预编译镜像，构建将在后台串行自动执行，上方卡片实时显示构建日志且可随时停止；构建完成前运行中的虚拟电脑不受影响。'),
+    note('工作卷、笔记和代次保留。项目任务并发单独保存，不会重建电脑。'));
+  if (pc.resources_pending) impact.append(note('全局或项目资源配置已变化，电脑等待空闲后重建。'));
+  if (pc.image_pending) impact.append(note('新的预编译镜像已就绪，电脑将在运行任务空闲后平滑切换，不中断进行中的任务。'));
+  if (pc.tools_pending) impact.append(note('项目工具卷已发布新版本，电脑将在空闲后自动整卷轮换。'));
+  if (pc.toolchain_pending) impact.append(note('预编译工具链正在构建或等待切换，新任务将暂缓认领直到就绪。'));
+  if (pc.toolchain_missing) impact.append(note('预编译构建失败或已停止，当前电脑以基础镜像降级运行，请修复配置后保存或重新预编译。'));
   const layout = element('div', '', 'machine-config-layout'); layout.append(fields, impact);
   const nodes = [
-    note(unread?'暂时读不到已保存的机器配置，目前显示电脑报告的值。':'表单显示本项目叠加配置，电脑是否已应用需结合上方状态核对。机器配置只在这里修改，仓库里的 .bot/computer.yaml 不再读取。'),
+    note(unread ? '暂时读不到已保存的构建配置，目前显示电脑报告的值。' : '表单显示本项目叠加构建配置（不再读取仓库内的 .bot/computer.yaml）。'),
     layout];
-  const readSpec = (form, releasing = false) => {
+  const readSpec = form => {
     const spec = {};
-    if (isSuper) {
-      // null clears the project's value, so the resource follows the global default again — only an explicit clear may do that.
-      for (const name of specFields) {
-        const control = form.elements[name], text = control.value.trim();
-        if (releasing) control.machineReleaseIfAccepted?.();
-        // A refused entry is checked first, so it is reported instead of being read as「no change」(review of #903).
-        // The value is validated here too: as text the field no longer has min/max/step for the browser to enforce.
-        const reason = control.machineValueError?.(text) ?? '';
-        if (control.dataset.invalidNumber === '1' || reason)
-          throw new Error(`${names[name]}：${reason || '这个字段只能填数字'}`);
-        const value = text === '' ? null : Number(text);
-        if (value !== (own(name) ?? null)) spec[name] = value;
-      }
-      if (form.elements.egress.checked !== (shown.network_policy === 'internet egress')) spec.egress = form.elements.egress.checked;
-    }
     const packages = [...new Set(form.elements.packages.value.split(/[\s,]+/).filter(Boolean))];
     if (packages.slice().sort().join(' ') !== [...(shown.packages || [])].sort().join(' ')) spec.packages = packages;
     const env = parseEnv(form.elements.env.value); if (envText(env) !== envText(shown.env)) spec.env = env;
@@ -208,8 +212,8 @@ function machineSection(globalSettings = false) {
     if (form.elements.rebuild?.checked) spec.rebuild = true;
     return spec;
   };
-  const form = settingsForm('配置', nodes, async (form, progress) => {
-    const spec = readSpec(form, true);
+  const form = settingsForm('构建与预编译配置', nodes, async (form, progress) => {
+    const spec = readSpec(form);
     if (!Object.keys(spec).length) return '没有改动';
     progress(spec.packages !== undefined || spec.setup_script !== undefined || spec.rebuild ? '正在提交配置并触发预编译镜像构建…' : '正在按新配置更新虚拟电脑…');
     const saved = await api(`/api/environments/${current.id}/configure`, 'POST', { operation_id: operationId(), generation: environment.environment.generation, spec });
@@ -241,34 +245,23 @@ function machineSection(globalSettings = false) {
     finally { reread.disabled = false; }
   }, 'quiet');
   const canEdit = editable && !unread;
-  const heading=form.querySelector('h3'),toolbar=element('div','','heading');heading.replaceWith(toolbar);
-  // When the unified bar is present,「重新读取」lives directly in the save bar. Otherwise keep it next to the heading for recovery.
+  const heading = form.querySelector('h3'), toolbar = element('div', '', 'heading'); heading.replaceWith(toolbar);
   if (!canEdit) toolbar.append(heading, reread);
   else toolbar.append(heading);
   toolbar.after(sourceReadError);
-  if(unread)toolbar.after(note('已保存的机器配置读取失败，不能区分项目自己的值和默认值。请重新读取配置后保存。'));
-  const concurrency = globalSettings ? null : concurrencyForm();
-  const nodeBinding = globalSettings ? null : nodeBindingCard(isSuper);
-  const projectTools = globalSettings ? null : projectToolsCard(canConfigure);
-  const cliConfig = globalSettings ? null : cliConfigCard(canConfigure);
+  if (unread) toolbar.after(note('已保存的机器配置读取失败，不能区分项目自己的值和默认值。请重新读取配置后保存。'));
+  const concurrency = concurrencyForm();
   const page = element('div', '', 'machine-settings');
-  if (concurrency) page.append(concurrency);
-  if (nodeBinding) page.append(nodeBinding);
-  page.append(form);
-  if (sshCard) page.append(sshCard);
-  if (projectTools) page.append(projectTools);
-  if (cliConfig) page.append(cliConfig);
+  page.append(concurrency, form, sshSummary, projectTools);
   if (canEdit) {
-    attachUnifiedSettingsBar(page, [form, concurrency].filter(Boolean), {
-      dirty: () => form.settingDirty() || !!(concurrency && concurrency.settingDirty?.()),
+    attachUnifiedSettingsBar(page, [form, concurrency], {
+      dirty: () => form.settingDirty() || !!concurrency.settingDirty?.(),
       advanced: [reread],
     });
-  } else if (concurrency) {
-    // Project administrators (and super administrators while the computer spec is unread) cannot change the computer
-    // spec, but they may still change「同时运行的任务」: give that form the same bar on its own.
+  } else {
     attachUnifiedSettingsBar(page, [concurrency]);
   }
-  return [status, page];
+  return [tabs, status, page];
 }
 
 // #1380: Per-project compute node binding card inside「机器配置」.
@@ -982,12 +975,15 @@ function preparationCard(pc, known = true, canConfigure = false) {
 // Keeps machine and activity status current while the section is open: environment every 5 s, live stats with it.
 let projectStatusRead = 0;
 async function refreshProjectStatus(token) {
-  clearTimeout(projectTimer); if (token !== renderToken || !['machine', 'activity'].includes(current?.section)) return;
-  const target=current,id=target.id,section=target.section,address=location.hash,read=++projectStatusRead;
+  clearTimeout(projectTimer);
+  if (token !== renderToken || !['machine', 'activity'].includes(current?.section)) return;
+  if (current.section === 'machine' && projectQueryParams().get('tab') === 'secrets') return;
+  const target=current,id=target.id,section=target.section,tab=projectQueryParams().get('tab')||'',read=++projectStatusRead;
   const settled=promise=>promise.then(value=>({value}),error=>({error}));
   const [environment, stats] = await Promise.all([settled(api('/api/environments/' + id)),
     section === 'machine' ? settled(api(`/api/environments/${id}/stats`).then(r => r.stats)) : {value:null}]);
-  if (token !== renderToken || read!==projectStatusRead || current!==target || location.hash!==address) return;
+  const currentTab = projectQueryParams().get('tab') || '';
+  if (token !== renderToken || read!==projectStatusRead || current!==target || current.section!==section || (section === 'machine' && currentTab !== tab)) return;
   // These manager answers describe the computer/service, not the signed-in actor's project access.
   const managerStatsError=stats.error&&['project_not_registered','unauthorized','resource_ownership_mismatch'].includes(stats.error.code);
   const errors=[environment.error,managerStatsError?null:stats.error],revoked=errors.find(err=>err&&[401,403].includes(err.status))||(target.environment&&errors.find(err=>err?.status===404));

@@ -19,7 +19,7 @@ test('dispatch records show retained retry evidence without a terminal attempt c
       error: JSON.stringify({ code: 'dispatch_option_not_offered', detail: 'continue:nothing' }), next_run_at: Date.parse('2026-11-16T10:20:00.000Z'), at: '2026-11-16T10:05:00.000Z' });
     for (const attempt of [3,6,8]) h.store.run('INSERT INTO dispatch_failures VALUES(?,?,?,?,?,?)','answer',attempt,'2026-11-16T10:10:00.000Z',JSON.stringify({code:'dispatch_option_not_offered',detail:'continue:nothing'}),Date.parse('2026-11-16T10:20:00.000Z'),attempt%3===0?1:0);
     await page.setViewportSize({ width: 1440, height: 900 });
-    await page.goto(h.admin + '/#/projects/101/roles/manager');
+    await page.goto(h.admin + '/#/projects/101/activity');
     await page.getByLabel('用户名', { exact: true }).fill('administrator'); await page.getByLabel('密码', { exact: true }).fill(password); await page.getByRole('button', { name: '登录', exact: true }).click();
     const reader = page.getByRole('region', { name: 'Manager 分派记录', exact: true });
     await expect(reader.locator('[data-dispatch-event]')).toHaveCount(2);

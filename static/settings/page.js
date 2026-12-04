@@ -285,7 +285,7 @@ const settingsCards = {
     const message = element('p', '', 'view-error'), actions = element('div', '', 'actions form-actions'), submit = element('button', '保存');
     form.className = 'project-form'; form.noValidate = true; submit.type = 'submit'; message.setAttribute('role', 'status'); actions.append(submit);
     form.append(field('每台电脑默认同时运行的任务数', value),
-      note(`取 ${min}–${max}。工作电脑是项目里 Manager、Dev、QA 等工作角色执行任务的虚拟电脑，每个仓库一台；项目在「机器配置」里没有单独设置时使用这个值，超出的任务继续排队。同时运行的任务各用自己的工作目录，共用这台电脑的 CPU、内存和进程数上限。`),
+      note(`取 ${min}–${max}。工作电脑是项目里 Manager、Dev、QA 等工作角色执行任务的虚拟电脑，每个仓库一台；项目在「运行环境」里没有单独设置时使用这个值，超出的任务继续排队。同时运行的任务各用自己的工作目录，共用这台电脑的 CPU、内存和进程数上限。`),
       message, actions);
     form.addEventListener('submit', async event => {
       event.preventDefault(); message.className = 'view-error'; announceSave(message, '', false);

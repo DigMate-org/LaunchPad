@@ -72,7 +72,7 @@ test('client details keep their own identity and bounded records across refresh,
       await page.setViewportSize({width,height:1000});await noOverflow(page);
     }
     await page.reload();await expect(detail).toContainText(own.client.id);
-    await page.getByRole('link',{name:'返回客户端列表',exact:true}).click();await expect(page).toHaveURL(/\/101\/external$/);
+    await page.getByRole('link',{name:'返回客户端列表',exact:true}).click();await expect(page).toHaveURL(/\/101\/members\?tab=external$/);
     await page.goBack();await expect(detail).toContainText(own.client.id);expect(errors).toEqual([]);
   }finally{await cleanup(h);}
 });
@@ -92,7 +92,7 @@ test('grant-only activity and mixed timestamp ordering stay accurate, and deleti
     h.store.run('UPDATE external_grants SET created_at=? WHERE id=?',grantTime-120000,grant.value.grant_id);
     await page.reload();await expect(latest).toContainText('转发');
     await detail.getByRole('button',{name:'删除',exact:true}).click();await page.getByRole('dialog').getByRole('button',{name:'删除',exact:true}).click();
-    await expect(page).toHaveURL(/\/projects\/101\/external$/);await expect(page.getByRole('heading',{name:'客户端详情',exact:true})).toHaveCount(0);
+    await expect(page).toHaveURL(/\/projects\/101\/members\?tab=external$/);await expect(page.getByRole('heading',{name:'客户端详情',exact:true})).toHaveCount(0);
     await expect(page.getByRole('button',{name:'新增客户端',exact:true})).toBeVisible();
   }finally{await cleanup(h);}
 });
@@ -122,7 +122,7 @@ test('a cancelled subscription response cannot reopen its secret in another proj
     });
     await page.getByRole('button',{name:'新增转发订阅',exact:true}).click();await page.getByLabel('订阅名称',{exact:true}).fill('Late secret');await page.getByLabel('接收 URL',{exact:true}).fill('https://receiver.invalid/late');await save(page);
     await expect.poll(()=>!!secret).toBe(true);await page.getByRole('button',{name:'取消',exact:true}).click();
-    await page.evaluate(()=>{location.hash='#/projects/202/external';});await expect(page.locator('.project-head h1')).toHaveText('外部执行');await expect(page.locator('#console-context')).toHaveText('fixture / project-202 / 外部执行');await expect(page.getByRole('button',{name:'新增转发订阅',exact:true})).toBeVisible();
+    await page.evaluate(()=>{location.hash='#/projects/202/external';});await expect(page.locator('.project-head h1')).toHaveText('成员与集成');await expect(page.locator('#console-context')).toHaveText('fixture / project-202 / 成员与集成');await expect(page.getByRole('button',{name:'新增转发订阅',exact:true})).toBeVisible();
     release();await page.unrouteAll({behavior:'wait'});
     await expect(page.getByRole('dialog',{name:'一次性凭据'})).not.toBeVisible();await expect(page.locator('#external-secret')).toHaveValue('');
     expect(await page.content()).not.toContain(secret);expect(h.store.get("SELECT count(*) n FROM external_subscriptions WHERE name='Late secret'").n).toBe(1);
@@ -208,7 +208,7 @@ test('全局仅一套说明，选择客户端复制含轮询的指令；地址�
     const doc=await page.request.get(h.adminBase+'/docs/external-token-api.md');expect(doc.status()).toBe(200);expect(await doc.text()).toContain('# token-poll');
     await page.setViewportSize({width:1365,height:1000});await noOverflow(page);
     await page.setViewportSize({width:390,height:844});await noOverflow(page);await visibleButton(page,guide.getByRole('button',{name:'复制给我的 AI agent',exact:true}));
-    await panel.getByRole('link',{name:'配置项目外部执行',exact:true}).first().click();await expect(page).toHaveURL(/\/projects\/101\/external$/);
+    await panel.getByRole('link',{name:'配置项目外部执行',exact:true}).first().click();await expect(page).toHaveURL(/\/projects\/101\/members\?tab=external$/);
     await expect(page.locator('#project-page .external-guide')).toHaveCount(1);
     await expect(page.locator('#project-page .external-guide').getByRole('button',{name:'复制给我的 AI agent',exact:true})).toBeVisible();
     await consoleNavigate(page,'外部执行端');await expect(guide).toHaveCount(1);
@@ -295,7 +295,7 @@ test('项目说明原页展开收起并复制当前项目客户端，刷新读�
     expect(requests).toContain('/api/external/settings');expect(requests).not.toContain('/api/external/clients');
     await page.setViewportSize({width:1365,height:1000});await noOverflow(page);
     await guide.locator(':scope > summary').click();await expect(copy).toBeHidden();await expect(guide).not.toHaveAttribute('open','');
-    await expect(page).toHaveURL(/\/projects\/101\/external$/);
+    await expect(page).toHaveURL(/\/projects\/101\/members\?tab=external$/);
     await guide.locator(':scope > summary').click();await expect(copy).toBeVisible();await expect(select).toHaveValue(b.client.id);
     await page.setViewportSize({width:390,height:844});await noOverflow(page);await visibleButton(page,copy);
     await guide.locator(':scope > summary').focus();await guide.locator(':scope > summary').press('Enter');await expect(copy).toBeHidden();await noOverflow(page);
@@ -305,7 +305,7 @@ test('项目说明原页展开收起并复制当前项目客户端，刷新读�
     h.store.run("DELETE FROM settings WHERE key='external_token_audience'");await page.reload();
     await expect(guide).toContainText('兑换地址尚未配置');await copy.click();const missing=await page.evaluate(()=>navigator.clipboard.readText());expect(missing).toContain('兑换地址尚未配置');expect(missing).not.toContain(updated);
     await page.evaluate(()=>Object.defineProperty(navigator,'clipboard',{configurable:true,value:{writeText:async()=>{throw new Error('unavailable');}}}));
-    await copy.click();await expect(guide.getByLabel('可手动复制的接入指令')).toHaveValue(missing);await expect(page).toHaveURL(/\/projects\/101\/external$/);
+    await copy.click();await expect(guide.getByLabel('可手动复制的接入指令')).toHaveValue(missing);await expect(page).toHaveURL(/\/projects\/101\/members\?tab=external$/);
   }finally{await cleanup(h);}
 });
 

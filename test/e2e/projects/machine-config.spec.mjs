@@ -25,8 +25,8 @@ async function fixture() {
     return { h, password, manager, close };
   } catch (err) { await close(); throw err; }
 }
-async function login(page, f) {
-  await page.goto(f.h.admin + '/#/projects/101/machine');
+async function login(page, f, hash = '/#/projects/101/admin?tab=compute') {
+  await page.goto(f.h.admin + hash);
   await page.getByLabel('用户名', { exact: true }).fill('administrator');
   await page.getByLabel('密码', { exact: true }).fill(f.password);
   await page.getByRole('button', { name: '登录', exact: true }).click();
@@ -37,16 +37,15 @@ const configField = (page, name) => page.locator('.machine-config-field').filter
 test('each machine field names its own source and target, and the same groups remain usable at six widths', async ({ page }) => {
   const f = await fixture(), errors = []; page.on('pageerror', err => errors.push(err.message));
   try {
-    await login(page, f);
-    await expect(configField(page, 'CPU（核）')).toContainText('已保存来源：项目控制台');
-    await expect(configField(page, '内存（MB）')).toContainText('已保存来源：全局默认');
-    await expect(configField(page, '内存（MB）')).toContainText('配置目标 16384 · 电脑报告 16384');
-    await expect(configField(page, '进程数上限')).toContainText('已保存来源：全局默认');
+    // 1. Ordinary #/projects/101/machine keeps build config, secrets entry, and demoted legacy env without super-admin resource overrides.
+    await login(page, f, '/#/projects/101/machine');
+    await expect(page.getByLabel('CPU（核）', { exact: true })).toHaveCount(0);
+    await expect(page.getByLabel('允许访问外网（安装依赖、访问测试地址）', { exact: true })).toHaveCount(0);
     await expect(page.locator('.machine-config-impact')).toContainText('工作卷、笔记和代次保留');
-    await expect(page.locator('.machine-config-card')).toContainText('仓库里的 .bot/computer.yaml 不再读取');
+    await expect(page.locator('.machine-config-card')).toContainText('.bot/computer.yaml');
     await expect(page.locator('#project-page')).not.toContainText('仓库文件');
     await expect(page.getByTestId('machine-secrets-entry')).toBeVisible();
-    await expect(page.getByTestId('machine-secrets-link')).toHaveAttribute('href', '#/projects/101/secrets');
+    await expect(page.getByTestId('machine-secrets-link')).toHaveAttribute('href', '#/projects/101/machine?tab=secrets');
     const legacyFold = page.getByTestId('machine-legacy-env');
     await expect(legacyFold).toBeVisible();
     expect(await legacyFold.evaluate(el => el.open)).toBe(false);
@@ -54,23 +53,37 @@ test('each machine field names its own source and target, and the same groups re
     expect(await legacyFold.evaluate(el => el.open)).toBe(true);
     for (const width of [320, 390, 768, 1024, 1440, 1920]) {
       await page.setViewportSize({ width, height: 1000 });
-      for (const name of ['资源上限', '软件与初始化', '网络与运行变量', '保存影响']) await expect(page.getByRole('heading', { name, exact: true })).toBeVisible();
+      for (const name of ['软件与初始化', '运行变量与兼容环境变量', '保存影响']) await expect(page.getByRole('heading', { name, exact: true })).toBeVisible();
       expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
       await page.getByLabel('容器兼容环境变量', { exact: true }).fill('MODE=test');
       await expect(page.locator('.machine-config-draft')).toContainText('容器兼容环境变量');
     }
-    await page.getByLabel('CPU（核）', { exact: true }).fill('4');
-    await expect(page.locator('.machine-config-draft')).toContainText('CPU');
-    await expect(configField(page, 'CPU（核）')).toContainText('配置目标 3');
-    await page.getByRole('button', { name: '刷新电脑状态', exact: true }).click();
-    await expect(page.getByLabel('CPU（核）', { exact: true })).toHaveValue('4');
-    await expect(page.locator('.machine-config-draft')).toContainText('CPU');
     await consoleSave(page).click();
     await expect(page.locator('#project-page')).toContainText('已保存，虚拟电脑已按新配置重建');
     await page.reload();
     await expect(page.getByTestId('machine-legacy-env')).toContainText('已配置 1 项');
     expect(await page.getByTestId('machine-legacy-env').evaluate(el => el.open)).toBe(true);
     await expect(page.getByLabel('容器兼容环境变量', { exact: true })).toHaveValue('MODE=test');
+
+    // 2. Super-admin resource & egress overrides live cleanly in #/projects/101/admin?tab=compute.
+    await page.setViewportSize({ width: 1440, height: 1000 });
+    await page.goto(f.h.admin + '/#/projects/101/admin?tab=compute');
+    await expect(page.getByTestId('admin-resource-overrides')).toBeVisible();
+    await expect(configField(page, 'CPU（核）')).toContainText('已保存来源：项目控制台');
+    await expect(configField(page, '内存（MB）')).toContainText('已保存来源：全局默认');
+    await expect(configField(page, '内存（MB）')).toContainText('配置目标 16384 · 电脑报告 16384');
+    await expect(configField(page, '进程数上限')).toContainText('已保存来源：全局默认');
+    for (const width of [390, 1440]) {
+      await page.setViewportSize({ width, height: 1000 });
+      for (const name of ['资源上限', '网络访问', '保存影响']) await expect(page.getByRole('heading', { name, exact: true })).toBeVisible();
+      expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+    }
+    await page.getByLabel('CPU（核）', { exact: true }).fill('4');
+    await expect(page.locator('.machine-config-draft')).toContainText('CPU');
+    await expect(configField(page, 'CPU（核）')).toContainText('配置目标 3');
+    await consoleSave(page).click();
+    await expect(page.locator('#project-page')).toContainText('已保存，虚拟电脑已按新配置重建');
+    expect(f.manager.projects.own('101').cpus).toBe(4);
     expect(errors).toEqual([]);
   } finally { await f.close(); }
 });

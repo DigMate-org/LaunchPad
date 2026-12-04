@@ -24,45 +24,61 @@ function rolesConsole() {
     state.redraw = draw;
     let saveRoles = async () => {};
     holder.replaceChildren(); roleDraftStatus = null;
-    const requestedView = new URLSearchParams(location.hash.split('?')[1] || '').get('view');
-    if (!current.item && requestedView === 'skills') {
-      history.replaceState(null, '', `#/projects/${id}/roles?view=library`);
-    }
-    const auxiliaryView = !current.item && (requestedView === 'library' || requestedView === 'skills') ? 'library' : '';
+    const params = projectQueryParams();
+    const requestedTab = params.get('tab') || params.get('view') || '';
+    const activeTab = !current.item && requestedTab === 'manager'
+      ? 'manager'
+      : !current.item && (requestedTab === 'library' || requestedTab === 'skills')
+        ? 'library'
+        : 'team';
     const fields = element('fieldset', '', 'role-editor-fields'); fields.disabled = !!state.busy;
     const role = state.draft.roles.find(role => role.role_id === current.item);
-    // #566: overview is a list; a role (or auxiliary) page only has a back crumb, not a tab strip of every role.
-    const nav = element('nav', '', 'role-nav'); nav.setAttribute('aria-label', '角色列表');
-    if (current.item || auxiliaryView) {
-      const back = element('a', '← 角色列表');
-      back.href = `#/projects/${id}/roles`;
-      back.dataset.testid = 'role-list-link';
-      nav.append(back);
+    const tabs = projectSubTabs('角色与工作流页签', [
+      { key: 'team', label: '团队角色', href: `#/projects/${id}/roles`, testId: 'roles-tab-team' },
+      { key: 'manager', label: 'Manager 提示词与规则', href: `#/projects/${id}/roles?tab=manager`, testId: 'roles-tab-manager' },
+      { key: 'library', label: '技能', href: `#/projects/${id}/roles?tab=library`, testId: 'roles-tab-library' },
+    ], activeTab);
+    holder.append(tabs);
+
+    if (activeTab === 'manager') {
+      fields.append(...managerSection(state.data));
+    } else if (activeTab === 'library') {
+      fields.append(roleSkillLibraryWorkspace(state, draw, { live, failed, repositoryId: id }));
+    } else {
       if (current.item) {
+        const nav = element('nav', '', 'role-nav'); nav.setAttribute('aria-label', '角色列表');
+        const back = element('a', '← 团队角色');
+        back.href = `#/projects/${id}/roles`;
+        back.dataset.testid = 'role-list-link';
         const here = element('a', role ? roleConfigName(role) : current.item);
         here.href = `#/projects/${id}/roles/${current.item}`;
         here.setAttribute('aria-current', 'page');
-        nav.append(here);
-      } else {
-        const libLink = element('a', '技能库');
-        libLink.href = `#/projects/${id}/roles?view=library`;
-        libLink.dataset.testid = 'role-skill-library-link';
-        libLink.setAttribute('aria-current', 'page');
-        nav.append(libLink);
+        nav.append(back, here);
+        holder.append(nav);
       }
-    } else {
-      const libLink = element('a', '技能库'); libLink.href = `#/projects/${id}/roles?view=library`; libLink.dataset.testid = 'role-skill-library-link';
-      nav.append(libLink);
+      if (current.item && !role) {
+        fields.append(note('这个角色已不存在，请在团队角色列表中选择角色。'));
+      } else if (role) {
+        roleDraftStatus = note(roleVersionText(state)); roleDraftStatus.dataset.roleVersion = ''; fields.append(roleDraftStatus);
+        if (role.role_id === 'manager') {
+          const callout = element('div', '', 'manager-tab-callout');
+          callout.dataset.testid = 'manager-tab-callout';
+          const copy = element('div', '', 'manager-tab-callout-copy');
+          copy.append(
+            element('strong', 'Manager 分派提示词与常设规则'),
+            note('这里配置 Manager 角色的模型、后端、权限与预算；分派提示词与常设规则请在独立的「Manager 提示词与规则」页签维护，避免两套保存互相干扰。'),
+          );
+          const linkBtn = element('a', '前往 Manager 提示词与规则 →', 'button-link quiet');
+          linkBtn.href = `#/projects/${id}/roles?tab=manager`;
+          linkBtn.dataset.testid = 'manager-tab-shortcut';
+          callout.append(copy, linkBtn);
+          fields.append(callout);
+        }
+        fields.append(roleSettingsCard(role, state, draw, { live, failed }));
+      } else {
+        fields.append(...roleOverviewCards(state, draw));
+      }
     }
-    if (auxiliaryView === 'library') {
-      fields.append(roleSkillLibraryWorkspace(state, draw, { live, failed, repositoryId: id }));
-    } else if (current.item && !role) fields.append(note('这个角色已不存在，请在概览选择角色。'));
-    else if (role) {
-      roleDraftStatus = note(roleVersionText(state)); roleDraftStatus.dataset.roleVersion = ''; fields.append(roleDraftStatus);
-      if (role.role_id === 'manager') fields.append(...managerSection(state.data));
-      fields.append(roleSettingsCard(role, state, draw, { live, failed }));
-    } else fields.append(...roleOverviewCards(state, draw)); // Defaults included, the list shows the configuration in force (#1068).
-    holder.append(nav);
     const comparison = state.comparison ? roleComparison(state, draw, () => { message.textContent = ''; }) : null;
     saveRoles = async () => {
       if (state.busy || state.conflict) return;
@@ -117,10 +133,11 @@ function rolesConsole() {
     });
     actions.classList.add('role-save');
     state.saveBar = actions;
-    if (auxiliaryView !== 'library' || state.dirty || state.conflict) holder.append(actions);
+    if (activeTab === 'team' || state.dirty || state.conflict) holder.append(actions);
 
-    if (comparison) holder.append(comparison); holder.append(fields);
-    if (comparison && state.focusComparison) {
+    if (activeTab === 'team' && comparison) holder.append(comparison);
+    holder.append(fields);
+    if (activeTab === 'team' && comparison && state.focusComparison) {
       state.focusComparison = false;
       comparison.style.scrollMarginTop = `${Math.ceil(actions.getBoundingClientRect().height) + 16}px`;
       comparison.scrollIntoView({ block: 'start' });

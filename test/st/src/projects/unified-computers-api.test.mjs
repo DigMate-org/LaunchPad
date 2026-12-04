@@ -195,6 +195,7 @@ test('management assistant queries and commands enforce tiered permissions for g
     source_message: 'm4',
   });
   assert.equal(projCfg.state, 'succeeded');
+  assert.equal(projCfg.result.configuration_url, '#/projects/101/machine');
   await f.projects.waitForBuild('101');
   const envAfter = await mgmt.query(memberActor, { operation: 'get_environment', target: { project_id: '101' }, arguments: {} });
   assert.deepEqual(envAfter.environment.computer.packages, ['ffmpeg', 'jq']);
@@ -220,6 +221,34 @@ test('management assistant queries and commands enforce tiered permissions for g
   assert.equal(memberEnv.global_defaults.setup_script, undefined);
   assert.equal(memberEnv.global_defaults.env, undefined);
   assert.equal(memberEnv.env.GLOBAL_FLAG, undefined, 'merged global env values must not leak in top-level computer.env for non-super actors');
+
+  // Super admin resource/egress edits return the super-admin compute tab; software-only edits still point to machine.
+  const envBeforeSuper = await mgmt.query(superActor, { operation: 'get_environment', target: { project_id: '101' }, arguments: {} });
+  const superResourceCfg = await mgmt.submit(superActor, {
+    operation: 'environment.configure',
+    target: { project_id: '101' },
+    arguments: { cpus: 3 },
+    expected_revision: envBeforeSuper.revision,
+    idempotency_key: id(),
+    source_conversation: 'console:c1',
+    source_message: 'm6',
+  });
+  assert.equal(superResourceCfg.state, 'succeeded');
+  assert.equal(superResourceCfg.result.configuration_url, '#/projects/101/admin?tab=compute');
+
+  const envBeforeSoft = await mgmt.query(superActor, { operation: 'get_environment', target: { project_id: '101' }, arguments: {} });
+  const superSoftCfg = await mgmt.submit(superActor, {
+    operation: 'environment.configure',
+    target: { project_id: '101' },
+    arguments: { packages: ['ffmpeg', 'ripgrep'] },
+    expected_revision: envBeforeSoft.revision,
+    idempotency_key: id(),
+    source_conversation: 'console:c1',
+    source_message: 'm7',
+  });
+  assert.equal(superSoftCfg.state, 'succeeded');
+  assert.equal(superSoftCfg.result.configuration_url, '#/projects/101/machine');
+  await f.projects.waitForBuild('101');
 });
 
 test('read-only project reader without config.write cannot configure or cancel builds, and console computer spec stays decoupled from merged globals across async builds', async t => {

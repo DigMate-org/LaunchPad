@@ -15,9 +15,8 @@ async function prepared(page) {
     };
     for (let i = 0; i < 25; i++) add('event-' + String(i).padStart(2, '0'));
     add('created', { decision: 'create', type: 'review.published' }); add('failed', { state: 'failed', decision: null });
-    await page.goto(h.admin + '/#/projects/101/roles/manager');
+    await page.goto(h.admin + '/#/projects/101/activity');
     await page.getByLabel('用户名', { exact: true }).fill('administrator'); await page.getByLabel('密码', { exact: true }).fill(password); await page.getByRole('button', { name: '登录', exact: true }).click();
-    await expect(promptReading(page, 'Manager 提示词')).toBeVisible();
     const reader = page.getByRole('region', { name: 'Manager 分派记录', exact: true }); await expect(reader.locator('[data-dispatch-event]')).toHaveCount(20);
     return { h, admin, add, reader };
   } catch (error) { await h.stop(); throw error; }
@@ -105,7 +104,7 @@ test('a late detail for one project cannot appear in another project', async ({ 
     const gate = new Promise(resolve => release = resolve);
     await page.route('**/api/repositories/101/dispatch/failed', async route => { await gate; await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(old) }); });
     await reader.locator('[data-dispatch-event="failed"]').getByRole('button', { name: '查看分派详情', exact: true }).click();
-    await page.goto(h.admin + '/#/projects/102/roles/manager'); await expect(page.getByRole('region', { name: 'Manager 分派记录', exact: true })).toContainText('当前筛选没有分派记录'); release();
+    await page.goto(h.admin + '/#/projects/102/activity'); await expect(page.getByRole('region', { name: 'Manager 分派记录', exact: true })).toContainText('当前筛选没有分派记录'); release();
     await expect(page.locator('dialog.dispatch-detail')).toHaveCount(1); await expect(detail(page)).toBeHidden(); await expect(page.locator('#project-page')).not.toContainText('Visible event failed');
   } finally { release?.(); await h.stop(); }
 });
@@ -141,4 +140,44 @@ test('cooling-down dispatch exposes paged recovery evidence and an immediate ret
 test('an explicitly cancelled dispatch has no manual retry action and the API cannot revive it',async({page})=>{
  const {h,reader,admin}=await prepared(page);
  try{h.store.run("UPDATE dispatch_events SET state='failed',error=? WHERE id='failed'",JSON.stringify({code:'dispatch_cancelled',detail:'Explicit user stop',terminal:true}));await reader.locator('[data-dispatch-event="failed"]').getByRole('button',{name:'查看分派详情',exact:true}).click();await expect(detail(page)).toContainText('Explicit user stop');await expect(detail(page).getByRole('button',{name:'重试这条分派',exact:true})).toBeHidden();for(const width of [1440,390]){await page.setViewportSize({width,height:900});expect(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth)).toBe(true);}expect((await admin('/api/repositories/101/dispatch/failed/retry','POST',{})).status).toBe(409);expect(h.store.get("SELECT state FROM dispatch_events WHERE id='failed'").state).toBe('failed');}finally{await h.stop();}
+});
+
+test('dispatch filter and detail query updates keep activity environment polling alive', async ({ page }) => {
+  await page.clock.install();
+  const { h, reader } = await prepared(page);
+  let release;
+  try {
+    let envCalls = 0;
+    const heldGate = new Promise(resolve => { release = resolve; });
+    let holdNext = false;
+    await page.route('**/api/environments/101', async route => {
+      envCalls++;
+      if (holdNext) {
+        holdNext = false;
+        await heldGate;
+      }
+      await route.continue();
+    });
+    // Trigger one poll, hold it in flight while opening a dispatch dialog (?dispatch=created mutates location.hash).
+    holdNext = true;
+    await page.clock.runFor(5200);
+    await expect.poll(() => envCalls).toBe(1);
+    await reader.locator('[data-dispatch-event="created"]').getByRole('button', { name: '查看分派详情', exact: true }).click();
+    await expect(page).toHaveURL(/dispatch=created/);
+    await expect(detail(page)).toContainText('Visible event created');
+    // Release the held response while ?dispatch=created is still in location.hash.
+    const heldResponse = page.waitForResponse(r => new URL(r.url()).pathname === '/api/environments/101');
+    release();
+    await heldResponse;
+    // Let refreshProjectStatus() parse JSON and schedule the next 5s projectTimer before advancing the fake clock.
+    await page.clock.runFor(100);
+    const nextPoll = page.waitForResponse(r => new URL(r.url()).pathname === '/api/environments/101');
+    await page.clock.runFor(5200);
+    await nextPoll;
+    expect(envCalls).toBeGreaterThanOrEqual(2);
+    await detail(page).getByRole('button', { name: '关闭分派详情', exact: true }).click();
+  } finally {
+    release?.();
+    await h.stop();
+  }
 });

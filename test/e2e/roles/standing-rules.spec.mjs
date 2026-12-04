@@ -12,24 +12,29 @@ test('the standing rules card shows the built-in rules, saves an edited list, an
     h.store.run(`INSERT INTO dispatch_events(id,repository_id,event_key,type,source,object_type,object_number,summary,facts,options,state,decision,reason,result,rule,attempts,created_at,decided_at)
       VALUES('ruled','101','ruled','issue.opened','github','issue',5,'Issue 打开：Parser drops the last line #5','{}','[]','decided','create','常设规则：新 Issue 交给 Issue 检视。','{"created":[],"continued":[],"declined":[]}','{"id":"issue-opened","revision":0}',1,'2026-11-16T10:00:00.000Z','2026-11-16T10:00:00.000Z')`);
     await page.setViewportSize({ width: 1440, height: 900 });
-    await page.goto(h.admin + '/#/projects/101/roles/manager');
+    await page.goto(h.admin + '/#/projects/101/roles?tab=manager');
     await page.getByLabel('用户名', { exact: true }).fill('administrator'); await page.getByLabel('密码', { exact: true }).fill(password);
     await page.getByRole('button', { name: '登录', exact: true }).click();
     const rules = page.locator('[data-overview-anchor="standing-rules"]');
     await expect(rules).toContainText('现在用内置规则');
-    await expect(rules.locator('ul.history li')).toHaveCount(5);
+    await expect(rules.locator('[data-standing-rule-index]')).toHaveCount(5);
     await expect(rules).toContainText('只续接还在进行的任务');
-    const reader = page.getByRole('region', { name: 'Manager 分派记录', exact: true });
-    await expect(reader.locator('[data-dispatch-event="ruled"]')).toContainText('按常设规则 issue-opened（第 0 版）分派，没有调用模型');
+    // Structured toggle & edit: disable the first rule via checkbox and verify JSON stays synced.
+    const firstToggle = rules.getByLabel('启用规则 issue-opened', { exact: true });
+    await expect(firstToggle).toBeChecked();
+    await firstToggle.uncheck();
+    await expect(rules.locator('[data-standing-rule-index="0"]')).toContainText('（停用）');
+    // Advanced JSON mode starts collapsed and can be opened for raw JSON editing.
+    const advanced = rules.getByTestId('standing-rules-advanced');
+    expect(await advanced.evaluate(el => el.open)).toBe(false);
     for (const width of [1440, 390]) {
-      // The card just below the role page's sticky save bar, so its heading is not under the bar.
       await page.setViewportSize({ width, height: width === 390 ? 844 : 900 });
-      await rules.evaluate(element => { element.scrollIntoView({ block: 'start' }); const bar = document.querySelector('.console-save-bar');
-        window.scrollBy(0, element.getBoundingClientRect().top - (bar ? bar.getBoundingClientRect().bottom : 0) - 8); });
+      await rules.scrollIntoViewIfNeeded();
       expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
     }
     await page.setViewportSize({ width: 1440, height: 900 });
-    // A rule that would start development is refused with the reason, and nothing is saved.
+    // Expand Advanced JSON mode: a rule that would start development is refused with the reason, and nothing is saved.
+    await advanced.locator('summary').click();
     const editor = page.getByLabel('常设规则（JSON）', { exact: true });
     await editor.fill(JSON.stringify([{ id: 'dev', event: 'issue.opened', action: 'create', work: 'development.issue', reason: '开发' }]));
     await rules.getByRole('button', { name: '保存常设规则', exact: true }).click();
@@ -39,8 +44,12 @@ test('the standing rules card shows the built-in rules, saves an edited list, an
     await rules.getByRole('button', { name: '保存常设规则', exact: true }).click();
     await expect(page.getByText('已保存常设规则', { exact: true })).toBeVisible();
     await expect(rules).toContainText('项目规则，随 Manager 配置第');
-    await expect(rules.locator('ul.history li')).toHaveCount(1);
+    await expect(rules.locator('[data-standing-rule-index]')).toHaveCount(1);
     expect((await admin('/api/repositories/101/manager')).value.manager.standing_rules.rules.map(rule => rule.id)).toEqual(['pull-request-opened']);
+    // Dispatch records now live in project 运行状态 (#/projects/101/activity).
+    await page.goto(h.admin + '/#/projects/101/activity');
+    const reader = page.getByRole('region', { name: 'Manager 分派记录', exact: true });
+    await expect(reader.locator('[data-dispatch-event="ruled"]')).toContainText('按常设规则 issue-opened（第 0 版）分派，没有调用模型');
     expect(errors).toEqual([]);
   } finally { await h.stop(); }
 });

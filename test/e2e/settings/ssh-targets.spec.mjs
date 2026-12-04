@@ -124,13 +124,14 @@ test('SSH host pool auto-generates keys, decouples save from test, guides public
     const { admin, password } = await setup(h);
     const acc = await account(admin);
     await repository(admin, acc.id, '101');
+    await repository(admin, acc.id, '202');
     await h.projects.reconcile();
 
     const memberRes = await admin('/api/users', 'POST', {
       username: 'proj-admin',
       password: 'ProjectAdminPassword123!',
       role: 'project_admin',
-      repository_ids: ['101'],
+      repository_ids: ['101', '202'],
     });
     expect(memberRes.status).toBe(201);
 
@@ -208,8 +209,8 @@ test('SSH host pool auto-generates keys, decouples save from test, guides public
     await expect(globalRow).toContainText('允许不可信 PR');
     await expect(globalRow).toContainText('已验证启用');
 
-    // 3. Navigate to project machine page, bind global host, and create project-exclusive host WITH jump host!
-    await page.goto(h.admin + '/#/projects/101/machine');
+    // 3. Navigate to project super-admin SSH tab (#/projects/101/admin?tab=ssh), bind global host, and create project-exclusive host WITH jump host!
+    await page.goto(h.admin + '/#/projects/101/admin?tab=ssh');
     const sshCard = page.getByTestId('machine-ssh-targets');
     await expect(sshCard).toBeVisible();
     const bindSection = sshCard.getByTestId('project-ssh-global-bindings');
@@ -273,7 +274,19 @@ test('SSH host pool auto-generates keys, decouples save from test, guides public
         `project machine at ${vp.width}px contrast`).toEqual([]);
     }
 
-    // 4. Verify project_admin sees read-only aliases & status, and ZERO real addresses or public keys!
+    // 3b. Seed an unverified host on project 101 AND an unverified-only project 202 so we prove ordinary machine pages
+    // omit unverified hosts completely and hide the summary card when no verified alias exists (#1555).
+    const draft101 = (await admin('/api/repositories/101/ssh-targets/key-draft', 'POST', { alias: 'pending-101' })).value;
+    expect((await admin('/api/repositories/101/ssh-targets', 'POST', {
+      alias: 'pending-101', address: `dut@127.0.0.1:${sshServer.port}`, draft_key_token: draft101.draft_key_token,
+    })).status).toBe(201);
+    const draft202 = (await admin('/api/repositories/202/ssh-targets/key-draft', 'POST', { alias: 'pending-202' })).value;
+    expect((await admin('/api/repositories/202/ssh-targets', 'POST', {
+      alias: 'pending-202', address: `dut@127.0.0.1:${sshServer.port}`, draft_key_token: draft202.draft_key_token,
+    })).status).toBe(201);
+
+    // 4. Verify project_admin sees ONLY verified aliases on #/projects/101/machine (zero unverified rows / real addresses / buttons),
+    // sees the summary card stay hidden on unverified-only project 202, and cannot open #/projects/101/admin!
     await page.setViewportSize({ width: 1440, height: 960 });
     await page.getByRole('button', { name: '退出登录', exact: true }).click();
     await page.getByLabel('用户名', { exact: true }).fill('proj-admin');
@@ -284,18 +297,34 @@ test('SSH host pool auto-generates keys, decouples save from test, guides public
     await page.goto(h.admin + '/#/settings/ssh-targets');
     await expect(page.locator('#settings-panel')).toBeHidden();
 
+    await page.goto(h.admin + '/#/projects/101/admin?tab=ssh');
+    await expect(page.locator('[data-page-not-found="project"]')).toBeVisible();
+
     await page.goto(h.admin + '/#/projects/101/machine');
-    await expect(sshCard).toBeVisible();
-    await expect(bindSection).toContainText('lab-gw');
-    await expect(ownSection).toContainText('proj-dut');
-    await expect(ownSection).toContainText('经跳板机');
-    await expect(ownSection).toContainText('已验证启用');
-    await expect(sshCard.getByRole('button')).toHaveCount(0);
-    const paText = await sshCard.innerText();
+    const roSummary = page.getByTestId('machine-ssh-readonly-summary');
+    await expect(roSummary).toBeVisible();
+    await expect(roSummary).toContainText('lab-gw');
+    await expect(roSummary).toContainText('proj-dut');
+    await expect(roSummary).toContainText('经跳板机');
+    await expect(roSummary).toContainText('已验证启用');
+    await expect(roSummary.getByRole('button')).toHaveCount(0);
+    const paText = await roSummary.innerText();
+    expect(paText).not.toContain('pending-101');
+    expect(paText).not.toContain('测试连接');
+    expect(paText).not.toContain('待测试');
     expect(paText).not.toContain('127.0.0.1');
     expect(paText).not.toContain(String(sshServer.port));
     expect(paText).not.toContain('bastion');
     expect(paText).not.toContain('ssh-ed25519');
+
+    // Unverified-only project 202 hides the read-only summary card completely (no dead-end "测试连接" guidance).
+    const targets202Loaded = page.waitForResponse(res => res.url().includes('/api/repositories/202/ssh-targets') && res.status() === 200);
+    await page.goto(h.admin + '/#/projects/202/machine');
+    await targets202Loaded;
+    await expect(page.locator('.machine-config-card')).toBeVisible();
+    await expect(page.getByTestId('machine-ssh-readonly-summary')).toBeHidden();
+    await expect(page.locator('#project-page')).not.toContainText('pending-202');
+    await expect(page.locator('#project-page')).not.toContainText('测试连接');
 
     expect(errors).toEqual([]);
   } finally {

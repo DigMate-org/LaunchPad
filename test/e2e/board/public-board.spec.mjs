@@ -294,12 +294,14 @@ test('project board settings customize title, branch lines, thresholds and tab v
     await page.getByRole('dialog').getByRole('button', { name: '清除', exact: true }).click();
     await expect(boardOriginCard).toContainText('未配置（复用控制台域名）');
 
-    // 2. Super admin customizes project board settings on #/projects/101/board.
+    // 2. Super admin customizes project board settings on #/projects/101/members?tab=board (legacy #/projects/101/board redirects).
     await page.goto(f.h.admin + '/#/projects/101/board');
-    await expect(page).toHaveURL(/#\/projects\/101\/board$/);
+    await expect(page).toHaveURL(/#\/projects\/101\/members\?tab=board$/);
     await expect(page.getByRole('heading', { name: '公开状态与访问入口', exact: true })).toBeVisible();
     await expect(page.getByRole('heading', { name: '基础看板配置', exact: true })).toBeVisible();
-    await expect(page.getByRole('button', { name: '关闭公开看板', exact: true })).toBeVisible();
+    // Visibility toggle is strictly isolated inside #/projects/101/admin (#1555).
+    await expect(page.getByRole('button', { name: '关闭公开看板', exact: true })).toHaveCount(0);
+    await expect(page.locator('.project-board-page a[href="#/settings/access"]')).toHaveCount(0);
 
     const maxTitle = 'A'.repeat(64);
     await page.getByLabel('看板副标题 / 部署标签', { exact: true }).fill(maxTitle);
@@ -329,6 +331,10 @@ test('project board settings customize title, branch lines, thresholds and tab v
     await expect(page.getByLabel('看板副标题 / 部署标签', { exact: true })).toHaveValue(maxTitle);
     await expect(page.getByLabel('标识符 #1', { exact: true })).toHaveValue('release-1-2');
     await f.boards.drain();
+
+    // Super admin controls public visibility inside #/projects/101/admin.
+    await page.goto(f.h.admin + '/#/projects/101/admin');
+    await expect(page.getByTestId('admin-board-visibility').getByRole('button', { name: '关闭公开看板', exact: true })).toBeVisible();
 
     // 3. Single-repo public board & /boards/ index render max-length title_label without horizontal overflow at 390px and 1440px,
     // plus customized tab order/visibility, branch lines, and legacy 404 manifest fallback.
@@ -366,10 +372,12 @@ test('project board settings customize title, branch lines, thresholds and tab v
     await page.getByLabel('用户名', { exact: true }).fill('board-editor');
     await page.getByLabel('密码', { exact: true }).fill(editorPassword);
     await page.getByRole('button', { name: '登录', exact: true }).click();
+    await expect(page).toHaveURL(/#\/projects\/101\/members\?tab=board$/);
     await expect(page.getByRole('heading', { name: '基础看板配置', exact: true })).toBeVisible();
     await expect(page.getByRole('button', { name: '关闭公开看板', exact: true })).toHaveCount(0);
     await expect(page.getByRole('button', { name: '开启公开看板', exact: true })).toHaveCount(0);
     await expect(page.locator('.project-board-page a[href="#/settings/access"]')).toHaveCount(0);
+    await expect(page.locator('.project-board-page')).not.toContainText('公开可见性开关由平台超级管理员管理');
     await expect(page.getByLabel('看板副标题 / 部署标签', { exact: true })).toHaveValue(maxTitle);
     await page.setViewportSize({ width: 390, height: 844 });
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), 'project-admin-390').toBe(true);

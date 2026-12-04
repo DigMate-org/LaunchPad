@@ -52,9 +52,9 @@ test('a manager outage or absent record is unknown instead of the saved ready st
 
 test('an initially unavailable computer offers explicit configuration recovery after its connection returns',async({page})=>{
   const f=await fixture();
-  try{f.state.offline=true;await login(page,f);await expect(page.getByLabel('CPU（核）',{exact:true})).toHaveCount(0);
+  try{f.state.offline=true;await login(page,f);await expect(page.getByLabel('额外系统软件包',{exact:true})).toHaveCount(0);
     f.state.offline=false;await page.getByRole('button',{name:'刷新电脑状态',exact:true}).click();await expect(observation(page)).toHaveText('就绪');
-    await page.getByRole('button',{name:'重新读取电脑配置',exact:true}).click();await expect(page.getByLabel('CPU（核）',{exact:true})).toBeVisible();
+    await page.getByRole('button',{name:'重新读取电脑配置',exact:true}).click();await expect(page.getByLabel('额外系统软件包',{exact:true})).toBeVisible();
   }finally{await f.close();}
 });
 
@@ -73,14 +73,14 @@ test('missing metrics remain unknown, old samples are marked stale, and a read o
 
 test('status refresh preserves form drafts, expanded logs, focus and position while stale page responses are discarded',async({page})=>{
   const f=await fixture();let release=()=>{};
-  try{await login(page,f);const cpu=page.getByLabel('CPU（核）',{exact:true});await cpu.fill('3');
+  try{await login(page,f);const pkgs=page.getByLabel('额外系统软件包',{exact:true});await pkgs.fill('jq');
     const build=page.locator('#machine-status details').filter({has:page.getByText('构建输出',{exact:true})});await build.locator('summary').click();
     const refresh=page.getByRole('button',{name:'刷新电脑状态',exact:true});await refresh.focus();const y=await page.evaluate(()=>scrollY);await page.evaluate(()=>refreshProjectStatus(renderToken));
-    await expect(refresh).toBeFocused();await expect(build).toHaveAttribute('open','');await expect(cpu).toHaveValue('3');expect(await page.evaluate(()=>scrollY)).toBe(y);
+    await expect(refresh).toBeFocused();await expect(build).toHaveAttribute('open','');await expect(pkgs).toHaveValue('jq');expect(await page.evaluate(()=>scrollY)).toBe(y);
     const gate=new Promise(resolve=>{release=resolve;});await page.route('**/api/environments/101',async route=>{const response=await route.fetch();await gate;await route.fulfill({response});});
     await page.evaluate(()=>{void refreshProjectStatus(renderToken);});await page.evaluate(()=>{location.hash='#/projects/202/machine';});
-    await expect(page.locator('.project-head h1')).toHaveText('机器配置');await expect(page.locator('#console-context')).toHaveText('fixture / project-202 / 机器配置');await expect(card(page,'机器')).toContainText('8 CPU');release();await page.unrouteAll({behavior:'wait'});
-    await expect(page.locator('.project-head h1')).toHaveText('机器配置');await expect(page.locator('#console-context')).toHaveText('fixture / project-202 / 机器配置');await expect(card(page,'机器')).toContainText('8 CPU');
+    await expect(page.locator('.project-head h1')).toHaveText('运行环境');await expect(page.locator('#console-context')).toHaveText('fixture / project-202 / 运行环境');await expect(card(page,'机器')).toContainText('8 CPU');release();await page.unrouteAll({behavior:'wait'});
+    await expect(page.locator('.project-head h1')).toHaveText('运行环境');await expect(page.locator('#console-context')).toHaveText('fixture / project-202 / 运行环境');await expect(card(page,'机器')).toContainText('8 CPU');
   }finally{release();await f.close();}
 });
 
@@ -107,7 +107,7 @@ test('manager recovery and answered errors remain distinct from an outage in the
     f.state.responseError=false;f.state.liveState='future_state';await page.getByRole('button',{name:'刷新电脑状态',exact:true}).click();
     await expect(observation(page)).toHaveText('未知');
     await expect(page.locator('#computer-action-1')).toBeDisabled();
-    f.state.offline=true;await page.evaluate(()=>{location.hash='#/projects/101/basic';});
+    f.state.offline=true;await page.evaluate(()=>{location.hash='#/projects/101/admin';});
     await expect(page.locator('.project-body [data-project-environment-state]')).toHaveText('电脑待核验');
   }finally{await f.close();}
 });
@@ -115,9 +115,9 @@ test('manager recovery and answered errors remain distinct from an outage in the
 
 test('an absent manager record keeps the saved project and draft when its real stats read is 404',async({page})=>{
   const f=await fixture();
-  try{await login(page,f);const cpu=page.getByLabel('CPU（核）',{exact:true});await cpu.fill('3');f.state.absent=true;
+  try{await login(page,f);const pkgs=page.getByLabel('额外系统软件包',{exact:true});await pkgs.fill('jq');f.state.absent=true;
     await page.getByRole('button',{name:'刷新电脑状态',exact:true}).click();
-    await expect(page.locator('#machine-status')).toBeVisible();await expect(cpu).toHaveValue('3');
+    await expect(page.locator('#machine-status')).toBeVisible();await expect(pkgs).toHaveValue('jq');
     await expect(observation(page)).toHaveText('未知');
     await expect(card(page,'软件安装与初始化')).toContainText('初始化状态未知');
     await expect(card(page,'软件安装与初始化')).not.toContainText('没有初始化脚本');

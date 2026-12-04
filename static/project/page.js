@@ -2,12 +2,15 @@ let current = null, projectTimer = null, renderToken = 0;
 function leaveProjectPage() { clearTimeout(projectTimer); renderToken++; $('project-page').replaceChildren(); }
 // Loads the project once per visit and re-renders the active section; status cards refresh on their own.
 async function renderProject(route) {
-  if (route.section === 'notes') { route = { ...route, section: 'knowledge' }; history.replaceState(null, '', `#/projects/${route.id}/knowledge`); }
-  const legacyFocus = legacyProjectSections[route.section];
-  if (legacyFocus !== undefined) {
-    route = { ...route, section: 'roles', item: null };
-    history.replaceState(null, '', `#/projects/${route.id}/roles`);
+  const normalized = typeof normalizeProjectHash === 'function' ? normalizeProjectHash(location.hash) : null;
+  if (normalized) {
+    if (normalized.focus) pendingProjectFocus = normalized.focus;
+    history.replaceState(history.state, '', normalized.hash);
+    const reparsed = projectRoute(normalized.hash);
+    if (reparsed) route = reparsed;
   }
+  const focusAnchor = pendingProjectFocus || null;
+  pendingProjectFocus = null;
   const token = ++renderToken, page = $('project-page'); clearTimeout(projectTimer);
   if (current?.id !== route.id || current.globalSettings) { current = { id: route.id, shownSection: route.section }; page.replaceChildren(projectLoadingState(route.section)); }
   // #697: another page of the same project shows that page's loading state at once. Keeping the previous page until
@@ -16,7 +19,7 @@ async function renderProject(route) {
   // The comparison is with the page on screen (shownSection), which includes another page's pending loading state:
   // current.section only changes once loadProject() answers, so going back mid-read would otherwise look like a refresh.
   else if (current.repository && route.section !== current.shownSection && !(typeof knowledgeUnsaved === 'function' && knowledgeUnsaved())) { current.shownSection = route.section; page.replaceChildren(projectHeader(route.section), projectLoadingBody(route.section)); if (typeof syncConsoleShell === 'function') syncConsoleShell(); }
-  if (legacyFocus) current.focusAnchor = legacyFocus;
+  if (focusAnchor) current.focusAnchor = focusAnchor;
   try { await loadProject(route.id,route.section); } catch (err) {
     if (token !== renderToken) return;
     if ([401,403].includes(err.status)) {
@@ -51,24 +54,27 @@ async function renderProject(route) {
     if (token === renderToken && typeof syncConsoleShell === 'function') syncConsoleShell();
     return;
   }
-  const known = projectSections.some(([key, , superOnly]) => key === route.section && (!superOnly || me.role === 'super_admin') && (!projectConsolePages.includes(key) || projectConsoleRoute(route)));
+  const known = projectSections.some(([key, , superOnly]) => key === route.section && (!superOnly || isSuperAdminUser()) && (!projectConsolePages.includes(key) || projectConsoleRoute(route)));
   const section = known ? route.section : 'basic';
   // A newly granted or externally created project may not be in the list loaded at login.
   if (!repositories.some(repo => String(repo.id) === String(current.id))) repositories.push(current.repository);
   // #642: an unknown section is not quietly replaced by another page: the address and the content have to agree.
   const missing = section !== route.section; setNotFoundTitle(missing);
-  current.section = missing ? null : section; current.shownSection = route.section; current.item = route.item || null; page.replaceChildren(projectHeader(), projectBody(current.section));
+  current.section = missing ? null : section; current.shownSection = route.section; current.item = route.item || projectQueryParams().get('client') || null; page.replaceChildren(projectHeader(), projectBody(current.section));
   const inboxReturn = typeof inboxReturnLink === 'function' ? inboxReturnLink(current.id) : null;
   if (inboxReturn) page.prepend(inboxReturn);
   if (typeof syncConsoleShell === 'function') syncConsoleShell();
-  // The Manager page draws its cards after reading them; the anchor of an older address is scrolled to once they are there.
+  // The Manager and Basic event sections draw cards asynchronously; defer anchor scrolling until they mount.
   if (current.focusAnchor) { const anchor = current.focusAnchor; current.focusAnchor = null;
     const scroll = () => page.querySelector(`[data-overview-anchor="${CSS.escape(anchor)}"]`)?.scrollIntoView({ block: 'start' });
-    if (section === 'roles') current.managerAnchor = scroll; else scroll(); }
+    if (section === 'roles') current.managerAnchor = scroll;
+    else if (section === 'basic' && anchor === 'project-events') current.eventsAnchor = scroll;
+    else scroll(); }
   // Opening a rule file from the overview, or saving one, brings its card into view.
   if (current.focusRule) { page.querySelector(`[data-rule-path="${CSS.escape(current.focusRule)}"]`)?.scrollIntoView({ block: 'start' }); current.focusRule = null; }
-  if (['machine', 'activity'].includes(section)) refreshProjectStatus(token);
-  if (section === 'triggers' && current.policy.actions_failures_enabled) projectTimer = setTimeout(() => refreshActionsFailureStatus(token), 5000);
+  const activeTab = projectQueryParams().get('tab') || '';
+  if ((section === 'machine' && activeTab !== 'secrets') || section === 'activity') refreshProjectStatus(token);
+  if (section === 'basic' && current.policy.actions_failures_enabled) projectTimer = setTimeout(() => refreshActionsFailureStatus(token), 5000);
 }
 // The address of an installed repository nobody has started yet (a bookmark, or a link from elsewhere): it has no project
 // page until it is started, so a super administrator gets that explanation and the 启动 action instead of a bare 404.
@@ -123,9 +129,11 @@ function projectUnavailable(err, route) {
 async function loadProject(id,section=current.section) {
   const superUser = me.role === 'super_admin';
   // Capture the visited object before awaiting: a different project replaces current while this request is in flight.
-  const overview = section === 'overview' || projectConsolePages.includes(section), target = current;
+  const knownSection = projectSections.some(([key, , superOnly]) => key === section && (!superOnly || superUser));
+  const overview = section === 'overview' || projectConsolePages.includes(section) || !knownSection, target = current;
   const [repo, environment, installed, rules, models] = await Promise.all([api('/api/repositories/' + id), overview ? null : api('/api/environments/' + id).catch(() => null), superUser ? api('/api/installations').catch(() => null) : null, overview ? null : api('/api/repositories/'+id+'/rules').catch(()=>null), overview ? null : api(superUser ? '/api/models' : '/api/models?repository_id='+id).catch(()=>null)]);
-  const external=section==='external'?await loadExternalProject(id):null;
+  const activeTab = projectQueryParams().get('tab') || '';
+  const external = section === 'members' && activeTab === 'external' ? await loadExternalProject(id) : null;
   Object.assign(target, { external, repository: repo.repository, canConfigure: repo.can_configure, policy: repo.policy, actionsFailures: repo.actions_failures, actionsFailuresSeenAt: new Date().toISOString(), actionsFailuresRead: null, actionsFailuresDelay: 0, concurrencyDefault: repo.task_concurrency_default, environment, environmentReadError:'', installed: installed?.repositories.find(r => r.id === id) || null, rules:rules?.rules,
     models:(models?.models||[]).filter(model=>model.repository_id===null||model.repository_id===id) });
 }
@@ -170,7 +178,9 @@ function projectHeader(section = current.section) {
     const actions = element('div', '', 'actions'), github = link(`https://github.com/${current.repository.full_name}`, 'GitHub', 'button-link btn-secondary');
     github.setAttribute('aria-label', '在 GitHub 打开'); actions.append(github);
     head.append(actions);
-  } else if (section === 'basic') head.append(button('刷新项目设置', () => reloadProject().catch(error), 'btn-secondary'));
+  } else if (section === 'basic' || (section === 'admin' && !['compute', 'ssh'].includes(projectQueryParams().get('tab') || ''))) {
+    head.append(button('刷新项目设置', () => reloadProject().catch(error), 'btn-secondary'));
+  }
   return head;
 }
 function projectSettingsNav(section) {
@@ -181,12 +191,22 @@ function projectSettingsNav(section) {
     if (key === section) item.setAttribute('aria-current', 'page');
     nav.append(item);
   }
+  if (isSuperAdminUser()) {
+    const label = element('span', t('nav.project_super_settings_group'), 'console-nav-label project-super-nav-label');
+    nav.append(label);
+    for (const [key, caption] of projectSuperSettingsSections) {
+      const item = element('a', caption); item.href = `#/projects/${current.id}/${key}`;
+      item.dataset.testid = `project-nav-${key}`;
+      if (key === section) item.setAttribute('aria-current', 'page');
+      nav.append(item);
+    }
+  }
   return nav;
 }
 function projectNav(section) {
-  return projectSettingsSections.some(([key]) => key === section) ? projectSettingsNav(section) : null;
+  return isProjectSettingsSection(section) ? projectSettingsNav(section) : null;
 }
-const projectSectionCaption = section => projectSections.find(([key]) => key === section)?.[1] || null;
+const projectSectionCaption = section => projectSections.find(([key, , superOnly]) => key === section && (!superOnly || isSuperAdminUser()))?.[1] || null;
 // #697: the loading state names the page being opened, so the reader sees the click took effect.
 function projectLoadingState(section) {
   const caption = projectSectionCaption(section);
@@ -204,7 +224,7 @@ function projectBody(section) {
   const nav = projectNav(section); if (nav) body.append(nav);
   if (current.flash) { const flash = element('p', current.flash, 'view-success flash'); flash.setAttribute('role', 'status'); content.append(flash); current.flash = null; }
   if (!section) content.append(pageNotFoundState(current.id));
-  else content.append(...({ overview: workspaceOverview, basic: basicSection, triggers: projectTriggersSection, machine: machineSection, secrets: secretsSection, model: modelsSection, release: releaseSection, schedules: schedulesSection, knowledge: knowledgeSection, roles: rolesSection, external: externalSection, members: membersSection, board: projectBoardSection, activity: activitySection }[section])());
+  else content.append(...({ overview: workspaceOverview, basic: basicSection, machine: machineSection, model: modelsSection, release: releaseSection, schedules: schedulesSection, knowledge: knowledgeSection, roles: rolesSection, members: membersSection, admin: projectAdminSection, activity: activitySection }[section])());
   body.append(content); return body;
 }
 const patchPolicy = changes => Object.keys(changes).length ? api(`/api/repositories/${current.id}/policy`, 'PATCH', changes) : Promise.resolve();

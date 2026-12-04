@@ -25,12 +25,16 @@ test('project secrets page manages environments, pending values, secret rotation
   const secretRotated = 'e2e_secret_deploy_rotated_gamma_7733';
 
   try {
-    // 1. Navigate from real project settings route into 「环境与密钥」 at 1440px.
+    // 1. Navigate from real project settings route into 「运行环境 → 环境与密钥」 at 1440px, and verify legacy #/projects/101/secrets redirect.
     await page.setViewportSize({ width: 1440, height: 900 });
     await login(page, f, '/#/projects/101/basic');
-    await page.locator('#console-secondary-nav .project-nav').getByRole('link', { name: '环境与密钥', exact: true }).click();
-    await expect(page).toHaveURL(/#\/projects\/101\/secrets$/);
+    await page.locator('#console-secondary-nav .project-nav').getByRole('link', { name: '运行环境', exact: true }).click();
+    await page.getByTestId('machine-tab-secrets').click();
+    await expect(page).toHaveURL(/#\/projects\/101\/machine\?tab=secrets$/);
     await expect(page.getByRole('heading', { name: '环境与密钥', level: 2, exact: true })).toBeVisible();
+    // Legacy bookmark redirects cleanly to the in-page tab.
+    await page.goto(f.h.admin + '/#/projects/101/secrets');
+    await expect(page).toHaveURL(/#\/projects\/101\/machine\?tab=secrets$/);
     await expect(page.getByText('尚未配置环境与密钥')).toBeVisible();
 
     // 2. Create environment `staging` with 3 variables: filled secret, name-only pending secret, and plain variable.

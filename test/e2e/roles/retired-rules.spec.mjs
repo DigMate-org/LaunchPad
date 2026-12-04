@@ -46,8 +46,7 @@ test('an upgraded project shows its imported .bot/ files as deletable, its label
     await page.getByLabel('检视标签', { exact: true }).scrollIntoViewIfNeeded();
 
     await page.setViewportSize({ width: 1440, height: 900 });
-    await page.goto(h.admin + '/#/projects/101/roles');
-    await goRolePage(page, { role: 'Manager' });
+    await page.goto(h.admin + '/#/projects/101/roles?tab=manager');
     const skills = page.getByRole('table', { name: '仓库 skill', exact: true });
     await expect(page.getByRole('heading', { name: '仓库 skill', exact: true })).toHaveCount(1);
     await expect(skills).toContainText('.agents/skills/ci/SKILL.md');

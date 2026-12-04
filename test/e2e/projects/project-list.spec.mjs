@@ -1,8 +1,8 @@
 import { switchConsoleProject } from '../helpers/console-scope-picker.mjs';
 import { TaskEngine } from '../../../dist/agent/engine.js';
 import {test,expect} from '@playwright/test';
-import { openProjectDanger } from '../helpers/open-basic-folds.mjs';
 import { clickGlobalProjectAction } from '../helpers/global-project-actions.mjs';
+import { consoleSave } from '../helpers/console-save.mjs';
 import { clickAccountMenuEntry } from '../helpers/console-navigation.mjs';
 import { rmSync } from 'node:fs';
 import {harness,setup,account,repository,testPassword} from '../../fixtures/helpers.mjs';
@@ -114,7 +114,8 @@ test('project list shows progress while settings own mutations and project admin
     await expect(row).toContainText('执行中 1');await expect(row.getByRole('switch')).toHaveCount(0);
     await expect(row.getByRole('button',{name:'禁用',exact:true})).toHaveCount(0);
     await row.getByRole('button',{name:'设置',exact:true}).click();
-    await openProjectDanger(page);
+    await expect(page.getByRole('button',{name:'禁用项目',exact:true})).toHaveCount(0);
+    await page.getByTestId('project-nav-admin').click();
     await expect(page.getByRole('button',{name:'禁用项目',exact:true})).toBeVisible();
     await page.goto(h.admin+'/#/settings/projects');
     const globalRow=page.locator('.global-project-row[data-key="101"]');
@@ -126,9 +127,8 @@ test('project list shows progress while settings own mutations and project admin
       await member.goto(h.admin+'/#/projects');await member.getByLabel('用户名',{exact:true}).fill('project-admin');await member.getByLabel('密码',{exact:true}).fill(memberPassword);await member.getByRole('button',{name:'登录',exact:true}).click();
       await expect(member.locator('#rows .row')).toHaveCount(1);
       await member.locator('#rows [data-repository-id="101"]').getByRole('button',{name:'设置',exact:true}).click();
-      await member.getByRole('link',{name:/监听与触发设置/}).click();
       await member.getByLabel('可开 PR',{exact:true}).check();
-      await member.getByRole('button',{name:'保存能力上限',exact:true}).click();
+      await consoleSave(member).click();
       await expect(member.locator('#project-page .flash')).toContainText('已保存');
       expect((await admin('/api/repositories/101')).value.policy.development_enabled).toBe(1);
       expect((await admin('/api/repositories/101')).value.policy.capability_ceiling).toBe('develop');

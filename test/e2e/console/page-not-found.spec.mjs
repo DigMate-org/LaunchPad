@@ -40,11 +40,23 @@ test('#642 未知地址与项目内未知子页显示「找不到这个页面」
       await page.evaluate(() => { location.hash = '#main-content'; }); await expect(page.locator('#rows')).toContainText('fixture/project-101');
       await expect(page.locator('[data-page-not-found]')).toHaveCount(0);
 
-      // An unknown page inside a project: same state, inside the project, with its overview as the way back.
-      for (const address of ['#/projects/101/bogus', '#/projects/101/settings']) {
+      // An unknown page inside a project, or a super-admin-only section for a project_admin: same not-found state, zero super-admin API calls.
+      for (const address of ['#/projects/101/bogus', '#/projects/101/settings', '#/projects/101/admin']) {
+        const adminApis = [];
+        const onAdminReq = req => {
+          const path = new URL(req.url()).pathname;
+          if (/^\/api\/(compute-nodes|users|ssh-targets|installations(?:\/|$)|project-admin-assignments|environments\/101|repositories\/101\/(board|ssh-targets|node))/.test(path)) {
+            adminApis.push(path);
+          }
+        };
+        if (address.endsWith('/admin')) page.on('request', onAdminReq);
         await page.goto(h.admin + '/' + address);
         const inner = page.locator('#project-page [data-page-not-found="project"]');
         await expect(inner.getByRole('heading', { name: '找不到这个页面', exact: true })).toBeVisible();
+        if (address.endsWith('/admin')) {
+          page.off('request', onAdminReq);
+          expect(adminApis, 'project_admin opening #/projects/101/admin must not issue super-admin API calls').toEqual([]);
+        }
         // Compare the address as a plain string: no RegExp is built from it, so no metacharacter needs escaping.
         await expect.poll(() => new URL(page.url()).hash).toBe(address);
         await expect(page.locator('#project-page .project-head h1')).toHaveText('找不到页面');
@@ -58,8 +70,8 @@ test('#642 未知地址与项目内未知子页显示「找不到这个页面」
       await page.locator('#project-page').getByRole('link', { name: '回到项目总览', exact: true }).click();
       await expect(page).toHaveURL(/#\/projects\/101\/overview$/); await expect(page.locator('#project-page [data-page-not-found]')).toHaveCount(0);
       await expect(page.locator('#tabs [aria-current=page]')).toHaveText('项目总览'); await expect(page).toHaveTitle('fixture/project-101 · 项目总览 · launchpad 管理');
-      // A project address with no section still opens 基本设置, as before.
-      await page.goto(h.admin + '/#/projects/101'); await expect(page.locator('#console-secondary-nav .project-nav [aria-current=page]')).toHaveText('基本设置');
+      // A project address with no section still opens 自动化与权限, as before.
+      await page.goto(h.admin + '/#/projects/101'); await expect(page.locator('#console-secondary-nav .project-nav [aria-current=page]')).toHaveText('自动化与权限');
       // A broken project link that is not a project address at all is a top-level not-found.
       for (const address of ['#/projects/abc', '#/projects/101/release-notes']) { await page.goto(h.admin + '/' + address); await expect(state.getByRole('heading', { name: '找不到这个页面', exact: true })).toBeVisible(); }
       expect(errors).toEqual([]); await context.close();

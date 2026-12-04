@@ -37,7 +37,7 @@ test('shared desktop rail and mobile navigation expose real destinations across 
     await expect(page.locator('#tabs').getByRole('button',{name:'仓库事件',exact:true})).toHaveCount(0);
     // Settings categories stay separate from the scope work navigation.
     const projectNav = page.getByRole('navigation', { name: '项目设置类别' });
-    await expect(projectNav.locator('[aria-current=page]')).toHaveText('角色');
+    await expect(projectNav.locator('[aria-current=page]')).toHaveText('角色与工作流');
     await expect(projectNav.getByRole('link',{name:'项目知识',exact:true})).toHaveCount(0);
     await projectNav.getByRole('link',{name:'模型',exact:true}).click();
     await expect(page).toHaveURL(/#\/projects\/101\/model$/);await page.reload();

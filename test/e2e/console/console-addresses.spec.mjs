@@ -27,11 +27,12 @@ test('每个页面都有地址，旧看板与任务地址原地重定向；全�
       await expect(page).toHaveURL(/#\/projects$/);
       await expect(current()).toHaveText('项目');
     }
-    // #1541: #/projects/<id>/board now opens the project settings 看板 category.
+    // #1541, #1555: legacy #/projects/<id>/board redirects cleanly to 成员与集成 → 公开看板.
     await page.goto(h.admin + '/#/projects/101/board');
-    await expect(page).toHaveURL(/#\/projects\/101\/board$/);
+    await expect(page).toHaveURL(/#\/projects\/101\/members\?tab=board$/);
     await expect(current()).toHaveText('项目设置');
-    await expect(page.locator('#console-secondary-nav .project-nav [aria-current=page]')).toHaveText('看板');
+    await expect(page.locator('#console-secondary-nav .project-nav [aria-current=page]')).toHaveText('成员与集成');
+    await expect(page.getByTestId('members-tab-board')).toHaveAttribute('aria-current', 'page');
     // #966: the old delivery-list address is unknown. It shows the existing not-found page and does not read deliveries.
     const eventsRequests = [];
     const noteEvents = request => { if (request.url().includes('/api/events')) eventsRequests.push(request.url()); };

@@ -22,4 +22,5 @@
  * project/details.js
  * project/model-section.js
  * project/schedules-section.js
+ * project/admin.js
  */

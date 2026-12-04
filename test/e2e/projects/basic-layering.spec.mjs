@@ -1,8 +1,6 @@
 import { test, expect } from '@playwright/test';
 import { harness, setup, account, repository } from '../../fixtures/helpers.mjs';
 import { TaskEngine } from '../../../dist/agent/engine.js';
-import { openBasicAdvanced, openProjectDanger, closeBasicFolds } from '../helpers/open-basic-folds.mjs';
-
 
 async function loginBasic(page, h, password) {
   await page.goto(h.admin + '/#/projects/101/basic');
@@ -12,7 +10,7 @@ async function loginBasic(page, h, password) {
   await expect(page.getByLabel('基准分支', { exact: true })).toBeVisible();
 }
 
-test('#570 基本设置首屏只有常用项，技术信息和危险操作默认折叠', async ({ page }) => {
+test('#1555 自动化与权限合并常用策略与事件开关，技术信息与危险操作隔离到超管设置', async ({ page }) => {
   test.setTimeout(90000);
   const h = await harness(undefined, undefined, store => ({ engine: new TaskEngine(store, { call: async () => null }) }));
   try {
@@ -21,43 +19,40 @@ test('#570 基本设置首屏只有常用项，技术信息和危险操作默认
 
     await page.setViewportSize({ width: 1440, height: 900 });
     await loginBasic(page, h, password);
-    await expect(page.getByRole('link', { name: /监听与触发设置/ })).toBeVisible();
-    await expect(page.getByLabel('只读', { exact: true })).toHaveCount(0);
-    await expect(page.getByLabel('可开 PR', { exact: true })).toHaveCount(0);
+    await expect(page.locator('.project-head h1')).toHaveText('自动化与权限');
+    await expect(page.getByLabel('只读', { exact: true })).toBeVisible();
+    await expect(page.getByLabel('可开 PR', { exact: true })).toBeVisible();
     await expect(page.getByLabel('基准分支', { exact: true })).toBeVisible();
-    // Technical identifiers and danger actions are in the document but not on the first screen.
-    await expect(page.getByText('仓库 ID', { exact: true })).toBeHidden();
-    // The labels are first-screen settings (#935); the rule file source list is gone.
+    await expect(page.getByRole('heading', { name: '监听的事件来源', exact: true })).toBeVisible();
+    // Labels stay first-screen settings; retired rule sources and overview summary card are absent.
     await expect(page.getByLabel('检视标签', { exact: true })).toHaveValue('bot-reviewed');
     await expect(page.getByLabel('开发标签', { exact: true })).toHaveValue('bot-develop');
-    // The label an Issue carries while the bot develops it (#1047).
     await expect(page.getByLabel('开发中标签', { exact: true })).toHaveValue('bot-developing');
-    await expect(page.getByRole('button', { name: '禁用项目', exact: true })).toBeHidden();
-    await expect(page.getByRole('button', { name: '删除项目', exact: true })).toBeHidden();
-
-    await openBasicAdvanced(page);
-    await expect(page.getByText('仓库 ID', { exact: true })).toBeVisible();
+    await expect(page.locator('#project-page')).not.toContainText('当前配置一览');
     await expect(page.locator('#project-page')).not.toContainText('规则来源');
-    await expect(page.locator('#project-page')).toContainText('处理账号');
+    // Technical IDs and super-admin danger actions never appear on ordinary project settings.
+    await expect(page.getByText('仓库 ID', { exact: true })).toHaveCount(0);
+    await expect(page.getByRole('button', { name: '禁用项目', exact: true })).toHaveCount(0);
+    await expect(page.getByRole('button', { name: '删除项目', exact: true })).toHaveCount(0);
 
-    await openProjectDanger(page);
+    // Super-admin controls live exclusively under #/projects/101/admin.
+    await page.getByTestId('project-nav-admin').click();
+    await expect(page).toHaveURL(/#\/projects\/101\/admin$/);
     await expect(page.getByRole('button', { name: '禁用项目', exact: true })).toBeVisible();
     await expect(page.getByRole('button', { name: '删除项目', exact: true })).toBeVisible();
-
-    await closeBasicFolds(page);
-    await page.setViewportSize({ width: 390, height: 844 });
-    await page.evaluate(() => window.scrollTo(0, 0));
-    await expect(page.getByLabel('基准分支', { exact: true })).toBeVisible();
-    await expect(page.getByRole('link', { name: /监听与触发设置/ })).toBeVisible();
-    await expect(page.getByLabel('开启 Issue 与 PR 检视', { exact: true })).toHaveCount(0);
+    const techFold = page.getByTestId('admin-tech-info');
+    await expect(techFold).not.toHaveAttribute('open', /.+/);
     await expect(page.getByText('仓库 ID', { exact: true })).toBeHidden();
-    await expect(page.getByRole('button', { name: '禁用项目', exact: true })).toBeHidden();
-    await expect(page.evaluate(() => document.documentElement.scrollWidth)).resolves.toBeLessThanOrEqual(390);
-
-    await openBasicAdvanced(page);
-    await openProjectDanger(page);
+    await techFold.locator('summary').click();
     await expect(page.getByText('仓库 ID', { exact: true })).toBeVisible();
-    await expect(page.getByRole('button', { name: '禁用项目', exact: true })).toBeVisible();
+    await expect(page.locator('#project-page')).toContainText('处理账号');
+
+    // Narrow mobile layout stays clean without horizontal overflow on both pages.
+    await page.setViewportSize({ width: 390, height: 844 });
+    await expect(page.evaluate(() => document.documentElement.scrollWidth)).resolves.toBeLessThanOrEqual(390);
+    await page.goto(h.admin + '/#/projects/101/basic');
+    await expect(page.getByLabel('基准分支', { exact: true })).toBeVisible();
+    await expect(page.getByRole('button', { name: '禁用项目', exact: true })).toHaveCount(0);
     await expect(page.evaluate(() => document.documentElement.scrollWidth)).resolves.toBeLessThanOrEqual(390);
   } finally { await h.stop(); }
 });

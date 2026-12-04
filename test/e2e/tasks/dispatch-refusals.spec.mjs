@@ -18,7 +18,7 @@ test('dispatch records show refusals with their reasons and filtered events with
     add('filtered', { type: 'issue.updated', summary: 'Parser drops the last line #5（mallory）', state: 'filtered', decision: 'ignore', reason: '评论人在仓库里没有角色，也不是作者；外人的评论只有提到 bot 时才交给 Manager。',
       result: JSON.stringify({ filtered: 'outsider_comment' }), at: '2026-11-16T10:05:00.000Z' });
     await page.setViewportSize({ width: 1440, height: 900 });
-    await page.goto(h.admin + '/#/projects/101/roles/manager');
+    await page.goto(h.admin + '/#/projects/101/activity');
     await page.getByLabel('用户名', { exact: true }).fill('administrator'); await page.getByLabel('密码', { exact: true }).fill(password); await page.getByRole('button', { name: '登录', exact: true }).click();
     const reader = page.getByRole('region', { name: 'Manager 分派记录', exact: true });
     await expect(reader.locator('[data-dispatch-event]')).toHaveCount(2);

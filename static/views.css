@@ -203,6 +203,7 @@ label.check{flex-direction:row;align-items:flex-start;gap:8px;font-size:var(--fo
 .ssh-target-table-bind th:nth-child(1){width:22%}.ssh-target-table-bind th:nth-child(2){width:34%}.ssh-target-table-bind th:nth-child(3){width:22%}.ssh-target-table-bind th:nth-child(4){width:22%}
 .ssh-target-table-project th:nth-child(1){width:16%}.ssh-target-table-project th:nth-child(2){width:30%}.ssh-target-table-project th:nth-child(3){width:20%}.ssh-target-table-project th:nth-child(4){width:34%}
 .ssh-target-table-readonly th:nth-child(1){width:26%}.ssh-target-table-readonly th:nth-child(2){width:32%}.ssh-target-table-readonly th:nth-child(3){width:42%}
+.ssh-target-table-summary th:nth-child(1){width:22%}.ssh-target-table-summary th:nth-child(2){width:16%}.ssh-target-table-summary th:nth-child(3){width:28%}.ssh-target-table-summary th:nth-child(4){width:34%}
 @media(max-width:900px){.ssh-target-table thead{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
 .ssh-target-table,.ssh-target-table tbody{display:block}.ssh-target-table tr{display:grid;grid-template-columns:minmax(0,1fr);gap:var(--space-2);padding:var(--space-3) 0;border-bottom:1px solid var(--color-border)}
 .ssh-target-table tr:last-child{border-bottom:0}.ssh-target-table td{display:block;padding:0;border:0;min-width:0}
@@ -1344,3 +1345,40 @@ button.danger{background:#a02b31;border-color:#a02b31;color:#fff}
 .machine-legacy-env{border:1px solid var(--color-border);border-radius:var(--radius-2);padding:var(--space-3) var(--space-4);background:var(--color-surface-alt);min-width:0}
 .machine-legacy-env>summary{cursor:pointer;font-size:var(--font-size-label);font-weight:600;color:var(--color-text);list-style-position:inside}
 .machine-legacy-env[open]>summary{margin-bottom:var(--space-2)}
+/* #1555 Slice 3: in-page project settings tabs, isolated super-admin section, and structured Manager standing rules. */
+.project-subtabs{display:flex;flex-wrap:wrap;align-items:center;gap:var(--space-2);margin:0 0 var(--space-5);padding:var(--space-2);background:var(--color-surface);border:1px solid var(--color-border);border-radius:var(--radius-card);min-width:0}
+.project-subtab{display:inline-flex;align-items:center;min-height:36px;padding:6px 14px;border-radius:var(--radius-control);font-size:var(--font-size-label);font-weight:600;color:var(--color-text-muted);text-decoration:none;white-space:nowrap}
+.project-subtab:hover{background:var(--color-hover);color:var(--color-text)}
+.project-subtab[aria-current="page"]{background:var(--color-brand-weak);color:var(--color-brand)}
+.project-settings-layout>.project-overview-strip,.project-settings-layout>.project-events-host{grid-column:1/-1;min-width:0}
+.project-events-host>.side-card{margin:0}
+.members-layout.members-layout-single{grid-template-columns:minmax(0,1fr)}
+.project-admin-layout{display:grid;gap:var(--space-5);min-width:0}
+.project-admin-layout>.side-card,.project-admin-layout>.fold{margin:0;min-width:0}
+.project-admin-layout .project-danger{border-color:var(--color-danger)}
+.manager-tab-callout{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:var(--space-3);padding:var(--space-3) var(--space-4);margin:0 0 var(--space-4);border:1px solid var(--color-info-border);border-radius:var(--radius-2);background:var(--color-info-bg);min-width:0}
+.manager-tab-callout-copy{flex:1 1 240px;min-width:0;display:grid;gap:var(--space-1)}
+.manager-tab-callout-copy p{margin:0}
+.standing-rules-list{display:grid;gap:var(--space-3);list-style:none;padding:0;margin:0 0 var(--space-3)}
+.history.standing-rules-list li.standing-rule-item{display:block;border:1px solid var(--color-border);border-radius:var(--radius-2);padding:var(--space-3) var(--space-4);background:var(--color-surface-alt);min-width:0}
+.history.standing-rules-list li.standing-rule-item:last-child{border-bottom:1px solid var(--color-border)}
+.standing-rule-item.is-disabled{opacity:.75}
+.standing-rule-row{display:flex;flex-wrap:wrap;align-items:flex-start;justify-content:space-between;gap:var(--space-2) var(--space-3);min-width:0}
+.standing-rule-toggle{flex:1 1 220px;min-width:0;display:flex;align-items:flex-start;gap:var(--space-2)}
+.standing-rule-toggle input[type="checkbox"]{flex:0 0 auto;margin-top:3px}
+.standing-rule-summary{flex:1 1 auto;min-width:0;overflow-wrap:anywhere;line-height:1.45}
+.standing-rule-actions{flex:0 0 auto;display:flex;flex-wrap:wrap;gap:var(--space-1)}
+.standing-rule-editor{margin-top:var(--space-3);padding-top:var(--space-3);border-top:1px solid var(--color-border);display:grid;gap:var(--space-3);min-width:0}
+.standing-rule-editor .field-grid{min-width:0}
+.standing-rule-editor select,.standing-rule-editor input{min-width:0;max-width:100%}
+.standing-rule-creates{display:grid;gap:var(--space-3);min-width:0}
+.standing-rule-writes{display:flex;flex-wrap:wrap;gap:var(--space-3)}
+.standing-rules-toolbar{margin:0 0 var(--space-3)}
+.standing-rules-advanced{margin:0 0 var(--space-3);border:1px solid var(--color-border);border-radius:var(--radius-2);padding:var(--space-3) var(--space-4);background:var(--color-surface-alt);min-width:0}
+.standing-rules-advanced>summary{cursor:pointer;font-size:var(--font-size-label);font-weight:600;color:var(--color-text);list-style-position:inside}
+.standing-rules-advanced[open]>summary{margin-bottom:var(--space-2)}
+@media (max-width:767px){
+  .project-subtabs{gap:var(--space-1);padding:var(--space-1)}
+  .project-subtab{padding:6px 10px;white-space:normal}
+  .standing-rule-editor .field-grid{grid-template-columns:minmax(0,1fr)}
+}

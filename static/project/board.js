@@ -72,12 +72,12 @@ function normalizeProjectBoardTabs(raw) {
   return out;
 }
 
-function projectBoardSection() {
+function projectBoardSection({ showVisibilityToggle = false } = {}) {
   const target = current;
   const id = String(target.id);
   const token = renderToken;
   const host = element('div', '', 'project-board-page');
-  const live = () => current === target && renderToken === token && current.section === 'board' && host.isConnected !== false;
+  const live = () => current === target && renderToken === token && ['board', 'members'].includes(current.section) && host.isConnected !== false;
   let loadSeq = 0;
 
   const load = async (flashText = '') => {
@@ -101,7 +101,7 @@ function projectBoardSection() {
     const origin = data.board_origin || {};
     const config = board.config || {};
     const canConfigure = data.can_configure === true;
-    const canToggle = data.can_toggle_visibility === true;
+    const canToggle = showVisibilityToggle && data.can_toggle_visibility === true;
     const limits = data.limits || {
       title_label_max: 64,
       stale_days: [1, 3650],
@@ -144,7 +144,7 @@ function projectBoardSection() {
         const sourceText = origin.source === 'console' ? '控制台已验证' : '环境变量 BOT_PUBLIC_BOARD_ORIGIN';
         return `${origin.origin}（已跨 Origin 隔离，来源：${sourceText}）`;
       }
-      const wrap = element('span', '未配置独立看板域名（当前复用控制台域名提供公开看板，与控制台共用同一 Origin）。');
+      const wrap = element('span', '未配置独立看板域名（当前复用控制台域名提供公开看板）。');
       if (canToggle) {
         const accessLink = element('a', '前往「全局设置 → 公网接入」配置');
         accessLink.href = '#/settings/access';
@@ -164,9 +164,7 @@ function projectBoardSection() {
     if (board.last_error) {
       statusCard.append(note(`最近一次采集失败（${board.last_error}），系统保留上次健康快照并自动退避重试。`));
     }
-    if (!canToggle) {
-      statusCard.append(note('公开可见性开关由平台超级管理员管理；项目配置权限不会扩大公开授权。'));
-    } else {
+    if (canToggle) {
       statusCard.append(note('公开状态与项目自动化启停分别保存，与项目列表中的快捷开关保持一致。私有仓也可显式选择公开，请确认数据范围后再开启。'));
     }
 

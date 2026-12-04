@@ -1,28 +1,104 @@
 // Project work pages live in the scope navigation; settings share one secondary category list.
 // Loaded after app.js and views.js and reuses their helpers.
-const projectSections = [['overview', '项目总览'], ['management', '管理助手'], ['inbox', '待处理'], ['costs', '用量与成本'], ['new-task', '新建任务'], ['release', '发版本'], ['knowledge', '项目知识'], ['activity', '运行状态'], ['basic', '基本设置'], ['triggers', '监听与触发'], ['machine', '机器配置'], ['secrets', '环境与密钥'], ['roles', '角色'], ['model', '模型'], ['schedules', '定时任务与通知'], ['external', '外部执行'], ['members', '成员'], ['board', '看板']];
-// Settings categories are shared by the secondary nav and the phone page picker.
-const projectSettingsSections = [
-  ['basic', '基本设置', '项目概况、分支与启停'],
-  ['triggers', '监听与触发', '项目事件来源与自动处理范围'],
-  ['machine', '机器配置', '虚拟电脑与运行环境'],
-  ['secrets', '环境与密钥', '按环境分组管理运行变量与加密密钥'],
-  ['roles', '角色', '角色分工与权限'],
-  ['model', '模型', '项目默认模型'],
-  ['schedules', '定时任务与通知', '项目定时任务与事件通知'],
-  ['external', '外部执行', '外部执行端'],
-  ['members', '成员', '项目成员与权限'],
-  ['board', '看板', '公开看板状态、基础参数与内置页签']
+const projectSections = [
+  ['overview', '项目总览'],
+  ['management', '管理助手'],
+  ['inbox', '待处理'],
+  ['costs', '用量与成本'],
+  ['new-task', '新建任务'],
+  ['release', '发版本'],
+  ['knowledge', '项目知识'],
+  ['activity', '运行状态'],
+  ['basic', '自动化与权限'],
+  ['roles', '角色与工作流'],
+  ['model', '模型'],
+  ['machine', '运行环境'],
+  ['schedules', '定时与通知'],
+  ['members', '成员与集成'],
+  ['admin', '超管设置', true],
 ];
-// One source for the scope sidebar and the phone page picker; the same for every role (#1369).
+// Ordinary project settings (visible to project admins and super admins); super-admin-only controls live strictly in `admin`.
+const projectSettingsSections = [
+  ['basic', '自动化与权限', '分支、标签、能力上限、自动合并与事件来源'],
+  ['roles', '角色与工作流', '团队角色、Manager 提示词与常设规则、技能库'],
+  ['model', '模型', '项目默认模型、专属模型与 CLI 本地配置'],
+  ['machine', '运行环境', '虚拟电脑、预编译构建、工具卷与环境密钥'],
+  ['schedules', '定时与通知', '项目定时任务与事件通知'],
+  ['members', '成员与集成', '项目成员、公开看板配置与外部执行端'],
+];
+const projectSuperSettingsSections = [
+  ['admin', '超管设置', '项目启停删除、容器资源与外网覆写、计算节点、SSH 主机与公开可见性', true],
+];
+function isSuperAdminUser() { return typeof me !== 'undefined' && me?.role === 'super_admin'; }
+function visibleProjectSettingsSections(isSuper = isSuperAdminUser()) {
+  return isSuper ? [...projectSettingsSections, ...projectSuperSettingsSections] : [...projectSettingsSections];
+}
+function isProjectSettingsSection(section, isSuper = isSuperAdminUser()) {
+  return visibleProjectSettingsSections(isSuper).some(([key]) => key === section);
+}
+// One source for the scope sidebar and the phone page picker; the super-admin group is exposed only to super_admin.
 function projectWorkSections() {
   return [['overview', t('nav.project_overview')], ['inbox', t('nav.inbox')], ['management', t('nav.management')],
     ['release', t('nav.project_release')], ['knowledge', t('nav.project_knowledge')], ['activity', t('nav.project_activity')],
     ['costs', t('nav.costs')]];
 }
-function projectNavigationGroups() { return [[t('nav.project_work'), projectWorkSections()], [t('nav.project_settings_group'), projectSettingsSections]]; }
-// Older addresses open the Manager page: the workflows page it replaced, the task overview and the review, development and rule pages.
-const legacyProjectSections = { workflows: 'manager-prompt', tasks: '', review: '', development: '', rules: 'rule-sources' };
+function projectNavigationGroups(isSuper = isSuperAdminUser()) {
+  return [
+    [t('nav.project_work'), projectWorkSections()],
+    [t('nav.project_settings_group'), projectSettingsSections],
+    ...(isSuper ? [[t('nav.project_super_settings_group'), projectSuperSettingsSections]] : []),
+  ];
+}
+function projectQueryParams(hash = location.hash) {
+  const idx = String(hash || '').indexOf('?');
+  return new URLSearchParams(idx >= 0 ? String(hash).slice(idx + 1) : '');
+}
+// Reusable accessible in-page tab strip for multi-tab project settings sections.
+function projectSubTabs(ariaLabel, items, activeKey) {
+  const nav = element('nav', '', 'project-subtabs');
+  nav.setAttribute('aria-label', ariaLabel);
+  for (const item of items) {
+    const tabLink = element('a', item.label, 'project-subtab');
+    tabLink.href = item.href;
+    if (item.testId) tabLink.dataset.testid = item.testId;
+    if (item.key === activeKey) tabLink.setAttribute('aria-current', 'page');
+    nav.append(tabLink);
+  }
+  return nav;
+}
+// Backward-compatible redirects for retired / consolidated project section URLs (#1555).
+let pendingProjectFocus = null;
+function normalizeProjectHash(hash = location.hash) {
+  const raw = String(hash || '');
+  const qIdx = raw.indexOf('?');
+  const path = qIdx >= 0 ? raw.slice(0, qIdx) : raw;
+  const query = qIdx >= 0 ? raw.slice(qIdx + 1) : '';
+  const match = /^#\/projects\/([1-9]\d*)(?:\/([a-z-]+)(?:\/([\w.-]+))?)?$/.exec(path);
+  if (!match) return null;
+  const [, id, section, item] = match;
+  if (!section) return null;
+  const params = new URLSearchParams(query);
+  if (section === 'notes') return { hash: `#/projects/${id}/knowledge` + (query ? '?' + query : '') };
+  if (section === 'triggers') return { hash: `#/projects/${id}/basic`, focus: 'project-events' };
+  if (section === 'secrets') return { hash: `#/projects/${id}/machine?tab=secrets` };
+  if (section === 'board') return { hash: `#/projects/${id}/members?tab=board` };
+  if (section === 'external') {
+    const next = new URLSearchParams({ tab: 'external' });
+    if (item) next.set('client', item);
+    return { hash: `#/projects/${id}/members?` + next.toString() };
+  }
+  if (section === 'workflows') return { hash: `#/projects/${id}/roles?tab=manager`, focus: 'manager-prompt' };
+  if (section === 'rules') return { hash: `#/projects/${id}/roles?tab=manager`, focus: 'rule-sources' };
+  if (['tasks', 'review', 'development'].includes(section)) return { hash: `#/projects/${id}/roles` };
+  if (section === 'roles') {
+    const hasDispatchQuery = ['dispatch', 'dispatch_state', 'dispatch_decision', 'dispatch_type', 'dispatch_from', 'dispatch_until'].some(k => params.has(k));
+    if (hasDispatchQuery) return { hash: `#/projects/${id}/activity` + (query ? '?' + query : '') };
+    const view = params.get('view');
+    if (!item && (view === 'skills' || view === 'library')) return { hash: `#/projects/${id}/roles?tab=library` };
+    if (!item && view === 'manager') return { hash: `#/projects/${id}/roles?tab=manager` };
+  }
+  return null;
+}
 // The only files the bot reads from a repository are its skills (#935): the rule texts are Manager prompt sections, the
 // labels project settings and the computer the machine page. layerNames still names the sources of older records.
 const layerNames = { builtin: '内置默认', console: '项目控制台', repository: '仓库文件' };

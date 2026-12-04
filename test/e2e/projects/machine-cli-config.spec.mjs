@@ -36,16 +36,16 @@ async function createFixture() {
   }
 }
 
-async function openMachineViaNavigation(page, h, username, password) {
+async function openModelViaNavigation(page, h, username, password) {
   await page.goto(h.admin + '/#/projects');
   await page.getByLabel('用户名', { exact: true }).fill(username);
   await page.getByLabel('密码', { exact: true }).fill(password);
   await page.getByRole('button', { name: '登录', exact: true }).click();
   await expect(page.getByText('fixture/project-101', { exact: true })).toBeVisible();
   await page.getByRole('button', { name: '设置', exact: true }).first().click();
-  const machineLink = page.getByRole('link', { name: '机器配置', exact: true });
-  await expect(machineLink).toBeVisible();
-  await machineLink.click();
+  const modelLink = page.getByRole('link', { name: '模型', exact: true });
+  await expect(modelLink).toBeVisible();
+  await modelLink.click();
   await expect(page.locator('[data-testid="machine-cli-config"]')).toBeVisible();
 }
 
@@ -55,7 +55,7 @@ test('CLI local model config card renders status, validates JSON, writes write-o
   page.on('pageerror', err => errors.push(err.message));
   try {
     await page.setViewportSize({ width: 1440, height: 1000 });
-    await openMachineViaNavigation(page, f.h, 'administrator', f.password);
+    await openModelViaNavigation(page, f.h, 'administrator', f.password);
 
     const card = page.locator('[data-testid="machine-cli-config"]');
     await expect(card).toContainText('CLI 本地模型配置（项目电脑内自行配置）');
@@ -118,7 +118,7 @@ test('CLI local model config card renders status, validates JSON, writes write-o
     const readerErrors = [];
     readerPage.on('pageerror', err => readerErrors.push(err.message));
     try {
-      await openMachineViaNavigation(readerPage, f.h, 'cli-reader', f.readerPassword);
+      await openModelViaNavigation(readerPage, f.h, 'cli-reader', f.readerPassword);
       const readerCard = readerPage.locator('[data-testid="machine-cli-config"]');
       await expect(readerCard.locator('tr[data-cli="claude_code"][data-file="settings.json"]')).toContainText('已存在');
       await expect(readerCard.locator('tr[data-cli="claude_code"][data-file=".credentials.json"]')).toContainText('未配置');

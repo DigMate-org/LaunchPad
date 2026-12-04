@@ -27,10 +27,26 @@ function managerSection(roles) {
   void refresh(); return [holder, message];
 }
 function managerCards(manager, roles, refresh, notice) {
-  const behavior = card('项目 Manager 设置');
-  behavior.append(note('每个 Issue 或独立 PR 维持单一持久 Manager 线程，按事件需要直接执行授权操作、新建任务（统一进入 Manager 团队协作：简单任务可由 Manager 直接完成，复杂/改代码任务按需委派 dev / reviewer / test / ux）或续接已有任务。Manager 的模型与 Agent 后端在下方「Manager 设置」表单中配置。'), consoleLink(`#/projects/${current.id}/triggers`, '监听与触发设置', '项目整体的事件来源与自动处理范围'));
-  return [...(notice ? [Object.assign(element('p', notice, 'view-success flash'), { role: 'status' })] : []), behavior, managerPromptCard(manager, refresh), standingRulesCard(manager, refresh),
-    dispatchCard(), repositorySkillsCard(), ...(manager.migration ? [migrationCard(manager.migration)] : []), ...(current.rules?.imported?.imported_at ? [ruleImportCard(current.rules.imported)] : [])];
+  const behavior = card('Manager 分派说明');
+  const links = element('div', '', 'actions');
+  links.append(
+    consoleLink(`#/projects/${current.id}/basic`, '自动化与权限设置', '配置能力上限、自动合并与监听事件来源'),
+    consoleLink(`#/projects/${current.id}/activity`, '查看最近分派（运行状态）', '按事件筛选分派记录、查看理由或重试失败分派'),
+    consoleLink(`#/projects/${current.id}/roles/manager`, 'Manager 角色模型与权限', '调整 Manager 的模型、Agent 后端、技能与预算'),
+  );
+  behavior.append(
+    note('每个 Issue 或独立 PR 维持单一持久 Manager 线程，按提示词与常设规则分派任务。修改提示词与常设规则不会扩大权限。'),
+    links,
+  );
+  return [
+    ...(notice ? [Object.assign(element('p', notice, 'view-success flash'), { role: 'status' })] : []),
+    behavior,
+    managerPromptCard(manager, refresh),
+    standingRulesCard(manager, roles, refresh),
+    repositorySkillsCard(),
+    ...(manager.migration ? [migrationCard(manager.migration)] : []),
+    ...(current.rules?.imported?.imported_at ? [ruleImportCard(current.rules.imported)] : []),
+  ];
 }
 
 function managerPromptCard(manager, refresh) {
@@ -63,32 +79,323 @@ function managerPromptCard(manager, refresh) {
   section.append(form); return section;
 }
 
-// Standing rules (#815): routine events they settle never reach the Manager's model. They are saved whole, with the
-// Manager's revision; an empty list sends every event to the Manager.
+// Standing rules (#815, #1555): structured list & toggle editor with JSON under「高级模式」.
 const ruleActionNames = { create: '新建', continue: '续接（含已结束的检视）', continue_active: '只续接还在进行的任务', continue_or_create: '续接，没有就新建', ignore: '不处理' };
-function standingRulesCard(manager, refresh) {
-  const section = card('常设规则'), standing = manager.standing_rules, message = element('p', '', 'view-error');
-  section.dataset.overviewAnchor = 'standing-rules'; message.setAttribute('role', 'alert');
-  section.append(note(standing.source === 'builtin' ? '现在用内置规则：例行事件按规则分派，不调用 Manager 模型；规则没覆盖的事件（提到 bot、开发标签、检视发布等）仍交给 Manager。保存后改用项目自己的规则。'
-    : `项目规则，随 Manager 配置第 ${standing.revision} 版保存。规则没覆盖的事件交给 Manager；规则从不启动开发，新建的工作和 Manager 新建的一样受控制面检查。`));
-  const list = element('ul', '', 'history');
-  for (const rule of standing.rules) {
-    const targetDesc = rule.role ? `Manager 团队（提示角色 ${rule.role}${rule.writes?.length ? `，写入：${rule.writes.join('、')}` : ''}）` : rule.writes?.length ? `Manager 团队（写入：${rule.writes.join('、')}）` : rule.work ? rule.work : '';
-    list.append(element('li', `${rule.enabled === false ? '（停用）' : ''}${dispatchEventNames[rule.event] || rule.event} → ${ruleActionNames[rule.action] || rule.action}${targetDesc ? ' · ' + targetDesc : ''}${rule.when?.labels_any ? ' · 带标签 ' + rule.when.labels_any.join('、') : ''}${rule.when?.labels_none ? ' · 不带标签 ' + rule.when.labels_none.join('、') : ''} · ${rule.reason}`));
+const ruleWriteCaptions = [['review', '检视与评论（review）'], ['github', 'GitHub 写入（github）'], ['actions_rerun', '重跑 Actions（actions_rerun）']];
+
+function standingRuleSummaryText(rule) {
+  const targetDesc = rule.role
+    ? `Manager 团队（提示角色 ${rule.role}${rule.writes?.length ? `，写入：${rule.writes.join('、')}` : ''}）`
+    : rule.writes?.length
+      ? `Manager 团队（写入：${rule.writes.join('、')}）`
+      : rule.work || '';
+  return `${rule.enabled === false ? '（停用）' : ''}${dispatchEventNames[rule.event] || rule.event} → ${ruleActionNames[rule.action] || rule.action}${targetDesc ? ' · ' + targetDesc : ''}${rule.when?.labels_any?.length ? ' · 带标签 ' + rule.when.labels_any.join('、') : ''}${rule.when?.labels_none?.length ? ' · 不带标签 ' + rule.when.labels_none.join('、') : ''} · ${rule.reason || '未填写理由'}`;
+}
+
+function isPlainRuleObject(item) {
+  return !!item && typeof item === 'object' && !Array.isArray(item);
+}
+
+function cleanStandingRule(rule) {
+  if (!isPlainRuleObject(rule)) throw new Error('常设规则数组中的每一项都必须是对象。');
+  const creates = rule.action === 'create' || rule.action === 'continue_or_create';
+  const out = {
+    id: String(rule.id || '').trim(),
+    event: String(rule.event || ''),
+    action: String(rule.action || 'create'),
+    reason: String(rule.reason || '').trim(),
+  };
+  if (creates) {
+    let role = typeof rule.role === 'string' && rule.role.trim() ? rule.role.trim() : undefined;
+    let writes = Array.isArray(rule.writes) ? [...new Set(rule.writes.filter(w => typeof w === 'string'))] : undefined;
+    if (!role && typeof rule.work === 'string') {
+      if (rule.work.startsWith('review.')) { role = 'reviewer'; writes ??= ['review']; }
+      else if (rule.work === 'reply') { role = 'reviewer'; writes ??= ['github']; }
+      else if (rule.work === 'actions.failures') { role = 'dev'; writes ??= ['actions_rerun', 'github']; }
+      else if (rule.work.startsWith('release.')) { role = 'reviewer'; writes ??= []; }
+      else { role = 'reviewer'; writes ??= []; }
+    }
+    if (role) out.role = role;
+    if (writes) out.writes = writes;
+    else if (!out.role) out.writes = ['review'];
   }
-  if (!standing.rules.length) list.append(element('li', '没有规则：所有事件都交给 Manager。'));
-  const form = document.createElement('form'), editor = textarea('standing_rules', JSON.stringify(standing.rules, null, 2), { rows: 12, spellcheck: false });
-  form.className = 'project-form'; editor.setAttribute('aria-label', '常设规则（JSON）');
+  if (rule.enabled === false) out.enabled = false;
+  else if (rule.enabled === true) out.enabled = true;
+  const any = Array.isArray(rule.when?.labels_any) ? rule.when.labels_any.map(s => String(s).trim()).filter(Boolean) : [];
+  const none = Array.isArray(rule.when?.labels_none) ? rule.when.labels_none.map(s => String(s).trim()).filter(Boolean) : [];
+  if (any.length || none.length) {
+    out.when = { ...(any.length ? { labels_any: any } : {}), ...(none.length ? { labels_none: none } : {}) };
+  }
+  return out;
+}
+
+function standingRulesCard(manager, rolesData, refresh) {
+  const section = card('常设规则'), standing = manager.standing_rules, message = element('p', '', 'view-error');
+  section.dataset.overviewAnchor = 'standing-rules';
+  message.setAttribute('role', 'alert');
+  section.append(note(standing.source === 'builtin'
+    ? '现在用内置规则：例行事件按规则分派，不调用 Manager 模型；未覆盖的事件仍交给 Manager。保存后改用项目自己的规则。'
+    : `项目规则，随 Manager 配置第 ${standing.revision} 版保存。未覆盖的事件交给 Manager；常设规则从不启动开发。`));
+
+  let rulesDraft = (standing.rules || []).map(r => structuredClone(r));
+  let expandedIndex = -1;
+  let jsonDirty = false;
+  const selectableRoles = (rolesData?.configuration?.roles || [])
+    .filter(r => r.role_id !== 'qa')
+    .map(r => [r.role_id, roleConfigName ? roleConfigName(r) : r.name || r.role_id]);
+
+  const list = element('ul', '', 'history standing-rules-list');
+  list.dataset.testid = 'standing-rules-list';
+  const editor = textarea('standing_rules', JSON.stringify(rulesDraft, null, 2), { rows: 12, spellcheck: false });
+  editor.setAttribute('aria-label', '常设规则（JSON）');
+  editor.addEventListener('input', () => { jsonDirty = true; });
+
+  const syncJsonFromList = () => {
+    if (jsonDirty) message.textContent = '已按列表操作同步更新 JSON 编辑器（此前未应用的手动 JSON 草稿已替换）。';
+    editor.value = JSON.stringify(rulesDraft.map(cleanStandingRule), null, 2);
+    jsonDirty = false;
+  };
+
+  const renderList = () => {
+    list.replaceChildren();
+    if (!rulesDraft.length) {
+      list.append(element('li', '没有规则：所有事件都交给 Manager。', 'muted'));
+      return;
+    }
+    rulesDraft.forEach((rule, index) => {
+      const li = element('li', '', 'standing-rule-item' + (rule.enabled === false ? ' is-disabled' : ''));
+      li.dataset.standingRuleIndex = String(index);
+      li.dataset.standingRuleId = rule.id || '';
+
+      const head = element('div', '', 'standing-rule-row');
+      const toggleWrap = element('label', '', 'check standing-rule-toggle');
+      const toggle = document.createElement('input');
+      toggle.type = 'checkbox';
+      toggle.checked = rule.enabled !== false;
+      toggle.setAttribute('aria-label', `启用规则 ${rule.id || '#' + (index + 1)}`);
+      const summarySpan = element('span', standingRuleSummaryText(rule), 'standing-rule-summary');
+      toggle.addEventListener('change', () => {
+        rule.enabled = toggle.checked;
+        li.classList.toggle('is-disabled', !toggle.checked);
+        summarySpan.textContent = standingRuleSummaryText(rule);
+        syncJsonFromList();
+      });
+      toggleWrap.append(toggle, ' ', summarySpan);
+
+      const rowActions = element('div', '', 'actions standing-rule-actions');
+      const editBtn = button(expandedIndex === index ? '收起' : '编辑', () => {
+        expandedIndex = expandedIndex === index ? -1 : index;
+        renderList();
+      }, 'quiet');
+      const upBtn = button('上移', () => {
+        if (index <= 0) return;
+        [rulesDraft[index - 1], rulesDraft[index]] = [rulesDraft[index], rulesDraft[index - 1]];
+        if (expandedIndex === index) expandedIndex = index - 1;
+        else if (expandedIndex === index - 1) expandedIndex = index;
+        syncJsonFromList();
+        renderList();
+      }, 'quiet');
+      upBtn.disabled = index === 0;
+      const downBtn = button('下移', () => {
+        if (index >= rulesDraft.length - 1) return;
+        [rulesDraft[index], rulesDraft[index + 1]] = [rulesDraft[index + 1], rulesDraft[index]];
+        if (expandedIndex === index) expandedIndex = index + 1;
+        else if (expandedIndex === index + 1) expandedIndex = index;
+        syncJsonFromList();
+        renderList();
+      }, 'quiet');
+      downBtn.disabled = index === rulesDraft.length - 1;
+      const delBtn = button('删除', () => {
+        rulesDraft.splice(index, 1);
+        if (expandedIndex === index) expandedIndex = -1;
+        else if (expandedIndex > index) expandedIndex -= 1;
+        syncJsonFromList();
+        renderList();
+      }, 'quiet destructive');
+      rowActions.append(editBtn, upBtn, downBtn, delBtn);
+      head.append(toggleWrap, rowActions);
+      li.append(head);
+
+      if (expandedIndex === index) {
+        const panel = element('div', '', 'standing-rule-editor');
+        panel.dataset.testid = 'standing-rule-editor';
+        const grid = element('div', '', 'field-grid');
+
+        const idInput = input(`rule_id_${index}`, rule.id || '', { maxLength: 80, placeholder: '小写字母/数字/点/连字符，如 issue-opened' });
+        idInput.addEventListener('input', () => { rule.id = idInput.value.trim(); syncJsonFromList(); });
+
+        const eventSelect = document.createElement('select');
+        eventSelect.name = `rule_event_${index}`;
+        const eventEntries = Object.entries(dispatchEventNames);
+        if (rule.event && !Object.hasOwn(dispatchEventNames, rule.event)) eventEntries.unshift([rule.event, rule.event]);
+        for (const [val, label] of eventEntries) eventSelect.add(new Option(`${label}（${val}）`, val));
+        eventSelect.value = rule.event || 'issue.opened';
+        eventSelect.addEventListener('change', () => { rule.event = eventSelect.value; syncJsonFromList(); toggleWrap.querySelector('.standing-rule-summary').textContent = standingRuleSummaryText(rule); });
+
+        const actionSelect = document.createElement('select');
+        actionSelect.name = `rule_action_${index}`;
+        for (const [val, label] of Object.entries(ruleActionNames)) actionSelect.add(new Option(label, val));
+        actionSelect.value = rule.action || 'create';
+
+        const createsBox = element('div', '', 'standing-rule-creates');
+        const writesRow = element('div', '', 'standing-rule-writes');
+        const writesSet = new Set(Array.isArray(rule.writes) ? rule.writes : (rule.action === 'create' || rule.action === 'continue_or_create' ? ['review'] : []));
+        for (const [wKey, wLabel] of ruleWriteCaptions) {
+          const wWrap = checkbox(`rule_write_${index}_${wKey}`, writesSet.has(wKey), wLabel);
+          wWrap.querySelector('input').addEventListener('change', event => {
+            if (event.target.checked) writesSet.add(wKey);
+            else writesSet.delete(wKey);
+            rule.writes = [...writesSet];
+            syncJsonFromList();
+            toggleWrap.querySelector('.standing-rule-summary').textContent = standingRuleSummaryText(rule);
+          });
+          writesRow.append(wWrap);
+        }
+        const roleSelect = document.createElement('select');
+        roleSelect.name = `rule_role_${index}`;
+        roleSelect.add(new Option('自动（由 Manager 团队按需分工）', ''));
+        for (const [rid, rName] of selectableRoles) roleSelect.add(new Option(`${rName}（${rid}）`, rid));
+        if (rule.role && !selectableRoles.some(([rid]) => rid === rule.role)) roleSelect.add(new Option(rule.role, rule.role));
+        roleSelect.value = rule.role || '';
+        roleSelect.addEventListener('change', () => {
+          if (roleSelect.value) rule.role = roleSelect.value;
+          else delete rule.role;
+          syncJsonFromList();
+          toggleWrap.querySelector('.standing-rule-summary').textContent = standingRuleSummaryText(rule);
+        });
+        createsBox.append(field('允许写入范围（新建任务时）', writesRow), field('提示角色（可选）', roleSelect));
+
+        const syncActionFields = () => {
+          const creates = actionSelect.value === 'create' || actionSelect.value === 'continue_or_create';
+          createsBox.hidden = !creates;
+          if (!creates) {
+            delete rule.role;
+            delete rule.writes;
+          } else if (rule.writes === undefined && !rule.role) {
+            rule.writes = [...writesSet];
+          }
+        };
+        actionSelect.addEventListener('change', () => {
+          rule.action = actionSelect.value;
+          syncActionFields();
+          syncJsonFromList();
+          toggleWrap.querySelector('.standing-rule-summary').textContent = standingRuleSummaryText(rule);
+        });
+        syncActionFields();
+
+        const labelsAny = input(`rule_labels_any_${index}`, (rule.when?.labels_any || []).join(', '), { placeholder: '逗号分隔，满足任一标签即匹配' });
+        const labelsNone = input(`rule_labels_none_${index}`, (rule.when?.labels_none || []).join(', '), { placeholder: '逗号分隔，出现任一标签即跳过' });
+        const syncLabels = () => {
+          const any = labelsAny.value.split(',').map(s => s.trim()).filter(Boolean);
+          const none = labelsNone.value.split(',').map(s => s.trim()).filter(Boolean);
+          if (any.length || none.length) rule.when = { ...(any.length ? { labels_any: any } : {}), ...(none.length ? { labels_none: none } : {}) };
+          else delete rule.when;
+          syncJsonFromList();
+          toggleWrap.querySelector('.standing-rule-summary').textContent = standingRuleSummaryText(rule);
+        };
+        labelsAny.addEventListener('input', syncLabels);
+        labelsNone.addEventListener('input', syncLabels);
+
+        const reasonInput = input(`rule_reason_${index}`, rule.reason || '', { maxLength: 500, placeholder: '说明此规则的分派理由（必填）' });
+        reasonInput.addEventListener('input', () => {
+          rule.reason = reasonInput.value;
+          syncJsonFromList();
+          toggleWrap.querySelector('.standing-rule-summary').textContent = standingRuleSummaryText(rule);
+        });
+
+        grid.append(
+          field('规则 ID', idInput),
+          field('触发事件', eventSelect),
+          field('分派动作', actionSelect),
+          field('包含任一标签（可选）', labelsAny),
+          field('排除以下标签（可选）', labelsNone),
+        );
+        panel.append(grid, createsBox, field('分派理由', reasonInput));
+        li.append(panel);
+      }
+      list.append(li);
+    });
+  };
+  renderList();
+
+  const toolbar = element('div', '', 'actions standing-rules-toolbar');
+  const addBtn = button('添加规则', () => {
+    const existingIds = new Set(rulesDraft.map(r => r.id));
+    let n = rulesDraft.length + 1;
+    while (existingIds.has(`rule-${n}`)) n++;
+    rulesDraft.push({
+      id: `rule-${n}`,
+      event: 'issue.opened',
+      action: 'create',
+      writes: ['review'],
+      reason: '常设规则：例行事件自动分派。',
+      enabled: true,
+    });
+    expandedIndex = rulesDraft.length - 1;
+    syncJsonFromList();
+    renderList();
+  }, 'btn-secondary');
+  addBtn.dataset.testid = 'standing-rule-add';
+  toolbar.append(addBtn);
+
+  const advanced = document.createElement('details');
+  advanced.className = 'fold standing-rules-advanced';
+  advanced.dataset.testid = 'standing-rules-advanced';
+  const applyJsonBtn = button('应用 JSON 到列表', () => {
+    message.textContent = '';
+    try {
+      const parsed = JSON.parse(editor.value);
+      if (!Array.isArray(parsed)) { message.textContent = '常设规则 JSON 必须是数组。'; return; }
+      if (!parsed.every(isPlainRuleObject)) { message.textContent = '常设规则数组中的每一项都必须是对象。'; return; }
+      const nextDraft = parsed.map(cleanStandingRule);
+      rulesDraft = nextDraft;
+      expandedIndex = -1;
+      jsonDirty = false;
+      renderList();
+    } catch (err) {
+      message.textContent = err instanceof SyntaxError ? '规则不是有效的 JSON。' : readErrorText(err);
+    }
+  }, 'quiet');
+  advanced.append(
+    element('summary', '高级模式（JSON）'),
+    field('规则（JSON 数组：id、event、action、writes、reason，可选 role 提示、when.labels_any／labels_none、enabled）', editor),
+    applyJsonBtn,
+  );
+
+  const form = document.createElement('form');
+  form.className = 'project-form';
   const submit = element('button', '保存常设规则'); submit.type = 'submit';
-  form.append(field('规则（JSON 数组：id、event、action、writes、reason，可选 role 提示、when.labels_any／labels_none、enabled）', editor), message, submit);
+  const actions = element('div', '', 'actions form-actions');
+  actions.append(submit);
+  form.append(list, toolbar, advanced, message, actions);
   form.addEventListener('submit', async event => {
     event.preventDefault(); message.textContent = '';
-    let rules; try { rules = JSON.parse(editor.value); } catch { message.textContent = '规则不是有效的 JSON。'; return; }
+    let rules;
+    if (jsonDirty) {
+      try {
+        const parsed = JSON.parse(editor.value);
+        if (!Array.isArray(parsed)) { message.textContent = '常设规则 JSON 必须是数组。'; return; }
+        if (!parsed.every(isPlainRuleObject)) { message.textContent = '常设规则数组中的每一项都必须是对象。'; return; }
+        rules = parsed;
+      } catch { message.textContent = '规则不是有效的 JSON。'; return; }
+    } else {
+      try {
+        rules = rulesDraft.map(cleanStandingRule);
+      } catch (err) {
+        message.textContent = readErrorText(err);
+        return;
+      }
+    }
     submit.disabled = true;
-    try { await api(`/api/repositories/${current.id}/manager`, 'PUT', { expected_revision: manager.prompt.revision, standing_rules: rules }); await refresh('已保存常设规则'); }
-    catch (err) { message.textContent = managerError(err); submit.disabled = false; }
+    try {
+      await api(`/api/repositories/${current.id}/manager`, 'PUT', { expected_revision: manager.prompt.revision, standing_rules: rules });
+      await refresh('已保存常设规则');
+    } catch (err) {
+      message.textContent = managerError(err);
+      submit.disabled = false;
+    }
   });
-  section.append(list, form); return section;
+  section.append(form); return section;
 }
 
 // Task rule edits advance the shared configuration revision. Refresh a pristine dispatch editor without replacing its draft object.
@@ -104,7 +411,7 @@ async function managerChanged() {
 function dispatchCard() {
   const target = current, token = renderToken, id = target.id, section = card('最近的分派');
   section.dataset.overviewAnchor = 'manager-dispatch'; section.classList.add('dispatch-reader'); section.setAttribute('aria-label', 'Manager 分派记录');
-  const live = () => current === target && renderToken === token && current.section === 'roles' && section.isConnected;
+  const live = () => current === target && renderToken === token && current.section === 'activity' && section.isConnected;
   const initial = new URLSearchParams(location.hash.split('?')[1] || ''), filters = {};
   for (const key of ['state', 'decision', 'type', 'from', 'until']) filters[key] = initial.get('dispatch_' + key) || '';
   const form = element('form', '', 'dispatch-filters'), list = element('ol', '', 'manager-dispatch'), message = element('p', '', 'view-error');
@@ -263,7 +570,7 @@ function repositorySkillsCard() {
   const draw = flash => {
     const skills = (current.rules?.files || []).filter(file => file.path.startsWith('.agents/skills/')), message = element('p', flash || '', flash ? 'view-success flash' : '');
     if (flash) message.setAttribute('role', 'status');
-    const nodes = [note('检视、开发等职责规则在各角色的提示词里维护，分派规则在上面 Manager 提示词里维护；检视和开发标签的名字在「项目设置 → 基本」里修改。每个任务读取默认分支 .agents/skills/ 下的 skill：skill 只指导本仓库的工作，不能放宽权限或改变平台规则。'), ruleSync(), ...(flash ? [message] : [])];
+    const nodes = [note('检视、开发等职责规则在各角色的提示词里维护，分派规则在上方 Manager 提示词维护；检视与开发标签在「项目设置 → 自动化与权限」修改。每个任务读取默认分支 .agents/skills/ 下的 skill（仅指导本仓库工作，不放宽权限）。'), ruleSync(), ...(flash ? [message] : [])];
     if (current.rules?.retired_files?.length) nodes.push(retiredRulesNotice());
     if (!skills.length) nodes.push(note(!current.rules ? '暂时读不到仓库 skill。' : !current.rules.sha ? '尚未读取默认分支，还不知道有哪些 skill。' : '默认分支没有 .agents/skills/ 下的 skill。'));
     else {

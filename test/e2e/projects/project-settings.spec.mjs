@@ -1,5 +1,4 @@
 import { test, expect } from '@playwright/test';
-import { openProjectDanger } from '../helpers/open-basic-folds.mjs';
 import { identityFixture } from '../../fixtures/identity-fixture.mjs';
 import { testPassword } from '../../fixtures/helpers.mjs';
 import { consoleSave } from '../helpers/console-save.mjs';
@@ -34,7 +33,9 @@ test('settings preserve a draft across refresh and save errors, with separate co
       await page.evaluate(() => scrollTo(0, 0));
       expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
     }
-    await openProjectDanger(page);
+    // Super-admin lifecycle and public board visibility controls live in #/projects/101/admin (#1555).
+    await page.getByTestId('project-nav-admin').click();
+    await expect(page).toHaveURL(/#\/projects\/101\/admin$/);
     const danger = page.locator('.project-danger');
     await danger.getByRole('button', { name: '禁用项目', exact: true }).click();
     const dialog = page.getByRole('dialog'); await expect(dialog).toContainText('正在执行的任务会中止'); await expect(dialog).toContainText('公开看板');
@@ -45,13 +46,12 @@ test('settings preserve a draft across refresh and save errors, with separate co
     await dialog.getByRole('button', { name: '禁用', exact: true }).click();
     await expect(danger.getByRole('alert')).toContainText('disable_unavailable');
     await expect(danger.getByRole('button', { name: '禁用项目', exact: true })).toBeEnabled();
-    await page.getByRole('link', { name: /公开看板设置/ }).click();
-    await expect(page).toHaveURL(/#\/projects\/101\/board$/);
-    const publish = page.getByRole('button', { name: '开启公开看板', exact: true });
+    const visibility = page.getByTestId('admin-board-visibility');
+    const publish = visibility.getByRole('button', { name: '开启公开看板', exact: true });
     await publish.click(); await expect(dialog).toContainText('私有仓');
     await dialog.getByRole('button', { name: '取消', exact: true }).click(); await expect(publish).toBeVisible();
     await publish.click(); await dialog.getByRole('button', { name: '开启公开看板', exact: true }).click();
-    await expect(page.getByRole('button', { name: '关闭公开看板', exact: true })).toBeVisible();
+    await expect(visibility.getByRole('button', { name: '关闭公开看板', exact: true })).toBeVisible();
     expect(f.h.store.get("SELECT enabled FROM public_board_settings WHERE repository_id='101'").enabled).toBe(1);
     expect(errors).toEqual([]);
   } finally { await f.close(); }
@@ -67,7 +67,7 @@ test('a delayed settings receipt cannot replace the next project or its unsaved 
     await page.route('**/api/repositories/101/policy', async route => { await gate; await route.continue(); });
     await consoleSave(page).click();
     await page.evaluate(() => { location.hash = '#/projects/201/basic'; });
-    await expect(page.locator('#console-context')).toHaveText('other / project-201 / 基本设置');
+    await expect(page.locator('#console-context')).toHaveText('other / project-201 / 自动化与权限');
     await expect(page.getByLabel('基准分支', { exact: true })).toHaveValue(otherBranch);
     await page.getByLabel('基准分支', { exact: true }).fill('new-project-draft');
     release(); await page.unrouteAll({ behavior: 'wait' });
@@ -92,13 +92,17 @@ test('project members show inherited and explicit sources, and removing a local 
       await page.evaluate(() => scrollTo(0, 0));
       expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
     }
-    const assignment = page.locator('.history li').filter({ hasText: 'inherited-member' });
+    // Legacy super-admin project administrator assignment card lives in #/projects/101/admin (#1555).
+    await page.getByTestId('project-nav-admin').click();
+    await expect(page).toHaveURL(/#\/projects\/101\/admin$/);
+    const assignment = page.getByTestId('admin-legacy-members').locator('.history li').filter({ hasText: 'inherited-member' });
     await assignment.getByRole('button', { name: '移除', exact: true }).click();
     const dialog = page.getByRole('dialog'); await expect(dialog).toContainText('来自组织和 GitHub 的权限');
     await dialog.getByRole('button', { name: '移除分配', exact: true }).click();
     await expect(assignment.getByRole('button', { name: '移除', exact: true })).toHaveCount(0);
     expect(f.h.store.get('SELECT 1 FROM project_admin_assignments WHERE user_id=? AND repository_id=?', user.id, '101')).toBeUndefined();
     expect(f.h.store.get('SELECT 1 FROM project_admin_organizations WHERE user_id=?', user.id)).toBeTruthy();
+    await page.goto(f.h.admin + '/#/projects/101/members');
     await expect(page.locator('.project-member-list')).toContainText('来自组织授权（继承）');
     expect(errors).toEqual([]);
   } finally { await f.close(); }
@@ -119,9 +123,10 @@ test('member read failures replace previous grants, and a project administrator 
     const context = await browser.newContext({ viewport: { width: 390, height: 844 } }), member = await context.newPage();
     try {
       await login(member, f, '/#/projects/101/members', 'project-member', password);
-      await expect(member.locator('.project-nav a')).toHaveCount(10);
+      await expect(member.locator('.project-nav a')).toHaveCount(6);
       await expect(member.locator('.project-nav a[href="#/projects/101/members"]')).toHaveCount(1);
-      await expect(member.locator('.project-nav [aria-current=page]')).toHaveText('成员');
+      await expect(member.locator('.project-nav a[href="#/projects/101/admin"]')).toHaveCount(0);
+      await expect(member.locator('.project-nav [aria-current=page]')).toHaveText('成员与集成');
       await expect(member.getByLabel('当前页面',{exact:true})).toHaveValue('#/projects/101/members');
       await expect(member.locator('.project-member-list')).toContainText('project-member');
       await expect(member.getByLabel('添加项目管理员', { exact: true })).toHaveCount(0);
@@ -140,8 +145,8 @@ test('member read failures replace previous grants, and a project administrator 
       await member.getByRole('dialog').getByRole('button', { name: '撤销', exact: true }).click();
       await expect(member.locator('.project-member', { hasText: 'helper' })).toContainText('已撤销');
       await expect(member.locator('.project-member', { hasText: 'helper' }).getByRole('button', { name: '撤销这条授权' })).toHaveCount(0);
-      // #553: without the super-admin-only assignment card the grants card spans the whole row instead of half of it.
-      await expect(member.locator('.members-layout > [hidden]')).toHaveCount(1);
+      // #1555: the legacy super-admin assignment card is absent from ordinary members page; grants span full width.
+      await expect(member.locator('.members-layout-single > *')).toHaveCount(1);
       await member.setViewportSize({ width: 1440, height: 900 });
       const widths = await member.locator('.members-layout').evaluate(grid => ({ grid: grid.getBoundingClientRect().width,
         card: [...grid.children].find(child => !child.hidden).getBoundingClientRect().width }));

@@ -537,9 +537,14 @@ export class ManagementService {
           const before=managerPrompt(this.store,target.project_id),saved=applyManagerChange(this.store,target.project_id,args,user.id);
           const after=managerPrompt(this.store,target.project_id);
           const hasPromptChange=args.prompt!==undefined||args.content!==undefined;
+          const hasRulesChange=args.standing_rules!==undefined;
+          const hasEventsChange=args.events!==undefined;
+          const managerConfigUrl=hasPromptChange||hasRulesChange||!hasEventsChange
+            ? '#/projects/'+target.project_id+'/roles?tab=manager'
+            : '#/projects/'+target.project_id+'/basic';
           result={saved:true,effective:true,source:'console',manager_revision:saved.revision,effect:'future_tasks',diff:{before:{revision:before.revision,prompt:before.content},after:{revision:saved.revision,prompt:after.content}},
             ...(hasPromptChange?{rollback:{operation:'manager.update',target:{project_id:target.project_id},arguments:{prompt:before.content},expected_revision:this.revision(target)}}:{}),
-            configuration_url:'#/projects/'+target.project_id+'/roles/manager',
+            configuration_url:managerConfigUrl,
             notice:'Manager 配置已保存为第 '+saved.revision+' 版，只影响之后的分派和新建任务；已有 run 保留原配置。'};
         }else if(operation==='roles.update'){
           const allowed=JSON.parse(this.policy(actor,target.project_id)?.role_fields??'["enabled","controller","roles","skills"]');
@@ -612,7 +617,11 @@ export class ManagementService {
       if(result?.computer)syncConsoleComputer(this.store,repoId,result.computer);
       this.store.audit(user.id,'environment.configure',opId,repoId);
       const safeResult=result?.computer?{...result,computer:sanitizeComputerForActor(user,result.computer)}:result;
-      return {environment:safeResult,configuration_url:`#/projects/${repoId}/machine`};
+      const hasResourceOrEgress=['cpus','memory_mb','pids','tmp_mb','egress'].some(key=>Object.prototype.hasOwnProperty.call(args,key));
+      const envConfigUrl=user.role==='super_admin'&&hasResourceOrEgress
+        ? `#/projects/${repoId}/admin?tab=compute`
+        : `#/projects/${repoId}/machine`;
+      return {environment:safeResult,configuration_url:envConfigUrl};
     }
     if(operation==='environment.lifecycle'){
       const action=String(args.action);

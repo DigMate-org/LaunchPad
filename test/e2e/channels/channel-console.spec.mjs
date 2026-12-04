@@ -1,7 +1,6 @@
 import { login } from '../helpers/channel-console-login.mjs';
 import { switchConsoleProject } from '../helpers/console-scope-picker.mjs';
 import { test, expect } from '@playwright/test';
-import { openProjectDanger } from '../helpers/open-basic-folds.mjs';
 import { channelFixture, boundGroup, privateChat, bindFixture, repositoryAssistant, scriptedModel, inGroup, envelope, post, finished, until } from '../../fixtures/channel-fixture.mjs';
 import { scriptedGroup } from '../../fixtures/scripted-roles.mjs';
 import { TaskEngine } from '../../../dist/agent/engine.js';
@@ -148,8 +147,7 @@ test('project tasks, independent conclusions and private assistant answers remai
 test('settings keep platform mutations in global settings and project administrators retain their settings', async ({ page }) => {
   const f = await channelFixture();
   try {
-    await login(page, f, '#/projects/101/basic');
-    await openProjectDanger(page);
+    await login(page, f, '#/projects/101/admin');
     await expect(page.getByRole('button', { name: '禁用项目', exact: true })).toBeVisible();
     await expect(page.getByRole('button', { name: '删除项目', exact: true })).toBeVisible();
     await page.getByRole('button', { name: '退出登录', exact: true }).click();
@@ -167,6 +165,9 @@ test('settings keep platform mutations in global settings and project administra
     await expect(page.getByLabel('基准分支', { exact: true })).toBeEnabled();
     await expect(page.getByRole('button', { name: '删除项目', exact: true })).toHaveCount(0);
     await expect(page.getByRole('button', { name: '禁用项目', exact: true })).toHaveCount(0);
+    await expect(page.getByTestId('project-nav-admin')).toHaveCount(0);
+    await page.goto(f.h.admin + '/#/projects/101/admin');
+    await expect(page.getByRole('heading', { name: '找不到这个页面', exact: true })).toBeVisible();
     await page.goto(f.h.admin + '/#/settings/projects/101'); await expect(page.locator('#settings-panel')).toBeHidden();
     await page.goto(f.h.admin + '/#/settings/work-computers'); await expect(page.locator('#rows .row')).toHaveCount(1);
     await expect(page.getByRole('heading', { name: '全局设置', exact: true })).toHaveCount(0);

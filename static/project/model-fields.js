@@ -67,7 +67,7 @@ function showActionsFailureStatus(message, status, read, policy = actionsPolicyN
   writeActionsPolicy(policy, separate ? readable : '');
 }
 async function refreshActionsFailureStatus(token) {
-  if (token !== renderToken || current?.section !== 'triggers' || !current.policy.actions_failures_enabled) return;
+  if (token !== renderToken || current?.section !== 'basic' || !current.policy.actions_failures_enabled) return;
   let delay = 5000;
   try {
     const value = await api('/api/repositories/' + current.id);

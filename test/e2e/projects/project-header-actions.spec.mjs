@@ -28,7 +28,7 @@ test('overview owns the project heading and GitHub action; work and settings pag
       expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
       await expect(page.locator('.project-head').getByRole('link', { name: '在 GitHub 打开', exact: true })).toHaveText(['GitHub']);
       await expect(page.locator('#console-context')).toHaveText('fixture / project-101');
-      for(const [key,caption] of [['release','发版本'],['knowledge','项目知识'],['basic','基本设置']]) {
+      for(const [key,caption] of [['release','发版本'],['knowledge','项目知识'],['basic','自动化与权限']]) {
         if(width>=768) await page.locator('#tabs').getByRole('link',{name:key==='basic'?'项目设置':caption,exact:true}).click();
         else await page.getByLabel('当前页面',{exact:true}).selectOption('#/projects/101/'+key);
         await expect(page.locator('.project-head h1')).toHaveText(caption);

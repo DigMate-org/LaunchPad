@@ -42,7 +42,7 @@ test('角色概览是列表，点名称打开单页表单，没有两排标签�
     await expect(page.getByRole('group', { name: 'dev 技能', exact: true })).toBeHidden();
     await expect(page.getByRole('navigation', { name: '角色设置分区' })).toHaveCount(0);
     const crumb = page.getByTestId('role-list-link');
-    await expect(crumb).toHaveText('← 角色列表');
+    await expect(crumb).toHaveText('← 团队角色');
     await expect(page.getByRole('navigation', { name: '角色列表' }).getByRole('link', { name: 'Developer', exact: true })).toHaveAttribute('aria-current', 'page');
     await expect(page.getByRole('navigation', { name: '角色列表' }).getByRole('link', { name: 'Manager', exact: true })).toHaveCount(0);
     await page.getByLabel('dev Agent 后端', { exact: true }).selectOption('codex');

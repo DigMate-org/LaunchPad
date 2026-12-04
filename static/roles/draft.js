@@ -154,7 +154,7 @@ function roleBackendRuntimeBox(role, state) {
       relayText = '项目电脑内自行配置（已检测到配置文件，不注入平台模型配置）';
     } else if (localStatus?.configured === false) {
       roleModelReady = false;
-      relayText = '未检测到配置文件（请先在「项目设置 → 机器配置」写入，否则启动任务时将拒绝执行）';
+      relayText = '未检测到配置文件（请先在「项目设置 → 模型」写入，否则启动任务时将拒绝执行）';
     } else {
       roleModelReady = true;
       relayText = '项目电脑内自行配置（项目电脑当前未运行，暂无法检查配置文件）';

@@ -37,7 +37,9 @@ for(const role of ['super','member']) test(`${role}: sidebar, phone destinations
         if(scope==='101') {
           await hit(picker);await expect(picker).toHaveValue('#/projects/101/costs');
           await expect(picker.locator('optgroup[label="项目工作"] option')).toHaveText([...work.map(([,name])=>name),'用量与成本']);
-          await expect(picker.locator('optgroup[label="设置"] option')).toHaveText(['基本设置','监听与触发','机器配置','环境与密钥','角色','模型','定时任务与通知','外部执行','成员','看板']);
+          await expect(picker.locator('optgroup[label="设置"] option')).toHaveText(['自动化与权限','角色与工作流','模型','运行环境','定时与通知','成员与集成']);
+          if(role==='super') await expect(picker.locator('optgroup[label="超管管控"] option')).toHaveText(['超管设置']);
+          else await expect(picker.locator('optgroup[label="超管管控"]')).toHaveCount(0);
           await picker.selectOption('#/projects/101/basic');await expect(page.getByRole('button',{name:'刷新项目设置',exact:true})).toBeVisible();
           await hit(picker);await picker.selectOption('#/projects/101/inbox');await expect(page.locator('.console-inbox')).toBeVisible();
           await hit(picker);await expect(picker).toHaveValue('#/projects/101/inbox');

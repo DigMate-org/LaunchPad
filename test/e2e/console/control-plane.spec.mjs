@@ -41,7 +41,7 @@ test('管理员完成初始化、登记账号，项目管理员只看到自己�
     await page.getByRole('button', { name: '登录', exact: true }).click();
     // Each project row opens its settings page through the "设置" action.
     await page.locator('#rows .row').filter({ hasText: 'fixture/project-101' }).getByRole('button', { name: '设置', exact: true }).click();
-    await expect(page).toHaveURL(/#\/projects\/101\/basic$/); await expect(page.getByRole('link', { name: '基本设置', exact: true })).toBeVisible();
+    await expect(page).toHaveURL(/#\/projects\/101\/basic$/); await expect(page.getByRole('link', { name: '自动化与权限', exact: true })).toBeVisible();
     await switchConsoleProject(page, '');
     await expect(page.locator('#rows')).toContainText('fixture/project-101');
     await expect(page.locator('#rows')).not.toContainText('fixture/project-202');

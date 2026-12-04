@@ -4,7 +4,6 @@ import { test, expect } from '@playwright/test';
 import { rmSync } from 'node:fs';
 import { TaskEngine } from '../../../dist/agent/engine.js';
 import { harness, setup, account, repository } from '../../fixtures/helpers.mjs';
-import { goRolePage } from '../helpers/open-role-advanced.mjs';
 import { switchConsoleProject } from '../helpers/console-scope-picker.mjs';
 import { managementFixture } from '../../fixtures/management-fixture.mjs';
 
@@ -40,7 +39,7 @@ test('the Manager prompt reads as text with drawn diagrams, stays inert on hosti
     await page.getByLabel('用户名', { exact: true }).fill('administrator');
     await page.getByLabel('密码', { exact: true }).fill(password);
     await page.getByRole('button', { name: '登录', exact: true }).click();
-    await goRolePage(page, { role: 'Manager' });
+    await page.getByTestId('roles-tab-manager').click();
 
     // The reading view is the default; the textarea the form saves is there but hidden.
     const reading = page.getByRole('region', { name: 'Manager 提示词阅读视图', exact: true });
@@ -136,7 +135,7 @@ test('the built-in Manager prompt reads as six scenarios with a drawn flow each 
     await page.getByLabel('用户名', { exact: true }).fill('administrator');
     await page.getByLabel('密码', { exact: true }).fill(password);
     await page.getByRole('button', { name: '登录', exact: true }).click();
-    await goRolePage(page, { role: 'Manager' });
+    await page.getByTestId('roles-tab-manager').click();
 
     const reading = page.getByRole('region', { name: 'Manager 提示词阅读视图', exact: true });
     const scenarios = ['代码仓问答与调研', 'Issue/PR 日常管理', 'Issue/PR 检视', '特性开发与缺陷修复', '分支/PR 自主测试', 'CI 失败与定时主动发现'];

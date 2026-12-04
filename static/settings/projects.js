@@ -124,7 +124,7 @@ async function globalProjectSettings(request, id) {
 // #848: GitHub owners (organizations or personal accounts) whose repository administrators start their own repositories.
 async function trustedOrganizations(request) {
   const box = settingsCard('受信任的组织');
-  box.append(note('受信任组织的仓库管理员可以在项目列表里自己启动仓库：模型和能力上限用下面的默认值，资源用全局默认值，机器配置仍只由超级管理员修改。撤销信任只影响以后的启动，已启动的项目照常运行。'));
+  box.append(note('受信任组织的仓库管理员可以在项目列表里自己启动仓库：模型和能力上限用下面的默认值，资源用全局默认值，容器资源与节点覆写仍只由超级管理员在「超管设置」修改。撤销信任只影响以后的启动，已启动的项目照常运行。'));
   // A failed read stays inside this card: the project list above keeps working.
   let organizations, candidates, models;
   try { [{ organizations, candidates }, { models }] = await Promise.all([api('/api/trusted-organizations'), api('/api/models')]); }

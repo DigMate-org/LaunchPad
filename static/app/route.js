@@ -100,6 +100,13 @@ async function route() {
   // redirect, and carries that it came from the list so deleting the project still returns to the batch list.
   const legacyProjectSettings = /^#\/settings\/projects\/([1-9]\d*)$/.exec(location.hash);
   if (legacyProjectSettings) history.replaceState({ projectListOrigin: true }, '', `#/projects/${legacyProjectSettings[1]}/basic`);
+  if (typeof normalizeProjectHash === 'function') {
+    const normalized = normalizeProjectHash(location.hash);
+    if (normalized) {
+      if (normalized.focus) pendingProjectFocus = normalized.focus;
+      history.replaceState(history.state, '', normalized.hash);
+    }
+  }
   // #936: the task detail and the read-only delivery detail are dialogs of the page they were opened from. When the
   // address moves, they go with it - the target page must be usable without a second close - while a repaint of the
   // same address keeps them, so a poll or a list refresh does not shut a dialog the reader is reading. A dialog that

@@ -69,47 +69,51 @@ test('project board UI maps server error codes cleanly and parses contributor li
   );
 });
 
-test('project board UI enforces role visibility boundaries for super_admin, project_admin, and read-only viewers', async () => {
-  const renderFor = async (role, overrides) => {
+test('project board UI isolates super-admin visibility toggle into admin card and keeps ordinary project tab role-clean', async () => {
+  const renderFor = async (role, overrides, mode = 'project') => {
     const payload = sampleBoardPayload(overrides);
     const page = loadConsole(scripts, (method, path) => {
       if (method === 'GET' && path === '/api/repositories/101/board') return [200, payload];
       return [200, {}];
     });
+    const section = mode === 'admin' ? 'admin' : 'members';
     page.run(`
       me = { id: 'u-1', role: ${JSON.stringify(role)}, csrf_token: 'csrf' };
-      current = { id: '101', canConfigure: ${JSON.stringify(payload.can_configure)}, repository: { id: '101', full_name: 'acme/alpha' }, section: 'board' };
+      current = { id: '101', canConfigure: ${JSON.stringify(payload.can_configure)}, repository: { id: '101', full_name: 'acme/alpha' }, section: ${JSON.stringify(section)} };
     `);
-    const nodes = page.run(`(() => { const out = projectBoardSection(); $('project-page').replaceChildren(...out); return out; })()`);
+    const nodes = page.run(mode === 'admin'
+      ? `(() => { const out = [adminBoardVisibilityCard()]; $('project-page').replaceChildren(...out); return out; })()`
+      : `(() => { const out = projectBoardSection({ showVisibilityToggle: false }); $('project-page').replaceChildren(...out); return out; })()`);
     await settle();
     return nodes[0];
   };
 
-  // Super admin sees visibility toggle, manual collect, and editable form.
-  const superRoot = await renderFor('super_admin', { can_configure: true, can_toggle_visibility: true });
-  const superText = textOf(superRoot);
-  assert.match(superText, /关闭公开看板/);
-  assert.match(superText, /立即重新采集/);
-  assert.match(superText, /保存看板配置/);
-  assert.match(superText, /https:\/\/boards\.example\.com\/boards\/acme\/alpha\//);
-  assert.equal(superRoot.querySelector('fieldset').disabled, false);
+  // Super admin sees visibility toggle and independent-origin settings link exclusively in #/projects/:id/admin.
+  const adminRoot = await renderFor('super_admin', {
+    can_configure: true,
+    can_toggle_visibility: true,
+    board_origin: { origin: null, source: 'none', saved_origin: null, checked_at: null, deployment_origin: null, console_origin: null },
+  }, 'admin');
+  const adminText = textOf(adminRoot);
+  assert.match(adminText, /关闭公开看板/);
+  assert.match(adminText, /前往「全局设置/);
 
-  // Project admin does NOT see visibility toggle or super-admin settings link, but can edit config & collect.
+  // Ordinary project board tab (members?tab=board) has NO visibility toggle and NO super-admin nagging banner for project_admin or super_admin.
   const memberRoot = await renderFor('project_admin', {
     can_configure: true,
     can_toggle_visibility: false,
     board_origin: { origin: null, source: 'none', saved_origin: null, checked_at: null, deployment_origin: null, console_origin: null },
-  });
+  }, 'project');
   const memberText = textOf(memberRoot);
   assert.doesNotMatch(memberText, /关闭公开看板|开启公开看板/);
   assert.doesNotMatch(memberText, /前往「全局设置/);
-  assert.match(memberText, /公开可见性开关由平台超级管理员管理/);
+  assert.doesNotMatch(memberText, /公开可见性开关由平台超级管理员管理/);
   assert.match(memberText, /立即重新采集/);
   assert.match(memberText, /保存看板配置/);
   assert.equal(memberRoot.querySelector('fieldset').disabled, false);
 
   // Read-only viewer sees disabled form and no save/collect buttons.
-  const roRoot = await renderFor('project_member', { can_configure: false, can_toggle_visibility: false });
+  const roRoot = await renderFor('project_member', { can_configure: false, can_toggle_visibility: false }, 'project');
   const roText = textOf(roRoot);
   assert.doesNotMatch(roText, /关闭公开看板|开启公开看板|立即重新采集|保存看板配置/);
   assert.match(roText, /仅有只读权限/);

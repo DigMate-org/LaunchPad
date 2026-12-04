@@ -1,5 +1,5 @@
 import { test, expect } from '@playwright/test';
-import { promptEditor, promptReading } from '../helpers/prompt-editor.mjs';
+import { promptEditor } from '../helpers/prompt-editor.mjs';
 import { randomBytes } from 'node:crypto';
 import { harness, setup, account, repository, testPassword } from '../../fixtures/helpers.mjs';
 import { TaskEngine } from '../../../dist/agent/engine.js';
@@ -93,7 +93,7 @@ test('角色、基本设置和模型共用一条「保存」栏，放弃可恢�
   } finally { await h.stop(); }
 });
 
-test('机器配置把「重新读取」直接放进保存栏，有草稿时先确认，保存仍重建电脑', async ({ page }) => {
+test('超管资源覆写把「重新读取」直接放进保存栏，有草稿时先确认，保存仍重建电脑', async ({ page }) => {
   test.setTimeout(90000);
   const cleanup = [], manager = await managerFixture({ after: action => cleanup.push(action) });
   const h = await harness(undefined, manager.manager);
@@ -107,8 +107,8 @@ test('机器配置把「重新读取」直接放进保存栏，有草稿时先�
     expect(saved.status).toBe(201);
     new RuleService(h.store).cache('101', 'a'.repeat(40), { '.bot/computer.yaml': '' });
     await page.setViewportSize({ width: 1440, height: 900 });
-    await login(page, h.admin + '/#/projects/101/machine', password);
-    await expect(page.locator('.machine-config-card')).toBeVisible();
+    await login(page, h.admin + '/#/projects/101/admin?tab=compute', password);
+    await expect(page.getByTestId('admin-resource-overrides')).toBeVisible();
     await expect(consoleSave(page)).toBeHidden();
     const reread = page.getByRole('button', { name: '重新读取电脑配置', exact: true });
     await expect(reread).toBeVisible();
@@ -144,7 +144,7 @@ async function loginAs(page, url, username, password) {
   await page.getByLabel('密码', { exact: true }).fill(password);
   await page.getByRole('button', { name: '登录', exact: true }).click();
 }
-test('Manager 角色页通过统一保存栏按角色设置模型，不再展示独立的任务类型模型选择器', async ({ page }) => {
+test('Manager 角色页通过统一保存栏按角色设置模型，无双保存栏，不再展示独立的任务类型模型选择器', async ({ page }) => {
   test.setTimeout(90000);
   const h = await harness(undefined, undefined, store => ({ engine: new TaskEngine(store, { call: async () => null }) }));
   try {
@@ -156,7 +156,8 @@ test('Manager 角色页通过统一保存栏按角色设置模型，不再展示
 
     await page.setViewportSize({ width: 1440, height: 900 });
     await loginAs(page, h.admin + '/#/projects/101/roles/manager', 'administrator', password);
-    await expect(promptReading(page, 'Manager 提示词')).toBeVisible();
+    await expect(page.getByTestId('manager-tab-callout')).toBeVisible();
+    await expect(page.getByRole('button', { name: '保存 Manager 提示词', exact: true })).toHaveCount(0);
     await expect(page.locator('.task-model-editor')).toHaveCount(0);
     await page.getByLabel('manager 模型', { exact: true }).selectOption(other.id);
     await consoleSave(page).click();
@@ -168,7 +169,7 @@ test('Manager 角色页通过统一保存栏按角色设置模型，不再展示
   } finally { await h.stop(); }
 });
 
-test('项目管理员在机器配置里通过保存栏修改「同时运行的任务」，电脑规格保持只读', async ({ page }) => {
+test('项目管理员在运行环境通过保存栏修改「同时运行的任务」，不再看到超管资源覆写控件', async ({ page }) => {
   test.setTimeout(90000);
   const cleanup = [], manager = await managerFixture({ after: action => cleanup.push(action) });
   const h = await harness(undefined, manager.manager);
@@ -181,7 +182,7 @@ test('项目管理员在机器配置里通过保存栏修改「同时运行的�
     await page.setViewportSize({ width: 1440, height: 900 });
     await loginAs(page, h.admin + '/#/projects/101/machine', 'machine-member', memberPassword);
     await expect(page.locator('.machine-config-card')).toBeVisible();
-    await expect(page.getByLabel('CPU（核）', { exact: true })).toBeDisabled();
+    await expect(page.getByLabel('CPU（核）', { exact: true })).toHaveCount(0);
     await expect(consoleSaveStatus(page)).toHaveText('已保存');
     await page.getByLabel('这台虚拟电脑同时运行的任务数', { exact: true }).fill('3');
     await expect(consoleSaveStatus(page)).toHaveText('有未保存的更改');
@@ -210,7 +211,7 @@ test('读不到电脑记录时，「同时运行的任务」仍有保存栏可�
   } finally { await h.stop(); }
 });
 
-test('基本设置放弃分支草稿时保留 监听与触发页的策略草稿', async ({ page }) => {
+test('自动化与权限放弃「分支与标签」草稿时保留「能力与交付权限」的策略草稿', async ({ page }) => {
   test.setTimeout(90000);
   const h = await harness(undefined, undefined, store => ({ engine: new TaskEngine(store, { call: async () => null }) }));
   try {
@@ -226,18 +227,14 @@ test('基本设置放弃分支草稿时保留 监听与触发页的策略草稿'
     // The bar spans the two-column basic-settings layout instead of taking one cell.
     const widths = await page.evaluate(() => [document.querySelector('.console-save-bar').getBoundingClientRect().width, document.querySelector('.project-settings-layout').getBoundingClientRect().width]);
     expect(widths[0]).toBeGreaterThan(widths[1] * 0.9);
-    await page.getByRole('link', { name: /监听与触发设置/ }).click();
-    // A choice of the capability ceiling (#850) is a draft of its own: the test repository starts at read.
     const develop = page.getByLabel('可开 PR', { exact: true });
-    await expect(page.getByLabel('只读', { exact: true })).toBeChecked(); await develop.check();
-    await page.locator('.project-nav a[href="#/projects/101/basic"]').click();
-    await expect(branch).toHaveValue('feature/group-discard');
-    await page.getByRole('button', { name: '放弃「分支」的更改', exact: true }).click();
+    await expect(page.getByLabel('只读', { exact: true })).toBeChecked();
+    await develop.check();
+    await page.getByRole('button', { name: '放弃「分支与标签」的更改', exact: true }).click();
     await page.getByRole('dialog').getByRole('button', { name: '放弃本组更改', exact: true }).click();
     await expect(branch).toHaveValue(initialBranch);
-    await page.getByRole('link', { name: /监听与触发设置/ }).click();
     await expect(develop).toBeChecked();
-    await page.getByRole('button', { name: '保存能力上限', exact: true }).click();
+    await consoleSave(page).click();
     await expect.poll(async () => (await admin('/api/repositories/101')).value.policy.capability_ceiling).toBe('develop');
     expect((await admin('/api/repositories/101')).value.policy.base_branch || '').toBe(initialBranch);
   } finally { await h.stop(); }

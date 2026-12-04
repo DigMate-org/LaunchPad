@@ -298,8 +298,8 @@ function roleModelResolution(role, state, access) {
         role_model_not_available: '显式选择的角色模型已删除、撤销或不可访问，不会换用其他模型。', role_model_profile_changed: '角色模型的地址或名称已变化，需要重新保存角色配置。',
         model_unavailable: '继承的模型当前不可用，不会换用其他模型。', model_not_configured: '项目尚未配置可用的默认模型，且此角色未单独指定模型。',
         subscription_mode_not_implemented: '仅 Claude Code 与 Codex 支持项目电脑内自行配置模式。',
-        claude_local_config_missing: '项目电脑 /workspace/home 下未找到 Claude Code 配置文件，请先在机器配置中写入。',
-        codex_local_config_missing: '项目电脑 /workspace/home 下未找到 Codex 配置文件，请先在机器配置中写入。',
+        claude_local_config_missing: '项目电脑 /workspace/home 下未找到 Claude Code 配置文件，请先在项目「模型」页写入。',
+        codex_local_config_missing: '项目电脑 /workspace/home 下未找到 Codex 配置文件，请先在项目「模型」页写入。',
         harness_model_api_unsupported: '当前执行后端不支持该模型的接口协议（统一透传网关不做跨协议转换），请更换兼容协议的模型或切换执行后端。',
         harness_model_profile_unsupported: '此执行器使用自带模型，不能指定项目模型。', harness_role_unsupported: '执行器不支持此角色类型。' };
       status.textContent = `解析失败，当前结果未知：${reasons[err.code] || readErrorText(err)}${err.field ? '（配置项：' + err.field + '）' : ''}`;
@@ -350,7 +350,7 @@ function roleSettingsCard(role, state, redraw, access) {
         note(localCfg?.notice || '这些凭据存放在项目电脑的 /workspace/home 中，同一项目内任意 Agent 的原生 Shell 都可以读取。控制面不读取、不保存文件内容。'),
       );
       if (typeof current === 'object' && current?.id) {
-        cfgNotice.append(consoleLink(`#/projects/${current.id}/machine`, '前往机器配置写入 CLI 配置文件', '在项目电脑 /workspace/home 中写入或删除配置文件'));
+        cfgNotice.append(consoleLink(`#/projects/${current.id}/model`, '前往「模型」页写入 CLI 配置文件', '在项目电脑 /workspace/home 中写入或删除配置文件'));
       }
       agent.append(cfgNotice);
     }

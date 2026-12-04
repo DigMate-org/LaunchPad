@@ -1,6 +1,5 @@
 import { test, expect } from '@playwright/test';
 import { identityFixture } from '../../fixtures/identity-fixture.mjs';
-import { openProjectDanger } from '../helpers/open-basic-folds.mjs';
 
 // #226 项目设置 · 危险区: before disabling a project an administrator can see how much work is in flight
 // right now, and a failed count never degrades into "nothing is running".
@@ -20,8 +19,10 @@ test('the danger zone states how many tasks a disable would stop, and never repo
     await page.getByLabel('用户名', { exact: true }).fill('administrator');
     await page.getByLabel('密码', { exact: true }).fill(f.password);
     await page.getByRole('button', { name: '登录', exact: true }).click();
-
-    await openProjectDanger(page);
+    await expect(page).toHaveURL(/#\/projects\/101\/basic$/);
+    // Super-admin danger zone lives in #/projects/101/admin (#1555) with the same 刷新项目设置 header action.
+    await page.getByTestId('project-nav-admin').click();
+    await expect(page).toHaveURL(/#\/projects\/101\/admin$/);
     const impact = page.locator('[data-project-danger-tasks]');
     await expect(impact).toBeVisible();
     await expect(impact).toContainText('当前 2 项任务在推进中');

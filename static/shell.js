@@ -117,7 +117,7 @@ const personalPage = () => personalTabs.includes(tab) || typeof storageInPersona
 function syncConsoleNavigation(repo) {
   const project = projectRoute(), id = repo ? String(repo.id) : null, isSuper = me.role === 'super_admin';
   const entries = id ? projectWorkSections() : [['projects', t('nav.projects')], ['inbox', t('nav.inbox')], ['management', t('nav.management')], ['costs', t('nav.costs')]];
-  const active = tab === 'task' ? null : project ? (projectSettingsSections.some(([key]) => key === project.section) ? 'basic' : project.section) : personalPage() ? 'preferences' : tab;
+  const active = tab === 'task' ? null : project ? (isProjectSettingsSection(project.section, isSuper) ? 'basic' : project.section) : personalPage() ? 'preferences' : tab;
   const primary = document.querySelector('.console-primary-nav'), settings = document.querySelector('.console-settings-nav');
   const rows = [...entries.map(([key, caption]) => ({ key, caption, href: consolePageAddress(key, id) })),
     ...(id ? [{ key: 'basic', caption: t('nav.project_settings'), href: `#/projects/${id}/basic`, group: t('nav.project_settings_group') }] : [])];
@@ -233,7 +233,7 @@ function syncConsoleShell() {
   if (secondary) {
     secondary.dataset.navScope = scopeKey;
     $('console-secondary-nav').replaceChildren(secondary);
-  } else if (!scopeKey || project && !projectSettingsSections.some(([key]) => key === project.section) || $('console-secondary-nav').firstElementChild?.dataset.navScope !== scopeKey) {
+  } else if (!scopeKey || project && !isProjectSettingsSection(project.section) || $('console-secondary-nav').firstElementChild?.dataset.navScope !== scopeKey) {
     $('console-secondary-nav').replaceChildren();
   }
   $('console-secondary-nav').hidden = !$('console-secondary-nav').childElementCount;
@@ -450,6 +450,7 @@ function consoleIconName(href) {
   if (/machine|work-computers|assistant-computers/.test(path)) return 'monitor';
   if (/schedules/.test(path)) return 'calendar';
   if (/\/members(\/|$)/.test(path) || /\/users(\/|$)/.test(path)) return 'users';
+  if (/\/admin(\/|$)/.test(path)) return 'gear';
   if (/\/basic(\/|$)/.test(path) || /management-assistant|service-roles/.test(path)) return 'sliders';
   if (/onboarding/.test(path)) return 'map';
   if (/\/accounts(\/|$)/.test(path)) return 'bot';

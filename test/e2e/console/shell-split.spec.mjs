@@ -51,9 +51,9 @@ test('desktop keeps one sticky header over the workspace beside a full-height ra
     await desktopFrame(page);
 
     await page.goto(h.admin + '/#/projects/101/basic');
-    await expect(page.locator('#console-project-header .project-head h1')).toHaveText('基本设置');
+    await expect(page.locator('#console-project-header .project-head h1')).toHaveText('自动化与权限');
     await expect(page.locator('#console-location')).toBeVisible();
-    await expect(page.locator('#console-context')).toHaveText('fixture / project-101 / 基本设置');
+    await expect(page.locator('#console-context')).toHaveText('fixture / project-101 / 自动化与权限');
     await expect(page.locator('#console-project-header [data-permission]')).toBeVisible();
     await expect(page.locator('#project-page > .project-head')).toHaveCount(0);
     await expect(page.getByRole('navigation', { name: '项目设置类别' })).toBeVisible();
@@ -102,7 +102,7 @@ test('mobile keeps the header fixed and navigation reachable without a second lo
       await expect(page.locator('#console-mobile-nav')).toBeVisible();
 
       await page.goto(h.admin + '/#/projects/101/basic');
-      await expect(page.locator('#console-project-header .project-head h1')).toHaveText('基本设置');
+      await expect(page.locator('#console-project-header .project-head h1')).toHaveText('自动化与权限');
       await expect(page.locator('#console-location')).toBeVisible();
       await expect(page.locator('#console-section-region')).toBeVisible();
       await expect(page.getByLabel('当前页面', { exact: true })).toBeVisible();
@@ -142,7 +142,7 @@ test('all console route families keep location and permission content in the sin
       '#/projects/101/overview', '#/projects/101/board', '#/projects/101/inbox', '#/projects/101/new-task',
       '#/projects/101/release', '#/projects/101/knowledge', '#/projects/101/activity', '#/projects/101/costs',
       '#/projects/101/basic', '#/projects/101/triggers', '#/projects/101/machine', '#/projects/101/model',
-      '#/projects/101/roles', '#/projects/101/external', '#/projects/101/members'
+      '#/projects/101/roles', '#/projects/101/external', '#/projects/101/members', '#/projects/101/admin'
     ];
     for (const route of routes) {
       await page.goto(h.admin + '/' + route);

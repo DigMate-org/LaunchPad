@@ -5,6 +5,7 @@ import { TaskEngine } from '../../../dist/agent/engine.js';
 import { TaskCommands } from '../../../dist/tasks/commands.js';
 import { grantTaskWrites } from '../../../dist/tasks/grants.js';
 import { traceEvent } from '../../../dist/tasks/trace.js';
+import { consoleSave } from '../helpers/console-save.mjs';
 
 // #814: a generic task's details show what it may deliver, how its writes changed and which delivery tools each run had;
 // the project's capability ceiling form carries the QA gate before a PR.
@@ -64,12 +65,12 @@ test('the capability ceiling form turns the QA gate before a PR off and on', asy
       expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
     }
     await gate.uncheck();
-    await page.getByRole('button', { name: '保存能力上限', exact: true }).click();
+    await consoleSave(page).click();
     await expect.poll(async () => (await admin('/api/repositories/101')).value.policy.delivery_gates).toEqual({ pull_request_qa: false });
     // The ceiling itself is unchanged when only the gate is saved.
     expect((await admin('/api/repositories/101')).value.policy.capability_ceiling).toBe('read');
     await page.reload(); await expect(gate).not.toBeChecked();
-    await gate.check(); await page.getByRole('button', { name: '保存能力上限', exact: true }).click();
+    await gate.check(); await consoleSave(page).click();
     await expect.poll(async () => (await admin('/api/repositories/101')).value.policy.delivery_gates).toEqual({ pull_request_qa: true });
     expect(errors).toEqual([]);
   } finally { await h.stop(); rmSync(h.directory, { recursive: true, force: true }); }

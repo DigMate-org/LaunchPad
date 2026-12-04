@@ -1,4 +1,9 @@
-function activitySection() { const box = element('div', '', 'status-grid'); box.id = 'activity-status'; box.append(...activityCards()); return [box, auditSection()]; }
+function activitySection() {
+  const box = element('div', '', 'status-grid');
+  box.id = 'activity-status';
+  box.append(...activityCards());
+  return [box, ...(typeof dispatchCard === 'function' ? [dispatchCard()] : []), auditSection()];
+}
 // #357: the audit table is the platform's own record of who did what, when, to which object. It has no outcome column, so
 // the card states that boundary once instead of implying a result, and a row links out only where the row itself proves the
 // target: a management action's object is its receipt id, and two actions name a task as their object.
@@ -160,7 +165,7 @@ function ruleCard(path) {
 function retiredRulesNotice(rules = current.rules) {
   const box = element('div', '', 'retired-rules'); box.dataset.retiredRules = '';
   box.append(element('strong', '仓库里的 .bot/ 文件已迁入角色配置，可以删除'),
-    note(`默认分支还有 ${rules.retired_files.join('、')}。bot 已不再读取 .bot/：规则在 Manager 提示词的章节里，检视和开发标签在项目设置里，机器配置在「机器」页。${rules.imported?.files?.length ? `升级时已导入 ${rules.imported.files.join('、')}。` : ''}从仓库删除这些文件不会改变 bot 的行为。`));
+    note(`默认分支还有 ${rules.retired_files.join('、')}。bot 已不再读取 .bot/：规则在 Manager 提示词的章节里，检视和开发标签在「自动化与权限」里，运行环境与资源覆写分别在「运行环境」和「超管设置」里。${rules.imported?.files?.length ? `升级时已导入 ${rules.imported.files.join('、')}。` : ''}从仓库删除这些文件不会改变 bot 的行为。`));
   return box;
 }
 function ruleSync() {

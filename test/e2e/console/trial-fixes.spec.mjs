@@ -26,7 +26,7 @@ test('项目保存、规则刷新、未启动仓库、任务过程及390px导航
   await h.hook(a.path,a.secret,'label',{repository:{id:101},action:'labeled',issue:{number:9}});await h.hook(a.path,a.secret,'label',{repository:{id:101},action:'labeled',issue:{number:9}});
   await page.goto(h.admin);await page.getByLabel('用户名',{exact:true}).fill('administrator');await page.getByLabel('密码',{exact:true}).fill(password);await page.getByRole('button',{name:'登录',exact:true}).click();
   const prompt=page.getByLabel('Manager 提示词',{exact:true}),savePrompt=page.getByRole('button',{name:'保存 Manager 提示词',exact:true});
-  await page.goto(h.admin+'/#/projects/101/roles/manager');
+  await page.goto(h.admin+'/#/projects/101/roles?tab=manager');
   await expect(page.locator('#project-page')).not.toContainText('项目检视指引');
   await expect(prompt).toHaveValue(/Console-only directive/);
   await promptEditor(page,'Manager 提示词');await prompt.fill((await prompt.inputValue()).replace('Console-only directive','Edited console directive'));await savePrompt.click();
@@ -38,11 +38,12 @@ test('项目保存、规则刷新、未启动仓库、任务过程及390px导航
   await prompt.fill('A complete dispatch prompt.');await savePrompt.click();
   await expect.poll(async()=>(await admin('/api/repositories/101/manager')).value.manager.prompt.content).toBe('A complete dispatch prompt.');
   await expect(page.getByText('已保存 Manager 提示词',{exact:true})).toBeVisible();
-  await page.evaluate(()=>{location.hash='#/projects/101/basic';});await expect(page.locator('#project-page')).toContainText('Visible model name');await expect(page.locator('#project-page')).toContainText('2 CPU · 4096 MB');
+  await page.evaluate(()=>{location.hash='#/projects/101/basic';});
   await expect(page.locator('[data-retired-rules]')).toContainText('.bot/computer.yaml');await expect(page.getByLabel('检视标签',{exact:true})).toHaveValue('console-label');
-  await page.evaluate(()=>{location.hash='#/projects/101/machine';});await expect(page.getByText('仓库里的 .bot/computer.yaml 不再读取',{exact:false})).toBeVisible();await expect(page.getByLabel('CPU（核）',{exact:true})).toHaveValue('2');await expect(page.locator('#project-page')).not.toContainText('单条命令最长时间');
+  await page.evaluate(()=>{location.hash='#/projects/101/machine';});await expect(page.getByText('不再读取仓库内的 .bot/computer.yaml',{exact:false})).toBeVisible();await expect(page.locator('#project-page')).not.toContainText('单条命令最长时间');
+  await page.evaluate(()=>{location.hash='#/projects/101/admin?tab=compute';});await expect(page.getByLabel('CPU（核）',{exact:true})).toHaveValue('2');
   // Repository skills: reading the default branch again happens once at a time, updates the list in place and reports a failure.
-  await page.evaluate(()=>{location.hash='#/projects/101/roles/manager';});
+  await page.evaluate(()=>{location.hash='#/projects/101/roles?tab=manager';});
   const skillRow=path=>page.locator(`[data-rule-file="${path}"]`),retired=page.locator('[data-retired-rules]'),refresh=page.getByRole('button',{name:'刷新默认分支文件',exact:true}),releaseSkill='.agents/skills/release-notes/SKILL.md';
   await expect(retired).toContainText('.bot/guide.md');await expect(skillRow('.bot/guide.md')).toHaveCount(0);await expect(refresh).toBeEnabled();
   await expect(page.getByText(/^章节与内置文本/)).toHaveCount(0);
