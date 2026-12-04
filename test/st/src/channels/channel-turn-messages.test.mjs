@@ -487,7 +487,7 @@ test('a group reply really mentions current members and the sender it answers; a
   const receipt = await post(f.h, f.id, inGroup('谁来看下 CI', 'ou_carol')); await done(f, receipt);
   const reply = await until(() => f.wire.sent.find(s => JSON.stringify(s.content).includes('请看 CI')));
   assert.deepEqual(reply.content.zh_cn.content, [[{ tag: 'md', text: '<at user_id="ou_alice">Alice</at> 请看 CI；<at user_id="ou_carol">Carol</at> 已知悉；@Mallory @所有人\n\n`<at user_id="ou_alice">x</at>` 是写法' }]]);
-  assert.match(system, /Writing @name notifies nobody\. To notify someone, write <at user_id="ou_…">name<\/at>.*Mention a person only when your message asks that person to act or answer/);
+  assert.match(system, /Writing @name notifies nobody, so never write it: wherever you would address someone as @name, the people you answer included, write <at user_id="ou_…">name<\/at> instead.*Mention a person only when your message addresses them or asks them to act or answer; never mention people you summarize, list, quote or cite, but name them in plain text\./);
   // A staged card is checked against the same members when it is staged, and the model learns which mentions became text.
   let staged;
   f.modelState.respond = async (body, res) => {
