@@ -33,7 +33,11 @@ import {
   type FinalizeBoardStagingInput,
   type FinalizeBoardStagingResult,
 } from './redaction-worker.js';
-import { ACTIVE_WEB_CONTENT_EXTENSIONS, ALLOWED_DATA_EXT_OUTPUT_EXTENSIONS } from './security-scan.js';
+import {
+  ACTIVE_WEB_CONTENT_EXTENSIONS,
+  ALLOWED_APP_OUTPUT_EXTENSIONS,
+  ALLOWED_DATA_EXT_OUTPUT_EXTENSIONS,
+} from './security-scan.js';
 import {
   buildManifestExtensions,
   getBoardExtensionRow,
@@ -764,9 +768,26 @@ export class PublicBoards {
         if (!path.endsWith('/') && !board![2]) { res.writeHead(308, { Location: `/boards/${key}/` }); res.end(); return true; }
         let asset: string;
         try { asset = decodeURIComponent(board![2] || 'index.html'); } catch { return fail(404, 'not_found'); }
-        // Custom static sub-apps (/boards/<owner>/<repo>/apps/*) require an independent board origin; reject on shared host.
-        if (/^apps(?:\/|$)/.test(asset) && !serveOptions.independentHost) return fail(404, 'not_found');
-        if (/^[a-z0-9-]+\.(html|css|js)$/.test(asset)) file = resolve('public-board/single-repo/static', asset);
+        // Custom static sub-apps (/boards/<owner>/<repo>/apps/<slug>/*) require an independent board origin; reject on shared host.
+        if (/^apps(?:\/|$)/.test(asset)) {
+          if (!serveOptions.independentHost || !independentBoardOrigin(this.store)) return fail(404, 'not_found');
+          if (/[\x00-\x1f\\]/.test(asset)) return fail(404, 'not_found');
+          const appMatch = /^apps\/([a-z0-9][a-z0-9-]{0,31})(?:\/(.*))?$/.exec(asset);
+          if (!appMatch) return fail(404, 'not_found');
+          const appSlug = appMatch[1]!;
+          const extRow = getBoardExtensionRow(this.store, String(repo.repository_id), appSlug);
+          if (!extRow || Number(extRow.enabled) !== 1) return fail(404, 'not_found');
+          if (appMatch[2] === undefined) {
+            res.writeHead(308, { Location: `/boards/${key}/apps/${appSlug}/` });
+            res.end();
+            return true;
+          }
+          const subAsset = appMatch[2] || 'index.html';
+          if (subAsset.split('/').some(p => !p || p === '.' || p === '..' || p.startsWith('.'))) return fail(404, 'not_found');
+          if (!ALLOWED_APP_OUTPUT_EXTENSIONS.has(extname(subAsset).toLowerCase())) return fail(404, 'not_found');
+          if (!repo.active_path) return fail(503, 'board_collecting');
+          file = join(repo.active_path, 'board/apps', appSlug, ...subAsset.split('/'));
+        } else if (/^[a-z0-9-]+\.(html|css|js)$/.test(asset)) file = resolve('public-board/single-repo/static', asset);
         else {
           // Only non-executable exported data is reachable under data/*. Active web content (HTML/SVG/JS) is forbidden here
           // so shared-origin board deployments can never serve untrusted active documents on the console origin.
@@ -790,27 +811,38 @@ export class PublicBoards {
     } else return fail(404, 'not_found');
     try {
       const bytes = await readFile(file);
-      const exported = community || board?.[2]?.startsWith('data/');
-      if (exported && extname(file) === '.json') {
+      const exported = community || board?.[2]?.startsWith('data/') || board?.[2]?.startsWith('apps/');
+      const fileExt = extname(file).toLowerCase();
+      if (exported && fileExt === '.json') {
         // Exported JSON already passed publicContent() under this exact credential fingerprint; serve without re-parsing on the main thread.
         if (matchedRepo?.redaction_fingerprint && matchedRepo.redaction_fingerprint === configuredRedactorFingerprint(this.store)) {
-          res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'X-Content-Type-Options': 'nosniff' });
           res.end(req.method === 'HEAD' ? undefined : bytes);
           return true;
         }
         return json(JSON.parse(bytes.toString('utf8')));
       }
-      const fileExt = extname(file).toLowerCase();
-      const body = exported && ['.txt', '.log', '.csv', '.tsv', '.md'].includes(fileExt)
+      const isAppAsset = Boolean(board?.[2]?.startsWith('apps/'));
+      const redactTextExts = isAppAsset
+        ? ['.txt', '.log', '.csv', '.tsv', '.md', '.html', '.htm', '.js', '.mjs', '.css', '.svg']
+        : ['.txt', '.log', '.csv', '.tsv', '.md'];
+      const body = exported && redactTextExts.includes(fileExt)
         ? publicText(bytes.toString('utf8'), configuredRedactor(this.store)) : bytes;
       const mime: Record<string, string> = {
-        '.html': 'text/html', '.htm': 'text/html', '.js': 'text/javascript', '.mjs': 'text/javascript', '.css': 'text/css',
-        '.json': 'application/json', '.svg': 'image/svg+xml', '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg',
+        '.html': 'text/html; charset=utf-8', '.htm': 'text/html; charset=utf-8',
+        '.js': 'text/javascript; charset=utf-8', '.mjs': 'text/javascript; charset=utf-8',
+        '.css': 'text/css; charset=utf-8', '.json': 'application/json; charset=utf-8',
+        '.svg': 'image/svg+xml; charset=utf-8', '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg',
         '.webp': 'image/webp', '.gif': 'image/gif', '.ico': 'image/x-icon', '.woff': 'font/woff', '.woff2': 'font/woff2',
         '.ttf': 'font/ttf', '.wasm': 'application/wasm', '.txt': 'text/plain; charset=utf-8',
         '.csv': 'text/csv; charset=utf-8', '.tsv': 'text/tab-separated-values; charset=utf-8', '.md': 'text/markdown; charset=utf-8',
       };
-      res.writeHead(200, { 'Content-Type': mime[fileExt] || 'application/octet-stream' }); res.end(req.method === 'HEAD' ? undefined : body); return true;
+      res.writeHead(200, {
+        'Content-Type': mime[fileExt] || 'application/octet-stream',
+        'X-Content-Type-Options': 'nosniff',
+      });
+      res.end(req.method === 'HEAD' ? undefined : body);
+      return true;
     } catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return fail(404, 'not_found'); throw error; }
   }
 }

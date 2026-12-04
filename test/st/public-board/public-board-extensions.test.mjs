@@ -801,3 +801,147 @@ writeFileSync(join(process.env.BOARD_OUT_DIR, 'tab.json'), JSON.stringify({
   assert.equal(patRuntimeRun.value.run.status, 'rejected');
   assert.equal(patRuntimeRun.value.run.error_code, 'board_github_read_requires_github_app');
 });
+
+test('custom_app assets and generated pages/ are served on an independent public board origin and return 404 when disabled, deleted, or on shared host', async t => {
+  const runnerEnv = await realRunnerManagerFixture(t, '101');
+  const f = await publicBoardFixture(t, stubBuiltInCollector, {
+    manager: runnerEnv.manager,
+    cooldownMs: 0,
+  });
+  const { h, boards, admin, owner } = f;
+  await repository(admin, owner.id, '101');
+  await f.hook('seed-builtin-custom-app');
+  await boards.drain();
+
+  // Configure an independent public board origin (distinct host from console/webhook).
+  const boardOrigin = 'https://boards.example.test';
+  h.store.run(
+    "INSERT OR REPLACE INTO settings(key,value) VALUES('public_board.origin',?)",
+    JSON.stringify({ origin: boardOrigin, checked_at: new Date().toISOString() }),
+  );
+
+  const created = await admin('/api/repositories/101/board/extensions', 'POST', {
+    slug: 'prod-metrics',
+    title: 'Production Metrics App',
+    render_mode: 'custom_app',
+    enabled: true,
+    entry_command: 'node collect.mjs',
+    files: [
+      {
+        path: 'collect.mjs',
+        encoding: 'utf8',
+        content: `
+import { mkdirSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+writeFileSync(join(process.env.BOARD_OUT_DIR, 'metrics.json'), JSON.stringify({ latency_ms: 42 }));
+mkdirSync(join(process.env.BOARD_OUT_DIR, 'pages'), { recursive: true });
+writeFileSync(join(process.env.BOARD_OUT_DIR, 'pages/detail.html'), '<!doctype html><title>Detail</title><p>ok-detail</p>');
+`,
+      },
+      { path: 'app/index.html', encoding: 'utf8', content: '<!doctype html><h1>Prod Metrics</h1><script src="./app.js"></script>' },
+      { path: 'app/app.js', encoding: 'utf8', content: 'console.log("prod-metrics-ready");' },
+    ],
+  });
+  assert.equal(created.status, 201, JSON.stringify(created.value));
+
+  const pub = await admin('/api/repositories/101/board/extensions/prod-metrics/runs', 'POST', { mode: 'publish' });
+  assert.equal(pub.status, 201, JSON.stringify(pub.value));
+  assert.equal(pub.value.run.status, 'succeeded', JSON.stringify(pub.value.run));
+
+  // Helper to send raw HTTP requests with Host: boards.example.test against the webhook/public listener.
+  const boardHostUrl = new URL(h.webhook);
+  const fetchBoardHost = (path) => new Promise((resolveReq, rejectReq) => {
+    const req = http.request({
+      host: boardHostUrl.hostname,
+      port: boardHostUrl.port,
+      path,
+      method: 'GET',
+      headers: { Host: 'boards.example.test' },
+    }, res => {
+      const chunks = [];
+      res.on('data', c => chunks.push(c));
+      res.on('end', () => resolveReq({
+        status: res.statusCode,
+        headers: res.headers,
+        text: Buffer.concat(chunks).toString('utf8'),
+      }));
+    });
+    req.on('error', rejectReq);
+    req.end();
+  });
+
+  // Manifest advertises app_path for custom_app.
+  const manifestRes = await fetchBoardHost('/boards/octo/hello/data/manifest.json');
+  assert.equal(manifestRes.status, 200);
+  const manifestData = JSON.parse(manifestRes.text);
+  assert.equal(manifestData.extensions[0].slug, 'prod-metrics');
+  assert.equal(manifestData.extensions[0].published, true);
+  assert.equal(manifestData.extensions[0].app_path, './apps/prod-metrics/index.html');
+
+  // Positive independent-host serving: /apps/<slug> redirects 308 -> /apps/<slug>/; index.html, app.js, pages/detail.html, and data/ext metrics.json all return 200!
+  const bareRedirect = await fetchBoardHost('/boards/octo/hello/apps/prod-metrics');
+  assert.equal(bareRedirect.status, 308);
+  assert.equal(bareRedirect.headers.location, '/boards/octo/hello/apps/prod-metrics/');
+
+  const indexSlash = await fetchBoardHost('/boards/octo/hello/apps/prod-metrics/');
+  assert.equal(indexSlash.status, 200);
+  assert.match(indexSlash.text, /Prod Metrics/);
+  assert.match(String(indexSlash.headers['content-type']), /^text\/html/);
+  assert.equal(indexSlash.headers['x-content-type-options'], 'nosniff');
+
+  const indexExplicit = await fetchBoardHost('/boards/octo/hello/apps/prod-metrics/index.html');
+  assert.equal(indexExplicit.status, 200);
+  assert.match(indexExplicit.text, /Prod Metrics/);
+
+  const scriptAsset = await fetchBoardHost('/boards/octo/hello/apps/prod-metrics/app.js');
+  assert.equal(scriptAsset.status, 200);
+  assert.match(scriptAsset.text, /prod-metrics-ready/);
+  assert.match(String(scriptAsset.headers['content-type']), /^text\/javascript/);
+
+  const detailPage = await fetchBoardHost('/boards/octo/hello/apps/prod-metrics/pages/detail.html');
+  assert.equal(detailPage.status, 200);
+  assert.match(detailPage.text, /ok-detail/);
+
+  const dataJson = await fetchBoardHost('/boards/octo/hello/data/ext/prod-metrics/metrics.json');
+  assert.equal(dataJson.status, 200);
+  assert.equal(JSON.parse(dataJson.text).latency_ms, 42);
+
+  // Path traversal & disallowed extension under /apps/ return 404.
+  assert.equal((await fetchBoardHost('/boards/octo/hello/apps/prod-metrics/..%2F..%2Fdata%2Fsnapshot.json')).status, 404);
+  assert.equal((await fetchBoardHost('/boards/octo/hello/apps/prod-metrics/archive.zip')).status, 404);
+
+  // Console host redirects /boards/.../apps/... to independent origin (307) rather than serving on console origin.
+  const consoleReq = await fetch(h.webhook + '/boards/octo/hello/apps/prod-metrics/index.html', { redirect: 'manual' });
+  assert.equal(consoleReq.status, 307);
+  assert.equal(consoleReq.headers.get('location'), `${boardOrigin}/boards/octo/hello/apps/prod-metrics/index.html`);
+
+  // Disabling the extension immediately makes /apps/ return 404; re-enabling immediately restores 200!
+  const disabled = await admin('/api/repositories/101/board/extensions/prod-metrics', 'PUT', {
+    expected_revision: created.value.extension.revision,
+    enabled: false,
+  });
+  assert.equal(disabled.status, 200);
+  assert.equal((await fetchBoardHost('/boards/octo/hello/apps/prod-metrics/index.html')).status, 404);
+
+  const reenabled = await admin('/api/repositories/101/board/extensions/prod-metrics', 'PUT', {
+    expected_revision: disabled.value.extension.revision,
+    enabled: true,
+  });
+  assert.equal(reenabled.status, 200);
+  assert.equal((await fetchBoardHost('/boards/octo/hello/apps/prod-metrics/index.html')).status, 200);
+
+  // Removing the independent public board origin immediately blocks /apps/* with 404 on shared host.
+  h.store.run("DELETE FROM settings WHERE key='public_board.origin'");
+  assert.equal((await fetch(h.webhook + '/boards/octo/hello/apps/prod-metrics/index.html')).status, 404);
+  h.store.run(
+    "INSERT OR REPLACE INTO settings(key,value) VALUES('public_board.origin',?)",
+    JSON.stringify({ origin: boardOrigin, checked_at: new Date().toISOString() }),
+  );
+  assert.equal((await fetchBoardHost('/boards/octo/hello/apps/prod-metrics/index.html')).status, 200);
+
+  // Deleting the extension removes on-disk app files and returns 404.
+  const deleted = await admin('/api/repositories/101/board/extensions/prod-metrics', 'DELETE', {});
+  assert.equal(deleted.status, 200);
+  assert.equal((await fetchBoardHost('/boards/octo/hello/apps/prod-metrics/index.html')).status, 404);
+  assert.equal(existsSync(join(boards.directory, owner.id, '101', 'state/published-apps/prod-metrics')), false);
+});

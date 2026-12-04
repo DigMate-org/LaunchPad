@@ -556,7 +556,7 @@ test('the project list marks reduced permissions, refreshes stale ones once, and
   assert.equal(view.open, true); assert.deepEqual(view.querySelectorAll('dt').map(dt => dt.textContent), ['缺少', '怎么操作', '会影响什么']);
   assert.equal(facts[0], '未订阅事件 Workflow run');
   assert.match(facts[1], /Subscribe to events 勾选 Workflow run/);
-  assert.equal(facts[2], '默认分支和版本标签上的失败运行不会生成排查事件。涉及：Actions 失败分析（未开启）。');
+  assert.equal(facts[2], '默认分支和版本标签上的失败运行不会生成排查事件，且绑定 workflow_run 的看板扩展不会自动触发。涉及：Actions 失败分析（未开启）。');
   view.close();
   assert.ok(removed.querySelectorAll('.status').some(chip => chip.textContent === '已移出安装'));
   for (const line of [removed, first, third]) {
