@@ -15,11 +15,12 @@ async function render(quiet = false) {
   // the list it started for, or step aside, and never re-point its own address at whatever `tab` became (#365).
   const pageTab = tab;
   const request=++renderVersion, taskTab = !!taskKinds[tab], isIdentity = tab === 'identity' || tab === 'preferences';
-  const identityTitle = /^#\/identity\/feishu-apps(?:\/|$)/.test(location.hash) ? t('nav.feishu_apps')
+  const identityTitle = /^#\/identity\/memory(?:$|\?|\/)/.test(location.hash) ? t('nav.personal_memory')
+    : /^#\/identity\/feishu-apps(?:\/|$)/.test(location.hash) ? t('nav.feishu_apps')
     : /^#\/identity\/feishu(?:$|\?|\/)/.test(location.hash) ? t('nav.feishu') : t('identity.title');
   const settingsTitle = tab === 'settings' && typeof settingsPageTitle === 'function' ? settingsPageTitle() : null;
-  $('page-title').textContent = isIdentity ? identityTitle : settingsTitle || (tab === 'projects' ? t('nav.projects') : titles[tab]);
-  const activeNavTab = ['preferences', 'identity', 'external', 'conversations'].includes(tab) ? 'preferences' : tab;
+  $('page-title').textContent = isIdentity ? identityTitle : tab === 'storage' ? t('nav.storage') : settingsTitle || (tab === 'projects' ? t('nav.projects') : titles[tab]);
+  const activeNavTab = ['preferences', 'identity', 'external', 'conversations', 'storage'].includes(tab) ? 'preferences' : tab;
   document.querySelectorAll('[data-tab]').forEach(el => el.setAttribute('aria-current', el.dataset.tab === activeNavTab ? 'page' : 'false'));
   $('filters').hidden = !listTabs.includes(tab);
   const filtersFold = document.querySelector('[data-testid=project-filters-fold]');
@@ -30,13 +31,14 @@ async function render(quiet = false) {
     if (summary) summary.textContent = active ? t('projects.list.filters_active') : t('projects.list.filters');
     if (active) filtersFold.open = true;
   } $('account-filter-label').hidden = me.role !== 'super_admin' || tab==='external'; $('owner-filter').parentElement.hidden=tab==='external'; $('paging').hidden = tab==='external' || !listTabs.includes(tab);
-  $('rows').hidden=['external','costs','settings','identity','preferences'].includes(tab);$('external-panel').hidden=tab!=='external';$('costs-panel').hidden=tab!=='costs';$('settings-panel').hidden=tab!=='settings';$('identity-panel').hidden=!isIdentity;$('sync').hidden=true;$('hidden-filter-label').hidden=true;
+  $('rows').hidden=['external','costs','settings','storage','identity','preferences'].includes(tab);$('external-panel').hidden=tab!=='external';$('costs-panel').hidden=tab!=='costs';$('settings-panel').hidden=tab!=='settings';if($('storage-panel'))$('storage-panel').hidden=tab!=='storage';$('identity-panel').hidden=!isIdentity;$('sync').hidden=true;$('hidden-filter-label').hidden=true;
   $('filters').classList.toggle('project-filters',me.role !== 'super_admin');
   const params = listParams();
   // Only lists that render into #rows show its loading state; console pages draw their own and must not keep a stale one.
   $('rows').dataset.view=tab;if(!quiet){$('rows').replaceChildren(...($('rows').hidden||consoleTabs.includes(tab)?[]:[consoleState(t('projects.list.loading_title'),t('projects.list.loading_text'),{tone:'loading'})]));listSignature='';$('count').textContent=t('projects.list.loading');$('rows').setAttribute('aria-busy','true');}
   if(tab==='costs'){try{await renderCosts(request);}finally{if(request===renderVersion)$('rows').removeAttribute('aria-busy');}return;}
   if(isIdentity){try{await renderIdentity();}finally{if(request===renderVersion)$('rows').removeAttribute('aria-busy');}return;}
+  if(tab==='storage'){try{await renderPersonalStorage(request);}finally{if(request===renderVersion)$('rows').removeAttribute('aria-busy');}return;}
   if(tab==='settings'){try{await renderSettings(request);}finally{if(request===renderVersion)$('rows').removeAttribute('aria-busy');}return;}
   if(tab==='external'){params.delete('account_id');params.delete('owner_id');try{await renderExternal(params,request);}finally{if(request===renderVersion)$('rows').removeAttribute('aria-busy');}return;}
   if (taskTab) params.set('kind', taskKinds[tab]);

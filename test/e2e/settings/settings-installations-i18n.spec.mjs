@@ -96,9 +96,11 @@ test('English 界面：安装档案列表不再出现中文', async ({ page }) =
     await page.setViewportSize({ width: 1440, height: 900 });
     const secondary = page.locator('#console-secondary-nav');
     await expect(secondary.locator('.project-nav')).toBeVisible();
-    await expect(secondary).toContainText('Installations');
-    await expect(secondary).toContainText('Connections and channels');
+    await expect(secondary).toContainText('GitHub');
+    await expect(secondary).toContainText('Connectivity');
     await expect(secondary).not.toContainText('安装档案');
+    await expect(panel(page).getByTestId('settings-tab-github-installations')).toHaveText('Installations');
+    await expect(panel(page).getByTestId('settings-tab-github-installations')).toHaveAttribute('aria-current', 'page');
     // The App permission check drawn on the card is the same widget the account page uses: its button and the report it
     // opens are English, including the permission, event and feature names GitHub does not translate itself.
     const widget = panel(page).locator('.permission-check').first();

@@ -12,9 +12,9 @@ const repositoryOnboardingAddress = /^#\/onboarding\/([1-9]\d*)$/;
 function unknownAddress(hash) {
   const path = hash.split('?')[0];
   if (!path.startsWith('#/') || path === '#/') return false;
-  // #736: the legacy computer address redirects to a project only when its id can be decoded. A malformed one names no
-  // page at all, so it reads as unknown instead of becoming a project address built from garbage.
-  const legacyComputerId = legacyComputerAddress.exec(path)?.[1];
+  // #736: the legacy computer address #/settings/computers/<id> redirects to a project only when its id can be decoded.
+  // A malformed one names no page at all, so it reads as unknown instead of becoming a project address built from garbage.
+  const legacyComputerId = legacyComputerIdAddress.exec(path)?.[1];
   if (legacyComputerId && safeDecode(legacyComputerId) === null) return true;
   if (/^#\/tasks(?:\/|$)/.test(path) && !taskRoute(path)) return true;
   // #/projects/<anything> that is not a project address (#/projects/abc, #/projects/1/Members) is a broken project link.
@@ -36,8 +36,9 @@ function renderNotFoundPage() { $('console-page').replaceChildren(pageNotFoundSt
 // Wizard steps live inside global settings; old top-level addresses are normalized by route().
 const onboardingAddress = /^#\/settings\/onboarding(?:\/([0-6]))?$/;
 const legacyOnboardingAddress = /^#onboarding(?:\/(\d+))?$/;
-// #736: the old global computer address #/settings/computers/<id> named one machine of a project, with an encoded id.
-const legacyComputerAddress = /^#\/settings\/computers(?:\/([^/?#]+))?$/;
+// #736, #1555: bare #/settings/computers is now the canonical 「虚拟电脑与工具」 page; only #/settings/computers/<id>
+// remains a legacy redirect to #/projects/<id>/machine.
+const legacyComputerIdAddress = /^#\/settings\/computers\/([^/?#]+)$/;
 // A project page (#/projects/<id>/<section>) replaces the list; any other address shows the current tab's list.
 // The tab an address names: #/<tab>, a project page, a wizard step, or an older address (#external, #/accounts, #/users).
 function addressTab(hash) {
@@ -69,11 +70,10 @@ async function route() {
   if (/^#\/channels(?:\/|$)/.test(location.hash)) history.replaceState(null, '', '#/identity/feishu');
   if (location.hash === '#/identity/feishu/conversations') history.replaceState(null, '', '#/conversations');
   if (location.hash === '#/identity/feishu/groups') history.replaceState(null, '', '#/identity/feishu?section=groups');
-  // #736: the id is decoded here, so a malformed one keeps its address (and reads as unknown below) instead of
-  // redirecting to a project path built from an undecodable segment.
-  const legacyComputer = legacyComputerAddress.exec(location.hash);
+  // #736: decode #/settings/computers/<id> here, so a malformed one keeps its address (and reads as unknown below)
+  // instead of redirecting to a project path built from an undecodable segment.
+  const legacyComputer = legacyComputerIdAddress.exec(location.hash.split('?')[0]);
   if (legacyComputer?.[1]) { const id = safeDecode(legacyComputer[1]); if (id !== null) history.replaceState(null, '', `#/projects/${id}/machine`); }
-  else if (legacyComputer) history.replaceState(null, '', '#/settings/work-computers');
   // Replace legacy scope paths in place: Back must not revisit a redirect entry.
   const oldInbox = /^#\/inbox\/([1-9]\d*)(?:\/(\d+))?$/.exec(location.hash);
   if (oldInbox) history.replaceState(null, '', `#/projects/${oldInbox[1]}/inbox${oldInbox[2] ? '/' + oldInbox[2] : ''}`);
@@ -96,6 +96,16 @@ async function route() {
   }
   // Accounts and users were tabs of their own; their old addresses open the matching settings section.
   const moved = /^#\/(accounts|users)$/.exec(location.hash); if (moved) history.replaceState(null, '', '#/settings/' + moved[1]);
+  // #1555 Slice 4: decouple non-super-admin storage from Global Settings (#/settings/* is strictly super-admin-only).
+  if (me.role !== 'super_admin' && /^#\/settings\/storage(?:\/.*|\?.*)?$/.test(location.hash)) {
+    history.replaceState(null, '', '#/storage');
+  } else if (me.role === 'super_admin' && /^#\/storage(?:\/.*|\?.*)?$/.test(location.hash)) {
+    history.replaceState(null, '', '#/settings/operations');
+  }
+  if (me.role === 'super_admin' && typeof normalizeSettingsHash === 'function') {
+    const normalizedSettings = normalizeSettingsHash(location.hash);
+    if (normalizedSettings) history.replaceState(history.state, '', normalizedSettings);
+  }
   // #480: a single project's editor lives only in the project workspace. The legacy global address keeps working as a
   // redirect, and carries that it came from the list so deleting the project still returns to the batch list.
   const legacyProjectSettings = /^#\/settings\/projects\/([1-9]\d*)$/.exec(location.hash);
@@ -118,8 +128,8 @@ async function route() {
   // An address the console does not know keeps the current page (on a fresh load that is the projects page).
   const missing = unknownAddress(location.hash);
   let next = missing ? 'not-found' : addressTab(location.hash) || tab;
-  // Project administrators open global settings only for its 存储 section.
-  if (superTabs.includes(next) && me.role !== 'super_admin' && !(next === 'settings' && /^#\/settings(?:\/storage(?:\/.*)?)?$/.test(location.hash))) next = 'projects';
+  // #1555 Slice 4: Global Settings (#/settings/*) is strictly super-admin-only with zero exceptions.
+  if (superTabs.includes(next) && me.role !== 'super_admin') next = 'projects';
   // The sample page issues no fetch of its own - every panel is constant markup - so a client-side role check is
   // the whole gate. If it ever reads server data, it needs a server-side gate first: hiding a route is not one.
   if (next === 'design' && me.role !== 'super_admin') next = 'projects';
@@ -131,6 +141,7 @@ async function route() {
   if (!target && typeof leaveProjectPage === 'function') leaveProjectPage();
   if (tab !== 'task' && typeof leaveTaskDetailPage === 'function') leaveTaskDetailPage();
   if (tab !== 'settings') $('settings-panel').replaceChildren();
+  if (tab !== 'storage') $('storage-panel')?.replaceChildren();
   const address=tab+':'+location.hash;if(messagePage!==address){notice('message');messagePage=address;}
   const consolePage = consoleTabs.includes(tab);
   if (!consolePage) $('console-page').replaceChildren();
@@ -140,7 +151,7 @@ async function route() {
   // #553: a list read that this navigation abandoned must not leave its loading state behind the hidden list.
   if (list.hidden) $('rows').querySelector(':scope > .console-state-loading')?.remove();
   if (typeof syncConsoleShell === 'function') syncConsoleShell(target);
-  const activeNavTab = ['preferences', 'identity', 'external', 'conversations'].includes(tab) ? 'preferences' : tab;
+  const activeNavTab = ['preferences', 'identity', 'external', 'conversations', 'storage'].includes(tab) ? 'preferences' : tab;
   document.querySelectorAll('[data-tab]').forEach(el => el.setAttribute('aria-current', (!target || projectConsoleRoute(target)) && el.dataset.tab === activeNavTab ? 'page' : 'false'));
   // A second address can arrive while the first one is still loading (a hash change during a list read): the newer
   // route owns the page, so this one stops before it can redraw it from the address it no longer represents.

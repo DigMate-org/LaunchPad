@@ -241,7 +241,7 @@ test('移动头部把身份、角色与退出登录收进账号菜单，键盘�
     await expect(menu).toBeVisible();
     // #1369: the settings entries the sidebar pins live here on the phone; 全局设置 only for a super administrator.
     await expect(menu.getByRole('link', { name: '个人设置', exact: true })).toHaveAttribute('href', '#/identity');
-    await expect(menu.getByRole('link', { name: '全局设置', exact: true })).toHaveAttribute('href', '#/settings/work-computers');
+    await expect(menu.getByRole('link', { name: '全局设置', exact: true })).toHaveAttribute('href', '#/settings/access');
     await expect(menu.getByRole('button', { name: '退出登录', exact: true })).toBeVisible();
     // A real sign-out still works from the menu.
     await menu.getByRole('button', { name: '退出登录', exact: true }).click();

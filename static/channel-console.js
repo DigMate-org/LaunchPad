@@ -19,18 +19,21 @@ function personalSettingsNav() {
   const nav = element('nav', '', 'project-nav'), hash = location.hash;
   nav.setAttribute('aria-label', t('nav.personal_categories'));
   // #615: the bar only lists pages that really open; a caption that looks clickable but goes nowhere is gone.
-  const activeKey = tab === 'settings' ? 'storage' : tab === 'external' ? 'external'
+  const activeKey = tab === 'storage' ? 'storage' : tab === 'external' ? 'external'
     : tab === 'conversations' || hash === '#/identity/feishu/conversations' ? 'conversations'
+    : /^#\/identity\/memory(?:$|\?|\/)/.test(hash) ? 'memory'
     : /^#\/identity\/feishu-apps(?:\/|$)/.test(hash) ? 'feishu-apps'
     : /^#\/identity\/feishu(?:$|\?|\/)/.test(hash) ? 'feishu' : 'identity';
   const items = [
     ['identity', '#/identity', t('nav.identity')],
+    ['memory', '#/identity/memory', t('nav.personal_memory')],
     ['feishu', '#/identity/feishu', t('nav.feishu')],
     ...(personalCanManageApps || activeKey === 'feishu-apps' ? [['feishu-apps', '#/identity/feishu-apps', t('nav.feishu_apps')]] : []),
     ['conversations', '#/conversations', t('nav.conversations')],
     ['external', '#/external', t('nav.external')],
-    // #1369: the projects this user administers; for a super administrator it opens the same page under 全局设置.
-    ['storage', '#/settings/storage', t('nav.storage')]
+    // #1555 Slice 4: non-super-admin storage lives cleanly under Personal Settings (#/storage); super-admins manage
+    // platform storage in Global Settings -> 系统运维 (#/settings/operations).
+    ...(me?.role !== 'super_admin' ? [['storage', '#/storage', t('nav.storage')]] : []),
   ];
   for (const [key, href, caption] of items) {
     const item = element('a', caption); item.href = href;

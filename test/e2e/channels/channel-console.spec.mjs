@@ -348,14 +348,14 @@ test('个人设置与全局设置类别只列出真正能打开的页面，目�
     // The group caption was a <p> that looked clickable: every entry in this bar must be a real link.
     await expect(nav.locator('p')).toHaveCount(0);
     await expect(nav.locator(':scope > :not(a)')).toHaveCount(0);
-    await expect(nav.getByRole('link')).toHaveText(['身份与权限', '飞书绑定', '飞书会话', '外部执行端', '存储']);
+    await expect(nav.getByRole('link')).toHaveText(['身份与权限', '个人助手记忆', '飞书绑定', '飞书会话', '外部执行端']);
     // At 390 the horizontal bar itself is display:none, so a role query over it can never fail. The phone's real control
     // is the 当前页面 picker, which mirrors the same groups as optgroups: no group label means no optgroup at all.
     await page.setViewportSize({ width: 390, height: 844 }); await page.goto(h.admin + '/#/identity');
     await expect(page.locator('#console-secondary-nav')).toBeHidden();
     const sectionPicker = page.locator('#console-section');
     await expect(sectionPicker).toBeVisible(); await expect(sectionPicker).toHaveAccessibleName('当前页面');
-    await expect(sectionPicker.locator('option')).toHaveText(['身份与权限', '飞书绑定', '飞书会话', '外部执行端', '存储']);
+    await expect(sectionPicker.locator('option')).toHaveText(['身份与权限', '个人助手记忆', '飞书绑定', '飞书会话', '外部执行端']);
     await expect(sectionPicker.locator('optgroup')).toHaveCount(0);
     await expect(sectionPicker).not.toContainText('个人设置');
     // The category entry names the page it opens instead of pointing at 个人设置 that renders 身份与权限.
@@ -363,23 +363,26 @@ test('个人设置与全局设置类别只列出真正能打开的页面，目�
     const identityEntry = nav.locator('a[href="#/identity"]');
     await expect(identityEntry).toHaveCount(1); await expect(identityEntry).toHaveText('身份与权限');
     await expect(page.locator('#console-sidebar a[href="#/preferences"]')).toHaveCount(0);
-    // #1369: a project administrator's one settings category, 存储, is an entry of 个人设置; 系统与算力 must not appear.
+    // #1369 / #1555: a project administrator's storage view lives under personal settings (#/storage) and redirects legacy #/settings/storage there.
     const memberPassword = testPassword(); await admin('/api/users', 'POST', { username: 'member', password: memberPassword, role: 'project_admin', repository_ids: ['101'] });
     const context = await browser.newContext(), member = await context.newPage(); await member.goto(h.admin + '/#/settings/storage');
     await member.getByLabel('用户名', { exact: true }).fill('member'); await member.getByLabel('密码', { exact: true }).fill(memberPassword);
     await member.getByRole('button', { name: '登录', exact: true }).click();
     await member.goto(h.admin + '/#/settings/storage');
+    await expect(member).toHaveURL(/#\/storage$/);
+    await expect(member.locator('#storage-panel')).toBeVisible();
+    await expect(member.locator('#settings-panel')).toBeHidden();
     const settingsNav = member.getByRole('navigation', { name: '个人设置类别' });
     await expect(settingsNav.getByRole('link', { name: '存储', exact: true })).toHaveAttribute('aria-current', 'page');
     await expect(settingsNav.locator('p')).toHaveCount(0);
     await expect(member.getByRole('navigation', { name: '设置类别', exact: true })).toHaveCount(0);
-    await expect(member.locator('#settings-panel')).not.toContainText('系统与算力');
-    // The same check on the control a phone actually shows: no group heading and no optgroup named 系统与算力.
+    await expect(member.locator('#settings-panel')).not.toContainText('模型与算力');
+    // The same check on the control a phone actually shows: no group heading and no optgroup named 模型与算力.
     await member.setViewportSize({ width: 390, height: 844 });
     const memberPicker = member.locator('#console-section');
-    await expect(memberPicker).toBeVisible(); await expect(memberPicker).toHaveValue('#/settings/storage');
+    await expect(memberPicker).toBeVisible(); await expect(memberPicker).toHaveValue('#/storage');
     await expect(memberPicker.locator('optgroup')).toHaveCount(0);
-    await expect(memberPicker).not.toContainText('系统与算力');
+    await expect(memberPicker).not.toContainText('模型与算力');
     await context.close();
   } finally { await h.stop(); }
 });

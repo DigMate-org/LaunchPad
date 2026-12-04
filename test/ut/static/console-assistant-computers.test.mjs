@@ -35,7 +35,8 @@ test('the assistant computer category saves timers and HOME limits together, inh
   // #1039: settings card titles are h2 now; sub-sections inside them stay h3.
   const section = title => panel.querySelectorAll('section').find(node => (node.querySelector('h2') || node.querySelector('h3'))?.textContent === title);
   assert.deepEqual(panel.querySelectorAll('h2').map(node => node.textContent), ['助手电脑设置', '资源与临时目录', 'HOME 占用']);
-  assert.equal(panel.querySelector('nav a[aria-current=page]').textContent, '助手电脑');
+  assert.equal(panel.querySelector('.project-nav a[aria-current=page]').textContent, '虚拟电脑与工具');
+  assert.equal(panel.querySelector('.project-subtabs a[aria-current=page]').textContent, '助手电脑');
   const form = section('助手电脑设置').querySelector('form'), value = name => form.querySelectorAll('input').find(i => i.name === name);
   assert.deepEqual(['idle_minutes', 'max_containers', 'max_lifetime_minutes', 'home_limit_gb', 'retention_days', 'total_alert_gb'].map(name => String(value(name).value)), ['5', '20', '240', '5', '30', '50']);
   assert.match(text(section('助手电脑设置')), /2 台（使用中 1 台，排队 0 个）/);
@@ -51,7 +52,7 @@ test('the assistant computer category saves timers and HOME limits together, inh
   assert.match(text(resources), /2 核 CPU · 16 GB 内存 · 1024 进程/);
   assert.match(text(resources), /可访问外网（独立隔离网络）/);
   assert.match(text(resources), /预编译镜像 launchpad-global:abc/);
-  assert.equal(resources.querySelectorAll('a').find(a => a.href === '#/settings/work-computers')?.textContent, '在「工作电脑 → 默认资源」中修改 →');
+  assert.equal(resources.querySelectorAll('a').find(a => a.href === '#/settings/computers')?.textContent, '在「工作电脑 → 默认资源」中修改 →');
   assert.match(text(resources), /工作目录大小（软限额）/);
   assert.match(text(resources), /应用层软限额/);
   assert.doesNotMatch(text(panel), /运行时/);

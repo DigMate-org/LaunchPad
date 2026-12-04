@@ -253,7 +253,7 @@ test('super-admin feedback box full lifecycle, XSS sanitization, snapshot, triag
     // Two-step inline delete removes entry and returns to list
     await page.getByTestId('feedback-delete-start').click();
     await page.getByTestId('feedback-delete-confirm').click();
-    await expect(page).toHaveURL(/#\/settings\/feedback$/);
+    await expect(page).toHaveURL(/#\/settings\/operations\?tab=feedback$/);
     await expect(page.getByTestId('feedback-entries-list')).not.toContainText('PR review skill missing monorepo guidance');
 
     // Confirm existing costs page remains readable under OS dark preference (no global dark regression)
@@ -278,7 +278,8 @@ test('super-admin feedback box full lifecycle, XSS sanitization, snapshot, triag
       await expect(memberPage.locator('#tabs [aria-current=page]')).toHaveText('项目');
       await expect(memberPage.getByTestId('feedback-detail-card')).toHaveCount(0);
       await memberPage.goto(h.admin + '/#/settings/storage');
-      await expect(memberPage.locator('.project-nav a[href="#/settings/feedback"]')).toHaveCount(0);
+      await expect(memberPage).toHaveURL(/#\/storage$/);
+      await expect(memberPage.locator('.project-nav a[href="#/settings/operations"], .project-nav a[href="#/settings/feedback"]')).toHaveCount(0);
     } finally {
       await memberCtx.close();
     }

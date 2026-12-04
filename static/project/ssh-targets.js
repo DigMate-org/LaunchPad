@@ -2834,7 +2834,7 @@ function sshTargetsCard(project, canManage) {
     globalHead.append(element('h4', '绑定全局主机'));
     if (canManage) {
       const manageLink = element('a', '管理全局 SSH 主机 →', 'button-link quiet');
-      manageLink.href = '#/settings/ssh-targets';
+      manageLink.href = '#/settings/nodes?tab=ssh';
       manageLink.dataset.testid = 'machine-ssh-global-link';
       globalHead.append(manageLink);
     }

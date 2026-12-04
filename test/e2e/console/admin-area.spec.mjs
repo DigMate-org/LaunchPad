@@ -22,30 +22,35 @@ test('#550 #1369 全局设置是超管唯一多出的入口：桌面侧栏与手
     const memberPassword = testPassword();
     expect((await admin('/api/users', 'POST', { username: 'admin-area-member', password: memberPassword, repository_ids: ['101'] })).status).toBe(201);
 
-    // Super administrator: 全局设置 lists the platform pages and opens 系统初始化.
+    // Super administrator: 全局设置 lists the 8 consolidated platform pages across 3 groups, and reruns onboarding via header action.
     await page.setViewportSize({ width: 1440, height: 900 });
     await login(page, h, 'administrator', password);
     await page.locator('.console-settings-nav').getByRole('link', { name: '全局设置', exact: true }).click();
+    await expect(page).toHaveURL(/#\/settings\/access$/);
     const platformNav = page.getByRole('navigation', { name: '全局设置类别' });
-    for (const name of ['系统初始化', '安装档案', '机器人账号', '存储']) await expect(platformNav.getByRole('link', { name, exact: true })).toBeVisible();
-    await platformNav.getByRole('link', { name: '系统初始化', exact: true }).click();
+    await expect(platformNav.getByRole('link')).toHaveText(['公网与外部接入', 'GitHub 连接', '飞书连接', '模型与管理助手', '虚拟电脑与工具', '计算节点与 SSH 主机', '项目与用户', '系统运维']);
+    await page.getByTestId('settings-rerun-onboarding').click();
     await expect(page).toHaveURL(/#\/settings\/onboarding/);
     await expect(page.locator('#onboarding-panel')).toBeVisible();
-    // 个人设置 lists 存储 for a super administrator as well; it opens the same page, which stays under 全局设置.
+    // 个人设置 for a super administrator omits duplicate 存储 (which lives in 全局设置 → 系统运维); visiting #/storage redirects there.
     await page.locator('.console-settings-nav').getByRole('link', { name: '个人设置', exact: true }).click();
-    await page.getByRole('navigation', { name: '个人设置类别' }).getByRole('link', { name: '存储', exact: true }).click();
-    await expect(page).toHaveURL(/#\/settings\/storage$/);
+    const superPersonalNav = page.getByRole('navigation', { name: '个人设置类别' });
+    await expect(superPersonalNav.getByRole('link')).toHaveText(['身份与权限', '个人助手记忆', '飞书绑定', '飞书会话', '外部执行端']);
+    await page.goto(h.admin + '/#/storage');
+    await expect(page).toHaveURL(/#\/settings\/operations$/);
     await expect(page.locator('.console-settings-nav').getByRole('link', { name: '全局设置', exact: true })).toHaveAttribute('aria-current', 'page');
 
     // On the phone the account menu carries both settings entries.
     await page.setViewportSize({ width: 390, height: 844 });
     await page.goto(h.admin + '/#/projects');
     await clickAccountMenuEntry(page, '全局设置', ['个人设置', '全局设置']);
-    await expect(page).toHaveURL(/#\/settings\/work-computers$/);
+    await expect(page).toHaveURL(/#\/settings\/access$/);
     const picker = page.getByLabel('当前页面', { exact: true });
     await expect(picker).toBeVisible();
-    for (const key of ['onboarding', 'installations', 'accounts']) await expect(picker.locator(`option[value="#/settings/${key}"]`)).toHaveCount(1);
-    await picker.selectOption('#/settings/onboarding');
+    for (const key of ['access', 'github', 'feishu', 'models', 'computers', 'nodes', 'projects', 'operations']) {
+      await expect(picker.locator(`option[value="#/settings/${key}"]`)).toHaveCount(1);
+    }
+    await page.getByTestId('settings-rerun-onboarding').click();
     await expect(page.locator('#onboarding-panel')).toBeVisible();
     await expect(page.evaluate(() => document.documentElement.scrollWidth)).resolves.toBeLessThanOrEqual(390);
 

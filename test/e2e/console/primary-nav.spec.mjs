@@ -33,7 +33,7 @@ test('#549 #1369 项目管理员侧栏没有更多功能，用量与成本和存
     const created = await admin('/api/users', 'POST', { username: 'nav-member', password, repository_ids: ['101'] });
     expect(created.status).toBe(201);
     // 组织飞书应用 depends on a capability, not the role, so it is left out of the comparison.
-    const personal = ['身份与权限', '飞书绑定', '飞书会话', '外部执行端', '存储'], withoutApps = names => names.filter(name => name !== '组织飞书应用');
+    const personal = ['身份与权限', '个人助手记忆', '飞书绑定', '飞书会话', '外部执行端', '存储'], withoutApps = names => names.filter(name => name !== '组织飞书应用');
 
     await page.setViewportSize({ width: 1440, height: 900 });
     await login(page, h, 'nav-member', password);
@@ -54,12 +54,13 @@ test('#549 #1369 项目管理员侧栏没有更多功能，用量与成本和存
     await expect(categories.getByRole('link', { name: '存储', exact: true })).toBeVisible();
     expect(withoutApps(await categories.getByRole('link').allInnerTexts())).toEqual(personal);
     await categories.getByRole('link', { name: '存储', exact: true }).click();
-    await expect(page).toHaveURL(/#\/settings\/storage$/);
-    await expect(page.locator('#settings-panel')).toContainText('这里统计');
+    await expect(page).toHaveURL(/#\/storage$/);
+    await expect(page.locator('#storage-panel')).toContainText('这里统计');
+    await expect(page.locator('#settings-panel')).toBeHidden();
     // The page stays inside 个人设置: same pinned entry, same category bar, and no second bar inside the page.
     await expect(categories.getByRole('link', { name: '存储', exact: true })).toHaveAttribute('aria-current', 'page');
     await expect(sidebar.getByRole('link', { name: '个人设置', exact: true })).toHaveAttribute('aria-current', 'page');
-    await expect(page.locator('#settings-panel nav')).toHaveCount(0);
+    await expect(page.locator('#storage-panel nav')).toHaveCount(0);
     await expect(page.locator('#console-area')).toHaveText('个人设置');
 
     await page.setViewportSize({ width: 768, height: 900 });
@@ -83,11 +84,12 @@ test('#549 #1369 项目管理员侧栏没有更多功能，用量与成本和存
     await page.locator('#console-account-menu').getByRole('link', { name: '个人设置', exact: true }).click();
     await expect(page).toHaveURL(/#\/identity$/);
     const picker = page.getByLabel('当前页面', { exact: true });
-    await expect(picker.locator('option[value="#/settings/storage"]')).toHaveText('存储');
+    await expect(picker.locator('option[value="#/storage"]')).toHaveText('存储');
     expect(withoutApps(await picker.locator('option').allInnerTexts())).toEqual(personal);
-    await picker.selectOption('#/settings/storage');
-    await expect(page.locator('#settings-panel')).toContainText('这里统计');
-    await expect(picker).toHaveValue('#/settings/storage');
+    await picker.selectOption('#/storage');
+    await expect(page.locator('#storage-panel')).toContainText('这里统计');
+    await expect(page.locator('#settings-panel')).toBeHidden();
+    await expect(picker).toHaveValue('#/storage');
     await expect(page.evaluate(() => document.documentElement.scrollWidth)).resolves.toBeLessThanOrEqual(390);
   } finally { await h.stop(); }
 });

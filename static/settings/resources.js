@@ -42,7 +42,7 @@ function resourceDefaultsBody(view, redraw) {
       ['运行中的项目电脑', `${allocated.computers} 台，共分配 ${allocated.cpus} CPU · ${megabytes(allocated.memory_mb)} 内存`],
       ['当前全局预编译镜像', globalImage?.tag ? `${globalImage.tag}（${timestamp(globalImage.finished_at) || '已就绪'}）` : '基础镜像（无全局增量）'],
     ]),
-    note('工作电脑（各项目可覆盖）与助手电脑统一继承此处的 CPU、内存、进程数、外网开关、预装软件包、初始化脚本与全局容器变量；助手电脑的 /workspace 与 /tmp 临时目录软限额在「助手电脑」页单独配置。单容器内存受宿主机 75% 安全上限约束；项目电脑 /tmp 为内存型 tmpfs（受限于容器内存），助手电脑 /workspace 与 /tmp 为独立临时磁盘卷。' + (toolchain ? ` 基础镜像已包含：${toolchain}。` : '')),
+    note('工作电脑与助手电脑统一继承此处 CPU、内存、进程数、外网、预装包、初始化脚本与全局变量；助手临时卷软限额见「助手电脑」页签。单容器内存受宿主机 75% 安全上限约束。' + (toolchain ? ` 基础镜像已包含：${toolchain}。` : '')),
     ...(hostClamped ? [note(`当前主机总内存为 ${host ? megabytes(host.memory_mb) : '未知'}，单容器安全上限为 ${megabytes(hostClamped.host_cap_mb ?? defaults.memory_mb)}（预留 25% 给宿主机与控制面），低于已配置/内置默认内存（${megabytes(configuredDefaults?.memory_mb ?? builtin.memory_mb)}），实际生效上限已自动收紧至 ${megabytes(defaults.memory_mb)}。`)] : []),
   ];
 

@@ -47,7 +47,7 @@ test('the administrator can inspect shares and reclaim expired files from storag
     await page.getByLabel('密码', { exact: true }).fill(password);
     await page.getByRole('button', { name: '登录', exact: true }).click();
     await consoleNavigate(page, '全局设置');
-    await page.locator('.project-nav').getByRole('link', { name: '存储', exact: true }).click();
+    await page.locator('.project-nav').getByRole('link', { name: '系统运维', exact: true }).click();
     const shares = page.locator('section').filter({ has: page.getByRole('heading', { name: '项目空间占比' }) }).last();
     await expect(shares.getByRole('table')).toContainText('公共或未归属');
     await expect(page.locator('.storage-legend').last()).not.toContainText('尚未测得');

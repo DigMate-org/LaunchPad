@@ -89,16 +89,16 @@ test('compute nodes settings manages pairing, labels, drain/undrain, revoke, and
     await page.goto(h.admin + '/#/projects/101/admin?tab=compute');
     const bindingCard = page.getByTestId('machine-node-binding');
     await expect(bindingCard).toBeVisible();
-    await expect(bindingCard.getByTestId('machine-compute-nodes-link')).toHaveAttribute('href', '#/settings/compute-nodes');
+    await expect(bindingCard.getByTestId('machine-compute-nodes-link')).toHaveAttribute('href', '#/settings/nodes');
     await expect(bindingCard).toContainText('本机节点 (local)');
     await bindingCard.getByLabel('目标计算节点', { exact: true }).selectOption('worker-online');
     await bindingCard.getByRole('button', { name: '切换绑定节点', exact: true }).click();
     await page.getByRole('dialog').getByRole('button', { name: '确认切换节点', exact: true }).click();
     await expect(bindingCard).toContainText('在线远端节点');
 
-    // Direct jump link from project admin compute page reaches #/settings/compute-nodes
+    // Direct jump link from project admin compute page reaches #/settings/nodes
     await bindingCard.getByTestId('machine-compute-nodes-link').click();
-    await expect(page).toHaveURL(/#\/settings\/compute-nodes$/);
+    await expect(page).toHaveURL(/#\/settings\/nodes$/);
     await expect(page.getByTestId('compute-nodes-overview')).toBeVisible();
     await page.goto(h.admin + '/#/projects/101/admin?tab=compute');
     await expect(bindingCard).toBeVisible();

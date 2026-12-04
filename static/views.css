@@ -1377,6 +1377,10 @@ button.danger{background:#a02b31;border-color:#a02b31;color:#fff}
 .standing-rules-advanced{margin:0 0 var(--space-3);border:1px solid var(--color-border);border-radius:var(--radius-2);padding:var(--space-3) var(--space-4);background:var(--color-surface-alt);min-width:0}
 .standing-rules-advanced>summary{cursor:pointer;font-size:var(--font-size-label);font-weight:600;color:var(--color-text);list-style-position:inside}
 .standing-rules-advanced[open]>summary{margin-bottom:var(--space-2)}
+/* #1555 Slice 4: compact action strip on Global Settings 公网与外部接入 / 系统初始化. */
+.settings-action-strip{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:var(--space-2) var(--space-3);margin:0 0 var(--space-4);padding:var(--space-3) var(--space-4);background:var(--color-surface);border:1px solid var(--color-border);border-radius:var(--radius-card);min-width:0}
+.settings-action-strip>p{margin:0;flex:1 1 240px;min-width:0}
+.settings-action-strip>a{flex:0 0 auto}
 @media (max-width:767px){
   .project-subtabs{gap:var(--space-1);padding:var(--space-1)}
   .project-subtab{padding:6px 10px;white-space:normal}

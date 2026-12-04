@@ -51,7 +51,7 @@ function feedbackErrorText(err) {
 
 function updateFeedbackNavBadge(openCount) {
   const n = Number(openCount) || 0;
-  for (const link of document.querySelectorAll('.project-nav a[href="#/settings/feedback"]')) {
+  for (const link of document.querySelectorAll('.project-nav a[href="#/settings/operations"]')) {
     const existing = link.querySelector('[data-testid="feedback-open-badge"]');
     if (n <= 0) {
       if (existing) {
@@ -685,7 +685,7 @@ async function renderFeedbackDetail(request, id) {
     detail = await api('/api/feedback/' + encodeURIComponent(id));
   } catch (err) {
     if (request !== renderVersion) return [];
-    const back = settingsLink('#/settings/feedback', '← 返回意见箱列表');
+    const back = settingsLink('#/settings/operations?tab=feedback', '← 返回意见箱列表');
     if (err && err.code === 'feedback_payload_corrupt') {
       const card = settingsCard('意见正文损坏或丢失', 'h2');
       card.classList.add('fb-card');
@@ -701,7 +701,7 @@ async function renderFeedbackDetail(request, id) {
         try {
           await api('/api/feedback/' + encodeURIComponent(id), 'DELETE', {});
           await refreshFeedbackNavBadge(request);
-          location.hash = '#/settings/feedback';
+          location.hash = '#/settings/operations?tab=feedback';
         } catch (delErr) {
           delBtn.disabled = false;
           announceSave(status, feedbackErrorText(delErr), true);
@@ -728,7 +728,7 @@ async function renderFeedbackDetail(request, id) {
   headCard.dataset.testid = 'feedback-detail-card';
 
   const backBar = element('div', '', 'fb-back-bar');
-  const backLink = settingsLink('#/settings/feedback', '← 返回意见箱列表');
+  const backLink = settingsLink('#/settings/operations?tab=feedback', '← 返回意见箱列表');
   backLink.className = 'button-link btn-secondary';
 
   const actionGroup = element('div', '', 'actions');
@@ -914,7 +914,7 @@ async function renderFeedbackDetail(request, id) {
       await api('/api/feedback/' + encodeURIComponent(entry.id), 'DELETE', {});
       if (request !== renderVersion) return;
       void refreshFeedbackNavBadge(request);
-      location.hash = '#/settings/feedback';
+      location.hash = '#/settings/operations?tab=feedback';
     } catch (err) {
       deleteConfirmBtn.disabled = false;
       deleteCancelBtn.disabled = false;

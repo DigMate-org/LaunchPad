@@ -46,7 +46,7 @@ test('the storage tables are named groups too, and the fit tables take no Tab st
     if (method === 'GET' && path === '/api/storage') return [200, view];
     throw new Error('Unexpected request: ' + method + ' ' + path);
   });
-  page.run("me = { role: 'administrator', repositories: ['101'], csrf_token: 'csrf' }; location.hash = '#/settings/storage';");
+  page.run("me = { role: 'super_admin', repositories: ['101'], csrf_token: 'csrf' }; location.hash = '#/settings/storage';");
   await page.run('renderSettings(renderVersion)');
   const panel = page.$('settings-panel');
   const boxes = namedScrollBoxes(panel);

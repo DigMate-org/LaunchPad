@@ -44,7 +44,7 @@ function installationErrorText(err) {
   return t('settings.installations.error_unknown');
 }
 async function installationDetail(request, ref) {
-  const section = settingsCard(t('settings.installations.detail_title')), content = element('div', ''), back = settingsLink('#/settings/installations', t('settings.installations.back'));
+  const section = settingsCard(t('settings.installations.detail_title')), content = element('div', ''), back = settingsLink('#/settings/github?tab=installations', t('settings.installations.back'));
   section.append(back, content);
   const match = /^([^/]+)\/([1-9]\d*)\/([1-9]\d*)$/.exec(ref || '');
   if (!match) { content.append(note(t('settings.installations.invalid_ref'))); return [section]; }

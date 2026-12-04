@@ -5,7 +5,7 @@ async function memoryConsolidationSettingsPage(request) {
 
   const settingsSection = settingsCard('夜间自动记忆整理', 'h2');
   settingsSection.classList.add('mc-card');
-  settingsSection.append(note('纯内部后台引擎，固定使用 Pi 后端，默认全平台开启：按夜间时间窗口自动整理所有已启用项目的 ../notes/、已绑定飞书群聊助手的 ~/memory/ 与有权限个人管理助手的 ~/memory/。不进入用户定时任务，也不发送飞书消息或 GitHub 评论。'));
+  settingsSection.append(note('后台固定使用 Pi 后端按夜间窗口整理项目 ../notes/ 与助手 ~/memory/，不进入用户定时任务，也不对外发送消息或评论。'));
 
   const s = view.settings;
   const form = element('form', '', 'project-form');

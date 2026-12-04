@@ -109,9 +109,9 @@ function taskOriginCaption(origin) {
   const handoff = !to ? '由 Manager 团队处理' : from && origin.source_role === origin.executor_role ? `${to}自己执行` : `${from}交给${to}`;
   return '来源：' + source + ' · ' + handoff;
 }
-// Personal pages: the ones 个人设置 lists. For a project administrator that includes 存储, their one settings page (#1369).
-const personalTabs = ['identity', 'preferences', 'external', 'conversations'];
-const personalPage = () => personalTabs.includes(tab) || typeof storageInPersonalSettings === 'function' && storageInPersonalSettings();
+// Personal pages: the ones 个人设置 lists. For non-super-admins that includes 存储 (#/storage).
+const personalTabs = ['identity', 'preferences', 'external', 'conversations', 'storage'];
+const personalPage = () => personalTabs.includes(tab);
 // Real links expose their scope before activation. Reconcile in place so async page reads do not discard keyboard focus.
 // #1369: every role sees the same entries; the only difference is the pinned 全局设置 of a super administrator.
 function syncConsoleNavigation(repo) {
@@ -121,7 +121,7 @@ function syncConsoleNavigation(repo) {
   const primary = document.querySelector('.console-primary-nav'), settings = document.querySelector('.console-settings-nav');
   const rows = [...entries.map(([key, caption]) => ({ key, caption, href: consolePageAddress(key, id) })),
     ...(id ? [{ key: 'basic', caption: t('nav.project_settings'), href: `#/projects/${id}/basic`, group: t('nav.project_settings_group') }] : [])];
-  const pinned = [{ key: 'preferences', caption: t('nav.preferences'), href: '#/identity' }, ...(isSuper ? [{ key: 'settings', caption: t('nav.settings'), href: '#/settings/work-computers' }] : [])];
+  const pinned = [{ key: 'preferences', caption: t('nav.preferences'), href: '#/identity' }, ...(isSuper ? [{ key: 'settings', caption: t('nav.settings'), href: '#/settings/access' }] : [])];
   const reconcile = (container, items) => {
     const signature = JSON.stringify(items);
     if (container.dataset.entries !== signature) {
@@ -202,7 +202,7 @@ function syncConsoleShell() {
   $('console-context').textContent = project ? (repo ? organization(repo) + ' / ' + shortName(repo) + (project.section === 'overview' ? '' : ' / ' + (projectSectionCaption(project.section) || '找不到页面'))
     : unstarted?.registered === false ? organization(unstarted) + ' · ' + shortName(unstarted) + ' · ' + t('nav.unstarted')
       : typeof current !== 'undefined' && current?.unavailable && String(current.id) === String(project.id) ? t(current.unavailable === 'missing' ? 'nav.project_not_found' : 'nav.project_unavailable') : t('nav.reading_project'))
-    : tab === 'identity' || tab === 'preferences' ? '' : ({ inbox: t('nav.inbox'), settings: settingsContext }[tab] || (tab === 'projects' ? t('nav.projects') : titles[tab]) || t('identity.title'));
+    : tab === 'identity' || tab === 'preferences' ? '' : ({ inbox: t('nav.inbox'), settings: settingsContext, storage: t('nav.storage') }[tab] || (tab === 'projects' ? t('nav.projects') : titles[tab]) || t('identity.title'));
   // A project can be reachable while some of its features cannot run; the navigation every page shares has to say so.
   // Only the installation snapshot names the gaps, and only a super administrator may read it, so nothing is invented.
   const permission = $('console-permission');
@@ -446,15 +446,16 @@ function consoleIconName(href) {
   if (/\/knowledge(\/|$)/.test(path)) return 'book';
   if (/\/activity(\/|$)/.test(path)) return 'pulse';
   if (/\/roles(\/|$)/.test(path)) return 'users';
-  if (/\/model(\/|$)/.test(path) || /\/models(\/|$)/.test(path)) return 'cpu';
-  if (/machine|work-computers|assistant-computers/.test(path)) return 'monitor';
+  if (/\/model(\/|$)/.test(path) || /\/models(\/|$)/.test(path) || /\/nodes(\/|$)/.test(path)) return 'cpu';
+  if (/machine|computers/.test(path)) return 'monitor';
   if (/schedules/.test(path)) return 'calendar';
   if (/\/members(\/|$)/.test(path) || /\/users(\/|$)/.test(path)) return 'users';
   if (/\/admin(\/|$)/.test(path)) return 'gear';
   if (/\/basic(\/|$)/.test(path) || /management-assistant|service-roles/.test(path)) return 'sliders';
   if (/onboarding/.test(path)) return 'map';
-  if (/\/accounts(\/|$)/.test(path)) return 'bot';
+  if (/\/accounts(\/|$)/.test(path) || /\/github(\/|$)/.test(path)) return 'bot';
   if (/installations/.test(path)) return 'download';
+  if (/\/operations(\/|$)/.test(path)) return 'drive';
   if (/\/access(\/|$)/.test(path)) return 'plug';
   if (/^\/settings\/projects/.test(path)) return 'folder';
   if (/^\/settings/.test(path)) return 'gear';
@@ -532,7 +533,7 @@ function initConsoleShell() {
     const link = consoleLink(href, t(key)), label = link.querySelector('span'); if (label) label.setAttribute('data-i18n', key);
     return link;
   };
-  const accountPrefs = accountLink('#/identity', 'nav.preferences'), accountSettings = accountLink('#/settings/work-computers', 'nav.settings');
+  const accountPrefs = accountLink('#/identity', 'nav.preferences'), accountSettings = accountLink('#/settings/access', 'nav.settings');
   accountSettings.id = 'console-account-settings'; accountSettings.hidden = true;
   accountMenu.append(accountLogin, accountRole, accountPrefs, accountSettings, button(t('chrome.logout'), () => $('logout').click(), 'quiet console-account-signout'));
   identity.append(account, accountMenu);

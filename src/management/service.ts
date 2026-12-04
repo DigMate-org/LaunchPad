@@ -627,12 +627,12 @@ export class ManagementService {
       const updated=await manager.call('PUT','/v1/defaults',args);
       this.store.audit(user.id,'settings.updated','computer.defaults');
       this.reconcileProjects?.();
-      return {computer_defaults:updated,configuration_url:'#/settings/work-computers'};
+      return {computer_defaults:updated,configuration_url:'#/settings/computers'};
     }
     if(operation==='computer.cancel_build'){
       const cancelled=await manager.call('POST','/v1/defaults/build/cancel',{});
       this.store.audit(user.id,'settings.updated','computer.defaults.build_cancel');
-      return {...cancelled,configuration_url:'#/settings/work-computers'};
+      return {...cancelled,configuration_url:'#/settings/computers'};
     }
     const repoId=target.project_id;
     if(operation==='environment.cancel_build'){

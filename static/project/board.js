@@ -146,7 +146,7 @@ function projectBoardSection({ showVisibilityToggle = false } = {}) {
       }
       const wrap = element('span', '未配置独立看板域名（当前复用控制台域名提供公开看板）。');
       if (canToggle) {
-        const accessLink = element('a', '前往「全局设置 → 公网接入」配置');
+        const accessLink = element('a', '前往「全局设置 → 公网与外部接入」配置');
         accessLink.href = '#/settings/access';
         wrap.append(' ', accessLink);
       }

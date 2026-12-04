@@ -47,7 +47,7 @@ function assistantResourcesBody(view, redraw) {
   inheritedBox.dataset.testid = 'assistant-inherited-defaults';
   const inheritedHead = element('div', '', 'assistant-inherited-head');
   const globalLink = element('a', '在「工作电脑 → 默认资源」中修改 →', 'button-link quiet');
-  globalLink.href = '#/settings/work-computers';
+  globalLink.href = '#/settings/computers';
   globalLink.dataset.testid = 'assistant-global-defaults-link';
   inheritedHead.append(element('h3', '继承自全局默认环境'), globalLink);
   inheritedBox.append(

@@ -274,7 +274,7 @@ function nodeBindingCard(isSuper) {
     const heading = section.querySelector('h3');
     const toolbar = element('div', '', 'heading');
     const nodesLink = element('a', '管理计算节点 →', 'button-link quiet');
-    nodesLink.href = '#/settings/compute-nodes';
+    nodesLink.href = '#/settings/nodes';
     nodesLink.dataset.testid = 'machine-compute-nodes-link';
     heading.replaceWith(toolbar);
     toolbar.append(heading, nodesLink);
@@ -330,7 +330,7 @@ function nodeBindingCard(isSuper) {
       formActions.append(submit);
       const rebindNote = note('切换前会先将项目笔记经同步引擎写回控制面，停止并回收旧节点工作区与容器，再在目标节点重建项目电脑（不跨节点拷贝工作卷）。如需接入或管理远端节点，请前往 ');
       const inlineNodesLink = element('a', '全局设置 → 计算节点', 'ssh-inline-link');
-      inlineNodesLink.href = '#/settings/compute-nodes';
+      inlineNodesLink.href = '#/settings/nodes';
       rebindNote.append(inlineNodesLink, '。');
       form.append(
         field('切换目标节点', select),

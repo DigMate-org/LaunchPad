@@ -136,8 +136,12 @@ test('global settings, project knowledge consolidation & restore, and group/pers
     await expect(page.getByRole('complementary', { name: '文件历史' })).toBeVisible();
     await expect(page.locator('.knowledge-history')).toContainText('夜间记忆整理');
 
-    // 4. Personal Settings -> Personal consolidation & ~/memory/ browser (desktop + 390px mobile)
+    // 4. Personal Settings -> Personal consolidation & ~/memory/ browser separated onto #/identity/memory (desktop + 390px mobile)
     await page.goto(f.h.admin + '/#/identity');
+    await expect(page.locator('.identity-overview')).toBeVisible();
+    await expect(page.locator('.identity-personal-memory')).toHaveCount(0);
+    await page.getByRole('navigation', { name: '个人设置类别' }).getByRole('link', { name: '个人助手记忆', exact: true }).click();
+    await expect(page).toHaveURL(/#\/identity\/memory$/);
     await expect(page.getByRole('heading', { name: '个人管理助手夜间记忆整理', exact: true })).toBeVisible();
     await expect(page.getByRole('heading', { name: '个人管理助手私有记忆（~/memory/）', exact: true })).toBeVisible();
 

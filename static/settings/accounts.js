@@ -21,7 +21,7 @@ function accountProfileLine(account) {
 // One account: what it is, which projects use it, where GitHub posts, and the three changes the API already offered
 // (rename, rotate the credential, remove the account). Every request of this page happens here and nowhere in the list.
 async function accountDetail(request, id) {
-  const section = settingsCard('账号详情'), content = element('div', ''), back = settingsLink('#/settings/accounts', '返回机器人账号');
+  const section = settingsCard('账号详情'), content = element('div', ''), back = settingsLink('#/settings/github', '返回机器人账号');
   section.append(back, content);
   const draw = async (notice, tone = 'view-success') => {
     content.replaceChildren(element('p', '正在加载…', 'muted'));
@@ -141,7 +141,7 @@ function accountDetailBody(account, projects, redraw) {
         body: ['只从本控制台删除这个账号；GitHub 上的 App 安装和仓库不会被改动。',
           '账号的 Webhook 入口、安装列表和封存的凭据一起删除；项目还登记在这个账号下时，服务端会拒绝。'],
         run: async () => { try { await api('/api/accounts/' + id, 'DELETE', { confirm: true }); } catch (err) { throw new Error(accountChangeMessage(err)); } } });
-      if (removed) location.hash = '#/settings/accounts';
+      if (removed) location.hash = '#/settings/github';
     } finally { deleteAccount.disabled = false; }
   }, 'danger');
   remove.append(deleteAccount); nodes.push(remove);

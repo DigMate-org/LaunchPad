@@ -384,7 +384,7 @@ test('全局项目管理跨页搜索，并可在桌面和手机用键盘折叠�
     await page.getByRole('button', {name: '登录', exact: true}).click();
     await context.grantPermissions(['clipboard-read', 'clipboard-write'], {origin: h.admin});
     await page.locator('.console-settings-nav').getByRole('link', {name: '全局设置', exact: true}).click();
-    await page.getByRole('navigation', {name: '全局设置类别'}).getByRole('link', {name: '项目管理', exact: true}).click();
+    await page.getByRole('navigation', {name: '全局设置类别'}).getByRole('link', {name: '项目与用户', exact: true}).click();
     const search = page.getByRole('searchbox', {name: '搜索仓库', exact: true});
     const table = page.getByRole('list', {name: '全局项目列表'});
     const row = name => table.locator('.global-project-row').filter({has: page.getByText(name, {exact: true})});

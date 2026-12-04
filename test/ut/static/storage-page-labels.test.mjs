@@ -14,14 +14,16 @@ const pageFor = (role, extra = []) => {
       computer: { total_bytes: 100, complete: true, scanned_at: '2026-11-15T08:00:00.000Z' } }] }];
     throw new Error('Unexpected request: ' + method + ' ' + path);
   });
-  page.run(`me = { role: '${role}', repositories: ['101'], csrf_token: 'csrf' }; location.hash = '#/settings/storage'; tab = 'settings';`);
+  const hash = role === 'super_admin' ? '#/settings/operations' : '#/storage';
+  const nextTab = role === 'super_admin' ? 'settings' : 'storage';
+  page.run(`me = { role: '${role}', repositories: ['101'], csrf_token: 'csrf' }; location.hash = '${hash}'; tab = '${nextTab}';`);
   return page;
 };
 
 test('the storage page speaks plainly without its old jargon in the headers', async () => {
   const page = pageFor('project_admin');
-  await page.run('renderSettings(renderVersion)');
-  const panel = page.$('settings-panel'), shown = textOf(panel);
+  await page.run('renderPersonalStorage(renderVersion)');
+  const panel = page.$('storage-panel'), shown = textOf(panel);
   // The intro says what is counted and how often, not how the snapshot is implemented.
   assert.match(shown, /这里统计/, 'the opening note says what this page counts');
   assert.match(shown, /每 5 分钟更新一次/, 'and how often it updates');
@@ -35,27 +37,25 @@ test('the storage page speaks plainly without its old jargon in the headers', as
     assert.equal(header.getAttribute('title'), term, `${text} keeps the original term in its title`);
   }
   for (const term of ['blob', 'manager 轨迹', 'runner journal', 'git 存储', 'HOME 缓存']) assert.ok(!headers.some(header => header.textContent === term), `no header is just ${term}`);
-  // A project administrator has no "全局设置" category bar.
-  const nav = byTag(panel, 'nav')[0];
-  assert.equal(nav.getAttribute('aria-label'), '设置类别', 'the category bar is not called 全局设置 for a project administrator');
+  // A project administrator renders personal storage inside #storage-panel with no Global Settings nav bar.
+  assert.deepEqual(byTag(panel, 'nav'), [], 'personal storage draws no settings nav bar');
 });
 
-// #1369: in the full console 存储 is one of a project administrator's 个人设置 pages, so the settings page draws no
-// category bar of its own; the shell shows the 个人设置 bar with 存储 chosen.
-test('a project administrator reads 存储 with the 个人设置 categories, not a settings bar of its own', async () => {
+// #1369, #1555: 存储 for a project administrator lives under Personal Settings (#/storage) in #storage-panel,
+// decoupled from Global Settings (#/settings/*). A super administrator manages storage under 全局设置 → 系统运维.
+test('a project administrator reads 存储 under 个人设置 (#/storage), decoupled from 全局设置', async () => {
   const page = pageFor('project_admin', ['static/channel-console.js']);
-  await page.run('renderSettings(renderVersion)');
-  assert.deepEqual(byTag(page.$('settings-panel'), 'nav'), [], 'the settings page draws no category bar for a project administrator');
-  assert.equal(page.run('storageInPersonalSettings()'), true);
+  await page.run('renderPersonalStorage(renderVersion)');
+  assert.deepEqual(byTag(page.$('storage-panel'), 'nav'), [], 'the personal storage panel draws no category bar of its own');
   const personal = page.run('personalSettingsNav()');
   assert.equal(personal.getAttribute('aria-label'), '个人设置类别');
   const links = byTag(personal, 'a');
   assert.equal(links.at(-1).textContent, '存储');
+  assert.equal(links.at(-1).href, '#/storage');
   assert.equal(links.at(-1).getAttribute('aria-current'), 'page');
-  // A super administrator keeps 存储 under 全局设置, with the platform bar.
+  // A super administrator keeps 存储 under 全局设置 → 系统运维, with the platform bar.
   const platform = pageFor('super_admin', ['static/channel-console.js']);
   await platform.run('renderSettings(renderVersion)');
-  assert.equal(platform.run('storageInPersonalSettings()'), false);
   assert.equal(byTag(platform.$('settings-panel'), 'nav')[0].getAttribute('aria-label'), '全局设置类别');
 });
 
@@ -104,9 +104,9 @@ test('#1268 storage page shows unfinished tasks holding workspace directories', 
     }];
     throw new Error('Unexpected request: ' + method + ' ' + path);
   });
-  page.run("me = { role: 'project_admin', repositories: ['101'], csrf_token: 'csrf' }; location.hash = '#/settings/storage';");
-  await page.run('renderSettings(renderVersion)');
-  const panel = page.$('settings-panel'), shown = textOf(panel);
+  page.run("me = { role: 'project_admin', repositories: ['101'], csrf_token: 'csrf' }; location.hash = '#/storage'; tab = 'storage';");
+  await page.run('renderPersonalStorage(renderVersion)');
+  const panel = page.$('storage-panel'), shown = textOf(panel);
   assert.match(shown, /未结束任务持有的工作区目录/);
   assert.match(shown, /179251c2/);
   assert.match(shown, /14 个（2 个在用，12 个待清理）/);
@@ -190,6 +190,6 @@ test('#1402 storage page renders hourly stall and slow-SQL diagnostics for super
 
   // 3. Project admin view without runtime omits the runtime card.
   const projectPage = pageFor('project_admin');
-  await projectPage.run('renderSettings(renderVersion)');
-  assert.doesNotMatch(textOf(projectPage.$('settings-panel')), /运行阻塞与慢查询/);
+  await projectPage.run('renderPersonalStorage(renderVersion)');
+  assert.doesNotMatch(textOf(projectPage.$('storage-panel')), /运行阻塞与慢查询/);
 });

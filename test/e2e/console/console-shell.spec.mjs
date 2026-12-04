@@ -51,8 +51,9 @@ test('shared desktop rail and mobile navigation expose real destinations across 
     await page.locator('#console-account').click();
     await expect(page.locator('#console-account-menu .console-link:visible')).toHaveText(['个人设置','全局设置']);
     await page.locator('#console-account-menu').getByRole('link',{name:'全局设置',exact:true}).click();
-    await expect(page).toHaveURL(/#\/settings\/work-computers$/);await expect(page.locator('#console-account-menu')).toBeHidden();
-    await expect(picker.locator('option[value="#/settings/onboarding"]')).toHaveCount(1);
+    await expect(page).toHaveURL(/#\/settings\/access$/);await expect(page.locator('#console-account-menu')).toBeHidden();
+    await expect(picker.locator('option[value="#/settings/access"]')).toHaveCount(1);
+    await expect(picker.locator('option[value="#/settings/onboarding"]')).toHaveCount(0);
     // A short desktop keeps settings visible while a long category list scrolls above them.
     await page.setViewportSize({width:1440,height:360});await page.goto(h.admin+'/#/settings/users');
     await expect(page.locator('#settings-panel')).toContainText('administrator');

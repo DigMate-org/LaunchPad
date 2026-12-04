@@ -95,35 +95,47 @@ for (const [width, height] of viewports) {
       problems.push(...prs.problems);
       checked.push('#/projects/101/overview/prs');
 
-      // The categories come from the registry the settings shell itself uses, so a new section is covered by adding it
-      // to static/settings/nav.js and nothing else. The checked list below is what the count at the end asserts on:
-      // every section, every detail page the lists render, and the two pages outside settings.
+      // The categories come from the registry the settings shell itself uses (8 consolidated pages across 3 groups),
+      // plus every in-page subtab and every detail page their list cards link to.
       const sections = await page.evaluate(() => {
-        location.hash = '#/settings/work-computers';
+        location.hash = '#/settings/access';
         return settingsSections.map(([key]) => key);
       });
-      expect(sections.length).toBeGreaterThanOrEqual(14);
+      expect(sections.length).toBe(8);
+      const collectDetails = async content => {
+        const links = await content.locator('a[href]').evaluateAll(nodes => nodes.map(node => node.getAttribute('href'))
+          .filter(href => href && /^#\/settings\/(accounts|installations|users|feedback|projects)\/.+/.test(href)));
+        for (const href of links) {
+          const kind = href.split('/')[2];
+          if (!detail.some(existing => existing.split('/')[2] === kind)) detail.push(href);
+        }
+      };
       for (const key of sections) {
         const route = '#/settings/' + key, content = await openSettings(page, h.admin, route);
         // A category that cannot read its data still renders its own card or its error card, never a blank page.
         await expect(content.locator('.side-card, .console-state').first()).toBeVisible();
         problems.push(...(await outlineProblems(page, route)).problems);
         checked.push(route);
-        // A list card links to its records' detail pages; take one address per category, so a detail page added later
-        // (or a new list category) is covered without naming it here.
-        const links = await content.locator('a[href]').evaluateAll((nodes, prefix) => nodes.map(node => node.getAttribute('href'))
-          .filter(href => href && href.startsWith(prefix + '/')), route);
-        if (links.length) detail.push(links[0]);
+        await collectDetails(content);
+        // Walk every non-default in-page subtab of composite pages as well so zero tabs escape heading-order checks.
+        const subtabHrefs = await content.locator('.project-subtabs a[href]').evaluateAll(nodes =>
+          nodes.filter(n => n.getAttribute('aria-current') !== 'page').map(n => n.getAttribute('href')));
+        for (const subRoute of subtabHrefs) {
+          const subContent = await openSettings(page, h.admin, subRoute);
+          await expect(subContent.locator('.side-card, .console-state').first()).toBeVisible();
+          problems.push(...(await outlineProblems(page, subRoute)).problems);
+          checked.push(subRoute);
+          await collectDetails(subContent);
+        }
       }
       // The address without a section falls back to the first registered category (static/settings/nav.js), so that
       // page is covered by the loop above; this only proves the fallback still points at it.
       await openSettings(page, h.admin, '#/settings');
-      const fallback = await page.evaluate(() => [...document.querySelectorAll('[aria-current="page"]')]
+      const fallback = await page.evaluate(() => [...document.querySelectorAll('#console-secondary-nav [aria-current="page"]')]
         .map(node => node.getAttribute('href')).find(href => href?.startsWith('#/settings/')));
       if (fallback !== '#/settings/' + sections[0]) problems.push(`#/settings: falls back to ${fallback}, not #/settings/${sections[0]}`);
 
-      // The three detail pages the issue names must be among them; the walk above also picks up any other address a
-      // list card links to (today the Feishu setup step and the hidden-projects page), so nothing reachable is skipped.
+      // The three detail pages the issue names must be among them.
       for (const section of ['users', 'installations', 'accounts']) {
         if (!detail.some(route => route.split('/')[2] === section)) problems.push(`#/settings/${section}: its detail page was not found`);
       }
@@ -134,7 +146,7 @@ for (const [width, height] of viewports) {
         checked.push(route);
       }
 
-      // The identity overview is the first card; the cards after it may be h3, the overview itself may not be.
+      // The identity overview and separated personal assistant memory page both keep one h1 and h2 cards.
       await page.goto(h.admin + '/#/identity');
       await expect(page.locator('.identity-overview')).toBeVisible();
       const identity = await outlineProblems(page, '#/identity');
@@ -143,9 +155,13 @@ for (const [width, height] of viewports) {
       if (identity.headings[1] && identity.headings[1].level !== 2) {
         problems.push(`#/identity: the overview card is h${identity.headings[1].level}, not h2`);
       }
+      await page.goto(h.admin + '/#/identity/memory');
+      await expect(page.locator('.identity-personal-memory')).toBeVisible();
+      const personalMem = await outlineProblems(page, '#/identity/memory');
+      problems.push(...personalMem.problems);
+      checked.push('#/identity/memory');
 
-      // 14 settings sections + 3 detail pages + board + identity today; the first term grows with the registry.
-      expect(checked.length).toBe(sections.length + detail.length + 2);
+      expect(checked.length).toBeGreaterThanOrEqual(sections.length + detail.length + 3);
       expect(problems).toEqual([]);
       expect(errors).toEqual([]);
     } finally { await h.stop(); }

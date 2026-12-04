@@ -158,10 +158,14 @@ test('global settings ssh-targets page omits private key inputs, decouples save 
   await page.run('renderSettings(renderVersion)');
 
   const panel = page.$('settings-panel');
-  const navLinks = panel.querySelectorAll('nav a').map(a => [a.textContent, a.href]);
-  const computeIdx = navLinks.findIndex(([label]) => label === '计算节点');
-  assert.deepEqual(navLinks[computeIdx + 1], ['SSH 远程主机', '#/settings/ssh-targets']);
-  assert.equal(panel.querySelector('nav a[aria-current=page]').textContent, 'SSH 远程主机');
+  const navLinks = panel.querySelectorAll('.project-nav a').map(a => [a.textContent, a.href]);
+  assert.ok(navLinks.some(([label, href]) => label === '计算节点与 SSH 主机' && href === '#/settings/nodes'));
+  assert.equal(panel.querySelector('.project-nav a[aria-current=page]').textContent, '计算节点与 SSH 主机');
+  assert.deepEqual(panel.querySelectorAll('.project-subtabs a').map(a => [a.textContent, a.href]), [
+    ['计算节点', '#/settings/nodes'],
+    ['SSH 远程主机', '#/settings/nodes?tab=ssh'],
+  ]);
+  assert.equal(panel.querySelector('.project-subtabs a[aria-current=page]').textContent, 'SSH 远程主机');
 
   const card = panel.querySelector('[data-testid=global-ssh-targets]');
   assert.ok(card, 'renders global-ssh-targets card');
@@ -409,7 +413,7 @@ test('project machine ssh card hides real addresses and public keys from project
   const globalSection = superCard.querySelector('[data-testid=project-ssh-global-bindings]');
   const ownSection = superCard.querySelector('[data-testid=project-ssh-own-targets]');
   assert.ok(globalSection && ownSection);
-  assert.equal(globalSection.querySelector('[data-testid=machine-ssh-global-link]').href, '#/settings/ssh-targets');
+  assert.equal(globalSection.querySelector('[data-testid=machine-ssh-global-link]').href, '#/settings/nodes?tab=ssh');
 
   // Verified global host can be bound; unverified global host has disabled bind button.
   const bindBtns = buttonsOf(globalSection, '绑定');

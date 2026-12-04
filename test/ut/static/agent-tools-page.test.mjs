@@ -54,12 +54,10 @@ test('the tool volume category shows the volume, each CLI, every manifest and a 
   page.run("me = { role: 'super_admin', csrf_token: 'csrf' }; location.hash = '#/settings/agent-tools';");
   await page.run('renderSettings(renderVersion)');
   const panel = page.$('settings-panel');
-  // The entry sits between 助手电脑 and 存储: the system group keeps its last category at the end.
-  const captions = panel.querySelectorAll('nav a').filter(a => !a.classList.contains('console-nav-label')).map(a => a.textContent);
-  assert.ok(captions.includes('Agent CLI 工具卷'), 'the category appears in the navigation');
-  assert.equal(captions[captions.indexOf('Agent CLI 工具卷') - 1], '助手电脑');
-  assert.equal(captions[captions.indexOf('Agent CLI 工具卷') + 1], '存储');
-  assert.equal(panel.querySelector('nav a[aria-current=page]').textContent, 'Agent CLI 工具卷');
+  // Agent CLI 工具卷 lives inside the 「虚拟电脑与工具」 composite section as its third subtab.
+  assert.equal(panel.querySelector('.project-nav a[aria-current=page]').textContent, '虚拟电脑与工具');
+  assert.deepEqual(panel.querySelectorAll('.project-subtabs a').map(a => a.textContent), ['工作电脑', '助手电脑', 'Agent CLI 工具卷']);
+  assert.equal(panel.querySelector('.project-subtabs a[aria-current=page]').textContent, 'Agent CLI 工具卷');
   // The volume card names both roots, the architecture and the saved retain count with its allowed range.
   const volume = section(panel, '工具卷');
   assert.match(text(volume), /\/srv\/agent-tools/);
@@ -218,11 +216,13 @@ test('pruning reports what was removed, what is protected, and the saved retain 
   assert.match(text(section(page.$('settings-panel'), '工具卷')), /保留版本数 2（允许 1–10）/);
 });
 
-test('a project administrator sees no entry and the address falls back to 存储', () => {
-  const page = loadConsole(scripts, () => [200, {}]);
+test('a project administrator sees zero global settings entries and cannot render the tool volume page', async () => {
+  const page = loadConsole(scripts, (method, path) => { throw new Error(`Unexpected request: ${method} ${path}`); });
   page.run("me = { role: 'super_admin', csrf_token: 'csrf' }; location.hash = '#/settings/agent-tools';");
-  assert.equal(page.run('settingsRoute().section'), 'agent-tools', 'a super administrator opens the category by its address');
+  assert.deepEqual(JSON.parse(JSON.stringify(page.run('settingsRoute()'))), { section: 'computers', subtab: 'tools', id: null }, 'a super administrator opens the tools subtab by legacy address');
   page.run("me = { role: 'project_admin', csrf_token: 'csrf', projects: [{ id: '101', name: 'fixture-project' }] }; location.hash = '#/settings/agent-tools';");
-  assert.equal(page.run("visibleSettingsSections().some(([key]) => key === 'agent-tools')"), false, 'the category is not offered to a project administrator');
-  assert.equal(page.run('settingsRoute().section'), 'storage', 'the address lands on 存储 instead of an empty page');
+  assert.deepEqual(JSON.parse(JSON.stringify(page.run('visibleSettingsSections()'))), [], 'no global settings categories are offered to a project administrator');
+  await page.run('renderSettings(renderVersion)');
+  assert.equal(page.requests.length, 0);
+  assert.equal(page.$('settings-panel').children.length, 0);
 });

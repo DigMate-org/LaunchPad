@@ -73,7 +73,7 @@ function adminBoardVisibilityCard() {
           return `${origin.origin}（已跨 Origin 隔离，来源：${sourceText}）`;
         }
         const wrap = element('span', '未配置独立看板域名（复用控制台域名）。');
-        const accessLink = element('a', '前往「全局设置 → 公网接入」配置');
+        const accessLink = element('a', '前往「全局设置 → 公网与外部接入」配置');
         accessLink.href = '#/settings/access';
         wrap.append(' ', accessLink);
         return wrap;
@@ -254,7 +254,7 @@ function adminComputeTab() {
   );
   const egressControl = checkbox('egress', shown.network_policy === 'internet egress', '允许访问外网（安装依赖、访问测试地址）');
 
-  const resourceNote = '留空跟随全局默认（全局设置 → 工作电脑）。构建预编译镜像时按此项目的 CPU 与内存上限执行。'
+  const resourceNote = '留空跟随全局默认（全局设置 → 虚拟电脑与工具）。构建预编译镜像时按此项目的 CPU 与内存上限执行。'
     + (pc.host_memory_cap_mb != null ? ` 当前宿主机单容器内存安全上限为 ${pc.host_memory_cap_mb} MB（预留 25% 给宿主机与控制面）` : '')
     + (pc.host_clamped ? `，已将原目标 ${pc.configured_memory_mb} MB 自动收紧至 ${pc.memory_mb} MB 生效。` : pc.host_memory_cap_mb != null ? '。' : '');
 

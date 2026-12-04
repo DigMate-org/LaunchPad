@@ -38,7 +38,8 @@ test('the tool volume page installs a CLI, reports a refused download and keeps 
 
     await fill(page, h.admin + '/#/settings/agent-tools', 'administrator', password);
     // An empty volume is an empty state plus a usable form and per-agent actions for all 4 third-party agents (excluding built-in Pi).
-    await expect(page.locator('nav.project-nav a', { hasText: 'Agent CLI 工具卷' })).toHaveAttribute('aria-current', 'page');
+    await expect(page.locator('nav.project-nav a', { hasText: '虚拟电脑与工具' })).toHaveAttribute('aria-current', 'page');
+    await expect(page.getByTestId('settings-tab-computers-tools')).toHaveAttribute('aria-current', 'page');
     await expect(page.getByRole('heading', { name: '工具卷', exact: true })).toBeVisible();
     for (const cli of ['claude_code', 'codex', 'icode', 'workswarm']) {
       const card = page.locator(`.agent-tools-cli[data-cli="${cli}"]`);

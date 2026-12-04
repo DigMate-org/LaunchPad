@@ -26,12 +26,13 @@ test('the storage page names itself for both roles and drops the jargon from its
     await page.route(/\/api\/storage(\?|$)/, withComputer);
     await login(page, f);
     const panel = page.locator('#settings-panel');
+    await expect(page).toHaveURL(/#\/settings\/operations$/);
     await expect(panel).toContainText('这里统计');
-    // A super administrator keeps the platform path, but the current page is named after its own category.
-    await expect(page.locator('#page-title')).toHaveText('存储');
+    // A super administrator keeps the platform path under 全局设置 -> 系统运维.
+    await expect(page.locator('#page-title')).toHaveText('全局设置');
     await expect(page.locator('#console-area')).toHaveText('平台管理');
-    await expect(page.locator('#console-context')).toHaveText('存储');
-    await expect(page).toHaveTitle(/^存储 · /);
+    await expect(page.locator('#console-context')).toHaveText('全局设置');
+    await expect(page).toHaveTitle(/^全局设置 · /);
     await page.getByText('查看采集、回收与项目明细', { exact: true }).click();
     const headers = panel.locator('.storage-projects thead');
     await expect(headers).toHaveCount(2);
@@ -53,8 +54,10 @@ test('the storage page names itself for both roles and drops the jargon from its
     try {
       await member.route(/\/api\/storage(\?|$)/, withComputer);
       await login(member, f, 'member', password);
-      const memberPanel = member.locator('#settings-panel');
+      await expect(member).toHaveURL(/#\/storage$/);
+      const memberPanel = member.locator('#storage-panel');
       await expect(memberPanel).toContainText('这里统计');
+      await expect(member.locator('#settings-panel')).toBeHidden();
       await expect(member.locator('#page-title')).toHaveText('存储');
       await expect(member.locator('#console-area')).toHaveText('个人设置');
       await expect(member.locator('#console-context')).toHaveText('存储');
@@ -66,7 +69,7 @@ test('the storage page names itself for both roles and drops the jargon from its
       // The phone control mirrors the same categories with 存储 chosen, and the address does not overflow.
       await member.setViewportSize({ width: 390, height: 844 });
       await expect(member.locator('#console-section')).toHaveAccessibleName('当前页面');
-      await expect(member.locator('#console-section')).toHaveValue('#/settings/storage');
+      await expect(member.locator('#console-section')).toHaveValue('#/storage');
       expect(await member.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
       for (const width of [1440, 390]) {
         await member.setViewportSize({ width, height: width === 390 ? 844 : 900 });

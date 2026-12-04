@@ -144,10 +144,11 @@ test('SSH host pool auto-generates keys, decouples save from test, guides public
     await expect(page.getByRole('button', { name: '退出登录', exact: true })).toBeVisible();
 
     await consoleNavigate(page, '全局设置');
-    await expect(page).toHaveURL(/#\/settings\/work-computers$/);
+    await expect(page).toHaveURL(/#\/settings\/access$/);
     const settingsNav = page.locator('#console-secondary-nav .project-nav');
-    await settingsNav.getByRole('link', { name: 'SSH 远程主机', exact: true }).click();
-    await expect(page).toHaveURL(/#\/settings\/ssh-targets$/);
+    await settingsNav.getByRole('link', { name: '计算节点与 SSH 主机', exact: true }).click();
+    await page.getByTestId('settings-tab-nodes-ssh').click();
+    await expect(page).toHaveURL(/#\/settings\/nodes\?tab=ssh$/);
 
     const globalCard = page.getByTestId('global-ssh-targets');
     await expect(globalCard).toBeVisible();
@@ -372,8 +373,9 @@ test('reverse relay onboarding collects target/runtime info first, generates com
 
     await consoleNavigate(page, '全局设置');
     const settingsNav = page.locator('#console-secondary-nav .project-nav');
-    await settingsNav.getByRole('link', { name: 'SSH 远程主机', exact: true }).click();
-    await expect(page).toHaveURL(/#\/settings\/ssh-targets$/);
+    await settingsNav.getByRole('link', { name: '计算节点与 SSH 主机', exact: true }).click();
+    await page.getByTestId('settings-tab-nodes-ssh').click();
+    await expect(page).toHaveURL(/#\/settings\/nodes\?tab=ssh$/);
 
     const globalCard = page.getByTestId('global-ssh-targets');
     await globalCard.getByRole('button', { name: '新增全局主机', exact: true }).click();
@@ -568,8 +570,8 @@ test('reverse relay onboarding collects target/runtime info first, generates com
     await inlineEditor.getByRole('button', { name: '取消', exact: true }).click();
 
     // Verify compute-nodes page displays relay node with associated SSH hosts & reissuing token uses updated background start + management commands.
-    await settingsNav.getByRole('link', { name: '计算节点', exact: true }).click();
-    await expect(page).toHaveURL(/#\/settings\/compute-nodes$/);
+    await page.getByTestId('settings-tab-nodes-compute').click();
+    await expect(page).toHaveURL(/#\/settings\/nodes$/);
     const relayCard = page.locator(`[data-node-id="${paired.node_id}"]`);
     await expect(relayCard).toBeVisible();
     await expect(relayCard).toContainText('SSH 反向中转');

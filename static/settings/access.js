@@ -13,7 +13,7 @@ function accessOriginError(err) {
 function addressBody(view, redraw) {
   const saved = view.onboarding.public_address, origin = input('origin', saved?.origin || '', { type: 'url', placeholder: 'https://你的域名，不带路径' });
   return [saved ? facts([['已验证地址', saved.origin], ['检查时间', timestamp(saved.checked_at)]]) : note('还没有验证过的公网地址。'),
-    note('这是 Bot 唯一的公网入口：GitHub 把 webhook 送到这里，用户也从这里登录控制台，都到达本机业务端口 8791。检查会核对当前实例的一次性凭证，拒绝重定向、其他实例和私网地址。改了地址后：到「机器人账号」点当前 App 的「重新检查」更新 webhook；在 GitHub App 设置里把 Callback URL 和 Setup URL 改到新地址；用户需要在新地址重新登录。'),
+    note('Bot 唯一公网入口（业务端口 8791），用于 GitHub Webhook 与控制台登录。改地址后需在「GitHub 连接」重新检查 App webhook，并在 GitHub App 同步更新回调地址。'),
     actionForm([field('公网 HTTPS 地址', origin)], '检查并保存', async () => {
       if (!origin.value.trim()) throw new Error('先填写公网 HTTPS 地址');
       try {
@@ -56,7 +56,7 @@ function boardOriginBody(view, redraw) {
   ];
   return [
     facts(rows),
-    note('配置独立公开看板 HTTPS 域名（如 https://boards.example.com）后，公开看板（/dashboard/*、/boards/*）将与控制台在浏览器 Origin 层面完全隔离：访问独立域名时不读写登录 Cookie、拒绝 /api/* 与后台页面，访问控制台域名的看板路径会自动 307 跳转至独立域名。反向代理或 Cloudflare Tunnel 将控制台域名与看板域名都指向 8791 端口并保留原始 Host 头即可；主机名必须与控制台公网地址不同。'),
+    note('配置独立 HTTPS 看板域名后，公开看板（/dashboard/*、/boards/*）与控制台跨 Origin 隔离，主机名须与控制台域名不同并保留原始 Host 头转发至 8791。'),
     actionForm([field('公开看板独立 HTTPS 域名', origin)], '检查并保存', async () => {
       if (!origin.value.trim()) throw new Error('先填写公开看板独立 HTTPS 域名');
       try {
@@ -79,7 +79,7 @@ function tunnelBody(view, redraw) {
     catch (err) { revoke.disabled = false; error(err); }
   }, 'quiet destructive');
   const nodes = [facts([['Token', configured ? '已保存' : '未配置'], ['连接状态', configured ? tunnelStates[tunnel.state] || tunnel.state : null], ['Service URL', tunnel.origin]]),
-    note('只用自建 HTTPS 中转时不需要 tunnel。可以粘贴原始 token，或包含它的完整 cloudflared 安装、运行命令；只保存其中的 token，页面和接口都不再显示它。Published application 的 Service URL 必须是 http://webhook:8791。')];
+    note('自建 HTTPS 反代时无需配置。可粘贴原始 token 或完整 cloudflared 命令（仅保存 token，不回显）；Service URL 须为 http://webhook:8791。')];
   if (!tunnel.available) nodes.push(note('这台部署没有配置 tunnel 服务，保存和撤销都会失败。'));
   nodes.push(actionForm([field('Tunnel token 或完整命令', credential)], '保存 token', async () => {
     if (!credential.value.trim()) throw new Error('先粘贴 tunnel token 或完整命令');
@@ -106,7 +106,7 @@ function loginAccessCard(login) {
   // A configuration saved under another address still has that callback registered at GitHub.
   if (login.previous_callback_url) section.append(note(`这个配置是在旧地址保存的：GitHub 目前仍把用户送回 ${login.previous_callback_url}。请在该 OAuth App 里把 Authorization callback URL 改成上面的登录 Callback URL。`));
   if (login.migration_required) section.append(note('登录仍复用仓库 GitHub App：切换成独立 OAuth App 后，仓库 App 与它的安装都不变，但登录凭据要换。'));
-  section.append(note('改动登录配置的影响：换 OAuth App 或 Client ID 后，现有 GitHub 会话失效，用户要用新 App 重新登录；旧 App 的个人授权要到 GitHub 的 Authorized GitHub Apps 里撤销。仓库连接用的 GitHub App、安装和 webhook 都由「机器人账号」和上面的地址管理，不受登录配置影响。'));
+  section.append(note('换 OAuth App 或 Client ID 后，现有 GitHub 会话失效，需重新登录；不影响「GitHub 连接」中的仓库 App 与安装。'));
   // Read-only on purpose: the wizard owns the editor, this page only states what is in force and what changing it means.
   const onlyRead = element('p', '这里只显示当前生效的登录配置，不在这里修改；改配置或换凭据请到 ', 'muted');
   onlyRead.append(settingsLink('#/settings/onboarding/2', '系统初始化第 3 步（GitHub 登录）'), '。');

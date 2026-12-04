@@ -3,7 +3,7 @@
 // The title names the page the address belongs to, and a real address change moves the focus to that page's heading once.
 const pageTitleKeys = {
   projects: 'nav.projects', costs: 'nav.costs', management: 'nav.management',
-  settings: 'nav.settings', inbox: 'nav.inbox', conversations: 'nav.conversations', 'new-task': 'nav.new_task',
+  settings: 'nav.settings', storage: 'nav.storage', inbox: 'nav.inbox', conversations: 'nav.conversations', 'new-task': 'nav.new_task',
   external: 'nav.external', design: 'page.design', identity: 'identity.title', preferences: 'nav.preferences'
 };
 // The project page a reader is on: #/projects/<id>/<section> shows the project name and the section caption, and an
@@ -20,7 +20,12 @@ function pageTitleFor(missing, target) {
     const project = repositories.find(row => String(row.id) === String(target.id))?.full_name || rendered;
     return project ? `${project} · ${caption}` : caption;
   }
-  // #799: a settings page that names its own category (存储) is titled after it, not after the whole platform.
+  if (tab === 'identity' || tab === 'preferences') {
+    if (/^#\/identity\/memory(?:$|\?|\/)/.test(location.hash)) return t('nav.personal_memory');
+    if (/^#\/identity\/feishu-apps(?:\/|$)/.test(location.hash)) return t('nav.feishu_apps');
+    if (/^#\/identity\/feishu(?:$|\?|\/)/.test(location.hash)) return t('nav.feishu');
+    return t('identity.title');
+  }
   if (tab === 'settings' && typeof settingsPageTitle === 'function') return settingsPageTitle();
   if (tab === 'task') {
     const heading = document.querySelector('#task-view #task-title')?.textContent?.trim();

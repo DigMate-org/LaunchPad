@@ -19,11 +19,11 @@ async function sshTargetsSettingsPage(request) {
   section.dataset.testid = 'global-ssh-targets';
 
   const guidance = element('p', '整台虚拟电脑跑在远端 Linux Docker 主机上，请前往 ', 'ssh-targets-guidance');
-  const computeNodesLink = settingsLink('#/settings/compute-nodes', '计算节点');
+  const computeNodesLink = settingsLink('#/settings/nodes', '计算节点');
   computeNodesLink.dataset.testid = 'ssh-to-compute-nodes-link';
   guidance.append(computeNodesLink, '；任务内通过 ssh / scp / rsync 与端口转发访问异构主机、测试机或嵌入式设备，请在此登记全局 SSH 主机。');
 
-  const intro = note('全局主机由超级管理员统一登记、验证、编辑与删除，变更即时生效。仅支持 SSH 密钥认证，新增主机时控制面会自动预生成专用 Ed25519 密钥对（私钥加密留在控制面），您可以当场复制公钥并一键「测试连接并保存」启用，也支持先保存配置、稍后再测试。');
+  const intro = note('仅支持 SSH 密钥认证：新增主机时自动预生成专用 Ed25519 密钥对（私钥仅留控制面），可现场复制公钥一步测试启用，或先保存稍后测试。');
 
   const toolbar = element('div', '', 'actions ssh-targets-toolbar');
   const status = element('p', '', 'ssh-target-status muted');
@@ -33,7 +33,7 @@ async function sshTargetsSettingsPage(request) {
 
   const relayCard = settingsCard('反向中转节点管理', 'h2');
   relayCard.dataset.testid = 'ssh-relay-nodes-card';
-  const relayIntro = note('管理用于私网 / NAT 穿透的轻量反向中转节点（bot-ssh-relay，仅转发 SSH 隧道，不承载项目或助手容器）。可在此统一查看在线状态与关联 SSH 主机、重命名、查看后台管理命令/重签配对令牌，或删除不再使用的中转。');
+  const relayIntro = note('管理私网 / NAT 穿透用的轻量反向中转（bot-ssh-relay，仅转发 SSH 隧道），支持查看状态与关联主机、重命名、重签配对令牌及删除。');
   const relayToolbar = element('div', '', 'actions ssh-targets-toolbar');
   const relayStatus = element('p', '', 'ssh-target-status muted');
   relayStatus.setAttribute('role', 'status');

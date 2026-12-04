@@ -251,7 +251,7 @@ async function renderExternal(params,request){
   const [{clients},{settings}]=await Promise.all([api('/api/external/clients?'+params),api('/api/external/settings')]);
   if(request!==renderVersion)return;externalAudience=settings.token_audience||'';externalAudienceSource=settings.token_audience_source||null;
   $('count').textContent=clients.length+' 个客户端';const panel=$('external-panel');panel.replaceChildren();
-  const endpoint=externalGroup('签名证明的兑换地址',me.role==='super_admin'?consoleLink('#/settings/external','在全局设置中配置兑换地址'):null);
+  const endpoint=externalGroup('签名证明的兑换地址',me.role==='super_admin'?consoleLink('#/settings/access','在全局设置中配置兑换地址'):null);
   endpoint.append(element('p',audienceCaption(),'muted'),externalPublicKeyGuide(clients));panel.append(endpoint);
   const projects=externalGroup('已配置外部客户端的项目');
   for(const id of [...new Set(clients.map(c=>c.repository_id))]){

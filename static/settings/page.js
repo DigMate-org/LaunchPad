@@ -1,5 +1,25 @@
 const settingsCards = {
-  async projects(request, id) { return globalProjectSettings(request, id); },
+  async projects(request, id, subtab) {
+    if (subtab === 'users') return settingsCards.users(request, id);
+    return globalProjectSettings(request, id);
+  },
+  async github(request, id, subtab) {
+    if (subtab === 'installations') return settingsCards.installations(request, id);
+    return settingsCards.accounts(request, id);
+  },
+  async computers(request, _id, subtab) {
+    if (subtab === 'assistant') return settingsCards['assistant-computers'](request);
+    if (subtab === 'tools') return settingsCards['agent-tools'](request);
+    return settingsCards['work-computers'](request);
+  },
+  async nodes(request, _id, subtab) {
+    if (subtab === 'ssh') return settingsCards['ssh-targets'](request);
+    return settingsCards['compute-nodes'](request);
+  },
+  async operations(request, id, subtab) {
+    if (subtab === 'feedback') return settingsCards.feedback(request, id);
+    return settingsCards.storage(request, null);
+  },
   async 'compute-nodes'(request) { return computeNodesSettingsPage(request); },
   async 'ssh-targets'(request) { return sshTargetsSettingsPage(request); },
   async 'memory-consolidation'(request) { return memoryConsolidationSettingsPage(request); },
@@ -13,11 +33,11 @@ const settingsCards = {
     const homes = liveCard('HOME 占用', redraw => assistantHomesBody(view, redraw, request));
     return [liveCard('助手电脑设置', redraw => assistantSettingsBody(view, redraw)).section, liveCard('资源与临时目录', redraw => assistantResourcesBody(view, redraw)).section, homes.section];
   },
-  async external(request) {
-    const { settings } = await api('/api/external/settings'), section = settingsCard('外部执行兑换地址');
+  async external(request, preloaded = null) {
+    const { settings } = preloaded ?? await api('/api/external/settings'), section = settingsCard('外部执行兑换地址');
     const address = input('token_audience', settings.token_audience || '', { type: 'url' }), status = note(''); status.setAttribute('role', 'status');
     const form = element('form', '', 'project-form'), save = element('button', '保存兑换地址'); save.type = 'submit';
-    form.append(field('兑换地址', address), note('填写执行端访问的 HTTPS /external/token 地址。此设置影响全部项目的签名 audience。'), status, save);
+    form.append(field('兑换地址', address), note('执行端访问的 HTTPS /external/token 地址，影响全部项目的签名 audience。'), status, save);
     form.addEventListener('submit', async event => { event.preventDefault(); save.disabled = true;
       try { await api('/api/external/settings', 'PUT', { token_audience: address.value.trim() }); if (request === renderVersion) announceSave(status, '兑换地址已保存。', false); }
       catch (err) { if (request === renderVersion) announceSave(status, readErrorText(err), true); } finally { save.disabled = false; }
@@ -56,7 +76,11 @@ const settingsCards = {
     if (view.overview) cards.push(...storageCapacity(view.overview, view.host, time), storageProjects(view.overview));
     if (view.totals) cards.push(retained ?? await retentionCard(size, count, time, async section => {
       const next = await settingsCards.storage(request, null, section);
-      if (section.isConnected && request === renderVersion) section.parentElement.replaceChildren(...next);
+      if (section.isConnected && request === renderVersion) {
+        const parent = section.parentElement;
+        const tabs = parent?.querySelector(':scope > .project-subtabs') || null;
+        parent.replaceChildren(...(tabs ? [tabs] : []), ...next);
+      }
     }));
     if (view.totals) {
       const precompiled = await api('/api/storage/precompiled-images').catch(() => null);
@@ -233,10 +257,15 @@ const settingsCards = {
     const panel = element('div', '', 'feishu-setup'); await renderFeishuSetup(panel, request); return [panel];
   },
   async onboarding(request) {
+    const strip = element('div', '', 'settings-action-strip');
+    const back = element('a', '← 返回公网与外部接入', 'button-link quiet');
+    back.href = '#/settings/access';
+    back.dataset.testid = 'onboarding-back-access';
+    strip.append(element('p', '完成初始化后，日常可在左侧各全局设置页维护单项配置。', 'muted'), back);
     const panel = element('div', ''); panel.id = 'onboarding-panel';
     try { await renderOnboarding(request, panel); }
     catch (err) { if (request === renderVersion) panel.replaceChildren(consoleState('接入状态读取失败', readErrorText(err), { tone: 'error', retry: () => render().catch(error) })); }
-    return [panel];
+    return [strip, panel];
   },
   async installations(request, ref) {
     if (ref) return installationDetail(request, ref);
@@ -285,7 +314,7 @@ const settingsCards = {
     const message = element('p', '', 'view-error'), actions = element('div', '', 'actions form-actions'), submit = element('button', '保存');
     form.className = 'project-form'; form.noValidate = true; submit.type = 'submit'; message.setAttribute('role', 'status'); actions.append(submit);
     form.append(field('每台电脑默认同时运行的任务数', value),
-      note(`取 ${min}–${max}。工作电脑是项目里 Manager、Dev、QA 等工作角色执行任务的虚拟电脑，每个仓库一台；项目在「运行环境」里没有单独设置时使用这个值，超出的任务继续排队。同时运行的任务各用自己的工作目录，共用这台电脑的 CPU、内存和进程数上限。`),
+      note(`取 ${min}–${max}。各项目未单独设置时沿用此并发上限，同时运行的任务共用该电脑 CPU、内存与进程配额。`),
       message, actions);
     form.addEventListener('submit', async event => {
       event.preventDefault(); message.className = 'view-error'; announceSave(message, '', false);
@@ -326,14 +355,25 @@ const settingsCards = {
     const resources = { computer: settings.computer_defaults };
     return [concurrency, ...toolsQuotaCards, liveCard('默认资源', redraw => resourceDefaultsBody(resources, redraw)).section, about];
   },
-  // Where GitHub's webhooks arrive: a self-hosted HTTPS address, or a Cloudflare Tunnel in front of it. The login
-  // configuration is shown read-only beside them, so the address, its check, the tunnel and the login agree on one page.
+  // Where GitHub's webhooks arrive: a self-hosted HTTPS address, a Cloudflare Tunnel in front of it, read-only login
+  // summary, and the single-field external token audience card, plus the action to rerun the onboarding wizard.
   async access(request) {
-    const view = settingsView = { request, onboarding: await api('/api/onboarding'), accounts: [], models: [] };
+    const [onboarding, externalRes] = await Promise.all([
+      api('/api/onboarding'),
+      api('/api/external/settings').catch(err => err?.status === 404 ? { settings: { token_audience: '' } } : Promise.reject(err)),
+    ]);
+    const view = settingsView = { request, onboarding, accounts: [], models: [] };
     view.address = liveCard('公网 HTTPS 地址', redraw => addressBody(view, redraw));
     view.boardOrigin = liveCard('公开看板独立域名', redraw => boardOriginBody(view, redraw));
     view.tunnel = liveCard('Cloudflare Tunnel', redraw => tunnelBody(view, redraw));
-    return [view.address.section, view.boardOrigin.section, view.tunnel.section, loginAccessCard(view.onboarding.github_login)];
+    const [externalCard] = await settingsCards.external(request, externalRes);
+    const strip = element('div', '', 'settings-action-strip');
+    strip.dataset.testid = 'settings-access-onboarding-strip';
+    const rerun = element('a', '重新运行初始化向导', 'button-link quiet');
+    rerun.href = '#/settings/onboarding';
+    rerun.dataset.testid = 'settings-rerun-onboarding';
+    strip.append(element('p', '需要重新走公网入口、GitHub App、GitHub 登录或首批仓库接入步骤时，可重新打开向导。', 'muted'), rerun);
+    return [strip, view.address.section, view.boardOrigin.section, view.tunnel.section, loginAccessCard(view.onboarding.github_login), externalCard];
   },
   // The App the wizard uses, then every registered account (GitHub Apps and bot tokens). One account has its own page;
   // that page does all of its own reading, so the list keeps the requests the console already made.
@@ -345,7 +385,9 @@ const settingsCards = {
     return [view.app.section, settingsList('已登记的账号', '账号提供访问 GitHub 的凭据和接收 webhook 的入口；仓库经账号同步出现。凭据只保存，不会从读取接口返回。',
       registered.map(accountProfileLine), '还没有登记账号。', '新增账号', 'accounts', 'h2'), liveCard('GitHub 请求额度', redraw => rateLimitBody(view, redraw), 'h2').section];
   },
-  async models(request) {
+  async models(request, _id, subtab) {
+    if (subtab === 'assistant') return settingsCards['management-assistant'](request);
+    if (subtab === 'memory') return settingsCards['memory-consolidation'](request);
     const [onboarding, { models }] = await Promise.all([api('/api/onboarding'), api('/api/models')]);
     const view = settingsView = { request, onboarding, accounts: [], models };
     view.defaultModel = liveCard('默认共享模型', redraw => defaultModelBody(view, redraw));
@@ -357,7 +399,7 @@ const settingsCards = {
     const [{ service_roles: roles, permission_items: items, skills: serviceSkills = [] }, { models }] = await Promise.all([api('/api/service-roles'), api('/api/models')]);
     const view = { request, roles, items, serviceSkills, models: models.filter(model => model.repository_id === null) };
     const intro = settingsCard('管理助手设置');
-    intro.append(note('管理助手是平台级的全局助手，服务于控制台管理对话和飞书私聊。它使用部署共享模型，用量单独记录，不计入任何项目。飞书群聊助手的模型、提示词和权限已统一在「个人设置 → 飞书绑定」的每个群绑定中单独配置；项目里的 Manager、Dev、QA 等工作角色在各项目的「角色」页配置。'));
+    intro.append(note('平台级管理助手用于控制台对话与飞书私聊，使用部署共享模型并单独计费；飞书群聊助手在「个人设置 → 飞书绑定」按群配置。'));
     return [intro, ...view.roles.map(role => serviceRoleCard(view, role, 'h2'))];
   },
   async users(request, id) {

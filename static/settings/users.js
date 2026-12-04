@@ -55,7 +55,7 @@ function userTable(users, intro) {
 }
 // One user's access projection plus the enable/disable switch the API already offered but the console did not show.
 function userDetail(id, users) {
-  const section = settingsCard('用户详情'), content = element('div', ''), back = settingsLink('#/settings/users', '返回用户列表'),
+  const section = settingsCard('用户详情'), content = element('div', ''), back = settingsLink('#/settings/projects?tab=users', '返回用户列表'),
     message = element('p', '', 'view-error');
   message.setAttribute('role', 'alert');
   section.append(back, content);

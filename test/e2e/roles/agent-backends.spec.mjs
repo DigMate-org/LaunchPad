@@ -135,7 +135,7 @@ test('角色按能力选择 Agent 后端，展示外部后端的就绪状态与�
     await expect(page.getByTestId('backend-runtime-status')).toContainText('未就绪');
     const roleToolsLink = page.getByTestId('backend-runtime-status').getByRole('link', { name: '打开工具卷设置' });
     await expect(roleToolsLink).toBeVisible();
-    await expect(roleToolsLink).toHaveAttribute('href', '#/settings/agent-tools');
+    await expect(roleToolsLink).toHaveAttribute('href', '#/settings/computers?tab=tools');
     await expect(page.getByTestId('backend-runtime-status')).toContainText('安装、升级或删除第三方 Agent 工具');
     await consoleSave(page).click();
     await expect(page.locator('#project-page .flash')).toContainText('角色配置已保存');
@@ -192,7 +192,7 @@ test('角色按能力选择 Agent 后端，展示外部后端的就绪状态与�
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
     // #740 review: that entry actually opens the tool volume category, and coming back lands on the same role page.
     await page.getByTestId('backend-runtime-status').getByRole('link', { name: '打开工具卷设置' }).click();
-    await expect(page).toHaveURL(/#\/settings\/agent-tools$/);
+    await expect(page).toHaveURL(/#\/settings\/computers\?tab=tools$/);
     await expect(page.getByRole('heading', { name: '工具卷', exact: true })).toBeVisible();
     await page.goBack();
     await expect(page.getByTestId('backend-runtime-status')).toBeVisible();

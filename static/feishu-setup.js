@@ -175,7 +175,7 @@ function renderFeishuList(panel, data, request) {
   const overview = settingsCard('飞书应用连接'), setupLinks = element('div', '', 'actions');
   if (data.platform || data.organizations.length) setupLinks.append(channelLink(feishuWizardAddress('new', 0), '新增飞书应用连接', 'button-link'));
   setupLinks.append(channelLink('#/identity/feishu', '管理个人与群绑定', 'button-link quiet'));
-  if (data.platform) setupLinks.append(channelLink('#/settings/management-assistant', '配置管理助手', 'button-link quiet'));
+  if (data.platform) setupLinks.append(channelLink('#/settings/models?tab=assistant', '配置管理助手', 'button-link quiet'));
   overview.append(note(data.platform
     ? '超级管理员可以连接全平台共用的应用，也可以为某个组织连接应用。组织管理员和组织内仓库的管理员可以在「个人设置 → 组织飞书应用」为本组织连接企业自建应用。每位用户在「个人设置 → 飞书绑定」中绑定本人身份或配置飞书群的仓库与权限。'
     : '你可以为下列组织连接企业自建的飞书应用（SDK 长连接）。组织的应用只有该组织内有授权的人能看到和绑定；它所在的群只能选择本组织的仓库，经它绑定的飞书身份也只能使用本组织内的权限。应用由创建人、组织管理员和超级管理员管理。'),

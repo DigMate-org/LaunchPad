@@ -40,9 +40,9 @@ test('#1214 #1555 助手电脑继承全局默认资源与外网，仅单独维�
     await expect(resources.getByText('已保存：新建的电脑立即使用，已有的在下一个回合重建')).toBeVisible();
     await expect(resources.locator('select[name=workspace_mb]')).toHaveValue('4096');
 
-    // Navigate via the link to unified global defaults (#/settings/work-computers), disable egress and raise CPUs to 4.
+    // Navigate via the link to unified global defaults (#/settings/computers), disable egress and raise CPUs to 4.
     await resources.getByTestId('assistant-global-defaults-link').click();
-    await expect(page).toHaveURL(/#\/settings\/work-computers$/);
+    await expect(page).toHaveURL(/#\/settings\/computers$/);
     const defaultsCard = page.locator('#settings-panel section').filter({ has: page.getByRole('heading', { name: '默认资源', exact: true }) });
     await defaultsCard.locator('select[name=cpus]').selectOption('4');
     const globalEgress = defaultsCard.getByRole('checkbox', { name: /默认允许访问外网/ });
