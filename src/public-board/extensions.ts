@@ -918,7 +918,7 @@ export function updateBoardExtension(
   rawInput: unknown,
   actorId: string,
   options: { isSuperAdmin?: boolean } = {},
-): { detail: BoardExtensionDetailView; versionCreated: boolean; metadataChanged: boolean } {
+): { detail: BoardExtensionDetailView; versionCreated: boolean; metadataChanged: boolean; renderModeChanged: boolean } {
   const input = object(rawInput);
   fields(input, [
     'expected_revision',
@@ -1064,16 +1064,18 @@ export function updateBoardExtension(
       return fail(409, 'board_extension_revision_conflict', 'expected_revision');
     }
     store.audit(actorId, 'repository.board.extension_updated', `${repositoryId}/${current.slug}`, repositoryId);
+    const renderModeChanged = renderMode !== current.render_mode;
     const metadataChanged =
       title !== current.title
       || sortOrder !== current.sort_order
       || enabled !== current.enabled
-      || renderMode !== current.render_mode
+      || renderModeChanged
       || nextActiveVersion !== current.active_version;
     return {
       detail: getBoardExtensionDetail(store, repositoryId, current.slug)!,
       versionCreated,
       metadataChanged,
+      renderModeChanged,
     };
   });
 }

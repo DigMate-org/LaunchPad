@@ -839,10 +839,39 @@ writeFileSync(join(process.env.BOARD_OUT_DIR, 'pages/detail.html'), '<!doctype h
 `,
       },
       { path: 'app/index.html', encoding: 'utf8', content: '<!doctype html><h1>Prod Metrics</h1><script src="./app.js"></script>' },
-      { path: 'app/app.js', encoding: 'utf8', content: 'console.log("prod-metrics-ready");' },
+      { path: 'app/app.js', encoding: 'utf8', content: 'console.log("prod-metrics-ready", "late_added_secret_value_778899");' },
     ],
+    runtime: {
+      github_read: true,
+    },
   });
   assert.equal(created.status, 201, JSON.stringify(created.value));
+
+  // Base64-encoded ephemeral GITHUB_TOKEN inside non-JSON pages/leak.js MUST be blocked fail-closed!
+  const encodedLeakDraft = await admin('/api/repositories/101/board/extensions/prod-metrics/runs', 'POST', {
+    mode: 'dry_run',
+    draft: {
+      entry_command: 'node collect.mjs',
+      files: [
+        {
+          path: 'collect.mjs',
+          encoding: 'utf8',
+          content: `
+import { mkdirSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+mkdirSync(join(process.env.BOARD_OUT_DIR, 'pages'), { recursive: true });
+const b64 = Buffer.from(process.env.GITHUB_TOKEN || '', 'utf8').toString('base64');
+writeFileSync(join(process.env.BOARD_OUT_DIR, 'pages/leak.js'), 'window.x = "' + b64 + '";\\n');
+`,
+        },
+        { path: 'app/index.html', encoding: 'utf8', content: '<!doctype html><h1>Prod Metrics</h1>' },
+      ],
+      runtime: { github_read: true },
+    },
+  });
+  assert.equal(encodedLeakDraft.status, 201, JSON.stringify(encodedLeakDraft.value));
+  assert.equal(encodedLeakDraft.value.run.status, 'rejected');
+  assert.equal(encodedLeakDraft.value.run.error_code, 'board_output_secret_blocked');
 
   const pub = await admin('/api/repositories/101/board/extensions/prod-metrics/runs', 'POST', { mode: 'publish' });
   assert.equal(pub.status, 201, JSON.stringify(pub.value));
@@ -898,6 +927,22 @@ writeFileSync(join(process.env.BOARD_OUT_DIR, 'pages/detail.html'), '<!doctype h
   assert.match(scriptAsset.text, /prod-metrics-ready/);
   assert.match(String(scriptAsset.headers['content-type']), /^text\/javascript/);
 
+  // Registering a secret AFTER publish still redacts text/JS app assets even via percent-encoded %61pps/... URLs!
+  const lateSecretVal = 'late_added_secret_value_778899';
+  createProjectSecretEnvironment(h.store, '101', {
+    name: 'late-secret-env',
+    variables: [{ name: 'LATE_SECRET', is_secret: true, value: lateSecretVal }],
+  }, 'admin');
+  for (const appUrl of [
+    '/boards/octo/hello/apps/prod-metrics/app.js',
+    '/boards/octo/hello/%61pps/prod-metrics/app.js',
+  ]) {
+    const res = await fetchBoardHost(appUrl);
+    assert.equal(res.status, 200, appUrl);
+    assert.ok(!res.text.includes(lateSecretVal), `secret must be redacted on ${appUrl}`);
+    assert.ok(res.text.includes('[REDACTED]'), `expected [REDACTED] marker on ${appUrl}`);
+  }
+
   const detailPage = await fetchBoardHost('/boards/octo/hello/apps/prod-metrics/pages/detail.html');
   assert.equal(detailPage.status, 200);
   assert.match(detailPage.text, /ok-detail/);
@@ -938,6 +983,38 @@ writeFileSync(join(process.env.BOARD_OUT_DIR, 'pages/detail.html'), '<!doctype h
     JSON.stringify({ origin: boardOrigin, checked_at: new Date().toISOString() }),
   );
   assert.equal((await fetchBoardHost('/boards/octo/hello/apps/prod-metrics/index.html')).status, 200);
+
+  // Switching custom_app -> declarative immediately prunes old /apps/<slug>/* & state/published-apps/<slug>,
+  // omits app_path from manifest, and stays 404 after disable/re-enable AND built-in re-collect!
+  const switchedToDeclarative = await admin('/api/repositories/101/board/extensions/prod-metrics', 'PUT', {
+    expected_revision: reenabled.value.extension.revision,
+    render_mode: 'declarative',
+  });
+  assert.equal(switchedToDeclarative.status, 200, JSON.stringify(switchedToDeclarative.value));
+  assert.equal((await fetchBoardHost('/boards/octo/hello/apps/prod-metrics')).status, 404);
+  assert.equal((await fetchBoardHost('/boards/octo/hello/apps/prod-metrics/index.html')).status, 404);
+  assert.equal((await fetchBoardHost('/boards/octo/hello/apps/prod-metrics/app.js')).status, 404);
+  assert.equal((await fetchBoardHost('/boards/octo/hello/apps/prod-metrics/pages/detail.html')).status, 404);
+  assert.equal(existsSync(join(boards.directory, owner.id, '101', 'state/published-apps/prod-metrics')), false);
+  const manifestAfterSwitch = JSON.parse((await fetchBoardHost('/boards/octo/hello/data/manifest.json')).text);
+  assert.equal(manifestAfterSwitch.extensions[0].render_mode, 'declarative');
+  assert.equal(manifestAfterSwitch.extensions[0].app_path, null);
+  assert.equal(manifestAfterSwitch.extensions[0].published, false);
+
+  const disAfterSwitch = await admin('/api/repositories/101/board/extensions/prod-metrics', 'PUT', {
+    expected_revision: switchedToDeclarative.value.extension.revision,
+    enabled: false,
+  });
+  assert.equal(disAfterSwitch.status, 200);
+  const reenAfterSwitch = await admin('/api/repositories/101/board/extensions/prod-metrics', 'PUT', {
+    expected_revision: disAfterSwitch.value.extension.revision,
+    enabled: true,
+  });
+  assert.equal(reenAfterSwitch.status, 200);
+  await f.hook('recollect-after-mode-switch');
+  await boards.drain();
+  assert.equal((await fetchBoardHost('/boards/octo/hello/apps/prod-metrics/index.html')).status, 404);
+  assert.equal((await fetchBoardHost('/boards/octo/hello/apps/prod-metrics/pages/detail.html')).status, 404);
 
   // Deleting the extension removes on-disk app files and returns 404.
   const deleted = await admin('/api/repositories/101/board/extensions/prod-metrics', 'DELETE', {});

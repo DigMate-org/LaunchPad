@@ -263,7 +263,12 @@ export async function publicBoardApi(
         isSuperAdmin: user.role === 'super_admin',
       });
       if (boards && updated.metadataChanged) {
-        await boards.syncManifestAndPruneExtension(repoId).catch(() => {});
+        await boards.syncManifestAndPruneExtension(
+          repoId,
+          updated.renderModeChanged && updated.detail.render_mode !== 'custom_app'
+            ? { pruneAppSlug: slug }
+            : {},
+        ).catch(() => {});
       }
       return {
         extension: updated.detail as unknown as Json,

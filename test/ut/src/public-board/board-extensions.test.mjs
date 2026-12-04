@@ -139,6 +139,14 @@ test('scanPublicBoardText / scanPublicBoardBuffer fail-closed on PEM keys, presi
   const nulToken = Buffer.concat([Buffer.from([0x00, 0x01, 0x02]), Buffer.from('ghp_abcdefghijklmnopqrstuvwxyz123456')]);
   assert.equal(scanPublicBoardBuffer(nulToken, 'chart.png')?.code, 'board_output_secret_blocked');
 
+  // Encoded forms (base64, unpadded base64url, URL-encoded) of registered secrets MUST be blocked fail-closed in non-JSON files too.
+  const b64Secret = Buffer.from(secret, 'utf8').toString('base64');
+  const b64UrlUnpadded = b64Secret.replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  const urlEncodedSecret = encodeURIComponent('secret/with+chars=');
+  assert.equal(scanPublicBoardBuffer(Buffer.from(`const x = "${b64Secret}";`), 'pages/leak.js', [secret])?.code, 'board_output_secret_blocked');
+  assert.equal(scanPublicBoardBuffer(Buffer.from(`token=${b64UrlUnpadded}`), 'leak.txt', [secret])?.code, 'board_output_secret_blocked');
+  assert.equal(scanPublicBoardBuffer(Buffer.from(`q=${urlEncodedSecret}`), 'leak.txt', ['secret/with+chars='])?.code, 'board_output_secret_blocked');
+
   // Clean public JSON passes cleanly.
   assert.equal(scanPublicBoardText(JSON.stringify({ url: 'https://github.com/octo/hello/actions/runs/123', ok: true }), 'tab.json', [secret]), null);
 });
@@ -258,6 +266,25 @@ test('finalizeBoardStaging enforces failClosedPrefixes on extension outputs with
       failClosedPrefixes: ['board/data/ext/e2e/'],
     }),
     err => err instanceof BoardStagingSecurityError && err.code === 'board_output_presigned_url_blocked',
+  );
+
+  // Non-JSON app/page files containing base64-encoded ephemeral credentials are also rejected fail-closed by finalizeBoardStaging.
+  const stagingAppDir = join(dir, 'staging-app');
+  mkdirSync(join(stagingAppDir, 'board/apps/e2e/pages'), { recursive: true });
+  const ephemeralTok = 'ghs_ephemeral_token_998877665544332211';
+  writeFileSync(
+    join(stagingAppDir, 'board/apps/e2e/pages/leak.js'),
+    `window.__t = "${Buffer.from(ephemeralTok, 'utf8').toString('base64')}";\n`,
+  );
+  await assert.rejects(
+    () => finalizeBoardStaging({
+      stagingDir: stagingAppDir,
+      prevDir,
+      redactorValues: [ephemeralTok],
+      fullRedaction: false,
+      failClosedPrefixes: ['board/apps/e2e/'],
+    }),
+    err => err instanceof BoardStagingSecurityError && err.code === 'board_output_secret_blocked',
   );
 });
 

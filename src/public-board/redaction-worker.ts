@@ -1,7 +1,7 @@
 import { Worker, isMainThread, parentPort, workerData } from 'node:worker_threads';
 import { copyFile, link, mkdir, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { dirname, join, posix } from 'node:path';
-import { Redactor, publicContent } from '../../runner/credential-redaction.mjs';
+import { Redactor, publicContent, publicText } from '../../runner/credential-redaction.mjs';
 import { scanPublicBoardBuffer, scanPublicBoardText, type SecurityViolationCode } from './security-scan.js';
 
 // Retired outputs from the removed gate and E2E views (#938) are dropped when inheriting an older snapshot.
@@ -92,6 +92,10 @@ export async function finalizeBoardStaging(input: FinalizeBoardStagingInput): Pr
     const violation = scanPublicBoardBuffer(bytes, rel, input.redactorValues);
     if (violation) {
       throw new BoardStagingSecurityError(violation.code, violation.file, violation.reason);
+    }
+    const text = bytes.toString('utf8');
+    if (publicText(text, redactor) !== text) {
+      throw new BoardStagingSecurityError('board_output_secret_blocked', rel, 'redactor_modified_output');
     }
   }
 

@@ -284,7 +284,7 @@ export class PublicBoards {
    */
   async syncManifestAndPruneExtension(
     repositoryId: string,
-    options: { removeSlug?: string } = {},
+    options: { removeSlug?: string; pruneAppSlug?: string } = {},
   ): Promise<void> {
     await this.withRepoLock(repositoryId, async () => {
       const jobs = this.store.all(
@@ -296,7 +296,7 @@ export class PublicBoards {
           WHERE j.repository_id=?`,
         repositoryId,
       );
-      if (options.removeSlug) {
+      if (options.removeSlug || options.pruneAppSlug) {
         const accountIds = new Set(jobs.map(j => String(j.account_id)));
         try {
           for (const entry of await readdir(this.directory, { withFileTypes: true })) {
@@ -305,9 +305,14 @@ export class PublicBoards {
         } catch { /* directory may not exist yet */ }
         for (const accountId of accountIds) {
           const boardRoot = resolve(this.directory, accountId, repositoryId);
-          await rm(join(boardRoot, 'state/extensions', options.removeSlug), { recursive: true, force: true }).catch(() => {});
-          await rm(join(boardRoot, 'state/published-ext', options.removeSlug), { recursive: true, force: true }).catch(() => {});
-          await rm(join(boardRoot, 'state/published-apps', options.removeSlug), { recursive: true, force: true }).catch(() => {});
+          if (options.removeSlug) {
+            await rm(join(boardRoot, 'state/extensions', options.removeSlug), { recursive: true, force: true }).catch(() => {});
+            await rm(join(boardRoot, 'state/published-ext', options.removeSlug), { recursive: true, force: true }).catch(() => {});
+            await rm(join(boardRoot, 'state/published-apps', options.removeSlug), { recursive: true, force: true }).catch(() => {});
+          }
+          if (options.pruneAppSlug) {
+            await rm(join(boardRoot, 'state/published-apps', options.pruneAppSlug), { recursive: true, force: true }).catch(() => {});
+          }
         }
       }
       for (const job of jobs) {
@@ -320,8 +325,14 @@ export class PublicBoards {
         let staging: string | undefined = await mkdtemp(join(root, 'snapshot-'));
         try {
           const removedSet = options.removeSlug ? new Set([options.removeSlug]) : new Set<string>();
-          await this.seedMissingPublishedExtensions(repositoryId, prevDir, root, staging, removedSet);
-          const skipPrevPaths = await this.computeSkipPrevPaths(repositoryId, prevDir, options.removeSlug ? [options.removeSlug] : []);
+          const prunedApps = options.pruneAppSlug ? new Set([options.pruneAppSlug]) : new Set<string>();
+          await this.seedMissingPublishedExtensions(repositoryId, prevDir, root, staging, removedSet, prunedApps);
+          const skipPrevPaths = await this.computeSkipPrevPaths(
+            repositoryId,
+            prevDir,
+            options.removeSlug ? [options.removeSlug] : [],
+            options.pruneAppSlug ? [options.pruneAppSlug] : [],
+          );
           const publishedSlugs = await this.detectPublishedSlugs(repositoryId, prevDir, root, removedSet);
           await this.writeMergedManifest(staging, repositoryId, fullName, prevDir, publishedSlugs);
           const redactor = registeredRedactor(this.store, new Redactor());
@@ -384,12 +395,16 @@ export class PublicBoards {
     repositoryId: string,
     prevDir: string | undefined,
     extraRemoveSlugs: readonly string[] = [],
+    extraPruneAppSlugs: readonly string[] = [],
   ): Promise<string[]> {
     const skip = new Set<string>(RETIRED_PREV_PATHS);
     const hasIndependentOrigin = Boolean(independentBoardOrigin(this.store));
     const activeBySlug = new Map(listBoardExtensions(this.store, repositoryId).map(ext => [ext.slug, ext]));
     for (const slug of extraRemoveSlugs) {
       skip.add(`board/data/ext/${slug}`);
+      skip.add(`board/apps/${slug}`);
+    }
+    for (const slug of extraPruneAppSlugs) {
       skip.add(`board/apps/${slug}`);
     }
     if (prevDir) {
@@ -412,6 +427,7 @@ export class PublicBoards {
     boardRoot: string,
     stagingDir: string,
     excludedSlugs: ReadonlySet<string> = new Set(),
+    excludedAppSlugs: ReadonlySet<string> = new Set(),
   ): Promise<void> {
     const hasIndependentOrigin = Boolean(independentBoardOrigin(this.store));
     for (const ext of listBoardExtensions(this.store, repositoryId)) {
@@ -420,7 +436,7 @@ export class PublicBoards {
       if (!prevHasExt) {
         await copyTreeInto(join(boardRoot, 'state/published-ext', ext.slug), join(stagingDir, 'board/data/ext', ext.slug));
       }
-      if (hasIndependentOrigin) {
+      if (hasIndependentOrigin && !excludedAppSlugs.has(ext.slug)) {
         const prevHasApp = prevDir ? await pathExists(join(prevDir, 'board/apps', ext.slug)) : false;
         if (!prevHasApp) {
           await copyTreeInto(join(boardRoot, 'state/published-apps', ext.slug), join(stagingDir, 'board/apps', ext.slug));
@@ -514,7 +530,7 @@ export class PublicBoards {
       // and the repository board is still published, preventing a concurrent DELETE / disable / version change
       // from being overwritten or resurrected by an in-flight publish run.
       const freshExt = this.store.get(
-        'SELECT id, slug, enabled, active_version FROM public_board_extensions WHERE id=?',
+        'SELECT id, slug, enabled, render_mode, active_version FROM public_board_extensions WHERE id=?',
         input.extensionId,
       );
       const stillPublished = publishedRepositories(this.store).some(
@@ -524,6 +540,7 @@ export class PublicBoards {
         !freshExt
         || String(freshExt.slug) !== input.slug
         || Number(freshExt.enabled) !== 1
+        || String(freshExt.render_mode) !== input.renderMode
         || Number(freshExt.active_version) !== input.expectedVersion
         || !stillPublished
       ) {
@@ -757,6 +774,8 @@ export class PublicBoards {
     const board = /^\/boards\/([^/]+\/[^/]+)(?:\/(.*))?$/.exec(path);
     let file: string;
     let matchedRepo: Row | undefined;
+    let isExportedAsset = false;
+    let isAppAsset = false;
     if (community || board) {
       const key = (community?.[1] || board?.[1] || '').toLowerCase(), repo = repos.find(row => String(row.full_name).toLowerCase() === key);
       if (!repo) return fail(404, 'not_found');
@@ -764,6 +783,7 @@ export class PublicBoards {
       if (community) {
         if (!repo.active_path) return fail(503, 'board_collecting');
         file = join(repo.active_path, 'public/data', repo.full_name, community[2] + '.json');
+        isExportedAsset = true;
       } else {
         if (!path.endsWith('/') && !board![2]) { res.writeHead(308, { Location: `/boards/${key}/` }); res.end(); return true; }
         let asset: string;
@@ -778,15 +798,21 @@ export class PublicBoards {
           const extRow = getBoardExtensionRow(this.store, String(repo.repository_id), appSlug);
           if (!extRow || Number(extRow.enabled) !== 1) return fail(404, 'not_found');
           if (appMatch[2] === undefined) {
+            if (String(extRow.render_mode) !== 'custom_app') return fail(404, 'not_found');
             res.writeHead(308, { Location: `/boards/${key}/apps/${appSlug}/` });
             res.end();
             return true;
           }
           const subAsset = appMatch[2] || 'index.html';
+          if (String(extRow.render_mode) !== 'custom_app' && !subAsset.startsWith('pages/')) {
+            return fail(404, 'not_found');
+          }
           if (subAsset.split('/').some(p => !p || p === '.' || p === '..' || p.startsWith('.'))) return fail(404, 'not_found');
           if (!ALLOWED_APP_OUTPUT_EXTENSIONS.has(extname(subAsset).toLowerCase())) return fail(404, 'not_found');
           if (!repo.active_path) return fail(503, 'board_collecting');
           file = join(repo.active_path, 'board/apps', appSlug, ...subAsset.split('/'));
+          isExportedAsset = true;
+          isAppAsset = true;
         } else if (/^[a-z0-9-]+\.(html|css|js)$/.test(asset)) file = resolve('public-board/single-repo/static', asset);
         else {
           // Only non-executable exported data is reachable under data/*. Active web content (HTML/SVG/JS) is forbidden here
@@ -802,6 +828,7 @@ export class PublicBoards {
           }
           if (!repo.active_path) return fail(503, 'board_collecting');
           file = join(repo.active_path, 'board', asset);
+          isExportedAsset = true;
         }
       }
     } else if (path.startsWith('/dashboard/') && !path.startsWith('/dashboard/data/')) {
@@ -811,9 +838,8 @@ export class PublicBoards {
     } else return fail(404, 'not_found');
     try {
       const bytes = await readFile(file);
-      const exported = community || board?.[2]?.startsWith('data/') || board?.[2]?.startsWith('apps/');
       const fileExt = extname(file).toLowerCase();
-      if (exported && fileExt === '.json') {
+      if (isExportedAsset && fileExt === '.json') {
         // Exported JSON already passed publicContent() under this exact credential fingerprint; serve without re-parsing on the main thread.
         if (matchedRepo?.redaction_fingerprint && matchedRepo.redaction_fingerprint === configuredRedactorFingerprint(this.store)) {
           res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'X-Content-Type-Options': 'nosniff' });
@@ -822,11 +848,10 @@ export class PublicBoards {
         }
         return json(JSON.parse(bytes.toString('utf8')));
       }
-      const isAppAsset = Boolean(board?.[2]?.startsWith('apps/'));
       const redactTextExts = isAppAsset
         ? ['.txt', '.log', '.csv', '.tsv', '.md', '.html', '.htm', '.js', '.mjs', '.css', '.svg']
         : ['.txt', '.log', '.csv', '.tsv', '.md'];
-      const body = exported && redactTextExts.includes(fileExt)
+      const body = isExportedAsset && redactTextExts.includes(fileExt)
         ? publicText(bytes.toString('utf8'), configuredRedactor(this.store)) : bytes;
       const mime: Record<string, string> = {
         '.html': 'text/html; charset=utf-8', '.htm': 'text/html; charset=utf-8',

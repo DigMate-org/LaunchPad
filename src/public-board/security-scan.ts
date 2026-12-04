@@ -1,4 +1,5 @@
 import { extname } from 'node:path';
+import { Redactor, publicText } from '../../runner/credential-redaction.mjs';
 
 export type SecurityViolationCode =
   | 'board_output_private_key_blocked'
@@ -156,8 +157,12 @@ export function hasPresignedUrlParameter(value: string): string | null {
   return null;
 }
 
+const EMPTY_REDACTOR = new Redactor();
+
 /**
  * Fail-closed content scanner for public-board extension source files and published outputs.
+ * Detects PEM private keys, cloud presigned URLs, raw/base64/base64url/URL-encoded forms of
+ * registered credentials (including ephemeral run tokens), and high-confidence token prefixes.
  * Never echoes secret or URL values in diagnostics.
  */
 export function scanPublicBoardText(
@@ -183,12 +188,26 @@ export function scanPublicBoardText(
       };
     }
   }
+  const valueRedactor = new Redactor();
   for (const secret of redactorValues) {
-    if (typeof secret === 'string' && secret.length >= 6 && text.includes(secret)) {
+    if (typeof secret === 'string' && secret.length >= 6) {
+      if (text.includes(secret)) {
+        return {
+          code: 'board_output_secret_blocked',
+          file,
+          reason: 'registered_credential_match',
+        };
+      }
+      valueRedactor.addExact(secret);
+    }
+  }
+  if (valueRedactor.publicationPattern) {
+    valueRedactor.publicationPattern.lastIndex = 0;
+    if (valueRedactor.publicationPattern.test(text)) {
       return {
         code: 'board_output_secret_blocked',
         file,
-        reason: 'registered_credential_match',
+        reason: 'registered_credential_encoded_match',
       };
     }
   }
@@ -201,6 +220,13 @@ export function scanPublicBoardText(
           reason: `token_pattern:${rule.label}`,
         };
       }
+    }
+    if (publicText(text, EMPTY_REDACTOR) !== text) {
+      return {
+        code: 'board_output_secret_blocked',
+        file,
+        reason: 'token_pattern:redactor_public_text',
+      };
     }
   }
   return null;
