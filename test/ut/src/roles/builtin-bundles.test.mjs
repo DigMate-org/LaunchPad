@@ -10,12 +10,15 @@ import { roleApi } from '../../../../dist/roles/api.js';
 import {
   loadBuiltinBundles,
   defaultProjectRoleBundleIds,
+  defaultProjectRoleSkillSlugs,
   defaultServiceRoleBundleIds,
-  detectBuiltinBundleUpgrades,
-  classifyProjectBundle,
+  defaultServiceRoleSkillSlugs,
+  projectBuiltinSkillPresets,
+  serviceBuiltinSkills,
+  detectBuiltinSkillUpgrades,
 } from '../../../../dist/roles/builtin-bundles.js';
-import { createConsoleSkill, updateConsoleSkill, syncBuiltinSkills, listSkills } from '../../../../dist/roles/skill-library.js';
-import { migrateSkillsToLibraryV3 } from '../../../../dist/roles/skill-migration.js';
+import { createConsoleSkill, updateConsoleSkill, syncBuiltinSkills, listSkills, deleteProjectSkill } from '../../../../dist/roles/skill-library.js';
+import { migrateSkillsToLibraryV3, migrateRoleBundlesToDirectSkillRefs } from '../../../../dist/roles/skill-migration.js';
 import {
   listServiceRoles,
   managementAssistant,
@@ -25,7 +28,7 @@ import {
   updateServiceRole,
 } from '../../../../dist/service-roles/roles.js';
 import {
-  parseStoredServiceSkillBundles,
+  parseStoredServiceSkillIds,
   resolveServiceRoleSkills,
   readSkill,
 } from '../../../../dist/service-roles/skills.js';
@@ -54,21 +57,24 @@ function baseStore(t) {
 
 const adminActor = { id: 'admin', role: 'super_admin', repositoryIds: ['r'] };
 
-test('skills/bundles.json declares the four confirmed built-in bundles and exact default bindings (#1359)', () => {
+test('skills/bundles.json declares built-in quick-select presets and exact default direct skill bindings (#1359, #1555)', () => {
   const bundles = loadBuiltinBundles();
   assert.deepEqual(bundles.map(b => b.id), ['planning', 'ci-gates', 'dev-practices', 'feishu-cards']);
+  assert.deepEqual(projectBuiltinSkillPresets().map(p => p.id), ['planning', 'ci-gates', 'dev-practices']);
   assert.deepEqual(defaultProjectRoleBundleIds('manager'), ['planning', 'ci-gates']);
-  assert.deepEqual(defaultProjectRoleBundleIds('dev'), ['ci-gates', 'dev-practices']);
-  assert.deepEqual(defaultProjectRoleBundleIds('reviewer'), ['ci-gates']);
-  assert.deepEqual(defaultProjectRoleBundleIds('test'), ['dev-practices']);
-  assert.deepEqual(defaultProjectRoleBundleIds('ux'), []);
-  assert.deepEqual(defaultProjectRoleBundleIds('qa'), []);
+  assert.deepEqual(defaultProjectRoleSkillSlugs('manager'), ['roadmap-decomposition', 'layered-ci-gates']);
+  assert.deepEqual(defaultProjectRoleSkillSlugs('dev'), ['layered-ci-gates', 'test-driven-development', 'systematic-debugging']);
+  assert.deepEqual(defaultProjectRoleSkillSlugs('reviewer'), ['layered-ci-gates']);
+  assert.deepEqual(defaultProjectRoleSkillSlugs('test'), ['test-driven-development', 'systematic-debugging']);
+  assert.deepEqual(defaultProjectRoleSkillSlugs('ux'), []);
+  assert.deepEqual(defaultProjectRoleSkillSlugs('qa'), []);
   assert.deepEqual(defaultServiceRoleBundleIds(managementAssistant), ['ci-gates', 'feishu-cards']);
-  assert.deepEqual(defaultServiceRoleBundleIds(groupAssistant), ['feishu-cards']);
-  assert.deepEqual(bundles.find(b => b.id === 'feishu-cards').channels, ['feishu']);
+  assert.deepEqual(defaultServiceRoleSkillSlugs(managementAssistant), ['layered-ci-gates', 'feishu-cards']);
+  assert.deepEqual(defaultServiceRoleSkillSlugs(groupAssistant), ['feishu-cards']);
+  assert.deepEqual(serviceBuiltinSkills().find(s => s.id === 'feishu-cards').channels, ['feishu']);
 });
 
-test('multi-bundle skill_bundle_refs union works and rejects cross-bundle version/origin conflicts with 400 skill_version_conflict', t => {
+test('direct role skill_refs work, enforce deletion protection, and reject conflicting slug versions with 400 skill_version_conflict (#1555)', t => {
   const s = baseStore(t);
   const v1 = createConsoleSkill(s, 'r', {
     slug: 'deploy-flow',
@@ -85,34 +91,49 @@ test('multi-bundle skill_bundle_refs union works and rejects cross-bundle versio
   }, 'admin');
   assert.equal(updatedDeploy.version.version, 2);
 
-  // Valid multi-bundle union with overlapping identical skill (deduped cleanly).
+  // Direct binding with duplicate exact ref (deduped cleanly) + built-in skill.
   const ok = saveConfiguration(s, 'r', {
     expected_revision: 0,
-    skills: [
-      { id: 'kit-a', source: { type: 'library', items: [{ skill_id: v1.skill.id, version: 1 }] } },
-      { id: 'kit-b', source: { type: 'library', items: [{ skill_id: v1.skill.id, version: 1 }, { skill_id: v2.skill.id, version: 1 }] } },
-    ],
-    roles: [{ role_id: 'dev', skill_bundle_refs: [{ id: 'kit-a' }, { id: 'kit-b' }] }],
+    roles: [{
+      role_id: 'dev',
+      skill_refs: [
+        { skill_id: v1.skill.id, version: 1 },
+        { skill_id: v1.skill.id, version: 1 },
+        { skill_id: v2.skill.id, version: 1 },
+        { skill_id: 'builtin:layered-ci-gates', version: 1 },
+      ],
+    }],
   }, 'admin');
-  assert.deepEqual(ok.roles.find(r => r.role_id === 'dev').skill_bundle_refs.map(r => r.id), ['kit-a', 'kit-b']);
-  const devSnap = resolveRole(s, 'r', 'dev', 'task.request').snapshot.skills;
   assert.deepEqual(
-    devSnap.files.map(f => f.path).sort(),
-    ['project/deploy-flow/SKILL.md', 'project/extra-check/SKILL.md'],
+    ok.roles.find(r => r.role_id === 'dev').skill_refs.map(r => `${r.skill_id}@${r.version}`),
+    [`${v1.skill.id}@1`, `${v2.skill.id}@1`, 'builtin:layered-ci-gates@1'],
+  );
+  assert.deepEqual(ok.skills, []);
+  const devSnap = resolveRole(s, 'r', 'dev', 'task.request').snapshot.skills;
+  assert.ok(devSnap.files.some(f => f.path === 'project/deploy-flow/SKILL.md'));
+  assert.ok(devSnap.files.some(f => f.path === 'project/extra-check/SKILL.md'));
+  assert.ok(devSnap.files.some(f => f.path === 'defaults/layered-ci-gates/SKILL.md'));
+
+  // Deletion protection rejects deleting a skill referenced directly in role.skill_refs.
+  assert.throws(
+    () => deleteProjectSkill(s, 'r', v1.skill.id, 2, 'admin'),
+    err => err.status === 409 && err.code === 'skill_in_use',
   );
 
-  // Conflicting versions of the same slug across two bundles on the same role -> 400 skill_version_conflict.
+  // Conflicting versions of the same slug directly on the same role -> 400 skill_version_conflict.
   assert.throws(() => saveConfiguration(s, 'r', {
     expected_revision: ok.revision,
-    skills: [
-      { id: 'kit-v1', source: { type: 'library', items: [{ skill_id: v1.skill.id, version: 1 }] } },
-      { id: 'kit-v2', source: { type: 'library', items: [{ skill_id: v1.skill.id, version: 2 }] } },
-    ],
-    roles: [{ role_id: 'dev', skill_bundle_refs: [{ id: 'kit-v1' }, { id: 'kit-v2' }] }],
+    roles: [{
+      role_id: 'dev',
+      skill_refs: [
+        { skill_id: v1.skill.id, version: 1 },
+        { skill_id: v1.skill.id, version: 2 },
+      ],
+    }],
   }, 'admin'), err => err.status === 400 && err.code === 'skill_version_conflict' && err.detail?.slug === 'deploy-flow');
 });
 
-test('follows_default auto-follows latest built-in skill versions while custom projects pin v1 and surface upgrade notices (#1359)', async t => {
+test('follows_default auto-follows latest built-in skill versions while custom projects pin v1 in skill_refs and surface skill_upgrades (#1555)', async t => {
   const s = baseStore(t);
   s.run("INSERT INTO repositories VALUES('r2','fixture/custom','o','a')");
   s.run(
@@ -125,7 +146,11 @@ test('follows_default auto-follows latest built-in skill versions while custom p
     roles: [{ role_id: 'dev', responsibility: 'Custom developer responsibility.' }],
   }, 'admin');
   assert.equal(customSaved.follows_default, undefined);
-  assert.equal(customSaved.skills.find(b => b.id === 'dev-practices').source.items[0].version, 1);
+  assert.equal(customSaved.skills.length, 0);
+  assert.equal(
+    customSaved.roles.find(r => r.role_id === 'dev').skill_refs.find(sr => sr.skill_id === 'builtin:test-driven-development').version,
+    1,
+  );
 
   const dir = await mkdtemp(join(tmpdir(), 'builtin-upgrade-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
@@ -142,76 +167,83 @@ test('follows_default auto-follows latest built-in skill versions while custom p
   const defaultCfg = roleConfiguration(s, 'r');
   assert.equal(defaultCfg.follows_default, true);
   assert.equal(
-    defaultCfg.skills.find(b => b.id === 'dev-practices').source.items.find(i => i.skill_id === 'builtin:test-driven-development').version,
+    defaultCfg.roles.find(r => r.role_id === 'dev').skill_refs.find(i => i.skill_id === 'builtin:test-driven-development').version,
     2,
   );
   const rView = roleApi(s, adminActor, 'GET', new URL('http://local/api/repositories/r/roles'), {});
-  assert.deepEqual(rView.bundle_upgrades, []);
+  assert.deepEqual(rView.skill_upgrades, []);
 
-  // 2. Saved custom project `r2` stays pinned to v1 and reports an explicit upgrade notice.
+  // 2. Saved custom project `r2` stays pinned to v1 and reports an explicit skill_upgrades notice.
   const customCfg = roleConfiguration(s, 'r2');
   assert.equal(
-    customCfg.skills.find(b => b.id === 'dev-practices').source.items.find(i => i.skill_id === 'builtin:test-driven-development').version,
+    customCfg.roles.find(r => r.role_id === 'dev').skill_refs.find(i => i.skill_id === 'builtin:test-driven-development').version,
     1,
   );
-  const upgrades = detectBuiltinBundleUpgrades(s, customCfg.skills);
+  const upgrades = detectBuiltinSkillUpgrades(s, customCfg.roles);
   assert.equal(upgrades.length, 1);
-  assert.equal(upgrades[0].bundle_id, 'dev-practices');
-  assert.deepEqual(upgrades[0].upgrades, [{
-    skill_id: 'builtin:test-driven-development',
-    slug: 'test-driven-development',
-    name: 'test-driven-development',
-    pinned_version: 1,
-    latest_version: 2,
-  }]);
-  assert.equal(classifyProjectBundle(customCfg.skills.find(b => b.id === 'dev-practices')), 'builtin');
+  assert.equal(upgrades[0].skill_id, 'builtin:test-driven-development');
+  assert.equal(upgrades[0].pinned_version, 1);
+  assert.equal(upgrades[0].latest_version, 2);
+  assert.deepEqual(upgrades[0].role_ids, ['dev', 'test']);
 
   const r2View = roleApi(s, { ...adminActor, repositoryIds: ['r2'] }, 'GET', new URL('http://local/api/repositories/r2/roles'), {});
-  assert.equal(r2View.bundle_upgrades.length, 1);
-  assert.equal(r2View.bundle_origins['dev-practices'], 'builtin');
+  assert.equal(r2View.skill_upgrades.length, 1);
 
   // 3. One-click upgrade saves v2 cleanly and clears the upgrade notice.
-  const upgradedInputs = r2View.skill_inputs.map(b => b.id === 'dev-practices'
-    ? { ...b, source: { ...b.source, items: b.source.items.map(i => i.skill_id === 'builtin:test-driven-development' ? { ...i, version: 2 } : i) } }
-    : b);
-  saveConfiguration(s, 'r2', { expected_revision: customCfg.revision, skills: upgradedInputs }, 'admin');
+  const upgradedRoles = customCfg.roles
+    .filter(r => r.skill_refs.some(sr => sr.skill_id === 'builtin:test-driven-development'))
+    .map(r => ({
+      role_id: r.role_id,
+      skill_refs: r.skill_refs.map(sr => sr.skill_id === 'builtin:test-driven-development'
+        ? { skill_id: sr.skill_id, version: 2 }
+        : { skill_id: sr.skill_id, version: sr.version }),
+    }));
+  saveConfiguration(s, 'r2', { expected_revision: customCfg.revision, roles: upgradedRoles }, 'admin');
   const r2After = roleApi(s, { ...adminActor, repositoryIds: ['r2'] }, 'GET', new URL('http://local/api/repositories/r2/roles'), {});
-  assert.deepEqual(r2After.bundle_upgrades, []);
+  assert.deepEqual(r2After.skill_upgrades, []);
   const devFiles = skillFiles(s, 'r2', resolveRole(s, 'r2', 'dev', 'task.request').snapshot.skills);
   assert.match(devFiles.find(f => f.path === 'defaults/test-driven-development/SKILL.md').content, /# TDD v2/);
 });
 
-test('service roles configure skill_bundle_ids and automatically filter Feishu-only bundles on Web console turns (#1359)', t => {
+test('service roles configure direct skill_ids, accept legacy skill_bundle_ids, and filter Feishu-only skills on Web console turns (#1555)', t => {
   const s = baseStore(t);
   serviceRoleStorage(s);
 
   const webDefault = resolveServiceRoleSkills(s, null, managementAssistant, 'web');
-  assert.deepEqual(webDefault.bundleIds, ['ci-gates']);
+  assert.deepEqual(webDefault.skillIds, ['layered-ci-gates']);
   assert.deepEqual(webDefault.skills.map(sk => sk.slug), ['layered-ci-gates']);
 
   const feishuDefault = resolveServiceRoleSkills(s, null, managementAssistant, 'feishu');
-  assert.deepEqual(feishuDefault.bundleIds, ['ci-gates', 'feishu-cards']);
+  assert.deepEqual(feishuDefault.skillIds, ['layered-ci-gates', 'feishu-cards']);
   assert.deepEqual(feishuDefault.skills.map(sk => sk.slug), ['layered-ci-gates', 'feishu-cards']);
   assert.match(readSkill({ path: 'feishu-cards/SKILL.md' }, feishuDefault).content, /feishu/i);
   assert.throws(() => readSkill({ path: 'feishu-cards/SKILL.md' }, webDefault), err => err.status === 400 && err.code === 'skill_file_not_found');
 
   const listBefore = listServiceRoles(s);
-  assert.ok(listBefore.skill_bundles.some(b => b.id === 'feishu-cards' && b.channels?.includes('feishu')));
+  assert.ok(listBefore.skills.some(sk => sk.id === 'feishu-cards' && sk.channels?.includes('feishu')));
   const mgmt = serviceRole(s, managementAssistant);
-  const updated = updateServiceRole(s, 'admin', managementAssistant, { expected_revision: mgmt.revision, skill_bundle_ids: [] });
-  assert.deepEqual(updated.skill_bundle_ids, []);
-  assert.deepEqual(updated.effective_skill_bundle_ids, []);
-  const webEmpty = resolveServiceRoleSkills(s, parseStoredServiceSkillBundles(serviceRole(s, managementAssistant).skill_bundle_ids), managementAssistant, 'web');
+  const updated = updateServiceRole(s, 'admin', managementAssistant, { expected_revision: mgmt.revision, skill_ids: [] });
+  assert.deepEqual(updated.skill_ids, []);
+  assert.deepEqual(updated.effective_skill_ids, []);
+  const rowEmpty = serviceRole(s, managementAssistant);
+  const webEmpty = resolveServiceRoleSkills(s, parseStoredServiceSkillIds(rowEmpty.skill_ids, rowEmpty.skill_bundle_ids), managementAssistant, 'web');
   assert.deepEqual(webEmpty.skills, []);
 
   assert.throws(() => updateServiceRole(s, 'admin', managementAssistant, {
     expected_revision: updated.revision,
-    skill_bundle_ids: ['non-existent-bundle'],
-  }), err => err.status === 400 && err.code === 'skill_bundle_not_found');
+    skill_ids: ['non-existent-skill'],
+  }), err => err.status === 400 && err.code === 'skill_not_found');
 
-  const restored = updateServiceRole(s, 'admin', managementAssistant, { expected_revision: updated.revision, skill_bundle_ids: null });
-  assert.equal(restored.skill_bundle_ids, null);
-  assert.deepEqual(restored.effective_skill_bundle_ids, ['ci-gates', 'feishu-cards']);
+  // Legacy skill_bundle_ids input expands seamlessly into direct skill_ids.
+  const viaLegacy = updateServiceRole(s, 'admin', managementAssistant, {
+    expected_revision: updated.revision,
+    skill_bundle_ids: ['dev-practices'],
+  });
+  assert.deepEqual(viaLegacy.skill_ids, ['test-driven-development', 'systematic-debugging']);
+
+  const restored = updateServiceRole(s, 'admin', managementAssistant, { expected_revision: viaLegacy.revision, skill_ids: null });
+  assert.equal(restored.skill_ids, null);
+  assert.deepEqual(restored.effective_skill_ids, ['layered-ci-gates', 'feishu-cards']);
 });
 
 test('startup migration:1359 migrates legacy inline/repository bundles to library, backfills built-in bundles, preserves snapshots/revisions and leaves follows_default untouched', t => {
@@ -291,6 +323,73 @@ test('startup migration:1359 migrates legacy inline/repository bundles to librar
   // 4. Migration is strictly one-shot / idempotent.
   migrateSkillsToLibraryV3(s);
   assert.equal(roleConfiguration(s, 'r').revision, 2);
+
+  // 5. Running migration:1555 flattens all bundles losslessly into direct skill_refs, preserves history, and produces a re-savable config.
+  s.run("DELETE FROM settings WHERE key='migration:1555:direct-skill-refs'");
+  migrateRoleBundlesToDirectSkillRefs(s);
+  assert.equal(s.get("SELECT snapshot FROM role_snapshots WHERE id='snap-legacy-1'").snapshot, frozenSnapshot);
+  assert.equal(s.get("SELECT config FROM role_config_revisions WHERE repository_id='r' AND revision=1").config, preConfigJson);
+  assert.equal(s.get("SELECT value FROM settings WHERE key='roles:r_default'").value, followMarker);
+
+  const flattened = roleConfiguration(s, 'r');
+  assert.equal(flattened.revision, 3);
+  assert.equal(flattened.updated_by, 'migration:1555');
+  assert.deepEqual(flattened.skills, []);
+  assert.deepEqual(
+    flattened.roles.find(r => r.role_id === 'manager').skill_refs.map(ref => ref.slug),
+    ['valid-kit', 'roadmap-decomposition', 'layered-ci-gates'],
+  );
+  assert.deepEqual(
+    flattened.roles.find(r => r.role_id === 'dev').skill_refs.map(ref => ref.slug),
+    ['loose-kit', 'layered-ci-gates', 'test-driven-development', 'systematic-debugging'],
+  );
+  assert.deepEqual(
+    flattened.roles.find(r => r.role_id === 'reviewer').skill_refs.map(ref => ref.slug),
+    ['repo-skill', 'layered-ci-gates'],
+  );
+  assert.deepEqual(flattened.roles.find(r => r.role_id === 'qa').skill_refs, []);
+  assert.ok(flattened.roles.every(r => r.skill_bundle_ref === null && r.skill_bundle_refs.length === 0));
+
+  // Idempotent on repeat and re-savable through saveConfiguration without errors.
+  migrateRoleBundlesToDirectSkillRefs(s);
+  assert.equal(roleConfiguration(s, 'r').revision, 3);
+  const resaved = saveConfiguration(s, 'r', {
+    expected_revision: 3,
+    roles: [{ role_id: 'dev', responsibility: 'Edited after migration.' }],
+  }, 'admin');
+  assert.equal(resaved.revision, 4);
+  assert.deepEqual(
+    resaved.roles.find(r => r.role_id === 'dev').skill_refs.map(ref => ref.slug),
+    ['loose-kit', 'layered-ci-gates', 'test-driven-development', 'systematic-debugging'],
+  );
+
+  // 6. Duplicate-slug conflict during flattening keeps first binding and records dropped skill_id@version in audit.
+  const dupSkill = createConsoleSkill(s, 'r', {
+    slug: 'layered-ci-gates',
+    files: [{ path: 'SKILL.md', content: '---\nname: layered-ci-gates\ndescription: Custom override.\n---\n# Custom' }],
+  }, 'admin');
+  const conflictConfig = {
+    ...resaved,
+    revision: 5,
+    skills: [
+      { id: 'b-builtin', name: 'b-builtin', source: { type: 'library', items: [{ skill_id: 'builtin:layered-ci-gates', version: 1 }] } },
+      { id: 'b-console', name: 'b-console', source: { type: 'library', items: [{ skill_id: dupSkill.skill.id, version: dupSkill.version.version }] } },
+    ],
+    roles: resaved.roles.map(r => r.role_id === 'dev'
+      ? { ...r, skill_refs: [], skill_bundle_ref: { id: 'b-builtin' }, skill_bundle_refs: [{ id: 'b-builtin' }, { id: 'b-console' }] }
+      : r),
+  };
+  s.run("UPDATE settings SET value=? WHERE key='roles:r'", JSON.stringify(conflictConfig));
+  s.run("DELETE FROM settings WHERE key='migration:1555:direct-skill-refs'");
+  migrateRoleBundlesToDirectSkillRefs(s);
+  const afterConflict = roleConfiguration(s, 'r');
+  assert.deepEqual(
+    afterConflict.roles.find(r => r.role_id === 'dev').skill_refs.map(ref => ref.skill_id),
+    ['builtin:layered-ci-gates'],
+  );
+  const conflictAudit = s.get("SELECT user_id, resource_id FROM audit WHERE action='roles.skill_refs_migration_conflicts' AND repository_id='r' ORDER BY id DESC LIMIT 1");
+  assert.equal(conflictAudit?.user_id, 'migration:1555');
+  assert.match(String(conflictAudit?.resource_id ?? ''), new RegExp(`dev:layered-ci-gates:${dupSkill.skill.id}@${dupSkill.version.version}`));
 });
 
 test('independent pre-upgrade regression: adding skill_bundle_ids column preserves ChannelServiceBindings.fence() byte-for-byte (#1359)', t => {
@@ -365,19 +464,26 @@ test('independent pre-upgrade regression: adding skill_bundle_ids column preserv
 
   const row = s.get("SELECT * FROM channel_service_bindings WHERE chat_id='chat-1'");
   assert.equal(row.revision, 4, 'untouched binding revision must not change on schema upgrade');
-  assert.equal(row.skill_bundle_ids, null, 'existing binding defaults to NULL (follows built-in group defaults)');
+  assert.equal(row.skill_ids, null, 'existing binding defaults to NULL (follows built-in group defaults)');
+  assert.equal(row.skill_bundle_ids, null, 'legacy column remains NULL on untouched upgraded binding');
 
   const actualFence = bindings.fence('chat-1');
   assert.equal(actualFence, expectedFence, 'ChannelServiceBindings.fence() must remain byte-for-byte identical after upgrading schema');
+
+  // Legacy saved skill_bundle_ids expands seamlessly to direct skill_ids without bumping revision or fence.
+  s.run("UPDATE channel_service_bindings SET skill_bundle_ids=? WHERE chat_id='chat-1'", JSON.stringify(['ci-gates', 'feishu-cards']));
+  const expandedView = bindings.view(s.get("SELECT * FROM channel_service_bindings WHERE chat_id='chat-1'"));
+  assert.deepEqual(expandedView.skill_ids, ['layered-ci-gates', 'feishu-cards']);
+  assert.equal(bindings.fence('chat-1'), expectedFence);
 });
 
-test('legacy repository-assistant binding keeps default feishu-cards and conflicting inline bundle paths are rejected (#1359)', t => {
+test('legacy repository-assistant binding keeps default feishu-cards and conflicting inline bundle paths are rejected (#1359, #1555)', t => {
   const s = baseStore(t);
 
-  // 1. Untouched pre-#1249 group binding carrying legacy `repository-assistant` service_role_id with NULL skill_bundle_ids.
-  assert.deepEqual(defaultServiceRoleBundleIds('repository-assistant'), ['feishu-cards']);
+  // 1. Untouched pre-#1249 group binding carrying legacy `repository-assistant` service_role_id with NULL skill_ids.
+  assert.deepEqual(defaultServiceRoleSkillSlugs('repository-assistant'), ['feishu-cards']);
   const legacyGroupSkills = resolveServiceRoleSkills(s, null, 'repository-assistant', 'feishu');
-  assert.deepEqual(legacyGroupSkills.bundleIds, ['feishu-cards']);
+  assert.deepEqual(legacyGroupSkills.skillIds, ['feishu-cards']);
   assert.deepEqual(legacyGroupSkills.skills.map(sk => sk.slug), ['feishu-cards']);
   assert.ok(legacyGroupSkills.files.some(f => f.path === 'feishu-cards/SKILL.md'));
   assert.ok(!legacyGroupSkills.files.some(f => f.path.endsWith('LICENSE')));

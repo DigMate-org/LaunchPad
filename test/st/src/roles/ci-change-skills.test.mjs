@@ -63,11 +63,11 @@ test('Dev and Reviewer read layered-ci-gates from explicit ci-gates bundle; unbi
   assert.match(result.content, /# Layered CI gates/);
   assert.ok(ci.s.get("SELECT 1 FROM task_history WHERE type='skill_read' AND json_extract(data,'$.path')='defaults/layered-ci-gates/SKILL.md'"));
 
-  // Unbinding all bundles from Dev removes read_skill completely even for a workflow-touching task.
+  // Unbinding all skills from Dev via direct skill_refs: [] removes read_skill completely even for a workflow-touching task.
   const rev = roleConfiguration(ci.s, 'r').revision;
-  saveConfiguration(ci.s, 'r', { expected_revision: rev, roles: [{ role_id: 'dev', skill_bundle_refs: [] }] }, 'fixture');
+  saveConfiguration(ci.s, 'r', { expected_revision: rev, roles: [{ role_id: 'dev', skill_refs: [] }] }, 'fixture');
   const unbound = await fixture(t, { request: 'Layer the CI in .github/workflows/ci.yml', contract: { goal: 'Layer CI', scope: ['.github/workflows/ci.yml'], criteria: ['Passes'], endpoint: 'reviewable_pull_request' } }, 'layer the CI');
-  saveConfiguration(unbound.s, 'r', { expected_revision: roleConfiguration(unbound.s, 'r').revision, roles: [{ role_id: 'dev', skill_bundle_refs: [] }] }, 'fixture');
+  saveConfiguration(unbound.s, 'r', { expected_revision: roleConfiguration(unbound.s, 'r').revision, roles: [{ role_id: 'dev', skill_refs: [] }] }, 'fixture');
   await runRole(unbound.spec, 'dev');
   assert.ok(!unbound.requests[0].tools.some(t => t.function.name === 'read_skill'));
   assert.equal(JSON.parse(unbound.requests[0].messages.at(-1).content).role_context.skills, undefined);

@@ -13,9 +13,13 @@ test('AI 团队列表如实区分推荐配置、各类未保存草稿与已生�
   try {
     const { admin, password } = await setup(h), a = await account(admin); await repository(admin, a.id, '101');
     const model = (await admin('/api/models', 'POST', { repository_id: '101', model_name: 'Coding model', api_url: 'http://127.0.0.1:9/v1', api_key: testPassword() })).value.model;
+    const createdSkill = await admin('/api/repositories/101/skills', 'POST', {
+      slug: 'review-kit',
+      files: [{ path: 'SKILL.md', content: '---\nname: review-kit\ndescription: Check the current state.\n---\nCheck the current state.' }],
+    });
+    expect(createdSkill.status).toBe(201);
     let config = (await admin('/api/repositories/101/roles')).value;
-    const initialized = await admin('/api/repositories/101/roles', 'PUT', { expected_revision: config.configuration.revision, enabled: config.configuration.enabled, roles: [],
-      skills: [{ id: 'review-kit', source: { type: 'inline', files: [{ path: 'guide.md', content: 'Check the current state.' }] } }] });
+    const initialized = await admin('/api/repositories/101/roles', 'PUT', { expected_revision: config.configuration.revision, enabled: config.configuration.enabled, roles: [] });
     expect(initialized.status).toBe(200);
     config = (await admin('/api/repositories/101/roles')).value;
     const dev = config.configuration.roles.find(role => role.role_id === 'dev');
@@ -35,7 +39,7 @@ test('AI 团队列表如实区分推荐配置、各类未保存草稿与已生�
     await goRolePage(page, { role: 'dev' });
     await page.getByLabel('dev 模型', { exact: true }).selectOption(model.id); await dirty(); await discard();
     await openRoleFormAdvanced(page);
-    await page.getByTestId('role-skill-bundles').locator('input[data-bundle-id="review-kit"]').check(); await dirty(); await discard();
+    await page.getByTestId('role-skills').locator('input[data-skill-id="console:101:review-kit"]').check(); await dirty(); await discard();
     await openRoleFormAdvanced(page);
     await page.getByLabel('dev 项目任务与协作权限', { exact: true }).selectOption(dev.permissions.project_tasks === 'write' ? 'read' : 'write'); await dirty(); await discard();
     await goRolePage(page);
@@ -76,9 +80,7 @@ async function prepared(page) {
   // A configuration that renders all three controls: a model profile (structured output), an environment list, and a
   // metered resource budget; legacy monetary values are accepted but omitted on save.
   const saved = await admin('/api/repositories/101/roles', 'PUT', { expected_revision: config.revision, enabled: true,
-    skills: [...config.skill_inputs, { id: 'skills_1', source: { type: 'inline', files: [{ path: 'guide.md', content: 'fixture' }] } }],
-    // Pi natively supports all three model APIs, giving the API selector multiple options to switch between.
-    roles: [{ ...editable, harness_ref: { id: 'pi' }, model_profile_ref: { model_id: model.id, api: 'openai-chat-completions', tool_calls: true, structured_output: 'tool_call' },
+    roles: [{ ...editable, harness_ref: { id: 'pi' }, model_profile_ref: { model_id: model.id },
       budget_policy_ref: { id: 'metered', max_tool_calls: 5, max_cost: { amount: 1, currency: 'USD' } } }] });
   expect(saved.status).toBe(200);
   expect(saved.value.configuration.roles.find(role=>role.role_id==='dev').budget_policy_ref.max_cost).toBeUndefined();
@@ -87,19 +89,12 @@ async function prepared(page) {
   await page.getByRole('button', { name: '登录', exact: true }).click();
   return { h, revision: saved.value.configuration.revision, list: h.admin + '/#/projects/101/roles', detail: h.admin + '/#/projects/101/roles/dev' };
 }
-// Pick a different option, so the test does not depend on the catalog's order or on one particular default.
-async function other(select) {
-  const currentValue = await select.inputValue();
-  const options = await select.locator('option').evaluateAll(entries => entries.map(entry => entry.value));
-  const value = options.find(option => option !== currentValue);
-  expect(value, 'the control needs a second option to switch to').toBeTruthy();
-  await select.selectOption(value);
-}
 for (const [name, act] of [
-  ['模型 API', async page => {
-    const envOptions = await page.getByLabel('运行环境', { exact: true }).locator('option').evaluateAll(entries => entries.map(entry => entry.value));
-    expect(envOptions).toEqual(['task-workspace']);
-    await other(page.getByLabel('模型 API', { exact: true }));
+  ['直接勾选 Skill', async page => {
+    await expect(page.getByLabel('运行环境', { exact: true })).toHaveCount(0);
+    await expect(page.getByLabel('输出结果', { exact: true })).toHaveCount(0);
+    await expect(page.getByLabel('模型 API', { exact: true })).toHaveCount(0);
+    await page.getByTestId('role-skills').locator('input[data-skill-id="builtin:roadmap-decomposition"]').check();
   }],
   ['任务累计工具调用', async page => page.getByLabel('任务累计工具调用', { exact: true }).fill('9')],
 ]) test(`详情页的「${name}」改一下，回到列表就标记为草稿，放弃后回到已生效`, async ({ page }) => {

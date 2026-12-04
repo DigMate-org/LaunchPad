@@ -72,7 +72,7 @@ launchpad 把单个仓库的行为集中收敛在控制台的项目配置里（�
 在「项目设置 → 角色」配置项目协作角色（默认角色池为 `Manager`、`Developer`、`Tester`、`Reviewer`、`UX reviewer` 与 `Independent QA`；原独立 `Task Coordinator` 已退役，项目事件分派、任务内多角色编排与跨任务排期/依赖等待统一由 `Manager` 承担）：
 
 - **跟随默认与自定义**：未修改过的项目自动跟随当前版本的推荐配置（默认推荐 `Pi` 后端）；`native` 后端已删除：升级时，自定义配置和任务里冻结的配置快照中选了 `native` 的角色一次性改为 `pi`（角色覆写的模型要求 `text_json` 输出时改为工具调用输出，模型不变），迁移数量写进控制面启动日志；一旦保存自定义修改即转为项目独立版本，随时可点击「恢复默认」回到跟随内置默认（历史版本保留可查）。升级前保存过 `coordinator` 的旧项目配置读取与重存时会自动平滑过滤，历史修订与任务详情快照保持只读可读。
-- **单页表单编辑**：支持按角色配置名称、启停状态、职责说明、完整可编辑提示词、Agent 后端（`pi`、`claude_code`、`codex`、`icode`、`workswarm`；Manager 与 QA 固定使用 `pi`，表单只显示不提供选择）、角色覆写模型（所有平台模型统一经控制面透传网关调用，不做跨协议格式转换；各后端支持的模型协议为：`pi`、`icode` 支持 Chat Completions / Responses / Anthropic Messages，`codex` 仅支持 Responses，`claude_code` 仅支持 Anthropic Messages，`workswarm` 支持 Chat Completions / Anthropic Messages；所选模型协议与后端不匹配时在保存和启动阶段直接拒绝并返回 `harness_model_api_unsupported`；Claude Code 与 Codex 还支持切换模型来源为「项目电脑内自行配置（不注入模型配置）」，在「项目设置 → 机器配置」只写维护 `/workspace/home` 下的配置文件）、技能包、预算（轮次、输出 token、命令超时、累计用量上限）与逐项权限。Manager 与 QA 为必需角色，不可停用或删除。
+- **单页表单编辑**：支持按角色配置名称、启停状态、职责说明、完整可编辑提示词、Agent 后端（`pi`、`claude_code`、`codex`、`icode`、`workswarm`；Manager 与 QA 固定使用 `pi`，表单只显示不提供选择）、角色覆写模型（所有平台模型统一经控制面透传网关调用，不做跨协议格式转换；各后端支持的模型协议为：`pi`、`icode` 支持 Chat Completions / Responses / Anthropic Messages，`codex` 仅支持 Responses，`claude_code` 仅支持 Anthropic Messages，`workswarm` 支持 Chat Completions / Anthropic Messages；所选模型协议与后端不匹配时在保存和启动阶段直接拒绝并返回 `harness_model_api_unsupported`；Claude Code 与 Codex 还支持切换模型来源为「项目电脑内自行配置（不注入模型配置）」，在「项目设置 → 机器配置」只写维护 `/workspace/home` 下的配置文件）、直接勾选 Skill（附一键勾选推荐组合与内置版本升级提示）、预算（沿用默认限制 / 自定义轮次、输出 token 与累计用量上限）与逐项权限。Manager 与 QA 为必需角色，不可停用或删除。
 - **Manager 与 QA 固定使用 Pi**：保存时为这两个角色选其他后端会被拒绝（`harness_role_unsupported`），检视、Actions 等入口也不能让它们换到其他后端运行；Dev、Test、Reviewer、UX 和自定义角色可选的后端不变。升级时，自定义配置、任务里冻结的配置快照和角色实例中这两个角色的其他后端一次性改为 `pi`（`migration:1337`，数量写进控制面启动日志）；原先固定的角色模型保留，Pi 不支持它的模型 API 时角色停在「等待配置」，需改选模型。
 - **Process 后端已删除**：角色配置提交 `process` 返回 `unknown_role_harness`，后端列表和角色编辑器不再出现 Process。升级时，已保存配置、任务里冻结的配置快照和角色实例中的 `process` 一次性改为 `pi`（`migration:1338`，数量写进控制面启动日志），模型不变；原先要求 `text_json` 输出的角色改为工具调用输出，等待中的任务能继续运行。只有 Process 读取 `text_json`，现在保存 `text_json` 返回 `harness_structured_output_unsupported`。
 - **通用容器 ACP 已删除**：ACP 产品只保留 iCode 和 WorkSwarm，后端列表只剩 Pi、Claude Code、Codex、iCode 和 WorkSwarm。角色配置提交 `container_acp` 返回 `unknown_role_harness`。升级时，已保存配置、任务里冻结的配置快照和角色实例中的 `container_acp`（以及更早的 `acp`）一次性改为 `pi`（`migration:1339`，数量写进控制面启动日志），模型不变，等待中的任务能继续运行。
@@ -82,26 +82,25 @@ launchpad 把单个仓库的行为集中收敛在控制台的项目配置里（�
   - **平台权限**：`delegation`（委派角色）、`project_tasks`（同项目其他任务只读查询 `list_project_tasks`/`read_project_task`，读写还可修改任务、声明依赖等待 `wait_for_tasks`、调整优先级与关联任务）、`project_memory`（项目共享知识读/写）。
   - **GitHub 权限**：一个「GitHub 写入」档位（`github_write`：只读 / 可评论 / 可提 Issue / 可开 PR / 可合并，与能力上限同一条阶梯），加各资源读取 `github_issues`、`github_pull_requests`、`github_actions`、`github_contents`、`github_checks`、`github_statuses`（无/只读）。内置 Manager 为「可合并」，其余内置角色为「只读」（它们的交付走任务写入授权）。升级前保存的逐资源读写不改写，按能写的内容推算档位（Contents 写为「可合并」，Pull Request 写为「可开 PR」，Issue 或 Actions 写为「可提 Issue」）；在编辑器里选一档保存后，各资源只保留读取。
   - **内置基础能力**：使用虚拟电脑（文件与命令）是所有工作角色的内置能力，不单独设权限开关。全平台角色与助手（含全部 5 种后端 `pi`/`claude_code`/`codex`/`icode`/`workswarm`、项目工作角色、对象 Manager 分派、角色对话、个人管理助手、飞书群聊助手与夜间自动记忆整理）同时默认获得只写工具 `submit_feedback`（append-only），用于反馈真实、可复现的平台问题（Skill、工具、提示词、流程或环境）；该工具不扩大任何业务或 GitHub 权限，也不向任何角色暴露读取、检索、修改或删除意见箱的能力，并受全局意见箱开关与单次运行提交上限约束（在「全局设置 → 意见箱」配置）。
-- **内置技能包与默认绑定（`skills/bundles.json`）**：平台内置四个技能包并在项目角色和服务角色中显式可见、可自由解绑或组合：
-  - `planning`（`roadmap-decomposition`）：默认绑定给 `Manager`；
-  - `ci-gates`（`layered-ci-gates`）：默认绑定给 `Manager`、`Developer`、`Reviewer` 与全局管理助手；
-  - `dev-practices`（`test-driven-development`、`systematic-debugging`）：默认绑定给 `Developer`、`Tester`；
-  - `feishu-cards`（`feishu-cards`，仅飞书渠道生效）：默认绑定给全局管理助手（Web 控制台自动过滤）与飞书群聊助手。
-  - **版本演进策略**：使用默认配置（`follows_default`）的项目自动跟随最新内置 Skill 版本；已保存自定义配置的项目锁定原版本，当镜像带来新版内置 Skill 时，概览与技能包目录给出「有新版本」提示并支持一键升级，绝不静默覆盖。
+- **内置 Skill 与角色默认绑定（`skills/bundles.json`）**：平台内置五个 Skill，并按角色提供默认直接绑定与一键勾选推荐组合（`skills/bundles.json` 仅作为轻量推荐预设，不再要求用户维护中间「技能包」）：
+  - `roadmap-decomposition`（规划与拆分）：默认绑定给 `Manager`；
+  - `layered-ci-gates`（CI 门禁规范）：默认绑定给 `Manager`、`Developer`、`Reviewer` 与全局管理助手；
+  - `test-driven-development`、`systematic-debugging`（开发与排障实践）：默认绑定给 `Developer`、`Tester`；
+  - `feishu-cards`（飞书互动卡片，仅飞书渠道生效）：默认绑定给全局管理助手（Web 控制台自动过滤）与飞书群聊助手。
+  - **版本演进策略**：使用默认配置（`follows_default`）的项目自动跟随最新内置 Skill 版本；已保存自定义配置的项目锁定原版本，当镜像带来新版内置 Skill 时，角色概览与角色编辑页给出「有新版本」提示并支持一键升级，绝不静默覆盖。
 
-## 5. 仓库 Skill（`.agents/skills/`）、独立技能库与技能包目录
+## 5. 仓库 Skill（`.agents/skills/`）与独立技能库
 
-代码仓库可在基准分支的 `.agents/skills/<名称>/` 目录下放置 `SKILL.md` 及同目录配套文件（`references/`、`scripts/`、`assets/` 等），平台同时提供按项目隔离的**独立 Skill 版本库**（覆盖平台内置 `builtin`、仓库整目录导入 `repository` 与控制台自定义 `console` 三类来源）与**多包组合绑定**：
+代码仓库可在基准分支的 `.agents/skills/<名称>/` 目录下放置 `SKILL.md` 及同目录配套文件（`references/`、`scripts/`、`assets/` 等），平台同时提供按项目隔离的**独立 Skill 版本库**（覆盖平台内置 `builtin`、仓库整目录导入 `repository` 与控制台自定义 `console` 三类来源），角色直接按版本勾选所需 Skill（无需经过中间技能包）：
 
-- **可信来源与自动挂载**：任务与 Manager 事件分派始终从项目的**基准分支**（未配置时为默认分支）读取 `.agents/skills/` 并按需提供给 Agent，非 QA 角色即便显式绑定了技能包也会自动叠加可信基准分支的仓库 Skill（同名以显式绑定优先）；控制面统一物化后通过只读卷 `/opt/bot-skills` 供 Pi、Claude Code、Codex 与 iCode 原生按需读取（WorkSwarm 及无文件读取权限场景保留受控 `read_skill`），绝不从外部 PR 或未合入分支自动加载检出内 Skill（防止提示词/规则投毒）。
+- **可信来源与自动挂载**：任务与 Manager 事件分派始终从项目的**基准分支**（未配置时为默认分支）读取 `.agents/skills/` 并按需提供给 Agent，非 QA 角色即便显式勾选了 Skill 也会自动叠加可信基准分支的仓库 Skill（同名以显式勾选优先）；控制面统一物化后通过只读卷 `/opt/bot-skills` 供 Pi、Claude Code、Codex 与 iCode 原生按需读取（WorkSwarm 及无文件读取权限场景保留受控 `read_skill`），绝不从外部 PR 或未合入分支自动加载检出内 Skill（防止提示词/规则投毒）。
 - **独立版本库与整目录导入（`#/projects/<id>/roles?view=library`）**：
   - 平台内置 Skill 在控制面启动时自动按内容哈希登记为不可变版本（内容未变不重复出版本，内置升级自动递增版本且历史版本保持可读）。
-  - 具备 `roles.edit` 权限的项目管理员可在「角色 → 技能库」或通过接口、管理助手浏览内置/仓库/控制台三类 Skill 及其历史版本与正文，从受信任基准分支整目录导入 `.agents/skills/<名称>/**`（实时导入完整保留 `references/`、`scripts/` Git 可执行位与受控静态资源如常见图片/PDF/字体，缓存模式导入已校验的 UTF-8 文本快照，均记录可信提交 SHA），或按标准 `SKILL.md`（必填合法 YAML frontmatter `name` 与 `description`）新建与迭代项目自有控制台 Skill（自动脱敏已登记凭据，带 `expected_version` 并发校验；被活跃技能包引用时拒绝删除 `409 skill_in_use`）。
-- **多技能包目录与角色生效预览（`#/projects/<id>/roles?view=skills`）**：
-  - 技能包目录展示每个技能包的来源徽章（`内置` / `内置·已修改` / `项目`）与内置版本升级提示，支持按 `{ skill_id, version }` 直接从技能库挑选和锁定 Skill 版本，也保留对历史 `inline`/`repository` 技能包的只读与编辑兼容（单包聚合上限 64 项 / 512 文件 / 16 MiB，单项目技能包上限统一为 32 个）。
-  - 单个角色支持同时多选绑定多个技能包（`skill_bundle_refs`），角色表单内实时展示合并后的**生效技能预览**（含可信 `.agents/skills/` 自动叠加说明）与同名冲突提示；同一技能包内或同一角色跨技能包引用同名 slug 的不同版本/来源时，保存返回 `400 skill_version_conflict`。
+  - 具备 `roles.edit` 权限的项目管理员可在「角色 → 技能库」或通过接口、管理助手浏览内置/仓库/控制台三类 Skill 及其历史版本与正文，从受信任基准分支整目录导入 `.agents/skills/<名称>/**`（实时导入完整保留 `references/`、`scripts/` Git 可执行位与受控静态资源如常见图片/PDF/字体，缓存模式导入已校验的 UTF-8 文本快照，均记录可信提交 SHA），或按标准 `SKILL.md`（必填合法 YAML frontmatter `name` 与 `description`）新建与迭代项目自有控制台 Skill（自动脱敏已登记凭据，带 `expected_version` 并发校验；被活跃角色引用时拒绝删除 `409 skill_in_use`）。
+- **角色直接勾选、推荐预设与生效预览**：
+  - 单个角色在「高级设置 → 技能」中直接勾选技能库内的 Skill 并选择锁定版本（单角色上限 64 项 / 512 文件 / 16 MiB），同时提供「一键勾选推荐技能」与「恢复本角色默认」快捷按钮，实时展示**当前草稿生效技能**（含可信 `.agents/skills/` 自动叠加说明）与同名冲突提示；同一角色引用同名 slug 的不同版本或来源时，保存返回 `400 skill_version_conflict`。历史旧地址 `#/projects/<id>/roles?view=skills` 自动平滑跳转至技能库（`view=library`）。
 - **限制与边界**：独立技能库支持普通 UTF-8 文本与白名单受控静态资源（拒绝符号链接、子模块、路径逃逸、文件/目录前缀冲突及未知二进制），单文件上限 512 KiB、单 Skill 上限 8 MiB 且最多 256 个文件；仓库自动挂载规则缓存（`.agents/skills/`）维持最多 256 个文本文件、单文件 512 KiB、总计 1 MiB 边界，仓库其他业务目录里的 `SKILL.md` 不当作协作 Skill 加载。Skill 只指导工作方法，不能扩大权限或绕过控制面规则。
-- **刷新与查看**：在「角色 → Manager」的「仓库 skill」区查看当前已加载列表并手动刷新，在「角色」顶栏进入「技能库」与「技能包目录」，或通过 `/api/repositories/:id/skills*` 及管理助手 `list_skills`/`get_skill`/`list_skill_versions` 与 `skill.save`/`skill.import`/`skill.delete` 管理版本库。
+- **刷新与查看**：在「角色 → Manager」的「仓库 skill」区查看当前已加载列表并手动刷新，在「角色」顶栏进入「技能库」，或通过 `/api/repositories/:id/skills*` 及管理助手 `list_skills`/`get_skill`/`list_skill_versions` 与 `skill.save`/`skill.import`/`skill.delete` 管理版本库。
 
 ## 6. 标签与虚拟电脑规格
 

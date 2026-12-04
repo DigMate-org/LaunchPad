@@ -29,7 +29,7 @@ test('role sections keep one editable draft, version and save operation reachabl
     for (const width of [320, 390, 768, 1024, 1440, 1920]) {
       await page.setViewportSize({ width, height: 950 });
       await page.getByLabel('预算方式', { exact: true }).scrollIntoViewIfNeeded();
-      await page.getByLabel('预算方式', { exact: true }).selectOption('bounded');
+      await page.getByLabel('预算方式', { exact: true }).selectOption('custom');
       await page.getByLabel('单次运行最多模型轮数', { exact: true }).fill('12');
       await draftPrompt(page).scrollIntoViewIfNeeded();
       await expect(draftPrompt(page)).toHaveValue('Keep the reproduction and evidence.');

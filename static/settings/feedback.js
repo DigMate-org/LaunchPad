@@ -631,8 +631,8 @@ function renderSnapshotPanel(entry, env) {
   // 5. Skills
   const skillBundle = skills.bundle || null;
   const skillsRead = Array.isArray(skills.skills_read) ? skills.skills_read : [];
-  body.append(element('h3', 'Skill Bundle 与已读路径'), facts([
-    ['Skill Bundle', skillBundle ? `${skillBundle.id || '—'} @ rev ${skillBundle.revision ?? '—'} (hash: ${skillBundle.content_hash || '—'})` : '未绑定'],
+  body.append(element('h3', '已加载 Skill 与已读路径'), facts([
+    ['已加载 Skill', skillBundle ? `${skillBundle.id || '—'}${skillBundle.revision != null ? ` @ rev ${skillBundle.revision}` : ''}${skillBundle.content_hash ? ` (hash: ${skillBundle.content_hash})` : ''}` : '未绑定'],
     ['本次已读 Skill 路径', skillsRead.length ? skillsRead.join('、') : '无'],
   ]));
   if (Array.isArray(skillBundle?.files) && skillBundle.files.length) {
@@ -643,7 +643,7 @@ function renderSnapshotPanel(entry, env) {
       fileTable.body.append(tr);
     }
     const sfFold = element('details', '', 'fb-subfold');
-    sfFold.append(element('summary', `Skill Bundle 文件清单（${skillBundle.files.length} 个）`), fileTable.wrap);
+    sfFold.append(element('summary', `Skill 文件清单（${skillBundle.files.length} 个）`), fileTable.wrap);
     body.append(sfFold);
   }
 

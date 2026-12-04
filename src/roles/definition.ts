@@ -15,9 +15,9 @@ import { earlierTemplates, earlierPermissions } from './earlier-defaults.js';
 import { cachedRuleFiles, maxSkillFiles, skillFilePath, trustedCachedRuleFiles } from '../rules/service.js';
 import { assertHarnessModelSourceImplemented, isHarnessModelSource, LOCAL_CONFIG_CAPABLE_HARNESSES, normalizeHarnessModelSource, type HarnessModelSource } from '../harness/subscription.js';
 import { roleSkills, type BoundRoleBundle } from './skill-defaults.js';
-import { getSkillVersion, MAX_SKILL_BUNDLES, resolveLibraryBundleItems, skillLibraryStorage, type SkillFileEncoding } from './skill-library.js';
-import { buildDefaultProjectBundles, defaultProjectRoleBundleIds } from './builtin-bundles.js';
-import { migrateSkillsToLibraryV3 } from './skill-migration.js';
+import { getSkillVersion, MAX_SKILL_BUNDLES, resolveLibraryBundleItems, skillLibraryStorage, type SkillFileEncoding, type SkillOrigin } from './skill-library.js';
+import { buildDefaultProjectBundles, defaultProjectRoleBundleIds, defaultProjectRoleSkillRefs } from './builtin-bundles.js';
+import { migrateRoleBundlesToDirectSkillRefs, migrateSkillsToLibraryV3 } from './skill-migration.js';
 
 /**
  * RoleDefinitionV2: one project's versioned role configuration. Every reference names a fixed version: model profiles pin
@@ -30,9 +30,10 @@ import { migrateSkillsToLibraryV3 } from './skill-migration.js';
 export interface Ref { id: string; version: string }
 export interface ModelProfileRef { model_id: string; name: string; profile_hash: string; version: number; api: string; tool_calls: boolean; structured_output: string }
 export interface SkillBundleRef { id: string; revision: number; content_hash: string }
+export interface RoleSkillRef { skill_id: string; version: number; slug: string; origin: SkillOrigin; content_hash: string }
 export interface RoleDefinitionV2 {
   role_id: string; revision: number; enabled: boolean; kind: RoleKind; name: string; responsibility: string; persona_prompt: string;
-  model_profile_ref: ModelProfileRef | null; skill_bundle_ref: SkillBundleRef | null; skill_bundle_refs?: SkillBundleRef[]; harness_ref: Ref & { model_source?: HarnessModelSource }; permissions: RolePermissions;
+  model_profile_ref: ModelProfileRef | null; skill_refs?: RoleSkillRef[]; skill_bundle_ref: SkillBundleRef | null; skill_bundle_refs?: SkillBundleRef[]; harness_ref: Ref & { model_source?: HarnessModelSource }; permissions: RolePermissions;
   /** Server-owned opt-in: old V2 review/Actions dev assignments used the entry's Pi executor. */
   entry_harness_source?: 'role';
   environment_profile_ref: Ref; budget_policy_ref: Ref & { max_turns?: number; max_output_tokens?: number; command_timeout_seconds?: number; max_total_tokens?: number; max_model_requests?: number; max_tool_calls?: number; max_wall_seconds?: number }; output_schema_ref: Ref;
@@ -86,15 +87,10 @@ const definitionHash = ({ revision, ...rest }: RoleDefinitionV2) => short(rest);
  * run on another backend says so here, never by whether the project saved a configuration.
  */
 export function defaultRoles(s?: ReadStore): RoleDefinitionV2[] {
-  const defaultBundles = buildDefaultProjectBundles(s);
-  const bundleById = new Map(defaultBundles.map(b => [b.id, b]));
   return rolePool.map(({ id }) => {
     const kind = roleKind(id), [name, responsibility] = names(id);
-    const refs: SkillBundleRef[] = defaultProjectRoleBundleIds(id)
-      .map(bid => bundleById.get(bid))
-      .filter((b): b is NonNullable<typeof b> => !!b)
-      .map(b => ({ id: b.id, revision: b.revision, content_hash: b.content_hash }));
-    return { role_id: id, revision: 0, enabled: true, kind, name, responsibility, persona_prompt: roleTemplate(id), model_profile_ref: null, skill_bundle_ref: refs[0] ?? null, skill_bundle_refs: refs,
+    const skillRefs: RoleSkillRef[] = defaultProjectRoleSkillRefs(s, id);
+    return { role_id: id, revision: 0, enabled: true, kind, name, responsibility, persona_prompt: roleTemplate(id), model_profile_ref: null, skill_refs: skillRefs, skill_bundle_ref: null, skill_bundle_refs: [],
       harness_ref: harnessRef(defaultHarness()), permissions: defaultPermissions(id, kind),
       // The review and Actions entries run the dev role's own backend, as a saved recommended configuration always did.
       ...(id === 'dev' ? { entry_harness_source: 'role' as const } : {}),
@@ -105,10 +101,9 @@ export function defaultRoles(s?: ReadStore): RoleDefinitionV2[] {
 /** A stored "follow the defaults" record: a revision and who set it, no roles. Reading it expands the current defaults. */
 const followsDefault = (value: any) => value?.schema === 2 && !Array.isArray(value.roles);
 function defaultConfiguration(s: ReadStore | undefined, marker: { revision?: number; updated_at?: string; updated_by?: string }): RoleConfiguration {
-  const defaultBundles = buildDefaultProjectBundles(s);
   return { schema: 2, revision: Number(marker.revision ?? 0), enabled: true, follows_default: true, controller: { role: 'manager', entries: managerEntries() },
     roles: defaultRoles(s),
-    skills: defaultBundles.map(({ fullFiles: _full, ...meta }) => meta),
+    skills: [],
     ...(marker.updated_at ? { updated_at: marker.updated_at, updated_by: marker.updated_by } : {}) };
 }
 
@@ -124,6 +119,7 @@ export function roleStorageV2(s: Store) {
   // After #381 and #1072 have brought saved permissions to the defaults it compares with.
   followBuiltinDefaults(s);
   migrateSkillsToLibraryV3(s);
+  migrateRoleBundlesToDirectSkillRefs(s);
   retireAcpRoleBindings(s);
   retireAcpTaskExecutionConfigs(s);
   retireIsolatedEnvironmentProfiles(s);
@@ -146,24 +142,37 @@ export function unmodifiedConfiguration(s: Store, repositoryId: string, stored: 
   if (!Array.isArray(stored.roles) || (stored.required_stages ?? []).length || (stored.controller?.role ?? 'manager') !== 'manager') return false;
   const storedSkills: any[] = Array.isArray(stored.skills) ? stored.skills : [];
   const defaultBundles = buildDefaultProjectBundles(s);
-  const preSkillRefactor = storedSkills.length === 0;
+  const defaultBundleById = new Map(defaultBundles.map(b => [b.id, b]));
+  const noStoredBundles = storedSkills.length === 0;
   const matchesBuiltinBundles = storedSkills.length === defaultBundles.length
     && defaultBundles.every(def => {
       const got = storedSkills.find((b: any) => b?.id === def.id);
       return !!got && got.content_hash === def.content_hash;
     });
-  if (!preSkillRefactor && !matchesBuiltinBundles) return false;
+  if (!noStoredBundles && !matchesBuiltinBundles) return false;
   const current = roleConfiguration(s, repositoryId, stored).roles, builtin = defaultRoles(s);
   if (current.length !== builtin.length) return false;
+  const hasAnyDirectSkillRefs = current.some(role => (role.skill_refs?.length ?? 0) > 0);
   return builtin.every(want => {
     const role = current.find(entry => entry.role_id === want.role_id);
     const matchesName = role && (role.name === want.name || (want.role_id === 'manager' && earlierManagerNames.has(role.name)));
     const matchesDuty = role && (role.responsibility === want.responsibility || (want.role_id === 'manager' && earlierManagerDuties.has(role.responsibility)));
-    const roleRefs = role ? (Array.isArray(role.skill_bundle_refs) ? role.skill_bundle_refs : role.skill_bundle_ref ? [role.skill_bundle_ref] : []) : [];
-    const wantRefs = want.skill_bundle_refs ?? [];
-    const matchesSkills = preSkillRefactor
-      ? roleRefs.length === 0
-      : roleRefs.length === wantRefs.length && roleRefs.every((r, i) => r.id === wantRefs[i]!.id && r.content_hash === wantRefs[i]!.content_hash);
+    const roleBundleRefs = role ? (Array.isArray(role.skill_bundle_refs) ? role.skill_bundle_refs : role.skill_bundle_ref ? [role.skill_bundle_ref] : []) : [];
+    const roleDirectRefs = role?.skill_refs ?? [];
+    const wantDirectRefs = want.skill_refs ?? [];
+    const wantLegacyBundleRefs = defaultProjectRoleBundleIds(want.role_id)
+      .map(bid => defaultBundleById.get(bid))
+      .filter((b): b is NonNullable<typeof b> => !!b);
+    const matchesSkills = noStoredBundles
+      ? (roleBundleRefs.length === 0 && (
+          !hasAnyDirectSkillRefs
+            ? roleDirectRefs.length === 0
+            : roleDirectRefs.length === wantDirectRefs.length
+              && roleDirectRefs.every((r, i) => r.skill_id === wantDirectRefs[i]!.skill_id && r.version === wantDirectRefs[i]!.version && (!r.content_hash || r.content_hash === wantDirectRefs[i]!.content_hash))
+        ))
+      : roleDirectRefs.length === 0
+        && roleBundleRefs.length === wantLegacyBundleRefs.length
+        && roleBundleRefs.every((r, i) => r.id === wantLegacyBundleRefs[i]!.id && r.content_hash === wantLegacyBundleRefs[i]!.content_hash);
     if (!role || !role.enabled || !matchesName || !matchesDuty || role.model_profile_ref || !matchesSkills) return false;
     if (role.harness_ref?.id !== want.harness_ref.id || (role.harness_ref.model_source ?? 'gateway') !== 'gateway') return false;
     if (role.environment_profile_ref?.id !== want.environment_profile_ref.id || role.output_schema_ref?.id !== want.output_schema_ref.id) return false;
@@ -656,20 +665,33 @@ export function roleConfiguration(s: ReadStore, repositoryId: string, stored?: a
         const normalizedSkillRefs: SkillBundleRef[] = refPatched
           ? (definition.skill_bundle_ref ? [definition.skill_bundle_ref] : [])
           : rawRefs;
-        return { ...definition, skill_bundle_ref: normalizedSkillRefs[0] ?? null, skill_bundle_refs: normalizedSkillRefs, harness_ref: normalizedHarnessRef, kind, environment_profile_ref: migrateEnvironmentRef(definition.environment_profile_ref, kind), ...(budgetEntry ? { budget_policy_ref: { ...definition.budget_policy_ref, version: budgetEntry.version } } : {}), output_schema_ref: outputRef, permissions: migratePermissions(role), persona_prompt: role.permissions ? retireLegacyRoleGuidance(role.persona_prompt) : roleTemplate(role.role_id) + (role.persona_prompt ? '\nProject instructions:\n' + role.persona_prompt : '') };
+        const normalizedDirectSkillRefs: RoleSkillRef[] = Array.isArray(definition.skill_refs)
+          ? definition.skill_refs
+            .filter((r: any) => r && typeof r === 'object' && typeof r.skill_id === 'string' && Number.isSafeInteger(Number(r.version)))
+            .map((r: any) => ({
+              skill_id: String(r.skill_id),
+              version: Number(r.version),
+              slug: typeof r.slug === 'string' && r.slug ? r.slug : String(r.skill_id).split(':').at(-1) ?? '',
+              origin: (r.origin === 'builtin' || r.origin === 'repository' || r.origin === 'console'
+                ? r.origin
+                : String(r.skill_id).startsWith('builtin:') ? 'builtin' : 'console') as SkillOrigin,
+              content_hash: typeof r.content_hash === 'string' ? r.content_hash : '',
+            }))
+          : [];
+        return { ...definition, skill_refs: normalizedDirectSkillRefs, skill_bundle_ref: normalizedSkillRefs[0] ?? null, skill_bundle_refs: normalizedSkillRefs, harness_ref: normalizedHarnessRef, kind, environment_profile_ref: migrateEnvironmentRef(definition.environment_profile_ref, kind), ...(budgetEntry ? { budget_policy_ref: { ...definition.budget_policy_ref, version: budgetEntry.version } } : {}), output_schema_ref: outputRef, permissions: migratePermissions(role), persona_prompt: role.permissions ? retireLegacyRoleGuidance(role.persona_prompt) : roleTemplate(role.role_id) + (role.persona_prompt ? '\nProject instructions:\n' + role.persona_prompt : '') };
       });
     // Stored roles are fixed, even in a copy of the defaults (a task's frozen configuration, or one saved as read): only a
     // record without roles follows the defaults.
     const { follows_default, required_stages: _retiredStages, deleted_roles: rawDeletedRoles, ...fixed } = value;
     const deletedRoles = Array.isArray(rawDeletedRoles) ? rawDeletedRoles.filter((id: unknown) => id !== 'coordinator') : undefined;
-    return { ...fixed, ...(deletedRoles?.length ? { deleted_roles: deletedRoles } : {}), roles, skills: value.skills.map((bundle: any) => ({ ...bundle, source: skillSourceDescriptor(bundle.source, bundle) })) };
+    return { ...fixed, ...(deletedRoles?.length ? { deleted_roles: deletedRoles } : {}), roles, skills: (Array.isArray(value.skills) ? value.skills : []).map((bundle: any) => ({ ...bundle, source: skillSourceDescriptor(bundle.source, bundle) })) };
   }
   // Legacy: built-in prompts with appended project instructions and the per-role driver map (an unnamed role runs Pi).
   const legacy = configuredRoles(value).filter(r => r.id !== 'coordinator');
   return { schema: 2, revision: 0, enabled: !!value.enabled, legacy: true, controller: { role: 'manager', entries: { development: true, request: true, review: false, actions: false } }, skills: [],
     roles: legacy.map(r => { const kind = roleKind(r.id), [name, responsibility] = names(r.id);
       const custom = (value.roles ?? []).find((c: any) => c.id === r.id);
-      return { role_id: r.id, revision: 0, enabled: true, kind, name, responsibility, persona_prompt: roleTemplate(r.id) + (custom?.prompt ? '\nProject instructions:\n' + custom.prompt : ''), model_profile_ref: null, skill_bundle_ref: null, skill_bundle_refs: [],
+      return { role_id: r.id, revision: 0, enabled: true, kind, name, responsibility, persona_prompt: roleTemplate(r.id) + (custom?.prompt ? '\nProject instructions:\n' + custom.prompt : ''), model_profile_ref: null, skill_refs: [], skill_bundle_ref: null, skill_bundle_refs: [],
         harness_ref: harnessRef(r.harness), permissions: defaultPermissions(r.id, kind), environment_profile_ref: catalogRef(environmentProfiles, allowedFor(kind).environment[0]!),
         budget_policy_ref: catalogRef(budgetPolicies, 'entry-default'), output_schema_ref: catalogRef(outputSchemas, allowedFor(kind).output[0]!) }; }) };
 }
@@ -828,7 +850,7 @@ export function normalizeConfiguration(s: Store, repositoryId: string, input: an
   });
   if (new Set(ids).size !== ids.length) invalid('duplicate_role', 'roles');
   if (ids.filter((id: string) => !rolePool.some(r => r.id === id)).length > 16) invalid('too_many_custom_roles', 'roles');
-  const allowedKeys = ['role_id', 'enabled', 'name', 'responsibility', 'persona_prompt', 'model_profile_ref', 'skill_bundle_ref', 'skill_bundle_refs', 'harness_ref', 'permissions', 'environment_profile_ref', 'budget_policy_ref', 'output_schema_ref'];
+  const allowedKeys = ['role_id', 'enabled', 'name', 'responsibility', 'persona_prompt', 'model_profile_ref', 'skill_refs', 'skill_bundle_ref', 'skill_bundle_refs', 'harness_ref', 'permissions', 'environment_profile_ref', 'budget_policy_ref', 'output_schema_ref'];
   const rawDeleted = input.deleted_roles ?? [];
   if (!Array.isArray(rawDeleted) || rawDeleted.some(id => typeof id !== 'string' || !idPattern.test(id))) invalid('invalid_deleted_roles', 'deleted_roles');
   // Retired coordinator is already omitted on read; ignore older clients echoing it in deleted_roles.
@@ -892,6 +914,19 @@ export function normalizeConfiguration(s: Store, repositoryId: string, input: an
       }
     }
     const explicitRole = roleInput.find((r: any) => r.role_id === id);
+    const hasExplicitDirectSkills = Boolean(explicitRole && Object.hasOwn(explicitRole, 'skill_refs'));
+    const hasExplicitBundleRefs = Boolean(explicitRole && (Object.hasOwn(explicitRole, 'skill_bundle_refs') || Object.hasOwn(explicitRole, 'skill_bundle_ref')));
+    let directSkillRefs: RoleSkillRef[] = [];
+    if (hasExplicitDirectSkills) {
+      const resolved = resolveLibraryBundleItems(s, repositoryId, explicitRole.skill_refs, `${field}.skill_refs`, { allowEmpty: true, allowReadFields: true });
+      directSkillRefs = resolved.items;
+    } else if (hasExplicitBundleRefs) {
+      // Legacy callers explicitly binding or clearing skill_bundle_ref(s) replace default direct skill_refs.
+      directSkillRefs = [];
+    } else if (previous && Array.isArray(previous.skill_refs)) {
+      directSkillRefs = previous.skill_refs;
+    }
+
     let rawRefs: any[] = [];
     let singleRefMode = false;
     let explicitSkillRefs = false;
@@ -916,6 +951,8 @@ export function normalizeConfiguration(s: Store, repositoryId: string, input: an
       } else {
         invalid('invalid_role_reference', `${field}.skill_bundle_ref`);
       }
+    } else if (hasExplicitDirectSkills) {
+      rawRefs = [];
     } else if (previous) {
       const prevRefs = Array.isArray(previous.skill_bundle_refs)
         ? previous.skill_bundle_refs
@@ -930,6 +967,9 @@ export function normalizeConfiguration(s: Store, repositoryId: string, input: an
     const skillRefs: SkillBundleRef[] = [];
     const seenBundleIds = new Set<string>();
     const seenSkillSlugs = new Map<string, { skill_id: string; version: number; origin: string; bundle_id: string }>();
+    for (const ref of directSkillRefs) {
+      seenSkillSlugs.set(ref.slug, { skill_id: ref.skill_id, version: ref.version, origin: ref.origin, bundle_id: '@direct' });
+    }
     const seenBundlePaths = new Map<string, { bundle_id: string; sha256: string }>();
     for (let i = 0; i < rawRefs.length; i++) {
       const ref = rawRefs[i];
@@ -997,7 +1037,7 @@ export function normalizeConfiguration(s: Store, repositoryId: string, input: an
     }
     const permissions = updatePermissions(previous?.permissions ?? defaultPermissions(id,kind),permissionInput);
     const definition: RoleDefinitionV2 = { role_id: id, revision: 0, enabled, kind, name: textField('name', 80, defaultName), responsibility: textField('responsibility', 2000, defaultResponsibility),
-      persona_prompt: textField('persona_prompt', 32000, previous?.persona_prompt ?? roleTemplate(id)), model_profile_ref: model, skill_bundle_ref: skill, skill_bundle_refs: skillRefs,
+      persona_prompt: textField('persona_prompt', 32000, previous?.persona_prompt ?? roleTemplate(id)), model_profile_ref: model, skill_refs: directSkillRefs, skill_bundle_ref: skill, skill_bundle_refs: skillRefs,
       harness_ref: { id: harness!.id, version: harness!.version, ...(modelSource === 'local_config' ? { model_source: 'local_config' as const } : {}) },
       permissions,
       environment_profile_ref: environmentRef,
@@ -1083,10 +1123,49 @@ export function resolveRoleBoundBundles(
   config: RoleConfiguration,
   definition: RoleDefinitionV2,
 ): BoundRoleBundle[] {
+  const out: BoundRoleBundle[] = [];
+  for (const ref of Array.isArray(definition.skill_refs) ? definition.skill_refs : []) {
+    let resolved;
+    try {
+      resolved = getSkillVersion(s, repositoryId, String(ref.skill_id), Number(ref.version));
+    } catch {
+      return stop('skill_unavailable', 'waiting_configuration', `Skill ${ref.skill_id}@v${ref.version} 已不存在或不可访问。`);
+    }
+    if (ref.content_hash && resolved.version.content_hash !== ref.content_hash) {
+      return stop('skill_unavailable', 'waiting_configuration', `Skill ${ref.skill_id}@v${ref.version} 内容校验不一致。`);
+    }
+    const files: { path: string; sha256: string; bytes: number; content: string; encoding?: SkillFileEncoding; executable?: boolean }[] = resolved.version.files.map(file => ({
+      path: `${resolved.skill.slug}/${file.path}`,
+      sha256: file.sha256,
+      bytes: file.bytes,
+      content: file.content,
+      ...(file.encoding === 'base64' ? { encoding: 'base64' as const } : {}),
+      ...(file.executable ? { executable: true } : {}),
+    }));
+    files.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+    out.push({
+      bundle: {
+        id: resolved.skill.id,
+        revision: resolved.version.version,
+        content_hash: resolved.version.content_hash,
+        source: {
+          type: 'skill_ref',
+          origin: resolved.skill.origin === 'builtin' ? 'builtin' : 'project',
+          skill_id: resolved.skill.id,
+          version: resolved.version.version,
+          slug: resolved.skill.slug,
+          skill_origin: resolved.skill.origin,
+        },
+        files: files.map(({ path, sha256: d, bytes }) => ({ path, sha256: d, bytes })),
+      },
+      files,
+      persisted: false,
+    });
+  }
+
   const refs = Array.isArray(definition.skill_bundle_refs)
     ? definition.skill_bundle_refs
     : definition.skill_bundle_ref ? [definition.skill_bundle_ref] : [];
-  const out: BoundRoleBundle[] = [];
   for (const ref of refs) {
     const bundle = config.skills.find(b => b.id === ref.id && b.revision === ref.revision)
       ?? config.skills.find(b => b.id === ref.id);

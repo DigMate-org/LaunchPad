@@ -1,6 +1,4 @@
 // Role settings share one draft across the overview and role pages. Only an explicit save changes the configuration.
-const environmentLabels = { 'control-session': '受限主控会话', 'task-workspace': '任务工作区', 'candidate-checkout': '候选的独立检出', 'evaluation-checkout': '验收的独立检出', 'isolated-workspace': '每次运行独立容器', 'isolated-candidate': '独立容器内的固定候选' };
-const outputLabels = { 'delivery-nomination': '提名交付候选', 'entry-delivery': '任务交付结果', 'role-findings': '检视或测试发现', 'acceptance-verdict': '独立验收结论' };
 const budgetFields = [['max_turns', '单次运行最多模型轮数', 4, 256], ['max_output_tokens', '单次输出最多 token', 256, 32768], ['max_total_tokens', '任务累计 token', 1000, 100000000], ['max_model_requests', '任务累计模型请求', 1, 10000], ['max_tool_calls', '任务累计工具调用', 1, 10000], ['max_wall_seconds', '任务累计秒数', 60, 86400]];
 
 function roleSelect(name, value, choices, change) {
@@ -82,8 +80,7 @@ function roleModelPicker(role, state, redraw) {
     return [model.id, label];
   })], id => {
     markRoleDirty(state);
-    const chosen = id ? (data.models || []).find(entry => entry.id === id) : null;
-    role.model_profile_ref = id ? { model_id: id, api: chosen?.protocol?.interface_type || backend?.model_api?.[0] || 'openai-chat-completions', tool_calls: true, structured_output: backend?.structured_output?.includes('tool_call') ? 'tool_call' : backend?.structured_output?.[0] || 'tool_call' } : null;
+    role.model_profile_ref = id ? { model_id: id } : null;
   });
   if (redraw) select.addEventListener('change', redraw);
   select.disabled = external || localConfig; return select;
@@ -275,8 +272,8 @@ const githubWriteTierOptions = [['read', '只读'], ['comment', '可评论'], ['
 // equals the default.
 function permissionEditor(permissions, items, change, prefix = '', fixed = false, defaults = null, { tier = null, options = null, defaultTier = null } = {}) {
   const box = element('div', '', 'role-permissions');
-  box.append(note('基础能力默认可用：处理自己的任务、使用虚拟电脑与任务浏览器（仍受工作区与任务站点白名单边界约束）、读取当前会话、使用自己的技能与记忆、记录进度和提交本次结果。项目范围、运行契约和外部授权仍会检查。'));
-  if (fixed) box.append(note('全部能力已允许；实际执行仍受当前用户授权、项目范围和入口支持情况约束。'));
+  box.append(note('任务执行、虚拟电脑、已绑定技能与会话读写默认可用；项目能力上限与外部授权仍会校验。'));
+  if (fixed) box.append(note('全部能力已允许；实际执行仍受当前用户授权与项目范围约束。'));
   const same = item => !!defaults && Object.hasOwn(defaults, item.id) && permissions[item.id] === defaults[item.id];
   const tierSame = !!defaults && (permissions.github_write ?? tier ?? 'read') === (defaultTier ?? 'read');
   const groups = (shown, host, withTier) => {
@@ -285,7 +282,7 @@ function permissionEditor(permissions, items, change, prefix = '', fixed = false
       if (!listed.length && !tierHere) continue;
       const section = element('fieldset', '', 'role-permission-group'); section.append(element('legend', title));
       if (tierHere) section.append(githubWriteRow(permissions, change, prefix, fixed, tier, options));
-      if (group === 'github') section.append(note('各资源的只读开放 github_read 等读取工具；「GitHub 写入」档位开放 github_write，由控制面以 bot 身份按 GitHub REST 接口写入，每次只签发这一项资源的短期写令牌，并转义 @、脱敏和记录审计。默认只有 Manager 可写，且只写它正在处理的事件所在仓库。检视结论、测试通过的 PR、Actions 重跑与失败提报和发行说明属于确定性交付工具，由项目能力上限与任务写入授权（task_write_grants）控制，不需要这里的写入档位。角色权限不会扩大 GitHub App 安装授权。旧配置的逐项读写按档位推算：Contents 读写为「可合并」，Pull Request 读写为「可开 PR」，Issue 或 Actions 读写为「可提 Issue」。'));
+      if (group === 'github') section.append(note('资源只读开放查询工具；「GitHub 写入」档位控制受控 github_write（默认仅 Manager 可写；检视结论、开 PR 等确定性任务交付由任务授权控制，不需要这里的写入档位；不能扩大 App 安装授权）。'));
       for (const item of listed) section.append(permissionRow(permissions, item, change, prefix, fixed));
       host.append(section);
     }
@@ -369,9 +366,10 @@ function mergeRoleDraft(base, draft, latest, choices = {}) {
 // The draft is the configuration in force, defaults included: the server alone defines the recommended values.
 function editableRoleDraft(data) {
   const config = data.configuration;
-  return { controller: { role: config.controller.role },
+  return {
+    controller: { role: config.controller.role },
     roles: config.roles.map(role => ({ ...editableRole(role), kind: role.kind })),
-    skills: structuredClone(data.skill_inputs) };
+  };
 }
 function roleComparison(state, redraw, clearFeedback) {
   const comparison = state.comparison, section = card('比较角色配置'), choices = {};

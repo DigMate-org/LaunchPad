@@ -36,7 +36,7 @@ import { RepositoryOnboarding, onboardingInstructions, onboardingRepositoryOf, s
 import { startRequestsName, startRequestsTool } from './onboarding-requests.js';
 import { managerFlowInstructions } from '../dispatch/settings.js';
 import { lateSchedules } from '../actions/late-schedules.js';
-import { makeReadSkillTool, parseStoredServiceSkillBundles, readSkill, readSkillName, resolveServiceRoleSkills } from '../service-roles/skills.js';
+import { makeReadSkillTool, parseStoredServiceSkillIds, readSkill, readSkillName, resolveServiceRoleSkills } from '../service-roles/skills.js';
 import { materializeSkillSet, NATIVE_SKILL_HARNESSES, resolveSkillStoreRoot, serviceSkillScope } from '../roles/skill-store.js';
 import { feishuCardPrompt, feishuCardToolName, FeishuCardTurn, makeFeishuCardTool } from '../channels/cards.js';
 import { formatReplyTargetObservation, replyTargetInstructions, replyTargetTool, replyTargetToolName, type ReplyTargetTurn, type ResolvedReplyTarget } from '../channels/reply-target.js';
@@ -519,7 +519,7 @@ export class ManagementAgent {
     const roleRowForSkills=serviceRole(this.store,managementAssistant);
     const resolvedSkills=resolveServiceRoleSkills(
       this.store,
-      parseStoredServiceSkillBundles(roleRowForSkills?.skill_bundle_ids),
+      parseStoredServiceSkillIds(roleRowForSkills?.skill_ids,roleRowForSkills?.skill_bundle_ids),
       managementAssistant,
       cardTurn?'feishu':'web',
     );
@@ -616,7 +616,7 @@ export class ManagementAgent {
                 environment:computerOffered?'assistant_computer':'control_plane',
               },
               skills:{
-                bundle:skillBundleFiles.length?{id:resolvedSkills.bundleIds.join(',')||'management-assistant-skills',files:skillBundleFiles}:null,
+                bundle:skillBundleFiles.length?{id:resolvedSkills.skillIds.join(',')||'management-assistant-skills',files:skillBundleFiles}:null,
                 skills_read:[...skillsRead],
               },
               execution:{

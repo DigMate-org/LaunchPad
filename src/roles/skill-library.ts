@@ -901,12 +901,17 @@ export function updateConsoleSkill(
   return result;
 }
 
-/** Checks whether any active skill bundle in the project's current role configuration references `skillId`. */
+/** Checks whether any active role's direct `skill_refs` or legacy skill bundle in the project's current role configuration references `skillId`. */
 export function isSkillReferencedByActiveConfig(store: Store, repositoryId: string, skillId: string): boolean {
   const raw = store.get('SELECT value FROM settings WHERE key=?', 'roles:' + repositoryId)?.value;
   if (typeof raw !== 'string' || !raw) return false;
   try {
     const config = JSON.parse(raw);
+    if (Array.isArray(config?.roles) && config.roles.some((role: any) =>
+      Array.isArray(role?.skill_refs)
+      && role.skill_refs.some((ref: any) => ref?.skill_id === skillId))) {
+      return true;
+    }
     if (!Array.isArray(config?.skills)) return false;
     return config.skills.some((bundle: any) =>
       bundle?.source?.type === 'library'
@@ -1317,13 +1322,18 @@ export function resolveLibraryBundleItems(
   repositoryId: string,
   rawItems: unknown,
   field: string,
+  options: { allowEmpty?: boolean; allowReadFields?: boolean } = {},
 ): {
   items: { skill_id: string; version: number; slug: string; origin: SkillOrigin; content_hash: string }[];
   files: { path: string; content: string; encoding?: SkillFileEncoding; executable?: boolean }[];
 } {
-  if (!Array.isArray(rawItems) || !rawItems.length || rawItems.length > LIBRARY_BUNDLE_MAX_ITEMS) {
+  if (!Array.isArray(rawItems) || (!options.allowEmpty && !rawItems.length) || rawItems.length > LIBRARY_BUNDLE_MAX_ITEMS) {
     return fail(400, 'invalid_skill_source', field);
   }
+  if (rawItems.length === 0) return { items: [], files: [] };
+  const allowedEntryKeys = options.allowReadFields
+    ? ['skill_id', 'version', 'slug', 'origin', 'content_hash']
+    : ['skill_id', 'version'];
   const seenExact = new Set<string>();
   const bySlug = new Map<string, { skill_id: string; version: number; origin: SkillOrigin; field: string }>();
   const items: { skill_id: string; version: number; slug: string; origin: SkillOrigin; content_hash: string }[] = [];
@@ -1337,7 +1347,7 @@ export function resolveLibraryBundleItems(
     if (!rawEntry || typeof rawEntry !== 'object' || Array.isArray(rawEntry)) return fail(400, 'invalid_skill_source', itemField);
     const entry = rawEntry as Record<string, unknown>;
     for (const key of Object.keys(entry)) {
-      if (!['skill_id', 'version'].includes(key)) fail(400, 'unknown_field', `${itemField}.${key}`);
+      if (!allowedEntryKeys.includes(key)) fail(400, 'unknown_field', `${itemField}.${key}`);
     }
     if (typeof entry.skill_id !== 'string' || !SKILL_ID_PATTERN.test(entry.skill_id)) {
       return fail(400, 'invalid_skill_id', `${itemField}.skill_id`);
@@ -1371,13 +1381,13 @@ export function resolveLibraryBundleItems(
     totalFiles += resolved.version.file_count;
     if (totalFiles > LIBRARY_BUNDLE_MAX_FILES) {
       throw Object.assign(new HttpError(400, 'too_many_skill_files', field), {
-        detail: `单个技能库技能包最多包含 ${LIBRARY_BUNDLE_MAX_FILES} 个文件。`,
+        detail: `单个角色或技能包最多包含 ${LIBRARY_BUNDLE_MAX_FILES} 个文件。`,
       });
     }
     totalBytes += resolved.version.total_bytes;
     if (totalBytes > LIBRARY_BUNDLE_MAX_BYTES) {
       throw Object.assign(new HttpError(400, 'skill_file_too_large', field), {
-        detail: `单个技能库技能包总大小超过 16 MiB 上限。`,
+        detail: `单个角色或技能包总大小超过 16 MiB 上限。`,
       });
     }
     seenExact.add(exactKey);

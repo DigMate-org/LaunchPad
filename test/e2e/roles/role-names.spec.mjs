@@ -52,8 +52,8 @@ test('中文界面在总览、角色列表和表单保留名称原文，内置�
     await expect(page.getByLabel('职责', { exact: true })).toHaveValue('在入口已有的权限范围内实现或调查任务。');
     await expect(page.getByRole('heading', { name: '基本信息', exact: true })).toBeVisible();
     await expect(page.getByTestId('role-id')).toBeHidden();
-    await expect(page.getByText('这份提示词会发给模型', { exact: false })).toBeVisible();
-    await expect(page.getByText('推荐配置使用英文模板', { exact: false })).toBeVisible();
+    await expect(page.getByText('发送给模型的完整角色提示词', { exact: false })).toBeVisible();
+    await expect(page.getByText('可自由修改或改用中文', { exact: false })).toBeVisible();
     await page.setViewportSize({ width: 390, height: 844 });
     await openRoleFormAdvanced(page);
     await expect(page.getByTestId('role-id')).toHaveText('角色标识：dev');

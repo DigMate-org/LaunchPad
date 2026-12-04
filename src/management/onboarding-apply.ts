@@ -306,7 +306,11 @@ export class OnboardingApply {
     if (roles.length) {
       const config = roleConfiguration(this.store, c.id);
       await this.command(c, 'roles.update', { expected_revision: config.revision,
-        roles: roles.map(role => ({ ...Object.fromEntries(roleKeys.filter(key => key in role).map(key => [key, (role as unknown as Json)[key]])), persona_prompt: role.persona_prompt + '\n\n' + block })) }, 1);
+        roles: roles.map(role => {
+          const picked = Object.fromEntries(roleKeys.filter(key => key in role).map(key => [key, (role as unknown as Json)[key]]));
+          if (Array.isArray(role.skill_refs)) picked.skill_refs = role.skill_refs.map(ref => ({ skill_id: ref.skill_id, version: ref.version }));
+          return { ...picked, persona_prompt: role.persona_prompt + '\n\n' + block };
+        }) }, 1);
       done.roles = roles.map(role => role.role_id);
     }
     return { state: done.manager === 'present' && !(done.roles as string[]).length ? 'exists' : 'succeeded', detail: done };
@@ -387,7 +391,7 @@ export class OnboardingApply {
 
 interface ItemContext { base: ActorContext; actor: ActorContext; id: string; application: Row; plan: Json; attempt: number; item: OnboardingItem }
 // The fields roles.update keeps for a role it is given (see roles/definition.ts); a role sent without one loses it.
-const roleKeys = ['role_id', 'enabled', 'name', 'responsibility', 'persona_prompt', 'model_profile_ref', 'skill_bundle_ref', 'skill_bundle_refs', 'harness_ref', 'permissions', 'environment_profile_ref', 'budget_policy_ref', 'output_schema_ref'];
+const roleKeys = ['role_id', 'enabled', 'name', 'responsibility', 'persona_prompt', 'model_profile_ref', 'skill_refs', 'skill_bundle_ref', 'skill_bundle_refs', 'harness_ref', 'permissions', 'environment_profile_ref', 'budget_policy_ref', 'output_schema_ref'];
 /** The roles that get the conventions: every enabled role working on the repository. */
 const roleTargets = (store: Store, id: string) => roleConfiguration(store, id).roles.filter(role => role.enabled);
 /** The Manager text the dispatch reads: the project's effective unified Manager prompt. */

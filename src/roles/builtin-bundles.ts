@@ -40,6 +40,65 @@ export interface BuiltinBundleUpgradeNotice {
   upgrades: BuiltinBundleUpgradeItem[];
 }
 
+export interface BuiltinSkillPreset {
+  id: string;
+  name: string;
+  description: string;
+  skills: string[];
+  skill_ids: string[];
+  default_roles: string[];
+}
+
+export interface BuiltinSkillUpgradeNotice {
+  skill_id: string;
+  slug: string;
+  name: string;
+  pinned_version: number;
+  latest_version: number;
+  role_ids: string[];
+  role_versions: Record<string, number>;
+}
+
+export interface ServiceBuiltinSkillSpec {
+  id: string;
+  skill_id: string;
+  name: string;
+  description: string;
+  channels: ServiceChannelKind[] | null;
+  default_service_roles: string[];
+}
+
+export interface ResolvedBuiltinSkillRef {
+  skill_id: string;
+  version: number;
+  slug: string;
+  origin: 'builtin';
+  content_hash: string;
+}
+
+const BUILTIN_SKILL_LABELS: Record<string, { name: string; description: string }> = {
+  'roadmap-decomposition': {
+    name: '规划与路线图拆分',
+    description: '面向复杂需求与大任务的渐进式路线图拆分与编排方法。',
+  },
+  'layered-ci-gates': {
+    name: 'CI 门禁规范',
+    description: '分层设计、评审与修复 GitHub Actions 流水线及仓库质量门禁。',
+  },
+  'test-driven-development': {
+    name: '测试驱动开发（TDD）',
+    description: '先编写可观测失败测试，再最小化实现并通过验证的开发工作流。',
+  },
+  'systematic-debugging': {
+    name: '系统化根因排障',
+    description: '先稳定复现与隔离根因，再实施修复并验证回归的排障方法。',
+  },
+  'feishu-cards': {
+    name: '飞书互动卡片',
+    description: '飞书 Card JSON 2.0 布局、VChart 图表与交互卡片规范（仅飞书渠道生效）。',
+  },
+};
+
 export interface ResolvedBuiltinBundle {
   id: string;
   name: string;
@@ -63,6 +122,7 @@ const sha256 = (value: string | Buffer) => createHash('sha256').update(value).di
 
 let cachedDefaultBundles: BuiltinBundleSpec[] | null = null;
 let cachedDefaultFileSnapshot: Map<string, ResolvedBuiltinBundle> | null = null;
+let cachedDefaultSkillRefs: Map<string, ResolvedBuiltinSkillRef> | null = null;
 
 function parseManifest(raw: string, pathLabel: string): BuiltinBundleSpec[] {
   let parsed: any;
@@ -161,6 +221,143 @@ export function defaultServiceRoleBundleIds(serviceRoleId: string, root?: string
   return loadBuiltinBundles(root)
     .filter(bundle => bundle.service_roles.includes(effectiveRoleId))
     .map(bundle => bundle.id);
+}
+
+/** Lightweight built-in quick-select presets shown in the project role editor (derived from `skills/bundles.json`). */
+export function projectBuiltinSkillPresets(root?: string | URL): BuiltinSkillPreset[] {
+  return projectBuiltinBundles(root).map(bundle => ({
+    id: bundle.id,
+    name: bundle.name,
+    description: bundle.description,
+    skills: [...bundle.skills],
+    skill_ids: bundle.skills.map(slug => builtinSkillId(slug)),
+    default_roles: [...bundle.default_roles],
+  }));
+}
+
+/** Default built-in skill slugs directly bound to one project role (`follows_default` and new default configs). */
+export function defaultProjectRoleSkillSlugs(roleId: string, root?: string | URL): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const bundle of projectBuiltinBundles(root)) {
+    if (!bundle.default_roles.includes(roleId)) continue;
+    for (const slug of bundle.skills) {
+      if (seen.has(slug)) continue;
+      seen.add(slug);
+      out.push(slug);
+    }
+  }
+  return out;
+}
+
+/** Default built-in skill slugs directly bound to one service role (`management-assistant`, `group-assistant`, or legacy `repository-assistant`). */
+export function defaultServiceRoleSkillSlugs(serviceRoleId: string, root?: string | URL): string[] {
+  const effectiveRoleId = serviceRoleId === 'repository-assistant' ? 'group-assistant' : serviceRoleId;
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const bundle of loadBuiltinBundles(root)) {
+    if (!bundle.service_roles.includes(effectiveRoleId)) continue;
+    for (const slug of bundle.skills) {
+      if (seen.has(slug)) continue;
+      seen.add(slug);
+      out.push(slug);
+    }
+  }
+  return out;
+}
+
+/** Flattened built-in service skills derived from `skills/bundles.json`, with optional channel restrictions. */
+export function serviceBuiltinSkills(root?: string | URL): ServiceBuiltinSkillSpec[] {
+  const bySlug = new Map<string, ServiceBuiltinSkillSpec>();
+  for (const bundle of loadBuiltinBundles(root)) {
+    for (const slug of bundle.skills) {
+      const existing = bySlug.get(slug);
+      const channels = bundle.channels?.length ? [...bundle.channels] : null;
+      if (existing) {
+        for (const sr of bundle.service_roles) {
+          if (!existing.default_service_roles.includes(sr)) existing.default_service_roles.push(sr);
+        }
+        if (existing.channels && channels) {
+          existing.channels = [...new Set([...existing.channels, ...channels])];
+        } else {
+          existing.channels = null;
+        }
+        continue;
+      }
+      const label = BUILTIN_SKILL_LABELS[slug];
+      bySlug.set(slug, {
+        id: slug,
+        skill_id: builtinSkillId(slug),
+        name: label?.name ?? bundle.name ?? slug,
+        description: label?.description ?? bundle.description ?? '',
+        channels,
+        default_service_roles: [...bundle.service_roles],
+      });
+    }
+  }
+  return [...bySlug.values()];
+}
+
+/** Filters built-in service skill slugs by runtime channel capability (e.g. drops `feishu-cards` on `web` turns). */
+export function filterSkillsForChannel(skillSlugs: readonly string[], channel: ServiceChannelKind, root?: string | URL): ServiceBuiltinSkillSpec[] {
+  const bySlug = new Map(serviceBuiltinSkills(root).map(spec => [spec.id, spec]));
+  const result: ServiceBuiltinSkillSpec[] = [];
+  const seen = new Set<string>();
+  for (const slug of skillSlugs) {
+    if (seen.has(slug)) continue;
+    const spec = bySlug.get(slug);
+    if (!spec) continue;
+    if (spec.channels?.length && !spec.channels.includes(channel)) continue;
+    seen.add(slug);
+    result.push(spec);
+  }
+  return result;
+}
+
+function buildSkillRefFromDisk(slug: string, root?: string | URL): ResolvedBuiltinSkillRef {
+  const rawEntries = readBuiltinSkillDirectory(slug, root);
+  const inputs = rawEntries.map(entry => classifySkillBlob(entry.path, entry.data, entry.executable));
+  const validated = validateSkillFiles(inputs, { field: `builtin:${slug}` });
+  return {
+    skill_id: builtinSkillId(slug),
+    version: 1,
+    slug,
+    origin: 'builtin',
+    content_hash: validated.content_hash,
+  };
+}
+
+/** Resolves one `builtin:<slug>` skill reference to its latest registered version in `store` (or disk v1 fallback). */
+export function resolveBuiltinSkillRef(store: ReadStore | undefined, slug: string, root?: string | URL): ResolvedBuiltinSkillRef {
+  if (!store) {
+    const useCache = root === undefined && !process.env.BOT_SKILLS_DIR?.trim();
+    if (useCache) {
+      cachedDefaultSkillRefs ??= new Map();
+      const hit = cachedDefaultSkillRefs.get(slug);
+      if (hit) return hit;
+      const built = buildSkillRefFromDisk(slug);
+      cachedDefaultSkillRefs.set(slug, built);
+      return built;
+    }
+    return buildSkillRefFromDisk(slug, root);
+  }
+  const id = builtinSkillId(slug);
+  const row = store.get("SELECT latest_version FROM skills WHERE id=? AND scope_kind='builtin'", id);
+  if (!row) return buildSkillRefFromDisk(slug, root);
+  const latest = Number(row.latest_version);
+  const resolved = getSkillVersion(store, '__builtin__', id, latest);
+  return {
+    skill_id: id,
+    version: latest,
+    slug,
+    origin: 'builtin',
+    content_hash: resolved.version.content_hash,
+  };
+}
+
+/** Resolves all default direct `skill_refs` for one project role against the latest built-in skill versions. */
+export function defaultProjectRoleSkillRefs(store: ReadStore | undefined, roleId: string, root?: string | URL): ResolvedBuiltinSkillRef[] {
+  return defaultProjectRoleSkillSlugs(roleId, root).map(slug => resolveBuiltinSkillRef(store, slug, root));
 }
 
 /** Filters a list of built-in bundle IDs by runtime channel capability (e.g. drops `feishu-cards` on `web` turns). */
@@ -307,6 +504,48 @@ export function detectBuiltinBundleUpgrades(
     if (upgrades.length) notices.push({ bundle_id: bundle.id, upgrades });
   }
   return notices;
+}
+
+/**
+ * Inspects saved project roles' direct `skill_refs` and reports any pinned `builtin:<slug>@vN` whose library skill
+ * now has a newer `latest_version > N` so the console can prompt a one-click upgrade without silent overwrites.
+ */
+export function detectBuiltinSkillUpgrades(
+  store: Store,
+  roles: readonly { role_id: string; skill_refs?: readonly { skill_id: string; version: number }[] }[],
+): BuiltinSkillUpgradeNotice[] {
+  if (!roles.length || !store.hasTable('skills')) return [];
+  const latestMap = new Map<string, { version: number; slug: string; name: string }>();
+  for (const row of store.all("SELECT id,slug,name,latest_version FROM skills WHERE scope_kind='builtin'")) {
+    latestMap.set(String(row.id), { version: Number(row.latest_version), slug: String(row.slug), name: String(row.name) });
+  }
+  const grouped = new Map<string, BuiltinSkillUpgradeNotice>();
+  for (const role of roles) {
+    if (!Array.isArray(role.skill_refs)) continue;
+    for (const ref of role.skill_refs) {
+      if (typeof ref?.skill_id !== 'string' || !ref.skill_id.startsWith('builtin:')) continue;
+      const latest = latestMap.get(ref.skill_id);
+      const pinnedVersion = Number(ref.version ?? 0);
+      if (!latest || latest.version <= pinnedVersion) continue;
+      const existing = grouped.get(ref.skill_id);
+      if (existing) {
+        if (!existing.role_ids.includes(role.role_id)) existing.role_ids.push(role.role_id);
+        existing.role_versions[role.role_id] = pinnedVersion;
+        if (pinnedVersion < existing.pinned_version) existing.pinned_version = pinnedVersion;
+      } else {
+        grouped.set(ref.skill_id, {
+          skill_id: ref.skill_id,
+          slug: latest.slug,
+          name: latest.name,
+          pinned_version: pinnedVersion,
+          latest_version: latest.version,
+          role_ids: [role.role_id],
+          role_versions: { [role.role_id]: pinnedVersion },
+        });
+      }
+    }
+  }
+  return [...grouped.values()];
 }
 
 /** Classifies a project skill bundle as unmodified built-in, modified built-in, or custom project bundle. */

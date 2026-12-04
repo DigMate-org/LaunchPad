@@ -322,8 +322,9 @@ export function migrateRetireWorkTypes(store: Store): void {
                   structured_output: nextModelRef.structured_output || 'tool_call',
                 }
               : null,
-            skill_bundle_ref: role.skill_bundle_ref ? { id: role.skill_bundle_ref.id } : null,
-            ...(Array.isArray(role.skill_bundle_refs) ? { skill_bundle_refs: role.skill_bundle_refs.map(ref => ({ id: ref.id })) } : {}),
+            ...(Array.isArray(role.skill_refs) ? { skill_refs: role.skill_refs.map(ref => ({ skill_id: ref.skill_id, version: ref.version })) } : {}),
+            ...(role.skill_bundle_ref ? { skill_bundle_ref: { id: role.skill_bundle_ref.id } } : {}),
+            ...(Array.isArray(role.skill_bundle_refs) && role.skill_bundle_refs.length ? { skill_bundle_refs: role.skill_bundle_refs.map(ref => ({ id: ref.id })) } : {}),
             harness_ref: role.harness_ref.model_source ? { id: role.harness_ref.id, model_source: role.harness_ref.model_source } : { id: role.harness_ref.id },
             permissions: role.permissions,
             environment_profile_ref: { id: role.environment_profile_ref.id },

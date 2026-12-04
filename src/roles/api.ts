@@ -12,7 +12,7 @@ import {capabilityNames} from './protocol.js';
 import {catalog} from './catalog.js';
 import {defaultPermissions,githubWriteTier} from './permissions.js';
 import {roleConfiguration,saveConfiguration,configurationRevision,resolveRole,modelProfileHash,defaultRoles} from './definition.js';
-import { classifyProjectBundle, detectBuiltinBundleUpgrades, projectBuiltinBundles } from './builtin-bundles.js';
+import { classifyProjectBundle, detectBuiltinBundleUpgrades, detectBuiltinSkillUpgrades, projectBuiltinBundles, projectBuiltinSkillPresets } from './builtin-bundles.js';
 import { cachedRuleFiles } from '../rules/service.js';
 import type { CliConfigSnapshot } from '../harness/subscription.js';
 import { modelProtocol } from '../models/catalog.js';
@@ -49,6 +49,8 @@ export function roleApi(s:Store,user:Actor,method:string,url:URL,input:Json,cliC
     const can_edit=(()=>{try{if(user.context)authorize(user.context,'roles.edit',{project_id:repo});return true;}catch{return false;}})();
     const builtIn=defaultRoles(s);
     const builtin_bundles=projectBuiltinBundles().map(b=>({id:b.id,name:b.name,description:b.description,skills:b.skills,default_roles:b.default_roles}));
+    const skill_presets=projectBuiltinSkillPresets();
+    const skill_upgrades=current.follows_default?[]:detectBuiltinSkillUpgrades(s,current.roles);
     const bundle_upgrades=current.follows_default?[]:detectBuiltinBundleUpgrades(s,current.skills);
     const bundle_origins=Object.fromEntries(current.skills.map(b=>[b.id,classifyProjectBundle(b)]));
     // configured: the project has a configuration of its own; otherwise it follows the built-in defaults (#1068).
@@ -61,7 +63,7 @@ export function roleApi(s:Store,user:Actor,method:string,url:URL,input:Json,cliC
     // The tier of each role's defaults, so the editor folds a tier that equals it like any other default item.
     default_write_tiers:Object.fromEntries(current.roles.map(r=>[r.role_id,githubWriteTier(builtIn.find(b=>b.role_id===r.role_id)?.permissions??defaultPermissions(r.role_id,r.kind))])),
     permission_defaults:Object.fromEntries(current.roles.filter(r=>!builtIn.some(b=>b.role_id===r.role_id)).map(r=>[r.role_id,defaultPermissions(r.role_id,r.kind)])),
-    role_defaults:{observer:{kind:'observer',permissions:defaultPermissions('observer','observer'),environment_profile_ref:{id:'candidate-checkout'},output_schema_ref:{id:'role-findings'}},...Object.fromEntries(builtIn.map(({role_id,kind,permissions,environment_profile_ref,output_schema_ref})=>[role_id,{kind,permissions,environment_profile_ref,output_schema_ref}]))},stage_capabilities:capabilityNames.filter(id=>id!=='run_isolation').map(id=>({id,name:({fixed_candidate_read:'读取固定候选',raw_evidence:'提供原始证据',run_isolation:'运行隔离',cancel:'可中断',version_binding:'绑定执行版本',output_validation:'校验输出',fresh_context:'全新上下文'})[id]})),harnesses:listedHarnesses(),backends:agentBackends(s,repo,undefined,cliConfig),recommended_backend:recommendedBackend,...catalog(),models,skill_inputs,builtin_bundles,bundle_upgrades,bundle_origins,
+    role_defaults:{observer:{kind:'observer',permissions:defaultPermissions('observer','observer'),environment_profile_ref:{id:'candidate-checkout'},output_schema_ref:{id:'role-findings'},skill_refs:[]},...Object.fromEntries(builtIn.map(({role_id,kind,permissions,environment_profile_ref,output_schema_ref,skill_refs})=>[role_id,{kind,permissions,environment_profile_ref,output_schema_ref,skill_refs:skill_refs??[]}]))},stage_capabilities:capabilityNames.filter(id=>id!=='run_isolation').map(id=>({id,name:({fixed_candidate_read:'读取固定候选',raw_evidence:'提供原始证据',run_isolation:'运行隔离',cancel:'可中断',version_binding:'绑定执行版本',output_validation:'校验输出',fresh_context:'全新上下文'})[id]})),harnesses:listedHarnesses(),backends:agentBackends(s,repo,undefined,cliConfig),recommended_backend:recommendedBackend,...catalog(),models,skill_inputs,skill_presets,skill_upgrades,builtin_bundles,bundle_upgrades,bundle_origins,
     skill_sources:{repository:source?{commit:source.sha,paths:Object.keys(source.files).filter(p=>p.startsWith('.agents/skills/'))}:null},
     revisions:s.all('SELECT revision,hash,actor,created_at FROM role_config_revisions WHERE repository_id=? ORDER BY revision DESC LIMIT 20',repo)};
   }

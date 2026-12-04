@@ -5,7 +5,7 @@ const skillOriginTones = { builtin: 'info', repository: 'success', console: '' }
 
 function skillLibraryErrorText(err) {
   const map = {
-    skill_in_use: '该 Skill 仍被当前角色配置的技能包引用，请先在「技能包目录」解除引用并保存后再删除。',
+    skill_in_use: '该 Skill 仍被当前角色配置引用，请先在对应角色的「技能」中取消勾选并保存后再删除。',
     skill_already_exists: '当前项目已存在同名控制台 Skill（slug 重复），请更换 slug 或直接编辑现有 Skill。',
     skill_read_only: '内置或仓库导入的 Skill 不能直接在线编辑，请重新从仓库导入或新建控制台 Skill。',
     skill_revision_conflict: '该 Skill 已被其他操作更新，请刷新技能库核对最新版本后重试。',
@@ -116,7 +116,7 @@ function roleSkillLibraryWorkspace(state, redraw, access) {
 
   // Header & top actions
   const head = element('div', '', 'skill-library-head');
-  const intro = note('独立版本化的 Skill 资产库：内置 Skill 随平台镜像同步，仓库 Skill 从可信基准分支整目录导入，控制台 Skill 在此在线新建与迭代。每个版本不可变，可在「技能包目录」中按版本引用。');
+  const intro = note('独立版本化的 Skill 资产库：内置 Skill 随平台镜像同步，仓库 Skill 从可信基准分支整目录导入，控制台 Skill 可在线新建与迭代。每个版本不可变，可在角色编辑页直接勾选引用。');
   const topActions = element('div', '', 'actions skill-library-actions');
   if (canEdit) {
     const createBtn = button('新建控制台 Skill', () => {
@@ -238,7 +238,7 @@ function roleSkillLibraryWorkspace(state, redraw, access) {
 
   if (ui.mode === 'create' && canEdit) {
     panel.append(element('h4', '新建控制台 Skill'));
-    panel.append(note('填写唯一 slug 与标准 SKILL.md（含 name、description 的 YAML frontmatter），可附带 companion 参考文件或脚本文本。创建后立即生成 v1，可在技能包目录中引用。'));
+    panel.append(note('填写唯一 slug 与标准 SKILL.md（含 name、description 的 YAML frontmatter），可附带 companion 参考文件或脚本文本。创建后生成 v1，可在角色编辑页直接勾选引用。'));
     const slugInput = input('create_skill_slug', ui.createSlug, { placeholder: '如 release-checklist', maxLength: 64 });
     slugInput.setAttribute('aria-label', 'Skill slug');
     slugInput.addEventListener('input', () => { ui.createSlug = slugInput.value; });
@@ -471,7 +471,7 @@ function roleSkillLibraryWorkspace(state, redraw, access) {
             if (ui.busy) return;
             const ok = await askConfirm({
               title: `删除 Skill「${summary.slug}」？`,
-              body: ['删除后将清除该 Skill 的所有版本。若当前激活的角色配置技能包仍在引用它，服务端将拒绝删除。'],
+              body: ['删除后将清除该 Skill 的所有版本。若当前激活的角色配置仍在引用它，服务端将拒绝删除。'],
               action: '确认删除',
               danger: true,
             });

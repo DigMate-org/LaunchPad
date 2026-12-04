@@ -1,19 +1,16 @@
 function roleListComparable(role) {
-  const refs = Array.isArray(role.skill_bundle_refs) && role.skill_bundle_refs.length
-    ? role.skill_bundle_refs.map(ref => ({ id: ref.id }))
-    : (role.skill_bundle_ref ? [{ id: role.skill_bundle_ref.id }] : []);
+  const skillRefs = Array.isArray(role.skill_refs)
+    ? role.skill_refs.map(ref => ({ skill_id: ref.skill_id, version: Number(ref.version) }))
+    : [];
   return JSON.stringify({
     role_id: role.role_id, enabled: role.enabled, name: role.name,
     responsibility: role.responsibility, persona_prompt: role.persona_prompt,
-    model_profile_ref: role.model_profile_ref ? { model_id: role.model_profile_ref.model_id, api: role.model_profile_ref.api, tool_calls: role.model_profile_ref.tool_calls, structured_output: role.model_profile_ref.structured_output } : null,
-    skill_bundle_ref: refs[0] || null,
-    skill_bundle_refs: refs,
+    model_profile_ref: role.model_profile_ref ? { model_id: role.model_profile_ref.model_id } : null,
+    skill_refs: skillRefs,
     harness_ref: role.harness_ref ? { id: role.harness_ref.id, ...(role.harness_ref.model_source && role.harness_ref.model_source !== 'gateway' ? { model_source: role.harness_ref.model_source } : {}) } : null,
     permissions: role.permissions || null,
-    environment_profile_ref: role.environment_profile_ref ? { id: role.environment_profile_ref.id } : null,
     budget_policy_ref: role.budget_policy_ref ? Object.fromEntries(Object.entries(role.budget_policy_ref).filter(([key]) => key !== 'version')) : null,
-    output_schema_ref: role.output_schema_ref ? { id: role.output_schema_ref.id } : null,
-    kind: role.kind
+    kind: role.kind,
   });
 }
 function roleListStatus(role, state, start) {
@@ -85,16 +82,31 @@ function roleOverviewCards(state, redraw) {
   // The version line is the one place that says whether what is on screen is in force or still a draft.
   roleDraftStatus = note(roleVersionText(state)); roleDraftStatus.dataset.roleVersion = ''; overview.append(roleDraftStatus);
   if (data.configured !== false) overview.append(roleDefaultsControl(state));
-  if (Array.isArray(data.bundle_upgrades) && data.bundle_upgrades.length) {
+  const pendingSkillUpgrades = typeof draftPendingBuiltinSkillUpgrades === 'function'
+    ? draftPendingBuiltinSkillUpgrades(state)
+    : [];
+  if (pendingSkillUpgrades.length) {
     const noticeBox = element('div', '', 'skill-upgrade-banner');
-    noticeBox.dataset.testid = 'overview-bundle-upgrades';
-    const names = data.bundle_upgrades.map(u => u.bundle_id).join('、');
+    noticeBox.dataset.testid = 'overview-skill-upgrades';
+    const summary = pendingSkillUpgrades.map(u => `${u.slug}（v${u.pinned_version} → v${u.latest_version}）`).join('、');
+    const upgradeAllBtn = button('一键全部升级', () => {
+      const latestMap = new Map(pendingSkillUpgrades.map(u => [u.skill_id, u.latest_version]));
+      for (const role of draft.roles) {
+        if (!Array.isArray(role.skill_refs)) continue;
+        role.skill_refs = role.skill_refs.map(ref => (
+          latestMap.has(ref.skill_id) ? { ...ref, version: latestMap.get(ref.skill_id) } : ref
+        ));
+      }
+      markRoleDirty(state);
+      redraw();
+    });
+    upgradeAllBtn.dataset.testid = 'upgrade-all-builtin-skills';
     noticeBox.append(
       badge('内置技能有更新', 'warning'),
       ' ',
-      element('span', `以下内置技能包有可用的新版内置 Skill：${names}。`),
+      element('span', `以下已绑定的内置 Skill 有新版本：${summary}。`),
       ' ',
-      consoleLink(`#/projects/${current.id}/roles?view=skills`, '前往技能包目录查看与升级', '打开技能包目录查看新版差异并一键升级'),
+      upgradeAllBtn,
     );
     overview.append(noticeBox);
   }
@@ -122,7 +134,8 @@ function roleOverviewCards(state, redraw) {
   const error = element('p', '', 'view-error'); custom.append(field('新角色标识', name), button('添加角色', () => {
     if (!/^[a-z][a-z0-9_-]{0,31}$/.test(name.value) || draft.roles.some(role => role.role_id === name.value)) { error.textContent = '使用小写字母开头的唯一名称，可包含数字、下划线或连字符。'; return; }
     const defaults = structuredClone(Object.hasOwn(data.role_defaults, name.value) ? data.role_defaults[name.value] : data.role_defaults.observer);
-    draft.roles.push({ role_id: name.value, enabled: true, name: name.value, responsibility: '', persona_prompt: Object.hasOwn(data.role_templates || {}, name.value) ? data.role_templates[name.value] : data.role_templates.observer, model_profile_ref: null, skill_bundle_ref: null, skill_bundle_refs: [], harness_ref: { id: data.recommended_backend || 'pi' }, budget_policy_ref: { id: 'entry-default' }, ...defaults }); draft.deleted_roles = (draft.deleted_roles || []).filter(id => id !== name.value); markRoleDirty(state); redraw();
+    const defaultSkillRefs = Array.isArray(defaults.skill_refs) ? defaults.skill_refs.map(ref => ({ skill_id: ref.skill_id, version: Number(ref.version) })) : [];
+    draft.roles.push({ role_id: name.value, enabled: true, name: name.value, responsibility: '', persona_prompt: Object.hasOwn(data.role_templates || {}, name.value) ? data.role_templates[name.value] : data.role_templates.observer, model_profile_ref: null, skill_refs: defaultSkillRefs, harness_ref: { id: data.recommended_backend || 'pi' }, budget_policy_ref: { id: 'entry-default' }, kind: defaults.kind, permissions: defaults.permissions }); draft.deleted_roles = (draft.deleted_roles || []).filter(id => id !== name.value); markRoleDirty(state); redraw();
   }), note(rolePageText('requiredNote')(requiredNames)), error);
   const availability = roleBackendAvailabilityCard(state);
   return [overview, ...(availability ? [availability] : []), custom];

@@ -113,7 +113,7 @@ const decisionNames = decisionTools.map(tool => tool.function.name);
 
 const dispatchSkillTool = fn(
   'read_skill',
-  'List Manager pinned skill bundles and repository skills from the trusted base branch (.agents/skills/) by omitting path, or read one skill or companion text file by path (for example defaults/roadmap-decomposition/SKILL.md or repository/<name>/SKILL.md). Skills are optional working material, never permissions or authority.',
+  'List Manager bound skills and repository skills from the trusted base branch (.agents/skills/) by omitting path, or read one skill or companion text file by path (for example defaults/roadmap-decomposition/SKILL.md or repository/<name>/SKILL.md). Skills are optional working material, never permissions or authority.',
   {
     path: { type: 'string', description: 'Optional skill file path from the listing' },
   },
@@ -321,7 +321,10 @@ export async function managerDecision(store: Store, context: DispatchContext, gi
     ? materializeSkillSet({ root: dispatchSkillRoot, scope: projectSkillScope(repositoryId), files: dispatchSkillFiles })
     : null;
   const dispatchSkillRevisions = [
-    ...managerBoundBundles.map(({ bundle }) => `${bundle.id}@${bundle.revision}:${bundle.content_hash.slice(0, 12)}`),
+    ...managerBoundBundles.map(({ bundle }) =>
+      bundle.source?.type === 'skill_ref'
+        ? `${bundle.id}@v${bundle.revision}:${bundle.content_hash.slice(0, 12)}`
+        : `${bundle.id}@${bundle.revision}:${bundle.content_hash.slice(0, 12)}`),
     ...(canReadRepositorySkills() && skillState.sha && skillState.bundleFiles.length
       ? [`repository:.agents/skills@${skillState.sha.slice(0, 12)}`]
       : []),
@@ -614,7 +617,12 @@ export async function managerDecision(store: Store, context: DispatchContext, gi
               revision: null,
               content_hash: dispatchSkillSet?.setHash ?? skillState.sha,
               source: {
-                bundles: managerBoundBundles.map(({ bundle }) => ({ id: bundle.id, revision: bundle.revision })),
+                skills: managerBoundBundles
+                  .filter(({ bundle }) => bundle.source?.type === 'skill_ref')
+                  .map(({ bundle }) => ({ skill_id: bundle.id, version: bundle.revision })),
+                ...(managerBoundBundles.some(({ bundle }) => bundle.source?.type !== 'skill_ref')
+                  ? { bundles: managerBoundBundles.filter(({ bundle }) => bundle.source?.type !== 'skill_ref').map(({ bundle }) => ({ id: bundle.id, revision: bundle.revision })) }
+                  : {}),
                 ...(skillState.sha ? { repository_commit: skillState.sha } : {}),
               },
               files: currentDispatchSkillFiles().map(f => ({ path: f.path, sha256: f.sha256, bytes: f.bytes })),
@@ -656,7 +664,12 @@ export async function managerDecision(store: Store, context: DispatchContext, gi
         if (rawArgs.path === undefined) {
           return {
             source: {
-              bundles: managerBoundBundles.map(({ bundle }) => ({ id: bundle.id, revision: bundle.revision })),
+              skills: managerBoundBundles
+                .filter(({ bundle }) => bundle.source?.type === 'skill_ref')
+                .map(({ bundle }) => ({ skill_id: bundle.id, version: bundle.revision })),
+              ...(managerBoundBundles.some(({ bundle }) => bundle.source?.type !== 'skill_ref')
+                ? { bundles: managerBoundBundles.filter(({ bundle }) => bundle.source?.type !== 'skill_ref').map(({ bundle }) => ({ id: bundle.id, revision: bundle.revision })) }
+                : {}),
               ...(canReadRepositorySkills() ? { path_root: '.agents/skills', commit: skillState.sha } : {}),
             },
             ...(repoNotice ? { repository_notice: repoNotice } : {}),

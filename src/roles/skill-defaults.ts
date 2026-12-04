@@ -158,16 +158,29 @@ export function roleSkills(
   const files = composeRoleSkillFiles(boundBundles, autoFiles);
   if (!files.length) return null;
   const listing = files.map(({ path, sha256, bytes }) => ({ path, sha256, bytes }));
-  const source = {
-    type: 'role_skills',
-    role: role.id,
-    bundles: boundBundles.map(({ bundle }) => ({
+  const directSkills = boundBundles
+    .filter(({ bundle }) => bundle.source?.type === 'skill_ref')
+    .map(({ bundle }) => ({
+      skill_id: String(bundle.source.skill_id ?? bundle.id),
+      version: Number(bundle.source.version ?? bundle.revision),
+      slug: String(bundle.source.slug ?? ''),
+      origin: String(bundle.source.skill_origin ?? (bundle.source.origin === 'builtin' ? 'builtin' : 'console')),
+      content_hash: bundle.content_hash,
+    }));
+  const legacyBundles = boundBundles
+    .filter(({ bundle }) => bundle.source?.type !== 'skill_ref')
+    .map(({ bundle }) => ({
       id: bundle.id,
       revision: bundle.revision,
       content_hash: bundle.content_hash,
       origin: bundle.source?.origin === 'builtin' ? 'builtin' : 'project',
       source: bundle.source,
-    })),
+    }));
+  const source = {
+    type: 'role_skills',
+    role: role.id,
+    ...(directSkills.length ? { skills: directSkills } : {}),
+    ...(legacyBundles.length ? { bundles: legacyBundles } : {}),
     ...(autoFiles.length ? { repository: { commit: repositorySource?.sha ?? null, path_prefix: 'repository/', source_path_root: '.agents/skills/' } } : {}),
   };
   const content_hash = hash(JSON.stringify({ source, files: listing })), id = '@role-skills/' + role.id;

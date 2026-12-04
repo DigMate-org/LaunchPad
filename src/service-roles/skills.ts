@@ -1,12 +1,18 @@
 import { createHash } from 'node:crypto';
 import type { Store } from '../storage/database.js';
 import { fail, type Json } from '../core/security.js';
+import { readBuiltinSkillDirectory } from '../roles/builtin-skills.js';
 import {
-  defaultServiceRoleBundleIds,
-  filterBundlesForChannel,
+  builtinSkillId,
+  classifySkillBlob,
+  getSkillVersion,
+  validateSkillFiles,
+} from '../roles/skill-library.js';
+import {
+  defaultServiceRoleSkillSlugs,
+  filterSkillsForChannel,
   loadBuiltinBundles,
-  resolveBuiltinBundle,
-  serviceBuiltinBundles,
+  serviceBuiltinSkills,
   type ServiceChannelKind,
 } from '../roles/builtin-bundles.js';
 import type { SkillStoreFile } from '../roles/skill-store.js';
@@ -19,26 +25,24 @@ export interface ResolvedServiceSkillMeta {
   version: number;
   name: string;
   description: string;
-  bundle_id: string;
 }
 
 export interface ResolvedServiceSkills {
-  bundleIds: string[];
+  skillIds: string[];
   skills: ResolvedServiceSkillMeta[];
   files: SkillStoreFile[];
   revisions: string[];
 }
 
-export interface ServiceSkillBundleCatalogItem {
+export interface ServiceSkillCatalogItem {
   id: string;
+  skill_id: string;
   name: string;
   description: string;
-  skills: string[];
   channels: ServiceChannelKind[] | null;
 }
 
-/** Parses nullable JSON column `skill_bundle_ids` (`null` means follow built-in defaults from `skills/bundles.json`). */
-export function parseStoredServiceSkillBundles(raw: unknown): string[] | null {
+function parseJsonStringArray(raw: unknown): string[] | null {
   if (raw === null || raw === undefined || raw === '') return null;
   if (Array.isArray(raw)) return raw.filter((id): id is string => typeof id === 'string');
   if (typeof raw !== 'string') return null;
@@ -50,89 +54,176 @@ export function parseStoredServiceSkillBundles(raw: unknown): string[] | null {
   }
 }
 
-/** Validates admin-submitted `skill_bundle_ids` (`null` restores defaults; otherwise deduplicated known built-in bundle IDs). */
-export function validateServiceSkillBundleIds(input: unknown, field = 'skill_bundle_ids'): string[] | null {
-  if (input === null) return null;
-  if (!Array.isArray(input) || input.length > 16) fail(400, 'invalid_skill_bundles', field);
-  const validIds = new Set(loadBuiltinBundles().map(b => b.id));
+/**
+ * Expands direct skill slugs (or `builtin:<slug>`) and any legacy built-in bundle IDs (e.g. `ci-gates`, `dev-practices`)
+ * into deduplicated direct built-in skill slugs.
+ */
+export function expandServiceSkillIds(rawIds: readonly string[]): string[] {
+  const validSkills = new Set(serviceBuiltinSkills().map(s => s.id));
+  const bundleById = new Map(loadBuiltinBundles().map(b => [b.id, b]));
   const out: string[] = [];
-  for (let i = 0; i < (input as unknown[]).length; i++) {
-    const item = (input as unknown[])[i];
-    if (typeof item !== 'string' || !validIds.has(item)) fail(400, 'skill_bundle_not_found', `${field}[${i}]`);
-    if (!out.includes(item as string)) out.push(item as string);
+  const add = (slug: string) => {
+    if (validSkills.has(slug) && !out.includes(slug)) out.push(slug);
+  };
+  for (const raw of rawIds) {
+    const trimmed = String(raw ?? '').trim();
+    if (!trimmed) continue;
+    const stripped = trimmed.startsWith('builtin:') ? trimmed.slice('builtin:'.length) : trimmed;
+    if (validSkills.has(stripped)) {
+      add(stripped);
+      continue;
+    }
+    const bundle = bundleById.get(trimmed);
+    if (bundle) {
+      for (const slug of bundle.skills) add(slug);
+    }
   }
   return out;
 }
 
-/** Built-in skill bundle catalog exposed to management assistant and Feishu group binding settings. */
-export function serviceSkillBundleCatalog(): ServiceSkillBundleCatalogItem[] {
-  return serviceBuiltinBundles().map(b => ({
-    id: b.id,
-    name: b.name,
-    description: b.description,
-    skills: b.skills,
-    channels: b.channels ?? null,
+/**
+ * Reads stored direct `skill_ids`, falling back seamlessly to legacy `skill_bundle_ids` (expanding bundle IDs to skill slugs)
+ * so untouched upgraded rows preserve their exact effective skills without bumping revisions or fences.
+ * Returns `null` when both are unset (follow built-in defaults).
+ */
+export function parseStoredServiceSkillIds(skillIdsRaw: unknown, legacyBundleIdsRaw?: unknown): string[] | null {
+  const direct = parseJsonStringArray(skillIdsRaw);
+  if (direct !== null) return expandServiceSkillIds(direct);
+  const legacy = parseJsonStringArray(legacyBundleIdsRaw);
+  if (legacy !== null) return expandServiceSkillIds(legacy);
+  return null;
+}
+
+/** Legacy parser kept for backward-compatible callers reading raw `skill_bundle_ids`. */
+export function parseStoredServiceSkillBundles(raw: unknown): string[] | null {
+  return parseJsonStringArray(raw);
+}
+
+/** Validates admin-submitted direct `skill_ids` (`null` restores defaults; otherwise deduplicated built-in service skill slugs). */
+export function validateServiceSkillIds(input: unknown, field = 'skill_ids'): string[] | null {
+  if (input === null) return null;
+  if (!Array.isArray(input) || input.length > 32) fail(400, 'invalid_skills', field);
+  const validSlugs = new Set(serviceBuiltinSkills().map(s => s.id));
+  const out: string[] = [];
+  for (let i = 0; i < (input as unknown[]).length; i++) {
+    const item = (input as unknown[])[i];
+    if (typeof item !== 'string') fail(400, 'skill_not_found', `${field}[${i}]`);
+    const slug = (item as string).startsWith('builtin:') ? (item as string).slice('builtin:'.length) : (item as string);
+    if (!validSlugs.has(slug)) fail(400, 'skill_not_found', `${field}[${i}]`);
+    if (!out.includes(slug)) out.push(slug);
+  }
+  return out;
+}
+
+/** Validates legacy admin-submitted `skill_bundle_ids` (`null` restores defaults; otherwise expands known bundle IDs into direct skill slugs). */
+export function validateServiceSkillBundleIds(input: unknown, field = 'skill_bundle_ids'): string[] | null {
+  if (input === null) return null;
+  if (!Array.isArray(input) || input.length > 16) fail(400, 'invalid_skill_bundles', field);
+  const bundleById = new Map(loadBuiltinBundles().map(b => [b.id, b]));
+  const out: string[] = [];
+  for (let i = 0; i < (input as unknown[]).length; i++) {
+    const item = (input as unknown[])[i];
+    if (typeof item !== 'string' || !bundleById.has(item)) fail(400, 'skill_bundle_not_found', `${field}[${i}]`);
+    for (const slug of bundleById.get(item as string)!.skills) {
+      if (!out.includes(slug)) out.push(slug);
+    }
+  }
+  return out;
+}
+
+/** Built-in service skill catalog exposed directly to management assistant and Feishu group binding settings. */
+export function serviceSkillCatalog(): ServiceSkillCatalogItem[] {
+  return serviceBuiltinSkills().map(s => ({
+    id: s.id,
+    skill_id: s.skill_id,
+    name: s.name,
+    description: s.description,
+    channels: s.channels,
   }));
 }
 
-/**
- * Resolves the active skill set for a service role (`management-assistant` or `group-assistant`) on a given channel.
- * - `configuredBundleIds === null` follows `skills/bundles.json` default bindings for that role.
- * - Bundles restricted to specific channels (e.g. `feishu-cards` -> `['feishu']`) are filtered out automatically on `web` turns.
- */
-export function resolveServiceRoleSkills(
+function loadServiceSkillFiles(
   store: Store | undefined,
-  configuredBundleIds: readonly string[] | null | undefined,
-  serviceRoleId: string,
-  channel: ServiceChannelKind,
-): ResolvedServiceSkills {
-  const requested = configuredBundleIds == null
-    ? defaultServiceRoleBundleIds(serviceRoleId)
-    : [...configuredBundleIds];
-  const activeBundles = filterBundlesForChannel(requested, channel);
-
-  const seenSlugs = new Set<string>();
-  const skills: ResolvedServiceSkillMeta[] = [];
-  const files: SkillStoreFile[] = [];
-  const revisions: string[] = [];
-
-  for (const spec of activeBundles) {
-    const resolved = resolveBuiltinBundle(store, spec);
-    for (const item of resolved.source.items) {
-      if (seenSlugs.has(item.slug)) continue;
-      seenSlugs.add(item.slug);
-      const skillFiles = resolved.fullFiles.filter(f => f.path.startsWith(`${item.slug}/`) && f.path !== `${item.slug}/LICENSE`);
-      const md = skillFiles.find(f => f.path === `${item.slug}/SKILL.md`)?.content ?? '';
-      const front = /^---\r?\n([\s\S]*?)\r?\n---/.exec(md)?.[1] ?? '';
-      const name = /^name:\s*(.+)$/m.exec(front)?.[1]?.trim().replace(/^['"]|['"]$/g, '') || item.slug;
-      const description = /^description:\s*(.+)$/m.exec(front)?.[1]?.trim().replace(/^['"]|['"]$/g, '') || '';
-      skills.push({
-        slug: item.slug,
-        skill_id: item.skill_id,
-        version: item.version,
-        name,
-        description,
-        bundle_id: spec.id,
-      });
-      for (const f of skillFiles) {
-        files.push({
-          path: f.path,
+  slug: string,
+): { skill_id: string; version: number; files: SkillStoreFile[] } {
+  const id = builtinSkillId(slug);
+  if (store && store.hasTable('skills')) {
+    const row = store.get("SELECT latest_version FROM skills WHERE id=? AND scope_kind='builtin'", id);
+    if (row) {
+      const latest = Number(row.latest_version);
+      const resolved = getSkillVersion(store, '__builtin__', id, latest);
+      const files: SkillStoreFile[] = resolved.version.files
+        .filter(f => f.path !== 'LICENSE')
+        .map(f => ({
+          path: `${slug}/${f.path}`,
           content: f.content,
           sha256: f.sha256,
           bytes: f.bytes,
           ...(f.encoding === 'base64' ? { encoding: 'base64' as const } : {}),
           ...(f.executable ? { executable: true } : {}),
-        });
-      }
-      const digest = createHash('sha256')
-        .update(JSON.stringify(skillFiles.map(f => [f.path, f.sha256])))
-        .digest('hex')
-        .slice(0, 16);
-      revisions.push(`${item.skill_id}@v${item.version}:${digest}`);
+        }));
+      return { skill_id: id, version: latest, files };
     }
   }
+  const rawEntries = readBuiltinSkillDirectory(slug);
+  const inputs = rawEntries.map(entry => classifySkillBlob(entry.path, entry.data, entry.executable));
+  const validated = validateSkillFiles(inputs, { field: `builtin:${slug}` });
+  const files: SkillStoreFile[] = validated.files
+    .filter(f => f.path !== 'LICENSE')
+    .map(f => ({
+      path: `${slug}/${f.path}`,
+      content: f.content,
+      sha256: f.sha256,
+      bytes: f.bytes,
+      ...(f.encoding === 'base64' ? { encoding: 'base64' as const } : {}),
+      ...(f.executable ? { executable: true } : {}),
+    }));
+  return { skill_id: id, version: 1, files };
+}
+
+/**
+ * Resolves the active skill set for a service role (`management-assistant` or `group-assistant`) on a given channel.
+ * - `configuredSkillIds === null` follows default bindings from `skills/bundles.json` for that role.
+ * - Accepts both direct skill slugs and legacy bundle IDs seamlessly.
+ * - Skills restricted to specific channels (e.g. `feishu-cards` -> `['feishu']`) are filtered out automatically on `web` turns.
+ */
+export function resolveServiceRoleSkills(
+  store: Store | undefined,
+  configuredSkillIds: readonly string[] | null | undefined,
+  serviceRoleId: string,
+  channel: ServiceChannelKind,
+): ResolvedServiceSkills {
+  const requested = configuredSkillIds == null
+    ? defaultServiceRoleSkillSlugs(serviceRoleId)
+    : expandServiceSkillIds(configuredSkillIds);
+  const activeSpecs = filterSkillsForChannel(requested, channel);
+
+  const skills: ResolvedServiceSkillMeta[] = [];
+  const files: SkillStoreFile[] = [];
+  const revisions: string[] = [];
+
+  for (const spec of activeSpecs) {
+    const loaded = loadServiceSkillFiles(store, spec.id);
+    const md = loaded.files.find(f => f.path === `${spec.id}/SKILL.md`)?.content ?? '';
+    const front = /^---\r?\n([\s\S]*?)\r?\n---/.exec(md)?.[1] ?? '';
+    const name = /^name:\s*(.+)$/m.exec(front)?.[1]?.trim().replace(/^['"]|['"]$/g, '') || spec.id;
+    const description = /^description:\s*(.+)$/m.exec(front)?.[1]?.trim().replace(/^['"]|['"]$/g, '') || '';
+    skills.push({
+      slug: spec.id,
+      skill_id: loaded.skill_id,
+      version: loaded.version,
+      name,
+      description,
+    });
+    for (const f of loaded.files) files.push(f);
+    const digest = createHash('sha256')
+      .update(JSON.stringify(loaded.files.map(f => [f.path, f.sha256])))
+      .digest('hex')
+      .slice(0, 16);
+    revisions.push(`${loaded.skill_id}@v${loaded.version}:${digest}`);
+  }
   files.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
-  return { bundleIds: activeBundles.map(b => b.id), skills, files, revisions };
+  return { skillIds: activeSpecs.map(s => s.id), skills, files, revisions };
 }
 
 export function makeReadSkillTool(resolved: ResolvedServiceSkills) {

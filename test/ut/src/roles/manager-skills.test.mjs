@@ -39,14 +39,14 @@ const bindManagerWithPlanning = (s, bundle) => saveConfiguration(s, 'r', {
   roles: [{ role_id: 'manager', skill_bundle_refs: [{ id: 'planning' }, { id: bundle.id }] }],
 }, 'fixture');
 
-test('default projects explicitly bind built-in skill bundles per role without writing previews or changing prompts (#1359)', t => {
+test('default projects directly bind built-in skill_refs per role without writing previews or changing prompts (#1359, #1555)', t => {
   const s = fixture(t), before = roleConfiguration(s, 'r');
-  assert.deepEqual(before.skills.map(b => b.id), ['planning', 'ci-gates', 'dev-practices']);
-  assert.deepEqual(before.roles.find(r => r.role_id === 'manager').skill_bundle_refs.map(r => r.id), ['planning', 'ci-gates']);
-  assert.deepEqual(before.roles.find(r => r.role_id === 'dev').skill_bundle_refs.map(r => r.id), ['ci-gates', 'dev-practices']);
-  assert.deepEqual(before.roles.find(r => r.role_id === 'reviewer').skill_bundle_refs.map(r => r.id), ['ci-gates']);
-  assert.deepEqual(before.roles.find(r => r.role_id === 'test').skill_bundle_refs.map(r => r.id), ['dev-practices']);
-  assert.deepEqual(before.roles.find(r => r.role_id === 'qa').skill_bundle_refs, []);
+  assert.deepEqual(before.skills, []);
+  assert.deepEqual(before.roles.find(r => r.role_id === 'manager').skill_refs.map(r => r.slug), ['roadmap-decomposition', 'layered-ci-gates']);
+  assert.deepEqual(before.roles.find(r => r.role_id === 'dev').skill_refs.map(r => r.slug), ['layered-ci-gates', 'test-driven-development', 'systematic-debugging']);
+  assert.deepEqual(before.roles.find(r => r.role_id === 'reviewer').skill_refs.map(r => r.slug), ['layered-ci-gates']);
+  assert.deepEqual(before.roles.find(r => r.role_id === 'test').skill_refs.map(r => r.slug), ['test-driven-development', 'systematic-debugging']);
+  assert.deepEqual(before.roles.find(r => r.role_id === 'qa').skill_refs, []);
 
   const preview = resolve(s, { persist: false });
   assert.ok(preview.snapshot.skills.files.some(f => f.path === 'defaults/roadmap-decomposition/SKILL.md'));
@@ -60,23 +60,24 @@ test('default projects explicitly bind built-in skill bundles per role without w
   assert.ok(!persisted.system.includes('Progressive roadmap decomposition'), 'body stays out of the system prompt');
   assert.deepEqual(roleConfiguration(s, 'r'), before);
 
-  // Saving without skills freezes the built-in bundles and keeps default bindings intact.
+  // Saving without skills keeps direct built-in skill_refs pinned without creating legacy bundle objects.
   const saved = saveConfiguration(s, 'r', { expected_revision: 0, roles: [{ role_id: 'manager', harness_ref: { id: 'pi' } }] }, 'fixture');
   const stored = s.get("SELECT value FROM settings WHERE key='roles:r'").value;
-  assert.deepEqual(saved.roles.find(r => r.role_id === 'manager').skill_bundle_refs.map(r => r.id), ['planning', 'ci-gates']);
+  assert.deepEqual(saved.skills, []);
+  assert.deepEqual(saved.roles.find(r => r.role_id === 'manager').skill_refs.map(r => r.slug), ['roadmap-decomposition', 'layered-ci-gates']);
   const current = resolve(s);
   assert.ok(current.snapshot.skills);
   assert.equal(s.get("SELECT value FROM settings WHERE key='roles:r'").value, stored);
 
-  // Dev receives dev-practices + ci-gates explicitly; QA has no skills by default.
+  // Dev receives layered-ci-gates + TDD + systematic-debugging explicitly; QA has no skills by default.
   const devSnap = resolveRole(s, 'r', 'dev', 'development.issue').snapshot.skills;
   assert.ok(devSnap.files.some(f => f.path === 'defaults/test-driven-development/SKILL.md'));
   assert.ok(devSnap.files.some(f => f.path === 'defaults/systematic-debugging/SKILL.md'));
   assert.ok(devSnap.files.some(f => f.path === 'defaults/layered-ci-gates/SKILL.md'));
   assert.equal(resolveRole(s, 'r', 'qa', 'development.issue').snapshot.skills, null);
 
-  // Explicitly unbinding all bundles from Manager removes built-in skills (no hidden hardcoded fallback).
-  saveConfiguration(s, 'r', { expected_revision: saved.revision, roles: [{ role_id: 'manager', skill_bundle_refs: [] }] }, 'fixture');
+  // Explicitly clearing skill_refs on Manager removes built-in skills (no hidden hardcoded fallback).
+  saveConfiguration(s, 'r', { expected_revision: saved.revision, roles: [{ role_id: 'manager', skill_refs: [] }] }, 'fixture');
   assert.equal(resolve(s).snapshot.skills, null);
 });
 
@@ -117,18 +118,17 @@ test('native Pi discovers built-in bundle skills beside a project root SKILL and
   assert.deepEqual(loaded.skills.map(s => s.name).sort(), ['project', 'roadmap-decomposition']);
 });
 
-test('repository skill roots stay discoverable beside built-in bundles rather than hiding below .agents', async t => {
+test('repository skill roots stay discoverable beside built-in direct skill_refs rather than hiding below .agents', async t => {
   const s = fixture(t), path = '.agents/skills/team/SKILL.md', content = '---\nname: team\ndescription: Team guidance.\n---\nProject guidance.';
   const { createHash } = await import('node:crypto'), sha256 = createHash('sha256').update(content).digest('hex');
   const files = [{ path, content, sha256, bytes: Buffer.byteLength(content) }], ref = { id: 'repo', revision: 1, content_hash: 'pinned-repository-files' };
   const config = roleConfiguration(s, 'r'), bundle = { ...ref, source: { type: 'repository', commit: 'a'.repeat(40), paths: [path] }, files: files.map(({ content, ...f }) => f) };
   s.run('INSERT INTO skill_bundle_revisions VALUES(?,?,?,?,?,?,?)', 'r', ref.id, 1, JSON.stringify(bundle.source), JSON.stringify(files), ref.content_hash, 'now');
-  const planningBundle = config.skills.find(b => b.id === 'planning');
-  const planningRef = { id: planningBundle.id, revision: planningBundle.revision, content_hash: planningBundle.content_hash };
+  const managerDefaults = config.roles.find(r => r.role_id === 'manager').skill_refs.filter(sr => sr.slug === 'roadmap-decomposition');
   const configuration = {
     ...config,
-    skills: [planningBundle, bundle],
-    roles: config.roles.map(r => r.role_id === 'manager' ? { ...r, skill_bundle_ref: planningRef, skill_bundle_refs: [planningRef, ref] } : r),
+    skills: [bundle],
+    roles: config.roles.map(r => r.role_id === 'manager' ? { ...r, skill_refs: managerDefaults, skill_bundle_ref: ref, skill_bundle_refs: [ref] } : r),
   };
   const resolved = resolve(s, { configuration }), root = await mkdtemp(join(tmpdir(), 'manager-repo-skills-'));
   t.after(() => rm(root, { recursive: true, force: true }));

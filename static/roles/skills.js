@@ -1,13 +1,19 @@
-function roleBundleIds(role) {
-  if (Array.isArray(role.skill_bundle_refs) && role.skill_bundle_refs.length) {
-    return role.skill_bundle_refs.map(ref => ref.id).filter(Boolean);
-  }
-  return role.skill_bundle_ref?.id ? [role.skill_bundle_ref.id] : [];
+function roleSkillRefs(role) {
+  return Array.isArray(role.skill_refs)
+    ? role.skill_refs.filter(ref => ref && typeof ref.skill_id === 'string' && Number.isSafeInteger(Number(ref.version)))
+    : [];
 }
-function setRoleBundleIds(role, ids) {
-  const unique = [...new Set(ids.filter(Boolean))];
-  role.skill_bundle_refs = unique.map(id => ({ id }));
-  role.skill_bundle_ref = unique.length ? { id: unique[0] } : null;
+function setRoleSkillRefs(role, refs) {
+  const out = [];
+  const seen = new Set();
+  for (const ref of refs) {
+    if (!ref || typeof ref.skill_id !== 'string') continue;
+    const version = Number(ref.version) || 1;
+    if (seen.has(ref.skill_id)) continue;
+    seen.add(ref.skill_id);
+    out.push({ skill_id: ref.skill_id, version });
+  }
+  role.skill_refs = out;
 }
 function skillLibraryMap(state) {
   return new Map((state.skillLibrary?.skills || []).map(skill => [skill.id, skill]));
@@ -18,59 +24,83 @@ function skillIdToSlug(skillId, byId) {
   const parts = String(skillId || '').split(':');
   return parts[parts.length - 1] || String(skillId || '');
 }
-function bundleDisplayName(bundle, state) {
-  if (bundle.name) return `${bundle.name}（${bundle.id}）`;
-  const bi = (state.data.builtin_bundles || []).find(entry => entry.id === bundle.id);
-  return bi ? `${bi.name}（${bundle.id}）` : bundle.id;
+function latestSkillVersion(skillId, state) {
+  const meta = skillLibraryMap(state).get(skillId);
+  if (meta && Number.isSafeInteger(Number(meta.latest_version))) return Number(meta.latest_version);
+  const up = (state.data.skill_upgrades || []).find(entry => entry.skill_id === skillId);
+  if (up && Number.isSafeInteger(Number(up.latest_version))) return Number(up.latest_version);
+  return 1;
 }
-const bundleOriginBadges = {
-  builtin: ['内置', 'info'],
-  builtin_modified: ['内置·已修改', 'warning'],
-  project: ['项目', ''],
-};
+function rolePendingSkillUpgrades(role, state) {
+  const byId = skillLibraryMap(state);
+  const serverById = new Map((state.data.skill_upgrades || []).map(u => [u.skill_id, u]));
+  const upgrades = [];
+  for (const ref of roleSkillRefs(role)) {
+    if (!String(ref.skill_id).startsWith('builtin:')) continue;
+    const libMeta = byId.get(ref.skill_id);
+    const serverMeta = serverById.get(ref.skill_id);
+    const latest = Math.max(Number(libMeta?.latest_version || 0), Number(serverMeta?.latest_version || 0));
+    const pinned = Number(ref.version || 0);
+    if (latest > pinned) {
+      upgrades.push({
+        skill_id: ref.skill_id,
+        slug: libMeta?.slug || serverMeta?.slug || skillIdToSlug(ref.skill_id, byId),
+        name: libMeta?.name || serverMeta?.name || skillIdToSlug(ref.skill_id, byId),
+        pinned_version: pinned,
+        latest_version: latest,
+      });
+    }
+  }
+  return upgrades;
+}
+function draftPendingBuiltinSkillUpgrades(state) {
+  if (state.data.configured === false) return [];
+  const grouped = new Map();
+  for (const role of state.draft?.roles || []) {
+    for (const up of rolePendingSkillUpgrades(role, state)) {
+      const existing = grouped.get(up.skill_id);
+      if (existing) {
+        if (!existing.role_ids.includes(role.role_id)) existing.role_ids.push(role.role_id);
+        if (up.pinned_version < existing.pinned_version) existing.pinned_version = up.pinned_version;
+      } else {
+        grouped.set(up.skill_id, { ...up, role_ids: [role.role_id] });
+      }
+    }
+  }
+  return [...grouped.values()];
+}
 function roleEffectiveSkillsPreview(role, state) {
   const box = element('section', '', 'role-effective-skills');
   box.dataset.testid = 'role-effective-skills';
   box.setAttribute('aria-label', '角色生效技能预览');
-  box.append(element('h5', '当前草稿生效技能预览'));
+  box.append(element('h5', '当前草稿生效技能'));
   const byId = skillLibraryMap(state);
-  const boundIds = roleBundleIds(role);
+  const refs = roleSkillRefs(role);
   const bySlug = new Map();
   const entries = [];
   const conflicts = [];
 
-  for (const bid of boundIds) {
-    const bundle = state.draft.skills.find(entry => entry.id === bid);
-    if (!bundle) continue;
-    if (bundle.source?.type === 'library') {
-      for (const item of bundle.source.items || []) {
-        const meta = byId.get(item.skill_id);
-        const slug = skillIdToSlug(item.skill_id, byId);
-        const prior = bySlug.get(slug);
-        if (prior && (prior.skill_id !== item.skill_id || prior.version !== item.version)) {
-          conflicts.push({ slug, a: prior, b: { bundleId: bid, skill_id: item.skill_id, version: item.version } });
-        } else if (!prior) {
-          bySlug.set(slug, { bundleId: bid, skill_id: item.skill_id, version: item.version });
-        }
-        entries.push({
-          title: meta?.name || slug,
-          slug,
-          origin: meta?.origin || (String(item.skill_id).startsWith('builtin:') ? 'builtin' : 'console'),
-          detail: `v${item.version} · 来自技能包 ${bid}`,
-        });
-      }
-    } else if (bundle.source?.type === 'repository') {
-      const count = (bundle.source.paths || []).length;
-      entries.push({ title: bid, slug: bid, origin: 'repository', detail: `固定仓库提交 ${String(bundle.source.commit || '').slice(0, 8)}（${count} 文件）` });
-    } else {
-      const count = (bundle.source?.files || []).length;
-      entries.push({ title: bid, slug: bid, origin: 'console', detail: `控制台自定义文件（${count} 文件）` });
+  for (const ref of refs) {
+    const meta = byId.get(ref.skill_id);
+    const slug = skillIdToSlug(ref.skill_id, byId);
+    const origin = meta?.origin || (String(ref.skill_id).startsWith('builtin:') ? 'builtin' : String(ref.skill_id).startsWith('repository:') ? 'repository' : 'console');
+    const prior = bySlug.get(slug);
+    if (prior && (prior.skill_id !== ref.skill_id || prior.version !== ref.version)) {
+      conflicts.push({ slug, a: prior, b: { skill_id: ref.skill_id, version: ref.version } });
+    } else if (!prior) {
+      bySlug.set(slug, { skill_id: ref.skill_id, version: ref.version });
     }
+    entries.push({
+      title: meta?.name || slug,
+      slug,
+      origin,
+      detail: `v${ref.version}`,
+    });
   }
 
   if (conflicts.length) {
     for (const c of conflicts) {
-      const alert = element('p', `检测到同名 Skill 版本冲突：${c.slug} 同时被技能包「${c.a.bundleId}」（${c.a.skill_id}@v${c.a.version}）和「${c.b.bundleId}」（${c.b.skill_id}@v${c.b.version}）引用。保存时服务端将拒绝，请统一版本或取消其中一个技能包。`, 'view-error');
+      const alert = element('p', `检测到同名 Skill 冲突：${c.slug} 同时勾选了 ${c.a.skill_id}@v${c.a.version} 和 ${c.b.skill_id}@v${c.b.version}，请只保留一个后再保存。`, 'view-error');
       alert.setAttribute('role', 'alert');
       box.append(alert);
     }
@@ -87,49 +117,152 @@ function roleEffectiveSkillsPreview(role, state) {
     }
     box.append(ul);
   } else {
-    box.append(note('当前未绑定任何显式技能包。'));
+    box.append(note('当前未勾选显式 Skill。'));
   }
 
   if (role.role_id === 'qa') {
-    box.append(note('独立 QA 保持干净上下文，不自动叠加仓库 .agents/skills/，仅加载上方显式绑定的技能包。'));
+    box.append(note('独立 QA 不自动叠加仓库 .agents/skills/，仅加载上方勾选的 Skill。'));
   } else {
     const repoPaths = (state.data.skill_sources?.repository?.paths || []).filter(p => p.endsWith('/SKILL.md'));
     if (repoPaths.length) {
       const dirs = repoPaths.map(p => p.replace(/\/SKILL\.md$/, '')).join('、');
-      box.append(note(`运行时还将自动叠加可信基准分支的仓库 Skill（${dirs}）；同名 Skill 以显式绑定的项目技能包优先。`));
+      box.append(note(`运行时还将自动叠加可信基准分支的仓库 Skill（${dirs}）；同名以显式勾选优先。`));
     } else {
-      box.append(note('运行时会自动叠加可信基准分支的 .agents/skills/（如有）；未合入外部 PR 检出不会自动加载仓库 Skill。'));
+      box.append(note('运行时会自动叠加可信基准分支的 .agents/skills/（如有）。'));
     }
   }
   return box;
 }
-function roleSkillBundlePicker(role, state, redraw) {
+function roleSkillPicker(role, state, redraw) {
   const wrap = element('div', '', 'role-skill-picker-wrap');
-  const group = element('fieldset', '', 'role-choices role-skill-bundles');
-  group.dataset.testid = 'role-skill-bundles';
-  group.append(element('legend', role.role_id + ' 技能包'));
-  const selected = new Set(roleBundleIds(role));
-  if (!state.draft.skills.length) {
-    group.append(note('当前项目还没有技能包，请前往「技能包目录」创建或恢复内置默认。'));
+  const group = element('fieldset', '', 'role-choices role-skills');
+  group.dataset.testid = 'role-skills';
+  group.append(element('legend', role.role_id + ' 技能'));
+
+  const byId = skillLibraryMap(state);
+  const refs = roleSkillRefs(role);
+  const refById = new Map(refs.map(ref => [ref.skill_id, ref]));
+  const presets = Array.isArray(state.data.skill_presets) ? state.data.skill_presets : [];
+
+  if (presets.length) {
+    const presetBar = element('div', '', 'role-skill-presets');
+    presetBar.dataset.testid = 'role-skill-presets';
+    presetBar.append(element('span', '一键勾选推荐技能：', 'muted'));
+    for (const preset of presets) {
+      const btn = button(preset.name, () => {
+        const next = [...roleSkillRefs(role)];
+        const presetSlugs = new Set(preset.skills || []);
+        const filtered = next.filter(ref => !presetSlugs.has(skillIdToSlug(ref.skill_id, byId)));
+        for (const sid of preset.skill_ids || []) {
+          filtered.push({ skill_id: sid, version: latestSkillVersion(sid, state) });
+        }
+        setRoleSkillRefs(role, filtered);
+        markRoleDirty(state);
+        redraw();
+      }, 'quiet');
+      btn.dataset.skillPreset = preset.id;
+      if (preset.description) btn.title = preset.description;
+      presetBar.append(btn);
+    }
+    const defaultRoleSkills = state.data.role_defaults?.[role.role_id]?.skill_refs;
+    if (Array.isArray(defaultRoleSkills) && defaultRoleSkills.length) {
+      const restoreDefaultBtn = button('恢复本角色默认', () => {
+        setRoleSkillRefs(role, defaultRoleSkills.map(ref => ({
+          skill_id: ref.skill_id,
+          version: latestSkillVersion(ref.skill_id, state),
+        })));
+        markRoleDirty(state);
+        redraw();
+      }, 'quiet');
+      restoreDefaultBtn.dataset.testid = 'restore-role-default-skills';
+      presetBar.append(restoreDefaultBtn);
+    }
+    group.append(presetBar);
   }
-  for (const bundle of state.draft.skills) {
-    const labelText = bundleDisplayName(bundle, state);
-    const check = checkbox('role_skill_bundle:' + role.role_id + ':' + bundle.id, selected.has(bundle.id), labelText);
-    const ctrl = check.querySelector('input');
-    ctrl.dataset.bundleId = bundle.id;
-    roleBound(ctrl, checked => {
-      const next = new Set(roleBundleIds(role));
-      if (checked) next.add(bundle.id);
-      else next.delete(bundle.id);
-      setRoleBundleIds(role, [...next]);
+
+  const pendingUpgrades = rolePendingSkillUpgrades(role, state);
+  if (pendingUpgrades.length) {
+    const upBox = element('div', '', 'skill-upgrade-banner');
+    upBox.dataset.testid = 'role-skill-upgrade-banner';
+    const summary = pendingUpgrades.map(u => `${u.slug}: v${u.pinned_version} → v${u.latest_version}`).join('、');
+    const upBtn = button('升级到最新内置版本', () => {
+      const latestMap = new Map(pendingUpgrades.map(u => [u.skill_id, u.latest_version]));
+      setRoleSkillRefs(role, roleSkillRefs(role).map(ref => (
+        latestMap.has(ref.skill_id) ? { ...ref, version: latestMap.get(ref.skill_id) } : ref
+      )));
+      markRoleDirty(state);
       redraw();
-    }, state);
-    group.append(check);
+    });
+    upBtn.dataset.testid = 'upgrade-role-skills';
+    upBox.append(badge('有新版本可用', 'warning'), ' ', element('span', `可升级内置 Skill：${summary}。`), ' ', upBtn);
+    group.append(upBox);
   }
+
+  const allSkills = Array.isArray(state.skillLibrary?.skills) ? [...state.skillLibrary.skills] : [];
+  for (const ref of refs) {
+    if (!byId.has(ref.skill_id)) {
+      const slug = skillIdToSlug(ref.skill_id, byId);
+      const origin = String(ref.skill_id).startsWith('builtin:') ? 'builtin' : String(ref.skill_id).startsWith('repository:') ? 'repository' : 'console';
+      allSkills.push({ id: ref.skill_id, slug, name: slug, origin, latest_version: ref.version, description: '' });
+    }
+  }
+
+  if (!allSkills.length) {
+    group.append(note('暂无可选 Skill，请前往「技能库」新建或从仓库导入。'));
+  } else {
+    const list = element('ul', '', 'role-skill-list');
+    list.dataset.testid = 'role-skills-list';
+    for (const skill of allSkills) {
+      const bound = refById.get(skill.id);
+      const li = element('li', '', 'role-skill-item');
+      const main = element('div', '', 'role-skill-item-main');
+      const labelText = skill.name && skill.name !== skill.slug ? `${skill.name}（${skill.slug}）` : skill.slug;
+      const check = checkbox(`role_skill:${role.role_id}:${skill.id}`, Boolean(bound), labelText);
+      const ctrl = check.querySelector('input');
+      ctrl.dataset.skillId = skill.id;
+      ctrl.dataset.skillSlug = skill.slug;
+      ctrl.addEventListener('change', () => {
+        const cur = roleSkillRefs(role);
+        if (ctrl.checked) {
+          setRoleSkillRefs(role, [...cur, { skill_id: skill.id, version: Number(skill.latest_version) || 1 }]);
+        } else {
+          setRoleSkillRefs(role, cur.filter(r => r.skill_id !== skill.id));
+        }
+        markRoleDirty(state);
+        redraw();
+      });
+      const originLabel = skillOriginLabels[skill.origin] || skill.origin;
+      const originTone = skillOriginTones[skill.origin] || '';
+      main.append(check, badge(originLabel, originTone));
+      if (bound) {
+        const maxVer = Math.max(Number(skill.latest_version || 1), Number(bound.version || 1));
+        if (maxVer > 1) {
+          const verChoices = [];
+          for (let v = maxVer; v >= 1; v--) verChoices.push([String(v), `v${v}${v === Number(skill.latest_version) ? '（最新）' : ''}`]);
+          const verSelect = roleSelect(`选择 ${skill.slug} 版本`, String(bound.version), verChoices, val => {
+            setRoleSkillRefs(role, roleSkillRefs(role).map(r => (
+              r.skill_id === skill.id ? { ...r, version: Number(val) } : r
+            )));
+            markRoleDirty(state);
+            redraw();
+          });
+          verSelect.dataset.skillVersionSelect = skill.id;
+          verSelect.classList.add('role-skill-version-select');
+          main.append(verSelect);
+        } else {
+          main.append(element('span', `v${bound.version}`, 'muted role-skill-version-tag'));
+        }
+      }
+      li.append(main);
+      if (skill.description) li.append(element('p', skill.description, 'muted role-skill-item-desc'));
+      list.append(li);
+    }
+    group.append(list);
+  }
+
   const links = element('div', '', 'actions');
   links.append(
-    consoleLink(`#/projects/${current.id}/roles?view=skills`, '管理技能包目录', '查看或编辑技能包及内置版本升级'),
-    consoleLink(`#/projects/${current.id}/roles?view=library`, '打开技能库', '浏览内置 Skill、导入仓库 Skill 或新建控制台 Skill'),
+    consoleLink(`#/projects/${current.id}/roles?view=library`, '管理技能库', '浏览内置 Skill、导入仓库 Skill 或新建控制台 Skill'),
   );
   wrap.append(group, roleEffectiveSkillsPreview(role, state), links);
   return wrap;
@@ -137,7 +270,7 @@ function roleSkillBundlePicker(role, state, redraw) {
 function roleModelResolution(role, state, access) {
   const region = element('section', '', 'role-model-resolution'); region.setAttribute('aria-label', '检查已保存模型');
   const repositoryId = current.id, saved = state.data.configuration.roles.find(entry => entry.role_id === role.role_id);
-  region.append(element('h5', '检查已保存模型'), note('只读取已保存角色定义与项目默认模型，未保存的选择不参与解析；不会启动任务或修改运行历史。具体任务使用的配置仍以任务详情中的运行快照为准。'));
+  region.append(element('h5', '检查已保存模型'), note('按当前已保存配置预览实际解析的模型（不保存草稿、不启动任务）。'));
   if (role.role_id === 'dev' && state.data.configured && saved?.entry_harness_source !== 'role' && saved?.harness_ref.id !== 'pi') region.append(note('尚未显式变更开发角色的后端时，检视与 Actions 开发入口仍使用 Pi；这里读取的是角色定义本身。'));
   const result = element('div'), status = note('尚未读取已保存的模型解析，当前结果未知。'); status.setAttribute('role', 'status');
   let request = 0;
@@ -174,6 +307,13 @@ function roleModelResolution(role, state, access) {
   });
   region.append(read, status, result); return region;
 }
+const cumulativeBudgetKeys = ['max_total_tokens', 'max_model_requests', 'max_tool_calls', 'max_wall_seconds'];
+const perRunBudgetKeys = ['max_turns', 'max_output_tokens', 'command_timeout_seconds'];
+function syncRoleBudgetPolicyId(policy) {
+  const hasCumulative = cumulativeBudgetKeys.some(key => policy[key] !== undefined && policy[key] !== '');
+  const hasPerRun = perRunBudgetKeys.some(key => policy[key] !== undefined && policy[key] !== '');
+  policy.id = hasCumulative || !hasPerRun ? 'metered' : 'bounded';
+}
 function roleSettingsCard(role, state, redraw, access) {
   const section = card(roleConfigName(role) + rolePageText('formSuffix'));
   section.dataset.testid = 'role-form';
@@ -195,7 +335,6 @@ function roleSettingsCard(role, state, redraw, access) {
   agent.append(
     // What runs now: the saved configuration, or the defaults a project without one follows (#1068).
     note((state.data.configured === false ? rolePageText('statusDefault') : '已保存') + ' · 模型：' + roleModelText(state.data.preview.find(row => row.role === role.role_id))),
-    note('下面是待保存的选择；修改不会重写运行中任务的模型快照。'),
     fixedBackend ? note(`Agent 后端：${fixedBackend.name}（这个角色固定使用 ${fixedBackend.name}，不能切换）`) : field('Agent 后端', roleBackendPicker(role, state, redraw)),
     ...(runtimeBox ? [runtimeBox] : []),
   );
@@ -207,7 +346,7 @@ function roleSettingsCard(role, state, redraw, access) {
       const cfgNotice = element('div', '', 'role-local-config-notice');
       cfgNotice.dataset.testid = 'local-config-notice';
       cfgNotice.append(
-        note(`模型由项目电脑内的配置决定：平台不会注入模型地址、API Key、--model 或 config.toml。每次运行前仅把 ${filesText || '/workspace/home 下的配置文件'} 复制到当前会话隔离目录，运行结束后清除副本。`),
+        note(`模型由项目电脑内的配置决定：运行时仅临时挂载 ${filesText || '/workspace/home 下的配置文件'}，不注入平台模型配置。`),
         note(localCfg?.notice || '这些凭据存放在项目电脑的 /workspace/home 中，同一项目内任意 Agent 的原生 Shell 都可以读取。控制面不读取、不保存文件内容。'),
       );
       if (typeof current === 'object' && current?.id) {
@@ -221,24 +360,13 @@ function roleSettingsCard(role, state, redraw, access) {
   if (role.role_id === 'dev' && state.data.configured && saved?.entry_harness_source !== 'role' && saved?.harness_ref.id !== 'pi') {
     agent.append(note('检视与 Actions 的开发执行器仍为 Pi，直到该角色的后端选择发生变更'));
   }
-  const profile = role.model_profile_ref, backend = state.data.harnesses.find(entry => entry.id === role.harness_ref.id);
   const advanced = element('details', '', 'fold role-form-advanced');
   advanced.dataset.testid = 'role-form-advanced';
   advanced.open = !!state.roleFormAdvancedOpen;
   advanced.addEventListener('toggle', () => { state.roleFormAdvancedOpen = advanced.open; });
   advanced.append(element('summary', rolePageText('advanced')));
   const idLine = note(rolePageText('roleId') + '：' + role.role_id); idLine.dataset.testid = 'role-id'; advanced.append(idLine);
-  if (profile) {
-    const modelExtra = group('model-extra', '模型细节', advanced);
-    modelExtra.append(field('模型 API', roleSelect('模型 API', profile.api, (backend?.model_api || []).map(id => [id, id]), value => { profile.api = value; markRoleDirty(state); })),
-      roleCheck('模型支持工具调用', profile, 'tool_calls', state),
-      // Every backend answers through tool calls since text_json went with the Process driver (#1338): a choice is shown
-      // only when the backend offers more than one way.
-      ...((backend?.structured_output || []).length > 1 ? [field('结构化输出方式', roleSelect('结构化输出方式', profile.structured_output, backend.structured_output.map(id => [id, id]), value => { profile.structured_output = value; markRoleDirty(state); }))] : []),
-      roleModelResolution(role, state, access));
-  } else {
-    group('model-extra', '模型细节', advanced).append(roleModelResolution(role, state, access));
-  }
+  group('model-extra', '模型检查', advanced).append(roleModelResolution(role, state, access));
   const prompts = group('prompts', rolePageText('prompts'));
   const system = textarea('system_prompt', state.data.system_prompt, { rows: 6, readOnly: true }); system.setAttribute('aria-label', '系统提示词'); system.readOnly = true;
   prompts.append(field('系统提示词', system), note(rolePageText('systemNote')));
@@ -255,21 +383,27 @@ function roleSettingsCard(role, state, redraw, access) {
     if (!await askConfirm({ title: '恢复角色模板？', body: ['当前角色提示词将替换为默认模板，保存后生效。'], action: '恢复模板' })) return;
     role.persona_prompt = (Object.hasOwn(state.data.role_templates, role.role_id) ? state.data.role_templates[role.role_id] : state.data.role_templates.observer); markRoleDirty(state); redraw();
   }));
-  group('skills', '技能包', advanced).append(roleSkillBundlePicker(role, state, redraw));
+  group('skills', '技能', advanced).append(roleSkillPicker(role, state, redraw));
   group('permissions', '权限', advanced).append(rolePermissionEditor(role, state));
-  const runtime = group('runtime', '环境与输出', advanced);
-  const environment = state.data.environment_profiles.filter(entry => entry.kinds.includes(role.kind));
-  runtime.append(field('运行环境', roleSelect('运行环境', role.environment_profile_ref.id, environment.map(entry => [entry.id, environmentLabels[entry.id] || entry.id, entry.isolation === 'run_container' && backend?.capabilities?.isolation !== 'run_environment']), id => { role.environment_profile_ref = { id }; markRoleDirty(state); })));
-  runtime.append(field('输出结果', roleSelect('输出结果', role.output_schema_ref.id, state.data.output_schemas.filter(entry => entry.kinds.includes(role.kind)).map(entry => [entry.id, outputLabels[entry.id] || entry.id]), id => { role.output_schema_ref = { id }; markRoleDirty(state); })));
   const budget = group('budget', '预算', advanced);
-  budget.append(field('预算方式', roleSelect('预算方式', role.budget_policy_ref.id, [['entry-default', '沿用任务限制'], ['bounded', '限制单次运行'], ['metered', '限制任务累计用量']], id => {
-    const old = role.budget_policy_ref; role.budget_policy_ref = id === 'entry-default' ? { id } : { id, max_turns: old.max_turns || 32, max_output_tokens: old.max_output_tokens || 4096 }; markRoleDirty(state); redraw();
+  const isCustomBudget = role.budget_policy_ref.id !== 'entry-default';
+  budget.append(field('预算方式', roleSelect('预算方式', isCustomBudget ? 'custom' : 'entry-default', [['entry-default', '沿用默认限制'], ['custom', '自定义限制']], mode => {
+    const old = role.budget_policy_ref;
+    role.budget_policy_ref = mode === 'entry-default'
+      ? { id: 'entry-default' }
+      : { id: 'bounded', max_turns: old.max_turns || 32, max_output_tokens: old.max_output_tokens || 4096 };
+    markRoleDirty(state);
+    redraw();
   })));
-  budget.append(note('未配置的轮次沿用运行入口缺省值：通用任务 16 轮、角色对话 24 轮（摘要 4 轮）、任务管理 32 轮、开发 64 轮、独立 QA 32 轮、协调 12 轮；恢复与收尾入口另有 8／12／24 轮缺省值。单次输出默认沿用所选模型的最大输出能力（未匹配目录时默认 32768 token）。显式配置的轮次和输出上限优先于这些缺省值；累计模型请求数单独计算。'));
-  if (role.budget_policy_ref.id !== 'entry-default') {
-    for (const [key, title, min, max] of budgetFields.slice(0, role.budget_policy_ref.id === 'bounded' ? 2 : undefined)) {
+  budget.append(note('留空项沿用任务与模型默认上限；自定义上限仅对当前角色生效。'));
+  if (isCustomBudget) {
+    for (const [key, title, min, max] of budgetFields) {
       const control = input(key, role.budget_policy_ref[key] ?? '', { type: 'number', min, max, step: 1 });
-      budget.append(field(title, roleBound(control, value => { if (value === '') delete role.budget_policy_ref[key]; else role.budget_policy_ref[key] = Number(value); }, state)));
+      budget.append(field(title, roleBound(control, value => {
+        if (value === '') delete role.budget_policy_ref[key];
+        else role.budget_policy_ref[key] = Number(value);
+        syncRoleBudgetPolicyId(role.budget_policy_ref);
+      }, state)));
     }
   }
   if (!(state.data.required_roles || ['manager', 'qa']).includes(role.role_id)) group('danger', '删除角色', advanced).append(button('删除这个角色', async () => {
@@ -277,253 +411,5 @@ function roleSettingsCard(role, state, redraw, access) {
     state.draft.roles = state.draft.roles.filter(entry => entry !== role);
     if (state.data.configuration.roles.some(entry => entry.role_id === role.role_id)) state.draft.deleted_roles = [...new Set([...(state.draft.deleted_roles || []), role.role_id])]; markRoleDirty(state); current.item = null; history.replaceState(null, '', `#/projects/${current.id}/roles`); redraw(); }, 'quiet destructive'));
   section.append(advanced);
-  return section;
-}
-const skillSourceNames = { repository: '固定仓库提交', inline: '控制台文件', library: '技能库' };
-function roleSkillFacts(bundle, state) {
-  const saved = state.data.configuration.skills.find(entry => entry.id === bundle.id), box = element('section', '', 'skill-saved-facts'); box.setAttribute('aria-label', '已保存技能版本');
-  const savedBindings = state.data.configuration.roles.filter(role => roleBundleIds(role).includes(bundle.id)).map(roleConfigName);
-  const originKind = state.data.bundle_origins?.[bundle.id] || (bundle.origin === 'builtin' ? 'builtin' : 'project');
-  const [originLabel] = bundleOriginBadges[originKind] || ['项目', ''];
-  box.append(facts([
-    ['来源类型', originLabel],
-    ['已保存版本', saved ? String(saved.revision) : '此标识尚未保存'],
-    ['已保存来源', saved ? skillSourceNames[saved.source.type] || saved.source.type : '尚未保存'],
-    ['已保存绑定角色', savedBindings.join('、') || '无'],
-    ['内容哈希', saved?.content_hash || '保存后由服务端计算'],
-  ]));
-  if (saved?.source.origin && typeof saved.source.origin === 'object') box.append(note('已迁移为控制台文件；保留原绑定内容和文件哈希。原指南：' + saved.source.origin.playbooks.join('、') + '；原版本：' + saved.source.origin.revision + '；原内容哈希：' + saved.source.origin.content_hash));
-  if (saved?.source.type === 'repository') box.append(note('已固定提交：' + saved.source.commit));
-  if (saved?.source.type === 'library' && Array.isArray(saved.source.items)) {
-    box.append(note('已固定技能库条目：' + (saved.source.items.map(item => `${item.skill_id}@v${item.version}`).join('、') || '无')));
-  }
-  const table = projectTable(['文件', '大小', 'SHA-256'], '已保存技能文件');
-  for (const file of saved?.files || []) { const row = document.createElement('tr'); tableCell(row, '文件', element('code', file.path)); tableCell(row, '大小', note(String(file.bytes) + ' B')); tableCell(row, 'SHA-256', element('code', file.sha256)); table.body.append(row); }
-  if (saved?.files?.length) box.append(table.table); else box.append(note('尚无已保存的文件清单；下面编辑的是草稿。'));
-  if (bundle.source.type === 'repository') {
-    const cached = state.data.skill_sources?.repository;
-    box.append(note(cached ? '当前可选仓库文件来自提交：' + cached.commit : '尚未读取仓库技能缓存；新的仓库来源需要先在「角色 → Manager」刷新默认分支的仓库 skill。'));
-    if (cached?.commit !== bundle.source.commit) box.append(note('草稿指定的提交与当前仓库缓存不同。未更改的已固定包可原样保存；更换标识、路径或提交需要先取得对应版本，不会自动更新到分支最新内容。'));
-  }
-  return box;
-}
-function bundlePendingUpgrades(bundle, state) {
-  const entry = (state.data.bundle_upgrades || []).find(u => u.bundle_id === bundle.id);
-  if (!entry || bundle.source?.type !== 'library' || !Array.isArray(bundle.source.items)) return [];
-  return (entry.upgrades || []).filter(up => {
-    const cur = bundle.source.items.find(item => item.skill_id === up.skill_id);
-    return cur && cur.version < up.latest_version;
-  });
-}
-function roleSkillsWorkspace(state, redraw) {
-  const section = card('技能包目录'); section.classList.add('skill-workspace'); section.setAttribute('aria-label', '技能包目录');
-  const introRow = element('div', '', 'skill-library-head');
-  introRow.append(
-    note('技能包用于将技能库中的一个或多个固定版本 Skill 组合并绑定给角色（一个角色可同时绑定多个技能包）。技能只是工作材料，不会扩大工具、权限或能力上限。'),
-    consoleLink(`#/projects/${current.id}/roles?view=library`, '前往技能库管理 Skill', '浏览、创建或导入 Skill 版本'),
-  );
-  section.append(introRow);
-  const layout = element('div', '', 'skill-catalog-layout'), sidebar = element('div', '', 'skill-catalog-sidebar'), search = input('skill_search', state.skillSearch || '', { placeholder: '按标识或来源搜索' });
-  const list = element('nav', '', 'skill-catalog-nav'); list.setAttribute('aria-label', '技能包列表'); search.setAttribute('aria-label', '搜索技能包'); sidebar.append(field('搜索技能包', search), list);
-  const active = state.draft.skills.includes(state.activeSkill) ? state.activeSkill : state.draft.skills.find(bundle => bundle.id === state.activeSkill?.id) || state.draft.skills[0]; state.activeSkill = active;
-  const drawList = () => {
-    const query = search.value.trim().toLowerCase();
-    const matching = state.draft.skills.filter(bundle => (bundle.id + ' ' + (bundle.name || '') + ' ' + bundle.source.type + ' ' + (skillSourceNames[bundle.source.type] || bundle.source.type)).toLowerCase().includes(query));
-    list.replaceChildren();
-    for (const bundle of matching) {
-      const originKind = state.data.bundle_origins?.[bundle.id] || (bundle.origin === 'builtin' ? 'builtin' : 'project');
-      const [originText, originTone] = bundleOriginBadges[originKind] || ['项目', ''];
-      const upgrades = bundlePendingUpgrades(bundle, state);
-      const item = document.createElement('button');
-      item.type = 'button';
-      item.className = 'quiet skill-bundle-nav-item';
-      item.dataset.bundleId = bundle.id;
-      item.setAttribute('aria-pressed', String(bundle === active));
-      item.append(element('span', `${bundle.id} · ${skillSourceNames[bundle.source.type] || bundle.source.type}`, 'skill-bundle-nav-title'));
-      const meta = element('span', '', 'skill-bundle-nav-badges');
-      meta.append(badge(originText, originTone));
-      if (upgrades.length) meta.append(badge('有新版本', 'warning'));
-      item.append(meta);
-      item.addEventListener('click', () => { state.activeSkill = bundle; redraw(); });
-      list.append(item);
-    }
-    if (!matching.length) list.append(note(state.draft.skills.length ? '没有匹配的技能包；当前编辑草稿仍保留。' : '尚无技能包，请在右侧或下方创建。'));
-  };
-  search.addEventListener('input', () => { state.skillSearch = search.value; drawList(); }); drawList();
-  const editor = roleSkillsCard(state, redraw, active || null); editor.classList.add('skill-catalog-editor');
-  layout.append(sidebar, editor); section.append(layout); return section;
-}
-function roleSkillsCard(state, redraw, selected = null) {
-  const section = card('技能包'), { draft, data } = state;
-  const byId = skillLibraryMap(state);
-  const allLibrarySkills = Array.isArray(state.skillLibrary?.skills) ? state.skillLibrary.skills : [];
-  section.append(note('创建或编辑技能包后，可在此页或单个角色的「高级设置 → 技能包」中多选绑定；点击顶部「保存」生效。'));
-  for (const bundle of selected ? [selected] : draft.skills) {
-    const group = element('fieldset', '', 'role-skill');
-    const name = roleBound(input('bundle_id', bundle.id), value => {
-      const old = bundle.id;
-      bundle.id = value;
-      for (const role of draft.roles) {
-        const ids = roleBundleIds(role);
-        if (ids.includes(old)) setRoleBundleIds(role, ids.map(id => (id === old ? value : id)));
-      }
-    }, state);
-    name.addEventListener('change', redraw);
-    const originKind = data.bundle_origins?.[bundle.id] || (bundle.origin === 'builtin' ? 'builtin' : 'project');
-    const [originText, originTone] = bundleOriginBadges[originKind] || ['项目', ''];
-    const legend = element('legend', bundle.name ? `${bundle.name}（${bundle.id}）` : bundle.id);
-    group.append(legend);
-    const badgeLine = element('p', '', 'skill-bundle-origin-line');
-    badgeLine.append(badge(originText, originTone));
-    if (bundle.origin === 'builtin' && data.configured === false) {
-      badgeLine.append(' ', element('span', '默认配置状态：自动跟随最新内置 Skill 版本。', 'muted'));
-    } else if (originKind === 'builtin') {
-      badgeLine.append(' ', element('span', '已锁定当前内置 Skill 版本；内置更新时不会静默覆盖，可按需一键升级。', 'muted'));
-    } else if (originKind === 'builtin_modified') {
-      badgeLine.append(' ', element('span', '基于内置技能包做了项目自定义修改。', 'muted'));
-    }
-    group.append(badgeLine);
-
-    // Upgrade banner for pinned built-in skills with newer available versions
-    const pendingUpgrades = bundlePendingUpgrades(bundle, state);
-    if (pendingUpgrades.length) {
-      const upBox = element('div', '', 'skill-upgrade-banner');
-      upBox.dataset.testid = 'bundle-upgrade-banner';
-      const summary = pendingUpgrades.map(u => `${u.slug}: v${u.pinned_version} → v${u.latest_version}`).join('、');
-      const upBtn = button('升级到最新内置版本', () => {
-        const latestMap = new Map(pendingUpgrades.map(u => [u.skill_id, u.latest_version]));
-        bundle.source.items = (bundle.source.items || []).map(item => (
-          latestMap.has(item.skill_id) ? { ...item, version: latestMap.get(item.skill_id) } : item
-        ));
-        markRoleDirty(state);
-        redraw();
-      });
-      upBtn.dataset.testid = 'upgrade-bundle-skills';
-      upBox.append(badge('有新版本可用', 'warning'), ' ', element('span', `可升级内置 Skill：${summary}。`), ' ', upBtn);
-      group.append(upBox);
-    }
-
-    if (bundle.source?.migrated_needs_review) {
-      const reviewNote = element('p', '此技能包由旧内联文本自动迁移并补充了默认 SKILL.md 元数据，建议前往「技能库」复核与润色内容。', 'endpoint-warning');
-      group.append(reviewNote);
-    }
-
-    group.append(field('技能包名称', name));
-    if (selected) group.append(roleSkillFacts(bundle, state));
-    const sourceOptions = [['library', '技能库'], ['repository', '仓库技能文件'], ['inline', '自定义文件']];
-    group.append(field('来源', roleSelect('技能来源', bundle.source.type, sourceOptions, type => {
-      if (type === 'library') {
-        const first = allLibrarySkills[0];
-        bundle.source = { type: 'library', items: first ? [{ skill_id: first.id, version: first.latest_version }] : [] };
-      } else if (type === 'repository') {
-        bundle.source = { type, commit: data.skill_sources?.repository?.commit || '', paths: [] };
-      } else {
-        bundle.source = { type, files: [{ path: 'guide.md', content: '' }] };
-      }
-      markRoleDirty(state); redraw();
-    })));
-
-    if (bundle.source.type === 'repository') {
-      group.append(roleText('固定仓库提交', bundle.source, 'commit', state, { maxLength: 40 }), roleChoices('仓库技能文件', bundle.source, 'paths', [...new Set([...(bundle.source.paths || []), ...(data.skill_sources?.repository?.paths || [])])].map(path => [path, path]), state));
-    } else if (bundle.source.type === 'library') {
-      const items = Array.isArray(bundle.source.items) ? bundle.source.items : (bundle.source.items = []);
-      const list = element('ul', '', 'skill-library-items');
-      list.setAttribute('aria-label', '技能库条目');
-      for (const item of items) {
-        const meta = byId.get(item.skill_id);
-        const entry = element('li', '', 'skill-library-bundle-item');
-        const info = element('span', '', 'skill-library-bundle-item-info');
-        const origin = meta?.origin || (String(item.skill_id).startsWith('builtin:') ? 'builtin' : 'console');
-        info.append(
-          element('strong', meta?.name || skillIdToSlug(item.skill_id, byId)),
-          ' ',
-          badge(skillOriginLabels[origin] || origin, skillOriginTones[origin] || ''),
-          ' ',
-          element('code', `${item.skill_id}@v${item.version}`),
-        );
-        const controls = element('span', '', 'skill-library-bundle-item-controls');
-        const maxVer = Math.max(Number(meta?.latest_version || item.version || 1), Number(item.version || 1));
-        const verChoices = [];
-        for (let v = maxVer; v >= 1; v--) verChoices.push([String(v), `v${v}${meta && v === meta.latest_version ? '（最新）' : ''}`]);
-        const verSelect = roleSelect(`选择 ${item.skill_id} 版本`, String(item.version), verChoices, val => {
-          item.version = Number(val);
-          markRoleDirty(state);
-          redraw();
-        });
-        verSelect.dataset.skillVersionSelect = item.skill_id;
-        const removeItemBtn = button('移除', () => {
-          bundle.source.items = items.filter(x => x !== item);
-          markRoleDirty(state);
-          redraw();
-        }, 'quiet');
-        controls.append(verSelect, removeItemBtn);
-        entry.append(info, controls);
-        list.append(entry);
-      }
-      group.append(items.length ? list : note('尚未添加技能库条目（至少需要 1 个 Skill 才能保存）。'));
-
-      // Picker to add another skill from the project skill library
-      const existingIds = new Set(items.map(i => i.skill_id));
-      const existingSlugs = new Set(items.map(i => skillIdToSlug(i.skill_id, byId)));
-      const candidates = allLibrarySkills.filter(s => !existingIds.has(s.id));
-      if (candidates.length) {
-        const addRow = element('div', '', 'skill-add-item-row');
-        const picker = document.createElement('select');
-        picker.setAttribute('aria-label', '选择要加入技能包的 Skill');
-        picker.dataset.testid = 'bundle-add-skill-select';
-        for (const s of candidates) {
-          const conflictHint = existingSlugs.has(s.slug) ? '（与包内已有 slug 同名）' : '';
-          picker.add(new Option(`${s.name || s.slug} [${skillOriginLabels[s.origin] || s.origin}] · ${s.slug} (v${s.latest_version})${conflictHint}`, s.id));
-        }
-        const addBtn = button('加入技能包', () => {
-          const chosen = candidates.find(s => s.id === picker.value);
-          if (!chosen) return;
-          bundle.source.items.push({ skill_id: chosen.id, version: chosen.latest_version });
-          markRoleDirty(state);
-          redraw();
-        }, 'quiet');
-        addBtn.dataset.testid = 'bundle-add-skill-btn';
-        addRow.append(picker, addBtn);
-        group.append(field('添加技能库 Skill', addRow));
-      } else if (!allLibrarySkills.length) {
-        group.append(note('技能库尚未加载或暂无可选 Skill，请先前往「技能库」查看或创建。'));
-      }
-    } else {
-      for (const file of bundle.source.files || []) group.append(roleText('文件路径', file, 'path', state), roleText('文件内容', file, 'content', state, { multiline: true, rows: 5 }), button('移除文件', () => { bundle.source.files = bundle.source.files.filter(entry => entry !== file); markRoleDirty(state); redraw(); }));
-      group.append(button('添加文件', () => { (bundle.source.files ??= []).push({ path: '', content: '' }); markRoleDirty(state); redraw(); }));
-    }
-    if (selected) {
-      const bindings = element('fieldset', '', 'role-choices'); bindings.append(element('legend', '草稿绑定角色'));
-      for (const role of draft.roles) {
-        const bound = roleBundleIds(role).includes(bundle.id);
-        const wrap = checkbox('bind:' + role.role_id, bound, roleConfigName(role));
-        roleBound(wrap.querySelector('input'), checked => {
-          const next = new Set(roleBundleIds(role));
-          if (checked) next.add(bundle.id);
-          else next.delete(bundle.id);
-          setRoleBundleIds(role, [...next]);
-        }, state);
-        bindings.append(wrap);
-      }
-      group.append(bindings, note('支持同一角色同时绑定多个技能包。移除技能包会同时解除草稿中的角色绑定；保存后影响新任务，运行中的快照保持。'));
-    }
-    group.append(button('移除技能包', () => {
-      draft.skills = draft.skills.filter(entry => entry !== bundle);
-      for (const role of draft.roles) {
-        const ids = roleBundleIds(role).filter(id => id !== bundle.id);
-        setRoleBundleIds(role, ids);
-      }
-      markRoleDirty(state); redraw();
-    }, 'quiet destructive'));
-    section.append(group);
-  }
-  section.append(button('添加技能包', () => {
-    let n = 1; while (draft.skills.some(bundle => bundle.id === 'skills_' + n)) n++;
-    const first = allLibrarySkills[0];
-    const bundle = first
-      ? { id: 'skills_' + n, source: { type: 'library', items: [{ skill_id: first.id, version: first.latest_version }] } }
-      : { id: 'skills_' + n, source: { type: 'inline', files: [{ path: 'guide.md', content: '' }] } };
-    draft.skills.push(bundle); state.activeSkill = bundle; state.skillSearch = ''; markRoleDirty(state); redraw();
-  }));
   return section;
 }

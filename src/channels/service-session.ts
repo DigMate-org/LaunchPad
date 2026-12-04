@@ -36,7 +36,7 @@ import { directMention, groupTurnMessageInstructions, groupWorkingMode, type Tur
 import type { ChannelMembers } from './members.js';
 import { conversationScheduleName, conversationScheduleTool, type ChannelSchedules } from './schedules.js';
 import { lateSchedules } from '../actions/late-schedules.js';
-import { makeReadSkillTool, parseStoredServiceSkillBundles, readSkill, readSkillName, resolveServiceRoleSkills } from '../service-roles/skills.js';
+import { makeReadSkillTool, parseStoredServiceSkillIds, readSkill, readSkillName, resolveServiceRoleSkills } from '../service-roles/skills.js';
 import { materializeSkillSet, NATIVE_SKILL_HARNESSES, resolveSkillStoreRoot, serviceSkillScope } from '../roles/skill-store.js';
 import { feishuCardPrompt, feishuCardTool, feishuCardToolName, feishuCardToolWithReplyTarget, FeishuCardTurn, type StagedFeishuCard } from './cards.js';
 import { callbackReplyTargetInstructions, messageRelationFields, replyTargetInstructions, replyTargetTool, replyTargetToolName, ReplyTargetTurn, type ResolvedReplyTarget } from './reply-target.js';
@@ -371,11 +371,11 @@ export class ChannelServiceSessions {
       eligible: () => { if (!this.bindings.reach(binding, ['tasks.read']).projects.length) fail(403, 'capability_forbidden'); },
       ...(systemCallback ? {} : { notify: text => progress({ text }) }) });
     const skillStoreRoot = resolveSkillStoreRoot(this.store);
-    // Group bindings always follow the group-assistant skill bundle contract when skill_bundle_ids is NULL,
+    // Group bindings always follow the group-assistant skill contract when skill_ids and skill_bundle_ids are NULL,
     // including untouched pre-#1249 bindings that keep a legacy service_role_id (e.g. repository-assistant).
     const resolvedSkills = resolveServiceRoleSkills(
       this.store,
-      parseStoredServiceSkillBundles(binding.skill_bundle_ids),
+      parseStoredServiceSkillIds(binding.skill_ids, binding.skill_bundle_ids),
       groupAssistant,
       'feishu',
     );
@@ -479,7 +479,7 @@ export class ChannelServiceSessions {
                 environment: computing ? 'assistant_computer' : 'control_plane',
               },
               skills: {
-                bundle: skillBundleFiles.length ? { id: resolvedSkills.bundleIds.join(',') || 'feishu-group-skills', files: skillBundleFiles } : null,
+                bundle: skillBundleFiles.length ? { id: resolvedSkills.skillIds.join(',') || 'feishu-group-skills', files: skillBundleFiles } : null,
                 skills_read: [...skillsRead],
               },
               execution: {

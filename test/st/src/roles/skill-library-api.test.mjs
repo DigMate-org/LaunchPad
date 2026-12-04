@@ -147,12 +147,11 @@ test('project skill library REST API enforces roles.edit, project isolation, >1 
   assert.equal(repoPut.status, 403);
   assert.equal(repoPut.value.error, 'skill_read_only');
 
-  // Bind console skill into a library-backed role bundle -> DELETE blocked with 409 skill_in_use
+  // Bind console skill directly to a role via skill_refs -> DELETE blocked with 409 skill_in_use
   const rolesBefore = (await query(admin, 'get_effective_config', { project_id: '101' })).value.roles;
   const bindRes = await admin('/api/repositories/101/roles', 'PUT', {
     expected_revision: rolesBefore.revision,
-    skills: [{ id: 'ops-kit', source: { type: 'library', items: [{ skill_id: skillId, version: 2 }, { skill_id: 'repository:101:deploy-ops', version: 1 }] } }],
-    roles: [{ role_id: 'dev', skill_bundle_ref: { id: 'ops-kit' } }],
+    roles: [{ role_id: 'dev', skill_refs: [{ skill_id: skillId, version: 2 }, { skill_id: 'repository:101:deploy-ops', version: 1 }] }],
   });
   assert.equal(bindRes.status, 200, JSON.stringify(bindRes.value));
 
@@ -163,8 +162,7 @@ test('project skill library REST API enforces roles.edit, project isolation, >1 
   // Unbind and delete succeeds
   const unbindRes = await admin('/api/repositories/101/roles', 'PUT', {
     expected_revision: bindRes.value.configuration.revision,
-    skills: [],
-    roles: [{ role_id: 'dev', skill_bundle_ref: null }],
+    roles: [{ role_id: 'dev', skill_refs: [] }],
   });
   assert.equal(unbindRes.status, 200);
   const delOk = await projectAdmin.client(`/api/repositories/101/skills/${encodeURIComponent(skillId)}`, 'DELETE', { expected_version: 2 });

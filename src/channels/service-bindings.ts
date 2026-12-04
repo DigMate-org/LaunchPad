@@ -2,8 +2,8 @@ import type { Store, Row } from '../storage/database.js';
 import { activeScopes, assertCurrent, authorize, holdsInTenant, invalidate, invalidateIfLost, listEffectiveProjectAccess, narrowActor, resolvePrincipalActor, restrictActor, revision, type ActorContext } from '../identity/authorization.js';
 import { digest, fail, fields, HttpError, object, randomId, text, type Json } from '../core/security.js';
 import { defaultGroupAssistantPrompt, defaultSharedModel, groupAssistant, managementAssistant, modelGaps, modelServes, repositoryAssistant, serviceHarnesses, serviceRole } from '../service-roles/roles.js';
-import { defaultServiceRoleBundleIds } from '../roles/builtin-bundles.js';
-import { parseStoredServiceSkillBundles, serviceSkillBundleCatalog, validateServiceSkillBundleIds } from '../service-roles/skills.js';
+import { defaultServiceRoleSkillSlugs } from '../roles/builtin-bundles.js';
+import { parseStoredServiceSkillIds, serviceSkillCatalog, validateServiceSkillBundleIds, validateServiceSkillIds } from '../service-roles/skills.js';
 import { githubResources, githubWriteTier, groupPermissionItems, groupTaskModes, normalizePermissions, permissionItems, permitsManagement, retiredPermissionItems, serviceCapabilities, tierFromTasksOnly, updatePermissions, validPermissionInput, type RolePermissions } from '../roles/permissions.js';
 import { githubWriteTierOptions } from '../roles/catalog.js';
 import { isCeiling, lowestTier, projectCeiling, type WriteTier } from '../projects/ceiling.js';
@@ -188,8 +188,9 @@ export function serviceBindingStorage(store: Store): void {
   if (!bindingCols.includes('prompt')) store.db.exec('ALTER TABLE channel_service_bindings ADD COLUMN prompt TEXT');
   // Pi is the default backend (#1255); a database from before it moves its Native bindings over once (src/roles/native-to-pi.ts).
   if (!bindingCols.includes('harness')) store.db.exec("ALTER TABLE channel_service_bindings ADD COLUMN harness TEXT NOT NULL DEFAULT 'pi'");
-  // Explicit skill bundle bindings (#1359); NULL follows skills/bundles.json defaults without changing fence() or revision.
+  // Legacy skill bundle column (#1359) and direct skill IDs (#1555); NULL follows skills/bundles.json defaults without changing fence() or revision.
   if (!bindingCols.includes('skill_bundle_ids')) store.db.exec('ALTER TABLE channel_service_bindings ADD COLUMN skill_bundle_ids TEXT');
+  if (!bindingCols.includes('skill_ids')) store.db.exec('ALTER TABLE channel_service_bindings ADD COLUMN skill_ids TEXT');
   // Controlled SSH support for Feishu group assistants (#1436): disabled by default with an explicit target ID allowlist.
   // Adding defaults leaves untouched bindings' revision and fence() unchanged on upgrade.
   if (!bindingCols.includes('ssh_enabled')) store.db.exec('ALTER TABLE channel_service_bindings ADD COLUMN ssh_enabled INTEGER NOT NULL DEFAULT 0');
@@ -640,7 +641,7 @@ export class ChannelServiceBindings {
    * Changing an existing binding needs its owner or someone who governs it, who may do so from outside the group.
    */
   async configure(actor: ActorContext, id: string, input: Json): Promise<Json> {
-    fields(input, ['scope', 'participation', 'level', 'permissions', 'model_id', 'prompt', 'harness', 'skill_bundle_ids', 'ssh_enabled', 'ssh_target_ids', 'web_search', 'enabled', 'expected_revision']);
+    fields(input, ['scope', 'participation', 'level', 'permissions', 'model_id', 'prompt', 'harness', 'skill_ids', 'skill_bundle_ids', 'ssh_enabled', 'ssh_target_ids', 'web_search', 'enabled', 'expected_revision']);
     assertCurrent(actor);
     if (!Number.isSafeInteger(input.expected_revision)) fail(400, 'expected_revision_required', 'expected_revision');
     if (typeof input.enabled !== 'boolean') fail(400, 'invalid_field', 'enabled');
@@ -659,10 +660,13 @@ export class ChannelServiceBindings {
     // As for a service role, a backend the request names must be Pi (#1337); an omitted one keeps the saved one.
     const harness = input.harness !== undefined ? String(input.harness) : String(previous?.harness ?? 'pi');
     if (input.harness !== undefined && !serviceHarnesses.includes(harness)) fail(400, 'unknown_role_harness', 'harness');
-    const skillBundleIds = input.skill_bundle_ids !== undefined
-      ? validateServiceSkillBundleIds(input.skill_bundle_ids, 'skill_bundle_ids')
-      : parseStoredServiceSkillBundles(previous?.skill_bundle_ids);
-    const storedSkillBundleIds = skillBundleIds === null ? null : JSON.stringify(skillBundleIds);
+    if (input.skill_ids !== undefined && input.skill_bundle_ids !== undefined) fail(400, 'invalid_skills', 'skill_ids');
+    const skillIds = input.skill_ids !== undefined
+      ? validateServiceSkillIds(input.skill_ids, 'skill_ids')
+      : input.skill_bundle_ids !== undefined
+        ? validateServiceSkillBundleIds(input.skill_bundle_ids, 'skill_bundle_ids')
+        : parseStoredServiceSkillIds(previous?.skill_ids, previous?.skill_bundle_ids);
+    const storedSkillIds = skillIds === null ? null : JSON.stringify(skillIds);
     const sshEnabled = input.ssh_enabled !== undefined ? input.ssh_enabled : Boolean(previous?.ssh_enabled);
     // An omitted value keeps the saved one; a new binding starts with web search on.
     const webSearch = input.web_search !== undefined ? input.web_search : !previous || bindingWebSearch(previous);
@@ -709,15 +713,15 @@ export class ChannelServiceBindings {
       const items = permissions;
       for (const row of scope.rows) grant(this.store, principal, id, row.tenant_id, row.project_id, actor.principal_id, time, items);
       if (locked) {
-        this.store.run(`UPDATE channel_service_bindings SET service_role_id=?,scope=?,configured_by=?,participation=?,permissions=?,model_id=?,prompt=?,harness=?,skill_bundle_ids=?,ssh_enabled=?,ssh_target_ids=?,web_search=?,enabled=1,revision=?,updated_at=? WHERE id=?`,
-          groupAssistant, scope.kind, actor.principal_id, participation, stored(items), nextModel, prompt, harness, storedSkillBundleIds, sshEnabled ? 1 : 0, storedSshTargetIds, webSearch ? 1 : 0, next, time, binding);
+        this.store.run(`UPDATE channel_service_bindings SET service_role_id=?,scope=?,configured_by=?,participation=?,permissions=?,model_id=?,prompt=?,harness=?,skill_ids=?,skill_bundle_ids=NULL,ssh_enabled=?,ssh_target_ids=?,web_search=?,enabled=1,revision=?,updated_at=? WHERE id=?`,
+          groupAssistant, scope.kind, actor.principal_id, participation, stored(items), nextModel, prompt, harness, storedSkillIds, sshEnabled ? 1 : 0, storedSshTargetIds, webSearch ? 1 : 0, next, time, binding);
         // Preserve a pre-#1249 binding's persistent assistant HOME when migrating its role slot to group-assistant;
         // AssistantHomes.prepare() still seals the HOME if repositories were narrowed.
         if (locked.service_role_id !== groupAssistant && this.store.hasTable('assistant_homes')) {
           this.store.run('UPDATE assistant_homes SET service_role_id=? WHERE binding_id=? AND service_role_id=?', groupAssistant, binding, locked.service_role_id);
         }
-      } else this.store.run(`INSERT INTO channel_service_bindings(id,chat_id,service_role_id,scope,principal_id,configured_by,owner_id,participation,permissions,model_id,prompt,harness,skill_bundle_ids,ssh_enabled,ssh_target_ids,web_search,enabled,revision,created_at,updated_at)
-        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,?,?,?)`, binding, id, groupAssistant, scope.kind, principal, actor.principal_id, actor.principal_id, participation, stored(items), nextModel, prompt, harness, storedSkillBundleIds, sshEnabled ? 1 : 0, storedSshTargetIds, webSearch ? 1 : 0, next, time, time);
+      } else this.store.run(`INSERT INTO channel_service_bindings(id,chat_id,service_role_id,scope,principal_id,configured_by,owner_id,participation,permissions,model_id,prompt,harness,skill_ids,skill_bundle_ids,ssh_enabled,ssh_target_ids,web_search,enabled,revision,created_at,updated_at)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,NULL,?,?,?,1,?,?,?)`, binding, id, groupAssistant, scope.kind, principal, actor.principal_id, actor.principal_id, participation, stored(items), nextModel, prompt, harness, storedSkillIds, sshEnabled ? 1 : 0, storedSshTargetIds, webSearch ? 1 : 0, next, time, time);
       invalidateIfLost(this.store, principal, before, 'channel_service_binding_configured');
       // Summaries and replies derived under the previous scope must not return into the new one.
       clearChatTopicSummaries(this.store, id);
@@ -796,8 +800,8 @@ export class ChannelServiceBindings {
       model: modelRow ? { id: modelRow.id, provider_name: modelRow.provider_name ?? null, model_name: modelRow.model_name, api_url: modelRow.api_url, key_configured: !!modelRow.api_key, project_id: modelRow.repository_id ?? null } : null,
       prompt: String(binding.prompt ?? ''),
       harness: String(binding.harness ?? 'pi'),
-      skill_bundle_ids: parseStoredServiceSkillBundles(binding.skill_bundle_ids),
-      effective_skill_bundle_ids: parseStoredServiceSkillBundles(binding.skill_bundle_ids) ?? defaultServiceRoleBundleIds(groupAssistant),
+      skill_ids: parseStoredServiceSkillIds(binding.skill_ids, binding.skill_bundle_ids),
+      effective_skill_ids: parseStoredServiceSkillIds(binding.skill_ids, binding.skill_bundle_ids) ?? defaultServiceRoleSkillSlugs(groupAssistant),
       ssh_enabled: Boolean(binding.ssh_enabled),
       ssh_target_ids: storedSshIds,
       ssh_targets: activeSshTargets.map(toAssistantSshTarget) as unknown as Json,
@@ -869,8 +873,8 @@ export class ChannelServiceBindings {
         can_transfer: governs, ...(governs ? { owner_candidates: this.owners(b) } : {}) };
     }),
       models, default_model_id: defaultModelId, default_prompt: defaultGroupAssistantPrompt,
-      skill_bundles: serviceSkillBundleCatalog() as unknown as Json,
-      default_skill_bundle_ids: defaultServiceRoleBundleIds(groupAssistant),
+      skills: serviceSkillCatalog() as unknown as Json,
+      default_skill_ids: defaultServiceRoleSkillSlugs(groupAssistant),
       ssh_targets: sshTargets as unknown as Json,
       // Whether this deployment has a search service at all (#1533); without it no group searches, whatever its switch says.
       web_search_available: !!searchServiceUrl(),
