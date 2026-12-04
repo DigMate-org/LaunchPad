@@ -834,13 +834,13 @@ test('custom_app assets and generated pages/ are served on an independent public
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 writeFileSync(join(process.env.BOARD_OUT_DIR, 'metrics.json'), JSON.stringify({ latency_ms: 42 }));
-writeFileSync(join(process.env.BOARD_OUT_DIR, 'notes.txt'), 'lower=late%2fadded%2bsecret%3d778899 mixed=late%2Fadded%2bsecret%3D778899\\n');
+writeFileSync(join(process.env.BOARD_OUT_DIR, 'notes.txt'), 'lower=late%2fadded%2bsecret%3d778899 mixed=late%2Fadded%2bsecret%3D778899 pre=pre%2fenc%2bval%3d9900\\n');
 mkdirSync(join(process.env.BOARD_OUT_DIR, 'pages'), { recursive: true });
 writeFileSync(join(process.env.BOARD_OUT_DIR, 'pages/detail.html'), '<!doctype html><title>Detail</title><p>ok-detail</p>');
 `,
       },
       { path: 'app/index.html', encoding: 'utf8', content: '<!doctype html><h1>Prod Metrics</h1><script src="./app.js"></script>' },
-      { path: 'app/app.js', encoding: 'utf8', content: 'console.log("prod-metrics-ready", "late/added+secret=778899", "late%2fadded%2bsecret%3d778899", "late%2Fadded%2bsecret%3D778899");' },
+      { path: 'app/app.js', encoding: 'utf8', content: 'console.log("prod-metrics-ready", "late/added+secret=778899", "late%2fadded%2bsecret%3d778899", "late%2Fadded%2bsecret%3D778899", "pre%2fenc%2bval%3d9900");' },
     ],
     runtime: {
       github_read: true,
@@ -850,9 +850,13 @@ writeFileSync(join(process.env.BOARD_OUT_DIR, 'pages/detail.html'), '<!doctype h
 
   // Register a secret with non-alphanumeric characters to test lowercase/mixed-case percent-encoded leak blocking in pages/leak.js and data/leak.txt.
   const specialSecretVal = 'obs/secret+token=424242';
+  const preEncodedSecretVal = 'tok%2Falready%2Bencoded%3D77';
   createProjectSecretEnvironment(h.store, '101', {
     name: 'pct-secret-env',
-    variables: [{ name: 'SPECIAL_SK', is_secret: true, value: specialSecretVal }],
+    variables: [
+      { name: 'SPECIAL_SK', is_secret: true, value: specialSecretVal },
+      { name: 'PRE_ENCODED_SK', is_secret: true, value: preEncodedSecretVal },
+    ],
   }, 'admin');
 
   for (const [label, writeStmt] of [
@@ -871,6 +875,12 @@ writeFileSync(join(process.env.BOARD_OUT_DIR, 'pages/detail.html'), '<!doctype h
       const val = execFileSync(process.execPath, [${JSON.stringify(botSecretBin)}, 'get', 'pct-secret-env', 'SPECIAL_SK'], { encoding: 'utf8' });
       const mixedPct = encodeURIComponent(val).replace(/%2B/g, '%2b').replace(/%3D/g, '%3d');
       writeFileSync(join(process.env.BOARD_OUT_DIR, 'leak.txt'), 'k=' + mixedPct + '\\n');
+    `],
+    ['lowercase hex of pre-encoded %XX secret in pages/leak.js', `
+      mkdirSync(join(process.env.BOARD_OUT_DIR, 'pages'), { recursive: true });
+      const val = execFileSync(process.execPath, [${JSON.stringify(botSecretBin)}, 'get', 'pct-secret-env', 'PRE_ENCODED_SK'], { encoding: 'utf8' });
+      const lowerHex = val.replace(/%[0-9A-F]{2}/g, m => m.toLowerCase());
+      writeFileSync(join(process.env.BOARD_OUT_DIR, 'pages/leak.js'), 'window.z = "' + lowerHex + '";\\n');
     `],
   ]) {
     const encodedLeakDraft = await admin('/api/repositories/101/board/extensions/prod-metrics/runs', 'POST', {
@@ -952,12 +962,16 @@ ${writeStmt}
   assert.match(scriptAsset.text, /prod-metrics-ready/);
   assert.match(String(scriptAsset.headers['content-type']), /^text\/javascript/);
 
-  // Registering a secret AFTER publish still redacts raw, lowercase, and mixed-case percent-encoded forms
+  // Registering a secret AFTER publish still redacts raw, lowercase, mixed-case, and pre-encoded %XX forms
   // across BOTH /apps/* and /data/ext/* even via percent-encoded %61pps/... and %64ata/... URLs!
   const lateSecretVal = 'late/added+secret=778899';
+  const latePreEncodedSecretVal = 'pre%2Fenc%2Bval%3D9900';
   createProjectSecretEnvironment(h.store, '101', {
     name: 'late-secret-env',
-    variables: [{ name: 'LATE_SECRET', is_secret: true, value: lateSecretVal }],
+    variables: [
+      { name: 'LATE_SECRET', is_secret: true, value: lateSecretVal },
+      { name: 'LATE_PRE_ENCODED', is_secret: true, value: latePreEncodedSecretVal },
+    ],
   }, 'admin');
   for (const servedUrl of [
     '/boards/octo/hello/apps/prod-metrics/app.js',
@@ -970,6 +984,7 @@ ${writeStmt}
     assert.ok(!res.text.includes(lateSecretVal), `raw secret must be redacted on ${servedUrl}: ${res.text}`);
     assert.ok(!res.text.includes('late%2fadded%2bsecret%3d778899'), `lowercase pct secret must be redacted on ${servedUrl}: ${res.text}`);
     assert.ok(!res.text.includes('late%2Fadded%2bsecret%3D778899'), `mixed-case pct secret must be redacted on ${servedUrl}: ${res.text}`);
+    assert.ok(!res.text.includes('pre%2fenc%2bval%3d9900'), `lowercase hex of pre-encoded %XX secret must be redacted on ${servedUrl}: ${res.text}`);
     assert.ok(res.text.includes('[REDACTED]'), `expected [REDACTED] marker on ${servedUrl}`);
   }
 

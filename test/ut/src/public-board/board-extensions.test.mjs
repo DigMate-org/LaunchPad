@@ -154,6 +154,11 @@ test('scanPublicBoardText / scanPublicBoardBuffer fail-closed on PEM keys, presi
     assert.equal(scanPublicBoardBuffer(Buffer.from(`q=${variant}`), 'leak.txt', [specialSecret])?.code, 'board_output_secret_blocked', variant);
     assert.equal(scanPublicBoardBuffer(Buffer.from(`window.q="${variant}";`), 'pages/leak.js', [specialSecret])?.code, 'board_output_secret_blocked', variant);
   }
+  // A registered value that already contains %XX escapes must also be blocked when emitted with lowercase hex or decoded.
+  const preEncodedSecret = 'abcd%2FefghTAIL';
+  for (const variant of ['abcd%2FefghTAIL', 'abcd%2fefghTAIL', 'abcd/efghTAIL', '%61bcd%2fefghTAIL']) {
+    assert.equal(scanPublicBoardBuffer(Buffer.from(`k=${variant}`), 'pages/leak.js', [preEncodedSecret])?.code, 'board_output_secret_blocked', variant);
+  }
 
   // Clean public JSON passes cleanly.
   assert.equal(scanPublicBoardText(JSON.stringify({ url: 'https://github.com/octo/hello/actions/runs/123', ok: true }), 'tab.json', [secret]), null);

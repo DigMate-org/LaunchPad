@@ -139,20 +139,30 @@ export class Redactor {
         const prev = branches.get(src);
         if (prev === undefined || encoded.length > prev) branches.set(src, encoded.length);
       };
-      for (const value of this.values) {
-        addLiteral(value);
-        const text = value.toWellFormed(), base64 = Buffer.from(text).toString('base64');
+      const addVariants = raw => {
+        const text = raw.toWellFormed(), base64 = Buffer.from(text).toString('base64');
+        if (percentEscapeRe.test(text)) addPercent(text);
+        else addLiteral(text);
         for (const pct of [
           encodeURIComponent(text),
           text.split('/').map(encodeURIComponent).join('/'),
           new URLSearchParams([['', text]]).toString().slice(1),
         ]) {
-          if (pct.includes('%')) addPercent(pct);
+          if (percentEscapeRe.test(pct)) addPercent(pct);
           else addLiteral(pct);
         }
         for (const encoded of [base64, base64.replace(/\+/g, '-').replace(/\//g, '_')]) {
           addLiteral(encoded);
           addLiteral(encoded.replace(/=+$/, ''));
+        }
+      };
+      for (const value of this.values) {
+        addVariants(value);
+        if (percentEscapeRe.test(value)) {
+          const { decoded } = decodePercentWithMap(value);
+          if (decoded !== value && decoded.length >= 6) {
+            addVariants(decoded);
+          }
         }
       }
       const combined = [...branches.entries()]

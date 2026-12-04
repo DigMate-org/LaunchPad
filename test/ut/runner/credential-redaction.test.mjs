@@ -59,4 +59,12 @@ test('longest-first publicationPattern prevents shorter percent forms from shado
   overlapping.add('secret/part+longer=tail');
   assert.equal(publicText('secret%2fpart%2blonger%3dtail', overlapping), '[REDACTED]');
   assert.equal(publicText('secret%2Fpart%2Blonger%3Dtail', overlapping), '[REDACTED]');
+
+  // A registered value that already contains %XX must match case-insensitively and in its decoded form.
+  const preEncoded = new Redactor();
+  preEncoded.add('abcd%2FefghTAIL');
+  assert.equal(publicText('abcd%2FefghTAIL', preEncoded), '[REDACTED]');
+  assert.equal(publicText('abcd%2fefghTAIL', preEncoded), '[REDACTED]');
+  assert.equal(publicText('abcd/efghTAIL', preEncoded), '[REDACTED]');
+  assert.equal(publicText('%61bcd%2fefghTAIL', preEncoded), '[REDACTED]');
 });
