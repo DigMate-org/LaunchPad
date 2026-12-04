@@ -761,9 +761,41 @@
 
   function extStateOf(slug) {
     if (!STATE.ext[slug]) {
-      STATE.ext[slug] = { key: null, doc: null, loading: false, error: null, ui: window.GSBDeclarative?.createExtUiState() || null };
+      STATE.ext[slug] = {
+        key: null,
+        doc: null,
+        loading: false,
+        error: null,
+        appHeight: null,
+        reloadNonce: 0,
+        resizedByMessage: false,
+        lastSyncedHash: '',
+        ui: window.GSBDeclarative?.createExtUiState() || null,
+      };
     }
     return STATE.ext[slug];
+  }
+
+  function bindCustomAppIframe(panel, slug, st) {
+    const frame = panel.querySelector(`iframe[data-ext-app-frame="${CSS.escape ? CSS.escape(slug) : slug}"]`);
+    if (!frame || frame.dataset.boundLoad === '1') return;
+    frame.dataset.boundLoad = '1';
+    const loadingEl = panel.querySelector(`[data-ext-app-loading="${CSS.escape ? CSS.escape(slug) : slug}"]`);
+    frame.addEventListener('load', () => {
+      if (loadingEl) loadingEl.classList.add('hidden');
+      if (st.resizedByMessage) return;
+      try {
+        const doc = frame.contentDocument;
+        const measured = doc ? Math.max(doc.documentElement?.scrollHeight || 0, doc.body?.scrollHeight || 0) : 0;
+        const clamped = window.GSBDeclarative?.clampFrameHeight?.(measured);
+        if (clamped) {
+          frame.style.height = `${clamped}px`;
+          st.appHeight = clamped;
+        }
+      } catch {
+        /* fallback to default height or incoming board:resize */
+      }
+    });
   }
 
   function renderSingleExtension(extMeta) {
@@ -771,6 +803,49 @@
     if (!panel || !window.GSBDeclarative) return;
     const st = extStateOf(extMeta.slug);
     try {
+      if (extMeta.render_mode === 'custom_app') {
+        const independentOrigin = STATE.manifest?.independent_origin === true;
+        const expectedKey = `${extMeta.active_version}:${extMeta.last_collected_at ?? ''}:${st.reloadNonce || 0}:${independentOrigin ? '1' : '0'}`;
+        const existingFrame = panel.querySelector(`iframe[data-ext-app-frame="${CSS.escape ? CSS.escape(extMeta.slug) : extMeta.slug}"]`);
+        if (independentOrigin && extMeta.published && existingFrame && existingFrame.dataset.extAppKey === expectedKey) {
+          const bannerSlot = panel.querySelector('.ext-app-banner-slot');
+          if (bannerSlot && window.GSBDeclarative.renderExtensionBanners) {
+            bannerSlot.innerHTML = window.GSBDeclarative.renderExtensionBanners(extMeta, st);
+          }
+          if (STATE.tab === extMeta.slug) {
+            const subHash = window.GSBDeclarative.sanitizeCustomAppSubHash?.(STATE.hashSection || '') || '';
+            if (subHash !== st.lastSyncedHash) {
+              st.lastSyncedHash = subHash;
+              const openLink = panel.querySelector(`a[data-ext-app-open="${CSS.escape ? CSS.escape(extMeta.slug) : extMeta.slug}"]`);
+              const nextOpenHref = window.GSBDeclarative.buildCustomAppFrameUrl?.(extMeta, { subHash });
+              if (openLink && nextOpenHref) openLink.setAttribute('href', nextOpenHref);
+              try {
+                existingFrame.contentWindow?.postMessage({ type: 'board:hash', hash: subHash }, location.origin);
+              } catch { /* ignore */ }
+            }
+          }
+          return;
+        }
+        // Only mount a custom_app iframe when its tab is active (or once already mounted) so inactive tabs stay lightweight.
+        if (STATE.tab !== extMeta.slug && !existingFrame) {
+          return;
+        }
+        const initialSubHash = STATE.tab === extMeta.slug
+          ? (window.GSBDeclarative.sanitizeCustomAppSubHash?.(STATE.hashSection || '') || '')
+          : '';
+        st.resizedByMessage = false;
+        st.lastSyncedHash = initialSubHash;
+        panel.innerHTML = window.GSBDeclarative.renderExtensionTab(extMeta, st, {
+          date,
+          ago,
+          independentOrigin,
+          subHash: initialSubHash,
+          reloadNonce: st.reloadNonce || 0,
+        });
+        bindCustomAppIframe(panel, extMeta.slug, st);
+        return;
+      }
+
       panel.innerHTML = window.GSBDeclarative.renderExtensionTab(extMeta, st, { date, ago });
       if (STATE.tab === extMeta.slug) {
         window.GSBDeclarative.drawCharts(panel, extMeta.slug, st, showTip);
@@ -1012,6 +1087,17 @@
       if (el) el.scrollIntoView({ behavior: 'smooth', block: 'start' });
       return;
     }
+    const extAppReload = ev.target.closest('[data-ext-app-reload]');
+    if (extAppReload) {
+      const slug = extAppReload.dataset.extAppReload;
+      const extMeta = manifestExtensions().find((e) => e.slug === slug);
+      if (extMeta) {
+        const st = extStateOf(slug);
+        st.reloadNonce = (st.reloadNonce || 0) + 1;
+        renderSingleExtension(extMeta);
+      }
+      return;
+    }
     const extRetry = ev.target.closest('[data-ext-retry]');
     if (extRetry) {
       const extMeta = manifestExtensions().find((e) => e.slug === extRetry.dataset.extRetry);
@@ -1125,7 +1211,48 @@
   // Browsers throttle timers in background tabs; re-sync as soon as the tab is visible again.
   document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') { clearTimeout(STATE.pollTimer); load(); } });
 
-  window.addEventListener('hashchange', () => {
+  window.addEventListener('message', (ev) => {
+    if (ev.origin !== location.origin || !window.GSBDeclarative?.parseCustomAppMessage) return;
+    const frames = document.querySelectorAll('iframe[data-ext-app-frame]');
+    let matchedFrame = null;
+    for (const frame of frames) {
+      if (frame.contentWindow && frame.contentWindow === ev.source) {
+        matchedFrame = frame;
+        break;
+      }
+    }
+    if (!matchedFrame) return;
+    const slug = matchedFrame.dataset.extAppFrame;
+    const msg = window.GSBDeclarative.parseCustomAppMessage(ev.data, slug);
+    if (!msg) return;
+    const st = extStateOf(slug);
+    if (msg.type === 'board:resize') {
+      matchedFrame.style.height = `${msg.height}px`;
+      st.appHeight = msg.height;
+      st.resizedByMessage = true;
+      const loadingEl = document.querySelector(`[data-ext-app-loading="${CSS.escape ? CSS.escape(slug) : slug}"]`);
+      if (loadingEl) loadingEl.classList.add('hidden');
+      return;
+    }
+    if (msg.type === 'board:hash') {
+      st.lastSyncedHash = msg.hash;
+      STATE.hashSection = msg.hash || null;
+      const extMeta = manifestExtensions().find((e) => e.slug === slug);
+      const openLink = document.querySelector(`a[data-ext-app-open="${CSS.escape ? CSS.escape(slug) : slug}"]`);
+      const nextOpenHref = extMeta ? window.GSBDeclarative.buildCustomAppFrameUrl?.(extMeta, { subHash: msg.hash }) : null;
+      if (openLink && nextOpenHref) openLink.setAttribute('href', nextOpenHref);
+      if (STATE.tab === slug) {
+        const targetHash = msg.hash ? `#${slug}/${msg.hash}` : `#${slug}`;
+        if (location.hash !== targetHash) {
+          const nextUrl = location.pathname + location.search + targetHash;
+          if (msg.push) history.pushState(history.state, '', nextUrl);
+          else history.replaceState(history.state, '', nextUrl);
+        }
+      }
+    }
+  });
+
+  function onLocationRouteChange() {
     STATE.tab = activeTab();
     renderShell();
     mountBoard();
@@ -1139,7 +1266,9 @@
     drawTrends();
     drawScheduled();
     drawActiveExtCharts();
-  });
+  }
+  window.addEventListener('hashchange', onLocationRouteChange);
+  window.addEventListener('popstate', onLocationRouteChange);
   // Tooltip layer: any element with data-tip.
   const tipEl = $('#tooltip');
   // Beside an element (for keyboard focus); a trend chart anchors it to its crosshair instead.

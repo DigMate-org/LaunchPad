@@ -518,6 +518,7 @@ export class PublicBoards {
       title_label: settings.config.title_label,
       revision: settings.revision,
       generated_at: generatedAt,
+      independent_origin: Boolean(independentBoardOrigin(this.store)),
       builtin_tabs: settings.config.builtin_tabs,
       extensions,
     };
@@ -784,6 +785,7 @@ export class PublicBoards {
     let isExportedAsset = false;
     let isExtDataAsset = false;
     let isAppAsset = false;
+    let isManifestAsset = false;
     if (community || board) {
       const key = (community?.[1] || board?.[1] || '').toLowerCase(), repo = repos.find(row => String(row.full_name).toLowerCase() === key);
       if (!repo) return fail(404, 'not_found');
@@ -835,6 +837,7 @@ export class PublicBoards {
             if (!extRow || Number(extRow.enabled) !== 1) return fail(404, 'not_found');
             isExtDataAsset = true;
           }
+          if (asset === 'data/manifest.json') isManifestAsset = true;
           if (!repo.active_path) return fail(503, 'board_collecting');
           file = join(repo.active_path, 'board', asset);
           isExportedAsset = true;
@@ -858,6 +861,19 @@ export class PublicBoards {
           : configuredRedactor(this.store)
       );
       if (isExportedAsset && fileExt === '.json') {
+        if (isManifestAsset) {
+          // Reflect live request-scoped independent_origin status so clearing or configuring BOT_PUBLIC_BOARD_ORIGIN
+          // takes effect immediately on the single-repo shell without waiting for a snapshot rebuild.
+          const liveIndependentOrigin = Boolean(serveOptions.independentHost && independentBoardOrigin(this.store));
+          const parsed = JSON.parse(bytes.toString('utf8'));
+          const safeManifest = fingerprintMatches ? parsed : publicContent(parsed, serveRedactor());
+          if (safeManifest && typeof safeManifest === 'object' && !Array.isArray(safeManifest)) {
+            (safeManifest as Record<string, unknown>).independent_origin = liveIndependentOrigin;
+          }
+          res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'X-Content-Type-Options': 'nosniff' });
+          res.end(req.method === 'HEAD' ? undefined : JSON.stringify(safeManifest));
+          return true;
+        }
         // Exported JSON already passed publicContent() under this exact credential fingerprint; serve without re-parsing on the main thread.
         if (fingerprintMatches) {
           res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'X-Content-Type-Options': 'nosniff' });

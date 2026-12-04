@@ -16,7 +16,7 @@ Follow these steps in order whenever customizing a repository's public board:
 1. **Inspect current state first**
    - Call `management_query` with `get_board_config` to read public visibility (`board.enabled`), `board_origin.origin` (whether an independent public-board domain is configured), current `config` (`branch_lines`, thresholds, `internal_contributors`, `builtin_tabs`), and the project `revision`.
    - Call `management_query` with `list_board_extensions` to inspect existing extension slugs, modes, triggers, and last run status.
-   - If the collector needs external credentials (such as OBS/S3 read-only keys) or SSH tunnels, call `list_project_secrets` and/or `get_environment` to inspect available environments and verified SSH targets.
+   - If the collector needs external credentials (such as OBS/S3 read-only keys), call `list_project_secrets` to inspect available environments. Verified SSH target aliases are managed in the console under Project Settings → Machine (`#/projects/<id>/machine`) — confirm the target alias with the administrator before binding `runtime.ssh_target_aliases`.
 2. **Provision missing credentials safely (never ask for raw secrets in chat)**
    - If a required secret environment (for example `board-obs`) or variable is missing, call `management_command` `project_secrets.add` with `value: null` (placeholder) and `is_secret: true` for sensitive keys (or plain value for non-secret endpoints/buckets).
    - Direct the administrator to the returned `configuration_url` (`#/projects/<id>/secrets`) to fill in secret values securely in the console, and pause before running live collection against that environment.
@@ -25,7 +25,7 @@ Follow these steps in order whenever customizing a repository's public board:
    - Note: enabling or disabling overall public visibility is a super-admin console action; `board.settings.update` never changes visibility.
 4. **Author and save the versioned collector extension**
    - Prefer `render_mode: "declarative"` (`launchpad.board-tab/v1`) whenever the view fits KPI strips, time-series trends, scenario matrices, grouped tables, or directory breakdown trees — declarative tabs require zero custom JS and work even without an independent board origin.
-   - Use `render_mode: "custom_app"` (or HTML reports under `$BOARD_OUT_DIR/pages/*.html`) only when `board_origin.origin` is configured; if not configured, explain clearly that an independent public-board domain must be configured first in Global Settings.
+   - Use `render_mode: "custom_app"` (or HTML reports under `$BOARD_OUT_DIR/pages/*.html`) only when `board_origin.origin` is configured; if not configured, explain clearly that an independent public-board domain must be configured first in Global Settings. Mounted `custom_app` sub-apps run in a same-origin `<iframe>` on the independent board origin, fetch data via relative `../../data/ext/<slug>/...`, and can send `{ type: "board:resize", height }` (clamped `240..20000` px) and `{ type: "board:hash", hash }` to `window.parent.postMessage(..., location.origin)` (listening for parent `{ type: "board:hash", hash }` updates on browser navigation).
    - Save via `management_command` `board.extension.save` with a clean slug (`^[a-z0-9][a-z0-9-]{0,31}$`, never `overview`/`issues`/`prs`/`ci`), `entry_command`, multi-file `files[]`, narrow `runtime` bindings, `triggers`, and a concise `summary`.
 5. **Always verify with `dry_run` before publishing**
    - Call `management_command` `board.extension.run` with `mode: "dry_run"`.
@@ -38,7 +38,7 @@ Follow these steps in order whenever customizing a repository's public board:
 
 ## Project Computer Execution Contract
 
-Collector scripts run inside `/workspace/_board-collect/<slug>/<run_id>` with these standard environment variables:
+Collector scripts run in an isolated per-run workspace under `/workspace/tasks/<workspace_id>` (always read and write via the standard `BOARD_*` environment variables below rather than hardcoding workspace paths):
 
 - `BOARD_REPO`: `owner/repo`
 - `BOARD_EXT_SLUG`: extension slug

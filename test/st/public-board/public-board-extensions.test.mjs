@@ -938,10 +938,11 @@ ${writeStmt}
     req.end();
   });
 
-  // Manifest advertises app_path for custom_app.
+  // Manifest advertises app_path and independent_origin: true for custom_app on independent host.
   const manifestRes = await fetchBoardHost('/boards/octo/hello/data/manifest.json');
   assert.equal(manifestRes.status, 200);
   const manifestData = JSON.parse(manifestRes.text);
+  assert.equal(manifestData.independent_origin, true);
   assert.equal(manifestData.extensions[0].slug, 'prod-metrics');
   assert.equal(manifestData.extensions[0].published, true);
   assert.equal(manifestData.extensions[0].app_path, './apps/prod-metrics/index.html');
@@ -998,9 +999,11 @@ ${writeStmt}
   assert.equal(reenabled.status, 200);
   assert.equal((await fetchBoardHost('/boards/octo/hello/apps/prod-metrics/index.html')).status, 200);
 
-  // Removing the independent public board origin immediately blocks /apps/* with 404 on shared host.
+  // Removing the independent public board origin immediately blocks /apps/* with 404 and flips manifest independent_origin to false on shared host.
   h.store.run("DELETE FROM settings WHERE key='public_board.origin'");
   assert.equal((await fetch(h.webhook + '/boards/octo/hello/apps/prod-metrics/index.html')).status, 404);
+  const sharedManifest = await (await fetch(h.webhook + '/boards/octo/hello/data/manifest.json')).json();
+  assert.equal(sharedManifest.independent_origin, false);
   h.store.run(
     "INSERT OR REPLACE INTO settings(key,value) VALUES('public_board.origin',?)",
     JSON.stringify({ origin: boardOrigin, checked_at: new Date().toISOString() }),

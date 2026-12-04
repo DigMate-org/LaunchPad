@@ -622,3 +622,179 @@ test('console multi-file board extension editor and single-repo launchpad.board-
     expect(errors).toEqual([]);
   } finally { for (const fn of cleanup.reverse()) await fn(); }
 });
+
+test('custom_app static sub-app renders in adaptive same-origin iframe on independent board origin with postMessage bridge and shared-origin isolation (#1541)', async ({ page }) => {
+  const cleanup = [];
+  const f = await publicBoardFixture({ after: fn => cleanup.push(fn) });
+  const errors = []; page.on('pageerror', error => errors.push(error.message));
+  await page.route('**/*', route => ['127.0.0.1', 'localhost'].includes(new URL(route.request().url()).hostname) ? route.continue() : route.abort());
+  try {
+    const activated = await f.admin('/api/installations/101/activate', 'POST', { account_id: f.owner.id });
+    expect(activated.status).toBe(201);
+    const port = new URL(f.h.webhook).port;
+    const boardOrigin = `http://localhost:${port}`;
+    f.h.store.run(
+      "INSERT OR REPLACE INTO settings(key, value) VALUES('public_board.origin', ?)",
+      JSON.stringify({ origin: boardOrigin, checked_at: new Date().toISOString() }),
+    );
+    await f.hook('custom-app-phase4-init');
+    await f.boards.drain();
+
+    // 1. Register a custom_app extension via API (now unlocked because independent public board origin is configured).
+    const created = await f.admin('/api/repositories/101/board/extensions', 'POST', {
+      slug: 'prod-metrics',
+      title: '生产监控',
+      render_mode: 'custom_app',
+      enabled: true,
+      entry_command: 'python3 collect.py',
+      files: [
+        { path: 'collect.py', content: 'print("ok")\n', encoding: 'utf8' },
+        { path: 'app/index.html', content: '<!doctype html><html><body>placeholder</body></html>', encoding: 'utf8' },
+      ],
+    });
+    expect(created.status).toBe(201);
+
+    // 2. Seed published custom_app assets + extension data + secondary pages/report.html into active snapshot.
+    const activeJob = f.h.store.get('SELECT active_path FROM public_board_jobs WHERE repository_id=?', '101');
+    const dataDir = join(String(activeJob.active_path), 'board/data/ext/prod-metrics');
+    const appDir = join(String(activeJob.active_path), 'board/apps/prod-metrics');
+    const pagesDir = join(appDir, 'pages');
+    await mkdir(dataDir, { recursive: true });
+    await mkdir(pagesDir, { recursive: true });
+    await writeFile(
+      join(dataDir, 'metrics.json'),
+      JSON.stringify({ service: 'gateway', p99_ms: 42, error_rate: 0.12, errors: ['timeout-upstream'] }),
+      'utf8',
+    );
+    await writeFile(
+      join(pagesDir, 'report.html'),
+      '<!doctype html><html lang="zh-CN"><body><h1>二级 HTML 详细报告</h1><p id="detail-ok">report-ready</p></body></html>',
+      'utf8',
+    );
+    await writeFile(
+      join(appDir, 'index.html'),
+      `<!doctype html>
+<html lang="zh-CN">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>生产监控</title></head>
+<body style="margin:0;padding:16px;font-family:system-ui,sans-serif">
+  <h1 id="app-title">生产实时监控</h1>
+  <div id="metrics">loading</div>
+  <div id="active-view">overview</div>
+  <div>
+    <button id="go-errors" type="button">查看异常详情</button>
+    <a id="drill-report" href="./pages/report.html">二级报告</a>
+  </div>
+  <script src="./app.js"></script>
+</body>
+</html>`,
+      'utf8',
+    );
+    await writeFile(
+      join(appDir, 'app.js'),
+      `(async () => {
+  const slug = location.pathname.split('/apps/')[1]?.split('/')[0] || '';
+  const viewEl = document.getElementById('active-view');
+  const metricsEl = document.getElementById('metrics');
+  const applyView = (raw) => {
+    const view = (raw || '').replace(/^#/, '') || 'overview';
+    viewEl.textContent = 'view:' + view;
+    const height = view === 'errors' ? 1120 : 780;
+    window.parent.postMessage({ type: 'board:resize', slug, height }, location.origin);
+  };
+  const res = await fetch('../../data/ext/' + encodeURIComponent(slug) + '/metrics.json', { cache: 'no-store' });
+  const data = await res.json();
+  metricsEl.textContent = data.service + ' p99=' + data.p99_ms + 'ms';
+  applyView(location.hash);
+  document.getElementById('go-errors').addEventListener('click', () => {
+    history.replaceState(null, '', '#errors');
+    applyView('errors');
+    window.parent.postMessage({ type: 'board:hash', slug, hash: 'errors', push: true }, location.origin);
+  });
+  window.addEventListener('message', (ev) => {
+    if (ev.origin === location.origin && ev.data?.type === 'board:hash' && typeof ev.data.hash === 'string') {
+      const target = ev.data.hash ? '#' + ev.data.hash : '';
+      if (location.hash !== target) history.replaceState(null, '', target || (location.pathname + location.search));
+      applyView(ev.data.hash);
+    }
+  });
+})();`,
+      'utf8',
+    );
+    await f.boards.syncManifestAndPruneExtension('101');
+
+    // 3. Log in on the console origin (127.0.0.1) so the browser holds a live console session cookie.
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.goto(f.h.admin + '/#/projects/101/board');
+    await page.getByLabel('用户名', { exact: true }).fill('administrator');
+    await page.getByLabel('密码', { exact: true }).fill(f.password);
+    await page.getByRole('button', { name: '登录', exact: true }).click();
+    await expect(page.getByTestId('board-extensions-card')).toBeVisible();
+    expect((await page.context().cookies(f.h.admin)).length).toBeGreaterThan(0);
+
+    // 4. Open the custom_app extension tab directly on the independent board origin with a deep sub-hash.
+    await page.goto(`${boardOrigin}/boards/octo/hello/#prod-metrics/overview`);
+    await expect(page.locator('#tabs a[data-tab="prod-metrics"]')).toHaveText('生产监控');
+    await expect(page.locator('#tabs a[data-tab="prod-metrics"]')).toHaveAttribute('aria-current', 'page');
+
+    const frameLocator = page.frameLocator('iframe[data-ext-app-frame="prod-metrics"]');
+    await expect(frameLocator.locator('#metrics')).toHaveText('gateway p99=42ms');
+    await expect(frameLocator.locator('#active-view')).toHaveText('view:overview');
+    await expect(page.locator('[data-ext-app-loading="prod-metrics"]')).toBeHidden();
+
+    // Adaptive height applied via board:resize postMessage.
+    const frameEl = page.locator('iframe[data-ext-app-frame="prod-metrics"]');
+    await expect(frameEl).toHaveCSS('height', '780px');
+
+    // Independent origin carries zero console cookies and rejects /api/auth/me even from inside the custom_app iframe.
+    expect(await page.context().cookies(boardOrigin)).toEqual([]);
+    const iframeApiStatus = await frameLocator.locator('body').evaluate(async () => (await fetch('/api/auth/me')).status);
+    expect(iframeApiStatus).toBe(404);
+
+    // Stamp the iframe element in DOM to verify neither hash sync nor snapshot refresh destroys/reloads it.
+    await frameEl.evaluate((el) => { el.dataset.liveStamp = 'keep-alive-1'; });
+
+    // 5. Child -> parent board:hash (push: true) + board:resize updates URL, open-in-new-tab href, and height without reloading iframe.
+    await frameLocator.locator('#go-errors').click();
+    await expect(page).toHaveURL(new RegExp(`^http://localhost:${port}/boards/octo/hello/#prod-metrics/errors$`));
+    await expect(frameEl).toHaveCSS('height', '1120px');
+    await expect(page.locator('a[data-ext-app-open="prod-metrics"]')).toHaveAttribute('href', /#errors$/);
+    expect(await frameEl.getAttribute('data-live-stamp')).toBe('keep-alive-1');
+
+    // 6. Browser Back sends parent -> child board:hash into the SAME live iframe DOM element without reload.
+    await page.goBack();
+    await expect(page).toHaveURL(new RegExp(`^http://localhost:${port}/boards/octo/hello/#prod-metrics/overview$`));
+    await expect(frameLocator.locator('#active-view')).toHaveText('view:overview');
+    await expect(frameEl).toHaveCSS('height', '780px');
+    expect(await frameEl.getAttribute('data-live-stamp')).toBe('keep-alive-1');
+
+    // 7. Clicking snapshot refresh keeps the live custom_app iframe intact when version/timestamp are unchanged.
+    await page.getByRole('button', { name: '刷新视图' }).click();
+    await expect(frameLocator.locator('#metrics')).toHaveText('gateway p99=42ms');
+    expect(await frameEl.getAttribute('data-live-stamp')).toBe('keep-alive-1');
+
+    // 8. Responsive check at 1440x900 and 390x844 has zero horizontal overflow.
+    for (const [width, height] of [[1440, 900], [390, 844]]) {
+      await page.setViewportSize({ width, height });
+      await page.waitForTimeout(200);
+      expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `custom-app-${width}`).toBe(true);
+    }
+    await page.setViewportSize({ width: 1440, height: 900 });
+
+    // 9. Clicking explicit reload replaces the iframe cleanly, and secondary pages/report.html is directly reachable.
+    await page.locator('[data-ext-app-reload="prod-metrics"]').click();
+    await expect(frameLocator.locator('#metrics')).toHaveText('gateway p99=42ms');
+    expect(await frameEl.getAttribute('data-live-stamp')).toBeNull();
+
+    await page.goto(`${boardOrigin}/boards/octo/hello/apps/prod-metrics/pages/report.html`);
+    await expect(page.locator('#detail-ok')).toHaveText('report-ready');
+
+    // 10. Clearing the independent board origin immediately fails closed on shared host: no iframe, clear warning, and /apps/* 404.
+    f.h.store.run("DELETE FROM settings WHERE key='public_board.origin'");
+    await page.goto(`${f.h.webhook}/boards/octo/hello/#prod-metrics`);
+    await expect(page.locator('#tab-prod-metrics')).toContainText('需要独立公开看板域名');
+    await expect(page.locator('iframe[data-ext-app-frame="prod-metrics"]')).toHaveCount(0);
+    expect((await f.get('/boards/octo/hello/apps/prod-metrics/index.html')).status).toBe(404);
+
+    expect(errors).toEqual([]);
+  } finally { for (const fn of cleanup.reverse()) await fn(); }
+});

@@ -212,3 +212,102 @@ test('declarative renderer shows isolated stale warning and unpublished/error st
   assert.match(staleWithFailure, /board_output_presigned_url_blocked/);
   assert.match(staleWithFailure, /严格通过率/, 'last healthy snapshot remains visible under warning banner');
 });
+
+test('custom_app URL, sub-hash, height clamping, and postMessage helpers enforce strict same-slug bounds', () => {
+  const D = loadDeclarativeRenderer();
+  assert.equal(D.safeCustomAppUrl('./apps/prod-metrics/index.html', 'prod-metrics'), './apps/prod-metrics/index.html');
+  assert.equal(D.safeCustomAppUrl('apps/prod-metrics/index.html', 'prod-metrics'), './apps/prod-metrics/index.html');
+  assert.equal(D.safeCustomAppUrl('./apps/other/index.html', 'prod-metrics'), null);
+  assert.equal(D.safeCustomAppUrl('https://evil.example/apps/prod-metrics/index.html', 'prod-metrics'), null);
+  assert.equal(D.safeCustomAppUrl('/boards/octo/hello/apps/prod-metrics/index.html', 'prod-metrics'), null);
+  assert.equal(D.safeCustomAppUrl('./apps/prod-metrics/../../data/snapshot.json', 'prod-metrics'), null);
+  assert.equal(D.safeCustomAppUrl('./apps/prod-metrics/index.html?X-Amz-Signature=deadbeef', 'prod-metrics'), null);
+  assert.equal(D.safeCustomAppUrl('./apps/prod-metrics/index.html', 'BAD_SLUG'), null);
+
+  assert.equal(D.sanitizeCustomAppSubHash(''), '');
+  assert.equal(D.sanitizeCustomAppSubHash(null), '');
+  assert.equal(D.sanitizeCustomAppSubHash('#/errors/p99?range=7d'), 'errors/p99?range=7d');
+  assert.equal(D.sanitizeCustomAppSubHash('javascript:alert(1)'), null);
+  assert.equal(D.sanitizeCustomAppSubHash('foo/../bar'), null);
+  assert.equal(D.sanitizeCustomAppSubHash('foo/%2e%2e/bar'), null);
+  assert.equal(D.sanitizeCustomAppSubHash('has space'), null);
+  assert.equal(D.sanitizeCustomAppSubHash('a'.repeat(257)), null);
+
+  assert.equal(D.clampFrameHeight(100), 240);
+  assert.equal(D.clampFrameHeight(780.6), 781);
+  assert.equal(D.clampFrameHeight(99999), 20000);
+  assert.equal(D.clampFrameHeight(Number.NaN), null);
+  assert.equal(D.clampFrameHeight('780'), null);
+
+  assert.deepEqual({ ...D.parseCustomAppMessage({ type: 'board:resize', slug: 'prod-metrics', height: 920 }, 'prod-metrics') }, {
+    type: 'board:resize',
+    height: 920,
+  });
+  assert.equal(D.parseCustomAppMessage({ type: 'board:resize', slug: 'other', height: 920 }, 'prod-metrics'), null);
+  assert.equal(D.parseCustomAppMessage({ type: 'board:resize', height: '920' }, 'prod-metrics'), null);
+  assert.deepEqual({ ...D.parseCustomAppMessage({ type: 'board:hash', slug: 'prod-metrics', hash: '#errors/p99', push: true }, 'prod-metrics') }, {
+    type: 'board:hash',
+    hash: 'errors/p99',
+    push: true,
+  });
+  assert.deepEqual({ ...D.parseCustomAppMessage({ type: 'board:hash', hash: '' }, 'prod-metrics') }, {
+    type: 'board:hash',
+    hash: '',
+    push: false,
+  });
+  assert.equal(D.parseCustomAppMessage({ type: 'board:hash', hash: 'javascript:alert(1)' }, 'prod-metrics'), null);
+  assert.equal(D.parseCustomAppMessage({ type: 'other' }, 'prod-metrics'), null);
+
+  assert.equal(
+    D.buildCustomAppFrameUrl(
+      { slug: 'prod-metrics', active_version: 3, last_collected_at: 1700000000000, app_path: './apps/prod-metrics/index.html' },
+      { subHash: 'errors/p99', reloadNonce: 2 },
+    ),
+    './apps/prod-metrics/index.html?v=3&ts=1700000000000&r=2#errors/p99',
+  );
+});
+
+test('custom_app renderer mounts same-origin iframe only on independent origin and fails closed on shared origin or invalid app_path', () => {
+  const D = loadDeclarativeRenderer();
+  const baseExt = {
+    slug: 'prod-metrics',
+    title: '生产监控',
+    render_mode: 'custom_app',
+    active_version: 2,
+    published: true,
+    last_collected_at: 1700000000000,
+    last_status: 'rejected',
+    last_error: 'board_output_secret_detected',
+    app_path: './apps/prod-metrics/index.html',
+  };
+
+  const sharedHtml = D.renderExtensionTab(baseExt, { appHeight: null, ui: D.createExtUiState() }, { independentOrigin: false });
+  assert.match(sharedHtml, /需要独立公开看板域名/);
+  assert.doesNotMatch(sharedHtml, /<iframe/);
+
+  const omittedOriginHtml = D.renderExtensionTab(baseExt, { appHeight: null, ui: D.createExtUiState() });
+  assert.match(omittedOriginHtml, /需要独立公开看板域名/);
+  assert.doesNotMatch(omittedOriginHtml, /<iframe/);
+
+  const badPathHtml = D.renderExtensionTab(
+    { ...baseExt, app_path: 'https://evil.example/index.html' },
+    { appHeight: null, ui: D.createExtUiState() },
+    { independentOrigin: true },
+  );
+  assert.match(badPathHtml, /子应用入口路径无效/);
+  assert.doesNotMatch(badPathHtml, /<iframe/);
+
+  const mountedHtml = D.renderExtensionTab(
+    baseExt,
+    { appHeight: 840, ui: D.createExtUiState() },
+    { independentOrigin: true, subHash: 'errors', reloadNonce: 1 },
+  );
+  assert.match(mountedHtml, /board_output_secret_detected/, 'stale rejection banner stays visible above healthy custom_app');
+  assert.match(mountedHtml, /data-ext-app-reload="prod-metrics"/);
+  assert.match(mountedHtml, /data-ext-app-open="prod-metrics"/);
+  assert.match(mountedHtml, /href="\.\/apps\/prod-metrics\/index\.html\?v=2&amp;ts=1700000000000#errors"/);
+  assert.match(mountedHtml, /<iframe class="ext-app-frame" data-ext-app-frame="prod-metrics"/);
+  assert.match(mountedHtml, /src="\.\/apps\/prod-metrics\/index\.html\?v=2&amp;ts=1700000000000&amp;r=1#errors"/);
+  assert.match(mountedHtml, /referrerpolicy="same-origin"/);
+  assert.match(mountedHtml, /style="height:840px"/);
+});

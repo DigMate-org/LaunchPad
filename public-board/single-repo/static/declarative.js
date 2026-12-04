@@ -585,12 +585,84 @@
     return `${toolbar}<div class="table-wrap"><table class="ext-tree"><thead><tr><th>路径 / 模块</th>${metrics.map((m) => `<th class="num">${esc(m.label)}${m.unit && m.unit !== '%' ? ` (${esc(m.unit)})` : ''}</th>`).join('')}</tr></thead><tbody>${rows.join('')}</tbody></table></div>`;
   }
 
-  function renderExtensionTab(extMeta, extState, helpers = {}) {
-    const dateFn = helpers.date || ((iso) => iso || '—');
-    const agoFn = helpers.ago || (() => '');
-    const ui = extState.ui || (extState.ui = createExtUiState());
-    ui.details.clear();
+  const CUSTOM_APP_MIN_HEIGHT = 240;
+  const CUSTOM_APP_MAX_HEIGHT = 20000;
+  const CUSTOM_APP_DEFAULT_HEIGHT = 560;
 
+  /**
+   * Validates custom_app entry paths strictly: must stay relative to this repository's
+   * `./apps/<slug>/` directory on the independent public-board origin.
+   */
+  function safeCustomAppUrl(raw, slug) {
+    if (typeof slug !== 'string' || !/^[a-z0-9][a-z0-9-]{0,31}$/.test(slug)) return null;
+    const base = safeUrl(raw);
+    if (!base) return null;
+    if (base.startsWith('http://') || base.startsWith('https://') || base.startsWith('/')) return null;
+    const normalized = base.startsWith('./') ? base : `./${base}`;
+    const expectedPrefix = `./apps/${slug}/`;
+    if (!normalized.startsWith(expectedPrefix)) return null;
+    return normalized;
+  }
+
+  /**
+   * Sanitizes a sub-route hash segment exchanged between the single-repo shell and a custom_app iframe.
+   * Returns `''` for empty hash, a clean relative sub-hash string, or `null` if invalid/unsafe.
+   */
+  function sanitizeCustomAppSubHash(raw) {
+    if (raw == null) return '';
+    if (typeof raw !== 'string') return null;
+    const trimmed = raw.trim().replace(/^[#/]+/, '');
+    if (!trimmed) return '';
+    if (trimmed.length > 256 || /[\x00-\x1f\x7f\s\\]/.test(trimmed)) return null;
+    if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed)) return null;
+    if (trimmed.split('/').some((seg) => seg === '..' || /^%2e%2e$/i.test(seg))) return null;
+    return trimmed;
+  }
+
+  function clampFrameHeight(raw) {
+    if (typeof raw !== 'number' || !Number.isFinite(raw)) return null;
+    return Math.round(Math.max(CUSTOM_APP_MIN_HEIGHT, Math.min(CUSTOM_APP_MAX_HEIGHT, raw)));
+  }
+
+  /**
+   * Validates an incoming `postMessage` payload from a mounted custom_app iframe.
+   * Supports `board:resize` (height in CSS px) and `board:hash` (sub-route anchor sync).
+   */
+  function parseCustomAppMessage(data, expectedSlug) {
+    if (!data || typeof data !== 'object' || Array.isArray(data)) return null;
+    if (data.slug !== undefined && String(data.slug) !== String(expectedSlug)) return null;
+    if (data.type === 'board:resize') {
+      const height = clampFrameHeight(data.height);
+      return height == null ? null : { type: 'board:resize', height };
+    }
+    if (data.type === 'board:hash') {
+      if (typeof data.hash !== 'string') return null;
+      const hash = sanitizeCustomAppSubHash(data.hash);
+      return hash === null ? null : { type: 'board:hash', hash, push: data.push === true };
+    }
+    return null;
+  }
+
+  function buildCustomAppFrameUrl(extMeta, opts = {}) {
+    const safeBase = safeCustomAppUrl(extMeta?.app_path, extMeta?.slug);
+    if (!safeBase) return null;
+    const params = [];
+    if (Number.isSafeInteger(Number(extMeta.active_version)) && Number(extMeta.active_version) > 0) {
+      params.push(`v=${encodeURIComponent(String(extMeta.active_version))}`);
+    }
+    if (extMeta.last_collected_at) {
+      params.push(`ts=${encodeURIComponent(String(extMeta.last_collected_at))}`);
+    }
+    if (opts.reloadNonce) {
+      params.push(`r=${encodeURIComponent(String(opts.reloadNonce))}`);
+    }
+    const sep = safeBase.includes('?') ? '&' : '?';
+    const withQuery = params.length ? `${safeBase}${sep}${params.join('&')}` : safeBase;
+    const subHash = sanitizeCustomAppSubHash(opts.subHash);
+    return subHash ? `${withQuery}#${subHash}` : withQuery;
+  }
+
+  function renderExtensionBanners(extMeta, extState) {
     const banners = [];
     if (extMeta.last_status === 'failed' || extMeta.last_status === 'rejected') {
       const errDetail = extMeta.last_error ? `：${esc(extMeta.last_error)}` : '';
@@ -599,27 +671,61 @@
     if (extState.error) {
       banners.push(`<div class="banner error ext-banner"><span class="icon">⛔</span><div><div class="title">无法读取扩展数据</div><div>${esc(extState.error)}</div></div><div class="banner-actions"><button type="button" class="btn small" data-ext-retry="${esc(extMeta.slug)}">重试</button></div></div>`);
     }
+    return banners.join('');
+  }
+
+  function renderExtensionTab(extMeta, extState, helpers = {}) {
+    const dateFn = helpers.date || ((iso) => iso || '—');
+    const agoFn = helpers.ago || (() => '');
+    const ui = extState.ui || (extState.ui = createExtUiState());
+    ui.details.clear();
+
+    const bannersHtml = renderExtensionBanners(extMeta, extState);
 
     if (extMeta.render_mode === 'custom_app') {
-      if (!extMeta.published || !extMeta.app_path) {
-        return `${banners.join('')}<div class="banner info ext-banner"><span class="icon">ℹ</span><div><div class="title">${esc(extMeta.title)} 尚未发布静态子应用</div><div>请在控制台触发采集发布（需要独立公开看板域名）。</div></div></div>`;
+      if (helpers.independentOrigin !== true) {
+        return `${bannersHtml}<div class="banner warn ext-banner"><span class="icon">🔒</span><div><div class="title">${esc(extMeta.title)} 需要独立公开看板域名</div><div>当前看板正运行在共享控制台域名下，基于同源隔离策略已禁止嵌入自定义静态子应用；请先在控制台「全局设置 → 公网接入」配置并验证独立公开看板域名。</div></div></div>`;
       }
-      const safe = safeUrl(extMeta.app_path);
-      return `${banners.join('')}<div class="card"><h3>${esc(extMeta.title)} <span class="badge info">自定义子应用 v${esc(extMeta.active_version)}</span></h3><p class="muted">静态子应用已发布到独立看板域名，支持直接打开浏览；内嵌自适应 iframe 托管将在下一期开放。</p>${safe ? `<p>${safeLink(safe, '在新标签页打开子应用 ↗', 'btn primary')}</p>` : ''}</div>`;
+      if (!extMeta.published || !extMeta.app_path) {
+        return `${bannersHtml}<div class="banner info ext-banner"><span class="icon">ℹ</span><div><div class="title">${esc(extMeta.title)} 尚未发布静态子应用</div><div>请在控制台触发采集发布（需要独立公开看板域名）。</div></div></div>`;
+      }
+      const frameSrc = buildCustomAppFrameUrl(extMeta, {
+        subHash: helpers.subHash || '',
+        reloadNonce: helpers.reloadNonce || 0,
+      });
+      const openHref = buildCustomAppFrameUrl(extMeta, { subHash: helpers.subHash || '' });
+      if (!frameSrc || !openHref) {
+        return `${bannersHtml}<div class="banner error ext-banner"><span class="icon">⛔</span><div><div class="title">子应用入口路径无效</div><div>自定义静态子应用入口必须位于同仓相对目录 <code>./apps/${esc(extMeta.slug)}/</code> 下。</div></div></div>`;
+      }
+      const collectedMeta = extMeta.last_collected_at
+        ? `数据更新于 ${dateFn(new Date(Number(extMeta.last_collected_at)).toISOString())}${agoFn(new Date(Number(extMeta.last_collected_at)).toISOString()) ? `（${agoFn(new Date(Number(extMeta.last_collected_at)).toISOString())}）` : ''}`
+        : '';
+      const frameKey = `${extMeta.active_version}:${extMeta.last_collected_at ?? ''}:${helpers.reloadNonce || 0}:1`;
+      const initialHeight = clampFrameHeight(extState.appHeight) || CUSTOM_APP_DEFAULT_HEIGHT;
+      const openLinkHtml = `<a class="btn small" data-ext-app-open="${esc(extMeta.slug)}" href="${esc(openHref)}" target="_blank" rel="noopener">在新标签页打开 ↗</a>`;
+      return `<div class="ext-app-banner-slot">${bannersHtml}</div>`
+        + `<div class="ext-app-bar">`
+        + `<div class="ext-app-title"><h2>${esc(extMeta.title)}</h2><span class="badge info">自定义子应用 v${esc(extMeta.active_version)}</span>${collectedMeta ? `<span class="muted small">${esc(collectedMeta)}</span>` : ''}</div>`
+        + `<div class="ext-app-actions"><button type="button" class="btn small" data-ext-app-reload="${esc(extMeta.slug)}">重新加载</button>${openLinkHtml}</div>`
+        + `</div>`
+        + `<div class="ext-app-frame-wrap">`
+        + `<div class="ext-app-loading" data-ext-app-loading="${esc(extMeta.slug)}"><span class="spinner"></span>正在载入子应用…</div>`
+        + `<iframe class="ext-app-frame" data-ext-app-frame="${esc(extMeta.slug)}" data-ext-app-key="${esc(frameKey)}" src="${esc(frameSrc)}" title="${esc(extMeta.title)}（自定义静态子应用）" referrerpolicy="same-origin" loading="lazy" style="height:${initialHeight}px"></iframe>`
+        + `</div>`;
     }
 
     if (!extMeta.published) {
-      return `${banners.join('')}<div class="banner info ext-banner"><span class="icon">⏳</span><div><div class="title">${esc(extMeta.title)} 尚未发布数据</div><div>该声明式扩展已启用（v${esc(extMeta.active_version)}），等待首次定时/Webhook 采集，或在控制台点击「立即采集」。</div></div></div>`;
+      return `${bannersHtml}<div class="banner info ext-banner"><span class="icon">⏳</span><div><div class="title">${esc(extMeta.title)} 尚未发布数据</div><div>该声明式扩展已启用（v${esc(extMeta.active_version)}），等待首次定时/Webhook 采集，或在控制台点击「立即采集」。</div></div></div>`;
     }
     if (extState.loading && !extState.doc) {
-      return `${banners.join('')}<div class="skeleton"><span class="spinner"></span>正在载入「${esc(extMeta.title)}」数据…</div>`;
+      return `${bannersHtml}<div class="skeleton"><span class="spinner"></span>正在载入「${esc(extMeta.title)}」数据…</div>`;
     }
     const doc = extState.doc;
     if (!doc || typeof doc !== 'object') {
-      return `${banners.join('')}<div class="empty">暂无可渲染的扩展内容</div>`;
+      return `${bannersHtml}<div class="empty">暂无可渲染的扩展内容</div>`;
     }
     if (doc.schema !== 'launchpad.board-tab/v1') {
-      return `${banners.join('')}<div class="banner error ext-banner"><span class="icon">⛔</span><div><div class="title">不支持的扩展协议版本</div><div>收到 <code>${esc(doc.schema || 'unknown')}</code>，预期 <code>launchpad.board-tab/v1</code>。</div></div></div>`;
+      return `${bannersHtml}<div class="banner error ext-banner"><span class="icon">⛔</span><div><div class="title">不支持的扩展协议版本</div><div>收到 <code>${esc(doc.schema || 'unknown')}</code>，预期 <code>launchpad.board-tab/v1</code>。</div></div></div>`;
     }
 
     const activeFilters = ensureFilters(doc, ui);
@@ -680,7 +786,7 @@
         }).join('')
       : '<div class="card"><div class="empty">当前筛选条件下没有可展示的区块</div></div>';
 
-    return `${banners.join('')}${headerHtml}${filtersBar}${tocHtml}<div class="ext-sections">${sectionsHtml}</div>`;
+    return `${bannersHtml}${headerHtml}${filtersBar}${tocHtml}<div class="ext-sections">${sectionsHtml}</div>`;
   }
 
   function drawCharts(root, slug, extState, showTip) {
@@ -714,6 +820,12 @@
 
   window.GSBDeclarative = {
     safeUrl,
+    safeCustomAppUrl,
+    sanitizeCustomAppSubHash,
+    clampFrameHeight,
+    parseCustomAppMessage,
+    buildCustomAppFrameUrl,
+    renderExtensionBanners,
     createExtUiState,
     renderExtensionTab,
     drawCharts,

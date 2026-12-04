@@ -298,6 +298,30 @@ print("Wrote metrics.json")
         content: `(async () => {
   const slug = location.pathname.split('/apps/')[1]?.split('/')[0] || '';
   const root = document.getElementById('app');
+  let lastHeight = 0;
+  const notifyHeight = () => {
+    if (window.parent && window.parent !== window) {
+      const nextHeight = Math.max(document.body.scrollHeight, document.body.offsetHeight);
+      if (nextHeight && nextHeight !== lastHeight) {
+        lastHeight = nextHeight;
+        window.parent.postMessage({ type: 'board:resize', slug, height: nextHeight }, location.origin);
+      }
+    }
+  };
+  const syncHash = () => {
+    if (window.parent && window.parent !== window) {
+      window.parent.postMessage({ type: 'board:hash', slug, hash: location.hash.replace(/^#/, '') }, location.origin);
+    }
+  };
+  window.addEventListener('hashchange', syncHash);
+  window.addEventListener('message', (ev) => {
+    if (ev.origin === location.origin && ev.data?.type === 'board:hash' && typeof ev.data.hash === 'string') {
+      const target = ev.data.hash ? '#' + ev.data.hash : '';
+      if (location.hash !== target) {
+        history.replaceState(null, '', target || (location.pathname + location.search));
+      }
+    }
+  });
   try {
     const res = await fetch(\`../../data/ext/\${encodeURIComponent(slug)}/metrics.json\`, { cache: 'no-store' });
     const data = await res.json();
@@ -305,13 +329,17 @@ print("Wrote metrics.json")
   } catch (fetchFailure) {
     root.textContent = '数据读取失败：' + String(fetchFailure);
   }
+  notifyHeight();
+  if (typeof ResizeObserver === 'function') {
+    new ResizeObserver(notifyHeight).observe(document.body);
+  }
 })();
 `,
       },
       {
         path: 'app/style.css',
         encoding: 'utf8',
-        content: `body { font-family: system-ui, sans-serif; margin: 16px; color: #17243b; }\n`,
+        content: `body { font-family: system-ui, sans-serif; margin: 0; padding: 16px; color: #17243b; }\n`,
       },
     ],
   },
