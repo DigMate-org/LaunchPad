@@ -22,15 +22,36 @@ export interface ClaimedExtensionTrigger {
 }
 
 /**
- * Matches a git branch name against an exact name or simple `*` wildcard pattern (e.g. `release/*`).
+ * Matches a git branch name against an exact name or simple `*` wildcard pattern (e.g. `release/*`)
+ * using iterative two-pointer glob matching (linear-time, immune to regex backtracking / ReDoS).
  */
 export function matchesBranchPattern(branch: string, pattern: string): boolean {
   const b = branch.trim();
   const p = pattern.trim();
   if (!b || !p) return false;
   if (!p.includes('*')) return b === p;
-  const escaped = p.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*');
-  return new RegExp(`^${escaped}$`).test(b);
+  let bi = 0;
+  let pi = 0;
+  let starIdx = -1;
+  let matchIdx = 0;
+  while (bi < b.length) {
+    if (pi < p.length && p[pi] === '*') {
+      starIdx = pi;
+      matchIdx = bi;
+      pi++;
+    } else if (pi < p.length && p[pi] === b[bi]) {
+      pi++;
+      bi++;
+    } else if (starIdx !== -1) {
+      pi = starIdx + 1;
+      matchIdx++;
+      bi = matchIdx;
+    } else {
+      return false;
+    }
+  }
+  while (pi < p.length && p[pi] === '*') pi++;
+  return pi === p.length;
 }
 
 /**

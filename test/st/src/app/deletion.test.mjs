@@ -407,7 +407,9 @@ test('repository rows report every feature\'s access gaps, whether or not the fe
     { kind: 'event', name: 'check_run', features: ['ci_checks'] },
     { kind: 'event', name: 'check_suite', features: ['ci_checks'] },
     { kind: 'event', name: 'status', features: ['ci_checks'] },
-    { kind: 'event', name: 'workflow_run', features: ['actions_failures'] }];
+    { kind: 'event', name: 'workflow_run', features: ['board', 'actions_failures'] },
+    { kind: 'event', name: 'push', features: ['board'] },
+    { kind: 'event', name: 'release', features: ['board'] }];
   // The switch only decides how urgent the console shows it, not whether the gap is reported.
   assert.deepEqual(await gaps(), { 101: appGaps, 202: appGaps, 303: [{ kind: 'account', name: 'github_app', features: ['release', 'ci_changes', 'actions_failures'] }] });
   const listed = (await admin('/api/installations')).value.repositories;
@@ -415,7 +417,7 @@ test('repository rows report every feature\'s access gaps, whether or not the fe
   // The baseline fields keep their meaning: actions is below the baseline, workflows and workflow_run are not part of it.
   assert.deepEqual(listed.map(r => [r.permission_missing?.map(m => m.permission), r.events_missing]), [[['actions'], []], [['actions'], []], [[], []]]);
   // The in-place permission check returns whole rows, and a granted installation clears the gaps.
-  github.installations = [installation(77, { ...full, workflows: 'write' }, { events: [...events, 'check_run', 'check_suite', 'status', 'workflow_run'] })];
+  github.installations = [installation(77, { ...full, workflows: 'write' }, { events: [...events, 'check_run', 'check_suite', 'status', 'workflow_run', 'push', 'release'] })];
   const checked = await admin('/api/installations/permissions/check', 'POST', {});
   assert.deepEqual(checked.value.repositories.map(r => [r.id, r.full_name, r.access_gaps.length, r.actions_failures_enabled]),
     [['101', 'fixture/project-101', 0, true], ['202', 'fixture/project-202', 0, false], ['303', 'fixture/project-303', 1, false]]);

@@ -27,7 +27,13 @@ import {
   type BoardExtensionTriggerKind,
   type BoardExtensionView,
 } from './extensions.js';
-import { ACTIVE_WEB_CONTENT_EXTENSIONS, scanPublicBoardBuffer, validateBoardRelativePath } from './security-scan.js';
+import {
+  ACTIVE_WEB_CONTENT_EXTENSIONS,
+  ALLOWED_APP_OUTPUT_EXTENSIONS,
+  ALLOWED_DATA_EXT_OUTPUT_EXTENSIONS,
+  scanPublicBoardBuffer,
+  validateBoardRelativePath,
+} from './security-scan.js';
 import { validateBoardTabDocument } from './tab-schema.js';
 import { independentBoardOrigin, publishedRepositories } from './state.js';
 
@@ -71,6 +77,8 @@ export interface RunBoardExtensionRequest {
 export interface PublishExtensionOutputsInput {
   accountId: string;
   repositoryId: string;
+  extensionId: string;
+  expectedVersion: number;
   fullName: string;
   slug: string;
   renderMode: BoardExtensionRenderMode;
@@ -528,7 +536,6 @@ async function prepareDefaultBranchCheckout(
           workspace_id: workspaceId,
           sha: commitSha,
           tree_sha: listing.tree_sha,
-          author_email: github.authorEmail(),
         }, { timeoutMs: 0 });
         return;
       }
@@ -544,7 +551,6 @@ async function prepareDefaultBranchCheckout(
   await execRunner(manager, repositoryId, generation, {
     type: 'workspace_init',
     workspace_id: workspaceId,
-    author_email: github.authorEmail(),
   });
   for (const file of tree.tree.filter((entry: any) => entry.type === 'blob' && ['100644', '100755'].includes(entry.mode))) {
     const blob = await github.snapshotBlob(file.sha);
@@ -710,6 +716,12 @@ export async function runBoardExtension(
   if (req.draft && req.mode !== 'dry_run') {
     return fail(400, 'board_extension_draft_dry_run_only', 'draft');
   }
+  if (req.version !== undefined && req.mode !== 'dry_run') {
+    return fail(400, 'board_extension_version_dry_run_only', 'version');
+  }
+  if (req.mode === 'publish' && !ext.enabled) {
+    return fail(409, 'board_extension_disabled');
+  }
   const targetVersionNumber = req.version ?? ext.active_version;
   const versionView = getBoardExtensionVersion(store, ext.id, targetVersionNumber, true);
   if (!versionView) return fail(404, 'board_extension_version_not_found', 'version');
@@ -721,6 +733,12 @@ export async function runBoardExtension(
 
   if (req.mode === 'publish' && renderMode === 'custom_app' && !independentBoardOrigin(store)) {
     return fail(409, 'board_origin_required_for_custom_app');
+  }
+  if (
+    req.mode === 'publish'
+    && !publishedRepositories(store).some(row => String(row.repository_id) === req.repositoryId)
+  ) {
+    return fail(409, 'board_not_enabled');
   }
 
   const { accountId, repoRow, fullName } = resolveRepositoryAndAccount(store, req.repositoryId);
@@ -771,7 +789,7 @@ export async function runBoardExtension(
         result.errorMessage ?? null,
         runId,
       );
-      if (req.mode === 'publish') {
+      if (req.mode === 'publish' && result.errorCode !== 'board_extension_publish_aborted') {
         if (result.status === 'succeeded') {
           store.run(
             `UPDATE public_board_extensions
@@ -793,8 +811,37 @@ export async function runBoardExtension(
       }
       pruneBoardExtensionRuns(store, ext.id);
     });
-    return getBoardExtensionRun(store, ext.id, runId)!;
+    return getBoardExtensionRun(store, ext.id, runId) ?? {
+      id: runId,
+      extension_id: ext.id,
+      repository_id: req.repositoryId,
+      version: targetVersionNumber,
+      mode: req.mode,
+      trigger_kind: req.triggerKind,
+      trigger_ref: req.triggerRef ?? null,
+      status: result.status,
+      started_at: startedAt,
+      finished_at: finishedAt,
+      duration_ms: durationMs,
+      output_bytes: result.outputBytes ?? 0,
+      output_files: result.outputFiles ?? 0,
+      log_excerpt: result.logExcerpt ?? null,
+      preview: result.preview ?? null,
+      error_code: result.errorCode ?? null,
+      error_message: result.errorMessage ?? null,
+      created_at: createdAtIso,
+    };
   };
+
+  const accountType = store.get('SELECT type FROM accounts WHERE id=?', accountId)?.type;
+  const githubIsApp = accountType === 'github_app';
+  if (runtime.github_read && !githubIsApp) {
+    return finishRun({
+      status: 'rejected',
+      errorCode: 'board_github_read_requires_github_app',
+      errorMessage: 'runtime.github_read is only supported on GitHub App installations so read-only installation tokens can be minted safely.',
+    });
+  }
 
   if (!deps.manager) {
     return finishRun({
@@ -810,7 +857,12 @@ export async function runBoardExtension(
   } catch {
     computerState = null;
   }
-  if (!computerState || computerState.state !== 'ready' || !Number.isSafeInteger(computerState.generation)) {
+  const computerReady = Boolean(
+    computerState
+    && (computerState.state === 'ready' || computerState.state === 'busy')
+    && Number.isSafeInteger(computerState.generation),
+  );
+  if (!computerReady) {
     return finishRun({
       status: 'failed',
       errorCode: 'project_computer_unavailable',
@@ -827,19 +879,17 @@ export async function runBoardExtension(
   let runActive = true;
   let workspaceCreated = false;
   let githubToken: string | null = null;
-  let githubIsApp = false;
   let secretGrant: { payload: Json; close: () => void } | null = null;
   let sshGrant: { payload: Json; close: () => void } | null = null;
   let logExcerpt: string | null = null;
 
   try {
-    // 1. Mint read-only GitHub token when requested by runtime config or default-branch checkout.
+    // 1. Mint read-only GitHub token when requested by runtime config (GitHub App only) or default-branch checkout.
     let github: GitHub | null = null;
     if (runtime.github_read || runtime.checkout_default_branch) {
       github = new GitHub(store, repoRow, redactor, async () => {}, deps.apiUrl);
       await github.connect(false, undefined, READ_GITHUB_PERMISSIONS, false);
       githubToken = github.token;
-      githubIsApp = store.get('SELECT type FROM accounts WHERE id=?', accountId)?.type === 'github_app';
       if (githubToken) redactor.addExact(githubToken);
     }
 
@@ -1131,7 +1181,8 @@ export async function runBoardExtension(
       }
     }
 
-    // 6b. Enforce data/ vs apps/ content-type isolation so active HTML/SVG/JS never lands under /data/ext/.
+    // 6b. Enforce data/ vs apps/ content-type isolation and strict extension allowlists (rejecting active web docs in data/,
+    // archives like .zip/.tar.gz, and opaque binaries that cannot be fail-closed inspected).
     const hasIndependentOrigin = Boolean(independentBoardOrigin(store));
     const dataOutFiles: CollectedBoardFile[] = [];
     for (const file of outFiles) {
@@ -1148,7 +1199,8 @@ export async function runBoardExtension(
         }
         continue;
       }
-      if (ACTIVE_WEB_CONTENT_EXTENSIONS.has(extname(file.path).toLowerCase())) {
+      const extLower = extname(file.path).toLowerCase();
+      if (ACTIVE_WEB_CONTENT_EXTENSIONS.has(extLower)) {
         return finishRun({
           status: 'rejected',
           outputBytes: totalOutBytes,
@@ -1158,12 +1210,34 @@ export async function runBoardExtension(
           errorMessage: `Active web file ${file.path} is not allowed under $BOARD_OUT_DIR root (place HTML reports under pages/ on an independent board origin).`,
         });
       }
+      if (!ALLOWED_DATA_EXT_OUTPUT_EXTENSIONS.has(extLower)) {
+        return finishRun({
+          status: 'rejected',
+          outputBytes: totalOutBytes,
+          outputFiles: outFiles.length,
+          logExcerpt,
+          errorCode: 'board_output_unsupported_file_type',
+          errorMessage: `Unsupported public data file type for ${file.path} (archives and arbitrary binary files are not allowed).`,
+        });
+      }
       dataOutFiles.push(file);
     }
 
     const appFiles = (renderMode === 'custom_app' || outFiles.some(f => f.path.startsWith('pages/')))
       ? buildAppFilesFromBundle(renderMode === 'custom_app' ? bundleFiles : [], outFiles)
       : [];
+    for (const file of appFiles) {
+      if (!ALLOWED_APP_OUTPUT_EXTENSIONS.has(extname(file.path).toLowerCase())) {
+        return finishRun({
+          status: 'rejected',
+          outputBytes: totalOutBytes,
+          outputFiles: outFiles.length,
+          logExcerpt,
+          errorCode: 'board_output_unsupported_file_type',
+          errorMessage: `Unsupported public app asset file type for ${file.path} (archives and arbitrary binary files are not allowed).`,
+        });
+      }
+    }
     const redactorValues = [...redactor.values];
 
     // 7. Fail-closed security scan on ALL public output files and custom_app static assets.
@@ -1256,6 +1330,8 @@ export async function runBoardExtension(
     await deps.publishOutputs({
       accountId,
       repositoryId: req.repositoryId,
+      extensionId: ext.id,
+      expectedVersion: targetVersionNumber,
       fullName,
       slug: ext.slug,
       renderMode,

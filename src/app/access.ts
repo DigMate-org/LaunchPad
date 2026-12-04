@@ -19,7 +19,7 @@ export const featureNeeds: Record<Feature, Needs> = {
   // Console task lists, detail pages, and PR CI failure analysis receive check_run, check_suite (including startup_failure
   // suites without check runs), and status webhooks; missing subscriptions stop real-time push without blocking task CI reads.
   ci_checks: { permissions: { checks: 'read', statuses: 'read' }, events: ['check_run', 'check_suite', 'status'] },
-  board: { permissions: { metadata: 'read', contents: 'read', issues: 'read', pull_requests: 'read', actions: 'read' } },
+  board: { permissions: { metadata: 'read', contents: 'read', issues: 'read', pull_requests: 'read', actions: 'read' }, events: ['workflow_run', 'push', 'release'] },
   release: { app: true, permissions: { metadata: 'read', contents: 'write', actions: 'write', pull_requests: 'read' } },
   ci_changes: { app: true, permissions: { metadata: 'read', contents: 'write', pull_requests: 'write', workflows: 'write' } },
   actions_failures: { app: true, permissions: { metadata: 'read', contents: 'read', actions: 'read' }, events: ['workflow_run'] },

@@ -7,6 +7,7 @@ import {
   createBoardExtension,
   parseBoardExtensionRuntimeInput,
   parseBoardExtensionTriggersInput,
+  updateBoardExtension,
   validateBoardExtensionEntryCommand,
   validateBoardExtensionFiles,
   validateBoardExtensionSlug,
@@ -132,6 +133,12 @@ test('scanPublicBoardText / scanPublicBoardBuffer fail-closed on PEM keys, presi
   const vSecret = scanPublicBoardBuffer(Buffer.from([0, 1, 2, ...Buffer.from(secret)]), 'img.bin', [secret]);
   assert.equal(vSecret?.code, 'board_output_secret_blocked');
 
+  // NUL-prefixed binary buffers MUST still run presigned URL and high-confidence token pattern rules (no NUL-byte bypass).
+  const nulPresigned = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x00]), Buffer.from('https://obs.example.com/a.png?X-Amz-Signature=deadbeef1234')]);
+  assert.equal(scanPublicBoardBuffer(nulPresigned, 'chart.png')?.code, 'board_output_presigned_url_blocked');
+  const nulToken = Buffer.concat([Buffer.from([0x00, 0x01, 0x02]), Buffer.from('ghp_abcdefghijklmnopqrstuvwxyz123456')]);
+  assert.equal(scanPublicBoardBuffer(nulToken, 'chart.png')?.code, 'board_output_secret_blocked');
+
   // Clean public JSON passes cleanly.
   assert.equal(scanPublicBoardText(JSON.stringify({ url: 'https://github.com/octo/hello/actions/runs/123', ok: true }), 'tab.json', [secret]), null);
 });
@@ -256,7 +263,14 @@ test('finalizeBoardStaging enforces failClosedPrefixes on extension outputs with
 
 test('webhook matching, cooldown coalescing, and cron skip-misfire scheduling work deterministically', t => {
   assert.equal(matchesBranchPattern('release/1.2', 'release/*'), true);
+  assert.equal(matchesBranchPattern('release/v1.0', 'release/v1.*'), true);
+  assert.equal(matchesBranchPattern('release/v1x0', 'release/v1.*'), false);
+  assert.equal(matchesBranchPattern('a/b/c', 'a/*/c'), true);
   assert.equal(matchesBranchPattern('main', 'release/*'), false);
+  // Pathological multi-wildcard input must terminate in linear time (zero regex backtracking / ReDoS).
+  const t0 = performance.now();
+  assert.equal(matchesBranchPattern('a'.repeat(100), '*a'.repeat(20) + 'b'), false);
+  assert.ok(performance.now() - t0 < 50, 'matchesBranchPattern took too long on adversarial wildcard input');
   assert.equal(matchesWorkflowPattern('Nightly E2E', '.github/workflows/ui-e2e-full-nightly.yml', 'ui-e2e-full-nightly.yml'), true);
   assert.equal(matchesWorkflowPattern('Nightly E2E', '.github/workflows/ui-e2e-full-nightly.yml', 'nightly e2e'), true);
 
@@ -351,5 +365,46 @@ test('runtime input enforces super-admin ceiling above 20 MiB and validates cron
   assert.throws(
     () => parseBoardExtensionTriggersInput({ schedule: { cron: '0 4 * * *', timezone: 'Mars/Phobos' } }),
     err => err?.code === 'invalid_schedule_timezone',
+  );
+});
+
+test('updateBoardExtension updates active version summary on summary-only and same-hash PUTs', t => {
+  const store = memStore(t);
+  store.run(`INSERT INTO accounts(id,name,type,credentials,created_at) VALUES('acc1','App','github_app','{}','2026-01-01T00:00:00Z')`);
+  store.run(`INSERT INTO repositories(id,full_name,owner_id,account_id) VALUES('101','octo/hello','10','acc1')`);
+
+  const created = createBoardExtension(store, '101', {
+    slug: 'perf',
+    title: 'Performance',
+    entry_command: 'node collect.mjs',
+    files: [{ path: 'collect.mjs', content: 'console.log(1)', encoding: 'utf8' }],
+    summary: 'Initial summary',
+  }, 'u1');
+  assert.equal(created.current_version.summary, 'Initial summary');
+
+  // Summary-only PUT updates active version summary without bumping version.
+  const upd1 = updateBoardExtension(store, '101', 'perf', {
+    expected_revision: 1,
+    summary: 'Updated summary only',
+  }, 'u1');
+  assert.equal(upd1.versionCreated, false);
+  assert.equal(upd1.detail.active_version, 1);
+  assert.equal(upd1.detail.current_version.summary, 'Updated summary only');
+
+  // Same-hash PUT with new summary also updates active version summary without bumping version.
+  const upd2 = updateBoardExtension(store, '101', 'perf', {
+    expected_revision: 2,
+    entry_command: 'node collect.mjs',
+    files: [{ path: 'collect.mjs', content: 'console.log(1)', encoding: 'utf8' }],
+    summary: 'Same-hash summary update',
+  }, 'u1');
+  assert.equal(upd2.versionCreated, false);
+  assert.equal(upd2.detail.active_version, 1);
+  assert.equal(upd2.detail.current_version.summary, 'Same-hash summary update');
+
+  // Invalid summary (> 500 chars) is rejected even on summary-only PUT.
+  assert.throws(
+    () => updateBoardExtension(store, '101', 'perf', { expected_revision: 3, summary: 'x'.repeat(501) }, 'u1'),
+    err => err?.code === 'invalid_board_extension_summary',
   );
 });

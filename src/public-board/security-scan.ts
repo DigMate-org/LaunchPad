@@ -78,12 +78,6 @@ const HIGH_CONFIDENCE_SECRET_RULES: ReadonlyArray<{ label: string; pattern: RegE
   { label: 'api_secret_key', pattern: /\bsk-(?:proj-|ant-api\d+-|live-|test-)?[A-Za-z0-9_-]{24,}\b/ },
 ];
 
-const TEXT_EXTENSIONS = new Set([
-  '.json', '.js', '.mjs', '.cjs', '.ts', '.tsx', '.jsx', '.css', '.html', '.htm',
-  '.svg', '.xml', '.txt', '.md', '.markdown', '.csv', '.tsv', '.yaml', '.yml',
-  '.toml', '.ini', '.conf', '.sh', '.py', '.rb', '.map', '.log',
-]);
-
 /**
  * Executable / active-document extensions that MUST NEVER be served from `/boards/<owner>/<repo>/data/*`
  * (which can share the console origin when no independent public-board domain is configured).
@@ -91,6 +85,27 @@ const TEXT_EXTENSIONS = new Set([
  */
 export const ACTIVE_WEB_CONTENT_EXTENSIONS = new Set([
   '.html', '.htm', '.xhtml', '.svg', '.js', '.mjs', '.cjs', '.xml',
+]);
+
+/**
+ * Strict extension allowlist for public data files under `/boards/<owner>/<repo>/data/ext/<slug>/*`.
+ * Blocks active documents (.html/.svg/.js/.xml), archives (.zip/.tar/.gz/.tgz/.7z), and opaque binary blobs
+ * whose compressed or structured contents cannot be fail-closed inspected.
+ */
+export const ALLOWED_DATA_EXT_OUTPUT_EXTENSIONS = new Set([
+  '.json', '.txt', '.csv', '.tsv', '.md',
+  '.png', '.jpg', '.jpeg', '.webp', '.gif', '.woff2',
+]);
+
+/**
+ * Strict extension allowlist for static sub-app assets under `/boards/<owner>/<repo>/apps/<slug>/*`
+ * (requires an independent public-board origin). Still blocks archives (.zip/.tar/.gz/.7z), PDFs, and opaque binaries.
+ */
+export const ALLOWED_APP_OUTPUT_EXTENSIONS = new Set([
+  '.html', '.htm', '.css', '.js', '.mjs', '.json', '.svg',
+  '.txt', '.md', '.csv', '.tsv',
+  '.png', '.jpg', '.jpeg', '.webp', '.gif', '.ico',
+  '.woff', '.woff2', '.ttf',
 ]);
 
 /**
@@ -192,8 +207,9 @@ export function scanPublicBoardText(
 }
 
 /**
- * Scans raw bytes (UTF-8 text files and binary buffers alike) so base64 or embedded text payloads
- * cannot bypass fail-closed secret/private-key/presigned-URL checks.
+ * Scans raw bytes (UTF-8 text files and binary buffers alike) with full fail-closed checks
+ * (PEM private keys, presigned URLs, registered credentials, and high-confidence token patterns)
+ * so NUL-prefixed binary payloads or base64 uploads can never bypass scanning.
  */
 export function scanPublicBoardBuffer(
   bytes: Buffer,
@@ -202,17 +218,9 @@ export function scanPublicBoardBuffer(
   options: { checkPresignedUrls?: boolean; checkPatternTokens?: boolean } = {},
 ): SecurityViolation | null {
   if (!bytes.length) return null;
-  const ext = extname(file).toLowerCase();
   const text = bytes.toString('utf8');
-  // For binary files (images/fonts), still scan raw ASCII/UTF-8 slices for exact secrets or PEM headers;
-  // only apply pattern regexes when the file is text-like or contains no NUL bytes.
-  const isTextLike = TEXT_EXTENSIONS.has(ext) || !bytes.subarray(0, Math.min(8192, bytes.length)).includes(0);
-  if (isTextLike) {
-    return scanPublicBoardText(text, file, redactorValues, options);
-  }
-  if (PRIVATE_KEY_RE.test(text)) {
-    return { code: 'board_output_private_key_blocked', file, reason: 'pem_private_key_block' };
-  }
+  const textViolation = scanPublicBoardText(text, file, redactorValues, options);
+  if (textViolation) return textViolation;
   for (const secret of redactorValues) {
     if (typeof secret === 'string' && secret.length >= 6 && bytes.includes(Buffer.from(secret, 'utf8'))) {
       return { code: 'board_output_secret_blocked', file, reason: 'registered_credential_match' };

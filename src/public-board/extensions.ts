@@ -776,6 +776,43 @@ export function getBoardExtensionDetail(
   };
 }
 
+function repositoryAccountType(store: Store, repositoryId: string): string | null {
+  const repo = store.get(
+    `SELECT a.type
+       FROM repositories r
+       JOIN accounts a ON a.id=r.account_id
+      WHERE r.id=?`,
+    repositoryId,
+  );
+  if (repo?.type) return String(repo.type);
+  const installed = store.get(
+    `SELECT a.type
+       FROM installed_repositories i
+       JOIN accounts a ON a.id=i.account_id
+      WHERE i.repository_id=?
+      ORDER BY i.installed DESC, i.synced_at DESC
+      LIMIT 1`,
+    repositoryId,
+  );
+  return installed?.type ? String(installed.type) : null;
+}
+
+/**
+ * Ensures `runtime.github_read` is only enabled on GitHub App repositories where short-lived,
+ * read-only installation tokens can be minted safely (never injecting a long-lived `bot_account` PAT).
+ */
+export function assertBoardExtensionGithubReadSupported(
+  store: Store,
+  repositoryId: string,
+  githubRead: boolean,
+  field = 'runtime.github_read',
+): void {
+  if (!githubRead) return;
+  if (repositoryAccountType(store, repositoryId) !== 'github_app') {
+    fail(400, 'board_github_read_requires_github_app', field);
+  }
+}
+
 export function createBoardExtension(
   store: Store,
   repositoryId: string,
@@ -809,6 +846,7 @@ export function createBoardExtension(
     isSuperAdmin: options.isSuperAdmin,
     field: 'runtime',
   });
+  assertBoardExtensionGithubReadSupported(store, repositoryId, runtime.github_read, 'runtime.github_read');
   const redactorValues = collectRedactorValues(store, repositoryId);
   const entryCommand = validateBoardExtensionEntryCommand(input.entry_command, redactorValues, 'entry_command');
   const { files } = validateBoardExtensionFiles(input.files, redactorValues, 'files');
@@ -924,6 +962,7 @@ export function updateBoardExtension(
       isSuperAdmin: options.isSuperAdmin,
       field: 'runtime',
     });
+    assertBoardExtensionGithubReadSupported(store, repositoryId, runtime.github_read, 'runtime.github_read');
 
     const activeVersionRow = store.get(
       'SELECT * FROM public_board_extension_versions WHERE extension_id=? AND version=?',
@@ -938,6 +977,9 @@ export function updateBoardExtension(
 
     const nowMs = resolveBoardNow(store);
     const nowIso = new Date(nowMs).toISOString();
+    const validatedSummary = input.summary !== undefined
+      ? validateBoardExtensionSummary(input.summary, 'summary')
+      : undefined;
 
     if (input.entry_command !== undefined || input.files !== undefined) {
       const nextCommand = input.entry_command !== undefined
@@ -947,7 +989,6 @@ export function updateBoardExtension(
         ? validateBoardExtensionFiles(input.files, redactorValues, 'files').files
         : parseStoredExtensionFiles(activeVersionRow.files_json);
       const nextHash = computeExtensionContentHash(nextCommand, nextFiles);
-      const summary = validateBoardExtensionSummary(input.summary, 'summary');
       if (nextHash !== String(activeVersionRow.content_hash)) {
         nextLatestVersion = current.latest_version + 1;
         nextActiveVersion = nextLatestVersion;
@@ -961,11 +1002,22 @@ export function updateBoardExtension(
           nextHash,
           nextCommand,
           JSON.stringify(nextFiles),
-          summary,
+          validatedSummary ?? null,
           actorId,
           nowIso,
         );
       }
+    }
+
+    if (!versionCreated && validatedSummary !== undefined) {
+      store.run(
+        `UPDATE public_board_extension_versions
+            SET summary=?
+          WHERE extension_id=? AND version=?`,
+        validatedSummary,
+        current.id,
+        current.active_version,
+      );
     }
 
     const scheduleChanged =

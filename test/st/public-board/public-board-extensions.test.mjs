@@ -3,12 +3,13 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
+import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { publicBoardFixture } from '../../fixtures/public-board-fixtures.mjs';
-import { repository, testPassword } from '../../fixtures/helpers.mjs';
+import { account, repository, testPassword } from '../../fixtures/helpers.mjs';
 import { createModelGatewayHub } from '../../../dist/harness/model-gateway.js';
 import { sshAccess } from '../../../dist/projects/ssh-access.js';
 import { createProjectSecretEnvironment } from '../../../dist/projects/secrets.js';
@@ -93,10 +94,14 @@ async function realRunnerManagerFixture(t, repositoryId) {
 
   const client = new RunnerClient({ socketPath: runnerSock, token: daemonToken });
   const recordedCommands = [];
+  const control = {
+    computerState: 'ready',
+    onWorkspaceCommand: null,
+  };
   const manager = {
     async call(method, path, input) {
       if (method === 'GET' && path === `/v1/projects/${repositoryId}`) {
-        return { repository_id: repositoryId, state: 'ready', generation: 1, revision: 1 };
+        return { repository_id: repositoryId, state: control.computerState, generation: 1, revision: 1 };
       }
       if (method === 'POST' && path === `/v1/projects/${repositoryId}/execute`) {
         if (input?.request?.type === 'workspace_command') {
@@ -105,6 +110,9 @@ async function realRunnerManagerFixture(t, repositoryId) {
             hasSecrets: Boolean(input.secrets),
             hasSsh: Boolean(input.ssh),
           });
+          if (typeof control.onWorkspaceCommand === 'function') {
+            await control.onWorkspaceCommand(input);
+          }
         }
         const rawReq = {
           ...input.request,
@@ -117,7 +125,7 @@ async function realRunnerManagerFixture(t, repositoryId) {
       throw new Error(`unexpected manager call ${method} ${path}`);
     },
   };
-  return { root, manager, recordedCommands };
+  return { root, manager, recordedCommands, control };
 }
 
 async function stubBuiltInCollector(input) {
@@ -505,6 +513,96 @@ writeFileSync(join(process.env.BOARD_OUT_DIR, 'tab.json'), JSON.stringify({
   assert.equal(tooBigOutput.status, 403);
   assert.equal(tooBigOutput.value.error, 'board_extension_output_limit_super_admin_only');
 
+  // Reject version override when mode is 'publish' (must rollback first).
+  const versionOnPublish = await admin('/api/repositories/101/board/extensions/e2e/runs', 'POST', { mode: 'publish', version: 1 });
+  assert.equal(versionOnPublish.status, 400);
+  assert.equal(versionOnPublish.value.error, 'board_extension_version_dry_run_only');
+
+  // Draft dry-run writing an unsupported archive (.zip) under $BOARD_OUT_DIR is rejected fail-closed.
+  const zipDraft = await admin('/api/repositories/101/board/extensions/e2e/runs', 'POST', {
+    mode: 'dry_run',
+    draft: {
+      entry_command: 'node collect.mjs',
+      files: [{
+        path: 'collect.mjs',
+        encoding: 'utf8',
+        content: `
+import { writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+writeFileSync(join(process.env.BOARD_OUT_DIR, 'bundle.zip'), Buffer.from('PK\\x03\\x04fake-archive'));
+writeFileSync(join(process.env.BOARD_OUT_DIR, 'tab.json'), JSON.stringify({
+  schema: 'launchpad.board-tab/v1',
+  generated_at: '2026-12-03T14:00:00Z',
+  sections: [],
+}));`,
+      }],
+    },
+  });
+  assert.equal(zipDraft.status, 201);
+  assert.equal(zipDraft.value.run.status, 'rejected');
+  assert.equal(zipDraft.value.run.error_code, 'board_output_unsupported_file_type');
+
+  // Draft dry-run writing a NUL-prefixed binary PNG containing a presigned URL is rejected fail-closed.
+  const binaryPresignedDraft = await admin('/api/repositories/101/board/extensions/e2e/runs', 'POST', {
+    mode: 'dry_run',
+    draft: {
+      entry_command: 'node collect.mjs',
+      files: [{
+        path: 'collect.mjs',
+        encoding: 'utf8',
+        content: `
+import { writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+const qs = [['X-Amz-Signature', 'deadbeef9999']].map(p => p.join('=')).join('&');
+writeFileSync(join(process.env.BOARD_OUT_DIR, 'chart.png'), Buffer.concat([
+  Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x00]),
+  Buffer.from('https://s3.example.com/chart.png?' + qs),
+]));
+writeFileSync(join(process.env.BOARD_OUT_DIR, 'tab.json'), JSON.stringify({
+  schema: 'launchpad.board-tab/v1',
+  generated_at: '2026-12-03T14:00:00Z',
+  sections: [],
+}));`,
+      }],
+    },
+  });
+  assert.equal(binaryPresignedDraft.status, 201);
+  assert.equal(binaryPresignedDraft.value.run.status, 'rejected');
+  assert.equal(binaryPresignedDraft.value.run.error_code, 'board_output_presigned_url_blocked');
+
+  // Disable -> tab.json immediately 404s and publish is rejected -> re-enable immediately restores HTTP 200 & manifest!
+  const currentRev = rolled.value.extension.revision;
+  const disabled = await admin('/api/repositories/101/board/extensions/e2e', 'PUT', {
+    expected_revision: currentRev,
+    enabled: false,
+  });
+  assert.equal(disabled.status, 200);
+  assert.equal((await fetch(h.webhook + '/boards/octo/hello/data/ext/e2e/tab.json')).status, 404);
+  const manifestDisabled = await f.get('/boards/octo/hello/data/manifest.json');
+  assert.deepEqual(manifestDisabled.data.extensions, []);
+  const publishDisabled = await admin('/api/repositories/101/board/extensions/e2e/runs', 'POST', { mode: 'publish' });
+  assert.equal(publishDisabled.status, 409);
+  assert.equal(publishDisabled.value.error, 'board_extension_disabled');
+
+  const reenabled = await admin('/api/repositories/101/board/extensions/e2e', 'PUT', {
+    expected_revision: disabled.value.extension.revision,
+    enabled: true,
+  });
+  assert.equal(reenabled.status, 200);
+  const restoredTab = await f.get('/boards/octo/hello/data/ext/e2e/tab.json');
+  assert.equal(restoredTab.status, 200);
+  assert.match(restoredTab.data.summary, /E2E run #3/);
+  const restoredManifest = await f.get('/boards/octo/hello/data/manifest.json');
+  assert.equal(restoredManifest.data.extensions.length, 1);
+  assert.equal(restoredManifest.data.extensions[0].published, true);
+
+  // Verify project computer in 'busy' state is still accepted for concurrent board collection!
+  runnerEnv.control.computerState = 'busy';
+  const busyDryRun = await admin('/api/repositories/101/board/extensions/e2e/runs', 'POST', { mode: 'dry_run' });
+  assert.equal(busyDryRun.status, 201);
+  assert.equal(busyDryRun.value.run.status, 'succeeded', JSON.stringify(busyDryRun.value.run));
+  runnerEnv.control.computerState = 'ready';
+
   // Delete extension -> purges DB, private state dir, and removes ext from live manifest & HTTP!
   const deleted = await admin('/api/repositories/101/board/extensions/e2e', 'DELETE', {});
   assert.equal(deleted.status, 200);
@@ -560,4 +658,146 @@ test('narrow SshAccess allowedAliases only grants explicitly checked verified ta
     });
     assert.equal(none, null);
   });
+});
+
+test('board extension supports checkout_default_branch without actor identity, rejects github_read on bot_account, and aborts in-flight publish when deleted or disabled', async t => {
+  const runnerEnv = await realRunnerManagerFixture(t, '101');
+  const f = await publicBoardFixture(t, stubBuiltInCollector, {
+    manager: runnerEnv.manager,
+    cooldownMs: 0,
+  });
+  const { h, boards, admin, owner, state } = f;
+  await repository(admin, owner.id, '101');
+  await f.hook('seed-builtin-2');
+  await boards.drain();
+
+  // Configure fake GitHub git tree so prepareDefaultBranchCheckout populates $BOARD_REPO_DIR without github.authorEmail().
+  const commitSha = '1'.repeat(40);
+  const treeSha = '2'.repeat(40);
+  const blobContent = 'checked-out-default-branch-ok';
+  const blobBytes = Buffer.from(blobContent, 'utf8');
+  const blobSha = createHash('sha1').update(`blob ${blobBytes.length}\0`).update(blobBytes).digest('hex');
+  state.git = {
+    commitSha,
+    treeSha,
+    tree: [{ path: 'metrics/source.txt', mode: '100644', type: 'blob', sha: blobSha }],
+    blobs: { [blobSha]: blobContent },
+  };
+
+  const checkoutExt = await admin('/api/repositories/101/board/extensions', 'POST', {
+    slug: 'repo-read',
+    title: 'Repo Checkout',
+    entry_command: 'node collect.mjs',
+    files: [{
+      path: 'collect.mjs',
+      encoding: 'utf8',
+      content: `
+import { readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+const content = readFileSync(join(process.env.BOARD_REPO_DIR, 'metrics/source.txt'), 'utf8').trim();
+writeFileSync(join(process.env.BOARD_OUT_DIR, 'tab.json'), JSON.stringify({
+  schema: 'launchpad.board-tab/v1',
+  generated_at: '2026-12-04T00:00:00Z',
+  summary: 'repo:' + content,
+  sections: [],
+}));`,
+    }],
+    runtime: {
+      checkout_default_branch: true,
+      github_read: false,
+    },
+  });
+  assert.equal(checkoutExt.status, 201, JSON.stringify(checkoutExt.value));
+  const checkoutRun = await admin('/api/repositories/101/board/extensions/repo-read/runs', 'POST', { mode: 'publish' });
+  assert.equal(checkoutRun.status, 201, JSON.stringify(checkoutRun.value));
+  assert.equal(checkoutRun.value.run.status, 'succeeded', JSON.stringify(checkoutRun.value.run));
+  const servedCheckout = await f.get('/boards/octo/hello/data/ext/repo-read/tab.json');
+  assert.equal(servedCheckout.status, 200);
+  assert.equal(servedCheckout.data.summary, 'repo:checked-out-default-branch-ok');
+
+  // Race test 1: disable extension while publish is paused in-flight -> publish MUST abort without resurrecting files!
+  let releaseDisablePause;
+  let reachedDisablePause;
+  const disablePaused = new Promise(resolve => { reachedDisablePause = resolve; });
+  runnerEnv.control.onWorkspaceCommand = async () => {
+    reachedDisablePause();
+    await new Promise(resolve => { releaseDisablePause = resolve; });
+  };
+  const inFlightDisablePub = admin('/api/repositories/101/board/extensions/repo-read/runs', 'POST', { mode: 'publish' });
+  await disablePaused;
+  const disableResp = await admin('/api/repositories/101/board/extensions/repo-read', 'PUT', {
+    expected_revision: checkoutExt.value.extension.revision,
+    enabled: false,
+  });
+  assert.equal(disableResp.status, 200);
+  // Immediately 404 even while the publish run is still paused in flight.
+  assert.equal((await fetch(h.webhook + '/boards/octo/hello/data/ext/repo-read/tab.json')).status, 404);
+  runnerEnv.control.onWorkspaceCommand = null;
+  releaseDisablePause();
+  const abortedDisablePub = await inFlightDisablePub;
+  assert.equal(abortedDisablePub.status, 201);
+  assert.equal(abortedDisablePub.value.run.status, 'failed');
+  assert.equal(abortedDisablePub.value.run.error_code, 'board_extension_publish_aborted');
+  assert.equal((await fetch(h.webhook + '/boards/octo/hello/data/ext/repo-read/tab.json')).status, 404);
+
+  // Re-enable, then Race test 2: DELETE extension while publish is paused in-flight -> publish MUST abort cleanly
+  // (no crash on finishRun, no resurrected data/ext/ or state/published-ext/ directories!).
+  const reEnabled = await admin('/api/repositories/101/board/extensions/repo-read', 'PUT', {
+    expected_revision: disableResp.value.extension.revision,
+    enabled: true,
+  });
+  assert.equal(reEnabled.status, 200);
+  let releaseDeletePause;
+  let reachedDeletePause;
+  const deletePaused = new Promise(resolve => { reachedDeletePause = resolve; });
+  runnerEnv.control.onWorkspaceCommand = async () => {
+    reachedDeletePause();
+    await new Promise(resolve => { releaseDeletePause = resolve; });
+  };
+  const inFlightDeletePub = admin('/api/repositories/101/board/extensions/repo-read/runs', 'POST', { mode: 'publish' });
+  await deletePaused;
+  const deleteResp = await admin('/api/repositories/101/board/extensions/repo-read', 'DELETE', {});
+  assert.equal(deleteResp.status, 200);
+  runnerEnv.control.onWorkspaceCommand = null;
+  releaseDeletePause();
+  const abortedDeletePub = await inFlightDeletePub;
+  assert.equal(abortedDeletePub.status, 201);
+  assert.equal(abortedDeletePub.value.run.status, 'failed');
+  assert.equal(abortedDeletePub.value.run.error_code, 'board_extension_publish_aborted');
+  assert.equal((await fetch(h.webhook + '/boards/octo/hello/data/ext/repo-read/tab.json')).status, 404);
+  const boardRoot = join(boards.directory, owner.id, '101');
+  assert.equal(existsSync(join(boardRoot, 'state/extensions/repo-read')), false);
+  assert.equal(existsSync(join(boardRoot, 'state/published-ext/repo-read')), false);
+
+  // Bot-account repository MUST refuse runtime.github_read=true both at config write time and at runtime fail-closed!
+  const botAcc = await account(admin, { name: 'PAT Bot', type: 'bot_account', token: 'ghp_longlivedpat12345678901234567890' });
+  await repository(admin, botAcc.id, '202');
+  const blockedPatCreate = await admin('/api/repositories/202/board/extensions', 'POST', {
+    slug: 'pat-test',
+    title: 'PAT Test',
+    entry_command: 'node collect.mjs',
+    files: [{ path: 'collect.mjs', content: 'console.log(1)', encoding: 'utf8' }],
+    runtime: { github_read: true },
+  });
+  assert.equal(blockedPatCreate.status, 400);
+  assert.equal(blockedPatCreate.value.error, 'board_github_read_requires_github_app');
+
+  // Even if stored runtime_json has github_read=true (e.g. account switched to bot_account later), runtime fails closed!
+  const patSafeExt = await admin('/api/repositories/202/board/extensions', 'POST', {
+    slug: 'pat-safe',
+    title: 'PAT Safe',
+    entry_command: 'node collect.mjs',
+    files: [{ path: 'collect.mjs', content: 'console.log(1)', encoding: 'utf8' }],
+    runtime: { github_read: false },
+  });
+  assert.equal(patSafeExt.status, 201);
+  h.store.run(
+    `UPDATE public_board_extensions SET runtime_json=? WHERE id=?`,
+    JSON.stringify({ ...patSafeExt.value.extension.runtime, github_read: true }),
+    patSafeExt.value.extension.id,
+  );
+  const patRuntimeRun = await admin('/api/repositories/202/board/extensions/pat-safe/runs', 'POST', { mode: 'dry_run' });
+  assert.equal(patRuntimeRun.status, 201);
+  assert.equal(patRuntimeRun.value.run.status, 'rejected');
+  assert.equal(patRuntimeRun.value.run.error_code, 'board_github_read_requires_github_app');
 });

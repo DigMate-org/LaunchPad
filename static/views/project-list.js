@@ -293,9 +293,11 @@ const eventPermissionNotes = {
   check_run: 'GitHub 要求 App 至少有 Checks「Read-only」权限。',
   check_suite: 'GitHub 要求 App 至少有 Checks「Read-only」权限。',
   status: 'GitHub 要求 App 至少有 Commit statuses「Read-only」权限。',
+  push: 'GitHub 要求 App 至少有 Contents「Read-only」权限。',
+  release: 'GitHub 要求 App 至少有 Contents「Read-only」权限。',
 };
 // GitHub's names for the webhook events under Permissions & events → Subscribe to events.
-const eventNames = { issues: 'Issues', pull_request: 'Pull request', issue_comment: 'Issue comment', pull_request_review: 'Pull request review', pull_request_review_comment: 'Pull request review comment', check_run: 'Check run', check_suite: 'Check suite', status: 'Status', workflow_run: 'Workflow run' };
+const eventNames = { issues: 'Issues', pull_request: 'Pull request', issue_comment: 'Issue comment', pull_request_review: 'Pull request review', pull_request_review_comment: 'Pull request review comment', check_run: 'Check run', check_suite: 'Check suite', status: 'Status', workflow_run: 'Workflow run', push: 'Push', release: 'Release' };
 const accessNames = { read: 'Read-only', write: 'Read and write', admin: 'Admin' }, roleNames = { read: 'Read', triage: 'Triage', write: 'Write' };
 // Access gaps (access_gaps) name the features they stop; src/app/access.ts holds what each feature needs.
 // The values are dictionary keys so the visible chip and its title read in the console's language (#527).
@@ -316,7 +318,9 @@ const eventImpact = {
   check_run: '控制台任务列表与详情收不到实时的 GitHub Actions 作业检查推送，PR 作业级检查失败也无法实时唤醒',
   check_suite: '控制台与 PR 检查失败分析收不到套组级检查推送（如 startup_failure 或无作业检查的失败）',
   status: '控制台任务列表与详情收不到实时的提交状态检查推送',
-  workflow_run: '默认分支和版本标签上的失败运行不会生成排查事件',
+  workflow_run: '默认分支和版本标签上的失败运行不会生成排查事件，且绑定 workflow_run 的看板扩展不会自动触发',
+  push: '绑定 push 的看板扩展不会在分支推送时自动触发',
+  release: '绑定 release 的看板扩展不会在发布事件时自动触发',
 };
 const gapLabels = { permission: 'projects.list.gap.kind.permission', role: 'projects.list.gap.kind.role', event: 'projects.list.gap.kind.event', account: 'projects.list.gap.kind.account' };
 // Whether a stopped feature is in use on this row: on, off, or run by hand (releases and CI change PRs have no switch).

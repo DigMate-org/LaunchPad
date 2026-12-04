@@ -33,7 +33,7 @@ import {
   type FinalizeBoardStagingInput,
   type FinalizeBoardStagingResult,
 } from './redaction-worker.js';
-import { ACTIVE_WEB_CONTENT_EXTENSIONS } from './security-scan.js';
+import { ACTIVE_WEB_CONTENT_EXTENSIONS, ALLOWED_DATA_EXT_OUTPUT_EXTENSIONS } from './security-scan.js';
 import {
   buildManifestExtensions,
   getBoardExtensionRow,
@@ -183,12 +183,12 @@ export class PublicBoards {
     this.seed();
     this.timer = setInterval(() => {
       this.seed();
-      void this.drain();
-      void this.drainExtensions();
+      void this.drain().catch(() => {});
+      void this.drainExtensions().catch(() => {});
     }, 1000);
     this.timer.unref();
-    void this.drain();
-    void this.drainExtensions();
+    void this.drain().catch(() => {});
+    void this.drainExtensions().catch(() => {});
   }
   seed(): void {
     for (const repo of publishedRepositories(this.store)) {
@@ -315,8 +315,10 @@ export class PublicBoards {
         await mkdir(root, { recursive: true });
         let staging: string | undefined = await mkdtemp(join(root, 'snapshot-'));
         try {
+          const removedSet = options.removeSlug ? new Set([options.removeSlug]) : new Set<string>();
+          await this.seedMissingPublishedExtensions(repositoryId, prevDir, root, staging, removedSet);
           const skipPrevPaths = await this.computeSkipPrevPaths(repositoryId, prevDir, options.removeSlug ? [options.removeSlug] : []);
-          const publishedSlugs = await this.detectPublishedSlugs(repositoryId, prevDir, root, options.removeSlug ? new Set([options.removeSlug]) : new Set());
+          const publishedSlugs = await this.detectPublishedSlugs(repositoryId, prevDir, root, removedSet);
           await this.writeMergedManifest(staging, repositoryId, fullName, prevDir, publishedSlugs);
           const redactor = registeredRedactor(this.store, new Redactor());
           const finalize = this.options.finalizer ?? runFinalizeBoardStagingWorker;
@@ -400,6 +402,28 @@ export class PublicBoards {
     }
     return [...skip];
   }
+  private async seedMissingPublishedExtensions(
+    repositoryId: string,
+    prevDir: string | undefined,
+    boardRoot: string,
+    stagingDir: string,
+    excludedSlugs: ReadonlySet<string> = new Set(),
+  ): Promise<void> {
+    const hasIndependentOrigin = Boolean(independentBoardOrigin(this.store));
+    for (const ext of listBoardExtensions(this.store, repositoryId)) {
+      if (!ext.enabled || excludedSlugs.has(ext.slug)) continue;
+      const prevHasExt = prevDir ? await pathExists(join(prevDir, 'board/data/ext', ext.slug)) : false;
+      if (!prevHasExt) {
+        await copyTreeInto(join(boardRoot, 'state/published-ext', ext.slug), join(stagingDir, 'board/data/ext', ext.slug));
+      }
+      if (hasIndependentOrigin) {
+        const prevHasApp = prevDir ? await pathExists(join(prevDir, 'board/apps', ext.slug)) : false;
+        if (!prevHasApp) {
+          await copyTreeInto(join(boardRoot, 'state/published-apps', ext.slug), join(stagingDir, 'board/apps', ext.slug));
+        }
+      }
+    }
+  }
   private async detectPublishedSlugs(
     repositoryId: string,
     prevDir: string | undefined,
@@ -408,9 +432,11 @@ export class PublicBoards {
     addedSlug?: string,
   ): Promise<Set<string>> {
     const published = new Set<string>();
+    const hasIndependentOrigin = Boolean(independentBoardOrigin(this.store));
     const extensions = listBoardExtensions(this.store, repositoryId);
     for (const ext of extensions) {
       if (!ext.enabled || excludedSlugs.has(ext.slug)) continue;
+      if (ext.render_mode === 'custom_app' && !hasIndependentOrigin) continue;
       if (ext.slug === addedSlug) {
         published.add(ext.slug);
         continue;
@@ -480,6 +506,29 @@ export class PublicBoards {
   }
   private async publishExtensionOutputs(input: PublishExtensionOutputsInput): Promise<void> {
     await this.withRepoLock(input.repositoryId, async () => {
+      // Re-verify inside the repository lock that the extension is still enabled at the expected version
+      // and the repository board is still published, preventing a concurrent DELETE / disable / version change
+      // from being overwritten or resurrected by an in-flight publish run.
+      const freshExt = this.store.get(
+        'SELECT id, slug, enabled, active_version FROM public_board_extensions WHERE id=?',
+        input.extensionId,
+      );
+      const stillPublished = publishedRepositories(this.store).some(
+        row => String(row.account_id) === input.accountId && String(row.repository_id) === input.repositoryId,
+      );
+      if (
+        !freshExt
+        || String(freshExt.slug) !== input.slug
+        || Number(freshExt.enabled) !== 1
+        || Number(freshExt.active_version) !== input.expectedVersion
+        || !stillPublished
+      ) {
+        throw Object.assign(
+          new Error('Extension was deleted, disabled, updated, or repository board was unpublished before publish commit.'),
+          { runnerCode: 'board_extension_publish_aborted' },
+        );
+      }
+
       const boardRoot = resolve(this.directory, input.accountId, input.repositoryId);
       const job = this.store.get(
         'SELECT active_path FROM public_board_jobs WHERE account_id=? AND repository_id=?',
@@ -506,6 +555,7 @@ export class PublicBoards {
               await writeFile(dst, file.bytes);
             }
           }
+          await this.seedMissingPublishedExtensions(input.repositoryId, prevDir, boardRoot, staging, new Set([input.slug]));
           const skipPrevPaths = await this.computeSkipPrevPaths(input.repositoryId, prevDir, [input.slug]);
           const publishedSlugs = await this.detectPublishedSlugs(input.repositoryId, prevDir, boardRoot, new Set(), input.slug);
           await this.writeMergedManifest(staging, input.repositoryId, input.fullName, prevDir, publishedSlugs, {
@@ -591,21 +641,8 @@ export class PublicBoards {
             repo.repository_id,
           );
           const prevDirectory = freshJob?.active_path ? String(freshJob.active_path) : undefined;
-          // Seed any extension published before the first built-in snapshot (not yet in prevDirectory).
-          const hasIndependentOrigin = Boolean(independentBoardOrigin(this.store));
-          for (const ext of listBoardExtensions(this.store, String(repo.repository_id))) {
-            if (!ext.enabled) continue;
-            const prevHasExt = prevDirectory ? await pathExists(join(prevDirectory, 'board/data/ext', ext.slug)) : false;
-            if (!prevHasExt) {
-              await copyTreeInto(join(root, 'state/published-ext', ext.slug), join(staging!, 'board/data/ext', ext.slug));
-            }
-            if (hasIndependentOrigin) {
-              const prevHasApp = prevDirectory ? await pathExists(join(prevDirectory, 'board/apps', ext.slug)) : false;
-              if (!prevHasApp) {
-                await copyTreeInto(join(root, 'state/published-apps', ext.slug), join(staging!, 'board/apps', ext.slug));
-              }
-            }
-          }
+          // Seed any extension published before the first built-in snapshot (or re-enabled since prevDirectory).
+          await this.seedMissingPublishedExtensions(String(repo.repository_id), prevDirectory, root, staging!);
           const skipPrevPaths = await this.computeSkipPrevPaths(String(repo.repository_id), prevDirectory);
           const publishedSlugs = await this.detectPublishedSlugs(String(repo.repository_id), prevDirectory, root);
           await this.writeMergedManifest(staging!, String(repo.repository_id), String(repo.full_name), prevDirectory, publishedSlugs);
@@ -733,8 +770,15 @@ export class PublicBoards {
         else {
           // Only non-executable exported data is reachable under data/*. Active web content (HTML/SVG/JS) is forbidden here
           // so shared-origin board deployments can never serve untrusted active documents on the console origin.
-          if (!/^data\//.test(asset) || /[\x00-\x1f\\]/.test(asset) || asset.split('/').some(p => p === '.' || p === '..' || p.startsWith('.'))) return fail(404, 'not_found');
-          if (ACTIVE_WEB_CONTENT_EXTENSIONS.has(extname(asset).toLowerCase())) return fail(404, 'not_found');
+          if (!/^data\//.test(asset) || /[\x00-\x1f\\]/.test(asset) || asset.split('/').some(p => !p || p === '.' || p === '..' || p.startsWith('.'))) return fail(404, 'not_found');
+          const extLower = extname(asset).toLowerCase();
+          if (ACTIVE_WEB_CONTENT_EXTENSIONS.has(extLower)) return fail(404, 'not_found');
+          const extDataMatch = /^data\/ext\/([^/]+)\/(.+)$/.exec(asset);
+          if (extDataMatch) {
+            if (!ALLOWED_DATA_EXT_OUTPUT_EXTENSIONS.has(extLower)) return fail(404, 'not_found');
+            const extRow = getBoardExtensionRow(this.store, String(repo.repository_id), extDataMatch[1]!);
+            if (!extRow || Number(extRow.enabled) !== 1) return fail(404, 'not_found');
+          }
           if (!repo.active_path) return fail(503, 'board_collecting');
           file = join(repo.active_path, 'board', asset);
         }
@@ -756,10 +800,17 @@ export class PublicBoards {
         }
         return json(JSON.parse(bytes.toString('utf8')));
       }
-      const body = exported && ['.txt','.log','.csv','.md'].includes(extname(file))
+      const fileExt = extname(file).toLowerCase();
+      const body = exported && ['.txt', '.log', '.csv', '.tsv', '.md'].includes(fileExt)
         ? publicText(bytes.toString('utf8'), configuredRedactor(this.store)) : bytes;
-      const mime: Record<string,string> = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.json': 'application/json', '.svg': 'image/svg+xml', '.png': 'image/png', '.woff2': 'font/woff2', '.jpg': 'image/jpeg', '.webp': 'image/webp', '.wasm': 'application/wasm', '.zip': 'application/zip', '.txt': 'text/plain' };
-      res.writeHead(200, { 'Content-Type': mime[extname(file)] || 'application/octet-stream' }); res.end(req.method === 'HEAD' ? undefined : body); return true;
+      const mime: Record<string, string> = {
+        '.html': 'text/html', '.htm': 'text/html', '.js': 'text/javascript', '.mjs': 'text/javascript', '.css': 'text/css',
+        '.json': 'application/json', '.svg': 'image/svg+xml', '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg',
+        '.webp': 'image/webp', '.gif': 'image/gif', '.ico': 'image/x-icon', '.woff': 'font/woff', '.woff2': 'font/woff2',
+        '.ttf': 'font/ttf', '.wasm': 'application/wasm', '.txt': 'text/plain; charset=utf-8',
+        '.csv': 'text/csv; charset=utf-8', '.tsv': 'text/tab-separated-values; charset=utf-8', '.md': 'text/markdown; charset=utf-8',
+      };
+      res.writeHead(200, { 'Content-Type': mime[fileExt] || 'application/octet-stream' }); res.end(req.method === 'HEAD' ? undefined : body); return true;
     } catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return fail(404, 'not_found'); throw error; }
   }
 }

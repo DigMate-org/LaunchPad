@@ -661,8 +661,8 @@ test('standard App installation without push/check_suite webhooks detects base-b
 
   const standardEvents = [...appEvents, 'check_run', 'status'];
   assert.ok(!standardEvents.includes('push') && !standardEvents.includes('check_suite'));
-  // Readiness: a standard App installation has zero baseline gaps (and zero feature gaps once check_suite/workflow_run/workflows are added).
-  const fullSubscribedGaps = accessGaps('github_app', JSON.stringify({ ...appPermissions, workflows: 'write' }), JSON.stringify([...standardEvents, 'check_suite', 'workflow_run']));
+  // Readiness: a standard App installation has zero baseline gaps (and zero feature gaps once check_suite/workflow_run/push/release/workflows are added).
+  const fullSubscribedGaps = accessGaps('github_app', JSON.stringify({ ...appPermissions, workflows: 'write' }), JSON.stringify([...standardEvents, 'check_suite', 'workflow_run', 'push', 'release']));
   assert.deepEqual(fullSubscribedGaps, []);
 
   const fx = await createBotPrWakeFixture(t, { installationEvents: standardEvents });

@@ -46,6 +46,15 @@ export async function publicBoardFixture(t, collector, options = {}, extraServer
     if (path.endsWith('/actions/workflows')) return send(200, { workflows: [] });
     if (path.endsWith('/actions/artifacts')) return send(200, { total_count: 0, artifacts: [] });
     if (path.endsWith('/issues') || path.endsWith('/pulls') || path.endsWith('/contributors') || path.endsWith('/releases') || path.endsWith('/branches') || path.endsWith('/commits')) return send(200, []);
+    if (state.git) {
+      if (path.endsWith('/git/ref/heads/main')) return send(200, { object: { sha: state.git.commitSha } });
+      if (path.endsWith(`/git/commits/${state.git.commitSha}`)) return send(200, { sha: state.git.commitSha, tree: { sha: state.git.treeSha } });
+      if (path.endsWith(`/git/trees/${state.git.treeSha}`)) return send(200, { sha: state.git.treeSha, truncated: false, tree: state.git.tree });
+      const gitBlobSha = /\/git\/blobs\/([a-f0-9]{40})$/.exec(path)?.[1];
+      if (gitBlobSha && state.git.blobs[gitBlobSha] !== undefined) {
+        return send(200, { sha: gitBlobSha, encoding: 'base64', content: Buffer.from(state.git.blobs[gitBlobSha]).toString('base64') });
+      }
+    }
     return send(404, {});
   });
   github.listen(0, '127.0.0.1'); await once(github, 'listening');

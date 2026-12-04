@@ -12,8 +12,8 @@ const cjkWords = text => text.match(/[^\s]*[\u4e00-\u9fff][^\s]*/g) || [];
 test('App 定义只在机器人账号检查，各功能的安装权限和事件缺口在项目行、缺口对话框与同步结论中显示', async ({ page }) => {
   const full = { contents: 'write', issues: 'write', pull_requests: 'write', statuses: 'write', actions: 'write', checks: 'write', metadata: 'read' };
   const events = ['issues', 'pull_request', 'issue_comment', 'pull_request_review', 'pull_request_review_comment'];
-  // Gate onboarding also needs workflows, CI status/PR check display check_run/check_suite/status, and Actions failure analysis workflow_run.
-  const everything = { ...full, workflows: 'write' }, allEvents = [...events, 'check_run', 'check_suite', 'status', 'workflow_run'];
+  // Gate onboarding also needs workflows, CI status/PR check display check_run/check_suite/status, and board/Actions failure analysis workflow_run/push/release.
+  const everything = { ...full, workflows: 'write' }, allEvents = [...events, 'check_run', 'check_suite', 'status', 'workflow_run', 'push', 'release'];
   const app = { slug: 'fixture-app', html_url: 'https://github.com/apps/fixture-app', owner: { login: 'fixture', type: 'Organization' },
     permissions: { ...full, statuses: 'read', actions: undefined }, events: ['issues', 'pull_request'] };
   const installations = [{ id: 7, account: { id: 10, login: 'fixture', type: 'Organization' }, repository_selection: 'all',
@@ -58,7 +58,7 @@ test('App 定义只在机器人账号检查，各功能的安装权限和事件�
     }
     // CI workflow changes and Actions failure analysis need more than the baseline; that is listed without failing it.
     await expect(result).toContainText('Workflows：改为「Read and write」（当前「No access」），CI 工作流改动需要');
-    await expect(result).toContainText('Subscribe to events：勾选 Workflow run，Actions 失败分析需要');
+    await expect(result).toContainText('Subscribe to events：勾选 Workflow run，看板、Actions 失败分析需要');
     // Workflow run sits next to the Workflows line but needs only Actions read.
     await expect(result).toContainText('这是事件订阅，不是 Workflows 权限：GitHub 只要求 App 至少有 Actions「Read-only」');
     // App completeness is independent of installations that have not yet accepted its permissions or events.
@@ -72,7 +72,7 @@ test('App 定义只在机器人账号检查，各功能的安装权限和事件�
     const sync = page.getByRole('button', { name: '同步安装列表', exact: true });
     await sync.click(); await expect(message).toContainText('权限和事件订阅并非全部正常。');
     await expect(message).toContainText('fixture（安装 7）：Actions 需要「Read and write」，现在「Read-only」（影响发版本、触发 Actions 工作流）');
-    await expect(message).toContainText('未订阅事件 Pull request review（影响检视、开发）'); await expect(message).toContainText('未订阅事件 Check run（影响控制台检查状态展示）'); await expect(message).toContainText('未订阅事件 Workflow run（影响 Actions 失败分析）');
+    await expect(message).toContainText('未订阅事件 Pull request review（影响检视、开发）'); await expect(message).toContainText('未订阅事件 Check run（影响控制台检查状态展示）'); await expect(message).toContainText('未订阅事件 Workflow run（影响看板、Actions 失败分析）');
     await expect(message).not.toContainText('paused');
     for (const id of ['101', '202']) {
       await expect(chip(id)).toHaveText('权限不足 · 事件未订阅'); await expect(chip(id).locator('svg.status-icon')).toBeVisible();
@@ -81,7 +81,7 @@ test('App 定义只在机器人账号检查，各功能的安装权限和事件�
     // Every gap opens with what is missing, how to fix it and what it stops, including features that are off.
     await chip('101').click();
     const gapsView = page.locator('dialog.access-dialog'), items = gapsView.locator('.access-gaps > li');
-    await expect(gapsView.getByRole('heading', { name: '权限与事件缺口 · fixture/project-101' })).toBeVisible(); await expect(items).toHaveCount(8);
+    await expect(gapsView.getByRole('heading', { name: '权限与事件缺口 · fixture/project-101' })).toBeVisible(); await expect(items).toHaveCount(10);
     await expect(items.nth(1)).toContainText('Workflows 需要「Read and write」，现在「No access」');
     await expect(items.nth(1)).toContainText('把 Workflows 设为「Read and write」并保存；新增权限要由安装所有者（fixture）在 GitHub 的安装设置里接受');
     await expect(items.nth(1)).toContainText('CI 工作流改动（手动使用时）：推不了改动 .github/workflows 的 bot 分支，这类 PR 开不出来');
@@ -90,7 +90,7 @@ test('App 定义只在机器人账号检查，各功能的安装权限和事件�
     await expect(items.nth(4)).toContainText('未订阅事件 Check run');
     await expect(items.nth(5)).toContainText('未订阅事件 Check suite');
     await expect(items.nth(7)).toContainText('默认分支和版本标签上的失败运行不会生成排查事件');
-    await expect(items.nth(7)).toContainText('涉及：Actions 失败分析（未开启）');
+    await expect(items.nth(7)).toContainText('涉及：看板（未开启）、Actions 失败分析（未开启）');
     await expect(items.nth(7)).toContainText('勾选 Workflow run 并保存。这是事件订阅，不是 Workflows 权限');
     for (const [width, height] of [[1365, 900], [1440, 900], [390, 844]]) {
       await page.setViewportSize({ width, height });
@@ -129,12 +129,12 @@ test('App 定义只在机器人账号检查，各功能的安装权限和事件�
     // #977: a fresh empty reading names its state on the settings table too, instead of leaving an empty cell.
     await expect(chip('101')).toHaveText('正常'); await expect(chip('202')).toHaveText('正常');
     // Without workflow_run both rows are flagged; switching the feature on only raises that row from blue to amber.
-    installations[0].events = [...events, 'check_run', 'check_suite', 'status'];
+    installations[0].events = [...events, 'check_run', 'check_suite', 'status', 'push', 'release'];
     expect((await admin('/api/repositories/101/policy', 'PATCH', { actions_failures_enabled: true })).status).toBe(200);
-    await sync.click(); await expect(message).toContainText('未订阅事件 Workflow run（影响 Actions 失败分析）');
+    await sync.click(); await expect(message).toContainText('未订阅事件 Workflow run（影响看板、Actions 失败分析）');
     await expect(chip('101')).toHaveText('事件未订阅'); await expect(chip('101')).toHaveClass(/status-warning/);
     await expect(chip('202')).toHaveText('事件未订阅'); await expect(chip('202')).toHaveClass(/status-info/);
-    await chip('101').click(); await expect(items).toHaveCount(1); await expect(items.first()).toContainText('涉及：Actions 失败分析（已开启）');
+    await chip('101').click(); await expect(items).toHaveCount(1); await expect(items.first()).toContainText('涉及：看板（未开启）、Actions 失败分析（已开启）');
     await gapsView.getByRole('button', { name: '关闭', exact: true }).click();
     for (const [width, height] of [[1365, 900], [390, 844]]) {
       await page.setViewportSize({ width, height }); await row('101').scrollIntoViewIfNeeded();
@@ -176,7 +176,7 @@ test('App 定义只在机器人账号检查，各功能的安装权限和事件�
     const wizardResult = wizardRow.locator('.permission-result');
     await expect(wizardResult).toContainText('Actions: set to "Read and write" (currently "No access")');
     await expect(wizardResult).toContainText('needed for CI workflow changes');
-    await expect(wizardResult).toContainText("needed for Actions failure analysis. This is an event subscription, not the Workflows permission");
+    await expect(wizardResult).toContainText("needed for Board, Actions failure analysis. This is an event subscription, not the Workflows permission");
     expect(cjkWords(await wizardResult.innerText()), 'Chinese text left in the English wizard report').toEqual([]);
     for (const [width, height] of [[1440, 900], [390, 844]]) {
       await page.setViewportSize({ width, height });

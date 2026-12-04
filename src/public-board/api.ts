@@ -15,6 +15,7 @@ import {
   queueBoard,
 } from './state.js';
 import {
+  assertBoardExtensionGithubReadSupported,
   BOARD_EXTENSION_LIMITS,
   createBoardExtension,
   deleteBoardExtensionRecord,
@@ -115,6 +116,7 @@ function parseDraftOverride(
   const runtime = draft.runtime !== undefined
     ? parseBoardExtensionRuntimeInput(draft.runtime, ext.runtime, { isSuperAdmin, field: 'draft.runtime' })
     : ext.runtime;
+  assertBoardExtensionGithubReadSupported(store, repositoryId, runtime.github_read, 'draft.runtime.github_read');
   const renderMode = draft.render_mode !== undefined
     ? validateBoardExtensionRenderMode(draft.render_mode, 'draft.render_mode')
     : ext.render_mode;
@@ -328,6 +330,9 @@ export async function publicBoardApi(
       if (input.version !== undefined) {
         if (typeof input.version !== 'number' || !Number.isSafeInteger(input.version) || input.version < 1) {
           return fail(400, 'invalid_board_extension_version', 'version');
+        }
+        if (mode !== 'dry_run') {
+          return fail(400, 'board_extension_version_dry_run_only', 'version');
         }
         version = input.version;
       }
