@@ -21,7 +21,7 @@ import type { ManagementService } from '../management/service.js';
 import { pausedGroupNotice } from '../management/presentation.js';
 import { assistantComputerNames, assistantComputerTools, computerInstructions, computerPermission, ownerId } from '../service-roles/assistant-computers.js';
 import { checkoutRepositoryName, checkoutRepositoryTool, executeCheckoutRepository } from '../service-roles/checkout.js';
-import { commands, managementTools, validate, contractSchema } from '../management/catalog.js';
+import { commands, managementTools, validate, contractSchema, taskCreationContractSchema } from '../management/catalog.js';
 import { OwnTasks, ownTaskNames, ownTaskTools, type OwnTaskHost } from '../service-roles/own-tasks.js';
 import { bindingScope, bindingWebSearch, groupRepositoryTier, scopeProjects, type ChannelServiceBindings } from './service-bindings.js';
 import { searchServiceUrl, WebSearchTurn, webSearchName, webSearchTool } from '../service-roles/web-search.js';
@@ -70,8 +70,8 @@ export const serviceTools = [readToolResult,
     { repository, task_id: { type: 'string' }, operation: { type: 'string', enum: ['pause', 'cancel', 'retry', 'instructions', 'contract'] }, instruction: { type: 'string', maxLength: 8000 },
       contract: contractSchema, expected_revision: { type: 'string' } },
     ['repository', 'task_id', 'operation', 'expected_revision']),
-  fn('create_project_task', 'Hand new work to the project team of one repository in scope. Give a clear request, goal, scope, acceptance criteria and endpoint; when the request is about a specific PR, Issue, branch or commit, pass target (for example {type:"pr",number:123} or {type:"branch",ref:"feat/x"}) so the workspace checks out that ref and prepares its context, and set intent ("review" for a formal GitHub review, "test" to check out and run tests/diagnosis, "development" to make code changes and open a PR, or "report" for general analysis). The management service applies its revision check, idempotency and an auditable receipt: only a succeeded receipt proves the task exists.',
-    { repository, request: { type: 'string', maxLength: 16000 }, contract: contractSchema,
+  fn('create_project_task', 'Hand new work to the project team of one repository in scope. Give a clear request, goal, scope, acceptance criteria and endpoint; contract.endpoint is report (a written report), review (a formal GitHub review) or reviewable_pull_request (working code delivered as a pull request), and a development task must use reviewable_pull_request. When the request is about a specific PR, Issue, branch or commit, pass target (for example {type:"pr",number:123} or {type:"branch",ref:"feat/x"}) so the workspace checks out that ref and prepares its context, and set intent ("review" for a formal GitHub review, "test" to check out and run tests/diagnosis, "development" to make code changes and open a PR, or "report" for general analysis). The management service applies its revision check, idempotency and an auditable receipt: only a succeeded receipt proves the task exists.',
+    { repository, request: { type: 'string', maxLength: 16000 }, contract: taskCreationContractSchema,
       target: { type: 'object', properties: { type: { type: 'string', enum: ['issue', 'pr', 'branch', 'commit'] }, number: { type: 'integer', minimum: 1 }, ref: { type: 'string', maxLength: 256 } }, required: ['type'], additionalProperties: false },
       intent: { type: 'string', enum: ['report', 'development', 'review', 'test'] },
       writes: { type: 'array', items: { type: 'string', enum: ['pull_request', 'review', 'github', 'actions_rerun'] }, maxItems: 4 } }, ['repository', 'request', 'contract']),

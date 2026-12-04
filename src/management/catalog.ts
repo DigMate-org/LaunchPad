@@ -2,6 +2,7 @@ import { fail, type Json } from '../core/security.js';
 import { str, obj } from './catalog-base.js';
 import { planSchema, subscriptionSchema, schedulingCommands } from '../schedules/schema.js';
 import { MAX_SKILL_BUNDLES, SKILL_MAX_FILES } from '../roles/builtin-skills.js';
+import { taskEndpoints, taskEndpointDescription } from '../tasks/endpoints.js';
 
 export { str, obj } from './catalog-base.js';
 const bool = { type: 'boolean' }, integer = { type: 'integer', minimum: 0 };
@@ -27,7 +28,14 @@ const computerArgs = obj({
   env: envMap,
   rebuild: bool,
 });
-export const contractSchema = obj({ goal: str, scope: strings, criteria: { ...strings, minItems: 1 }, endpoint: str }, ['goal', 'scope', 'criteria', 'endpoint']);
+const taskContractProperties = { goal: str, scope: strings, criteria: { ...strings, minItems: 1 } };
+export const contractSchema = obj({ ...taskContractProperties, endpoint: { ...str, description: taskEndpointDescription } }, ['goal', 'scope', 'criteria', 'endpoint']);
+/**
+ * The schema a model sees when it creates a task (#1560): the enum states the accepted values, while a stored or revised
+ * contract keeps the free string so a legacy endpoint stays revisable and an unknown one still reaches the named
+ * `invalid_task_endpoint` refusal instead of a generic schema error.
+ */
+export const taskCreationContractSchema = obj({ ...taskContractProperties, endpoint: { type: 'string', enum: [...taskEndpoints], description: taskEndpointDescription } }, ['goal', 'scope', 'criteria', 'endpoint']);
 export const taskTargetSchema = obj({ type: { type: 'string', enum: ['issue', 'pr', 'branch', 'commit'] }, number: { type: 'integer', minimum: 1 }, ref: { ...str, maxLength: 256 } }, ['type']);
 export const targetSchema = obj({ project_id: str, task_id: str }, ['project_id']);
 export const commands: Record<string, { capability: string; arguments: Json; description: string }> = {
@@ -39,7 +47,7 @@ export const commands: Record<string, { capability: string; arguments: Json; des
   'skill.delete': { capability: 'roles.edit', arguments: obj({ id: str, expected_version: { type: 'integer', minimum: 1 } }, ['id', 'expected_version']), description: '删除未被当前活跃角色配置引用的项目级 Skill（内置 Skill 不可删除）。' },
   'task.create': { capability: 'tasks.write', arguments: obj({ request: str, contract: contractSchema, target: taskTargetSchema, executor_role: str, intent:{type:'string',enum:['report','development','review','test']},
     writes:{type:'array',items:{type:'string',enum:['pull_request','review','github','actions_rerun']},maxItems:4,description:'授予任务的写入：pull_request 开 PR、review 发检视、github 评论标签等、actions_rerun 单次重跑失败运行；不填只能交报告。开发意图或 PR 端点授予 pull_request，检视意图授予 review。'} }, ['request','contract']),
-    description: '创建有目标与验收条件的通用任务（可选绑定 PR、Issue、分支或提交检出对象）；执行者按授予的写入调用交付工具（交报告、开 PR、发检视、写 GitHub、单次重跑 Actions），都在项目能力上限和来源权限之内。' },
+    description: '创建有目标与验收条件的通用任务（可选绑定 PR、Issue、分支或提交检出对象）；执行者按授予的写入调用交付工具（交报告、开 PR、发检视、写 GitHub、单次重跑 Actions），都在项目能力上限和来源权限之内。contract.endpoint 取 report（书面报告）、review（正式检视）或 reviewable_pull_request（改代码并开 PR，开发任务必须用它），intent 与 endpoint 必须一致。' },
   ...Object.fromEntries(['pause','cancel','retry','adopt-config'].map(action => ['task.'+action, { capability: 'tasks.write', arguments: obj({}), description: action==='adopt-config'?'明确采用新配置：先暂停并等待旧 run 结束，创建新配置 revision 并使旧候选和验收失效。':'通过现有 Task 服务执行 '+action+' 并回读。' }])),
   'task.relate': {capability:'tasks.write',arguments:obj({task_id:str,key:str,relationship:{type:'string',enum:['same_problem','related','recurrence']},reason:str,evidence:str},['task_id','key','relationship','reason','evidence']),description:'登记同项目相似/关联/复现任务，保留证据；仅记录关联关系，不挂起任务，不按标题自动合并。'},
   'task.priority': {capability:'tasks.write',arguments:obj({priority:{type:'string',enum:['P0','P1','P2','P3']},reason:str},['priority','reason']),description:'按统一严重性标准调整任务优先级并记录证据与理由；改级进入新级队尾，严格更高优先级可抢占运行中的低优先级任务，被抢占任务保留原排队序号与尝试次数。'},

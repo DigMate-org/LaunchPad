@@ -317,6 +317,13 @@ test('software request endpoint is explicit, bounded by project capability ceili
   assert.throws(()=>commands.api({id:'operator',role:'project_admin',repositories:['r']},'PATCH',new URL('http://local/api/tasks/'+report+'/contract'),{expected_revision:record.revision,contract:{...record.contract,endpoint:'reviewable_pull_request'}},caller()),{code:'delivery_not_granted'});
   assert.equal(new TaskRecords(s).get(report).contract.endpoint,'report');
   assert.equal(commands.tool(caller(),'create_task',{request:'Unknown endpoint',criteria:['Valid result'],endpoint:'merge'}).error,'invalid_task_endpoint');
+  // The refusal names every accepted value (#1560), so a model corrects the field instead of guessing.
+  const guessed=commands.tool(caller(),'create_task',{request:'Unknown endpoint',criteria:['Valid result'],endpoint:'merge'});
+  assert.deepEqual(guessed.accepted,['report','review','reviewable_pull_request']);
+  for(const value of ['report','review','reviewable_pull_request'])assert.match(guessed.instruction,new RegExp(value));
+  // intent and endpoint must agree, and that refusal names the values too.
+  const mismatched=commands.tool(caller(),'create_task',{request:'Deliver a report',criteria:['Valid result'],intent:'development',endpoint:'report'});
+  assert.equal(mismatched.error,'invalid_task_endpoint');assert.deepEqual(mismatched.accepted,['report','review','reviewable_pull_request']);
 });
 
 

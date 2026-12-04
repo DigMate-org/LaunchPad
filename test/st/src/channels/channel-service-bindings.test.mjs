@@ -806,6 +806,37 @@ test('four groups in one project enforce task scope in both tool interfaces and 
   }
 });
 
+test('a group task creation refusal names the accepted contract endpoints and creates nothing (#1560)', async t => {
+  const f = await fixture(t);
+  assert.equal((await f.bind()).status, 200);
+  assert.equal((await f.setLevel('dispatch')).github_write, 'develop');
+  f.h.store.run("UPDATE policies SET capability_ceiling='develop' WHERE repository_id='101'");
+  const contract = endpoint => ({ intent: 'development', repository: repo(101), request: '修复卡片登录跳转', contract: { goal: '修复卡片登录跳转', scope: ['static/channels.js'], criteria: ['点击卡片登录按钮能跳转'], endpoint } });
+  const requests = [];
+  f.modelState.respond = async (body, res) => {
+    const seen = observations(body); requests.push({ tools: body.tools, seen });
+    if (!seen.length) return call(res, 'create_project_task', contract('pull_request'));
+    if (seen.at(-1).state === 'failed') return call(res, 'create_project_task', contract('reviewable_pull_request'));
+    return say(res, '已交给项目团队修复卡片登录跳转。');
+  };
+  const before = f.h.store.get('SELECT count(*) n FROM tasks').n;
+  const row = await done(f, await post(f.h, f.id, groupMessage('让项目团队修复卡片登录跳转')));
+  assert.equal(row.state, 'completed', row.error);
+  // The schema the model reads states the three values and the development mapping.
+  const tool = requests[0].tools.find(entry => entry.function.name === 'create_project_task');
+  const endpoint = tool.function.parameters.properties.contract.properties.endpoint;
+  assert.deepEqual(endpoint.enum, ['report', 'review', 'reviewable_pull_request']);
+  assert.match(tool.function.description, /development/); assert.match(tool.function.description, /reviewable_pull_request/);
+  // A wrong value comes back as a failure receipt that names the accepted ones, and no task was created for it.
+  const [refused, created] = requests.at(-1).seen;
+  assert.equal(refused.state, 'failed'); assert.equal(refused.result.error, 'invalid_task_endpoint');
+  assert.deepEqual(refused.result.detail.accepted, ['report', 'review', 'reviewable_pull_request']);
+  assert.equal(f.h.store.get("SELECT count(*) n FROM management_commands WHERE operation='task.create' AND state='failed'").n, 1);
+  assert.equal(created.state, 'succeeded', JSON.stringify(created));
+  assert.equal(f.h.store.get('SELECT count(*) n FROM tasks').n, before + 1);
+  assert.equal(f.h.store.get('SELECT count(*) n FROM channel_service_tasks').n, 1);
+});
+
 test('explicit group and private requests change another author’s Issue metadata with an audited source', async t => {
   const f = await fixture(t);
   assert.equal((await f.bind({ level: 'comment' })).status, 200);

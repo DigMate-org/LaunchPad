@@ -11,6 +11,7 @@ import { TaskRecords } from '../../../../dist/tasks/service.js';
 import { executionModel, taskConfiguration } from '../../../../dist/tasks/configuration.js';
 import { roleApi } from '../../../../dist/roles/api.js';
 import { managementStorage } from '../../../../dist/management/storage.js';
+import { commands as catalogCommands } from '../../../../dist/management/catalog.js';
 import { batchBytes } from '../../../../dist/agent/tool-context.js';
 const project={project_id:'101'},workflow={...project,workflow_id:'review.issue'},task={...project,task_id:'blocked'};
 const service=h=>new ManagementService(h.store,new RuleService(h.store),new TaskCommands(h.store));
@@ -95,6 +96,33 @@ test('concurrent writes commit one revision; task commands create only one busin
   assert.throws(()=>record.decide(id,candidate.id,previous,{outcome:'pass',reason:'Old',gaps:[],residuals:[],core_complete:true,required_evidence_complete:true,acceptable_risk:true}),/stale_acceptance/);
   for(const operation of ['task.pause','task.retry','task.cancel'])assert.equal((await command(admin,operation,task)).value.state,'succeeded');
   assert.equal((await query(admin,'get_task',task)).value.task.status,'cancelled');
+});
+
+test('an unsupported task endpoint is refused with the accepted values and creates nothing (#1560)',async t=>{
+  const {h,admin}=await managementFixture(t);
+  h.store.run("UPDATE policies SET capability_ceiling='develop' WHERE repository_id='101'");
+  // The command schema the model reads states the values and the development mapping, so one call can choose correctly.
+  const endpoint=catalogCommands['task.create'].arguments.properties.contract.properties.endpoint;
+  assert.deepEqual(endpoint.enum,undefined,'the shared contract keeps a free string so legacy endpoints stay revisable');
+  for(const value of ['report','review','reviewable_pull_request'])assert.match(endpoint.description,new RegExp(value));
+  assert.match(endpoint.description,/development/i);
+  assert.match(catalogCommands['task.create'].description,/reviewable_pull_request/);
+  const count=h.store.get('SELECT count(*) n FROM tasks').n;
+  const guessed=await command(admin,'task.create',project,{request:'Fix the card link',intent:'development',contract:{goal:'Fix the card link',scope:['static/channels.js'],criteria:['The card link opens'],endpoint:'pull_request'}},'endpoint-guess');
+  assert.equal(guessed.value.state,'failed');
+  assert.equal(guessed.value.result.error,'invalid_task_endpoint');
+  assert.equal(guessed.value.result.field,'contract.endpoint');
+  assert.deepEqual(guessed.value.result.detail.accepted,['report','review','reviewable_pull_request']);
+  assert.match(guessed.value.result.detail.message,/reviewable_pull_request/);
+  assert.equal(h.store.get('SELECT count(*) n FROM tasks').n,count,'a refused endpoint creates no task');
+  // The same request with the value the refusal named succeeds and stores it.
+  const corrected=await command(admin,'task.create',project,{request:'Fix the card link',intent:'development',contract:{goal:'Fix the card link',scope:['static/channels.js'],criteria:['The card link opens'],endpoint:'reviewable_pull_request'}},'endpoint-corrected');
+  assert.equal(corrected.value.state,'succeeded',JSON.stringify(corrected.value));
+  assert.equal(new TaskRecords(h.store).get(corrected.value.result.id).contract.endpoint,'reviewable_pull_request');
+  // intent and endpoint must agree, and that refusal names the values too.
+  const mismatched=await command(admin,'task.create',project,{request:'Write a report',intent:'development',contract:{goal:'Write a report',scope:['project 101'],criteria:['Cite original facts'],endpoint:'report'}},'endpoint-mismatch');
+  assert.equal(mismatched.value.result.error,'invalid_task_endpoint');
+  assert.deepEqual(mismatched.value.result.detail.accepted,['report','review','reviewable_pull_request']);
 });
 
 test('run configuration stays pinned; explicit adoption ends the old run and uses a new execution revision',async t=>{

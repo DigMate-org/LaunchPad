@@ -23,11 +23,17 @@ import { recordBasis, requestBasis } from '../dispatch/basis.js';
 import { cancelTaskEventSubscription } from './event-subscriptions.js';
 import { resolvedTaskCandidate, storedInput, taskInput } from '../storage/payloads.js';
 import { summarizeTaskTitle } from './summary.js';
+import { developmentTaskEndpoint, taskEndpointDescription, taskEndpoints } from './endpoints.js';
 
 export interface NormalizedTaskTarget {
   type: 'issue' | 'pr' | 'branch' | 'commit';
   number?: number;
   ref?: string;
+}
+
+/** A refusal names every accepted value and the development mapping, so the next call corrects one field instead of guessing. */
+function invalidTaskEndpoint(): never {
+  return fail(400, 'invalid_task_endpoint', 'contract.endpoint', { accepted: [...taskEndpoints], development: developmentTaskEndpoint, message: taskEndpointDescription });
 }
 
 export function normalizeTaskTarget(raw: unknown): NormalizedTaskTarget | undefined {
@@ -199,7 +205,7 @@ export class TaskCommands {
       if(!contract||!Array.isArray(contract.criteria)||!contract.criteria.length||typeof contract.endpoint!=='string'||!contract.endpoint.trim())fail(400,'invalid_task_contract');
       if(input.intent!==undefined&&!['report','development','review','test'].includes(String(input.intent)))fail(400,'invalid_task_intent');
       const development=input.intent==='development'||input.intent===undefined&&contract.endpoint==='reviewable_pull_request';
-      if(development&&contract.endpoint!=='reviewable_pull_request'||input.intent==='report'&&contract.endpoint!=='report'||(input.intent==='review'||input.intent==='test')&&contract.endpoint==='reviewable_pull_request')fail(400,'invalid_task_endpoint');
+      if(development&&contract.endpoint!=='reviewable_pull_request'||input.intent==='report'&&contract.endpoint!=='report'||(input.intent==='review'||input.intent==='test')&&contract.endpoint==='reviewable_pull_request')invalidTaskEndpoint();
       // One generic task kind (#814, #1122): intent and endpoint still decide the writes it starts with, never a separate pipeline.
       const writes=requestedWrites({writes:input.writes,intent:input.intent,endpoint:contract.endpoint}),kind='task.request';
       // Deprecated compatibility field (#1269): workflow changes no longer require task-level confirmation; accept boolean and ignore it.
@@ -345,7 +351,7 @@ export class TaskCommands {
       try{
         fields(args,['request','criteria','executor_role','execute','endpoint','as_child','intent','writes','target']);
         if(args.intent!==undefined&&!['report','development','review','test'].includes(String(args.intent)))fail(400,'invalid_task_intent');
-        if(args.endpoint!==undefined&&!['report','review','reviewable_pull_request'].includes(String(args.endpoint)))fail(400,'invalid_task_endpoint');
+        if(args.endpoint!==undefined&&!taskEndpoints.some(endpoint=>endpoint===args.endpoint))invalidTaskEndpoint();
         const intent=args.intent??(args.endpoint==='reviewable_pull_request'?'development':args.endpoint==='review'?'review':undefined);
         return this.api(user,'POST',new URL('http://local/api/tasks'),{repository_id:caller.project_id,request:args.request,
           contract:{goal:args.request,criteria:args.criteria,scope:[String(args.request).slice(0,2000)],endpoint:args.endpoint??(intent==='development'?'reviewable_pull_request':intent==='review'?'review':'report')},
@@ -355,7 +361,8 @@ export class TaskCommands {
         if(!(error instanceof HttpError||error instanceof TaskError)||!expected.includes(error.code))throw error;
         return {error:error.code,stage:'task_creation',created:false,project_id:caller.project_id,source_ref:caller.source_task_id?'task:'+caller.source_task_id:null,requested_endpoint:args.endpoint??(args.intent==='development'?'reviewable_pull_request':args.intent==='review'?'review':'report'),...(error.code==='capability_ceiling'&&error instanceof HttpError?{needed:(error.detail as any)?.needed,ceiling:(error.detail as any)?.ceiling}:{}),
           ...(error instanceof HttpError&&(error.detail as any)?.write?{write:(error.detail as any).write}:{}),
-          instruction:error.code==='invalid_task_writes'?'writes lists the writes the task is granted: pull_request (open_pull_request), review (post_review), github (github_write) and actions_rerun (rerun_failed_run). Omit it for a report.':error.code==='invalid_task_target'?'target must be {type:"issue"|"pr",number} or {type:"branch"|"commit",ref}.':error.code==='capability_ceiling'?'The project\'s capability ceiling is below the required level, so no task was created. Keep the goal: report what you found instead, or ask a project administrator to raise the ceiling.':error.code==='task_external_write_forbidden'?'The source (this role, its group or the source task) does not hold this write, so it cannot be granted. Keep the original goal and coordinate or request the missing authority.':error.code==='task_software_disabled'?'Project development is disabled. Ask the project administrator to enable it; no task was created.':error.code==='task_pull_request_forbidden'?'The selected executor cannot edit code and deliver a PR. A Task Manager can delegate to the normal project team within existing development authority.':error.code==='invalid_task_contract'?'Provide a goal, scope, nonempty observable criteria and a supported delivery endpoint.':error.code==='task_delegation_forbidden'?'This caller cannot delegate to the selected executor or project team. Continue within current authority or request the missing delegation grant.':error.code==='invalid_task_endpoint'?'Use report/review for non-PR artifacts or reviewable_pull_request for working code; intent and endpoint must agree.':error.message};
+          ...(error instanceof HttpError&&(error.detail as any)?.accepted?{accepted:(error.detail as any).accepted}:{}),
+          instruction:error.code==='invalid_task_writes'?'writes lists the writes the task is granted: pull_request (open_pull_request), review (post_review), github (github_write) and actions_rerun (rerun_failed_run). Omit it for a report.':error.code==='invalid_task_target'?'target must be {type:"issue"|"pr",number} or {type:"branch"|"commit",ref}.':error.code==='capability_ceiling'?'The project\'s capability ceiling is below the required level, so no task was created. Keep the goal: report what you found instead, or ask a project administrator to raise the ceiling.':error.code==='task_external_write_forbidden'?'The source (this role, its group or the source task) does not hold this write, so it cannot be granted. Keep the original goal and coordinate or request the missing authority.':error.code==='task_software_disabled'?'Project development is disabled. Ask the project administrator to enable it; no task was created.':error.code==='task_pull_request_forbidden'?'The selected executor cannot edit code and deliver a PR. A Task Manager can delegate to the normal project team within existing development authority.':error.code==='invalid_task_contract'?'Provide a goal, scope, nonempty observable criteria and a supported delivery endpoint.':error.code==='task_delegation_forbidden'?'This caller cannot delegate to the selected executor or project team. Continue within current authority or request the missing delegation grant.':error.code==='invalid_task_endpoint'?'contract.endpoint is report (a written report), review (a formal GitHub review) or reviewable_pull_request (working code delivered as a pull request); a development task must use reviewable_pull_request, and intent and endpoint must agree.':error.message};
       }
     }
     if(name==='grant_writes'){
