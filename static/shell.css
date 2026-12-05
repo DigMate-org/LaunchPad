@@ -131,6 +131,9 @@ body:has(#console-scope-picker:modal) { overflow: hidden; }
 .console-location > span:empty { display: none; }
 .console-location > span + span::before { content: '/'; padding-right: 12px; color: var(--color-nav-muted); }
 .console-location > span + span:empty::before { content: none; }
+.console-location > #page-title { margin: 0; color: inherit; font: inherit; letter-spacing: normal; }
+.console-location > #page-title::before { content: '/'; padding-right: 12px; color: var(--color-nav-muted); }
+.console-location > #refresh { flex: none; min-height: 32px; margin-left: auto; padding: 0 var(--space-2); }
 /* The permission state is a badge, not a breadcrumb: no slash before it, and nothing at all while the project has no gap. */
 .console-location > span.console-permission::before { content: none; }
 .console-location .console-permission:empty { display: none; }

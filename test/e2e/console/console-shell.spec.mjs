@@ -54,6 +54,20 @@ test('shared desktop rail and mobile navigation expose real destinations across 
     await expect(page).toHaveURL(/#\/settings\/access$/);await expect(page.locator('#console-account-menu')).toBeHidden();
     await expect(picker.locator('option[value="#/settings/access"]')).toHaveCount(1);
     await expect(picker.locator('option[value="#/settings/onboarding"]')).toHaveCount(0);
+    const redundantBar=page.locator('.list-panel > .heading.toolbar');
+    for(const width of [390,1440]) {
+      await page.setViewportSize({width,height:width===390?844:900});
+      await expect(redundantBar).toBeHidden();
+      await expect(page.locator('#console-location > #page-title')).toBeVisible();
+      await expect(page.locator('#console-location > #refresh')).toBeVisible();
+      await expect(page.locator('#console-context')).toBeHidden();
+      await expect(page.locator('h1:visible')).toHaveCount(1);
+      expect(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth)).toBe(true);
+    }
+    await page.locator('#console-location > #refresh').focus();await page.evaluate(()=>syncConsoleShell());
+    await expect(page.locator('#console-location > #refresh')).toBeFocused();
+    const refreshed=page.waitForResponse(response=>new URL(response.url()).pathname==='/api/onboarding'&&response.request().method()==='GET');
+    await page.locator('#console-location > #refresh').click();await refreshed;
     // A short desktop keeps settings visible while a long category list scrolls above them.
     await page.setViewportSize({width:1440,height:360});await page.goto(h.admin+'/#/settings/users');
     await expect(page.locator('#settings-panel')).toContainText('administrator');
@@ -66,6 +80,10 @@ test('shared desktop rail and mobile navigation expose real destinations across 
     expect(settingsBox.y+settingsBox.height).toBeLessThanOrEqual(500);
     await settings.getByRole('link',{name:'个人设置',exact:true}).click();
     await expect(page.getByRole('heading',{name:'身份与权限',exact:true})).toBeVisible();
+    await expect(redundantBar).toBeVisible();
+    await expect(redundantBar.locator('#page-title')).toBeVisible();
+    await expect(redundantBar.locator('#refresh')).toBeVisible();
+    await expect(page.locator('#console-context')).toBeHidden();
     await expect(settings.getByRole('link',{name:'个人设置',exact:true})).toHaveAttribute('aria-current','page');
     await page.setViewportSize({width:1440,height:1000});
     expect(errors).toEqual([]);

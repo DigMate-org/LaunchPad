@@ -140,6 +140,20 @@ function syncConsoleNavigation(repo) {
   };
   reconcile(primary, rows); reconcile(settings, pinned); settings.hidden = !pinned.length;
 }
+function syncGlobalSettingsToolbar(platform) {
+  const toolbar = document.querySelector('.list-panel > .heading.toolbar'), locationBox = $('console-location'), context = $('console-context');
+  if (!toolbar || !locationBox || !context) return;
+  const title = $('page-title'), refresh = $('refresh');
+  if (platform) {
+    if (title.parentElement !== locationBox) locationBox.append(title);
+    if (refresh.parentElement !== locationBox) locationBox.append(refresh);
+  } else {
+    const titleGroup = toolbar.querySelector('.title-group'), actions = toolbar.querySelector('.actions');
+    if (title.parentElement !== titleGroup) titleGroup.prepend(title);
+    if (refresh.parentElement !== actions) actions.append(refresh);
+  }
+  context.hidden = toolbar.hidden = platform;
+}
 function syncConsoleShell() {
   const signedIn = !!me && !$('workspace').hidden;
   // #481: the account menu belongs to the page that opened it, and only lives below the phone breakpoint where
@@ -203,6 +217,7 @@ function syncConsoleShell() {
     : unstarted?.registered === false ? organization(unstarted) + ' · ' + shortName(unstarted) + ' · ' + t('nav.unstarted')
       : typeof current !== 'undefined' && current?.unavailable && String(current.id) === String(project.id) ? t(current.unavailable === 'missing' ? 'nav.project_not_found' : 'nav.project_unavailable') : t('nav.reading_project'))
     : tab === 'identity' || tab === 'preferences' ? '' : ({ inbox: t('nav.inbox'), settings: settingsContext, storage: t('nav.storage') }[tab] || (tab === 'projects' ? t('nav.projects') : titles[tab]) || t('identity.title'));
+  syncGlobalSettingsToolbar(platform);
   // A project can be reachable while some of its features cannot run; the navigation every page shares has to say so.
   // Only the installation snapshot names the gaps, and only a super administrator may read it, so nothing is invented.
   const permission = $('console-permission');
