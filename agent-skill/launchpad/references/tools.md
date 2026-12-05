@@ -1,0 +1,115 @@
+# Launchpad Agent API — Curated Tool Reference
+
+All tools below are available through:
+- **Web API Tool Call**: `POST /api/agent/v1/tools/<tool_name>` with `Authorization: Bearer <token>` and `Content-Type: application/json`
+- **MCP Streamable HTTP**: `POST /api/agent/v1/mcp` (`tools/list`, `tools/call`)
+- **REST Aliases**: listed in the REST column where provided (`:project` accepts numeric ID or URL-encoded `owner%2Frepo`).
+
+> Fetch the exact live JSON Schema for any tool at runtime via `GET /api/agent/v1/tools/<tool_name>` or `tools/list`.
+
+## Scope Model
+
+| Scope | Granted Capabilities | Intended Use |
+| --- | --- | --- |
+| `read` | `tasks.read`, `knowledge.read`, `audit.read` | Read projects, config, tasks/logs, knowledge, skills, overview/goals, computer status, schedules, usage, audit. |
+| `tasks` | `tasks.write`, `tasks.manage_own` | Create/control governed tasks and manage overview goals, findings, and caretaking evaluations. |
+| `knowledge` | `knowledge.write` | Create/update/delete/restore versioned project knowledge files. |
+| `board` | `config.write` (human admin only) | Read/update public board settings, upload/read/delete board scripts, configure/dry-run/publish/delete custom static-site tabs. |
+| `config` | `config.write`, `roles.edit`, `schedules.manage` | Update project policy/Manager/skills/computer overlay, control schedules, list/add-only project secret placeholders. |
+
+Explicitly **excluded** from Agent API (even for `super_admin` tokens):
+- Token minting/revocation, login/OAuth/session management, role delegation (`platform.manage`, `grants.manage`).
+- Reading or overwriting secret plaintext values, model API keys, or GitHub App private keys.
+- Deleting repositories or modifying global platform compute defaults.
+
+## Tool Catalog
+
+### 1. Identity & Projects
+
+| Tool | Scope | Mode | REST Alias | Purpose |
+| --- | --- | --- | --- | --- |
+| `whoami` | *(any valid token)* | Read | `GET /api/agent/v1/whoami` | Inspect authenticated user, token metadata, scopes, accessible projects, and enabled tools. |
+| `projects_list` | `read` | Read | `GET /api/agent/v1/projects` | List accessible projects with enabled state, capability ceiling, and config gaps. |
+| `project_get_config` | `read` | Read | `GET /api/agent/v1/projects/:project/config` | Read effective project config, `revision`, Manager prompt/rules, roles, and skill summary. |
+
+### 2. Tasks & Execution
+
+| Tool | Scope | Mode | REST Alias | Purpose |
+| --- | --- | --- | --- | --- |
+| `tasks_list` | `read` | Read | `GET /api/agent/v1/projects/:project/tasks` | List recent tasks for a project (or all accessible projects). |
+| `task_get` | `read` | Read | `GET /api/agent/v1/projects/:project/tasks/:taskId` | Read task `detail`, `logs`, `runs`, `events`, or `roles` (`section` param). |
+| `task_create` | `tasks` | Write | `POST /api/agent/v1/projects/:project/tasks` | Create a governed task with `request` + `contract` (`goal`, `scope`, `criteria`, `endpoint`). |
+| `task_control` | `tasks` | Write | `POST /api/agent/v1/projects/:project/tasks/:taskId/control` | Control a task: `action` in `pause`, `cancel`, `retry`, `adopt-config`, `priority`, `instructions`, `contract`, `relate`. |
+
+### 3. Public Board & Custom Static-Site Tabs
+
+| Tool | Scope | Mode | REST Alias | Purpose |
+| --- | --- | --- | --- | --- |
+| `board_get_config` | `board` | Read | `GET /api/agent/v1/projects/:project/board` | Read board settings, independent board origin, built-in tabs, branch lines, publish status. |
+| `board_update_settings` | `board` | Write | `PATCH /api/agent/v1/projects/:project/board` | Update subtitle, SLA/stale thresholds, branch lines, internal contributors, built-in tabs. |
+| `board_scripts_list` | `board` | Read | `GET /api/agent/v1/projects/:project/board/scripts` | List files in `$BOARD_SCRIPTS_DIR` with byte sizes and quota limits. |
+| `board_script_read` | `board` | Read | `GET /api/agent/v1/projects/:project/board/scripts?path=...` | Read one script/asset from `$BOARD_SCRIPTS_DIR`. |
+| `board_script_save` | `board` | Write | `PUT /api/agent/v1/projects/:project/board/scripts` | Save/overwrite a file in `$BOARD_SCRIPTS_DIR` (`encoding`: `utf8` or `base64`; scanned fail-closed). |
+| `board_script_delete` | `board` | Delete | `DELETE /api/agent/v1/projects/:project/board/scripts` | Delete a file from `$BOARD_SCRIPTS_DIR`. |
+| `board_extensions_list` | `board` | Read | `GET /api/agent/v1/projects/:project/board/extensions` | List custom static-site tabs configured for a project. |
+| `board_extension_get` | `board` | Read | `GET /api/agent/v1/projects/:project/board/extensions/:slug` | Get tab config + recent runs (`limit` default 10). |
+| `board_extension_save` | `board` | Write | `PUT /api/agent/v1/projects/:project/board/extensions/:slug` | Create/update custom static-site tab (`command`, `runtime`, `triggers`, `routing_mode`, `sort_order`). |
+| `board_extension_run` | `board` | Write | `POST /api/agent/v1/projects/:project/board/extensions/:slug/runs` | Run deterministic build: `mode: "dry_run"` (preview only) or `mode: "publish"` (atomic publish). |
+| `board_extension_delete` | `board` | Delete | `DELETE /api/agent/v1/projects/:project/board/extensions/:slug` | Delete a custom tab and its published output (preserves `$BOARD_SCRIPTS_DIR`). |
+
+### 4. Knowledge Base
+
+| Tool | Scope | Mode | REST Alias | Purpose |
+| --- | --- | --- | --- | --- |
+| `knowledge_search` | `read` | Read | `GET /api/agent/v1/projects/:project/knowledge?query=...` | Search versioned project knowledge files. |
+| `knowledge_read` | `read` | Read | `GET /api/agent/v1/projects/:project/knowledge?id=...` | Read a knowledge file (or version list when `versions: true`). |
+| `knowledge_revise` | `knowledge` | Write | `PUT /api/agent/v1/projects/:project/knowledge` | Create, save, delete, or restore a knowledge file using exact `revision`. |
+
+### 5. Repository Overview, Caretaking & Goals
+
+| Tool | Scope | Mode | REST Alias | Purpose |
+| --- | --- | --- | --- | --- |
+| `overview_get` | `read` | Read | `GET /api/agent/v1/projects/:project/overview` | Read overview summary, health findings, goals (`view: overview|goals|goal|run`). |
+| `overview_goal_save` | `tasks` | Write | — | Create or update an internal project goal. |
+| `overview_goal_link` | `tasks` | Write | — | Link, pin, exclude, or remove an Issue/PR/task on a goal. |
+| `overview_goal_status` | `tasks` | Write | — | Update goal status (`active`, `paused`, `achieved`, `archived`). |
+| `overview_finding_state` | `tasks` | Write | — | Set caretaking finding state (`open`, `dismissed`, `snoozed`). |
+| `overview_evaluate_now` | `tasks` | Write | — | Trigger a read-only caretaking evaluation run. |
+
+### 6. Project Settings, Skills, Secrets & Computer
+
+| Tool | Scope | Mode | REST Alias | Purpose |
+| --- | --- | --- | --- | --- |
+| `project_update` | `config` | Write | `PATCH /api/agent/v1/projects/:project/config` | Update default model, capability ceiling, auto-merge policy, switches, labels. |
+| `manager_update` | `config` | Write | — | Update Manager prompt, standing rules, and event routing (`expected_revision` integer). |
+| `skills_list` | `read` | Read | `GET /api/agent/v1/projects/:project/skills` | List project/built-in skills and cached repository skills. |
+| `skill_get` | `read` | Read | — | Read a skill detail (`include_content`) or immutable version list (`list_versions`). |
+| `skill_save` | `config` | Write | — | Create (`slug`) or update (`id` + `expected_version`) a project console skill. |
+| `skill_import` | `config` | Write | — | Import `.agents/skills/<name>/**` from the trusted base branch. |
+| `skill_delete` | `config` | Delete | — | Delete an unreferenced project skill. |
+| `secrets_list` | `config` | Read | `GET /api/agent/v1/projects/:project/secrets` | List secret environments & variable metadata (never returns secret plaintext). |
+| `secrets_add` | `config` | Write | `POST /api/agent/v1/projects/:project/secrets` | Add new environment or variable names/placeholders (never overwrites filled secrets). |
+| `environment_get` | `read` | Read | — | Inspect project Docker computer status and precompiled image state. |
+| `environment_configure` | `config` | Write | — | Update project computer overlay (`packages`, `setup_script`, non-sensitive `env`, `rebuild`). |
+| `environment_lifecycle` | `config` | Write | — | `start`, `stop`, or `reset` the project Docker computer. |
+
+### 7. Schedules, Usage & Audit
+
+| Tool | Scope | Mode | REST Alias | Purpose |
+| --- | --- | --- | --- | --- |
+| `schedules_list` | `read` | Read | `GET /api/agent/v1/projects/:project/schedules` | List schedules, subscriptions, occurrences, deliveries, destinations, or schedule audit (`view`). |
+| `schedule_control` | `config` | Write | — | `pause`, `resume`, `delete`, or `run-now` a schedule, or `pause`/`resume`/`delete` a subscription. |
+| `usage_get` | `read` | Read | `GET /api/agent/v1/projects/:project/usage` | Read aggregated model requests, tokens, and costs. |
+| `audit_list` | `read` | Read | `GET /api/agent/v1/projects/:project/audit` | Read recent management command audit receipts. |
+
+## Standard Error Codes
+
+| HTTP | `error` | Meaning & Recovery |
+| --- | --- | --- |
+| `400` | `invalid_management_arguments` / `unexpected_management_field` | Input failed closed JSON Schema validation; fetch `GET /api/agent/v1/tools/<name>` to verify required fields. |
+| `401` | `agent_token_required` / `invalid_agent_token` | Missing, malformed, expired, or revoked `bpat_...` Bearer token, or owner account disabled. |
+| `403` | `token_scope_forbidden` | Token lacks the tool's required scope (`detail.required_scope`). Create a token with that scope. |
+| `403` | `token_project_forbidden` | Token is pinned to specific `project_ids` that exclude the requested project. |
+| `403` | `capability_forbidden` | Token owner currently lacks the underlying GitHub/delegated permission on that project. |
+| `404` | `agent_tool_not_found` / `repository_not_found` / `task_not_found` | Unknown tool name, inaccessible project, or missing resource. |
+| `409` | `management_revision_conflict` | Stale `expected_revision`; inspect `detail.current_revision`, re-read current state, and retry. |

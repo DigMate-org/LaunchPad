@@ -1,0 +1,695 @@
+import type { Store } from '../storage/database.js';
+import { fail, HttpError, object, randomId, type Json } from '../core/security.js';
+import { effectiveRepositories } from '../identity/authorization.js';
+import type { ManagementService } from '../management/service.js';
+import { validate } from '../management/catalog.js';
+import { sameRepositoryName } from '../management/repository-name.js';
+import {
+  AGENT_TOOL_CATALOG,
+  AGENT_TOOL_MAP,
+  type AgentToolCategory,
+  type AgentToolDefinition,
+} from './catalog.js';
+import type { AuthenticatedAgentToken } from './tokens.js';
+
+export interface ToolCallOptions {
+  idempotencyKey?: string;
+}
+
+export class AgentApiService {
+  constructor(
+    readonly store: Store,
+    readonly management: ManagementService,
+  ) {}
+
+  permittedTools(auth: AuthenticatedAgentToken, category?: AgentToolCategory): AgentToolDefinition[] {
+    const scopeSet = new Set(auth.token.scopes);
+    return AGENT_TOOL_CATALOG.filter(
+      tool =>
+        (tool.scope === null || scopeSet.has(tool.scope))
+        && (!category || tool.category === category),
+    );
+  }
+
+  accessibleProjects(auth: AuthenticatedAgentToken): { id: string; full_name: string }[] {
+    const allIds = effectiveRepositories(this.store, auth.actor);
+    const allowedSet = auth.token.project_ids ? new Set(auth.token.project_ids) : null;
+    const filteredIds = allowedSet ? allIds.filter(id => allowedSet.has(id)) : allIds;
+    if (!filteredIds.length) return [];
+    const marks = filteredIds.map(() => '?').join(',');
+    return this.store
+      .all(`SELECT id, full_name FROM repositories WHERE id IN (${marks}) ORDER BY full_name`, ...filteredIds)
+      .map(row => ({ id: String(row.id), full_name: String(row.full_name) }));
+  }
+
+  /**
+   * Resolves a project selector given as either numeric repository ID or `owner/repo` name,
+   * strictly enforcing both the token's `project_ids` allowlist and the owner's live grants.
+   */
+  resolveProjectId(auth: AuthenticatedAgentToken, rawSelector: unknown): string {
+    if (typeof rawSelector !== 'string' || !rawSelector.trim()) {
+      return fail(400, 'project_required', 'project');
+    }
+    const selector = rawSelector.trim();
+    const accessible = this.accessibleProjects(auth);
+    const matched = accessible.find(
+      item => item.id === selector || sameRepositoryName(item.full_name, selector),
+    );
+    if (matched) return matched.id;
+
+    // Distinguish explicit token restriction vs missing/unauthorized repository without leaking inaccessible names.
+    if (auth.token.project_ids) {
+      const ownerAll = effectiveRepositories(this.store, auth.actor);
+      if (ownerAll.includes(selector)) return fail(403, 'token_project_forbidden', 'project');
+      const byName = ownerAll.length
+        ? this.store.all(
+            `SELECT id, full_name FROM repositories WHERE id IN (${ownerAll.map(() => '?').join(',')})`,
+            ...ownerAll,
+          )
+        : [];
+      if (byName.some(row => sameRepositoryName(String(row.full_name), selector))) {
+        return fail(403, 'token_project_forbidden', 'project');
+      }
+    }
+    return fail(404, 'repository_not_found', 'project');
+  }
+
+  private async submitCommand(
+    auth: AuthenticatedAgentToken,
+    operation: string,
+    target: { project_id: string; task_id?: string },
+    args: Json,
+    options: { expectedRevision?: string; idempotencyKey?: string },
+  ): Promise<Json> {
+    const expectedRevision = options.expectedRevision || this.management.revision(target);
+    const idempotencyKey = options.idempotencyKey || `agent:${auth.token.id}:${randomId()}`;
+    const receipt = await this.management.submit(auth.actor, {
+      operation,
+      target,
+      arguments: args,
+      expected_revision: expectedRevision,
+      idempotency_key: idempotencyKey,
+      source_conversation: `agent-token:${auth.token.id}`,
+      source_message: auth.actor.request_id,
+    });
+    if (receipt.state !== 'succeeded') {
+      const result = (receipt.result && typeof receipt.result === 'object' ? receipt.result : {}) as Json;
+      const status = Number(result.http_status ?? 409);
+      const code = typeof result.error === 'string' && result.error ? result.error : 'management_command_failed';
+      const field = typeof result.field === 'string' ? result.field : undefined;
+      const detail = result.detail !== undefined ? (result.detail as Json) : undefined;
+      throw Object.assign(new HttpError(status, code), {
+        ...(field ? { field } : {}),
+        ...(detail !== undefined ? { detail } : {}),
+      });
+    }
+    const nextRevision = this.management.revision(target);
+    const payload = receipt.result && typeof receipt.result === 'object' && !Array.isArray(receipt.result)
+      ? (receipt.result as Json)
+      : { value: receipt.result ?? null };
+    return {
+      ...payload,
+      revision: nextRevision,
+      command_id: receipt.id,
+    };
+  }
+
+  private filterMultiProjectResult<T extends Record<string, unknown>>(
+    auth: AuthenticatedAgentToken,
+    items: T[],
+    getRepoId: (item: T) => string | undefined,
+  ): T[] {
+    if (!auth.token.project_ids) return items;
+    const allowed = new Set(auth.token.project_ids);
+    return items.filter(item => {
+      const id = getRepoId(item);
+      return id ? allowed.has(id) : false;
+    });
+  }
+
+  async callTool(
+    auth: AuthenticatedAgentToken,
+    toolName: string,
+    rawArgs: unknown,
+    options: ToolCallOptions = {},
+  ): Promise<Json> {
+    const tool = AGENT_TOOL_MAP.get(toolName);
+    if (!tool) return fail(404, 'agent_tool_not_found', 'tool');
+    if (tool.scope !== null && !auth.token.scopes.includes(tool.scope)) {
+      return fail(403, 'token_scope_forbidden', 'scopes', {
+        required_scope: tool.scope,
+        granted_scopes: auth.token.scopes,
+      });
+    }
+
+    const args = rawArgs === undefined || rawArgs === null ? {} : object(rawArgs);
+    validate(tool.input_schema, args);
+
+    const idempotencyKey =
+      (typeof args.idempotency_key === 'string' && args.idempotency_key)
+      || options.idempotencyKey
+      || undefined;
+
+    switch (tool.name) {
+      case 'whoami': {
+        const projects = this.accessibleProjects(auth);
+        return {
+          user: auth.user,
+          token: {
+            id: auth.token.id,
+            name: auth.token.name,
+            prefix: auth.token.token_prefix,
+            scopes: auth.token.scopes,
+            project_ids: auth.token.project_ids,
+            expires_at: auth.token.expires_at,
+            last_used_at: auth.token.last_used_at,
+          },
+          projects,
+          enabled_tools: this.permittedTools(auth).map(item => item.name),
+        };
+      }
+
+      case 'projects_list': {
+        const offset = typeof args.offset === 'number' ? args.offset : 0;
+        const limit = typeof args.limit === 'number' ? args.limit : 50;
+        if (auth.token.project_ids) {
+          const allowed = this.accessibleProjects(auth);
+          const slice = allowed.slice(offset, offset + limit);
+          const detailed = await Promise.all(
+            slice.map(async item => {
+              const res = await this.management.query(auth.actor, {
+                operation: 'list_projects',
+                target: { project_id: item.id },
+                arguments: { offset: 0, limit: 1 },
+              });
+              const rows = Array.isArray(res.projects) ? (res.projects as Json[]) : [];
+              return rows[0] ?? { id: item.id, full_name: item.full_name };
+            }),
+          );
+          return {
+            projects: detailed,
+            total: allowed.length,
+            next_offset: offset + limit < allowed.length ? offset + limit : null,
+          };
+        }
+        return this.management.query(auth.actor, {
+          operation: 'list_projects',
+          target: {},
+          arguments: { offset, limit },
+        });
+      }
+
+      case 'project_get_config': {
+        const projectId = this.resolveProjectId(auth, args.project);
+        return this.management.query(auth.actor, {
+          operation: 'get_effective_config',
+          target: { project_id: projectId },
+          arguments: {},
+        });
+      }
+
+      case 'tasks_list': {
+        const offset = typeof args.offset === 'number' ? args.offset : 0;
+        const limit = typeof args.limit === 'number' ? args.limit : 20;
+        if (args.project !== undefined) {
+          const projectId = this.resolveProjectId(auth, args.project);
+          return this.management.query(auth.actor, {
+            operation: 'list_tasks',
+            target: { project_id: projectId },
+            arguments: { offset, limit },
+          });
+        }
+        if (auth.token.project_ids) {
+          const allowed = this.accessibleProjects(auth).map(p => p.id);
+          if (!allowed.length) return { tasks: [], next_offset: null };
+          const marks = allowed.map(() => '?').join(',');
+          const rows = this.store.all(
+            `SELECT id, repository_id FROM tasks WHERE repository_id IN (${marks}) ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?`,
+            ...allowed,
+            limit + 1,
+            offset,
+          );
+          const more = rows.length > limit;
+          rows.splice(limit);
+          const tasks = await Promise.all(
+            rows.map(row =>
+              this.management.query(auth.actor, {
+                operation: 'get_task',
+                target: { project_id: String(row.repository_id), task_id: String(row.id) },
+                arguments: {},
+              }),
+            ),
+          );
+          return { tasks, next_offset: more ? offset + limit : null };
+        }
+        return this.management.query(auth.actor, {
+          operation: 'list_tasks',
+          target: {},
+          arguments: { offset, limit },
+        });
+      }
+
+      case 'task_get': {
+        const projectId = this.resolveProjectId(auth, args.project);
+        return this.management.query(auth.actor, {
+          operation: 'get_task',
+          target: { project_id: projectId, task_id: String(args.task_id) },
+          arguments: {
+            ...(args.section !== undefined ? { section: args.section } : {}),
+            ...(args.offset !== undefined ? { offset: args.offset } : {}),
+            ...(args.limit !== undefined ? { limit: args.limit } : {}),
+          },
+        });
+      }
+
+      case 'task_create': {
+        const projectId = this.resolveProjectId(auth, args.project);
+        const { project: _p, idempotency_key: _k, ...cmdArgs } = args;
+        return this.submitCommand(auth, 'task.create', { project_id: projectId }, cmdArgs, { idempotencyKey });
+      }
+
+      case 'task_control': {
+        const projectId = this.resolveProjectId(auth, args.project);
+        const taskId = String(args.task_id);
+        const action = String(args.action);
+        const expectedRevision = typeof args.expected_revision === 'string' ? args.expected_revision : undefined;
+        let cmdArgs: Json = {};
+        if (action === 'priority') {
+          cmdArgs = { priority: args.priority, reason: args.reason };
+        } else if (action === 'instructions') {
+          cmdArgs = { instruction: args.instruction };
+        } else if (action === 'contract') {
+          cmdArgs = { contract: args.contract };
+        } else if (action === 'relate') {
+          cmdArgs = {
+            task_id: args.related_task_id,
+            key: args.key,
+            relationship: args.relationship,
+            reason: args.reason,
+            evidence: args.evidence,
+          };
+        }
+        return this.submitCommand(
+          auth,
+          `task.${action}`,
+          { project_id: projectId, task_id: taskId },
+          cmdArgs,
+          { expectedRevision, idempotencyKey },
+        );
+      }
+
+      case 'board_get_config': {
+        const projectId = this.resolveProjectId(auth, args.project);
+        return this.management.query(auth.actor, {
+          operation: 'get_board_config',
+          target: { project_id: projectId },
+          arguments: {},
+        });
+      }
+
+      case 'board_update_settings': {
+        const projectId = this.resolveProjectId(auth, args.project);
+        const { project: _p, expected_revision: rev, idempotency_key: _k, ...cmdArgs } = args;
+        return this.submitCommand(
+          auth,
+          'board.settings.update',
+          { project_id: projectId },
+          cmdArgs,
+          { expectedRevision: typeof rev === 'string' ? rev : undefined, idempotencyKey },
+        );
+      }
+
+      case 'board_scripts_list': {
+        const projectId = this.resolveProjectId(auth, args.project);
+        return this.management.query(auth.actor, {
+          operation: 'list_board_scripts',
+          target: { project_id: projectId },
+          arguments: {},
+        });
+      }
+
+      case 'board_script_read': {
+        const projectId = this.resolveProjectId(auth, args.project);
+        return this.management.query(auth.actor, {
+          operation: 'read_board_script',
+          target: { project_id: projectId },
+          arguments: { path: args.path },
+        });
+      }
+
+      case 'board_script_save': {
+        const projectId = this.resolveProjectId(auth, args.project);
+        const { project: _p, idempotency_key: _k, ...cmdArgs } = args;
+        return this.submitCommand(auth, 'board.script.save', { project_id: projectId }, cmdArgs, { idempotencyKey });
+      }
+
+      case 'board_script_delete': {
+        const projectId = this.resolveProjectId(auth, args.project);
+        const { project: _p, idempotency_key: _k, ...cmdArgs } = args;
+        return this.submitCommand(auth, 'board.script.delete', { project_id: projectId }, cmdArgs, { idempotencyKey });
+      }
+
+      case 'board_extensions_list': {
+        const projectId = this.resolveProjectId(auth, args.project);
+        return this.management.query(auth.actor, {
+          operation: 'list_board_extensions',
+          target: { project_id: projectId },
+          arguments: {},
+        });
+      }
+
+      case 'board_extension_get': {
+        const projectId = this.resolveProjectId(auth, args.project);
+        const detail = await this.management.query(auth.actor, {
+          operation: 'get_board_extension',
+          target: { project_id: projectId },
+          arguments: { slug: args.slug },
+        });
+        const runs = await this.management.query(auth.actor, {
+          operation: 'list_board_extension_runs',
+          target: { project_id: projectId },
+          arguments: { slug: args.slug, limit: typeof args.limit === 'number' ? args.limit : 10 },
+        });
+        return { ...detail, runs: runs.runs ?? [] };
+      }
+
+      case 'board_extension_save': {
+        const projectId = this.resolveProjectId(auth, args.project);
+        const { project: _p, expected_revision: rev, idempotency_key: _k, ...cmdArgs } = args;
+        return this.submitCommand(
+          auth,
+          'board.extension.save',
+          { project_id: projectId },
+          cmdArgs,
+          { expectedRevision: typeof rev === 'string' ? rev : undefined, idempotencyKey },
+        );
+      }
+
+      case 'board_extension_run': {
+        const projectId = this.resolveProjectId(auth, args.project);
+        const { project: _p, idempotency_key: _k, ...cmdArgs } = args;
+        return this.submitCommand(auth, 'board.extension.run', { project_id: projectId }, cmdArgs, { idempotencyKey });
+      }
+
+      case 'board_extension_delete': {
+        const projectId = this.resolveProjectId(auth, args.project);
+        const { project: _p, idempotency_key: _k, ...cmdArgs } = args;
+        return this.submitCommand(auth, 'board.extension.delete', { project_id: projectId }, cmdArgs, { idempotencyKey });
+      }
+
+      case 'knowledge_search': {
+        const projectId = this.resolveProjectId(auth, args.project);
+        return this.management.query(auth.actor, {
+          operation: 'search_knowledge',
+          target: { project_id: projectId },
+          arguments: {
+            ...(args.query !== undefined ? { query: args.query } : {}),
+            ...(args.offset !== undefined ? { offset: args.offset } : {}),
+            ...(args.limit !== undefined ? { limit: args.limit } : {}),
+          },
+        });
+      }
+
+      case 'knowledge_read': {
+        const projectId = this.resolveProjectId(auth, args.project);
+        const operation = args.versions === true ? 'knowledge_versions' : 'read_knowledge';
+        return this.management.query(auth.actor, {
+          operation,
+          target: { project_id: projectId },
+          arguments: {
+            id: args.id,
+            ...(args.revision !== undefined ? { revision: args.revision } : {}),
+          },
+        });
+      }
+
+      case 'knowledge_revise': {
+        const projectId = this.resolveProjectId(auth, args.project);
+        const { project: _p, idempotency_key: _k, ...cmdArgs } = args;
+        return this.submitCommand(auth, 'knowledge.revise', { project_id: projectId }, cmdArgs, { idempotencyKey });
+      }
+
+      case 'overview_get': {
+        const projectId = this.resolveProjectId(auth, args.project);
+        const view = typeof args.view === 'string' ? args.view : 'overview';
+        const opMap: Record<string, string> = {
+          overview: 'get_repo_overview',
+          goals: 'list_repo_goals',
+          goal: 'get_repo_goal',
+          run: 'get_caretaking_run',
+        };
+        const operation = opMap[view] ?? 'get_repo_overview';
+        const qArgs: Json = {};
+        if (args.goal_id !== undefined) qArgs.goal_id = args.goal_id;
+        if (args.run_id !== undefined) qArgs.run_id = args.run_id;
+        if (args.status !== undefined) qArgs.status = args.status;
+        if (args.kind !== undefined) qArgs.kind = args.kind;
+        return this.management.query(auth.actor, {
+          operation,
+          target: { project_id: projectId },
+          arguments: qArgs,
+        });
+      }
+
+      case 'overview_goal_save': {
+        const projectId = this.resolveProjectId(auth, args.project);
+        const { project: _p, idempotency_key: _k, ...cmdArgs } = args;
+        return this.submitCommand(auth, 'overview.goal_save', { project_id: projectId }, cmdArgs, { idempotencyKey });
+      }
+
+      case 'overview_goal_link': {
+        const projectId = this.resolveProjectId(auth, args.project);
+        const { project: _p, idempotency_key: _k, ...cmdArgs } = args;
+        return this.submitCommand(auth, 'overview.goal_link', { project_id: projectId }, cmdArgs, { idempotencyKey });
+      }
+
+      case 'overview_goal_status': {
+        const projectId = this.resolveProjectId(auth, args.project);
+        const { project: _p, idempotency_key: _k, ...cmdArgs } = args;
+        return this.submitCommand(auth, 'overview.goal_status', { project_id: projectId }, cmdArgs, { idempotencyKey });
+      }
+
+      case 'overview_finding_state': {
+        const projectId = this.resolveProjectId(auth, args.project);
+        const { project: _p, idempotency_key: _k, ...cmdArgs } = args;
+        return this.submitCommand(auth, 'overview.finding_state', { project_id: projectId }, cmdArgs, { idempotencyKey });
+      }
+
+      case 'overview_evaluate_now': {
+        const projectId = this.resolveProjectId(auth, args.project);
+        const { project: _p, idempotency_key: _k, ...cmdArgs } = args;
+        return this.submitCommand(auth, 'overview.evaluate_now', { project_id: projectId }, cmdArgs, { idempotencyKey });
+      }
+
+      case 'project_update': {
+        const projectId = this.resolveProjectId(auth, args.project);
+        const { project: _p, expected_revision: rev, idempotency_key: _k, ...cmdArgs } = args;
+        return this.submitCommand(
+          auth,
+          'project.update',
+          { project_id: projectId },
+          cmdArgs,
+          { expectedRevision: typeof rev === 'string' ? rev : undefined, idempotencyKey },
+        );
+      }
+
+      case 'manager_update': {
+        const projectId = this.resolveProjectId(auth, args.project);
+        const { project: _p, project_revision: rev, idempotency_key: _k, ...cmdArgs } = args;
+        return this.submitCommand(
+          auth,
+          'manager.update',
+          { project_id: projectId },
+          cmdArgs,
+          { expectedRevision: typeof rev === 'string' ? rev : undefined, idempotencyKey },
+        );
+      }
+
+      case 'skills_list': {
+        const projectId = this.resolveProjectId(auth, args.project);
+        return this.management.query(auth.actor, {
+          operation: 'list_skills',
+          target: { project_id: projectId },
+          arguments: {
+            ...(args.origin !== undefined ? { origin: args.origin } : {}),
+            ...(args.query !== undefined ? { query: args.query } : {}),
+            ...(args.include_builtin !== undefined ? { include_builtin: args.include_builtin } : {}),
+            ...(args.offset !== undefined ? { offset: args.offset } : {}),
+            ...(args.limit !== undefined ? { limit: args.limit } : {}),
+          },
+        });
+      }
+
+      case 'skill_get': {
+        const projectId = this.resolveProjectId(auth, args.project);
+        const operation = args.list_versions === true ? 'list_skill_versions' : 'get_skill';
+        return this.management.query(auth.actor, {
+          operation,
+          target: { project_id: projectId },
+          arguments: {
+            id: args.id,
+            ...(args.version !== undefined ? { version: args.version } : {}),
+            ...(args.include_content !== undefined ? { include_content: args.include_content } : {}),
+          },
+        });
+      }
+
+      case 'skill_save': {
+        const projectId = this.resolveProjectId(auth, args.project);
+        const { project: _p, idempotency_key: _k, ...cmdArgs } = args;
+        return this.submitCommand(auth, 'skill.save', { project_id: projectId }, cmdArgs, { idempotencyKey });
+      }
+
+      case 'skill_import': {
+        const projectId = this.resolveProjectId(auth, args.project);
+        const { project: _p, idempotency_key: _k, ...cmdArgs } = args;
+        return this.submitCommand(auth, 'skill.import', { project_id: projectId }, cmdArgs, { idempotencyKey });
+      }
+
+      case 'skill_delete': {
+        const projectId = this.resolveProjectId(auth, args.project);
+        const { project: _p, idempotency_key: _k, ...cmdArgs } = args;
+        return this.submitCommand(auth, 'skill.delete', { project_id: projectId }, cmdArgs, { idempotencyKey });
+      }
+
+      case 'secrets_list': {
+        const projectId = this.resolveProjectId(auth, args.project);
+        return this.management.query(auth.actor, {
+          operation: 'list_project_secrets',
+          target: { project_id: projectId },
+          arguments: {
+            ...(args.environment !== undefined ? { environment: args.environment } : {}),
+          },
+        });
+      }
+
+      case 'secrets_add': {
+        const projectId = this.resolveProjectId(auth, args.project);
+        const { project: _p, idempotency_key: _k, ...cmdArgs } = args;
+        return this.submitCommand(auth, 'project_secrets.add', { project_id: projectId }, cmdArgs, { idempotencyKey });
+      }
+
+      case 'environment_get': {
+        const projectId = this.resolveProjectId(auth, args.project);
+        return this.management.query(auth.actor, {
+          operation: 'get_environment',
+          target: { project_id: projectId },
+          arguments: {},
+        });
+      }
+
+      case 'environment_configure': {
+        const projectId = this.resolveProjectId(auth, args.project);
+        const { project: _p, expected_revision: rev, idempotency_key: _k, ...cmdArgs } = args;
+        return this.submitCommand(
+          auth,
+          'environment.configure',
+          { project_id: projectId },
+          cmdArgs,
+          { expectedRevision: typeof rev === 'string' ? rev : undefined, idempotencyKey },
+        );
+      }
+
+      case 'environment_lifecycle': {
+        const projectId = this.resolveProjectId(auth, args.project);
+        const { project: _p, idempotency_key: _k, ...cmdArgs } = args;
+        return this.submitCommand(auth, 'environment.lifecycle', { project_id: projectId }, cmdArgs, { idempotencyKey });
+      }
+
+      case 'schedules_list': {
+        const projectId = this.resolveProjectId(auth, args.project);
+        const view = typeof args.view === 'string' ? args.view : 'schedules';
+        const opMap: Record<string, string> = {
+          schedules: 'list_schedules',
+          subscriptions: 'list_subscriptions',
+          occurrences: 'list_occurrences',
+          deliveries: 'list_notification_deliveries',
+          destinations: 'list_schedule_destinations',
+          audit: 'list_schedule_audit',
+        };
+        return this.management.query(auth.actor, {
+          operation: opMap[view] ?? 'list_schedules',
+          target: { project_id: projectId },
+          arguments: {
+            ...(args.schedule_id !== undefined ? { schedule_id: args.schedule_id } : {}),
+            ...(args.offset !== undefined ? { offset: args.offset } : {}),
+            ...(args.limit !== undefined ? { limit: args.limit } : {}),
+          },
+        });
+      }
+
+      case 'schedule_control': {
+        const projectId = this.resolveProjectId(auth, args.project);
+        const kind = String(args.target_kind);
+        const action = String(args.action);
+        if (kind === 'subscription' && action === 'run-now') {
+          fail(400, 'invalid_management_arguments', 'action');
+        }
+        return this.submitCommand(
+          auth,
+          `${kind}.${action}`,
+          { project_id: projectId },
+          { id: args.id, revision: args.revision },
+          { idempotencyKey },
+        );
+      }
+
+      case 'usage_get': {
+        const offset = typeof args.offset === 'number' ? args.offset : 0;
+        const limit = typeof args.limit === 'number' ? args.limit : 20;
+        if (args.project !== undefined) {
+          const projectId = this.resolveProjectId(auth, args.project);
+          return this.management.query(auth.actor, {
+            operation: 'get_usage',
+            target: { project_id: projectId },
+            arguments: { offset, limit },
+          });
+        }
+        const res = await this.management.query(auth.actor, {
+          operation: 'get_usage',
+          target: {},
+          arguments: { offset, limit },
+        });
+        if (auth.token.project_ids && Array.isArray(res.usage)) {
+          return {
+            ...res,
+            usage: this.filterMultiProjectResult(auth, res.usage as Record<string, unknown>[], item =>
+              typeof item.repository_id === 'string' ? item.repository_id : undefined,
+            ),
+          };
+        }
+        return res;
+      }
+
+      case 'audit_list': {
+        const offset = typeof args.offset === 'number' ? args.offset : 0;
+        const limit = typeof args.limit === 'number' ? args.limit : 20;
+        if (args.project !== undefined) {
+          const projectId = this.resolveProjectId(auth, args.project);
+          return this.management.query(auth.actor, {
+            operation: 'list_audit',
+            target: { project_id: projectId },
+            arguments: { offset, limit },
+          });
+        }
+        const res = await this.management.query(auth.actor, {
+          operation: 'list_audit',
+          target: {},
+          arguments: { offset, limit },
+        });
+        if (auth.token.project_ids && Array.isArray(res.audit)) {
+          return {
+            ...res,
+            audit: this.filterMultiProjectResult(auth, res.audit as Record<string, unknown>[], item =>
+              typeof item.project_id === 'string' ? item.project_id : undefined,
+            ),
+          };
+        }
+        return res;
+      }
+
+      default:
+        return fail(404, 'agent_tool_not_found', 'tool');
+    }
+  }
+}

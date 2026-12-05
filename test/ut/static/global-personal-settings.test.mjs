@@ -157,6 +157,7 @@ test('Personal Settings separates 个人助手记忆 (#/identity/memory) from �
     memberNav.querySelectorAll('a').map(a => [a.textContent, a.href]),
     [
       ['身份与权限', '#/identity'],
+      ['Agent API 与 Skill', '#/identity/agent-tokens'],
       ['个人助手记忆', '#/identity/memory'],
       ['飞书绑定', '#/identity/feishu'],
       ['飞书会话', '#/conversations'],
@@ -172,6 +173,7 @@ test('Personal Settings separates 个人助手记忆 (#/identity/memory) from �
     superNav.querySelectorAll('a').map(a => [a.textContent, a.href]),
     [
       ['身份与权限', '#/identity'],
+      ['Agent API 与 Skill', '#/identity/agent-tokens'],
       ['个人助手记忆', '#/identity/memory'],
       ['飞书绑定', '#/identity/feishu'],
       ['飞书会话', '#/conversations'],
@@ -206,6 +208,7 @@ test('Personal Settings exposes 组织 GitHub App (#/identity/github-apps) only 
     nav.querySelectorAll('a').map(a => [a.textContent, a.href]),
     [
       ['身份与权限', '#/identity'],
+      ['Agent API 与 Skill', '#/identity/agent-tokens'],
       ['个人助手记忆', '#/identity/memory'],
       ['组织 GitHub App', '#/identity/github-apps'],
       ['飞书绑定', '#/identity/feishu'],

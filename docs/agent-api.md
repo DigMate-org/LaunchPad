@@ -1,0 +1,213 @@
+# Launchpad Agent API 与 Skill 接入指南
+
+Launchpad 提供面向外部 AI Agent（Claude Code、Codex、Cursor、Antigravity 或自研脚本）的**受控 Agent API**：
+
+- **不是全量裸露内部控制台 API**：只开放整理后的语义化工具集，围绕项目日常协作（查询项目/任务/知识/概览、创建与控制任务、定制并发布公开看板、维护知识与 Skill、登记密钥占位、管理定时计划），并显式排除账号/会话/自签 Token、读取或覆写密钥明文、删除仓库及平台级敏感运维接口。
+- **双协议同源**：同一套工具目录、JSON Schema 与权限边界，同时支持 **MCP Streamable HTTP（`/api/agent/v1/mcp`）** 和 **标准 Web API（`/api/agent/v1/*`）**。
+- **用户自助令牌（Personal Agent API Token）**：任意已登录用户在控制台「个人设置 → Agent API 与 Skill」（`#/identity/agent-tokens`）自助生成，按作用域与项目范围做最小授权，实时受控于用户当前有效权限，支持随时一键撤销。
+- **配套可安装 Agent Skill**：可直接从当前实例下载安装标准 Skill 包（`/docs/agent-skill/SKILL.md` 及配套参考文档、零依赖 Python CLI）。
+
+---
+
+## 1. 创建个人 Agent API 令牌
+
+1. 登录 Launchpad 控制台，进入 **个人设置 → Agent API 与 Skill**（`#/identity/agent-tokens`）。
+2. 点击创建令牌，填写：
+   - **名称**：便于区分用途（如 `Claude Code 本机`、`CI 看板更新脚本`）。
+   - **权限范围（Scopes）**：按需勾选最小集合（见下表）。
+   - **项目范围（可选）**：留空表示覆盖当前账号全部已授权项目；也可限定到指定一个或多个项目。
+   - **有效期**：1–365 天（默认 30 天）。
+3. 令牌格式为 `bpat_<12位十六进制前缀>.<48位十六进制密钥>`。**完整明文仅在创建成功时展示一次**，服务端只存储 SHA-256 摘要，请妥善保存到本机环境变量（例如 `LAUNCHPAD_TOKEN`），不要写入仓库代码、日志或公开看板。
+
+### 令牌作用域与安全边界
+
+| 作用域 | 说明 | 映射底层能力 |
+| --- | --- | --- |
+| `read` | 只读查询：项目列表与生效配置、任务/运行/日志、知识搜索与读取、Skill 列表、仓库概览/目标、项目电脑状态、定时列表、用量与审计 | `tasks.read`、`knowledge.read`、`audit.read` |
+| `tasks` | 创建与控制任务（暂停/取消/重试/改优先级/补充指令/改合同/关联），管理仓库概览目标、不足项状态与触发只读看护评估 | `tasks.write`、`tasks.manage_own` |
+| `knowledge` | 按精确版本创建、更新、删除或恢复项目知识文件（自动脱敏已登记凭据） | `knowledge.write` |
+| `board` | 查看与修改公开看板配置、读写/删除 `$BOARD_SCRIPTS_DIR` 脚本、配置与试跑（`dry_run`）/发布（`publish`）/删除自定义静态站标签页 | `config.write`（仅限人类管理员本人） |
+| `config` | 更新项目策略、Manager 规则、项目 Skill 库、项目电脑叠加环境、控制定时计划与通知订阅，查看或仅新增项目凭据占位（永不读出或覆写已有密钥） | `config.write`、`roles.edit`、`schedules.manage` |
+
+**强制安全红线（控制面执行）**：
+- 令牌权限永不大于持有者**当前实时有效权限**；一旦持有者账号被停用、GitHub 仓库权限失效或令牌被撤销/过期，接口立即返回 `401` 或 `403`。
+- 即便持有者是超级管理员，Agent API 令牌也不会获得 `platform.manage` 或 `grants.manage`，也无法调用内部控制台 `/api/*`（如签发/撤销令牌、管理全局凭据、绑定身份等）。
+- 令牌前缀 `bpat_` 已纳入平台凭据脱敏与公开看板安全扫描规则，禁止落盘到任务日志、轨迹或公开看板产物。
+
+---
+
+## 2. 安装 Agent Skill（推荐）
+
+从当前部署实例拉取清单即可一键安装到 `~/.agents/skills/launchpad/`（适用于 Claude Code、Codex、Antigravity、OpenClaw 等支持 Agent Skills 规范的客户端）：
+
+```sh
+# 查看当前实例的 Skill 清单与安装命令
+curl -fsSL "https://<your-launchpad-host>/docs/agent-skill/manifest.json" | jq .
+```
+
+或手动拉取全部文件：
+
+```sh
+BASE="https://<your-launchpad-host>"
+mkdir -p ~/.agents/skills/launchpad/references ~/.agents/skills/launchpad/scripts
+curl -fsSL "$BASE/docs/agent-skill/SKILL.md" -o ~/.agents/skills/launchpad/SKILL.md
+curl -fsSL "$BASE/docs/agent-skill/references/tools.md" -o ~/.agents/skills/launchpad/references/tools.md
+curl -fsSL "$BASE/docs/agent-skill/references/workflows.md" -o ~/.agents/skills/launchpad/references/workflows.md
+curl -fsSL "$BASE/docs/agent-skill/scripts/launchpad.py" -o ~/.agents/skills/launchpad/scripts/launchpad.py
+chmod +x ~/.agents/skills/launchpad/scripts/launchpad.py
+```
+
+配置环境变量后即可直接运行：
+
+```sh
+export LAUNCHPAD_URL="https://<your-launchpad-host>"
+export LAUNCHPAD_TOKEN="bpat_..."
+
+python3 ~/.agents/skills/launchpad/scripts/launchpad.py whoami
+python3 ~/.agents/skills/launchpad/scripts/launchpad.py tools
+```
+
+---
+
+## 3. 方式一：MCP Streamable HTTP 接入
+
+支持 HTTP MCP 的客户端无需安装本地桥接脚本，直接配置远程 MCP 地址即可：
+
+```json
+{
+  "mcpServers": {
+    "launchpad": {
+      "type": "http",
+      "url": "https://<your-launchpad-host>/api/agent/v1/mcp",
+      "headers": {
+        "Authorization": "Bearer ${LAUNCHPAD_TOKEN}"
+      }
+    }
+  }
+}
+```
+
+协议说明：
+- 端点：`POST /api/agent/v1/mcp`（无状态 JSON-RPC 2.0，兼容 `2025-03-26` 与 `2024-11-05`）。
+- 认证：`Authorization: Bearer bpat_...`（无需浏览器 Cookie 或 CSRF Token）。
+- 支持方法：`initialize`、`notifications/initialized`（返回 `202`）、`ping`、`tools/list`（自动按当前令牌作用域过滤并附带 `readOnlyHint` / `destructiveHint` / `idempotentHint` 注解）、`tools/call`（同时返回 `content` 文本与 `structuredContent` 结构化 JSON）。
+
+---
+
+## 4. 方式二：标准 Web API 接入
+
+所有请求均以 `Authorization: Bearer <token>` 认证（无需 CSRF 头），写请求使用 `Content-Type: application/json`，支持可选 `Idempotency-Key` 请求头保证幂等重试。
+
+### 4.1 发现与自省端点
+
+| 方法与路径 | 是否需认证 | 说明 |
+| --- | --- | --- |
+| `GET /api/agent/v1` | 否 | 返回 API 版本、端点清单、文档/Skill 地址与作用域定义 |
+| `GET /api/agent/v1/whoami` | 是 | 返回当前用户、令牌元数据、作用域、可访问项目及已启用工具列表 |
+| `GET /api/agent/v1/tools` | 是 | 列出当前令牌可用工具及其 JSON Schema（支持 `?category=<分类>` 与 `?all=1`） |
+| `GET /api/agent/v1/tools/:name` | 是 | 读取单个工具的完整 `input_schema` 与 REST 路径提示 |
+| `POST /api/agent/v1/tools/:name` | 是 | 统一按工具名调用任意受控工具，返回 `{ "ok": true, "tool": "...", "result": ... }` |
+
+### 4.2 常用标准 REST 路径（与工具调用完全等价）
+
+路径中的 `:project` 同时支持**数字仓库 ID**（如 `1410235820`）或 **URL 编码后的 `owner%2Frepo`**（在 JSON 参数 `project` 中可直接传 `"owner/repo"`）：
+
+| 方法与路径 | 对应工具 | 所需作用域 |
+| --- | --- | --- |
+| `GET /api/agent/v1/projects` | `projects_list` | `read` |
+| `GET /api/agent/v1/projects/:project/config` | `project_get_config` | `read` |
+| `PATCH /api/agent/v1/projects/:project/config` | `project_update` | `config` |
+| `GET /api/agent/v1/projects/:project/tasks` | `tasks_list` | `read` |
+| `POST /api/agent/v1/projects/:project/tasks` | `task_create` | `tasks` |
+| `GET /api/agent/v1/projects/:project/tasks/:taskId` | `task_get` | `read` |
+| `POST /api/agent/v1/projects/:project/tasks/:taskId/control` | `task_control` | `tasks` |
+| `GET /api/agent/v1/projects/:project/board` | `board_get_config` | `board` |
+| `PATCH /api/agent/v1/projects/:project/board` | `board_update_settings` | `board` |
+| `GET /api/agent/v1/projects/:project/board/scripts` | `board_scripts_list` / `board_script_read`（带 `?path=`） | `board` |
+| `PUT /api/agent/v1/projects/:project/board/scripts` | `board_script_save` | `board` |
+| `DELETE /api/agent/v1/projects/:project/board/scripts` | `board_script_delete` | `board` |
+| `GET /api/agent/v1/projects/:project/board/extensions` | `board_extensions_list` | `board` |
+| `GET /api/agent/v1/projects/:project/board/extensions/:slug` | `board_extension_get` | `board` |
+| `PUT /api/agent/v1/projects/:project/board/extensions/:slug` | `board_extension_save` | `board` |
+| `DELETE /api/agent/v1/projects/:project/board/extensions/:slug` | `board_extension_delete` | `board` |
+| `POST /api/agent/v1/projects/:project/board/extensions/:slug/runs` | `board_extension_run` | `board` |
+| `GET /api/agent/v1/projects/:project/knowledge` | `knowledge_search` / `knowledge_read`（带 `?id=`） | `read` |
+| `PUT /api/agent/v1/projects/:project/knowledge` | `knowledge_revise` | `knowledge` |
+| `GET /api/agent/v1/projects/:project/overview` | `overview_get` | `read` |
+| `GET /api/agent/v1/projects/:project/secrets` | `secrets_list` | `config` |
+| `POST /api/agent/v1/projects/:project/secrets` | `secrets_add` | `config` |
+| `GET /api/agent/v1/projects/:project/skills` | `skills_list` | `read` |
+| `GET /api/agent/v1/projects/:project/schedules` | `schedules_list` | `read` |
+| `GET /api/agent/v1/projects/:project/usage` | `usage_get` | `read` |
+| `GET /api/agent/v1/projects/:project/audit` | `audit_list` | `read` |
+
+> 其余精细化工具（如 `manager_update`、`skill_save`、`skill_import`、`skill_delete`、`environment_get`、`environment_configure`、`environment_lifecycle`、`overview_goal_*`、`overview_finding_state`、`overview_evaluate_now`、`schedule_control`）统一通过 `POST /api/agent/v1/tools/:name` 或 MCP `tools/call` 调用。
+
+---
+
+## 5. 常见操作示例
+
+### 5.1 检查令牌身份与可访问项目
+
+```sh
+curl -fsS "$LAUNCHPAD_URL/api/agent/v1/whoami" \
+  -H "Authorization: Bearer $LAUNCHPAD_TOKEN"
+```
+
+### 5.2 创建受控开发任务
+
+```sh
+curl -fsS -X POST "$LAUNCHPAD_URL/api/agent/v1/projects/owner%2Frepo/tasks" \
+  -H "Authorization: Bearer $LAUNCHPAD_TOKEN" \
+  -H "Content-Type: application/json" \
+  -H "Idempotency-Key: issue-123-dev-1" \
+  -d '{
+    "request": "修复 Issue #123 中的超时问题并补充回归测试",
+    "intent": "development",
+    "writes": ["pull_request"],
+    "target": { "type": "issue", "number": 123 },
+    "contract": {
+      "goal": "解决测试超时并确保 CI 稳定通过",
+      "scope": ["src/", "test/"],
+      "criteria": ["npm run check 通过", "新增回归测试稳定通过"],
+      "endpoint": "reviewable_pull_request"
+    }
+  }'
+```
+
+### 5.3 上传看板脚本并试跑/发布自定义静态标签页
+
+```sh
+# 1. 上传脚本（或直接用 scripts/launchpad.py board-upload 批量上传）
+curl -fsS -X PUT "$LAUNCHPAD_URL/api/agent/v1/projects/owner%2Frepo/board/scripts" \
+  -H "Authorization: Bearer $LAUNCHPAD_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"path":"builders/build_bench.py","encoding":"utf8","content":"#!/usr/bin/env python3\n..."}'
+
+# 2. 试跑（不改动线上公开看板）
+curl -fsS -X POST "$LAUNCHPAD_URL/api/agent/v1/projects/owner%2Frepo/board/extensions/bench/runs" \
+  -H "Authorization: Bearer $LAUNCHPAD_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"mode":"dry_run"}'
+
+# 3. 确认无误后正式发布
+curl -fsS -X POST "$LAUNCHPAD_URL/api/agent/v1/projects/owner%2Frepo/board/extensions/bench/runs" \
+  -H "Authorization: Bearer $LAUNCHPAD_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"mode":"publish"}'
+```
+
+---
+
+## 6. 并发控制、幂等与错误码
+
+- **统一响应包络**：
+  - 成功：`{ "ok": true, "tool": "<name>", "result": { ... } }`（写命令结果附带最新 `revision` 与 `command_id`）。
+  - 失败：`{ "ok": false, "error": "<error_code>", "field"?: "...", "detail"?: ... }`。
+- **常见错误码**：
+  - `401 agent_token_required` / `invalid_agent_token`：缺少 Bearer 令牌，或令牌无效/过期/已撤销/账号已停用。
+  - `403 token_scope_forbidden`：令牌未勾选该工具所需作用域（`detail.required_scope`）。
+  - `403 token_project_forbidden`：令牌已限定项目范围，不包含目标项目。
+  - `403 capability_forbidden`：令牌持有者当前在该项目上不具备对应底层权限。
+  - `409 management_revision_conflict`：提交的 `expected_revision` 已过期（`detail.current_revision` 给出最新修订号），需重读后重试。
+  - `413 payload_too_large`：超出请求体上限（普通调用 1 MiB，`board_script_save` / `skill_save` / `knowledge_revise` / `mcp` 为 12 MiB）。

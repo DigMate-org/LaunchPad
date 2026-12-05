@@ -75,6 +75,7 @@ const HIGH_CONFIDENCE_SECRET_RULES: ReadonlyArray<{ label: string; pattern: RegE
   { label: 'github_token', pattern: /\bgh[pousr]_[A-Za-z0-9_]{20,}\b/ },
   { label: 'runner_secret_grant', pattern: /\brsec_[A-Za-z0-9_-]{20,}\b/ },
   { label: 'runner_ssh_grant', pattern: /\brsg_[A-Za-z0-9_-]{20,}\b/ },
+  { label: 'launchpad_agent_token', pattern: /\bbpat_(?:[a-f0-9]{12}\.[a-f0-9]{48}|[A-Za-z0-9_-]{16,})\b/ },
   { label: 'aws_access_key_id', pattern: /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/ },
   { label: 'api_secret_key', pattern: /\bsk-(?:proj-|ant-api\d+-|live-|test-)?[A-Za-z0-9_-]{24,}\b/ },
 ];

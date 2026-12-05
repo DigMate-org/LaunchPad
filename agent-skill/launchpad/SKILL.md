@@ -1,0 +1,69 @@
+---
+name: launchpad
+description: Operate a Launchpad (agent-CI-Infra/bot) instance using a Personal Agent API Token via MCP Streamable HTTP, standard Web API, or the bundled zero-dependency CLI helper. Use when inspecting projects/tasks/knowledge/overview goals, creating governed tasks, configuring project settings/skills/schedules, adding project secret placeholders, or customizing and publishing public-board static-site tabs.
+---
+
+# Launchpad Agent API Skill
+
+Use this skill to operate a Launchpad control plane safely and deterministically on behalf of an authenticated user via a Personal Agent API Token (`bpat_...`).
+
+## 1. Prerequisites & Security Rules
+
+Required environment variables (ask the user to configure them if missing — never hardcode or echo tokens):
+
+- `LAUNCHPAD_URL`: Base origin of the Launchpad control plane, e.g. `https://bot.example.com` (no trailing slash).
+- `LAUNCHPAD_TOKEN`: Personal Agent API Token created in Launchpad Console under **Personal Settings -> Agent API & Skill** (`#/identity/agent-tokens`), formatted `bpat_<12hex>.<48hex>`.
+
+Strict safety rules:
+- **Never print, log, commit, or embed `LAUNCHPAD_TOKEN`** in command output, repository files, knowledge notes, or board scripts.
+- **Respect token scope boundaries**: every token carries explicit scopes (`read`, `tasks`, `knowledge`, `board`, `config`) and optional `project_ids`. Call `whoami` first to verify what this token is allowed to do.
+- **Dry-run before publish** for public board custom tabs: always run `board_extension_run` with `mode: "dry_run"` and inspect `log_excerpt` before `mode: "publish"`.
+- **Never attempt to mint tokens, read secret plaintext, or call internal console `/api/*` routes**: Personal Agent API Tokens are intentionally restricted to `/api/agent/v1/*`.
+
+## 2. Three Ways to Call Launchpad (Same Curated Tool Surface)
+
+All three transports expose the **exact same curated tools, schemas, and permissions**:
+
+1. **MCP Streamable HTTP (Recommended if your client supports HTTP MCP)**:
+   - Endpoint: `POST ${LAUNCHPAD_URL}/api/agent/v1/mcp`
+   - Header: `Authorization: Bearer ${LAUNCHPAD_TOKEN}`
+   - Methods: `initialize`, `notifications/initialized`, `ping`, `tools/list`, `tools/call`
+2. **Standard Web API (Direct HTTP / curl / fetch / any language)**:
+   - Discovery: `GET ${LAUNCHPAD_URL}/api/agent/v1` (unauthenticated)
+   - Identity & scopes: `GET ${LAUNCHPAD_URL}/api/agent/v1/whoami`
+   - Tool catalog: `GET ${LAUNCHPAD_URL}/api/agent/v1/tools` (add `?category=board` or `?all=1`)
+   - Tool schema: `GET ${LAUNCHPAD_URL}/api/agent/v1/tools/<tool_name>`
+   - Invoke any tool: `POST ${LAUNCHPAD_URL}/api/agent/v1/tools/<tool_name>` with JSON arguments (optional `Idempotency-Key` header)
+   - Ergonomic REST aliases also exist under `/api/agent/v1/projects/:project/...` (see `references/tools.md`).
+3. **Bundled Zero-Dependency Python CLI (`scripts/launchpad.py`)**:
+   ```sh
+   python3 scripts/launchpad.py whoami
+   python3 scripts/launchpad.py tools
+   python3 scripts/launchpad.py schema board_extension_save
+   python3 scripts/launchpad.py call projects_list '{"limit": 20}'
+   python3 scripts/launchpad.py board-upload owner/repo ./local-board-bundle
+   ```
+
+## 3. Core Workflow Rules
+
+1. **Always start with discovery**:
+   - Call `whoami` to confirm `user`, `token.scopes`, `token.project_ids`, `projects`, and `enabled_tools`.
+   - Every project-scoped tool accepts `project` as **either** numeric repository ID (`"1410235820"`) **or** `"owner/repo"`.
+2. **Read before mutating**:
+   - Before updating project config, Manager prompt, knowledge notes, skills, or schedules, read the current state (`project_get_config`, `knowledge_read`, `skill_get`, `schedules_list`) to obtain exact revision numbers (`revision` / `expected_revision` / `expected_version`).
+   - On HTTP `409 management_revision_conflict`, inspect `detail.current_revision`, re-read the changed state, and retry explicitly.
+3. **Idempotency for writes**:
+   - Pass `idempotency_key` (or `Idempotency-Key` header) when retrying mutating calls (`task_create`, `board_extension_run`, `knowledge_revise`) to prevent duplicate side effects.
+4. **Task creation contracts (`task_create`)**:
+   - `contract` MUST include `goal`, `scope` (string array), `criteria` (non-empty string array), and `endpoint` (`"report"`, `"review"`, or `"reviewable_pull_request"`).
+   - Match `intent` and `writes` to `endpoint`: development tasks use `endpoint: "reviewable_pull_request"`, `intent: "development"`, `writes: ["pull_request"]`; review tasks use `endpoint: "review"`, `intent: "review"`, `writes: ["review"]`.
+5. **Project secrets (`secrets_list` / `secrets_add`)**:
+   - `secrets_list` returns metadata only (names, `filled` / `pending` status, descriptions) — never secret values.
+   - `secrets_add` only adds new environments or new variables (pass `"value": null, "is_secret": true` to create placeholders for a human to fill in the console). It never overwrites existing filled values.
+
+## 4. Reference Guides
+
+Read these files in this skill directory when you need exact schemas or end-to-end recipes:
+- `references/tools.md` — Complete curated tool catalog grouped by scope & category, REST aliases, and error codes.
+- `references/workflows.md` — Ready-to-run examples for MCP client setup, curl/Web API calls, task creation, and custom public-board static-site deployment.
+- `scripts/launchpad.py` — Executable zero-dependency Python 3 CLI wrapper.

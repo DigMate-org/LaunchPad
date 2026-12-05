@@ -230,6 +230,15 @@ async function renderIdentity() {
     await renderFeishuBindingsPage(panel, current);
     return;
   }
+  if (/^#\/identity\/agent-tokens(?:$|\?|\/)/.test(location.hash)) {
+    $('count').textContent = '';
+    if (typeof renderAgentTokensPage === 'function') {
+      await renderAgentTokensPage(panel, current);
+    } else {
+      panel.replaceChildren(consoleState('Agent API 令牌暂不可用', '当前环境未加载令牌管理组件。'));
+    }
+    return;
+  }
   if (/^#\/identity\/memory(?:$|\?|\/)/.test(location.hash)) {
     $('count').textContent = '';
     const personalMemorySlot = element('div', '', 'identity-personal-memory mc-personal-stack');

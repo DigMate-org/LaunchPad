@@ -20,6 +20,7 @@
 | 定时与通知 | [定时任务与事件通知订阅](schedules-and-notifications.md) | 项目定时任务（含准点触发 workflow）、飞书会话定时任务、任务/CI 失败与恢复事件通知订阅。 |
 | 模型与成本 | [模型连接与用量成本](models-and-costs.md) | 供应商统一管理与探测、项目默认 + 按角色覆写两层模型选择、计费单价与用量成本统计。 |
 | 外部执行端 | [外部执行端](external-executors.md) | 个人电脑公钥签名与 GitHub Actions OIDC 兑换受限 Bot 令牌、Webhook 签名转发与事件轮询。 |
+| 外部 Agent API | [外部 Agent API 与可安装 Skill](agent-api-and-skills.md) | 用户自助个人 Agent 令牌（`bpat_...`）、受控精选工具集、MCP Streamable HTTP + 标准 Web API 双协议与可分发 Skill 包。 |
 | 评测与 RSI | [评测任务银行与 RSI](evaluation-and-rsi.md) | 平台超管维护的固定评测题、train/validation/test 三切分、私有期望结果与后续技能晋升。 |
 | 部署与运维 | [部署、升级与运维](deployment-and-operations.md) | Docker Compose 快速部署、源码构建、版本发布与生产自动部署、端口环境变量、备份恢复、存储回收与故障排查。 |
 
@@ -27,5 +28,6 @@
 
 - 查看系统架构、核心协议与模块设计：[`docs/design/README.md`](../design/README.md)
 - 查看外部客户端 HTTP 兑换协议与 curl 示例：[`docs/external-token-api.md`](../external-token-api.md)
+- 查看外部 Agent API 与 Skill 接入规范：[`docs/agent-api.md`](../agent-api.md)
 - 查看内置默认提示词原文：[`docs/prompts/README.md`](../prompts/README.md)
 - 参与仓库代码开发与测试验证：[`CONTRIBUTING.md`](../../CONTRIBUTING.md)

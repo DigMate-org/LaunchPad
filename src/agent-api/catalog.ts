@@ -1,0 +1,809 @@
+import type { Json } from '../core/security.js';
+import type { AgentApiScope } from './tokens.js';
+import { commands, taskCreationContractSchema, taskTargetSchema } from '../management/catalog.js';
+import { CARETAKING_GOAL_KINDS, CARETAKING_GOAL_STATUSES } from '../caretaking/types.js';
+import { BOARD_EXTENSION_LIMITS } from '../public-board/extensions.js';
+import { BOARD_SCRIPTS_LIMITS } from '../public-board/scripts.js';
+
+export type AgentToolCategory =
+  | 'identity'
+  | 'projects'
+  | 'tasks'
+  | 'board'
+  | 'knowledge'
+  | 'overview'
+  | 'config'
+  | 'schedules'
+  | 'observability';
+
+export interface AgentToolDefinition {
+  name: string;
+  title: string;
+  category: AgentToolCategory;
+  /** Required token scope, or `null` for `whoami` which any valid token may call. */
+  scope: AgentApiScope | null;
+  read_only: boolean;
+  destructive: boolean;
+  idempotent: boolean;
+  description: string;
+  input_schema: Json;
+  rest?: { method: string; path: string };
+}
+
+const projectParam = {
+  type: 'string',
+  minLength: 1,
+  maxLength: 200,
+  description: 'Project repository ID (e.g. "1410235820") or full name (e.g. "owner/repo").',
+};
+
+const optionalExpectedRevision = {
+  type: 'string',
+  minLength: 1,
+  maxLength: 200,
+  description: 'Optional optimistic-concurrency revision from project_get_config (recommended for config overwrites).',
+};
+
+const optionalIdempotencyKey = {
+  type: 'string',
+  minLength: 1,
+  maxLength: 240,
+  description: 'Optional caller-supplied idempotency key (or use the Idempotency-Key HTTP header).',
+};
+
+function schema(properties: Record<string, Json>, required: string[] = []): Json {
+  return {
+    type: 'object',
+    properties,
+    ...(required.length ? { required } : {}),
+    additionalProperties: false,
+  };
+}
+
+function cmdProps(operation: string): Record<string, Json> {
+  const entry = commands[operation];
+  const props = (entry?.arguments as { properties?: Record<string, Json> } | undefined)?.properties ?? {};
+  return { ...props };
+}
+
+function cmdRequired(operation: string): string[] {
+  const entry = commands[operation];
+  const req = (entry?.arguments as { required?: string[] } | undefined)?.required ?? [];
+  return [...req];
+}
+
+/**
+ * Curated, agent-oriented tool surface for external agents (shared verbatim by both
+ * the standard Web API `/api/agent/v1/*` and MCP Streamable HTTP `/api/agent/v1/mcp`).
+ *
+ * Design principles:
+ * - Semantic, self-describing tools with closed JSON Schemas rather than raw internal endpoints.
+ * - Strictly excludes account/session/token minting, secret plaintext reads, raw platform credentials,
+ *   and destructive platform administration.
+ */
+export const AGENT_TOOL_CATALOG: readonly AgentToolDefinition[] = [
+  // ---- Identity & Discovery ----
+  {
+    name: 'whoami',
+    title: 'Inspect Token Identity',
+    category: 'identity',
+    scope: null,
+    read_only: true,
+    destructive: false,
+    idempotent: true,
+    description: 'Return the authenticated user, current Agent API token metadata (scopes, project restrictions, expiry), accessible projects summary, and enabled tool names.',
+    input_schema: schema({}),
+    rest: { method: 'GET', path: '/api/agent/v1/whoami' },
+  },
+  {
+    name: 'projects_list',
+    title: 'List Projects',
+    category: 'projects',
+    scope: 'read',
+    read_only: true,
+    destructive: false,
+    idempotent: true,
+    description: 'List repositories/projects accessible to this token with enabled state, capability ceiling, and configuration gap summaries.',
+    input_schema: schema({
+      offset: { type: 'integer', minimum: 0 },
+      limit: { type: 'integer', minimum: 1, maximum: 100 },
+    }),
+    rest: { method: 'GET', path: '/api/agent/v1/projects' },
+  },
+  {
+    name: 'project_get_config',
+    title: 'Get Project Effective Config',
+    category: 'projects',
+    scope: 'read',
+    read_only: true,
+    destructive: false,
+    idempotent: true,
+    description: 'Read a project effective configuration, current revision token (for optimistic concurrency), Manager prompt/rules, roles, skill library summary, and capability ceiling.',
+    input_schema: schema({ project: projectParam }, ['project']),
+    rest: { method: 'GET', path: '/api/agent/v1/projects/:project/config' },
+  },
+
+  // ---- Tasks & Execution ----
+  {
+    name: 'tasks_list',
+    title: 'List Project Tasks',
+    category: 'tasks',
+    scope: 'read',
+    read_only: true,
+    destructive: false,
+    idempotent: true,
+    description: 'List recent tasks in a project (or across all accessible projects when project is omitted), ordered newest first.',
+    input_schema: schema({
+      project: projectParam,
+      offset: { type: 'integer', minimum: 0 },
+      limit: { type: 'integer', minimum: 1, maximum: 100 },
+    }),
+    rest: { method: 'GET', path: '/api/agent/v1/projects/:project/tasks' },
+  },
+  {
+    name: 'task_get',
+    title: 'Get Task Detail or Logs',
+    category: 'tasks',
+    scope: 'read',
+    read_only: true,
+    destructive: false,
+    idempotent: true,
+    description: 'Inspect a task detail view, execution runs, events, role traces, or sanitized logs.',
+    input_schema: schema({
+      project: projectParam,
+      task_id: { type: 'string', minLength: 1, maxLength: 120 },
+      section: { type: 'string', enum: ['detail', 'logs', 'runs', 'events', 'roles'], description: 'Defaults to "detail".' },
+      offset: { type: 'integer', minimum: 0 },
+      limit: { type: 'integer', minimum: 1, maximum: 100 },
+    }, ['project', 'task_id']),
+    rest: { method: 'GET', path: '/api/agent/v1/projects/:project/tasks/:taskId' },
+  },
+  {
+    name: 'task_create',
+    title: 'Create Governed Task',
+    category: 'tasks',
+    scope: 'tasks',
+    read_only: false,
+    destructive: false,
+    idempotent: false,
+    description: 'Create a governed task with an explicit goal/scope/criteria/endpoint contract (report, review, or reviewable_pull_request) within the project capability ceiling.',
+    input_schema: schema({
+      project: projectParam,
+      request: { type: 'string', minLength: 1, description: 'Clear task brief for the executing role.' },
+      contract: taskCreationContractSchema,
+      target: taskTargetSchema,
+      executor_role: { type: 'string', minLength: 1, maxLength: 120 },
+      intent: { type: 'string', enum: ['report', 'development', 'review', 'test'] },
+      writes: { type: 'array', maxItems: 4, items: { type: 'string', enum: ['pull_request', 'review', 'github', 'actions_rerun'] } },
+      idempotency_key: optionalIdempotencyKey,
+    }, ['project', 'request', 'contract']),
+    rest: { method: 'POST', path: '/api/agent/v1/projects/:project/tasks' },
+  },
+  {
+    name: 'task_control',
+    title: 'Control Existing Task',
+    category: 'tasks',
+    scope: 'tasks',
+    read_only: false,
+    destructive: false,
+    idempotent: false,
+    description: 'Perform a lifecycle or governance action on an existing task: pause, cancel, retry, adopt-config, priority, instructions, contract, or relate.',
+    input_schema: schema({
+      project: projectParam,
+      task_id: { type: 'string', minLength: 1, maxLength: 120 },
+      action: { type: 'string', enum: ['pause', 'cancel', 'retry', 'adopt-config', 'priority', 'instructions', 'contract', 'relate'] },
+      priority: { type: 'string', enum: ['P0', 'P1', 'P2', 'P3'] },
+      reason: { type: 'string', minLength: 1, maxLength: 2000 },
+      instruction: { type: 'string', minLength: 1, maxLength: 8000 },
+      contract: taskCreationContractSchema,
+      related_task_id: { type: 'string', minLength: 1, maxLength: 120 },
+      key: { type: 'string', minLength: 1, maxLength: 120 },
+      relationship: { type: 'string', enum: ['same_problem', 'related', 'recurrence'] },
+      evidence: { type: 'string', minLength: 1, maxLength: 2000 },
+      expected_revision: optionalExpectedRevision,
+      idempotency_key: optionalIdempotencyKey,
+    }, ['project', 'task_id', 'action']),
+    rest: { method: 'POST', path: '/api/agent/v1/projects/:project/tasks/:taskId/control' },
+  },
+
+  // ---- Public Board & Custom Static-Site Tabs ----
+  {
+    name: 'board_get_config',
+    title: 'Get Public Board Config',
+    category: 'board',
+    scope: 'board',
+    read_only: true,
+    destructive: false,
+    idempotent: true,
+    description: 'Read a project public board configuration, independent board origin, built-in tabs, branch lines, and live publish status.',
+    input_schema: schema({ project: projectParam }, ['project']),
+    rest: { method: 'GET', path: '/api/agent/v1/projects/:project/board' },
+  },
+  {
+    name: 'board_update_settings',
+    title: 'Update Public Board Settings',
+    category: 'board',
+    scope: 'board',
+    read_only: false,
+    destructive: false,
+    idempotent: true,
+    description: 'Update public board subtitle, stale/SLA thresholds, branch lines, internal contributors, and built-in tab visibility/order.',
+    input_schema: schema({
+      project: projectParam,
+      ...cmdProps('board.settings.update'),
+      expected_revision: optionalExpectedRevision,
+      idempotency_key: optionalIdempotencyKey,
+    }, ['project']),
+    rest: { method: 'PATCH', path: '/api/agent/v1/projects/:project/board' },
+  },
+  {
+    name: 'board_scripts_list',
+    title: 'List Board Scripts',
+    category: 'board',
+    scope: 'board',
+    read_only: true,
+    destructive: false,
+    idempotent: true,
+    description: 'List files in the project independent board scripts directory ($BOARD_SCRIPTS_DIR) with sizes and quota usage.',
+    input_schema: schema({ project: projectParam }, ['project']),
+    rest: { method: 'GET', path: '/api/agent/v1/projects/:project/board/scripts' },
+  },
+  {
+    name: 'board_script_read',
+    title: 'Read Board Script File',
+    category: 'board',
+    scope: 'board',
+    read_only: true,
+    destructive: false,
+    idempotent: true,
+    description: 'Read a specific file from the project board scripts directory ($BOARD_SCRIPTS_DIR).',
+    input_schema: schema({
+      project: projectParam,
+      path: { type: 'string', minLength: 1, maxLength: BOARD_SCRIPTS_LIMITS.max_path_length },
+    }, ['project', 'path']),
+    rest: { method: 'GET', path: '/api/agent/v1/projects/:project/board/scripts?path=...' },
+  },
+  {
+    name: 'board_script_save',
+    title: 'Save Board Script or Asset',
+    category: 'board',
+    scope: 'board',
+    read_only: false,
+    destructive: false,
+    idempotent: true,
+    description: 'Create or overwrite a script, frontend asset, or compressed seed file in $BOARD_SCRIPTS_DIR (utf8 or base64; enforced fail-closed secret & quota scan).',
+    input_schema: schema({
+      project: projectParam,
+      ...cmdProps('board.script.save'),
+      idempotency_key: optionalIdempotencyKey,
+    }, ['project', ...cmdRequired('board.script.save')]),
+    rest: { method: 'PUT', path: '/api/agent/v1/projects/:project/board/scripts' },
+  },
+  {
+    name: 'board_script_delete',
+    title: 'Delete Board Script File',
+    category: 'board',
+    scope: 'board',
+    read_only: false,
+    destructive: true,
+    idempotent: true,
+    description: 'Delete a file from the project board scripts directory ($BOARD_SCRIPTS_DIR).',
+    input_schema: schema({
+      project: projectParam,
+      ...cmdProps('board.script.delete'),
+      idempotency_key: optionalIdempotencyKey,
+    }, ['project', ...cmdRequired('board.script.delete')]),
+    rest: { method: 'DELETE', path: '/api/agent/v1/projects/:project/board/scripts' },
+  },
+  {
+    name: 'board_extensions_list',
+    title: 'List Custom Board Tabs',
+    category: 'board',
+    scope: 'board',
+    read_only: true,
+    destructive: false,
+    idempotent: true,
+    description: 'List custom static-site public board tabs configured for a project with status and trigger metadata.',
+    input_schema: schema({ project: projectParam }, ['project']),
+    rest: { method: 'GET', path: '/api/agent/v1/projects/:project/board/extensions' },
+  },
+  {
+    name: 'board_extension_get',
+    title: 'Get Custom Board Tab Detail',
+    category: 'board',
+    scope: 'board',
+    read_only: true,
+    destructive: false,
+    idempotent: true,
+    description: 'Read a custom static-site tab full configuration and recent deterministic build runs.',
+    input_schema: schema({
+      project: projectParam,
+      slug: { type: 'string', minLength: 1, maxLength: BOARD_EXTENSION_LIMITS.slug_max_length },
+      limit: { type: 'integer', minimum: 1, maximum: 50 },
+    }, ['project', 'slug']),
+    rest: { method: 'GET', path: '/api/agent/v1/projects/:project/board/extensions/:slug' },
+  },
+  {
+    name: 'board_extension_save',
+    title: 'Create or Update Custom Board Tab',
+    category: 'board',
+    scope: 'board',
+    read_only: false,
+    destructive: false,
+    idempotent: true,
+    description: 'Create or update a custom static-site board tab (command, routing_mode, runtime narrow grants, webhook/cron triggers).',
+    input_schema: schema({
+      project: projectParam,
+      ...cmdProps('board.extension.save'),
+      expected_revision: optionalExpectedRevision,
+      idempotency_key: optionalIdempotencyKey,
+    }, ['project', ...cmdRequired('board.extension.save')]),
+    rest: { method: 'PUT', path: '/api/agent/v1/projects/:project/board/extensions/:slug' },
+  },
+  {
+    name: 'board_extension_run',
+    title: 'Dry-Run or Publish Custom Board Tab',
+    category: 'board',
+    scope: 'board',
+    read_only: false,
+    destructive: false,
+    idempotent: false,
+    description: 'Execute a deterministic static-site build in the project computer: mode="dry_run" previews sanitized logs & files without publishing; mode="publish" validates and publishes atomically.',
+    input_schema: schema({
+      project: projectParam,
+      ...cmdProps('board.extension.run'),
+      idempotency_key: optionalIdempotencyKey,
+    }, ['project', ...cmdRequired('board.extension.run')]),
+    rest: { method: 'POST', path: '/api/agent/v1/projects/:project/board/extensions/:slug/runs' },
+  },
+  {
+    name: 'board_extension_delete',
+    title: 'Delete Custom Board Tab',
+    category: 'board',
+    scope: 'board',
+    read_only: false,
+    destructive: true,
+    idempotent: true,
+    description: 'Delete a custom static-site board tab, its run history, incremental state directory, and published output (keeps board scripts intact).',
+    input_schema: schema({
+      project: projectParam,
+      ...cmdProps('board.extension.delete'),
+      idempotency_key: optionalIdempotencyKey,
+    }, ['project', ...cmdRequired('board.extension.delete')]),
+    rest: { method: 'DELETE', path: '/api/agent/v1/projects/:project/board/extensions/:slug' },
+  },
+
+  // ---- Project Knowledge Base ----
+  {
+    name: 'knowledge_search',
+    title: 'Search Project Knowledge',
+    category: 'knowledge',
+    scope: 'read',
+    read_only: true,
+    destructive: false,
+    idempotent: true,
+    description: 'Search versioned knowledge files (notes) in a project.',
+    input_schema: schema({
+      project: projectParam,
+      query: { type: 'string', maxLength: 500 },
+      offset: { type: 'integer', minimum: 0 },
+      limit: { type: 'integer', minimum: 1, maximum: 100 },
+    }, ['project']),
+    rest: { method: 'GET', path: '/api/agent/v1/projects/:project/knowledge' },
+  },
+  {
+    name: 'knowledge_read',
+    title: 'Read Knowledge File or Versions',
+    category: 'knowledge',
+    scope: 'read',
+    read_only: true,
+    destructive: false,
+    idempotent: true,
+    description: 'Read a project knowledge file by id or path, optionally at a specific revision or listing version history.',
+    input_schema: schema({
+      project: projectParam,
+      id: { type: 'string', minLength: 1, maxLength: 240, description: 'Knowledge file id or relative path.' },
+      revision: { type: 'integer', minimum: 1 },
+      versions: { type: 'boolean', description: 'When true, return version history instead of body.' },
+    }, ['project', 'id']),
+    rest: { method: 'GET', path: '/api/agent/v1/projects/:project/knowledge?id=...' },
+  },
+  {
+    name: 'knowledge_revise',
+    title: 'Revise Project Knowledge File',
+    category: 'knowledge',
+    scope: 'knowledge',
+    read_only: false,
+    destructive: false,
+    idempotent: false,
+    description: 'Create, update, delete, or restore a versioned project knowledge file with exact revision concurrency control (registered credentials are auto-redacted).',
+    input_schema: schema({
+      project: projectParam,
+      ...cmdProps('knowledge.revise'),
+      idempotency_key: optionalIdempotencyKey,
+    }, ['project', ...cmdRequired('knowledge.revise')]),
+    rest: { method: 'PUT', path: '/api/agent/v1/projects/:project/knowledge' },
+  },
+
+  // ---- Overview, Caretaking & Goals ----
+  {
+    name: 'overview_get',
+    title: 'Get Repository Overview & Caretaking',
+    category: 'overview',
+    scope: 'read',
+    read_only: true,
+    destructive: false,
+    idempotent: true,
+    description: 'Read a project overview summary, caretaking health findings, goals list, a specific goal, or a caretaking run.',
+    input_schema: schema({
+      project: projectParam,
+      view: { type: 'string', enum: ['overview', 'goals', 'goal', 'run'], description: 'Defaults to "overview".' },
+      goal_id: { type: 'string', minLength: 1, maxLength: 120 },
+      run_id: { type: 'string', minLength: 1, maxLength: 120 },
+      status: { type: 'string', enum: [...CARETAKING_GOAL_STATUSES] },
+      kind: { type: 'string', enum: [...CARETAKING_GOAL_KINDS] },
+    }, ['project']),
+    rest: { method: 'GET', path: '/api/agent/v1/projects/:project/overview' },
+  },
+  {
+    name: 'overview_goal_save',
+    title: 'Create or Update Project Goal',
+    category: 'overview',
+    scope: 'tasks',
+    read_only: false,
+    destructive: false,
+    idempotent: false,
+    description: 'Create or update an internal project goal (Roadmap Milestone or improvement goal) in the repository overview.',
+    input_schema: schema({
+      project: projectParam,
+      ...cmdProps('overview.goal_save'),
+      idempotency_key: optionalIdempotencyKey,
+    }, ['project']),
+  },
+  {
+    name: 'overview_goal_link',
+    title: 'Link Object to Project Goal',
+    category: 'overview',
+    scope: 'tasks',
+    read_only: false,
+    destructive: false,
+    idempotent: true,
+    description: 'Link, pin, exclude, or remove an Issue, PR, or task reference on an internal project goal.',
+    input_schema: schema({
+      project: projectParam,
+      ...cmdProps('overview.goal_link'),
+      idempotency_key: optionalIdempotencyKey,
+    }, ['project', ...cmdRequired('overview.goal_link')]),
+  },
+  {
+    name: 'overview_goal_status',
+    title: 'Update Project Goal Status',
+    category: 'overview',
+    scope: 'tasks',
+    read_only: false,
+    destructive: false,
+    idempotent: true,
+    description: 'Update an internal project goal status (active, paused, achieved, archived).',
+    input_schema: schema({
+      project: projectParam,
+      ...cmdProps('overview.goal_status'),
+      idempotency_key: optionalIdempotencyKey,
+    }, ['project', ...cmdRequired('overview.goal_status')]),
+  },
+  {
+    name: 'overview_finding_state',
+    title: 'Update Caretaking Finding State',
+    category: 'overview',
+    scope: 'tasks',
+    read_only: false,
+    destructive: false,
+    idempotent: true,
+    description: 'Mark a repository health finding as open, dismissed, or snoozed until an ISO timestamp.',
+    input_schema: schema({
+      project: projectParam,
+      ...cmdProps('overview.finding_state'),
+      idempotency_key: optionalIdempotencyKey,
+    }, ['project', ...cmdRequired('overview.finding_state')]),
+  },
+  {
+    name: 'overview_evaluate_now',
+    title: 'Trigger Caretaking Evaluation',
+    category: 'overview',
+    scope: 'tasks',
+    read_only: false,
+    destructive: false,
+    idempotent: false,
+    description: 'Trigger a read-only repository health and caretaking evaluation through the unified dispatch pipeline (auto-deduplicated if one is already active).',
+    input_schema: schema({
+      project: projectParam,
+      ...cmdProps('overview.evaluate_now'),
+      idempotency_key: optionalIdempotencyKey,
+    }, ['project']),
+  },
+
+  // ---- Project Configuration, Manager, Skills, Secrets & Computer ----
+  {
+    name: 'project_update',
+    title: 'Update Project Settings',
+    category: 'config',
+    scope: 'config',
+    read_only: false,
+    destructive: false,
+    idempotent: true,
+    description: 'Update project default model, capability ceiling, auto-merge policy, direct branch writes switch, automation switches, labels, and concurrency settings.',
+    input_schema: schema({
+      project: projectParam,
+      ...cmdProps('project.update'),
+      expected_revision: optionalExpectedRevision,
+      idempotency_key: optionalIdempotencyKey,
+    }, ['project']),
+    rest: { method: 'PATCH', path: '/api/agent/v1/projects/:project/config' },
+  },
+  {
+    name: 'manager_update',
+    title: 'Update Project Manager Prompt & Rules',
+    category: 'config',
+    scope: 'config',
+    read_only: false,
+    destructive: false,
+    idempotent: true,
+    description: 'Update a project Manager prompt, standing rules, and event routing (pass expected_revision from project_get_config for safe concurrency).',
+    input_schema: schema({
+      project: projectParam,
+      ...cmdProps('manager.update'),
+      expected_revision: { type: 'integer', minimum: 0, description: 'Current Manager prompt revision integer from project_get_config (manager.prompt.revision).' },
+      project_revision: optionalExpectedRevision,
+      idempotency_key: optionalIdempotencyKey,
+    }, ['project']),
+  },
+  {
+    name: 'skills_list',
+    title: 'List Project Skills',
+    category: 'config',
+    scope: 'read',
+    read_only: true,
+    destructive: false,
+    idempotent: true,
+    description: 'List project and built-in skills available in the skill library along with cached repository skills.',
+    input_schema: schema({
+      project: projectParam,
+      origin: { type: 'string', enum: ['builtin', 'repository', 'console'] },
+      query: { type: 'string', maxLength: 200 },
+      include_builtin: { type: 'boolean' },
+      offset: { type: 'integer', minimum: 0 },
+      limit: { type: 'integer', minimum: 1, maximum: 100 },
+    }, ['project']),
+    rest: { method: 'GET', path: '/api/agent/v1/projects/:project/skills' },
+  },
+  {
+    name: 'skill_get',
+    title: 'Get Skill Detail or Versions',
+    category: 'config',
+    scope: 'read',
+    read_only: true,
+    destructive: false,
+    idempotent: true,
+    description: 'Read a skill entry from the project skill library (optionally including file contents or listing immutable versions).',
+    input_schema: schema({
+      project: projectParam,
+      id: { type: 'string', minLength: 1, maxLength: 120 },
+      version: { type: 'integer', minimum: 1 },
+      include_content: { type: 'boolean' },
+      list_versions: { type: 'boolean' },
+    }, ['project', 'id']),
+  },
+  {
+    name: 'skill_save',
+    title: 'Create or Update Project Skill',
+    category: 'config',
+    scope: 'config',
+    read_only: false,
+    destructive: false,
+    idempotent: false,
+    description: 'Create (pass slug) or update (pass id and expected_version) a console SKILL.md entry in the project skill library.',
+    input_schema: schema({
+      project: projectParam,
+      ...cmdProps('skill.save'),
+      idempotency_key: optionalIdempotencyKey,
+    }, ['project', ...cmdRequired('skill.save')]),
+  },
+  {
+    name: 'skill_import',
+    title: 'Import Skills from Trusted Branch',
+    category: 'config',
+    scope: 'config',
+    read_only: false,
+    destructive: false,
+    idempotent: true,
+    description: 'Import .agents/skills/<name>/** from the project trusted base branch into the project skill library.',
+    input_schema: schema({
+      project: projectParam,
+      ...cmdProps('skill.import'),
+      idempotency_key: optionalIdempotencyKey,
+    }, ['project']),
+  },
+  {
+    name: 'skill_delete',
+    title: 'Delete Unused Project Skill',
+    category: 'config',
+    scope: 'config',
+    read_only: false,
+    destructive: true,
+    idempotent: true,
+    description: 'Delete a project-level skill that is not referenced by active roles (built-in skills cannot be deleted).',
+    input_schema: schema({
+      project: projectParam,
+      ...cmdProps('skill.delete'),
+      idempotency_key: optionalIdempotencyKey,
+    }, ['project', ...cmdRequired('skill.delete')]),
+  },
+  {
+    name: 'secrets_list',
+    title: 'List Project Secret Environments',
+    category: 'config',
+    scope: 'config',
+    read_only: true,
+    destructive: false,
+    idempotent: true,
+    description: 'List project secret environments and variable metadata (names, filled/pending state, descriptions). Secret plaintext values are NEVER returned.',
+    input_schema: schema({
+      project: projectParam,
+      environment: { type: 'string', minLength: 1, maxLength: 64 },
+    }, ['project']),
+    rest: { method: 'GET', path: '/api/agent/v1/projects/:project/secrets' },
+  },
+  {
+    name: 'secrets_add',
+    title: 'Add Project Secret Placeholders or Plain Variables',
+    category: 'config',
+    scope: 'config',
+    read_only: false,
+    destructive: false,
+    idempotent: false,
+    description: 'Create a secret environment or add new variable names (leave value null for humans to fill in console). Never overwrites existing filled variables and never returns plaintext.',
+    input_schema: schema({
+      project: projectParam,
+      ...cmdProps('project_secrets.add'),
+      idempotency_key: optionalIdempotencyKey,
+    }, ['project', ...cmdRequired('project_secrets.add')]),
+    rest: { method: 'POST', path: '/api/agent/v1/projects/:project/secrets' },
+  },
+  {
+    name: 'environment_get',
+    title: 'Get Project Computer Status',
+    category: 'config',
+    scope: 'read',
+    read_only: true,
+    destructive: false,
+    idempotent: true,
+    description: 'Inspect the project isolated Docker computer status, packages, precompiled image state, and installed project tools.',
+    input_schema: schema({ project: projectParam }, ['project']),
+  },
+  {
+    name: 'environment_configure',
+    title: 'Configure Project Computer Overlay',
+    category: 'config',
+    scope: 'config',
+    read_only: false,
+    destructive: false,
+    idempotent: true,
+    description: 'Configure a project computer overlay (incremental packages, setup_script, non-sensitive env, rebuild).',
+    input_schema: schema({
+      project: projectParam,
+      ...cmdProps('environment.configure'),
+      expected_revision: optionalExpectedRevision,
+      idempotency_key: optionalIdempotencyKey,
+    }, ['project']),
+  },
+  {
+    name: 'environment_lifecycle',
+    title: 'Start, Stop, or Reset Project Computer',
+    category: 'config',
+    scope: 'config',
+    read_only: false,
+    destructive: false,
+    idempotent: false,
+    description: 'Start, stop, or reset a project Docker computer (reset reuses the cached precompiled image).',
+    input_schema: schema({
+      project: projectParam,
+      ...cmdProps('environment.lifecycle'),
+      idempotency_key: optionalIdempotencyKey,
+    }, ['project', ...cmdRequired('environment.lifecycle')]),
+  },
+
+  // ---- Schedules & Notifications ----
+  {
+    name: 'schedules_list',
+    title: 'List Schedules & Subscriptions',
+    category: 'schedules',
+    scope: 'read',
+    read_only: true,
+    destructive: false,
+    idempotent: true,
+    description: 'List project schedules, notification subscriptions, recent occurrences, deliveries, or available destinations.',
+    input_schema: schema({
+      project: projectParam,
+      view: {
+        type: 'string',
+        enum: ['schedules', 'subscriptions', 'occurrences', 'deliveries', 'destinations', 'audit'],
+        description: 'Defaults to "schedules".',
+      },
+      schedule_id: { type: 'string', minLength: 1, maxLength: 120 },
+      offset: { type: 'integer', minimum: 0 },
+      limit: { type: 'integer', minimum: 1, maximum: 100 },
+    }, ['project']),
+    rest: { method: 'GET', path: '/api/agent/v1/projects/:project/schedules' },
+  },
+  {
+    name: 'schedule_control',
+    title: 'Control Schedule or Subscription',
+    category: 'schedules',
+    scope: 'config',
+    read_only: false,
+    destructive: false,
+    idempotent: false,
+    description: 'Pause, resume, delete, or run-now a persistent schedule, or pause/resume/delete a notification subscription.',
+    input_schema: schema({
+      project: projectParam,
+      target_kind: { type: 'string', enum: ['schedule', 'subscription'] },
+      action: { type: 'string', enum: ['pause', 'resume', 'delete', 'run-now'] },
+      id: { type: 'string', minLength: 1, maxLength: 120 },
+      revision: { type: 'integer', minimum: 0 },
+      idempotency_key: optionalIdempotencyKey,
+    }, ['project', 'target_kind', 'action', 'id', 'revision']),
+  },
+
+  // ---- Observability (Usage & Audit) ----
+  {
+    name: 'usage_get',
+    title: 'Get Project Model Usage & Cost',
+    category: 'observability',
+    scope: 'read',
+    read_only: true,
+    destructive: false,
+    idempotent: true,
+    description: 'Read aggregated model request counts, input/output tokens, and costs for a project or all accessible projects.',
+    input_schema: schema({
+      project: projectParam,
+      offset: { type: 'integer', minimum: 0 },
+      limit: { type: 'integer', minimum: 1, maximum: 100 },
+    }),
+    rest: { method: 'GET', path: '/api/agent/v1/projects/:project/usage' },
+  },
+  {
+    name: 'audit_list',
+    title: 'List Project Management Audit Trail',
+    category: 'observability',
+    scope: 'read',
+    read_only: true,
+    destructive: false,
+    idempotent: true,
+    description: 'Read recent management command audit receipts for a project or all accessible projects.',
+    input_schema: schema({
+      project: projectParam,
+      offset: { type: 'integer', minimum: 0 },
+      limit: { type: 'integer', minimum: 1, maximum: 100 },
+    }),
+    rest: { method: 'GET', path: '/api/agent/v1/projects/:project/audit' },
+  },
+] as const;
+
+export const AGENT_TOOL_MAP = new Map<string, AgentToolDefinition>(
+  AGENT_TOOL_CATALOG.map(tool => [tool.name, tool]),
+);
+
+export function toMcpToolDescriptor(tool: AgentToolDefinition): Json {
+  return {
+    name: tool.name,
+    title: tool.title,
+    description: tool.description,
+    inputSchema: tool.input_schema,
+    annotations: {
+      title: tool.title,
+      readOnlyHint: tool.read_only,
+      destructiveHint: tool.destructive,
+      idempotentHint: tool.idempotent,
+      openWorldHint: false,
+    },
+  };
+}

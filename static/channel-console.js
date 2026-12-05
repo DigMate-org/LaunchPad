@@ -30,6 +30,7 @@ function personalSettingsNav() {
   // #615: the bar only lists pages that really open; a caption that looks clickable but goes nowhere is gone.
   const activeKey = tab === 'storage' ? 'storage' : tab === 'external' ? 'external'
     : tab === 'conversations' || hash === '#/identity/feishu/conversations' ? 'conversations'
+    : /^#\/identity\/agent-tokens(?:$|\?|\/)/.test(hash) ? 'agent-tokens'
     : /^#\/identity\/memory(?:$|\?|\/)/.test(hash) ? 'memory'
     : /^#\/identity\/github-apps(?:\/|$|\?)/.test(hash) ? 'github-apps'
     : /^#\/identity\/feishu-apps(?:\/|$)/.test(hash) ? 'feishu-apps'
@@ -37,6 +38,7 @@ function personalSettingsNav() {
   const showOrgGithubApps = (personalCanManageGithubApps && me?.role !== 'super_admin') || activeKey === 'github-apps';
   const items = [
     ['identity', '#/identity', t('nav.identity')],
+    ['agent-tokens', '#/identity/agent-tokens', t('nav.agent_tokens')],
     ['memory', '#/identity/memory', t('nav.personal_memory')],
     ...(showOrgGithubApps ? [['github-apps', '#/identity/github-apps', t('nav.org_github_apps')]] : []),
     ['feishu', '#/identity/feishu', t('nav.feishu')],

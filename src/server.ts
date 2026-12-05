@@ -59,6 +59,12 @@ import { assertCurrent, authorize } from './identity/authorization.js';
 import { resolveActor } from './identity/authorization.js';
 import { ManagementService } from './management/service.js';
 import { ManagementApi } from './management/api.js';
+import {
+  AgentApiService,
+  agentTokensConsoleApi,
+  createAgentApiHttpHandler,
+  handleAgentSkillDocs,
+} from './agent-api/index.js';
 import { TaskCommands } from './tasks/commands.js';
 import { ConfigurationPR } from './management/configuration-pr.js';
 import { ChannelService, type ChannelOptions } from './channels/service.js';
@@ -265,6 +271,14 @@ export function createControlPlane(options: Options, security: { trustedProxies?
   const loginAttempts = new Map<string, { n: number; until: number }>();
   const requestOrigin = (req: IncomingMessage) => `${options.secureCookies ? 'https' : 'http'}://${req.headers.host}`;
   const deploymentOrigin = (req: IncomingMessage) => options.publicOrigin || requestOrigin(req);
+  const agentApiOrigin = (req: IncomingMessage) => githubLogin.entry || githubLogin.savedOrigin || deploymentOrigin(req);
+  const agentApiService = new AgentApiService(store, sharedManagement);
+  const handleAgentApi = createAgentApiHttpHandler({
+    store,
+    service: agentApiService,
+    resolveOrigin: agentApiOrigin,
+    version: options.imageTag || 'dev',
+  });
   const loopback = (req: IncomingMessage) => { try { return ['127.0.0.1', 'localhost', '[::1]'].includes(new URL('http://' + req.headers.host).hostname); } catch { return false; } };
   // Writes come from the deployment origin, the single public entry, or a console address saved before the single entry.
   // A browser on this machine stays writable even when those name another address: DNS rebinding cannot send a loopback Host.
@@ -429,7 +443,7 @@ export function createControlPlane(options: Options, security: { trustedProxies?
       const status = result && typeof result === 'object' && !Array.isArray(result) && typeof (result as { status?: unknown }).status === 'string' ? (result as { status: string }).status : 'ready';
       res.writeHead(303, { Location: githubSetupReturnPath(status) }); res.end(); return;
     }
-    const assets: Record<string, [string, string]> = { '/': ['index.html', 'text/html'], '/locale-boot.js': ['locale-boot.js', 'text/javascript'], '/app.js': ['app.js', 'text/javascript'], '/i18n.js': ['i18n.js', 'text/javascript'], '/channels.js': ['channels.js', 'text/javascript'], '/feishu-setup.js': ['feishu-setup.js', 'text/javascript'], '/org-github-apps.js': ['org-github-apps.js', 'text/javascript'], '/identity.js': ['identity.js', 'text/javascript'], '/management.js': ['management.js','text/javascript'], '/schedules.js': ['schedules.js','text/javascript'], '/subscriptions.js':['subscriptions.js','text/javascript'], '/subscriptions.css':['subscriptions.css','text/css'], '/schedule-records.js':['schedule-records.js','text/javascript'], '/schedule-records.css':['schedule-records.css','text/css'], '/style.css': ['style.css', 'text/css'],
+    const assets: Record<string, [string, string]> = { '/': ['index.html', 'text/html'], '/locale-boot.js': ['locale-boot.js', 'text/javascript'], '/app.js': ['app.js', 'text/javascript'], '/i18n.js': ['i18n.js', 'text/javascript'], '/channels.js': ['channels.js', 'text/javascript'], '/feishu-setup.js': ['feishu-setup.js', 'text/javascript'], '/org-github-apps.js': ['org-github-apps.js', 'text/javascript'], '/identity.js': ['identity.js', 'text/javascript'], '/agent-tokens.js': ['agent-tokens.js', 'text/javascript'], '/agent-tokens.css': ['agent-tokens.css', 'text/css'], '/management.js': ['management.js','text/javascript'], '/schedules.js': ['schedules.js','text/javascript'], '/subscriptions.js':['subscriptions.js','text/javascript'], '/subscriptions.css':['subscriptions.css','text/css'], '/schedule-records.js':['schedule-records.js','text/javascript'], '/schedule-records.css':['schedule-records.css','text/css'], '/style.css': ['style.css', 'text/css'],
       '/views.js': ['views.js', 'text/javascript'], '/views.css': ['views.css', 'text/css'], '/metrics.js':['metrics.js','text/javascript'], '/costs.js':['costs.js','text/javascript'], '/costs.css':['costs.css','text/css'],'/design.js':['design.js','text/javascript'], '/design.css':['design.css','text/css'], '/external.js':['external.js','text/javascript'], '/release.js':['release.js','text/javascript'], '/release.css':['release.css','text/css'], '/project.js': ['project.js', 'text/javascript'], '/manager.js': ['manager.js', 'text/javascript'], '/roles.js': ['roles.js', 'text/javascript'], '/settings.js': ['settings.js', 'text/javascript'], '/onboarding.js': ['onboarding.js', 'text/javascript'],
       '/knowledge.js':['knowledge.js','text/javascript'], '/knowledge.css':['knowledge.css','text/css'],
       '/memory-consolidation.js':['memory-consolidation.js','text/javascript'], '/memory-consolidation.css':['memory-consolidation.css','text/css'],
@@ -444,12 +458,19 @@ export function createControlPlane(options: Options, security: { trustedProxies?
       // Fetched by management/diagrams.js on the first Mermaid block only (#1123).
       '/vendor/mermaid.js': ['../node_modules/@mermaid-js/tiny/dist/mermaid.tiny.js', 'text/javascript'], '/diagrams.css': ['diagrams.css', 'text/css'],
       '/docs/external-token-api.md': ['../docs/external-token-api.md', 'text/plain'], '/favicon.ico': ['favicon.ico', 'image/x-icon'], '/favicon.svg': ['favicon.svg', 'image/svg+xml'] };
+    if (await handleAgentSkillDocs(req, res, url, options.staticDirectory, agentApiOrigin)) return;
     if (method === 'GET' && assets[path]) {
       const [name, mime] = assets[path]; const bytes = await readStaticAsset(options.staticDirectory, name);
       const type = mime.startsWith('image/') ? mime : `${mime}; charset=utf-8`;
       res.writeHead(200, { 'Content-Type': type }); res.end(bytes); return;
     }
     if (!path.startsWith('/api/')) return fail(404, 'not_found');
+    if (path === '/api/agent/v1' || path.startsWith('/api/agent/v1/')) {
+      if (method === 'POST' && (path === '/api/agent/v1/mcp' || path === '/api/agent/v1/tools/board_extension_run' || /\/board\/extensions\/[^/]+\/runs$/.test(path))) {
+        res.setTimeout(960_000);
+      }
+      if (await handleAgentApi(req, res, url)) return;
+    }
     if (path === '/api/setup' && method === 'GET') { respond(res, 200, { initialized: initialized() }); return; }
     const mutation = !['GET', 'HEAD'].includes(method);
     if (mutation && req.headers.origin) {
@@ -691,6 +712,14 @@ export function createControlPlane(options: Options, security: { trustedProxies?
       boards: options.boards,
       onSwitched: (ids: string[]) => { for (const id of ids) githubLogin.identity?.scheduleRepositoryMemberSync(id); },
     };
+    const agentTokensRes = agentTokensConsoleApi(store, current, method, url, input, agentApiOrigin(req));
+    if (agentTokensRes) {
+      if (agentTokensRes.headers) {
+        for (const [k, v] of Object.entries(agentTokensRes.headers)) res.setHeader(k, v);
+      }
+      respond(res, agentTokensRes.status, agentTokensRes.body);
+      return;
+    }
     const result = await store.withAuthorizationGuard(guard, async () => syncTokensApi(sync.tokens, user, method, url, input) ?? await clusterApi(cluster, user, method, url, input, { origin: mutation && req.headers.origin || deploymentOrigin(req), imageTag: options.imageTag, relayBinaries, onRebound: () => { void options.projects?.reconcile().catch(() => {}); } }) ?? feedbackApi(store, current, method, url, input) ?? evalApi(store, current, method, url, input) ?? await consolidationApi.api(current, method, url, input) ?? identityApi(store, current, sessionToken(req), method, url, input) ?? await releases.api(user,method,url,input) ?? await settingsApi(store,user,method,path,input,options.imageTag,options.projects?.manager,assistants) ?? await agentToolsApi(store,agentTools,user,method,path,input) ?? await assistantComputersApi(assistants,user,method,path) ?? await storage.api(user,method,path,input) ?? serviceRolesApi(store,user,method,path,input) ?? trustedOrganizationsApi(store,user,method,path,input) ?? await boardApi(store,user,method,url,input) ?? overviewApi(store,user,method,url,input) ?? await publicBoardApi(store,user,method,url,input,options.boards) ?? await onboarding.api(user,method,url,input, mutation && req.headers.origin || deploymentOrigin(req), writableOrigins(req)) ?? await orgGithubAppsApi(store, user, method, url, input, mutation && req.headers.origin || deploymentOrigin(req), { onboarding, sync: options.installations, installationSetup, githubUrl: options.githubUrl, runtime: switchRuntime, identitySessionRef: () => githubIdentity ? githubIdentity.sessionReference(sessionToken(req)) : null, onSynced: () => githubLogin.identity?.scheduleMemberSync() }) ?? await managementApi.manager(context,method,url,input) ?? await managementApi.task(context,method,url,input) ?? await managerApi(store,rules,user,method,url,input) ?? await rules.api(user,method,url,input) ?? await skillLibraryApi(store,current,method,url,input,{githubUrl:options.githubUrl}) ?? external.api(user,method,url,input) ?? await sshTargetsApi(store,user,method,url,input) ?? projectSecretsApi(store,user,method,url,input,()=>secretAccess.reconcile()) ?? await knowledgeFilesApi(store,options.projects?.manager,user,method,url,input) ?? await projectTools.api(user,method,url,input) ?? await options.engine?.api(user,method,url,input) ?? taskCommands.api(user,method,url,input) ?? await removal.api(user,method,url,input) ?? await installationApi(store, options.installations, user, method, url, input, githubIdentity ? { verifyInstallation: (_ref, installation) => githubIdentity.verifyInstallation(sessionToken(req), installation) } : undefined) ?? await options.projects?.api(user, method, url, input) ?? (options.integrations ? await integrationsApi(store, options.integrations, user, method, url, input) : undefined) ?? retiredApi(url) ?? accountSwitchApi(store, user, method, url, input, switchRuntime) ?? await management(store, user, method, url, input) ?? await models(store, user, method, url, input)
       ?? await taskChecksApi(store, user, method, url, options.githubUrl) ?? (method === 'GET' ? await costsApi(store,user,url) ?? await queriesAsync(store, user, url) : undefined));
     if (!result) return fail(404, 'not_found');

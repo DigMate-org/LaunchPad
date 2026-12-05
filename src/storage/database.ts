@@ -39,6 +39,7 @@ import { installationStorage } from '../installations/storage.js';
 import { identityStorage } from '../identity/storage.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { managementStorage } from '../management/storage.js';
+import { agentTokenStorage } from '../agent-api/tokens.js';
 import { channelStorage } from '../channels/storage.js';
 import { scheduleStorage } from '../schedules/storage.js';
 import { trustedOrganizationStorage } from '../app/trusted-organizations.js';
@@ -548,6 +549,7 @@ export class Store implements ReadStore {
     botPrWakeStorage(this);
     identityStorage(this);
     managementStorage(this);
+    agentTokenStorage(this);
     channelStorage(this);
     conversationStorage(this);
     serviceRoleStorage(this);

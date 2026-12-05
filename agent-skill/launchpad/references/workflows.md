@@ -1,0 +1,126 @@
+# Launchpad Agent API — Workflows & Client Setup
+
+## 1. Connect via MCP Streamable HTTP
+
+Any MCP client supporting Streamable HTTP (Claude Code, Codex, Cursor, Antigravity, etc.) can connect directly to Launchpad without running a local proxy:
+
+```json
+{
+  "mcpServers": {
+    "launchpad": {
+      "type": "http",
+      "url": "https://<your-launchpad-host>/api/agent/v1/mcp",
+      "headers": {
+        "Authorization": "Bearer ${LAUNCHPAD_TOKEN}"
+      }
+    }
+  }
+}
+```
+
+Quick MCP JSON-RPC 2.0 smoke test with `curl`:
+
+```sh
+curl -fsS -X POST "$LAUNCHPAD_URL/api/agent/v1/mcp" \
+  -H "Authorization: Bearer $LAUNCHPAD_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}' | jq '.result.tools | length'
+```
+
+## 2. Standard Web API (`curl`)
+
+### Check identity and accessible projects
+
+```sh
+curl -fsS "$LAUNCHPAD_URL/api/agent/v1/whoami" \
+  -H "Authorization: Bearer $LAUNCHPAD_TOKEN" | jq '{user, token: .token.scopes, projects}'
+```
+
+### List tools enabled for your token
+
+```sh
+curl -fsS "$LAUNCHPAD_URL/api/agent/v1/tools" \
+  -H "Authorization: Bearer $LAUNCHPAD_TOKEN" | jq '.tools[] | {name, scope, rest}'
+```
+
+### Create a governed development task (`tasks` scope)
+
+```sh
+curl -fsS -X POST "$LAUNCHPAD_URL/api/agent/v1/tools/task_create" \
+  -H "Authorization: Bearer $LAUNCHPAD_TOKEN" \
+  -H "Content-Type: application/json" \
+  -H "Idempotency-Key: fix-issue-42-attempt-1" \
+  -d '{
+    "project": "owner/repo",
+    "request": "Fix flaky timeout in integration test and add regression coverage.",
+    "intent": "development",
+    "writes": ["pull_request"],
+    "target": { "type": "issue", "number": 42 },
+    "contract": {
+      "goal": "Eliminate flaky timeout in CI test suite",
+      "scope": ["test/st/"],
+      "criteria": ["npm run check passes", "Regression test added and passes"],
+      "endpoint": "reviewable_pull_request"
+    }
+  }'
+```
+
+### Poll task status and read sanitized logs (`read` scope)
+
+```sh
+python3 scripts/launchpad.py call task_get '{"project":"owner/repo","task_id":"<task_id>","section":"detail"}'
+python3 scripts/launchpad.py call task_get '{"project":"owner/repo","task_id":"<task_id>","section":"logs","limit":50}'
+```
+
+## 3. Customize & Publish a Public Board Static-Site Tab (`board` scope)
+
+1. Upload scripts and static assets into `$BOARD_SCRIPTS_DIR`:
+   ```sh
+   python3 scripts/launchpad.py board-upload owner/repo ./my-board-bundle
+   ```
+   Or upload a single file via Web API:
+   ```sh
+   curl -fsS -X PUT "$LAUNCHPAD_URL/api/agent/v1/projects/owner%2Frepo/board/scripts" \
+     -H "Authorization: Bearer $LAUNCHPAD_TOKEN" \
+     -H "Content-Type: application/json" \
+     -d '{"path":"builders/build_metrics.py","encoding":"utf8","content":"#!/usr/bin/env python3\n..."}'
+   ```
+2. Register or update the custom tab (`board_extension_save`):
+   ```sh
+   python3 scripts/launchpad.py call board_extension_save '{
+     "project": "owner/repo",
+     "slug": "metrics",
+     "title": "Metrics",
+     "routing_mode": "static",
+     "command": "python3 \"$BOARD_SCRIPTS_DIR/builders/build_metrics.py\"",
+     "runtime": { "github_read": true, "timeout_seconds": 300 },
+     "triggers": {
+       "webhooks": [{ "event": "workflow_run", "action": "completed", "workflow": "nightly.yml" }],
+       "schedule": { "cron": "30 */2 * * *", "timezone": "UTC" }
+     }
+   }'
+   ```
+3. **Dry-run first**, inspect logs and output preview:
+   ```sh
+   python3 scripts/launchpad.py call board_extension_run '{"project":"owner/repo","slug":"metrics","mode":"dry_run"}'
+   ```
+4. **Publish atomically** after verifying dry-run succeeded:
+   ```sh
+   python3 scripts/launchpad.py call board_extension_run '{"project":"owner/repo","slug":"metrics","mode":"publish"}'
+   ```
+
+## 4. Register Secret Placeholders for Human Admins (`config` scope)
+
+When a board script or workflow needs a secret that a human must provide in the console:
+
+```sh
+python3 scripts/launchpad.py call secrets_add '{
+  "project": "owner/repo",
+  "environment": "board-metrics",
+  "description": "Credentials for the custom Metrics public board tab",
+  "variables": [
+    { "name": "API_ENDPOINT", "is_secret": false, "value": "https://metrics.internal" },
+    { "name": "API_TOKEN", "is_secret": true, "value": null, "description": "Fill in Launchpad Console -> Project Secrets" }
+  ]
+}'
+```

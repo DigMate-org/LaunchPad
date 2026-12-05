@@ -24,7 +24,7 @@ launchpad 是一个基于 **Node.js 22.13+ / TypeScript** 的多账号 GitHub �
 
 1. **运行时固定路径文档不可随意移动**：
    - `docs/prompts/` 下的内置提示词由 `src/` 直接读取并打包进 `docker/control-plane.Dockerfile`；修改前须核对对应单测（如 `test/ut/src/dispatch/manager-prompt.test.mjs`、`test/st/src/onboarding/onboarding.test.mjs`）。
-   - `docs/external-token-api.md` 由 `src/server.ts` 直接在 `/docs/external-token-api.md` 提供并随控制面镜像打包。
+   - `docs/external-token-api.md` 由 `src/server.ts` 直接在 `/docs/external-token-api.md` 提供并随控制面镜像打包；`docs/agent-api.md` 与 `agent-skill/launchpad/` 由 `src/agent-api/http.ts` 在 `/docs/agent-api.md` 与 `/docs/agent-skill/*` 提供并随控制面镜像打包。
 2. **安全与权限边界由控制面强制执行**：
    - GitHub 写凭据、模型长期 API Key 与加密主密钥只驻留控制面（AES-256-GCM 密封），绝不进入项目电脑/助手电脑、日志、轨迹或浏览器响应。
    - 提示词、仓库内容和 `.agents/skills/` 不能扩大工具或权限；修改 `.github/workflows/` 通过具备开发交付权限的任务以 bot PR 交付（发布前按需申请 `workflows: write` 令牌），`github_write` 永不写工作流文件且永不自动合并/入队修改 `.github/workflows/` 的 PR（须由人类维护者在 GitHub 合入）。
