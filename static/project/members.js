@@ -140,7 +140,7 @@ function membersSection() {
     { key: 'external', label: '外部执行', href: `#/projects/${id}/members?tab=external`, testId: 'members-tab-external' },
   ], activeTab);
   if (activeTab === 'account') return [tabs, projectAccountCard()];
-  if (activeTab === 'board') return [tabs, ...projectBoardSection({ showVisibilityToggle: false })];
+  if (activeTab === 'board') return [tabs, ...projectBoardSection({ showVisibilityToggle: true })];
   if (activeTab === 'external') return [tabs, ...externalSection()];
 
   const address = location.hash;

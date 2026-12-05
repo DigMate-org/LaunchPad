@@ -183,6 +183,7 @@ test('ManagementService supports board config, independent scripts, static-site 
   const cfg1 = await service.query(adminActor, { operation: 'get_board_config', target: { project_id: '101' }, arguments: {} });
   assert.equal(cfg1.project_id, '101');
   assert.equal(cfg1.can_configure, true);
+  assert.equal(cfg1.can_toggle_visibility, true);
   assert.equal(cfg1.console_path, '#/projects/101/board');
 
   const settingsReceipt = await service.submit(adminActor, {

@@ -309,8 +309,7 @@ test('project board settings customize title, branch lines, thresholds and tab v
     await expect(page).toHaveURL(/#\/projects\/101\/members\?tab=board$/);
     await expect(page.getByRole('heading', { name: '公开状态与访问入口', exact: true })).toBeVisible();
     await expect(page.getByRole('heading', { name: '基础看板配置', exact: true })).toBeVisible();
-    // Visibility toggle is strictly isolated inside #/projects/101/admin (#1555).
-    await expect(page.getByRole('button', { name: '关闭公开看板', exact: true })).toHaveCount(0);
+    await expect(page.getByRole('button', { name: '关闭公开看板', exact: true })).toBeVisible();
     await expect(page.locator('.project-board-page a[href="#/settings/access"]')).toHaveCount(0);
 
     const maxTitle = 'A'.repeat(64);
@@ -376,7 +375,8 @@ test('project board settings customize title, branch lines, thresholds and tab v
     await page.goto(localBoardOrigin + '/boards/octo/hello/');
     await expect(page.locator('#tabs a')).toHaveText(['总览', 'Issue', 'PR', 'CI']);
 
-    // 4. project_admin can manage basic config and reset defaults, but sees no visibility toggle or global settings link.
+    // 4. project_admin can self-service toggle public board visibility (with confirmation dialog),
+    // manage basic config and reset defaults, without seeing any global settings link.
     await page.context().clearCookies();
     await page.goto(f.h.admin + '/#/projects/101/board');
     await page.getByLabel('用户名', { exact: true }).fill('board-editor');
@@ -384,13 +384,56 @@ test('project board settings customize title, branch lines, thresholds and tab v
     await page.getByRole('button', { name: '登录', exact: true }).click();
     await expect(page).toHaveURL(/#\/projects\/101\/members\?tab=board$/);
     await expect(page.getByRole('heading', { name: '基础看板配置', exact: true })).toBeVisible();
-    await expect(page.getByRole('button', { name: '关闭公开看板', exact: true })).toHaveCount(0);
-    await expect(page.getByRole('button', { name: '开启公开看板', exact: true })).toHaveCount(0);
+    const closeBoardBtn = page.getByRole('button', { name: '关闭公开看板', exact: true });
+    await expect(closeBoardBtn).toBeVisible();
     await expect(page.locator('.project-board-page a[href="#/settings/access"]')).toHaveCount(0);
-    await expect(page.locator('.project-board-page')).not.toContainText('公开可见性开关由平台超级管理员管理');
     await expect(page.getByLabel('看板副标题 / 部署标签', { exact: true })).toHaveValue(maxTitle);
-    await page.setViewportSize({ width: 390, height: 844 });
-    expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), 'project-admin-390').toBe(true);
+
+    for (const [width, height] of [[1440, 900], [390, 844]]) {
+      await page.setViewportSize({ width, height });
+      expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `project-admin-open-${width}`).toBe(true);
+    }
+    await page.setViewportSize({ width: 1440, height: 900 });
+
+    // Cancel inside confirmation dialog must not issue a write.
+    const visibilityWrites = [];
+    page.on('request', req => {
+      if (req.method() === 'PATCH' && req.url().endsWith('/api/repositories/101/board')) visibilityWrites.push(req.url());
+    });
+    await closeBoardBtn.click();
+    const confirmDialog = page.getByRole('dialog');
+    await expect(confirmDialog).toContainText('项目：octo/hello');
+    await expect(confirmDialog).toContainText('保存后停止对外提供本项目看板');
+    await confirmDialog.getByRole('button', { name: '取消', exact: true }).click();
+    await expect(closeBoardBtn).toBeVisible();
+    expect(visibilityWrites).toHaveLength(0);
+
+    // Confirm closing public board -> switches button to 开启公开看板, hides 立即重新采集, and stops public serving.
+    await closeBoardBtn.click();
+    await confirmDialog.getByRole('button', { name: '关闭公开看板', exact: true }).click();
+    await expect(page.locator('.project-board-page .flash')).toContainText('已关闭公开看板');
+    const openBoardBtn = page.getByRole('button', { name: '开启公开看板', exact: true });
+    await expect(openBoardBtn).toBeVisible();
+    await expect(page.getByRole('button', { name: '立即重新采集', exact: true })).toHaveCount(0);
+    expect(visibilityWrites).toHaveLength(1);
+    expect((await f.get('/boards/octo/hello/data/snapshot.json')).status).toBe(404);
+
+    // Re-enable public board with confirmation dialog -> restores direct link, collect button, and live snapshot.
+    await openBoardBtn.click();
+    await expect(confirmDialog).toContainText('允许无需登录访问');
+    await confirmDialog.getByRole('button', { name: '开启公开看板', exact: true }).click();
+    await expect(page.locator('.project-board-page .flash')).toContainText('已开启公开看板');
+    await expect(page.getByRole('button', { name: '关闭公开看板', exact: true })).toBeVisible();
+    await expect(page.getByRole('button', { name: '立即重新采集', exact: true })).toBeVisible();
+    await expect(page.getByRole('link', { name: '打开 octo/hello 公开看板' })).toBeVisible();
+    expect(visibilityWrites).toHaveLength(2);
+    await f.boards.drain();
+    expect((await f.get('/boards/octo/hello/data/snapshot.json')).status).toBe(200);
+
+    for (const [width, height] of [[1440, 900], [390, 844]]) {
+      await page.setViewportSize({ width, height });
+      expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `project-admin-reopen-${width}`).toBe(true);
+    }
     await page.setViewportSize({ width: 1440, height: 900 });
 
     await page.getByRole('button', { name: '恢复默认配置', exact: true }).click();

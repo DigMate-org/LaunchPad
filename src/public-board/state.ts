@@ -1,4 +1,5 @@
 import type { Store, Row } from '../storage/database.js';
+import { fail } from '../core/security.js';
 import { installationExecutionDenied } from '../installations/archive.js';
 import { sameOriginHostname, savedBoardOriginRecord } from '../onboarding/public-url.js';
 
@@ -217,6 +218,42 @@ export function boardStatus(store: Store, repositoryId: string) {
     state: !row ? 'off' : !origin ? 'origin_required' : row.active_path ? 'published' : 'collecting',
     url: row && origin ? boardLocation(origin, String(row.full_name)).url : null,
   };
+}
+/**
+ * Atomically updates a repository's explicit public-board visibility choice (`enabled_explicit = 1`),
+ * enforces installation scope and independent board-origin presence when enabling, queues immediate
+ * collection on enable, and writes a `repository.board.updated` audit entry.
+ */
+export function setRepositoryBoardVisibility(
+  store: Store,
+  repositoryId: string,
+  enabled: boolean,
+  actorId: string,
+): ReturnType<typeof boardStatus> {
+  return store.transaction(() => {
+    const installed = store.all(
+      'SELECT 1 FROM installed_repositories WHERE repository_id=? AND installed=1 LIMIT 1',
+      repositoryId,
+    );
+    if (!installed.length) return fail(404, 'repository_not_installed');
+    if (enabled && !independentBoardOrigin(store)) return fail(409, 'board_origin_required');
+    const now = new Date().toISOString();
+    store.run(
+      `INSERT INTO public_board_settings(repository_id,enabled,enabled_explicit,updated_at,updated_by) VALUES(?,?,1,?,?)
+       ON CONFLICT(repository_id) DO UPDATE SET
+         enabled=excluded.enabled,
+         enabled_explicit=1,
+         updated_at=excluded.updated_at,
+         updated_by=excluded.updated_by`,
+      repositoryId, Number(enabled), now, actorId,
+    );
+    if (enabled) {
+      const source = publishedRepositories(store).find(row => String(row.repository_id) === repositoryId);
+      if (source) queueBoard(store, String(source.account_id), repositoryId, { immediate: true, scopes: ['all'] });
+    }
+    store.audit(actorId, 'repository.board.updated', repositoryId, repositoryId);
+    return boardStatus(store, repositoryId);
+  });
 }
 export function queueBoard(store: Store, accountId: string, repositoryId: string, options: QueueBoardOptions = {}): void {
   const cooldownMs = resolveBoardCooldownMs(store, options.cooldownMs);

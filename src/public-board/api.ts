@@ -14,6 +14,7 @@ import {
   independentBoardOrigin,
   publishedRepositories,
   queueBoard,
+  setRepositoryBoardVisibility,
 } from './state.js';
 import {
   BOARD_EXTENSION_LIMITS,
@@ -42,6 +43,17 @@ import type { PublicBoards } from './service.js';
 function canConfigureRepository(user: Actor, repositoryId: string): boolean {
   try {
     if (user.context) authorize(user.context, 'config.write', { project_id: repositoryId });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function canToggleRepositoryVisibility(store: Store, user: Actor, repositoryId: string): boolean {
+  if (!canConfigureRepository(user, repositoryId)) return false;
+  if (!user.context) return true;
+  try {
+    assertHumanBoardAdminActor(store, user.context);
     return true;
   } catch {
     return false;
@@ -92,7 +104,7 @@ function projectBoardView(store: Store, user: Actor, repositoryId: string): Json
     },
     board_origin: origin,
     can_configure: canConfigureRepository(user, repositoryId),
-    can_toggle_visibility: user.role === 'super_admin',
+    can_toggle_visibility: canToggleRepositoryVisibility(store, user, repositoryId),
     limits: BOARD_CONFIG_LIMITS,
   };
 }
@@ -173,6 +185,17 @@ export async function publicBoardApi(
     repository(store, user, repoId);
 
     if (!sub && method === 'GET') {
+      return projectBoardView(store, user, repoId);
+    }
+
+    if (!sub && method === 'PATCH') {
+      if (user.context) {
+        assertHumanBoardAdminActor(store, user.context);
+        authorize(user.context, 'config.write', { project_id: repoId });
+      }
+      fields(input, ['enabled']);
+      if (typeof input.enabled !== 'boolean') return fail(400, 'invalid_board_enabled');
+      setRepositoryBoardVisibility(store, repoId, input.enabled, user.id);
       return projectBoardView(store, user, repoId);
     }
 

@@ -61,6 +61,8 @@ test('project board UI maps server error codes cleanly and parses contributor li
   const page = loadConsole(scripts, () => [200, {}]);
   assert.match(page.run(`projectBoardErrorMessage({ code: 'board_config_revision_conflict' })`), /版本已变化/);
   assert.match(page.run(`projectBoardErrorMessage({ code: 'board_origin_required' })`), /公开看板独立域名/);
+  assert.match(page.run(`projectBoardErrorMessage({ code: 'board_not_enabled' })`), /请先开启公开看板/);
+  assert.doesNotMatch(page.run(`projectBoardErrorMessage({ code: 'board_not_enabled' })`), /超级管理员/);
   assert.match(page.run(`projectBoardErrorMessage({ code: 'at_least_one_tab_required' })`), /至少需要保留 1 个/);
   assert.match(page.run(`projectBoardErrorMessage({ code: 'duplicate_branch_line_key' })`), /标识符不能重复/);
   assert.match(page.run(`accessOriginError({ code: 'board_origin_must_differ_from_console' })`), /不同的主机名/);
@@ -70,10 +72,27 @@ test('project board UI maps server error codes cleanly and parses contributor li
   );
 });
 
-test('project board UI isolates super-admin visibility toggle into admin card and keeps ordinary project tab role-clean', async () => {
-  const renderFor = async (role, overrides, mode = 'project') => {
+test('project board UI exposes visibility toggle to project_admin and super_admin in members?tab=board while keeping global access link super_admin-only', async () => {
+  const findBtn = (node, label) => {
+    if (node.tagName === 'BUTTON' && node.textContent.trim() === label) return node;
+    for (const c of node.children || []) { const hit = findBtn(c, label); if (hit) return hit; }
+    return null;
+  };
+  const findLink = (node, href) => {
+    if (node.tagName === 'A' && node.href === href) return node;
+    for (const c of node.children || []) { const hit = findLink(c, href); if (hit) return hit; }
+    return null;
+  };
+
+  const renderFor = async (role, overrides, mode = 'project', onApi = null) => {
     const payload = sampleBoardPayload(overrides);
-    const page = loadConsole(scripts, (method, path) => {
+    const calls = [];
+    const page = loadConsole(scripts, (method, path, body) => {
+      calls.push({ method, path, body });
+      if (onApi) {
+        const custom = onApi(method, path, body, payload);
+        if (custom) return custom;
+      }
       if (method === 'GET' && path === '/api/repositories/101/board') return [200, payload];
       return [200, {}];
     });
@@ -84,14 +103,13 @@ test('project board UI isolates super-admin visibility toggle into admin card an
     `);
     const nodes = page.run(mode === 'admin'
       ? `(() => { const out = [adminBoardVisibilityCard()]; $('project-page').replaceChildren(...out); return out; })()`
-      : `(() => { const out = projectBoardSection({ showVisibilityToggle: false }); $('project-page').replaceChildren(...out); return out; })()`);
+      : `(() => { const out = projectBoardSection({ showVisibilityToggle: true }); $('project-page').replaceChildren(...out); return out; })()`);
     await settle();
-    return nodes[0];
+    return { root: nodes[0], page, calls };
   };
 
-  // Super admin sees visibility toggle and independent-origin settings link exclusively in #/projects/:id/admin.
-  // When no independent board origin is configured: turning OFF remains enabled, while turning ON is disabled with clear hint.
-  const adminRoot = await renderFor('super_admin', {
+  // 1. Super admin retains visibility toggle & #/settings/access link in #/projects/:id/admin AND in #/projects/:id/members?tab=board.
+  const { root: adminRoot } = await renderFor('super_admin', {
     can_configure: true,
     can_toggle_visibility: true,
     board: { ...sampleBoardPayload().board, state: 'origin_required', url: null },
@@ -101,14 +119,10 @@ test('project board UI isolates super-admin visibility toggle into admin card an
   assert.match(adminText, /关闭公开看板/);
   assert.match(adminText, /待配置独立看板域名/);
   assert.match(adminText, /前往「全局设置/);
-  const findBtn = (node, label) => {
-    if (node.tagName === 'BUTTON' && node.textContent.trim() === label) return node;
-    for (const c of node.children || []) { const hit = findBtn(c, label); if (hit) return hit; }
-    return null;
-  };
+  assert.ok(findLink(adminRoot, '#/settings/access'));
   assert.equal(findBtn(adminRoot, '关闭公开看板')?.disabled, false);
 
-  const adminOffNoOrigin = await renderFor('super_admin', {
+  const { root: adminOffNoOrigin } = await renderFor('super_admin', {
     can_configure: true,
     can_toggle_visibility: true,
     board: { ...sampleBoardPayload().board, enabled: false, state: 'off', url: null },
@@ -116,27 +130,99 @@ test('project board UI isolates super-admin visibility toggle into admin card an
   }, 'admin');
   assert.equal(findBtn(adminOffNoOrigin, '开启公开看板')?.disabled, true);
 
-  // Ordinary project board tab (members?tab=board) has NO visibility toggle and NO super-admin nagging banner for project_admin or super_admin.
-  // Without independent board origin, manual collect is disabled while basic config remains editable.
-  const memberRoot = await renderFor('project_admin', {
+  const { root: superProjectRoot } = await renderFor('super_admin', {
     can_configure: true,
-    can_toggle_visibility: false,
-    board: { ...sampleBoardPayload().board, state: 'origin_required', url: null },
+    can_toggle_visibility: true,
+    board: { ...sampleBoardPayload().board, enabled: false, state: 'off', url: null },
     board_origin: { origin: null, source: 'none', saved_origin: null, checked_at: null, deployment_origin: null, console_origin: null },
   }, 'project');
-  const memberText = textOf(memberRoot);
-  assert.doesNotMatch(memberText, /关闭公开看板|开启公开看板/);
-  assert.doesNotMatch(memberText, /前往「全局设置/);
-  assert.doesNotMatch(memberText, /公开可见性开关由平台超级管理员管理/);
-  assert.match(memberText, /立即重新采集/);
-  assert.equal(findBtn(memberRoot, '立即重新采集')?.disabled, true);
-  assert.match(memberText, /保存看板配置/);
-  assert.equal(memberRoot.querySelector('fieldset').disabled, false);
+  assert.ok(findBtn(superProjectRoot, '开启公开看板')?.disabled, 'super_admin enable button disabled without independent origin');
+  assert.ok(findLink(superProjectRoot, '#/settings/access'), 'super_admin sees #/settings/access link when independent origin is missing');
 
-  // Read-only viewer sees disabled form and no save/collect buttons.
-  const roRoot = await renderFor('project_member', { can_configure: false, can_toggle_visibility: false }, 'project');
+  // 2. Project admin in members?tab=board sees visibility toggle (disable allowed, enable disabled without origin) and NO #/settings/access link.
+  const { root: projAdminOnNoOrigin } = await renderFor('project_admin', {
+    can_configure: true,
+    can_toggle_visibility: true,
+    board: { ...sampleBoardPayload().board, enabled: true, state: 'origin_required', url: null },
+    board_origin: { origin: null, source: 'none', saved_origin: null, checked_at: null, deployment_origin: null, console_origin: null },
+  }, 'project');
+  const projAdminText = textOf(projAdminOnNoOrigin);
+  assert.match(projAdminText, /关闭公开看板/);
+  assert.equal(findBtn(projAdminOnNoOrigin, '关闭公开看板')?.disabled, false);
+  assert.equal(findLink(projAdminOnNoOrigin, '#/settings/access'), null);
+  assert.doesNotMatch(projAdminText, /前往「全局设置/);
+  assert.match(projAdminText, /需先由超级管理员配置独立公开看板域名/);
+  assert.match(projAdminText, /立即重新采集/);
+  assert.equal(findBtn(projAdminOnNoOrigin, '立即重新采集')?.disabled, true);
+  assert.match(projAdminText, /保存看板配置/);
+  assert.equal(projAdminOnNoOrigin.querySelector('fieldset').disabled, false);
+
+  const { root: projAdminOffNoOrigin } = await renderFor('project_admin', {
+    can_configure: true,
+    can_toggle_visibility: true,
+    board: { ...sampleBoardPayload().board, enabled: false, state: 'off', url: null },
+    board_origin: { origin: null, source: 'none', saved_origin: null, checked_at: null, deployment_origin: null, console_origin: null },
+  }, 'project');
+  const enableNoOriginBtn = findBtn(projAdminOffNoOrigin, '开启公开看板');
+  assert.ok(enableNoOriginBtn);
+  assert.equal(enableNoOriginBtn.disabled, true);
+  assert.match(enableNoOriginBtn.title, /超级管理员配置公开看板独立域名/);
+  assert.equal(findLink(projAdminOffNoOrigin, '#/settings/access'), null);
+
+  // 3. Clicking toggle as project_admin uses PATCH /api/repositories/101/board (never /api/installations/101/board) and reloads.
+  let currentEnabled = true;
+  const { root: interactiveRoot, page: interactivePage, calls } = await renderFor(
+    'project_admin',
+    { can_configure: true, can_toggle_visibility: true },
+    'project',
+    (method, path, body, payload) => {
+      if (method === 'GET' && path === '/api/repositories/101/board') {
+        return [200, {
+          ...payload,
+          board: {
+            ...payload.board,
+            enabled: currentEnabled,
+            state: currentEnabled ? 'published' : 'off',
+            url: currentEnabled ? 'https://boards.example.com/boards/acme/alpha/' : null,
+          },
+        }];
+      }
+      if (method === 'PATCH' && path === '/api/repositories/101/board') {
+        currentEnabled = Boolean(body.enabled);
+        return [200, {
+          ...payload,
+          board: {
+            ...payload.board,
+            enabled: currentEnabled,
+            state: currentEnabled ? 'collecting' : 'off',
+            url: currentEnabled ? 'https://boards.example.com/boards/acme/alpha/' : null,
+          },
+        }];
+      }
+      return null;
+    },
+  );
+  interactivePage.run(`confirmBoardVisibility = async () => true;`);
+  findBtn(interactiveRoot, '关闭公开看板').click();
+  await settle();
+  await settle();
+  const patchCall = calls.find(c => c.method === 'PATCH');
+  assert.ok(patchCall, 'should invoke PATCH API on visibility toggle');
+  assert.equal(patchCall.path, '/api/repositories/101/board');
+  assert.deepEqual(patchCall.body, { enabled: false });
+  assert.equal(calls.some(c => c.path.includes('/api/installations/')), false);
+  assert.ok(findBtn(interactiveRoot, '开启公开看板'), 'reloaded view flips button to 开启公开看板');
+  assert.equal(findBtn(interactiveRoot, '立即重新采集'), null, 'reloaded view hides collect button while off');
+
+  // 4. Read-only viewer sees disabled form and no visibility/save/collect buttons or global settings link.
+  const { root: roRoot } = await renderFor('project_member', {
+    can_configure: false,
+    can_toggle_visibility: false,
+    board_origin: { origin: null, source: 'none', saved_origin: null, checked_at: null, deployment_origin: null, console_origin: null },
+  }, 'project');
   const roText = textOf(roRoot);
   assert.doesNotMatch(roText, /关闭公开看板|开启公开看板|立即重新采集|保存看板配置/);
+  assert.equal(findLink(roRoot, '#/settings/access'), null);
   assert.match(roText, /仅有只读权限/);
   assert.equal(roRoot.querySelector('fieldset').disabled, true);
 });

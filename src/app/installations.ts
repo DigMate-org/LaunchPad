@@ -3,7 +3,7 @@ import { projectActivityColumns, projectActivityJoin } from './project-activity.
 import { projectListPage } from './project-list.js';
 import { type Store, type Row } from '../storage/database.js';
 import { type Actor, superAdmin } from './auth.js';
-import { boardStatus, independentBoardOrigin, publishedRepositories, queueBoard } from '../public-board/state.js';
+import { boardStatus, independentBoardOrigin, setRepositoryBoardVisibility } from '../public-board/state.js';
 import { HttpError, fail, fields, text, type Json } from '../core/security.js';
 import { appEvents, appJwt, appPermissions, missingEvents, missingPermissions, revokeInstallationToken } from '../github/client.js';
 import { appBucket, installationBucket, observe, observeAll, rateLimitView, refused, userBucket, type Bucket } from '../github/rate-limits.js';
@@ -446,27 +446,7 @@ export async function installationApi(store: Store, sync: InstallationSync | und
   if (board && method === 'PATCH') {
     fields(input, ['enabled']);
     if (typeof input.enabled !== 'boolean') return fail(400, 'invalid_board_enabled');
-    const id = board[1]!, installed = store.all('SELECT * FROM installed_repositories WHERE repository_id=? AND installed=1', id);
-    if (!installed.length) return fail(404, 'repository_not_installed');
-    if (input.enabled && !independentBoardOrigin(store)) return fail(409, 'board_origin_required');
-    return store.transaction(() => {
-      const now = new Date().toISOString();
-      store.run(
-        `INSERT INTO public_board_settings(repository_id,enabled,enabled_explicit,updated_at,updated_by) VALUES(?,?,1,?,?)
-         ON CONFLICT(repository_id) DO UPDATE SET
-           enabled=excluded.enabled,
-           enabled_explicit=1,
-           updated_at=excluded.updated_at,
-           updated_by=excluded.updated_by`,
-        id, Number(input.enabled), now, user.id,
-      );
-      if (input.enabled) {
-        const source = publishedRepositories(store).find(row => String(row.repository_id) === id);
-        if (source) queueBoard(store, String(source.account_id), id, { immediate: true, scopes: ['all'] });
-      }
-      store.audit(user.id, 'repository.board.updated', id, id);
-      return { board: boardStatus(store, id) };
-    });
+    return { board: setRepositoryBoardVisibility(store, board[1]!, input.enabled, user.id) };
   }
   if (path === '/api/installations/hidden' && method === 'GET') return hiddenList(store, url);
   if (path === '/api/installations/sync' && method === 'POST') { fields(input, []); if (!sync) return fail(503, 'sync_not_configured'); const results = await sync.syncAll(); return { results, ...list(store) }; }

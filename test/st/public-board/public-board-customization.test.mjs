@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import { publicBoardFixture } from '../../fixtures/public-board-fixtures.mjs';
 import { Onboarding } from '../../../dist/onboarding/service.js';
+import { publicBoardApi } from '../../../dist/public-board/api.js';
+import { resolvePrincipalActor } from '../../../dist/identity/authorization.js';
 import { repository, testPassword } from '../../fixtures/helpers.mjs';
 
 function rawRequest(origin, path, { method = 'GET', headers = {}, body } = {}) {
@@ -238,7 +240,7 @@ test('project board config API enforces RBAC and optimistic locking, preserves v
   assert.equal((await h.client()('/api/repositories/101/board')).status, 401);
   assert.equal((await outsider('/api/repositories/101/board')).status, 403);
   assert.equal((await outsider('/api/repositories/101/board', 'PUT', { expected_revision: 1, stale_days: 15 })).status, 403);
-  // Project admin cannot toggle visibility or touch global board-origin.
+  // Project admin still cannot touch global installation-level board endpoint or global board-origin.
   assert.equal((await member('/api/installations/101/board', 'PATCH', { enabled: false })).status, 403);
   assert.equal((await member('/api/onboarding/board-origin', 'POST', { origin: 'https://boards.example.com' })).status, 403);
   assert.equal((await member('/api/onboarding/board-origin', 'DELETE', {})).status, 403);
@@ -247,7 +249,7 @@ test('project board config API enforces RBAC and optimistic locking, preserves v
   const initial = await member('/api/repositories/101/board');
   assert.equal(initial.status, 200);
   assert.equal(initial.value.can_configure, true);
-  assert.equal(initial.value.can_toggle_visibility, false);
+  assert.equal(initial.value.can_toggle_visibility, true);
   assert.equal(initial.value.board.enabled, true);
   assert.equal(initial.value.board.enabled_explicit, false);
   assert.equal(initial.value.board.revision, 1);
@@ -322,4 +324,221 @@ test('project board config API enforces RBAC and optimistic locking, preserves v
   const collectWhileOff = await member('/api/repositories/101/board/collect', 'POST', {});
   assert.equal(collectWhileOff.status, 409);
   assert.equal(collectWhileOff.value.error, 'board_not_enabled');
+});
+
+test('project administrators with config.write toggle project board visibility via PATCH /api/repositories/:id/board while preserving super-admin and non-human boundaries', async t => {
+  const f = await publicBoardFixture(t, undefined, { independentOrigin: false });
+  const { h, boards, owner, admin, state, get } = f;
+
+  await repository(admin, owner.id, '101');
+  const tenantId = String(h.store.get('SELECT tenant_id FROM identity_projects WHERE project_id=?', '101').tenant_id);
+
+  // Seed human roles: project_admin (direct repo grant), org_admin (org grant), project_member (tasks.write only),
+  // project_reader (tasks.read only), and outsider (no access to repo 101).
+  const projAdminPw = testPassword();
+  const orgAdminPw = testPassword();
+  const memberPw = testPassword();
+  const readerPw = testPassword();
+  const outsiderPw = testPassword();
+  const projAdminUser = (await admin('/api/users', 'POST', {
+    username: 'board-proj-admin',
+    password: projAdminPw,
+    role: 'project_admin',
+    repository_ids: ['101'],
+  })).value.user;
+  await admin('/api/users', 'POST', {
+    username: 'board-org-admin',
+    password: orgAdminPw,
+    role: 'project_admin',
+    repository_ids: [],
+    organization_ids: ['10'],
+  });
+  const memberUser = (await admin('/api/users', 'POST', {
+    username: 'board-member',
+    password: memberPw,
+    role: 'project_admin',
+    repository_ids: [],
+  })).value.user;
+  const readerUser = (await admin('/api/users', 'POST', {
+    username: 'board-reader',
+    password: readerPw,
+    role: 'project_admin',
+    repository_ids: [],
+  })).value.user;
+  await admin('/api/users', 'POST', {
+    username: 'board-outsider',
+    password: outsiderPw,
+    role: 'project_admin',
+    repository_ids: [],
+  });
+
+  const now = Date.now();
+  h.store.run(
+    "INSERT INTO scoped_grants(id,principal_id,tenant_id,project_id,scope,role,capabilities,source,grantor_id,policy,evidence,verified_at) VALUES('g-board-member',?,?,'101','project','project_member',?,'console','super','direct','test',?)",
+    memberUser.id, tenantId, JSON.stringify(['tasks.read', 'tasks.write', 'tasks.manage_own']), now,
+  );
+  h.store.run(
+    "INSERT INTO scoped_grants(id,principal_id,tenant_id,project_id,scope,role,capabilities,source,grantor_id,policy,evidence,verified_at) VALUES('g-board-reader',?,?,'101','project','project_reader',?,'console','super','direct','test',?)",
+    readerUser.id, tenantId, JSON.stringify(['tasks.read']), now,
+  );
+
+  const projAdmin = h.client();
+  assert.equal((await projAdmin('/api/auth/login', 'POST', { username: 'board-proj-admin', password: projAdminPw })).status, 200);
+  const orgAdmin = h.client();
+  assert.equal((await orgAdmin('/api/auth/login', 'POST', { username: 'board-org-admin', password: orgAdminPw })).status, 200);
+  const member = h.client();
+  assert.equal((await member('/api/auth/login', 'POST', { username: 'board-member', password: memberPw })).status, 200);
+  const reader = h.client();
+  assert.equal((await reader('/api/auth/login', 'POST', { username: 'board-reader', password: readerPw })).status, 200);
+  const outsider = h.client();
+  assert.equal((await outsider('/api/auth/login', 'POST', { username: 'board-outsider', password: outsiderPw })).status, 200);
+
+  // 1. Without independent board origin: enabling fails with 409 board_origin_required, while disabling stays allowed.
+  const enableNoOrigin = await projAdmin('/api/repositories/101/board', 'PATCH', { enabled: true });
+  assert.equal(enableNoOrigin.status, 409);
+  assert.equal(enableNoOrigin.value.error, 'board_origin_required');
+
+  const disableNoOrigin = await projAdmin('/api/repositories/101/board', 'PATCH', { enabled: false });
+  assert.equal(disableNoOrigin.status, 200, JSON.stringify(disableNoOrigin.value));
+  assert.equal(disableNoOrigin.value.board.enabled, false);
+  assert.equal(disableNoOrigin.value.board.enabled_explicit, true);
+  assert.equal(disableNoOrigin.value.board.state, 'off');
+  assert.equal(disableNoOrigin.value.board.url, null);
+  assert.equal(disableNoOrigin.value.can_toggle_visibility, true);
+  const auditRow = h.store.get(
+    "SELECT user_id, action, resource_id, repository_id FROM audit WHERE action='repository.board.updated' AND repository_id='101' ORDER BY rowid DESC LIMIT 1",
+  );
+  assert.equal(auditRow.user_id, projAdminUser.id);
+  assert.equal(auditRow.resource_id, '101');
+
+  // 2. Configure independent board origin; project_admin can explicitly enable even a private repository and trigger immediate collection.
+  const localBoardOrigin = h.webhook.replace('://127.0.0.1:', '://localhost:');
+  h.store.run(
+    "INSERT OR REPLACE INTO settings(key, value) VALUES('public_board.origin', ?)",
+    JSON.stringify({ origin: localBoardOrigin, checked_at: new Date().toISOString() }),
+  );
+  state.private = true;
+  h.store.run("UPDATE installed_repositories SET private=1 WHERE repository_id='101'");
+
+  // Save custom config first to verify PATCH visibility toggle preserves custom config & revision.
+  const cfgSaved = await projAdmin('/api/repositories/101/board', 'PUT', {
+    expected_revision: 1,
+    title_label: '项目管理员自管看板',
+    stale_days: 18,
+  });
+  assert.equal(cfgSaved.status, 200);
+  assert.equal(cfgSaved.value.board.enabled, false);
+  assert.equal(cfgSaved.value.board.revision, 2);
+
+  const enabledByProjAdmin = await projAdmin('/api/repositories/101/board', 'PATCH', { enabled: true });
+  assert.equal(enabledByProjAdmin.status, 200, JSON.stringify(enabledByProjAdmin.value));
+  assert.equal(enabledByProjAdmin.value.board.enabled, true);
+  assert.equal(enabledByProjAdmin.value.board.enabled_explicit, true);
+  assert.equal(enabledByProjAdmin.value.board.state, 'collecting');
+  assert.equal(enabledByProjAdmin.value.board.url, `${localBoardOrigin}/boards/octo/hello/`);
+  assert.equal(enabledByProjAdmin.value.board.revision, 2);
+  assert.equal(enabledByProjAdmin.value.board.config.title_label, '项目管理员自管看板');
+  assert.equal(enabledByProjAdmin.value.board.config.stale_days, 18);
+
+  await boards.drain();
+  assert.equal((await get('/boards/octo/hello/data/snapshot.json')).status, 200);
+
+  // org_admin with tenant config.write can also turn visibility off and back on.
+  const orgAdminRead = await orgAdmin('/api/repositories/101/board');
+  assert.equal(orgAdminRead.status, 200);
+  assert.equal(orgAdminRead.value.can_toggle_visibility, true);
+  const disabledByOrgAdmin = await orgAdmin('/api/repositories/101/board', 'PATCH', { enabled: false });
+  assert.equal(disabledByOrgAdmin.status, 200);
+  assert.equal(disabledByOrgAdmin.value.board.enabled, false);
+  assert.equal((await get('/boards/octo/hello/data/snapshot.json')).status, 404);
+  const reenabledByOrgAdmin = await orgAdmin('/api/repositories/101/board', 'PATCH', { enabled: true });
+  assert.equal(reenabledByOrgAdmin.status, 200);
+  assert.equal(reenabledByOrgAdmin.value.board.enabled, true);
+
+  // 3. Payload validation & installation scope checks match PATCH /api/installations/:id/board.
+  assert.equal((await projAdmin('/api/repositories/101/board', 'PATCH', { enabled: true, extra: 1 })).status, 400);
+  for (const badEnabled of ['true', 1, 0, null, {}]) {
+    const res = await projAdmin('/api/repositories/101/board', 'PATCH', { enabled: badEnabled });
+    assert.equal(res.status, 400);
+    assert.equal(res.value.error, 'invalid_board_enabled');
+  }
+  h.store.run("UPDATE installed_repositories SET installed=0 WHERE repository_id='101'");
+  const uninstalledRes = await projAdmin('/api/repositories/101/board', 'PATCH', { enabled: false });
+  assert.equal(uninstalledRes.status, 404);
+  assert.equal(uninstalledRes.value.error, 'repository_not_installed');
+  h.store.run("UPDATE installed_repositories SET installed=1 WHERE repository_id='101'");
+
+  // 4. Strict RBAC, CSRF, Origin, and super-admin boundary enforcement.
+  assert.equal((await h.client()('/api/repositories/101/board', 'PATCH', { enabled: false })).status, 401);
+  assert.equal((await outsider('/api/repositories/101/board', 'PATCH', { enabled: false })).status, 403);
+
+  const memberView = await member('/api/repositories/101/board');
+  assert.equal(memberView.status, 200);
+  assert.equal(memberView.value.can_configure, false);
+  assert.equal(memberView.value.can_toggle_visibility, false);
+  const memberPatch = await member('/api/repositories/101/board', 'PATCH', { enabled: false });
+  assert.equal(memberPatch.status, 403);
+  assert.equal(memberPatch.value.error, 'capability_forbidden');
+
+  const readerView = await reader('/api/repositories/101/board');
+  assert.equal(readerView.status, 200);
+  assert.equal(readerView.value.can_configure, false);
+  assert.equal(readerView.value.can_toggle_visibility, false);
+  const readerPatch = await reader('/api/repositories/101/board', 'PATCH', { enabled: false });
+  assert.equal(readerPatch.status, 403);
+  assert.equal(readerPatch.value.error, 'capability_forbidden');
+
+  // Missing CSRF or forged independent board Origin is strictly rejected.
+  const noCsrf = await projAdmin('/api/repositories/101/board', 'PATCH', { enabled: false }, { 'X-CSRF-Token': '' });
+  assert.equal(noCsrf.status, 403);
+  assert.equal(noCsrf.value.error, 'csrf_required');
+  const forgedOrigin = await projAdmin('/api/repositories/101/board', 'PATCH', { enabled: false }, { Origin: localBoardOrigin });
+  assert.equal(forgedOrigin.status, 403);
+  assert.equal(forgedOrigin.value.error, 'origin_forbidden');
+
+  // Non-human service principal and Feishu group-assistant binding are rejected even if granted config.write.
+  h.store.run(
+    "INSERT INTO principals(id,kind,authorization_revision,active,project_id,tenant_id,maintenance) VALUES('p-board-svc','service',1,1,NULL,?,'feishu-group-binding')",
+    tenantId,
+  );
+  h.store.run(
+    "INSERT INTO scoped_grants(id,principal_id,tenant_id,project_id,scope,role,capabilities,source,grantor_id,policy,evidence,verified_at) VALUES('g-board-svc','p-board-svc',?,'101','project','service',?,'explicit_delegation','super','channel_service_binding','chat:1',?)",
+    tenantId, JSON.stringify(['tasks.read', 'config.write']), now,
+  );
+  h.store.run("INSERT INTO users(id,username,password_hash,role,active) VALUES('u-board-group-bound','group-bound','h','project_admin',1)");
+  h.store.run(
+    "INSERT INTO scoped_grants(id,principal_id,tenant_id,project_id,scope,role,capabilities,source,grantor_id,policy,evidence,verified_at) VALUES('g-board-group-bound','u-board-group-bound',?,'101','project','project_admin',?,'console','super','direct','test',?)",
+    tenantId, JSON.stringify(['tasks.read', 'config.write']), now,
+  );
+  h.store.run(
+    "INSERT INTO channel_connectors(id,provider,app_id,installation_tenant,bot_open_id,application_type,transport,credential_ref,enabled,revision,created_at) VALUES('conn-board-1','feishu','cli_b1',?,'ou_b1','self_built','websocket','cred',1,1,?)",
+    tenantId, now,
+  );
+  h.store.run(
+    "INSERT INTO channel_chats(id,provider,app_id,installation_tenant,chat_id,chat_type,connector_id,state,revision,context_revision,created_at,last_received_at) VALUES('chat-board-1','feishu','cli_b1',?,'oc_b1','group','conn-board-1','active',1,1,?,?)",
+    tenantId, now, now,
+  );
+  h.store.run(
+    "INSERT INTO channel_service_bindings(id,chat_id,service_role_id,scope,principal_id,configured_by,participation,enabled,revision,created_at,updated_at,owner_id) VALUES('bind-board-1','chat-board-1','group-assistant','repositories','u-board-group-bound','super','mentions',1,1,?,?,'super')",
+    now, now,
+  );
+
+  for (const principalId of ['p-board-svc', 'u-board-group-bound']) {
+    const ctx = resolvePrincipalActor(h.store, principalId, tenantId, undefined, 'im');
+    const apiActor = { id: principalId, username: principalId, role: 'project_admin', csrf: 'c', repositories: ['101'], context: ctx };
+    const view = await publicBoardApi(h.store, apiActor, 'GET', new URL('http://local/api/repositories/101/board'), {}, boards);
+    assert.equal(view.can_toggle_visibility, false, `${principalId} must not report can_toggle_visibility`);
+    await assert.rejects(
+      () => publicBoardApi(h.store, apiActor, 'PATCH', new URL('http://local/api/repositories/101/board'), { enabled: false }, boards),
+      err => err.status === 403 && err.code === 'capability_forbidden',
+      `${principalId} must be denied PATCH /api/repositories/101/board`,
+    );
+  }
+
+  // Global installation-level toggle and global independent board-origin routes stay strictly super_admin only!
+  for (const client of [projAdmin, orgAdmin]) {
+    assert.equal((await client('/api/installations/101/board', 'PATCH', { enabled: false })).status, 403);
+    assert.equal((await client('/api/onboarding/board-origin', 'POST', { origin: 'https://boards.example.com' })).status, 403);
+    assert.equal((await client('/api/onboarding/board-origin', 'DELETE', {})).status, 403);
+  }
 });

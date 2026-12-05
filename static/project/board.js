@@ -1,6 +1,7 @@
-// Project Settings → 看板 (#/projects/:id/board, #1541).
-// Manages public board visibility (super_admin), independent-origin status, manual collection trigger,
-// and project-level board configuration (title label, thresholds, branch lines, internal contributors, built-in tabs).
+// Project Settings → 成员与集成 → 公开看板 (#/projects/:id/members?tab=board).
+// Manages public board visibility (project_admin with config.write / super_admin), independent-origin status,
+// manual collection trigger, and project-level board configuration (title label, thresholds, branch lines,
+// internal contributors, built-in tabs).
 
 const projectBoardTabLabels = {
   overview: '总览',
@@ -27,8 +28,9 @@ const projectBoardErrorHints = {
   invalid_internal_contributors: '内部贡献者名单无效：请填写有效的 GitHub 用户名（最多 500 个）。',
   at_least_one_tab_required: '至少需要保留 1 个显示的内置页签。',
   invalid_builtin_tabs: '内置页签配置无效，请刷新页面后重试。',
-  board_not_enabled: '公开看板尚未开启，请先由超级管理员开启公开看板后再触发采集。',
+  board_not_enabled: '公开看板尚未开启，请先开启公开看板后再触发采集。',
   board_origin_required: '需先由超级管理员在「全局设置 → 公网与外部接入」配置公开看板独立域名后才能使用公开看板。',
+  invalid_board_enabled: '公开状态参数无效，请刷新页面后重试。',
   repository_not_installed: '该仓库当前不在安装范围内，无法修改公开状态。',
   capability_forbidden: '只有超级管理员或本项目管理员可以修改看板配置。',
   repository_forbidden: '无权访问该项目的看板设置。',
@@ -148,8 +150,14 @@ function projectBoardSection({ showVisibilityToggle = false } = {}) {
         const sourceText = origin.source === 'console' ? '控制台已验证' : '环境变量 BOT_PUBLIC_BOARD_ORIGIN';
         return `${origin.origin}（已跨 Origin 隔离，来源：${sourceText}）`;
       }
-      const wrap = element('span', '未配置独立看板域名（必须配置独立域名后才能使用公开看板）。');
-      if (canToggle) {
+      const superAdmin = isSuperAdminUser();
+      const wrap = element(
+        'span',
+        superAdmin
+          ? '未配置独立看板域名（必须配置独立域名后才能使用公开看板）。'
+          : '未配置独立看板域名（需先由超级管理员配置独立公开看板域名后才能开启或使用公开看板）。',
+      );
+      if (superAdmin) {
         const accessLink = element('a', '前往「全局设置 → 公网与外部接入」配置');
         accessLink.href = '#/settings/access';
         wrap.append(' ', accessLink);
@@ -169,7 +177,7 @@ function projectBoardSection({ showVisibilityToggle = false } = {}) {
       statusCard.append(note(`最近一次采集失败（${board.last_error}），系统保留上次健康快照并自动退避重试。`));
     }
     if (canToggle) {
-      statusCard.append(note('公开状态与项目自动化启停分别保存，与项目列表中的快捷开关保持一致。私有仓也可显式选择公开，请确认数据范围后再开启。'));
+      statusCard.append(note('公开状态与项目自动化启停独立保存：开启后无需登录即可访问单仓看板与 Dashboard 汇总，私有仓也可显式选择公开，请确认数据范围后再开启。'));
     }
 
     const actionFeedback = element('p', '', 'muted');
@@ -187,7 +195,7 @@ function projectBoardSection({ showVisibilityToggle = false } = {}) {
         actionError.textContent = '';
         actionFeedback.textContent = '正在保存公开状态…';
         try {
-          const { board: updated } = await api(`/api/installations/${encodeURIComponent(id)}/board`, 'PATCH', { enabled: nextEnabled });
+          const { board: updated } = await api(`/api/repositories/${encodeURIComponent(id)}/board`, 'PATCH', { enabled: nextEnabled });
           if (!live()) return;
           if (target.installed) {
             Object.assign(target.installed, { board_enabled: updated.enabled, board_state: updated.state, board_url: updated.url });
@@ -202,7 +210,11 @@ function projectBoardSection({ showVisibilityToggle = false } = {}) {
       }, board.enabled ? 'quiet destructive' : 'btn-primary');
       toggleBtn.disabled = board.installed !== true || (!board.enabled && !origin.origin);
       if (board.installed !== true) toggleBtn.title = '仓库当前不在 GitHub App 安装范围内';
-      else if (!board.enabled && !origin.origin) toggleBtn.title = '需先在「全局设置 → 公网与外部接入」配置公开看板独立域名';
+      else if (!board.enabled && !origin.origin) {
+        toggleBtn.title = isSuperAdminUser()
+          ? '需先在「全局设置 → 公网与外部接入」配置公开看板独立域名'
+          : '需先由超级管理员配置公开看板独立域名后才能开启';
+      }
       statusActions.append(toggleBtn);
     }
 

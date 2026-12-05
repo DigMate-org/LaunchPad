@@ -120,7 +120,7 @@ export function sanitizeBoardExtensionCommandArgs(
 export async function runBoardManagementQuery(
   store: Store,
   actor: ActorContext,
-  user: Actor,
+  _user: Actor,
   operation: string,
   projectId: string,
   args: Record<string, any>,
@@ -170,7 +170,7 @@ export async function runBoardManagementQuery(
       },
       board_origin: origin,
       can_configure: canConfigureBoard(actor, projectId),
-      can_toggle_visibility: user.role === 'super_admin',
+      can_toggle_visibility: canConfigureBoard(actor, projectId),
       limits: BOARD_CONFIG_LIMITS,
       console_path: consolePath,
     } as unknown as Json;
