@@ -47,6 +47,24 @@ export interface GithubRequestSpec {
   resource: 'core' | 'graphql';
 }
 
+export interface GithubPacingMinutePoint {
+  minute: number;
+  writes: number;
+  reads: number;
+  points: number;
+  deferred: number;
+  blocked: number;
+}
+
+export interface GithubPacerLimitsSnapshot {
+  min_write_interval_ms: number;
+  max_writes_per_minute: number;
+  max_writes_per_hour: number;
+  max_points_per_minute: number;
+  max_read_concurrency: number;
+  max_inline_wait_ms: number;
+}
+
 export interface GithubPacerSnapshot {
   queued_writes: number;
   active_write: boolean;
@@ -54,15 +72,41 @@ export interface GithubPacerSnapshot {
   active_reads: number;
   writes_last_minute: number;
   writes_last_hour: number;
+  reads_last_minute: number;
+  reads_last_hour: number;
   points_last_minute: number;
+  deferred_last_hour: number;
+  blocked_last_hour: number;
   next_write_at: number | null;
-  limits: {
-    min_write_interval_ms: number;
-    max_writes_per_minute: number;
-    max_writes_per_hour: number;
-    max_points_per_minute: number;
-    max_read_concurrency: number;
+  next_write_reason: GithubPacingReason | null;
+  limits: GithubPacerLimitsSnapshot;
+}
+
+export interface GithubPacerBucketMeta {
+  key: string;
+  kind: Bucket['kind'];
+  account_id: string;
+  installation_id: string | null;
+  owner: string | null;
+}
+
+export interface GithubPacerOverview {
+  limits: GithubPacerLimitsSnapshot;
+  totals: {
+    active_writes: number;
+    queued_writes: number;
+    active_reads: number;
+    queued_reads: number;
+    writes_last_minute: number;
+    writes_last_hour: number;
+    reads_last_minute: number;
+    reads_last_hour: number;
+    points_last_minute: number;
+    deferred_last_hour: number;
+    blocked_last_hour: number;
   };
+  timeline: GithubPacingMinutePoint[];
+  buckets: Array<GithubPacerBucketMeta & { pacing: GithubPacerSnapshot }>;
 }
 
 export class GithubPacerDeferredError extends Error {
@@ -140,7 +184,16 @@ export function classifyGithubRequest(method: string, path: string, body?: unkno
   return { lane: 'write', points: 5, countTowardsWriteCaps: true, resource: 'core' };
 }
 
+interface MinuteCounters {
+  writes: number;
+  reads: number;
+  points: number;
+  deferred: number;
+  blocked: number;
+}
+
 interface BucketState {
+  meta?: GithubPacerBucketMeta;
   writeTail: Promise<void>;
   queuedWrites: number;
   activeWrite: boolean;
@@ -148,16 +201,34 @@ interface BucketState {
   activeReads: number;
   readWaiters: Array<() => void>;
   writeTimestamps: number[];
+  readTimestamps: number[];
   pointEvents: Array<{ at: number; points: number }>;
+  minutes: Map<number, MinuteCounters>;
 }
 
 const MINUTE_MS = 60_000;
 const HOUR_MS = 3_600_000;
+const TIMELINE_MINUTES = 60;
+
+function minuteBucketStart(ts: number): number {
+  return Math.floor(ts / MINUTE_MS) * MINUTE_MS;
+}
+
+function limitsSnapshot(cfg: GithubPacingConfig): GithubPacerLimitsSnapshot {
+  return {
+    min_write_interval_ms: cfg.minWriteIntervalMs,
+    max_writes_per_minute: cfg.maxWritesPerMinute,
+    max_writes_per_hour: cfg.maxWritesPerHour,
+    max_points_per_minute: cfg.maxPointsPerMinute,
+    max_read_concurrency: cfg.maxReadConcurrency,
+    max_inline_wait_ms: cfg.maxInlineWaitMs,
+  };
+}
 
 export class GithubPacer {
   private readonly buckets = new Map<string, BucketState>();
 
-  private state(bucketKey: string): BucketState {
+  private state(bucketKey: string, bucket?: Bucket): BucketState {
     let s = this.buckets.get(bucketKey);
     if (!s) {
       s = {
@@ -168,9 +239,20 @@ export class GithubPacer {
         activeReads: 0,
         readWaiters: [],
         writeTimestamps: [],
+        readTimestamps: [],
         pointEvents: [],
+        minutes: new Map(),
       };
       this.buckets.set(bucketKey, s);
+    }
+    if (bucket) {
+      s.meta = {
+        key: bucket.key,
+        kind: bucket.kind,
+        account_id: bucket.account_id,
+        installation_id: bucket.installation_id ?? s.meta?.installation_id ?? null,
+        owner: bucket.owner ?? s.meta?.owner ?? null,
+      };
     }
     return s;
   }
@@ -180,10 +262,39 @@ export class GithubPacer {
     while (s.writeTimestamps.length > 0 && s.writeTimestamps[0]! <= hourCutoff) {
       s.writeTimestamps.shift();
     }
+    while (s.readTimestamps.length > 0 && s.readTimestamps[0]! <= hourCutoff) {
+      s.readTimestamps.shift();
+    }
     const minCutoff = now - MINUTE_MS;
     while (s.pointEvents.length > 0 && s.pointEvents[0]!.at <= minCutoff) {
       s.pointEvents.shift();
     }
+    const oldestMinute = minuteBucketStart(now) - (TIMELINE_MINUTES - 1) * MINUTE_MS;
+    for (const minute of s.minutes.keys()) {
+      if (minute < oldestMinute) s.minutes.delete(minute);
+    }
+  }
+
+  private bumpMinute(s: BucketState, at: number, delta: Partial<MinuteCounters>): void {
+    const key = minuteBucketStart(at);
+    let bin = s.minutes.get(key);
+    if (!bin) {
+      bin = { writes: 0, reads: 0, points: 0, deferred: 0, blocked: 0 };
+      s.minutes.set(key, bin);
+    }
+    if (delta.writes) bin.writes += delta.writes;
+    if (delta.reads) bin.reads += delta.reads;
+    if (delta.points) bin.points += delta.points;
+    if (delta.deferred) bin.deferred += delta.deferred;
+    if (delta.blocked) bin.blocked += delta.blocked;
+  }
+
+  /** Records a request short-circuited by an active `blockedUntil` fence before entering the queue. */
+  recordBlocked(bucket: Bucket | undefined, now = Date.now()): void {
+    if (!bucket) return;
+    const s = this.state(bucket.key, bucket);
+    this.prune(s, now);
+    this.bumpMinute(s, now, { blocked: 1 });
   }
 
   private computeWait(s: BucketState, spec: GithubRequestSpec, cfg: GithubPacingConfig, now: number): { waitUntil: number; reason: GithubPacingReason | null } {
@@ -240,7 +351,13 @@ export class GithubPacer {
 
   private recordDispatch(s: BucketState, spec: GithubRequestSpec, at: number): void {
     this.prune(s, at);
-    if (spec.countTowardsWriteCaps) s.writeTimestamps.push(at);
+    if (spec.countTowardsWriteCaps) {
+      s.writeTimestamps.push(at);
+      this.bumpMinute(s, at, { writes: 1, points: spec.points });
+    } else if (spec.points > 0) {
+      s.readTimestamps.push(at);
+      this.bumpMinute(s, at, { reads: 1, points: spec.points });
+    }
     if (spec.points > 0) s.pointEvents.push({ at, points: spec.points });
   }
 
@@ -257,7 +374,11 @@ export class GithubPacer {
       if (options.guard) await options.guard();
       const now = nowFn();
       const blocked = options.checkBlocked?.() ?? null;
-      if (blocked && blocked > now) throw new GithubPacerBlockedError(blocked, bucketKey, spec.resource);
+      if (blocked && blocked > now) {
+        this.prune(s, now);
+        this.bumpMinute(s, now, { blocked: 1 });
+        throw new GithubPacerBlockedError(blocked, bucketKey, spec.resource);
+      }
 
       const { waitUntil, reason } = this.computeWait(s, spec, cfg, now);
       const waitMs = waitUntil - now;
@@ -266,6 +387,8 @@ export class GithubPacer {
         return;
       }
       if (waitMs > cfg.maxInlineWaitMs) {
+        this.prune(s, now);
+        this.bumpMinute(s, now, { deferred: 1 });
         throw new GithubPacerDeferredError(waitMs, reason, bucketKey);
       }
       await sleepFn(waitMs);
@@ -285,12 +408,14 @@ export class GithubPacer {
     if (!bucket) return fn();
     const cfg = options.config ?? globalConfig;
     const nowFn = cfg.now ?? Date.now;
+    const s = this.state(bucket.key, bucket);
     const preBlocked = options.checkBlocked?.() ?? null;
-    if (preBlocked && preBlocked > nowFn()) {
+    const preNow = nowFn();
+    if (preBlocked && preBlocked > preNow) {
+      this.prune(s, preNow);
+      this.bumpMinute(s, preNow, { blocked: 1 });
       throw new GithubPacerBlockedError(preBlocked, bucket.key, spec.resource);
     }
-
-    const s = this.state(bucket.key);
     if (spec.lane === 'write') {
       s.queuedWrites += 1;
       const previous = s.writeTail;
@@ -337,13 +462,7 @@ export class GithubPacer {
 
   snapshot(bucketKey: string, now = Date.now(), cfg: GithubPacingConfig = globalConfig): GithubPacerSnapshot {
     const s = this.buckets.get(bucketKey);
-    const limits = {
-      min_write_interval_ms: cfg.minWriteIntervalMs,
-      max_writes_per_minute: cfg.maxWritesPerMinute,
-      max_writes_per_hour: cfg.maxWritesPerHour,
-      max_points_per_minute: cfg.maxPointsPerMinute,
-      max_read_concurrency: cfg.maxReadConcurrency,
-    };
+    const limits = limitsSnapshot(cfg);
     if (!s) {
       return {
         queued_writes: 0,
@@ -352,8 +471,13 @@ export class GithubPacer {
         active_reads: 0,
         writes_last_minute: 0,
         writes_last_hour: 0,
+        reads_last_minute: 0,
+        reads_last_hour: 0,
         points_last_minute: 0,
+        deferred_last_hour: 0,
+        blocked_last_hour: 0,
         next_write_at: null,
+        next_write_reason: null,
         limits,
       };
     }
@@ -364,8 +488,19 @@ export class GithubPacer {
       if (s.writeTimestamps[i]! > minCutoff) writesLastMinute++;
       else break;
     }
+    let readsLastMinute = 0;
+    for (let i = s.readTimestamps.length - 1; i >= 0; i--) {
+      if (s.readTimestamps[i]! > minCutoff) readsLastMinute++;
+      else break;
+    }
     let pointsLastMinute = 0;
     for (const e of s.pointEvents) pointsLastMinute += e.points;
+    let deferredLastHour = 0;
+    let blockedLastHour = 0;
+    for (const bin of s.minutes.values()) {
+      deferredLastHour += bin.deferred;
+      blockedLastHour += bin.blocked;
+    }
     const writeProbe = this.computeWait(s, { lane: 'write', points: 5, countTowardsWriteCaps: true, resource: 'core' }, cfg, now);
     return {
       queued_writes: s.queuedWrites,
@@ -374,10 +509,69 @@ export class GithubPacer {
       active_reads: s.activeReads,
       writes_last_minute: writesLastMinute,
       writes_last_hour: s.writeTimestamps.length,
+      reads_last_minute: readsLastMinute,
+      reads_last_hour: s.readTimestamps.length,
       points_last_minute: pointsLastMinute,
+      deferred_last_hour: deferredLastHour,
+      blocked_last_hour: blockedLastHour,
       next_write_at: writeProbe.waitUntil > now ? writeProbe.waitUntil : null,
+      next_write_reason: writeProbe.waitUntil > now ? writeProbe.reason : null,
       limits,
     };
+  }
+
+  /** Aggregated platform-wide pacing totals, 60-minute timeline, and per-bucket live states. */
+  overview(now = Date.now(), cfg: GithubPacingConfig = globalConfig): GithubPacerOverview {
+    const limits = limitsSnapshot(cfg);
+    const currentMin = minuteBucketStart(now);
+    const startMin = currentMin - (TIMELINE_MINUTES - 1) * MINUTE_MS;
+    const timeline: GithubPacingMinutePoint[] = [];
+    for (let i = 0; i < TIMELINE_MINUTES; i++) {
+      timeline.push({ minute: startMin + i * MINUTE_MS, writes: 0, reads: 0, points: 0, deferred: 0, blocked: 0 });
+    }
+    const totals = {
+      active_writes: 0,
+      queued_writes: 0,
+      active_reads: 0,
+      queued_reads: 0,
+      writes_last_minute: 0,
+      writes_last_hour: 0,
+      reads_last_minute: 0,
+      reads_last_hour: 0,
+      points_last_minute: 0,
+      deferred_last_hour: 0,
+      blocked_last_hour: 0,
+    };
+    const buckets: Array<GithubPacerBucketMeta & { pacing: GithubPacerSnapshot }> = [];
+    for (const [key, s] of this.buckets.entries()) {
+      const snap = this.snapshot(key, now, cfg);
+      if (snap.active_write) totals.active_writes += 1;
+      totals.queued_writes += snap.queued_writes;
+      totals.active_reads += snap.active_reads;
+      totals.queued_reads += snap.queued_reads;
+      totals.writes_last_minute += snap.writes_last_minute;
+      totals.writes_last_hour += snap.writes_last_hour;
+      totals.reads_last_minute += snap.reads_last_minute;
+      totals.reads_last_hour += snap.reads_last_hour;
+      totals.points_last_minute += snap.points_last_minute;
+      totals.deferred_last_hour += snap.deferred_last_hour;
+      totals.blocked_last_hour += snap.blocked_last_hour;
+      for (const [minute, bin] of s.minutes.entries()) {
+        const idx = Math.round((minute - startMin) / MINUTE_MS);
+        if (idx >= 0 && idx < TIMELINE_MINUTES) {
+          const point = timeline[idx]!;
+          point.writes += bin.writes;
+          point.reads += bin.reads;
+          point.points += bin.points;
+          point.deferred += bin.deferred;
+          point.blocked += bin.blocked;
+        }
+      }
+      if (s.meta) {
+        buckets.push({ ...s.meta, pacing: snap });
+      }
+    }
+    return { limits, totals, timeline, buckets };
   }
 }
 

@@ -127,18 +127,78 @@ export function rateLimitView(store: Store, now = Date.now()) {
       LEFT JOIN installed_repositories ir ON ir.account_id=r.account_id AND ir.repository_id=r.id
       WHERE t.status='retry_wait' AND t.error_code='github_rate_limited' GROUP BY 1`))
     waiting.set(String(row.bucket), Number(row.n));
+  const pacer = storeGithubPacer(store);
   const accounts = new Map<string, any>();
+  const accountNames = new Map<string, string>(
+    store.all('SELECT id,name FROM accounts').map(row => [String(row.id), String(row.name || '')]),
+  );
+  const mergedPacingBuckets = new Map<string, any>();
+  const bucketBlockUntil = (key: string) => {
+    const core = blockedUntil(store, { key } as Bucket, now, 'core') || 0;
+    const graphql = blockedUntil(store, { key } as Bucket, now, 'graphql') || 0;
+    const max = Math.max(core, graphql);
+    return max > now ? max : null;
+  };
   for (const row of store.all(`SELECT l.*,a.name AS account_name,a.type AS account_type FROM github_rate_limits l JOIN accounts a ON a.id=l.account_id
       ORDER BY a.created_at,a.id,CASE l.kind WHEN 'app' THEN 0 WHEN 'user' THEN 1 ELSE 2 END,l.owner,l.bucket,l.resource`)) {
     let account = accounts.get(row.account_id);
     if (!account) accounts.set(row.account_id, account = { account_id: row.account_id, name: row.account_name, type: row.account_type, buckets: [] });
     let bucket = account.buckets.find((b: any) => b.key === row.bucket);
-    if (!bucket) account.buckets.push(bucket = { key: row.bucket, kind: row.kind, installation_id: row.installation_id, owner: row.owner, windows: [],
-      blocked_until: blockedUntil(store, { key: row.bucket } as Bucket, now), waiting_tasks: waiting.get(row.bucket) || 0,
-      pacing: storeGithubPacer(store).snapshot(row.bucket, now) });
+    if (!bucket) {
+      const snap = pacer.snapshot(row.bucket, now);
+      account.buckets.push(bucket = { key: row.bucket, kind: row.kind, installation_id: row.installation_id, owner: row.owner, windows: [],
+        blocked_until: blockedUntil(store, { key: row.bucket } as Bucket, now), waiting_tasks: waiting.get(row.bucket) || 0,
+        pacing: snap });
+      mergedPacingBuckets.set(row.bucket, {
+        key: row.bucket,
+        kind: row.kind,
+        account_id: row.account_id,
+        account_name: row.account_name,
+        installation_id: row.installation_id,
+        owner: row.owner,
+        blocked_until: bucketBlockUntil(row.bucket),
+        waiting_tasks: waiting.get(row.bucket) || 0,
+        pacing: snap,
+      });
+    }
     // A window whose reset has passed was replaced by a fresh one GitHub has not reported yet: its numbers are history.
     if (row.quota !== null) bucket.windows.push({ resource: row.resource, quota: row.quota, remaining: row.remaining, used: row.used,
       reset_at: row.reset_at, expired: !!row.reset_at && row.reset_at <= now, observed_at: row.observed_at });
   }
-  return { now, accounts: [...accounts.values()] };
+  const overview = pacer.overview(now);
+  for (const liveBucket of overview.buckets) {
+    if (!mergedPacingBuckets.has(liveBucket.key)) {
+      mergedPacingBuckets.set(liveBucket.key, {
+        key: liveBucket.key,
+        kind: liveBucket.kind,
+        account_id: liveBucket.account_id,
+        account_name: accountNames.get(liveBucket.account_id) || null,
+        installation_id: liveBucket.installation_id,
+        owner: liveBucket.owner,
+        blocked_until: bucketBlockUntil(liveBucket.key),
+        waiting_tasks: waiting.get(liveBucket.key) || 0,
+        pacing: liveBucket.pacing,
+      });
+    }
+  }
+  const pacingBuckets = [...mergedPacingBuckets.values()].sort((a, b) =>
+    Number(!!b.blocked_until) - Number(!!a.blocked_until)
+    || (b.pacing.queued_writes + b.pacing.queued_reads) - (a.pacing.queued_writes + a.pacing.queued_reads)
+    || b.pacing.points_last_minute - a.pacing.points_last_minute
+    || b.pacing.writes_last_hour - a.pacing.writes_last_hour
+    || String(a.owner || a.key).localeCompare(String(b.owner || b.key)),
+  );
+  const blockedBuckets = pacingBuckets.filter(b => !!b.blocked_until).length;
+  let totalWaitingTasks = 0;
+  for (const n of waiting.values()) totalWaitingTasks += n;
+  return {
+    now,
+    accounts: [...accounts.values()],
+    pacing: {
+      limits: overview.limits,
+      totals: { ...overview.totals, blocked_buckets: blockedBuckets, waiting_tasks: totalWaitingTasks },
+      timeline: overview.timeline,
+      buckets: pacingBuckets,
+    },
+  };
 }

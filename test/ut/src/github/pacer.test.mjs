@@ -252,3 +252,47 @@ test('finishInstallationSync aligns retry next_attempt with active github_rate_l
   assert.equal(job.last_error, 'github_http_429');
   assert.ok(job.next_attempt >= now + 175_000, `expected next_attempt >= now+175s, got delta ${job.next_attempt - now}ms`);
 });
+
+test('GithubPacer overview aggregates 60-minute timeline, reads/writes, deferred/blocked counts, and bucket states', async () => {
+  const pacer = new GithubPacer();
+  const clock = fakeClock(Date.parse('2026-12-05T14:00:00.000Z'));
+  const cfg = {
+    minWriteIntervalMs: 1000,
+    maxWritesPerMinute: 2,
+    maxWritesPerHour: 20,
+    maxPointsPerMinute: 100,
+    maxReadConcurrency: 4,
+    maxInlineWaitMs: 5000,
+    now: clock.now,
+    sleep: clock.sleep,
+  };
+  const b1 = installationBucket('acc-1', '10', 'org-alpha');
+  const b2 = installationBucket('acc-1', '20', 'org-beta');
+  const writeSpec = classifyGithubRequest('POST', '/repos/a/b/issues/1/comments');
+  const readSpec = classifyGithubRequest('GET', '/repos/a/b/pulls/1');
+
+  await pacer.run(b1, readSpec, async () => 'r1', { config: cfg });
+  await pacer.run(b1, writeSpec, async () => 'w1', { config: cfg });
+  await pacer.run(b1, writeSpec, async () => 'w2', { config: cfg });
+  // Third write in the same minute exceeds maxWritesPerMinute=2 -> deferred.
+  await assert.rejects(pacer.run(b1, writeSpec, async () => 'w3', { config: cfg }), GithubPacerDeferredError);
+  // Blocked check increments blocked_last_hour and timeline blocked counter.
+  await assert.rejects(
+    pacer.run(b2, readSpec, async () => 'b1', { config: cfg, checkBlocked: () => clock.now() + 60_000 }),
+    GithubPacerBlockedError,
+  );
+  pacer.recordBlocked(b2, clock.now());
+
+  const ov = pacer.overview(clock.now(), cfg);
+  assert.equal(ov.timeline.length, 60);
+  assert.equal(ov.totals.writes_last_minute, 2);
+  assert.equal(ov.totals.writes_last_hour, 2);
+  assert.equal(ov.totals.reads_last_minute, 1);
+  assert.equal(ov.totals.reads_last_hour, 1);
+  assert.equal(ov.totals.points_last_minute, 11);
+  assert.equal(ov.totals.deferred_last_hour, 1);
+  assert.equal(ov.totals.blocked_last_hour, 2);
+  assert.equal(ov.buckets.length, 2);
+  const lastBin = ov.timeline.at(-1);
+  assert.deepEqual([lastBin.writes, lastBin.reads, lastBin.points, lastBin.deferred, lastBin.blocked], [2, 1, 11, 1, 2]);
+});

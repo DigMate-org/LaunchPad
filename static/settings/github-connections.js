@@ -1219,6 +1219,7 @@ async function renderGithubConnectionsPage(request) {
 
   let connectionsWidget = null;
   let onboardingCard = null;
+  let pacingCard = null;
   let rateLimitsCard = null;
 
   const reloadAll = async (noticeText = '', failed = false) => {
@@ -1231,8 +1232,9 @@ async function renderGithubConnectionsPage(request) {
     if (typeof accounts !== 'undefined') accounts = view.accounts;
     connectionsWidget.render();
     if (noticeText) connectionsWidget.setBanner(noticeText, failed);
-    onboardingCard.draw('');
-    rateLimitsCard.draw('');
+    onboardingCard.redraw('');
+    pacingCard.redraw('');
+    rateLimitsCard.redraw('');
   };
 
   connectionsWidget = githubConnectionsCard(view, reloadAll);
@@ -1240,7 +1242,12 @@ async function renderGithubConnectionsPage(request) {
     redraw(msg);
     connectionsWidget.render();
   }), 'h2');
-  rateLimitsCard = liveCard(t('settings.github.rate_limits_title'), redraw => rateLimitBody(view, redraw), 'h2');
+  pacingCard = liveCard(t('settings.github.pacing_title'), redraw => pacingStatusBody(view, redraw, () => {
+    if (rateLimitsCard) rateLimitsCard.redraw('');
+  }), 'h2');
+  rateLimitsCard = liveCard(t('settings.github.rate_limits_title'), redraw => rateLimitBody(view, redraw, () => {
+    if (pacingCard) pacingCard.redraw('');
+  }), 'h2');
 
-  return [connectionsWidget.section, onboardingCard.section, rateLimitsCard.section];
+  return [connectionsWidget.section, onboardingCard.section, pacingCard.section, rateLimitsCard.section];
 }

@@ -165,7 +165,10 @@ export class GitHub {
     // Short-lived tokens minted via `withPermissions()` belong to the same installation bucket as `this.token`.
     const window = !token ? undefined : token === this.jwt ? this.appWindow : this.tokenWindow;
     const blocked = window ? blockedUntil(this.store, window, Date.now(), resource) : null;
-    if (blocked) stop('github_rate_limited', 'retry_wait', `GitHub 流控：${bucketName(window!)}本小时的请求额度已用完，${utcTime(blocked)} 重置后继续（${method} ${path} 未发送）。`, blocked - Date.now(), window!.key);
+    if (blocked) {
+      storeGithubPacer(this.store).recordBlocked(window);
+      stop('github_rate_limited', 'retry_wait', `GitHub 流控：${bucketName(window!)}本小时的请求额度已用完，${utcTime(blocked)} 重置后继续（${method} ${path} 未发送）。`, blocked - Date.now(), window!.key);
+    }
     let response: Response;
     const redirectedDownload = jobLogs || artifactMaxBytes !== undefined;
     const initialSpec = classifyGithubRequest(method, path, typeof body === 'function' ? undefined : body);
@@ -303,7 +306,10 @@ export class GitHub {
     if (renewable) { await this.fresh(); token = this.token; }
     const window = this.tokenWindow;
     const blocked = window ? blockedUntil(this.store, window, Date.now(), 'core') : null;
-    if (blocked) stop('github_rate_limited', 'retry_wait', `GitHub 流控：${bucketName(window!)}本小时的请求额度已用完，${utcTime(blocked)} 重置后继续。`, blocked - Date.now(), window!.key);
+    if (blocked) {
+      storeGithubPacer(this.store).recordBlocked(window);
+      stop('github_rate_limited', 'retry_wait', `GitHub 流控：${bucketName(window!)}本小时的请求额度已用完，${utcTime(blocked)} 重置后继续。`, blocked - Date.now(), window!.key);
+    }
     const encodedPath = filePath.split('/').map(encodeURIComponent).join('/');
     const query = ref ? `?ref=${encodeURIComponent(ref)}` : '';
     const apiPath = this.path(`/contents/${encodedPath}${query}`);

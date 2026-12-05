@@ -51,7 +51,7 @@ test('每个页面都有地址，旧看板与任务地址原地重定向；全�
     await expect(nav.getByRole('link')).toHaveText(['公网与外部接入', 'GitHub 连接', '飞书连接', '模型与管理助手', '虚拟电脑与工具', '计算节点与 SSH 主机', '项目与用户', '系统运维']);
     for (const [caption, key, tabTestId, expectedHash, shown] of [
       ['公网与外部接入', 'access', null, '#/settings/access', ['公网 HTTPS 地址', '公开看板独立域名', 'Cloudflare Tunnel', 'GitHub 登录（只读）', '外部执行兑换地址']],
-      ['GitHub 连接', 'github', null, '#/settings/github', ['机器人与组织仓库', '系统初始化使用的 GitHub App', 'GitHub 请求额度']],
+      ['GitHub 连接', 'github', null, '#/settings/github', ['机器人与组织仓库', '系统初始化使用的 GitHub App', '平台排队限流状态', 'GitHub 请求额度']],
       ['飞书连接', 'feishu', null, '#/settings/feishu', ['飞书应用连接']],
       ['模型与管理助手', 'models', null, '#/settings/models', ['默认共享模型', '部署共享模型']],
       ['模型与管理助手', 'models', 'settings-tab-models-memory', '#/settings/models?tab=memory', ['夜间自动记忆整理', '全平台最近整理记录']],

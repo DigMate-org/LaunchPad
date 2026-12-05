@@ -356,7 +356,7 @@ test('global settings change the wizard settings and shared models without a pro
 
   // The accounts category merges bot accounts and installation archives into the unified Bot -> Org -> Repo table,
   // followed by the wizard's App (flagging the webhook left on the old address) and rate limits.
-  await open('accounts'); assert.deepEqual(cards(), ['机器人与组织仓库', '系统初始化使用的 GitHub App', 'GitHub 请求额度']);
+  await open('accounts'); assert.deepEqual(cards(), ['机器人与组织仓库', '系统初始化使用的 GitHub App', '平台排队限流状态', 'GitHub 请求额度']);
   const app = () => section('系统初始化使用的 GitHub App');
   assert.match(text(app()), /webhook 不在当前公网地址下/);
   assert.deepEqual(section('机器人与组织仓库').querySelectorAll('tr.gh-account-row .gh-account-name').map(node => node.textContent), ['First App', 'Second App', 'Token account']);
