@@ -51,8 +51,7 @@ test('每个页面都有地址，旧看板与任务地址原地重定向；全�
     await expect(nav.getByRole('link')).toHaveText(['公网与外部接入', 'GitHub 连接', '飞书连接', '模型与管理助手', '虚拟电脑与工具', '计算节点与 SSH 主机', '项目与用户', '系统运维']);
     for (const [caption, key, tabTestId, expectedHash, shown] of [
       ['公网与外部接入', 'access', null, '#/settings/access', ['公网 HTTPS 地址', '公开看板独立域名', 'Cloudflare Tunnel', 'GitHub 登录（只读）', '外部执行兑换地址']],
-      ['GitHub 连接', 'github', null, '#/settings/github', ['系统初始化使用的 GitHub App', '已登记的账号', 'GitHub 请求额度']],
-      ['GitHub 连接', 'github', 'settings-tab-github-installations', '#/settings/github?tab=installations', ['GitHub App 安装档案']],
+      ['GitHub 连接', 'github', null, '#/settings/github', ['机器人与组织仓库', '系统初始化使用的 GitHub App', 'GitHub 请求额度']],
       ['飞书连接', 'feishu', null, '#/settings/feishu', ['飞书应用连接']],
       ['模型与管理助手', 'models', null, '#/settings/models', ['默认共享模型', '部署共享模型']],
       ['模型与管理助手', 'models', 'settings-tab-models-memory', '#/settings/models?tab=memory', ['夜间自动记忆整理', '全平台最近整理记录']],
@@ -75,6 +74,7 @@ test('每个页面都有地址，旧看板与任务地址原地重定向；全�
     await page.reload(); await expect(nav.locator('[aria-current=page]')).toHaveText('项目与用户'); await expect(page.getByTestId('settings-tab-projects-users')).toHaveAttribute('aria-current', 'page'); await expect(page.locator('#settings-panel')).toContainText('administrator');
     // The old addresses of the removed tabs & legacy settings categories redirect cleanly.
     await page.goto(h.admin + '/#/accounts'); await expect(page).toHaveURL(/#\/settings\/github$/); await expect(page.locator('#settings-panel')).toContainText('Test account');
+    await page.goto(h.admin + '/#/settings/installations'); await expect(page).toHaveURL(/#\/settings\/github$/); await expect(page.locator('#settings-panel')).toContainText('机器人与组织仓库');
     await page.goto(h.admin + '/#/settings/external'); await expect(page).toHaveURL(/#\/settings\/access$/); await expect(page.locator('#settings-panel')).toContainText('外部执行兑换地址');
     await page.goto(h.admin + '/#/settings/work-computers'); await expect(page).toHaveURL(/#\/settings\/computers$/); await expect(page.locator('#settings-panel')).toContainText('同时运行的任务');
     // #736: a malformed percent-encoding is an unknown address like any other, not a URIError shown to the reader.

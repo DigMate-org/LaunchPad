@@ -44,7 +44,7 @@ function installationErrorText(err) {
   return t('settings.installations.error_unknown');
 }
 async function installationDetail(request, ref) {
-  const section = settingsCard(t('settings.installations.detail_title')), content = element('div', ''), back = settingsLink('#/settings/github?tab=installations', t('settings.installations.back'));
+  const section = settingsCard(t('settings.installations.detail_title')), content = element('div', ''), back = settingsLink('#/settings/github', t('settings.installations.back'));
   section.append(back, content);
   const match = /^([^/]+)\/([1-9]\d*)\/([1-9]\d*)$/.exec(ref || '');
   if (!match) { content.append(note(t('settings.installations.invalid_ref'))); return [section]; }
@@ -87,7 +87,9 @@ function installationDetailBody(base, snapshot, repositories, deliveries, redraw
   else {
     nodes.push(facts([[t('settings.installations.fact_sender'), installationPerson(evidence.sender)],
       [t('settings.installations.fact_requester'), installationPerson(evidence.requester)],
-      [t('settings.installations.fact_approver'), evidence.approval?.label || t('settings.installations.approver_unknown')]]));
+      [t('settings.installations.fact_approver'), (!evidence.approval || evidence.approval.status === 'unknown' || evidence.approval.label === '批准者未知')
+        ? t('settings.installations.approver_unknown')
+        : evidence.approval.label]]));
   }
   const repoSection = element('section', ''); repoSection.append(element('h3', t('settings.installations.repos_title', { count: repositories.length }), 'card-sub'));
   if (!repositories.length) repoSection.append(element('p', t('settings.installations.repos_empty'), 'muted'));

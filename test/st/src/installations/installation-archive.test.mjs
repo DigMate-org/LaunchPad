@@ -428,10 +428,16 @@ test('verified consumers can request durable synchronization before the first we
 
 test('the archive view displays evidence and unknowns without credentials or a fabricated approver', async t => {
   const f = await fixture(t); await f.hook('view', created({ requester: { id: 30, login: 'requester' } })); await f.sync().sync(f.a.id);
-  const view = loadConsole(['static/app.js', 'static/views.js', 'static/project.js', 'static/settings.js'], (_method, path) =>
-    path === '/api/installations/archive' ? [200, { installations: [f.snapshot()] }] : [404, { error: 'not_found' }]);
+  const connections = (await f.admin('/api/github/connections')).value;
+  const view = loadConsole(['static/app.js', 'static/views.js', 'static/project.js', 'static/settings.js', 'static/onboarding.js'], (_method, path) => {
+    if (path === '/api/github/connections') return [200, connections];
+    if (path === '/api/installations/archive') return [200, { installations: [f.snapshot()] }];
+    return [404, { error: 'not_found' }];
+  });
   view.run("me={role:'super_admin'};var archiveCards;");
   await view.run("settingsCards.installations().then(value=>{archiveCards=value;})");
+  // Expand all levels in the unified Bot -> Organization -> Repository table so archive evidence is mounted.
+  view.run("archiveCards[0].querySelector('[data-testid=github-toggle-all]').listeners.click[0]({ stopPropagation() {} });");
   const text = view.run("(function text(nodes){return nodes.map(node=>node.textContent+' '+text(node.children)).join(' ')})(archiveCards)");
   for (const expected of ['agent-test-zone', 'installer', 'requester', '批准者未知']) assert.ok(text.includes(expected), text);
   assert.ok(!text.includes('PRIVATE KEY')); assert.ok(!text.includes('fixture-install-77'));

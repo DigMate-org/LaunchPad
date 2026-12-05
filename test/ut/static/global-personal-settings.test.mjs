@@ -52,8 +52,10 @@ test('normalizeSettingsHash and settingsRoute preserve full backward compatibili
   const expected = [
     ['#/settings/external', '#/settings/access', { section: 'access', subtab: null, id: null }],
     ['#/settings/general', '#/settings/access', { section: 'access', subtab: null, id: null }],
-    ['#/settings/accounts', '#/settings/github', { section: 'github', subtab: 'accounts', id: null }],
-    ['#/settings/installations', '#/settings/github?tab=installations', { section: 'github', subtab: 'installations', id: null }],
+    ['#/settings/accounts', '#/settings/github', { section: 'github', subtab: null, id: null }],
+    ['#/settings/installations', '#/settings/github', { section: 'github', subtab: null, id: null }],
+    ['#/settings/github?tab=accounts', '#/settings/github', { section: 'github', subtab: null, id: null }],
+    ['#/settings/github?tab=installations', '#/settings/github', { section: 'github', subtab: null, id: null }],
     ['#/settings/management-assistant', '#/settings/models?tab=assistant', { section: 'models', subtab: 'assistant', id: null }],
     ['#/settings/service-roles', '#/settings/models?tab=assistant', { section: 'models', subtab: 'assistant', id: null }],
     ['#/settings/memory-consolidation', '#/settings/models?tab=memory', { section: 'models', subtab: 'memory', id: null }],

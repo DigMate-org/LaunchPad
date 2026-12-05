@@ -19,7 +19,7 @@ test('#749: the confirmation dialog describes its body, and leaves no dangling d
     // A real product confirmation: deleting the fixture account carries three paragraphs, all of them body.
     await page.goto(h.admin + '/#/settings/accounts');
     const dialog = page.locator('dialog.confirm-dialog');
-    await page.locator('.row.has-actions').filter({ hasText: 'Test account' })
+    await page.locator('tr.gh-account-row').filter({ hasText: 'Test account' })
       .getByRole('button', { name: '删除', exact: true }).first().click();
     await expect(dialog).toBeVisible();
     await expect(dialog).toHaveAccessibleName(/删除.*Test account/);

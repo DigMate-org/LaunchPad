@@ -4,8 +4,9 @@ const settingsCards = {
     return globalProjectSettings(request, id);
   },
   async github(request, id, subtab) {
-    if (subtab === 'installations') return settingsCards.installations(request, id);
-    return settingsCards.accounts(request, id);
+    if (id && subtab === 'installations') return installationDetail(request, id);
+    if (id && subtab === 'accounts') return accountDetail(request, id);
+    return renderGithubConnectionsPage(request);
   },
   async computers(request, _id, subtab) {
     if (subtab === 'assistant') return settingsCards['assistant-computers'](request);
@@ -269,39 +270,7 @@ const settingsCards = {
   },
   async installations(request, ref) {
     if (ref) return installationDetail(request, ref);
-    // The console already loaded the registered accounts at start (app.js), so the archive view adds no request of its own.
-    const { installations } = await api('/api/installations/archive'), section = settingsCard(t('settings.installations.list_title'), 'h2'),
-      apps = new Map(accounts.filter(account => account.type === 'github_app').map(account => [String(account.app_id), account]));
-    section.append(note(t('settings.installations.list_note')));
-    if (!installations.length) section.append(note(t('settings.installations.list_empty')));
-    for (const installation of installations) {
-      const item = settingsCard(t('settings.installations.item_title', { login: installation.target.login || t('settings.installations.target_pending'), id: installation.installation.installation_id })), evidence = installation.evidence;
-      const owner = apps.get(String(installation.installation.app_id)), granted = installationGrantText(installation.permissions);
-      const person = value => installationPerson(value, 'person_unknown');
-      item.append(facts([[t('settings.installations.fact_account'), owner ? t('settings.installations.account_app', { name: owner.name, app: owner.app_id }) : t('settings.installations.account_unmatched')],
-        [t('settings.installations.fact_source'), evidence.creation_event_id ? t('settings.installations.source_event') : t('settings.installations.source_missing')],
-        [t('settings.installations.fact_granted'), granted || t('settings.installations.permissions_missing')],
-        [t('settings.installations.fact_target_id'), installation.target.id || t('settings.installations.scope_pending')],
-        [t('settings.installations.fact_target_type'), installation.target.type || t('settings.installations.scope_pending')],
-        [t('settings.installations.fact_status'), installationStatusName(installation.status)],
-        [t('settings.installations.fact_scope'), installationScopeName(installation.repository_selection)],
-        [t('settings.installations.fact_completeness'), installationCompletenessName(installation.completeness)],
-        [t('settings.installations.fact_sender'), person(evidence.sender)], [t('settings.installations.fact_requester'), person(evidence.requester)],
-        [t('settings.installations.fact_approver'), evidence.approval.label],
-        [t('settings.installations.fact_evidence'), evidence.history_missing ? t('settings.installations.evidence_missing') : t('settings.installations.evidence_kept')],
-        [t('settings.installations.fact_last_sync'), installation.last_success_at ? timestamp(installation.last_success_at) : t('settings.installations.never_synced')],
-        [t('settings.installations.fact_versions'), t('settings.installations.versions_value', {
-          projection: installation.projection_version, scope: installation.scope_version, permissions: installation.permissions_version })]]));
-      if (!evidence.requester) item.append(note(t('settings.installations.requester_note')));
-      if (installation.error) item.append(note(t('settings.installations.sync_error', { message: installation.error })));
-      // Missing permissions are checked against the App that owns this installation, when its credential still exists.
-      if (owner?.credentials_configured) item.append(appPermissionCheck(owner));
-      else if (owner) item.append(note(t('settings.installations.credential_revoked_list')));
-      // The detail page reads the same snapshot plus its repositories and events; the list stays a summary.
-      item.append(settingsLink('#/settings/installations/' + [installation.installation.github_host, installation.installation.app_id, installation.installation.installation_id].join('/'), t('settings.installations.view_detail')));
-      section.append(item);
-    }
-    return [section];
+    return renderGithubConnectionsPage(request);
   },
   // The computers the projects' work roles (Manager, Dev, QA, ...) run their tasks on, one per repository; the running
   // version closes the page, since those computers are created from this version's image.
@@ -375,15 +344,10 @@ const settingsCards = {
     strip.append(element('p', '需要重新走公网入口、GitHub App、GitHub 登录或首批仓库接入步骤时，可重新打开向导。', 'muted'), rerun);
     return [strip, view.address.section, view.boardOrigin.section, view.tunnel.section, loginAccessCard(view.onboarding.github_login), externalCard];
   },
-  // The App the wizard uses, then every registered account (GitHub Apps and bot tokens). One account has its own page;
-  // that page does all of its own reading, so the list keeps the requests the console already made.
+  // Unified GitHub connections page; single-account detail keeps its own address (#/settings/accounts/:id).
   async accounts(request, id) {
     if (id) return accountDetail(request, id);
-    const [onboarding, { accounts: registered }, limits] = await Promise.all([api('/api/onboarding'), api('/api/accounts'), api('/api/github/rate-limits').catch(() => null)]);
-    const view = settingsView = { request, onboarding, accounts: registered, models: [], limits };
-    view.app = liveCard('系统初始化使用的 GitHub App', redraw => appBody(view, redraw), 'h2');
-    return [view.app.section, settingsList('已登记的账号', '账号提供访问 GitHub 的凭据和接收 webhook 的入口；仓库经账号同步出现。凭据只保存，不会从读取接口返回。',
-      registered.map(accountProfileLine), '还没有登记账号。', '新增账号', 'accounts', 'h2'), liveCard('GitHub 请求额度', redraw => rateLimitBody(view, redraw), 'h2').section];
+    return renderGithubConnectionsPage(request);
   },
   async models(request, _id, subtab) {
     if (subtab === 'assistant') return settingsCards['management-assistant'](request);

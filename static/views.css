@@ -1398,8 +1398,98 @@ button.danger{background:#a02b31;border-color:#a02b31;color:#fff}
 .org-app-rotate-row{align-items:flex-start}
 .org-app-rotate-row textarea{flex:1 1 280px;min-width:0;min-height:84px}
 .org-app-perm-result{margin-top:var(--space-2);min-width:0}
+/* Unified Global Settings -> GitHub connections (Bot -> Organization -> Repository tree table). */
+.gh-connections-body{display:grid;gap:var(--space-4);min-width:0}
+.gh-connections-body>.muted{margin:0}
+.gh-summary-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:var(--space-3);min-width:0}
+.gh-stat{display:grid;gap:3px;padding:var(--space-3) var(--space-4);background:var(--color-surface-alt);border:1px solid var(--color-border);border-radius:var(--radius-3);min-width:0}
+.gh-stat-warning{border-color:var(--color-warning-border);background:var(--color-warning-bg)}
+.gh-stat-label{font-size:var(--font-size-1);color:var(--color-text-muted)}
+.gh-stat-value{font-size:var(--font-size-4);font-weight:700;line-height:var(--line-height-tight);color:var(--color-text);font-variant-numeric:tabular-nums;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.gh-stat-sub{font-size:var(--font-size-1);overflow-wrap:anywhere}
+.gh-toolbar{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:var(--space-3);min-width:0}
+.gh-search{flex:1 1 220px;max-width:340px;min-width:0}
+.gh-toolbar-actions{display:flex;align-items:center;flex-wrap:wrap;gap:var(--space-2)}
+.gh-status-banner{margin:0}
+.gh-table-host{min-width:0}
+.gh-tree-table{table-layout:fixed;width:100%}
+.gh-tree-table th.gh-col-bot{width:32%}
+.gh-tree-table th.gh-col-scope{width:15%}
+.gh-tree-table th.gh-col-orgs{width:12%}
+.gh-tree-table th.gh-col-repos{width:13%}
+.gh-tree-table th.gh-col-status{width:13%}
+.gh-tree-table th.gh-col-actions{width:15%;text-align:right}
+.gh-account-row,.gh-org-row{cursor:pointer;transition:background-color var(--motion-fast)}
+.gh-account-row:hover,.gh-org-row:hover{background:var(--color-hover)}
+.gh-account-row.is-expanded{background:var(--color-brand-weak)}
+.gh-org-row.is-expanded{background:var(--color-surface-alt)}
+.gh-unmatched-row{background:var(--color-warning-bg)}
+.gh-tree-main{display:flex;align-items:flex-start;gap:var(--space-2);min-width:0;max-width:100%}
+.gh-tree-toggle{flex:0 0 auto;display:inline-flex;align-items:center;justify-content:center;width:28px;height:28px;min-height:28px !important;padding:0;border-radius:var(--radius-2);border:1px solid var(--color-border);background:var(--color-surface);color:var(--color-text)}
+.gh-tree-toggle:hover{border-color:var(--color-brand);color:var(--color-brand);background:var(--color-brand-weak)}
+.gh-tree-caret::before{content:'▸';font-size:var(--font-size-2);line-height:1}
+.gh-tree-toggle[aria-expanded="true"] .gh-tree-caret::before{content:'▾'}
+.gh-tree-copy{flex:1 1 auto;min-width:0;display:grid;gap:2px}
+.gh-account-name,.gh-org-name{display:block;min-width:0;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:var(--font-size-2);font-weight:600;color:var(--color-text)}
+.gh-title-line{display:flex;align-items:center;flex-wrap:wrap;gap:var(--space-1) var(--space-2);min-width:0}
+.gh-subline{margin:0;font-size:var(--font-size-1);overflow-wrap:anywhere}
+.gh-inline-flags,.gh-badge-stack{display:flex;flex-wrap:wrap;gap:var(--space-1);align-items:center}
+.gh-metric-cell,.gh-health-cell{display:grid;gap:2px;justify-items:start;min-width:0}
+.gh-metric-cell>strong{font-variant-numeric:tabular-nums;color:var(--color-text)}
+.gh-metric-sub{font-size:var(--font-size-1);line-height:var(--line-height-tight)}
+.gh-inline-error{margin:2px 0 0;font-size:var(--font-size-1)}
+.gh-tree-table td:last-child,.gh-org-table td:last-child,.gh-repo-table td:last-child{white-space:normal}
+.gh-row-actions{justify-content:flex-end;gap:var(--space-2)}
+.gh-row-actions button,.gh-row-actions a{font-size:var(--font-size-1);min-height:32px !important;padding:4px 10px}
+.gh-row-actions a{display:inline-flex;align-items:center;padding:4px 6px}
+.gh-tree-table tr.gh-expand-row>td.gh-expand-cell,.gh-org-table tr.gh-expand-row>td.gh-expand-cell{padding:0;text-align:left;white-space:normal;background:var(--color-surface-alt);border-bottom:1px solid var(--color-border)}
+.gh-drawer{display:grid;gap:var(--space-4);padding:var(--space-4) var(--space-5);min-width:0}
+.gh-account-drawer{border-left:3px solid var(--color-brand);background:var(--color-surface-alt)}
+.gh-unmatched-drawer{border-left-color:var(--color-warning)}
+.gh-org-drawer{border-left:3px solid var(--color-info-border);background:var(--color-surface);padding:var(--space-4)}
+.gh-account-meta{display:grid;gap:var(--space-3);padding:var(--space-3) var(--space-4);background:var(--color-surface);border:1px solid var(--color-border);border-radius:var(--radius-3);min-width:0}
+.gh-subsection{display:grid;gap:var(--space-2);min-width:0}
+.gh-subhead{margin:0;font-size:var(--font-size-label);font-weight:700;color:var(--color-text)}
+.gh-org-table,.gh-repo-table{background:var(--color-surface);border:1px solid var(--color-border);border-radius:var(--radius-3)}
+.gh-archive-panel{padding-top:var(--space-3);border-top:1px solid var(--color-border)}
+.gh-archive-panel .facts{gap:var(--space-2) var(--space-4)}
+@media (min-width:1024px){
+  .gh-archive-panel .gh-archive-facts-grid{grid-template-columns:max-content minmax(0,1fr) max-content minmax(0,1fr);gap:var(--space-2) var(--space-5)}
+}
+.gh-repo-name-cell{display:flex;align-items:center;flex-wrap:wrap;gap:var(--space-1);min-width:0}
+.gh-repo-link{font-weight:600;color:var(--color-brand);overflow-wrap:anywhere}
+.gh-repo-plain{font-weight:600;overflow-wrap:anywhere}
+.gh-repo-sync-cell{display:flex;align-items:center;justify-content:flex-end;flex-wrap:wrap;gap:var(--space-2)}
+@media (max-width:1023px){
+  .gh-summary-grid{grid-template-columns:repeat(2,minmax(0,1fr))}
+}
+@media (max-width:960px){
+  .gh-search{max-width:none;flex-basis:100%}
+  .gh-tree-table{table-layout:auto}
+  .gh-tree-table thead,.gh-org-table thead,.gh-repo-table thead{display:none}
+  .gh-tree-table,.gh-tree-table tbody,.gh-tree-table tr,.gh-tree-table td,
+  .gh-org-table,.gh-org-table tbody,.gh-org-table tr,.gh-org-table td,
+  .gh-repo-table,.gh-repo-table tbody,.gh-repo-table tr,.gh-repo-table td{display:block}
+  .gh-tree-table tr,.gh-org-table tr,.gh-repo-table tr{padding:var(--space-3) var(--space-2);border-bottom:1px solid var(--color-border)}
+  .gh-tree-table tr:last-child,.gh-org-table tr:last-child,.gh-repo-table tr:last-child{border-bottom:0}
+  .gh-tree-table td,.gh-org-table td,.gh-repo-table td{display:grid;grid-template-columns:88px minmax(0,1fr);gap:var(--space-2);align-items:center;padding:4px 0;border:0;min-width:0;text-align:left}
+  .gh-tree-table td::before,.gh-org-table td::before,.gh-repo-table td::before{content:attr(data-label);color:var(--color-text-muted);font-size:var(--font-size-1)}
+  .gh-tree-table td:last-child::before,.gh-org-table td:last-child::before,.gh-repo-table td:last-child::before{content:attr(data-label)}
+  .gh-tree-table td>.status,.gh-org-table td>.status,.gh-repo-table td>.status{justify-self:start}
+  .gh-tree-table tr.gh-expand-row,.gh-org-table tr.gh-expand-row{padding:0}
+  .gh-tree-table tr.gh-expand-row>td.gh-expand-cell,.gh-org-table tr.gh-expand-row>td.gh-expand-cell{display:block;padding:0}
+  .gh-tree-table tr.gh-expand-row>td.gh-expand-cell::before,.gh-org-table tr.gh-expand-row>td.gh-expand-cell::before{content:none;display:none}
+  .gh-drawer{padding:var(--space-3)}
+  .gh-account-meta{padding:var(--space-3)}
+  .gh-row-actions,.gh-repo-sync-cell{justify-content:flex-start}
+  .gh-tree-toggle{width:34px;height:34px;min-height:34px !important}
+}
 @media (min-width:761px){
   .account-migrate-table td:first-child,.account-migrate-table th:first-child{width:56px}
+}
+@media (max-width:760px){
+  .gh-summary-grid{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .gh-tree-toggle{width:36px;height:36px;min-height:36px !important}
 }
 @media (max-width:767px){
   .project-subtabs{gap:var(--space-1);padding:var(--space-1)}

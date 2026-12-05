@@ -22,7 +22,7 @@ function accountProfileLine(account) {
 // One account: what it is, which projects use it, where GitHub posts, and the three changes the API already offered
 // (rename, rotate the credential, remove the account). Every request of this page happens here and nowhere in the list.
 async function accountDetail(request, id) {
-  const section = settingsCard('账号详情'), content = element('div', ''), back = settingsLink('#/settings/github', '返回机器人账号');
+  const section = settingsCard('账号详情'), content = element('div', ''), back = settingsLink('#/settings/github', '返回 GitHub 连接');
   section.append(back, content);
   const draw = async (notice, tone = 'view-success') => {
     content.replaceChildren(element('p', '正在加载…', 'muted'));

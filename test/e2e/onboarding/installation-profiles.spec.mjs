@@ -25,21 +25,28 @@ test('installation profiles name the account, the authorization source and the m
       new Date().toISOString());
     await login(page, f, '/#/settings/installations');
     const panel = page.locator('#settings-panel');
-    await expect(panel).toContainText('安装档案');
+    await expect(page).toHaveURL(/#\/settings\/github$/);
+    await expect(panel).toContainText('机器人与组织仓库');
+    // Expand all levels (Bot -> Organization -> Repository + installation archive evidence).
+    await panel.getByTestId('github-toggle-all').click();
+    await expect(panel).toContainText('安装档案与授权证据');
     // The matched installation names the account that owns the credential, not just its App id.
     await expect(panel).toContainText('所属账号');
     await expect(panel).toContainText('Test account');
     // Authorization comes from the signed installation event.
     await expect(panel).toContainText('GitHub App 安装事件（签名验证）');
+    // The account drawer says where its credential comes from.
+    await expect(panel).toContainText('GitHub App 安装');
+    await expect(panel).toContainText('凭据来源');
     // The orphan keeps its evidence: no account, authorization unknown, permissions unknown.
     await expect(panel).toContainText('未匹配到已登记账号');
     await expect(panel).toContainText('授权来源未知');
     await expect(panel).toContainText('未同步到权限');
 
-    // The account row says where its credential comes from; the install target is on the installation detail page.
+    // Legacy #/settings/accounts redirects cleanly to the same unified view.
     await page.goto(f.h.admin + '/#/settings/accounts');
-    await expect(panel).toContainText('GitHub App 安装');
-    await expect(panel).toContainText('凭据来源');
+    await expect(page).toHaveURL(/#\/settings\/github$/);
+    await expect(panel).toContainText('Test account');
 
     // The detail page has to answer the three checks on its own, not only from the list it was opened from.
     await page.goto(f.h.admin + '/#/settings/installations/github.com/123/77');

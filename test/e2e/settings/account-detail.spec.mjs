@@ -16,17 +16,17 @@ test('an account detail page shows the account, its projects and the changes it 
   const f = await identityFixture(), errors = []; page.on('pageerror', error => errors.push(error.message));
   try {
     await login(page, f, '/#/settings/accounts');
-    const panel = page.locator('#settings-panel'), row = panel.locator('[role=listitem]', { hasText: 'Test account' });
-    // The list keeps its own request count and gains one link per row: the way into the detail page has to be reachable
-    // from the list, not only by typing the address (a duplicate helper would otherwise hide it silently).
-    await expect(row.getByText('凭据来源：')).toBeVisible();
+    const panel = page.locator('#settings-panel'), row = panel.locator('tr.gh-account-row', { hasText: 'Test account' });
+    // Expanding the account row reveals its credential source, while the detail link stays reachable directly on the row.
+    await row.locator('.gh-tree-toggle').click();
+    await expect(panel.locator('.gh-account-drawer').getByText('凭据来源')).toBeVisible();
     const detail = row.getByRole('link', { name: '详情', exact: true });
     await expect(detail).toHaveAttribute('href', '#/settings/accounts/' + encodeURIComponent(f.a.id));
     await detail.click();
     // The address reaches one account, not the list, with a way back.
     await expect(page).toHaveURL(new RegExp('#/settings/accounts/' + encodeURIComponent(f.a.id) + '$'));
     await expect(panel).toContainText('账号详情');
-    await expect(page.getByRole('link', { name: '返回机器人账号' })).toBeVisible();
+    await expect(page.getByRole('link', { name: '返回 GitHub 连接' })).toBeVisible();
     await expect(panel).toContainText('Test account');
     await expect(panel).toContainText('GitHub App · App ID 123');
     await expect(panel).toContainText('凭据已配置');

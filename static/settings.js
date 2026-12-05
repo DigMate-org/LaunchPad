@@ -14,6 +14,7 @@
  * settings/lists.js
  * settings/installations.js
  * settings/accounts.js
+ * settings/github-connections.js
  * settings/users.js
  * settings/forms.js
  * settings/access.js

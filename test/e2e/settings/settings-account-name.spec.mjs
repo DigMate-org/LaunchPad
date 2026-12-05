@@ -24,9 +24,9 @@ test('#890 长账号名被省略号截断时，标题仍然带着完整名称', 
     const renamed = await f.admin('/api/accounts/' + f.a.id, 'PATCH', { name: longName });
     expect(renamed.status).toBe(200);
     await login(page, f);
-    const panel = page.locator('#settings-panel'), row = panel.locator('[role=listitem]', { hasText: longName });
+    const panel = page.locator('#settings-panel'), row = panel.locator('tr.gh-account-row', { hasText: longName });
     await expect(row).toBeVisible();
-    const heading = row.locator('.row-content strong').first();
+    const heading = row.locator('.gh-account-name').first();
     await expect(heading).toHaveText(longName);
 
     for (const width of [390, 768, 1440]) {

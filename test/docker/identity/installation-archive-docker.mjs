@@ -86,7 +86,8 @@ try {
   browser = await chromium.launch({ headless: true }); const page = await browser.newPage({ viewport: { width: 1440, height: 1000 } });
   await page.goto(base); await page.getByLabel('用户名', { exact: true }).fill('administrator'); await page.getByLabel('密码', { exact: true }).fill(password);
   await page.getByRole('button', { name: '登录', exact: true }).click(); await page.goto(base + '/#/settings/installations');
-  await page.getByText('GitHub App 安装档案', { exact: true }).waitFor();
+  await page.getByText('机器人与组织仓库', { exact: true }).waitFor();
+  await page.getByTestId('github-toggle-all').click();
   const text = await page.locator('#settings-panel').innerText();
   for (const word of ['agent-test-zone', '已暂停', 'installer', 'requester', '批准者未知']) assert.ok(text.includes(word), word);
   assert.ok(!text.includes('PRIVATE KEY')); assert.ok(!text.includes('fixture-installation-token'));

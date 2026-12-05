@@ -20,6 +20,7 @@ import { activateActions } from '../actions/storage.js';
 import { recordAccountActor } from '../github/mentions.js';
 import { accountHasCredentials, allRepositoryAccountCandidates } from './account-switch.js';
 import { accountMatchesOwner } from './account-scope.js';
+import { githubConnectionsView } from './github-connections.js';
 
 // Installation scope: which repositories each account can see on GitHub. Seeing a repository never registers or
 // enables it; an administrator starts it in the console, and can disable it again.
@@ -388,6 +389,23 @@ export class InstallationSync {
 export async function installationApi(store: Store, sync: InstallationSync | undefined, user: Actor, method: string, url: URL, input: Json, identity?: InstallationIdentity): Promise<Json | undefined> {
   const path = url.pathname, check = /^\/api\/accounts\/([^/]+)\/permissions$/.exec(path);
   if (check && method === 'GET') { superAdmin(user); if (!sync) return fail(503, 'sync_not_configured'); return sync.permissions(check[1]!); }
+  // Unified super-admin GitHub connections topology (Bot/App -> Organization/Installation -> Repository).
+  if (path === '/api/github/connections' && method === 'GET') { superAdmin(user); return githubConnectionsView(store); }
+  const accountSync = /^\/api\/accounts\/([^/]+)\/sync$/.exec(path);
+  if (accountSync && method === 'POST') {
+    superAdmin(user);
+    fields(input, []);
+    if (!sync) return fail(503, 'sync_not_configured');
+    const accountId = accountSync[1]!;
+    if (!store.get('SELECT id FROM accounts WHERE id=?', accountId)) return fail(404, 'account_not_found');
+    try {
+      const result = await sync.sync(accountId);
+      return { result, ...githubConnectionsView(store) };
+    } catch (error) {
+      const code = (error as Error).message;
+      return fail(code === 'github_credentials_missing' ? 409 : 502, /^[a-z_0-9]+$/.test(code) ? code : 'sync_failed');
+    }
+  }
   // GitHub's request windows per App, installation (organization) and bot account, as last reported; probe reads them now.
   if (path === '/api/github/rate-limits' && method === 'GET') { superAdmin(user); return rateLimitView(store); }
   const probe = /^\/api\/accounts\/([^/]+)\/rate-limits\/probe$/.exec(path);

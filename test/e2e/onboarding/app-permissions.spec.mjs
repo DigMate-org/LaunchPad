@@ -43,8 +43,11 @@ test('App 定义只在机器人账号检查，各功能的安装权限和事件�
     await page.goto(h.admin); await page.getByLabel('用户名', { exact: true }).fill('administrator'); await page.getByLabel('密码', { exact: true }).fill(password);
     await page.getByRole('button', { name: '登录', exact: true }).click();
     await page.getByRole('link', { name: '全局设置', exact: true }).click(); await page.locator('.project-nav').getByRole('link', { name: 'GitHub 连接', exact: true }).click();
-    const accountRow = page.locator('.row', { hasText: 'Department App' }); await accountRow.getByRole('button', { name: '检查权限和事件订阅', exact: true }).click();
-    const result = accountRow.locator('.permission-result');
+    const accountRow = page.locator('tr.gh-account-row', { hasText: 'Department App' });
+    await accountRow.locator('.gh-tree-toggle').click();
+    const accountDrawer = page.locator('.gh-account-drawer').first();
+    await accountDrawer.getByRole('button', { name: '检查权限和事件订阅', exact: true }).click();
+    const result = accountDrawer.locator('.permission-result');
     await expect(result).toContainText('Actions：改为「Read and write」（当前「No access」）');
     await expect(result).toContainText('Commit statuses：改为「Read and write」（当前「Read-only」）');
     await expect(result).toContainText('Subscribe to events：勾选 Issue comment、Pull request review、Pull request review comment');
@@ -62,9 +65,9 @@ test('App 定义只在机器人账号检查，各功能的安装权限和事件�
     // Workflow run sits next to the Workflows line but needs only Actions read.
     await expect(result).toContainText('这是事件订阅，不是 Workflows 权限：GitHub 只要求 App 至少有 Actions「Read-only」');
     // App completeness is independent of installations that have not yet accepted its permissions or events.
-    app.permissions = full; app.events = events; await accountRow.getByRole('button', { name: '重新检查', exact: true }).click();
+    app.permissions = full; app.events = events; await accountDrawer.getByRole('button', { name: '重新检查', exact: true }).click();
     await expect(result).toContainText('检视和开发所需的 App 权限和事件订阅齐全。'); await expect(result).toContainText('勾选 Workflow run');
-    app.permissions = everything; app.events = allEvents; await accountRow.getByRole('button', { name: '重新检查', exact: true }).click();
+    app.permissions = everything; app.events = allEvents; await accountDrawer.getByRole('button', { name: '重新检查', exact: true }).click();
     await expect(result).toContainText('App 权限和事件订阅齐全，覆盖全部功能。'); await expect(result).not.toContainText('安装'); await expect(settingsLink).toBeVisible();
     await page.setViewportSize({ width: 1365, height: 900 }); await page.goto(h.admin + '/#/settings/projects');
     await expect(page.getByRole('button', { name: '检查接入', exact: true })).toHaveCount(0);
@@ -155,9 +158,13 @@ test('App 定义只在机器人账号检查，各功能的安装权限和事件�
     await page.goto(h.admin + '/#/settings/accounts');
     await page.getByRole('button', { name: 'English' }).click();
     await expect(page.locator('html')).toHaveAttribute('lang', 'en');
-    const englishRow = page.locator('.row', { hasText: 'Department App' });
-    await englishRow.getByRole('button', { name: 'Check permissions and events', exact: true }).click();
-    const englishResult = englishRow.locator('.permission-result');
+    const englishRow = page.locator('tr.gh-account-row', { hasText: 'Department App' });
+    if (await englishRow.locator('.gh-tree-toggle').getAttribute('aria-expanded') !== 'true') {
+      await englishRow.locator('.gh-tree-toggle').click();
+    }
+    const englishDrawer = page.locator('.gh-account-drawer').first();
+    await englishDrawer.getByRole('button', { name: 'Check permissions and events', exact: true }).click();
+    const englishResult = englishDrawer.locator('.permission-result');
     await expect(englishResult).toContainText('Actions: set to "Read and write" (currently "No access")');
     await expect(englishResult).toContainText('Subscribe to events: tick Issue comment, Pull request review, Pull request review comment');
     // A feature gap usually names one feature, so the sentence has to read as well for one as for many.
@@ -196,13 +203,17 @@ test('App 定义只在机器人账号检查，各功能的安装权限和事件�
         sentence: 'Check failed: your permissions changed; refresh the page and retry with your current permissions' },
     ];
     await page.goto(h.admin + '/#/settings/accounts');
-    await page.locator('.row .permission-check').first().waitFor();
-    const checkRow = page.locator('.row', { hasText: 'Department App' });
+    const checkRow = page.locator('tr.gh-account-row', { hasText: 'Department App' });
+    if (await checkRow.locator('.gh-tree-toggle').getAttribute('aria-expanded') !== 'true') {
+      await checkRow.locator('.gh-tree-toggle').click();
+    }
+    const checkDrawer = page.locator('.gh-account-drawer').first();
+    await checkDrawer.locator('.permission-check').waitFor();
     const failures = [];
     for (const failure of englishFailures) {
       await page.route('**/api/accounts/*/permissions', failure.fulfil);
-      await checkRow.locator('.permission-check button').first().click();
-      const box = checkRow.locator('.permission-result');
+      await checkDrawer.locator('.permission-check button').first().click();
+      const box = checkDrawer.locator('.permission-result');
       await expect(box.locator('p.view-error')).toBeVisible();
       failures.push({ failure, text: await box.innerText() });
       for (const [width, height] of [[1440, 900], [768, 1024], [390, 844]]) {
@@ -233,7 +244,9 @@ test('中文界面的权限检查失败句逐字不变', async ({ page }) => {
     await page.getByRole('button', { name: '登录', exact: true }).click();
     await page.getByRole('link', { name: '全局设置', exact: true }).click();
     await page.locator('.project-nav').getByRole('link', { name: 'GitHub 连接', exact: true }).click();
-    const row = page.locator('.row', { hasText: 'Department App' });
+    const row = page.locator('tr.gh-account-row', { hasText: 'Department App' });
+    await row.locator('.gh-tree-toggle').click();
+    const drawer = page.locator('.gh-account-drawer').first();
     const zhFailures = [
       { name: 'network', fulfil: route => route.abort('connectionrefused'),
         sentence: '检查失败：网络连接失败，请稍后重试' },
@@ -244,8 +257,8 @@ test('中文界面的权限检查失败句逐字不变', async ({ page }) => {
     ];
     for (const failure of zhFailures) {
       await page.route('**/api/accounts/*/permissions', failure.fulfil);
-      await row.locator('.permission-check button').first().click();
-      await expect(row.locator('.permission-result'), `the Chinese failure sentence for ${failure.name}`).toHaveText(failure.sentence);
+      await drawer.locator('.permission-check button').first().click();
+      await expect(drawer.locator('.permission-result'), `the Chinese failure sentence for ${failure.name}`).toHaveText(failure.sentence);
       await page.unroute('**/api/accounts/*/permissions', failure.fulfil);
     }
   } finally { await h.stop(); }

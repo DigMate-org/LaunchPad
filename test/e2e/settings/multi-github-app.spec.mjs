@@ -97,10 +97,34 @@ test('multi-GitHub-App start picker, project members account hot switch, scope b
     await expect(page.locator('#activation-view')).toBeHidden();
     expect(h.store.get("SELECT account_id FROM repositories WHERE id='101'").account_id).toBe(appB.id);
 
-    // 2) Global Settings -> GitHub 连接 clearly distinguishes 平台共享 vs 组织专属 scope badges.
+    // 2) Global Settings -> GitHub 连接 renders unified Bot -> Org -> Repo tree table with accurate counts and expandable details.
     await page.goto(h.admin + '/#/settings/github');
-    await expect(page.locator('#settings-panel')).toContainText('平台共享');
-    await expect(page.locator('#settings-panel')).toContainText('组织专属：acme');
+    const connectionsCard = page.getByTestId('github-connections-card');
+    await expect(connectionsCard).toBeVisible();
+    await expect(connectionsCard).toContainText('平台共享');
+    await expect(connectionsCard).toContainText('组织专属：acme');
+    // Legacy Org App covers 1 org (acme) and 3 repos; Backup Org App covers 1 org (acme) and 2 repos.
+    const appARow = connectionsCard.locator('tr.gh-account-row', { hasText: 'Legacy Org App' });
+    const appBRow = connectionsCard.locator('tr.gh-account-row', { hasText: 'Backup Org App' });
+    await expect(appARow).toContainText('1 个组织');
+    await expect(appARow).toContainText('3 个仓库');
+    await expect(appBRow).toContainText('1 个组织');
+    await expect(appBRow).toContainText('2 个仓库');
+    // Expand Legacy Org App -> expand acme -> verify repos & cross-account handling badge on acme/alpha (currently handled by Backup Org App).
+    await appARow.locator('.gh-tree-toggle').click();
+    const orgRow = connectionsCard.locator('tr.gh-org-row', { hasText: 'acme' }).first();
+    await expect(orgRow).toBeVisible();
+    await expect(orgRow).toContainText('3 个仓库');
+    await orgRow.locator('.gh-tree-toggle').click();
+    await expect(connectionsCard.locator('.gh-repo-row', { hasText: 'acme/alpha' })).toContainText('当前由 Backup Org App 处理');
+    await expect(connectionsCard.locator('.gh-repo-row', { hasText: 'acme/gamma' })).toContainText('已启用');
+    // Search filters and auto-expands matching branches; clearing restores full list.
+    const searchInput = connectionsCard.locator('input.gh-search');
+    await searchInput.fill('acme/gamma');
+    await expect(connectionsCard.locator('tr.gh-account-row')).toHaveCount(1);
+    await expect(connectionsCard).toContainText('acme/gamma');
+    await searchInput.fill('');
+    await expect(connectionsCard.locator('tr.gh-account-row')).toHaveCount(2);
 
     // 3) Project settings -> 成员与集成 -> 处理账号 (#/projects/101/members?tab=account):
     //    switch acme/alpha from Backup Org App back to Legacy Org App, and verify #/projects/101/admin keeps super-admin controls without account card.

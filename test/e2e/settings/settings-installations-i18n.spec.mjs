@@ -44,7 +44,99 @@ const report = {
 // The archive endpoints answer from this fixture: the list, one snapshot, its repositories and its deliveries. A sync
 // request is accepted without a GitHub call, so the button's own text is what the case reads. The permission check is
 // answered by `report` for the same reason: the widget's words, not GitHub's, are under test.
-async function stubArchive(page) {
+async function stubArchive(page, accountId = 'acc-1') {
+  const connections = {
+    contract_version: 1,
+    summary: {
+      accounts: 1,
+      github_apps: 1,
+      bot_accounts: 0,
+      organizations: 1,
+      mounted_organizations: 1,
+      repositories: 1,
+      mounted_repositories: 1,
+      registered_projects: 1,
+      enabled_projects: 1,
+      unmatched_installations: 0,
+    },
+    accounts: [{
+      id: accountId,
+      name: 'Test account',
+      type: 'github_app',
+      app_id: '123',
+      actor_login: null,
+      app_slug: 'fixture-app',
+      scope_owner_id: null,
+      scope_owner_login: null,
+      created_by: null,
+      created_by_name: null,
+      credentials_configured: true,
+      created_at: at,
+      endpoints: [{ id: 'ep-1', webhook_path: `/hooks/github/${accountId}/ep-1`, secret_configured: true }],
+      installations: [],
+      project_count: 1,
+      sync: { synced_at: at, error: null, repositories: 1 },
+      organization_count: 1,
+      total_organization_count: 1,
+      suspended_organization_count: 0,
+      deleted_organization_count: 0,
+      repository_count: 1,
+      registered_project_count: 1,
+      enabled_project_count: 1,
+      covered_registered_count: 1,
+      attention_count: 0,
+      organizations: [{
+        key: 'github.com/123/77',
+        kind: 'installation',
+        has_archive: true,
+        installation_id: '77',
+        installation_ref: 'github.com/123/77',
+        github_host: 'github.com',
+        app_id: '123',
+        target_id: '77',
+        target_login: 'fixture-org',
+        target_type: 'Organization',
+        trusted: false,
+        status: 'active',
+        completeness: 'complete',
+        repository_selection: 'selected',
+        execution_blocked: false,
+        last_success_at: at,
+        error: null,
+        permissions: { contents: 'read' },
+        events: ['issues'],
+        projection_version: 4,
+        scope_version: 2,
+        permissions_version: 1,
+        evidence: archive.evidence,
+        access_gaps: null,
+        permissions_checked_at: at,
+        permissions_stale: false,
+        repository_count: 1,
+        total_repository_count: 1,
+        registered_project_count: 1,
+        enabled_project_count: 1,
+        covered_registered_count: 1,
+        repositories: [{
+          repository_id: '101',
+          full_name: 'fixture/project-101',
+          owner_id: '77',
+          owner_login: 'fixture-org',
+          private: true,
+          present: true,
+          hidden: false,
+          last_success_at: at,
+          registered: true,
+          enabled: true,
+          bound_account_id: accountId,
+          bound_account_name: 'Test account',
+          bound_here: true,
+        }],
+      }],
+    }],
+    unmatched_installations: [],
+  };
+  await page.route('**/api/github/connections', route => route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(connections) }));
   await page.route('**/api/accounts/*/permissions', route => route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(report) }));
   await page.route('**/api/installations/archive**', route => {
     const url = new URL(route.request().url()), path = url.pathname, send = body => route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(body) });
@@ -71,38 +163,39 @@ async function switchToEnglish(page, marker) {
   await expect(panel(page)).toContainText(marker);
   await expect(panel(page).getByText('正在加载…')).toHaveCount(0);
 }
-test('English 界面：安装档案列表不再出现中文', async ({ page }) => {
+test('English 界面：统一 GitHub 连接页与展开安装档案不再出现中文', async ({ page }) => {
   const f = await identityFixture(), errors = [];
   page.on('pageerror', error => errors.push(error.message));
   try {
-    await stubArchive(page);
+    await stubArchive(page, f.a.id);
     await signIn(page, f, '/#/settings/installations');
+    await expect(page).toHaveURL(/#\/settings\/github$/);
     await expect(panel(page).locator('.side-card').first()).toBeVisible();
-    await switchToEnglish(page, 'Status');
+    await switchToEnglish(page, 'Bots, organizations & repositories');
     await expect(panel(page).locator('.side-card').first()).toBeVisible();
+    // Expand all 3 levels (Bot -> Organization -> Repository + installation archive evidence).
+    await panel(page).getByTestId('github-toggle-all').click();
+    await expect(panel(page)).toContainText('Installation archive & evidence');
     for (const [width, height] of viewports) {
       await page.setViewportSize({ width, height });
       await expect(panel(page).getByText('正在加载…')).toHaveCount(0);
       const left = cjkWords(await panel(page).innerText());
-      expect(left, `Chinese text left in the installation archive at ${width}px`).toEqual([]);
+      expect(left, `Chinese text left in the unified GitHub connections view at ${width}px`).toEqual([]);
       expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), `horizontal overflow at ${width}px`).toBe(true);
-      // The list names each fact in English, and the rows keep saying what they are.
-      for (const word of ['Status', 'Scope', 'Completeness', 'Last successful sync', 'View installation details']) {
+      // The expanded tree keeps every installation archive fact and link in English.
+      for (const word of ['Status', 'Scope', 'Completeness', 'Last successful sync', 'View installation details', 'fixture/project-101']) {
         await expect(panel(page)).toContainText(word);
       }
     }
-    // The settings nav lives in the shell's secondary nav once the page is drawn, not in the panel, so the rename has to
-    // hold there as well: the archive entry and the group holding it, with the Chinese caption gone.
+    // The settings nav lives in the shell's secondary nav once the page is drawn, with no redundant GitHub subtabs.
     await page.setViewportSize({ width: 1440, height: 900 });
     const secondary = page.locator('#console-secondary-nav');
     await expect(secondary.locator('.project-nav')).toBeVisible();
     await expect(secondary).toContainText('GitHub');
     await expect(secondary).toContainText('Connectivity');
     await expect(secondary).not.toContainText('安装档案');
-    await expect(panel(page).getByTestId('settings-tab-github-installations')).toHaveText('Installations');
-    await expect(panel(page).getByTestId('settings-tab-github-installations')).toHaveAttribute('aria-current', 'page');
-    // The App permission check drawn on the card is the same widget the account page uses: its button and the report it
-    // opens are English, including the permission, event and feature names GitHub does not translate itself.
+    await expect(panel(page).getByTestId('settings-tab-github-installations')).toHaveCount(0);
+    // The App permission check drawn inside the expanded account drawer is English, including permission/event/feature names.
     const widget = panel(page).locator('.permission-check').first();
     await widget.getByRole('button', { name: 'Check permissions and events', exact: true }).click();
     const result = widget.locator('.permission-result');
@@ -113,8 +206,7 @@ test('English 界面：安装档案列表不再出现中文', async ({ page }) =
     await expect(result).toContainText('Subscribe to events: tick Workflow run; needed for Actions failure analysis. This is an event subscription, not the Workflows permission');
     await expect(result).toContainText("Open the App's Permissions & events");
     expect(cjkWords(await result.innerText()), 'Chinese text left in the English permission report').toEqual([]);
-    // The report is the widest thing the card draws (a permission line, its value and the features it serves), so the
-    // widths have to be measured with it open, not with the card folded as it was on arrival.
+    // Measure widths with the full tree and permission report open.
     for (const [width, height] of viewports) {
       await page.setViewportSize({ width, height });
       await expect(result).toBeVisible();
@@ -128,7 +220,7 @@ test('English 界面：安装档案详情不再出现中文', async ({ page }) =
   const f = await identityFixture(), errors = [];
   page.on('pageerror', error => errors.push(error.message));
   try {
-    await stubArchive(page);
+    await stubArchive(page, f.a.id);
     await signIn(page, f, '/#/settings/installations/github.com/123/77');
     await expect(panel(page).locator('table.rule-table')).toHaveCount(2);
     await switchToEnglish(page, 'Installation archive detail');
@@ -153,50 +245,51 @@ test('English 界面：安装档案详情不再出现中文', async ({ page }) =
     expect(errors).toEqual([]);
   } finally { await f.close(); }
 });
-// The widget is drawn on four surfaces; this slice changed its words on all of them, so the account row is judged here
-// as well: same component, narrower column, its own status and action columns beside it.
-test('English 界面：账号行的权限检查报告不再出现中文', async ({ page }) => {
+test('English 界面：账号展开区的权限检查报告不再出现中文', async ({ page }) => {
   const f = await identityFixture(), errors = [];
   page.on('pageerror', error => errors.push(error.message));
   try {
-    await stubArchive(page);
+    await stubArchive(page, f.a.id);
     await signIn(page, f, '/#/settings/accounts');
-    const row = page.locator('#settings-panel .row').filter({ has: page.locator('.permission-check') }).first();
+    const row = page.locator('#settings-panel tr.gh-account-row', { hasText: 'Test account' });
     await expect(row).toBeVisible();
+    await row.locator('.gh-tree-toggle').click();
+    const drawer = page.locator('#settings-panel .gh-account-drawer').first();
+    await expect(drawer.locator('.permission-check')).toBeVisible();
     await page.getByRole('button', { name: 'English' }).click();
     await expect(page.locator('html')).toHaveAttribute('lang', 'en');
-    await expect(row.locator('.permission-check').getByRole('button', { name: 'Check permissions and events', exact: true })).toBeVisible();
-    await row.locator('.permission-check button').first().click();
-    const result = row.locator('.permission-result');
+    await expect(drawer.locator('.permission-check').getByRole('button', { name: 'Check permissions and events', exact: true })).toBeVisible();
+    await drawer.locator('.permission-check button').first().click();
+    const result = drawer.locator('.permission-result');
     await expect(result).toContainText('Actions: set to "Read and write" (currently "No access")');
     await expect(result).toContainText('Subscribe to events: tick Issue comment, Pull request review (without them, comments, reviews and review replies do not trigger a review)');
     await expect(result).toContainText('needed for CI workflow changes');
     await expect(result).toContainText('needed for Actions failure analysis');
     await expect(result).toContainText("Open the App's Permissions & events");
     expect(cjkWords(await result.innerText()), 'Chinese text left in the English account-row report').toEqual([]);
-    // The page around the row is another slice of #527 and is still Chinese; what is judged here is the report and the
-    // layout it has to fit in, with the report open at both widths.
     for (const [width, height] of [[1440, 900], [390, 844]]) {
       await page.setViewportSize({ width, height });
       await expect(result).toBeVisible();
-      expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), `horizontal overflow on the account row at ${width}px`).toBe(true);
+      expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), `horizontal overflow on the account drawer at ${width}px`).toBe(true);
     }
     expect(errors).toEqual([]);
   } finally { await f.close(); }
 });
-test('中文界面：安装档案的原文与今天逐字相同', async ({ page }) => {
+test('中文界面：统一 GitHub 连接页与安装档案详情原文清晰且无未翻译键', async ({ page }) => {
   const f = await identityFixture(), errors = [];
   page.on('pageerror', error => errors.push(error.message));
   try {
-    await stubArchive(page);
+    await stubArchive(page, f.a.id);
     await signIn(page, f, '/#/settings/installations');
     await expect(panel(page).locator('.side-card').first()).toBeVisible();
+    await panel(page).getByTestId('github-toggle-all').click();
     for (const [width, height] of viewports) {
       await page.setViewportSize({ width, height });
-      for (const word of ['GitHub App 安装档案', '所属账号', '状态', '最近成功同步', '查看安装详情']) {
+      for (const word of ['机器人与组织仓库', '挂载的组织与安装', '挂载的仓库', '安装档案与授权证据', '所属账号', '状态', '最近成功同步', '查看安装详情']) {
         await expect(panel(page)).toContainText(word);
       }
       expect(await panel(page).innerText(), `a raw dictionary key is visible at ${width}px`).not.toContain('settings.installations.');
+      expect(await panel(page).innerText(), `a raw github key is visible at ${width}px`).not.toContain('settings.github.');
     }
     // The Chinese widget keeps its own words, byte for byte, including the punctuation of the report.
     await page.setViewportSize({ width: 1440, height: 900 });

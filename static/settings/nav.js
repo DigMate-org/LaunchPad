@@ -55,16 +55,9 @@ const visibleSettingsGroups = () => {
 };
 const visibleSettingsSections = () => visibleSettingsGroups().flatMap(([, items]) => items);
 
-// In-page subtabs for the 6 composite Global Settings pages. Labels read i18n where translated (e.g. GitHub tabs).
+// In-page subtabs for the 5 composite Global Settings pages. GitHub connections (#/settings/github) merges bot
+// accounts and installation archives into one unified Bot -> Organization -> Repository view without subtabs.
 const settingsSubTabDefs = {
-  github: {
-    ariaLabel: () => t('settings.github.tabs_label'),
-    defaultTab: 'accounts',
-    items: () => [
-      ['accounts', t('settings.nav.accounts'), '#/settings/github'],
-      ['installations', t('settings.nav.installations'), '#/settings/github?tab=installations'],
-    ],
-  },
   models: {
     ariaLabel: () => '模型与管理助手分页',
     defaultTab: 'models',
@@ -129,7 +122,7 @@ const legacySettingsListRoutes = {
   external: '#/settings/access',
   general: '#/settings/access',
   accounts: '#/settings/github',
-  installations: '#/settings/github?tab=installations',
+  installations: '#/settings/github',
   'management-assistant': '#/settings/models?tab=assistant',
   'service-roles': '#/settings/models?tab=assistant',
   'memory-consolidation': '#/settings/models?tab=memory',
@@ -154,6 +147,14 @@ function normalizeSettingsHash(hash = location.hash) {
   // #/settings/feedback/:id), onboarding steps (#/settings/onboarding[/0..6]), feishu wizard subpaths, and projects paging.
   if (rest) return null;
   if (Object.hasOwn(legacySettingsListRoutes, key)) return legacySettingsListRoutes[key];
+  if (key === 'github' && query) {
+    const params = new URLSearchParams(query);
+    if (params.has('tab')) {
+      params.delete('tab');
+      const remaining = params.toString();
+      return `#/settings/github${remaining ? '?' + remaining : ''}`;
+    }
+  }
   if (Object.hasOwn(settingsSubTabDefs, key) && query) {
     const params = new URLSearchParams(query);
     if (params.get('tab') === settingsSubTabDefs[key].defaultTab) {
@@ -187,9 +188,9 @@ function settingsRoute(rawHash = location.hash) {
   const key = match?.[1] || '';
   const id = match?.[2] ? safeDecode(match[2]) : null;
   if (key === 'external' || key === 'general' || key === 'access') return { section: 'access', subtab: null, id: null };
-  if (key === 'accounts') return { section: 'github', subtab: 'accounts', id };
-  if (key === 'installations') return { section: 'github', subtab: 'installations', id };
-  if (key === 'github') return { section: 'github', subtab: resolveTab('github'), id: null };
+  if (key === 'accounts') return { section: 'github', subtab: id ? 'accounts' : null, id };
+  if (key === 'installations') return { section: 'github', subtab: id ? 'installations' : null, id };
+  if (key === 'github') return { section: 'github', subtab: null, id: null };
   if (key === 'management-assistant' || key === 'service-roles') return { section: 'models', subtab: 'assistant', id: null };
   if (key === 'memory-consolidation') return { section: 'models', subtab: 'memory', id: null };
   if (key === 'models') return { section: 'models', subtab: resolveTab('models'), id: null };
