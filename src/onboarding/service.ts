@@ -6,8 +6,8 @@ import { type Actor, superAdmin } from '../app/auth.js';
 import { fail, fields, randomId, text, type Json } from '../core/security.js';
 import { publicOrigin, probeGet, registrationPath, sameOriginHostname, setupPath } from './public-url.js';
 import { boardOriginView, consoleOriginCandidates } from '../public-board/state.js';
-import { appJwt, appPermissions } from '../github/client.js';
-import { allEvents } from '../app/access.js';
+import { appJwt } from '../github/client.js';
+import { allEvents, allPermissions } from '../app/access.js';
 import { defaults } from '../rules/service.js';
 import { installationAccount, accountInstallUrl } from './installation-target.js';
 import { githubAppInstallUrl, withGithubAppInstallUrl } from '../github/app-install-url.js';
@@ -271,7 +271,7 @@ export class Onboarding {
       // console it started from.
       const manifest = { name, url: address.origin, redirect_url: consoleOrigin + registrationPath, setup_url: address.origin + setupPath, public: input.public===true,
         hook_attributes: { url: address.origin + `/hooks/github/${account}/${endpoint}`, active: true },
-        default_permissions: { ...appPermissions }, default_events: [...allEvents] };
+        default_permissions: { ...allPermissions }, default_events: [...allEvents] };
       return { manifest, create_url: `https://github.com/organizations/${encodeURIComponent(org)}/settings/apps/new?state=${state}`, expires_in: 900 };
     }
     if (method === 'POST' && url.pathname === '/api/onboarding/installation') { fields(input, ['skip']); if (typeof input.skip !== 'boolean') fail(400, 'invalid_skip'); this.save('installation_skipped', input.skip); return { skipped: input.skip }; }
@@ -320,7 +320,7 @@ export class Onboarding {
       setup_url: address.origin + setupPath,
       public: input.public === true,
       hook_attributes: { url: address.origin + `/hooks/github/${account}/${endpoint}`, active: true },
-      default_permissions: { ...appPermissions },
+      default_permissions: { ...allPermissions },
       default_events: [...allEvents],
     };
     const createUrl = ownerType === 'User'

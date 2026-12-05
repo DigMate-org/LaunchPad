@@ -251,6 +251,8 @@ test('trusted organization admin self-service GitHub App creation, self-start ac
     store2.run("INSERT OR REPLACE INTO installation_repositories VALUES('github.com/123/77','103','fixture/project-103','10','fixture',0,1,?)", now);
 
     // Configure mock GitHub server for our new Org Exclusive App (app_id 9400).
+    let orgAppPermissions = { contents: 'write', issues: 'write', pull_requests: 'write', statuses: 'write', actions: 'write', checks: 'write', metadata: 'read' };
+    let orgAppEvents = ['issues', 'pull_request', 'issue_comment', 'pull_request_review', 'pull_request_review_comment'];
     state.accessible = ['101', '103'];
     Object.assign(state, { id: 42, login: 'org-admin', owner: true, owners: [{ id: 42, login: 'org-admin' }], permission: 'admin' });
     state.route = async (path, method, _body, send) => {
@@ -261,8 +263,8 @@ test('trusted organization admin self-service GitHub App creation, self-start ac
           name: 'Fixture Own Bot',
           html_url: 'https://github.com/apps/fixture-own-bot',
           owner: { id: 10, login: 'fixture', type: 'Organization' },
-          permissions: { contents: 'write', issues: 'write', pull_requests: 'write', metadata: 'read' },
-          events: ['issues', 'pull_request'],
+          permissions: orgAppPermissions,
+          events: orgAppEvents,
         });
         return true;
       }
@@ -302,10 +304,28 @@ test('trusted organization admin self-service GitHub App creation, self-start ac
     await expect(page.getByTestId('org-github-apps-console')).toContainText('fixture');
     await expect(page.locator('.project-nav a[href="#/identity/github-apps"]')).toBeVisible();
 
-    // Verify Manifest one-click prepare flow produces organization-targeted GitHub App creation form.
+    // Verify Manifest one-click prepare flow produces organization-targeted GitHub App creation form with full permissions & events.
     await page.getByTestId('org-manifest-prepare').click();
     await expect(page.getByTestId('org-manifest-submit-github')).toBeVisible();
-    await expect(page.locator('.org-app-confirm-form')).toContainText('https://github.com/organizations/fixture/settings/apps/new?state=');
+    const confirmForm = page.locator('.org-app-confirm-form');
+    await expect(confirmForm).toContainText('https://github.com/organizations/fixture/settings/apps/new?state=');
+    await expect(confirmForm).toContainText('固定权限：Contents／Issues／Pull requests／Commit statuses／Actions／Checks／Workflows 写，Metadata 读（默认不申请组织级权限）');
+    const orgManifest = JSON.parse(await confirmForm.locator('textarea[name="manifest"]').inputValue());
+    expect(orgManifest.default_permissions).toEqual({
+      contents: 'write',
+      issues: 'write',
+      pull_requests: 'write',
+      statuses: 'write',
+      actions: 'write',
+      checks: 'write',
+      metadata: 'read',
+      workflows: 'write',
+    });
+    expect(orgManifest.default_permissions.members).toBeUndefined();
+    expect(orgManifest.default_events).toEqual([
+      'issues', 'pull_request', 'issue_comment', 'pull_request_review', 'pull_request_review_comment',
+      'check_run', 'check_suite', 'status', 'workflow_run', 'push', 'release',
+    ]);
 
     // Register org-exclusive GitHub App via collapsible manual form (live GET /app owner verification).
     await page.locator('[data-testid="org-manual-register-fold"] > summary').click();
@@ -318,6 +338,27 @@ test('trusted organization admin self-service GitHub App creation, self-start ac
     await expect(page.getByTestId('org-github-app-detail')).toBeVisible();
     await expect(page.getByTestId('org-github-app-detail')).toContainText('Fixture 专属 App');
     await expect(page.getByTestId('org-github-app-detail')).toContainText('@fixture-own-bot');
+
+    // Verify org App permission check surfaces feature_gaps (workflows, push, release, etc.) even when baseline passes, then clears when complete.
+    await page.getByTestId('org-app-check-perm-btn').click();
+    const orgPermResult = page.getByTestId('org-app-perm-result');
+    await expect(orgPermResult).toContainText('检视和开发所需的 App 权限和事件订阅齐全。');
+    await expect(orgPermResult).toContainText('Workflows：改为「Read and write」（当前「No access」），CI 工作流改动需要');
+    await expect(orgPermResult).toContainText('Subscribe to events：勾选 Push，看板需要');
+    await expect(orgPermResult).toContainText('Subscribe to events：勾选 Release，看板需要');
+    await expect(orgPermResult.getByRole('link', { name: '打开 App 的 Permissions & events' })).toHaveAttribute(
+      'href',
+      'https://github.com/organizations/fixture/settings/apps/fixture-own-bot/permissions',
+    );
+    for (const [width, height] of [[1440, 900], [390, 844]]) {
+      await page.setViewportSize({ width, height });
+      expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+    }
+    await page.setViewportSize({ width: 1440, height: 900 });
+    orgAppPermissions = { ...orgAppPermissions, workflows: 'write' };
+    orgAppEvents = [...orgAppEvents, 'check_run', 'check_suite', 'status', 'workflow_run', 'push', 'release'];
+    await page.getByTestId('org-app-check-perm-btn').click();
+    await expect(orgPermResult).toContainText('App 权限和事件订阅齐全，覆盖全部功能。');
 
     // Sync single org App so repos 101 & 103 become covered by the new org App!
     await page.getByTestId('org-app-sync-btn').click();

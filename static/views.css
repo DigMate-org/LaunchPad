@@ -1397,7 +1397,8 @@ button.danger{background:#a02b31;border-color:#a02b31;color:#fff}
 .org-app-confirm-form p{margin:0;overflow-wrap:anywhere}
 .org-app-rotate-row{align-items:flex-start}
 .org-app-rotate-row textarea{flex:1 1 280px;min-width:0;min-height:84px}
-.org-app-perm-result{margin-top:var(--space-2);min-width:0}
+.org-app-perm-result{margin-top:var(--space-2);justify-items:start;min-width:0}
+.org-app-perm-result:empty{margin-top:0}
 /* Unified Global Settings -> GitHub connections (Bot -> Organization -> Repository tree table). */
 .gh-connections-body{display:grid;gap:var(--space-4);min-width:0}
 .gh-connections-body>.muted{margin:0}

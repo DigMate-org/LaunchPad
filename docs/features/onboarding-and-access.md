@@ -24,7 +24,7 @@
 首次登录后（未登记任何账号时自动进入），或在「全局设置 → 公网与外部接入」点击「重新运行初始化向导」（`#/settings/onboarding`），超级管理员按七步完成整套部署接入：
 
 1. **公网 HTTPS 入口**：准备唯一 HTTPS 域名（控制台、登录、GitHub 回调与 Webhook 共用业务端口 `8791`）。可选自建 HTTPS 反向代理或内置 Cloudflare Tunnel（粘贴 token 或完整 `cloudflared` 命令，路由指向 `http://webhook:8791`），点击「检查并使用」校验本实例归属后生效。
-2. **仓库 GitHub App**：选用已登记 App 或通过 manifest 创建新 App（默认仅申请仓库级权限 `contents`、`issues`、`pull_requests`、`statuses`、`actions`、`checks` 写及 `metadata` 读，不申请组织级权限；订阅 `issues`、`pull_request`、`issue_comment`、`pull_request_review`、`pull_request_review_comment`、`check_run`、`check_suite`、`status`、`workflow_run`、`push`、`release`）。已有 App 可随时使用「检查权限和事件订阅」核对缺项并按提示补齐。
+2. **仓库 GitHub App**：选用已登记 App 或通过 manifest 创建新 App（默认仅申请完整仓库级权限 `contents`、`issues`、`pull_requests`、`statuses`、`actions`、`checks`、`workflows` 写及 `metadata` 读，不申请组织级权限；订阅 `issues`、`pull_request`、`issue_comment`、`pull_request_review`、`pull_request_review_comment`、`check_run`、`check_suite`、`status`、`workflow_run`、`push`、`release`，新建后无权限或事件缺口；运行时令牌仍按需最小授权，仅 bot PR 推送涉及 `.github/workflows/` 的分支前按需申请 `workflows: write`）。已有 App 可随时使用「检查权限和事件订阅」核对基线与扩展功能缺项并按提示补齐。
 3. **GitHub 用户登录**：使用**独立的 OAuth App**（不复用仓库 GitHub App），填写 Homepage URL 与 `<统一入口>/auth/github/callback`，填入 Client ID 与 Client Secret 后启用。
 4. **安装到 GitHub 账号**：输入组织名、个人账号名或仓库链接解析目标账号，跳转到 GitHub 定向安装页选择仓库范围，返回后点击「重新检查安装」。
 5. **配置模型**：添加部署共享模型（可设置供应商名称和接口协议，名称留空时取地址主机名、重名自动加序号；支持「获取模型列表」与「测试模型」），保存为一个独立的供应商。
@@ -60,7 +60,7 @@
 > 超级管理员也可不经管理助手，在项目列表直接点击「启动」选择模型与能力上限（当目标仓库同时被多个已安装账号覆盖时，弹窗提供处理账号下拉选择）；并在「全局设置 → 项目与用户 → 项目管理 → 受信任的组织」中信任指定组织，允许其仓库管理员按组织默认模型与能力上限自助启动新仓库（可在项目列表点击「直接启动」并在多账号覆盖时选择平台共享账号或本组织专属账号，亦可通过管理助手 `start_repository` 指定 `account_id`）。
 >
 > **受信任组织自助创建专属 GitHub App 与账号无损切换 / 批量迁移**：
-> - **组织专属 GitHub App（`#/identity/github-apps`）**：受信任组织下具备管理权限的仓库/项目管理员可在「个人设置 → 组织 GitHub App」自助通过 GitHub App Manifest（默认私有 App，回调严格校验返回 `owner.id` 归属当前受信任组织，不改写全局初始化默认 App）或手工登记（实时校验 `/app` 归属）创建本组织专属 GitHub App（每组织上限 5 个）；支持定向安装链接、单账号同步安装、权限核对、名称/私钥/Webhook 密钥轮换与撤销，以及在解绑全部项目后自助删除。组织专属账号在安装同步、Webhook、候选列表与启动切换中严格隔离到对应 `owner_id`，不可操作其他组织仓库；全局设置「GitHub 连接」以「机器人 → 组织 → 仓库」表格清晰展示「平台共享 / 组织专属」归属及各 App 挂载的组织与仓库数量。
+> - **组织专属 GitHub App（`#/identity/github-apps`）**：受信任组织下具备管理权限的仓库/项目管理员可在「个人设置 → 组织 GitHub App」自助通过 GitHub App Manifest（默认私有 App，与全局向导共享完整仓库级权限与事件清单 `workflows` 写、`push`/`release` 等且不申请组织级权限，回调严格校验返回 `owner.id` 归属当前受信任组织，不改写全局初始化默认 App）或手工登记（实时校验 `/app` 归属）创建本组织专属 GitHub App（每组织上限 5 个）；支持定向安装链接、单账号同步安装、权限与事件核对（完整展示基线与扩展功能缺项及 GitHub 设置直达链接）、名称/私钥/Webhook 密钥轮换与撤销，以及在解绑全部项目后自助删除。组织专属账号在安装同步、Webhook、候选列表与启动切换中严格隔离到对应 `owner_id`，不可操作其他组织仓库；全局设置「GitHub 连接」以「机器人 → 组织 → 仓库」表格清晰展示「平台共享 / 组织专属」归属及各 App 挂载的组织与仓库数量。
 > - **单项目热切换（项目管理员与超级管理员）**：具备项目配置权限（`config.write`）的项目管理员与超级管理员均可在「项目设置 → 成员与集成 → 处理账号」（`#/projects/<id>/members?tab=account`）查看已安装就绪的候选账号（仅含平台共享与本组织专属账号）并一键无损切换；其余「超管管控 → 超管设置」（公开看板开关、项目启停删除、容器资源/外网、计算节点、SSH 主机等）仍严格仅限超级管理员。
 > - **按账号/本组织批量迁移**：受信任组织管理员可在「个人设置 → 组织 GitHub App」或组织专属 App 详情页按本组织维度对本人可管理项目在「平台共享 ↔ 组织专属」账号间原子批量迁移；超级管理员仍可在「全局设置 → GitHub 连接 → 账号详情」跨组织按旧账号批量迁移。
 > - 切换与迁移仅变更项目绑定的处理账号并同步迁移公开看板任务与同意记录，完整无损保留历史任务、轨迹、策略、角色、技能、密钥、项目笔记、`bot_pull_requests` 归属与项目电脑；项目有运行中任务时会安全拒绝切换。

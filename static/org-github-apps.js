@@ -297,7 +297,9 @@ async function renderOrgGithubAppDetail(container, request, id, initialCreated) 
 
     const actionFeedback = element('p', '', 'view-error');
     actionFeedback.setAttribute('role', 'alert');
-    const permResult = element('div', '', 'org-app-perm-result');
+    const permResult = element('div', '', 'org-app-perm-result permission-result');
+    permResult.setAttribute('role', 'status');
+    permResult.dataset.testid = 'org-app-perm-result';
     const ops = element('div', '', 'actions');
 
     const installBtn = button('前往 GitHub 安装到本组织', async () => {
@@ -330,26 +332,24 @@ async function renderOrgGithubAppDetail(container, request, id, initialCreated) 
     syncBtn.dataset.testid = 'org-app-sync-btn';
     syncBtn.disabled = !account.credentials_configured;
 
-    const checkPermBtn = button('检查权限与事件订阅', async () => {
+    const checkPermBtn = button(t('permissions.check_button'), async () => {
       checkPermBtn.disabled = true; actionFeedback.textContent = '';
+      permResult.replaceChildren(element('p', t('permissions.checking'), 'muted'));
       try {
         const report = await api(`/api/org-github-apps/${encId}/permissions`);
         if (!isCurrent()) return;
-        if (report.ok) {
-          permResult.replaceChildren(element('p', `App 定义检查通过（${report.app?.slug || account.app_slug || account.app_id}）：基线权限与事件订阅齐全。`, 'view-success'));
-        } else {
-          const missingP = (report.app?.missing || []).map(m => `${m.permission}: ${m.required}`).join('、');
-          const missingE = (report.app?.missing_events || []).join('、');
-          const msg = element('p', `App 定义存在缺项${missingP ? ' · 缺权限：' + missingP : ''}${missingE ? ' · 缺事件：' + missingE : ''}。`, 'view-warning');
-          permResult.replaceChildren(msg);
-          if (report.app?.settings_url) permResult.append(link(report.app.settings_url, '前往 GitHub 补齐权限与事件 ↗', 'button-link quiet'));
-        }
+        permResult.replaceChildren(...permissionReport(report));
+        checkPermBtn.textContent = t('permissions.check_again');
       } catch (err) {
-        if (isCurrent()) actionFeedback.textContent = orgGithubAppError(err);
+        if (isCurrent()) {
+          const msg = typeof permissionCheckError === 'function' ? permissionCheckError(err) : orgGithubAppError(err);
+          permResult.replaceChildren(element('p', msg, 'view-error'));
+        }
       } finally {
         checkPermBtn.disabled = false;
       }
     }, 'quiet');
+    checkPermBtn.dataset.testid = 'org-app-check-perm-btn';
     checkPermBtn.disabled = !account.credentials_configured;
 
     ops.append(installBtn, syncBtn, checkPermBtn);
@@ -634,7 +634,7 @@ async function renderOrgGithubApps(container, request) {
         prepareRow.append(prepareBtn);
         mForm.append(
           field('新 GitHub App 名称', nameInput),
-          note(`将创建在 ${currentOrg.owner_type === 'User' ? '个人账号' : '组织'}「${currentOrg.owner_login}」名下，默认私有（仅限本组织使用），固定申请仓库级必需权限与事件订阅。`),
+          note(`将创建在 ${currentOrg.owner_type === 'User' ? '个人账号' : '组织'}「${currentOrg.owner_login}」名下，默认私有（仅限本组织使用），固定申请完整仓库级权限与事件订阅（默认不申请组织级权限）。`),
           mErr,
           prepareRow,
         );
@@ -659,6 +659,7 @@ async function renderOrgGithubApps(container, request) {
             goBtn.dataset.testid = 'org-manifest-submit-github';
             goForm.append(
               hiddenManifest,
+              element('p', '固定权限：Contents／Issues／Pull requests／Commit statuses／Actions／Checks／Workflows 写，Metadata 读（默认不申请组织级权限）；订阅 issues、pull_request、issue_comment、pull_request_review、pull_request_review_comment、check_run、check_suite、status、workflow_run、push 和 release。', 'muted'),
               element('p', `目标创建地址：${prepared.create_url}`, 'muted'),
               element('p', '点击后将跳转到 GitHub 确认页；确认完成后会自动返回本页面并引导安装到本组织。', 'muted'),
               goBtn,

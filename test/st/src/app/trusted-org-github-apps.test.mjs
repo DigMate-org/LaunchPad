@@ -12,6 +12,7 @@ import { archiveInstallationEvent } from '../../../../dist/installations/archive
 import { InstallationSetup } from '../../../../dist/installations/setup.js';
 import { acceptWebhook } from '../../../../dist/app/webhook.js';
 import { Onboarding } from '../../../../dist/onboarding/service.js';
+import { allEvents, allPermissions, appGaps } from '../../../../dist/app/access.js';
 import { ManagementService } from '../../../../dist/management/service.js';
 import { RepositoryOnboarding } from '../../../../dist/management/onboarding.js';
 import { RuleService } from '../../../../dist/rules/service.js';
@@ -328,15 +329,23 @@ test('trusted organization self-service Manifest & manual GitHub App creation ve
   assert.equal((await confinedClient('/api/org-github-apps/manifest', 'POST', { owner_id: '10', name: 'Wrong Tenant' })).value.error, 'tenant_forbidden');
   h.store.run("UPDATE sessions SET tenant_id=NULL");
 
-  // 1) Manifest preparation: Organization & User URLs, default public=false.
+  // 1) Manifest preparation: Organization & User URLs, default public=false, full allPermissions + allEvents with zero gaps.
   const prepOrg = await orgAdmin('/api/org-github-apps/manifest', 'POST', { owner_id: '10', name: 'Fixture Private Bot' });
   assert.equal(prepOrg.status, 201);
   assert.equal(prepOrg.value.manifest.public, false);
+  assert.deepEqual(prepOrg.value.manifest.default_permissions, allPermissions);
+  assert.equal(prepOrg.value.manifest.default_permissions.workflows, 'write');
+  assert.equal(prepOrg.value.manifest.default_permissions.members, undefined);
+  assert.deepEqual(prepOrg.value.manifest.default_events, allEvents);
+  assert.deepEqual(appGaps(prepOrg.value.manifest.default_permissions, prepOrg.value.manifest.default_events), []);
   assert.match(prepOrg.value.create_url, /^https:\/\/github\.com\/organizations\/fixture\/settings\/apps\/new\?state=[a-f0-9]{48}$/);
   const stateMismatch = new URL(prepOrg.value.create_url).searchParams.get('state');
 
   const prepUser = await orgAdmin('/api/org-github-apps/manifest', 'POST', { owner_id: '10', name: 'Personal Bot', owner_type: 'User' });
   assert.equal(prepUser.status, 201);
+  assert.deepEqual(prepUser.value.manifest.default_permissions, allPermissions);
+  assert.deepEqual(prepUser.value.manifest.default_events, allEvents);
+  assert.deepEqual(appGaps(prepUser.value.manifest.default_permissions, prepUser.value.manifest.default_events), []);
   assert.match(prepUser.value.create_url, /^https:\/\/github\.com\/settings\/apps\/new\?state=[a-f0-9]{48}$/);
   const stateSuccess = new URL(prepUser.value.create_url).searchParams.get('state');
 
@@ -572,6 +581,9 @@ test('trusted-org self-service lifecycle: install-link, sync, self-start account
   const perms = await orgAdmin(`/api/org-github-apps/${orgAppId}/permissions`);
   assert.equal(perms.status, 200);
   assert.equal(perms.value.ok, true);
+  assert.deepEqual(perms.value.app.feature_gaps, [
+    { kind: 'permission', name: 'workflows', required: 'write', current: null, features: ['ci_changes'] },
+  ]);
 
   const renamed = await orgAdmin(`/api/org-github-apps/${orgAppId}`, 'PATCH', { name: 'Fixture Exclusive App v2', private_key: keyOrg });
   assert.equal(renamed.status, 200);

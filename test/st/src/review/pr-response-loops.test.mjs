@@ -797,11 +797,12 @@ test('onboarding manifest default_events covers check_run/check_suite/workflow_r
   const prepared = await admin('/api/onboarding/manifest', 'POST', { organization: 'fixture', name: 'Fixture Bot' });
   assert.equal(prepared.status, 201);
   const manifestEvents = prepared.value.manifest.default_events;
-  assert.ok(manifestEvents.includes('check_run') && manifestEvents.includes('check_suite') && manifestEvents.includes('workflow_run'));
+  assert.equal(prepared.value.manifest.default_permissions.workflows, 'write');
+  assert.ok(manifestEvents.includes('check_run') && manifestEvents.includes('check_suite') && manifestEvents.includes('workflow_run') && manifestEvents.includes('push') && manifestEvents.includes('release'));
   assert.deepEqual(
-    accessGaps('github_app', JSON.stringify({ ...prepared.value.manifest.default_permissions, workflows: 'write' }), JSON.stringify(manifestEvents)),
+    accessGaps('github_app', JSON.stringify(prepared.value.manifest.default_permissions), JSON.stringify(manifestEvents)),
     [],
-    'onboarding manifest default_events has zero event gaps across all features',
+    'onboarding manifest default_permissions and default_events have zero gaps across all features',
   );
   setSubscribedEvents(manifestEvents);
 

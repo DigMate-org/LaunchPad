@@ -1,10 +1,12 @@
 import { appEvents, appPermissions, missingEvents, missingPermissions } from '../github/client.js';
 
-// What each console feature needs from a repository's GitHub account. Review and development make up the baseline that
-// onboarding asks for (appPermissions/appEvents). A bot pull request that changes .github/workflows/ needs workflows
-// (requested on demand right before pushing the bot branch, see github/publisher.ts) and Actions failure analysis needs
-// workflow_run; both, like releases, run only through a GitHub App installation. Tokens still request only what each use
-// needs; this table only says which features a missing grant stops.
+// What each console feature needs from a repository's GitHub account. Review and development make up the baseline
+// (`appPermissions`/`appEvents`) used to verify existing Apps/installations, while onboarding and org-App manifests
+// request `allPermissions` and `allEvents` so newly created Apps cover every feature with zero gaps. A bot pull request
+// that changes .github/workflows/ still requests `workflows: write` on demand only right before pushing the bot branch
+// (see github/publisher.ts), and Actions failure analysis needs `workflow_run`; both, like releases, run only through a
+// GitHub App installation. Runtime tokens still request only what each use needs; this table only says which features a
+// missing grant stops.
 export const features = ['review', 'review_threads', 'development', 'ci_reads', 'ci_checks', 'board', 'release', 'ci_changes', 'actions_failures', 'actions_dispatch'] as const;
 export type Feature = typeof features[number];
 interface Needs { permissions: Record<string, string>; events?: string[]; app?: boolean }

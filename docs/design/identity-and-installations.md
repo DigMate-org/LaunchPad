@@ -7,7 +7,7 @@
 - **不可变数字主键**：一个租户对应 GitHub 数字 `owner_id`，一个项目对应数字 `repository_id`，一个外部用户绑定 `provider + host + numeric_user_id`；登录名和仓库名仅作为展示快照，改名不会合并或破坏身份。
 - **双 App 职责分离**：
   - **独立 OAuth App**（`/auth/github/start`、`/auth/github/callback`）：仅用于控制台用户登录，固定请求**空 `scope`**，采用浏览器绑定 `state`（10 分钟单次事务消费）+ `S256 PKCE`，只读取 `/user` 核实身份；若上游返回额外 scope 则直接拒绝。
-  - **仓库 GitHub App**：仅负责仓库连接、安装同步、成员权限核验与自动化执行；manifest 默认只申请仓库级权限，不申请组织级 `Members` 权限，使仓库管理员无需组织 Owner 审批即可自助安装。
+  - **仓库 GitHub App**：仅负责仓库连接、安装同步、成员权限核验与自动化执行；全局初始化与受信任组织专属 App 的 manifest 均统一以 `src/app/access.ts` 的 `allPermissions`（含 `workflows: 'write'`）与 `allEvents`（含 `check_run`、`check_suite`、`status`、`workflow_run`、`push`、`release`）为单一声明源，仅申请仓库级权限、不申请组织级 `Members` 权限，使新建 App 即满足 `appGaps() === []` 且仓库管理员无需组织 Owner 审批即可自助安装；运行时安装令牌仍严格遵循最小权限（`workflows: 'write'` 仅在 bot PR 推送涉及 `.github/workflows/` 的分支前按需申请）。
 
 ## 2. GitHub App 安装档案与持久化同步（`src/installations/`）
 
@@ -23,7 +23,7 @@
 - **账号归属隔离与受信任组织专属 GitHub App（`accounts.scope_owner_id`、`src/app/account-scope.ts`、`src/app/org-github-apps.ts`）**：
   - `accounts` 表通过 `scope_owner_id`（`NULL` 表示平台共享账号，非空数字 `owner_id` 表示受信任组织专属账号）与 `created_by` 实现账号级硬隔离。所有安装归档/投影/同步/安装引导/Webhook 隐私收敛/候选列表与启动切换链路均强制校验 `scope_owner_id IS NULL OR scope_owner_id = owner_id`；组织专属账号绝不写入、投影、枚举或操作其他组织的安装与仓库。
   - 受信任组织下具备组织/仓库管理权限的管理员（`requireTrustedOrgAppAccess` + `principalHasOrgAdminAuthority`，校验 `trusted_organizations` 与有效管理授权且不受跨租户约束）可通过 `/api/org-github-apps*` 自助创建与管理本组织专属 GitHub App（单组织上限 5 个）：
-    - **Manifest 创建（推荐）**：`POST /api/org-github-apps/manifest` 在 `app_manifest_states` 记录 `mode='org_app'`、`scope_owner_id` 与 `return_path`（默认 `public: false`，按 `Organization`/`User` 构造目标创建页）；`/onboarding/github/callback` 复验发起人仍活跃、组织仍受信任、具备管理权限、未超限额，且 GitHub 返回的 `owner.id === scope_owner_id`（不匹配拒绝 `403 manifest_owner_mismatch`），落库时写入 `scope_owner_id`、`created_by` 与 `github_actors`，**不覆写全局 `onboarding.app`**，随后重定向至 `#/identity/github-apps/:id?created=1`。`POST /api/onboarding/use-app` 亦拒绝将组织专属 App 设为全局默认 App（`409 org_scoped_app_not_allowed`）。
+    - **Manifest 创建（推荐）**：`POST /api/org-github-apps/manifest` 在 `app_manifest_states` 记录 `mode='org_app'`、`scope_owner_id` 与 `return_path`（默认 `public: false`，`default_permissions`/`default_events` 与全局向导一致采用 `allPermissions` + `allEvents`，按 `Organization`/`User` 构造目标创建页）；`/onboarding/github/callback` 复验发起人仍活跃、组织仍受信任、具备管理权限、未超限额，且 GitHub 返回的 `owner.id === scope_owner_id`（不匹配拒绝 `403 manifest_owner_mismatch`），落库时写入 `scope_owner_id`、`created_by` 与 `github_actors`，**不覆写全局 `onboarding.app`**，随后重定向至 `#/identity/github-apps/:id?created=1`。`POST /api/onboarding/use-app` 亦拒绝将组织专属 App 设为全局默认 App（`409 org_scoped_app_not_allowed`）。
     - **手工登记**：`POST /api/org-github-apps` 签发 App JWT 实时调用 `GET /app` 校验 `owner.id === scope_owner_id`（不匹配拒绝 `403 app_owner_mismatch`）。
     - **日常治理**：支持脱敏详情、定向安装链接、单账号安装同步、权限核对、改名/私钥轮换撤销/Webhook 密钥轮换、本组织内可管理项目的原子批量迁移（`POST /api/org-github-apps/organizations/:ownerId/migrate-projects` / `POST /api/org-github-apps/:id/migrate-projects`），以及迁空后自助删除；接口永不回传私钥或 Webhook 密钥明文。
 - **多 App 候选就绪与项目无损切换 / 批量迁移（`src/app/account-switch.ts`）**：

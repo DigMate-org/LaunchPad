@@ -47,8 +47,9 @@ export function appJwt(appId: string, privateKey: string): string {
   const unsigned = encode({ alg: 'RS256', typ: 'JWT' }) + '.' + encode({ iat: now-60, exp: now+540, iss: appId });
   return unsigned + '.' + createSign('RSA-SHA256').update(unsigned).sign(privateKey).toString('base64url');
 }
-// The permissions a GitHub App needs for review and development: the onboarding manifest asks for exactly these, and the
-// permission check compares existing Apps and installations with them. Tokens still request only what each use needs.
+// The baseline permissions a GitHub App needs for review and development: the permission check compares existing Apps
+// and installations with these, while onboarding and org-App manifests ask for `allPermissions` (app/access.ts) so new
+// Apps cover every feature with zero gaps. Runtime tokens still request only what each use needs.
 // A development pull request whose candidate actually modifies .github/workflows/ requests workflows: write on demand
 // right before pushing its bot branch; see github/publisher.ts and tasks/pull-request.ts. github_write never does.
 export const appPermissions: Record<string,string> = { contents:'write', issues:'write', pull_requests:'write', statuses:'write', actions:'write', checks:'write', metadata:'read' };
