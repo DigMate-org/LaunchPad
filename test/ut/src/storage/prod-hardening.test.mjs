@@ -4,7 +4,7 @@ import http from 'node:http';
 import { execFileSync } from 'node:child_process';
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, relative } from 'node:path';
 import { Store } from '../../../../dist/storage/database.js';
 import { traceStorage } from '../../../../dist/tasks/trace.js';
 import { roleStorage } from '../../../../dist/roles/storage.js';
@@ -189,7 +189,7 @@ test('workspace_read honors max_bytes and skip_binary on disk and git commits, a
 
 test('manager Docker.request retains 4 MiB default cap while allowing explicit finite per-call overrides', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'docker-sock-'));
-  const sock = join(dir, 'docker.sock');
+  const sock = relative(process.cwd(), join(dir, 'docker.sock'));
   const payload = Buffer.alloc(5 * 1024 * 1024, 0x61); // 5 MiB > default 4 MiB cap
   const server = http.createServer((_req, res) => { res.writeHead(200); res.end(payload); });
   await new Promise(resolve => server.listen(sock, resolve));
