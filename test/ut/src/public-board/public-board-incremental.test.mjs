@@ -30,7 +30,7 @@ import { collectRepo } from '../../../../public-board/scripts/collect.mjs';
 import { GitHubClient } from '../../../../public-board/scripts/lib/github.mjs';
 import { credentialExamples, maskedExamples } from '../../../fixtures/public-credentials.mjs';
 
-function makeStore(t) {
+function makeStore(t, { withBoardOrigin = true } = {}) {
   const store = new Store(':memory:', Buffer.alloc(32, 7));
   t.after(() => store.close());
   const accountId = 'a'.repeat(48);
@@ -43,6 +43,9 @@ function makeStore(t) {
      VALUES(?,?,?,?,?,?,0,1,?)`,
     accountId, '101', '1', 'octo/hello', '10', 'octo', new Date().toISOString(),
   );
+  if (withBoardOrigin) {
+    configurePublicBoard(store, { publicBoardOrigin: 'https://boards.example.com' });
+  }
   return { store, accountId };
 }
 
@@ -109,6 +112,14 @@ test('boardWebhook drops noise events, always enforces repository.private change
     boardWebhook(store, accountId, event, payload(extra));
   }
   assert.equal(store.get('SELECT count(*) n FROM public_board_jobs').n, 0);
+
+  // Without an independent board origin, webhooks still sync repository.private but never queue board collection jobs.
+  const noOrigin = makeStore(t, { withBoardOrigin: false });
+  boardWebhook(noOrigin.store, noOrigin.accountId, 'issues', { repository: { id: 101, full_name: 'octo/hello', private: false }, action: 'opened' });
+  assert.equal(noOrigin.store.get('SELECT count(*) n FROM public_board_jobs').n, 0);
+  boardWebhook(noOrigin.store, noOrigin.accountId, 'status', { repository: { id: 101, full_name: 'octo/hello', private: true } });
+  assert.equal(noOrigin.store.get('SELECT private FROM installed_repositories WHERE repository_id=?', '101').private, 1);
+  assert.equal(noOrigin.store.get('SELECT count(*) n FROM public_board_jobs').n, 0);
 
   // Even a noise event carrying private=true updates visibility immediately so reads see 404 right away.
   boardWebhook(store, accountId, 'status', { repository: { id: 101, full_name: 'octo/hello', private: true } });

@@ -6,7 +6,7 @@ import {
   type BoardExtensionView,
   type BoardExtensionWebhookRule,
 } from './extensions.js';
-import { publishedRepositories, resolveBoardNow } from './state.js';
+import { independentBoardOrigin, publishedRepositories, resolveBoardNow } from './state.js';
 
 export interface ExtensionWebhookMatch {
   matched: true;
@@ -166,7 +166,7 @@ export function boardExtensionWebhook(
   payload: Record<string, any>,
   options: { now?: number } = {},
 ): string[] {
-  if (!store.hasTable('public_board_extensions')) return [];
+  if (!store.hasTable('public_board_extensions') || !independentBoardOrigin(store)) return [];
   const repo = payload.repository;
   if (!repo || event === 'ping') return [];
   const repositoryId = String(repo.id || '');
@@ -228,7 +228,7 @@ export function claimDueExtensionTriggers(
     maxPerRepo?: number;
   } = {},
 ): ClaimedExtensionTrigger[] {
-  if (!store.hasTable('public_board_extensions')) return [];
+  if (!store.hasTable('public_board_extensions') || !independentBoardOrigin(store)) return [];
   const activeExtIds = options.activeExtensionIds ?? new Set<string>();
   const activeCounts = new Map<string, number>(options.activeCountsByRepo ?? []);
   const maxPerRepo = Math.max(1, options.maxPerRepo ?? 2);

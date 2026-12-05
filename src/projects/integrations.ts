@@ -1,4 +1,4 @@
-import { boardLocation, effectiveBoardOrigin, publishedRepositories, boardStatus } from '../public-board/state.js';
+import { boardLocation, effectiveBoardOrigin, independentBoardOrigin, publishedRepositories, boardStatus } from '../public-board/state.js';
 import type { Json } from '../core/security.js';
 import type { Store, Row } from '../storage/database.js';
 import { appJwt, revokeInstallationToken } from '../github/client.js';
@@ -103,8 +103,10 @@ export class IntegrationChecker {
 
   private async dashboard(full: string, _token: string): Promise<{ state: DashboardState; detail: string }> {
     const row = publishedRepositories(this.store).find(row => String(row.full_name).toLowerCase() === full.toLowerCase());
-    return !row ? { state: 'none', detail: '看板已关闭' }
-      : row.active_path ? { state: 'published', detail: '已由 bot 在 webhook 入口托管' }
+    if (!row) return { state: 'none', detail: '看板已关闭' };
+    if (!independentBoardOrigin(this.store)) return { state: 'none', detail: '需先配置公开看板独立域名' };
+    return row.active_path
+      ? { state: 'published', detail: '已由 bot 在独立公开看板域名托管' }
       : { state: 'registered', detail: '已由 bot 托管，等待首轮采集' };
   }
 
@@ -156,8 +158,14 @@ export class IntegrationChecker {
     const publication = boardStatus(this.store, repositoryId);
     const origin = effectiveBoardOrigin(this.store);
     return { repository_id: row.repository_id, gate_state: row.gate_state, gate_detail: row.gate_detail,
-      dashboard_state: publication.state === 'off' ? 'none' : publication.state === 'published' ? 'published' : 'registered',
-      dashboard_detail: !publication.enabled ? '看板已关闭' : publication.state === 'published' ? '已由 bot 在 webhook 入口托管' : '已由 bot 托管，等待首轮采集', checked_at: row.checked_at,
+      dashboard_state: publication.state === 'published' ? 'published' : publication.state === 'collecting' ? 'registered' : 'none',
+      dashboard_detail: !publication.enabled
+        ? '看板已关闭'
+        : publication.state === 'origin_required'
+          ? '需先配置公开看板独立域名'
+          : publication.state === 'published'
+            ? '已由 bot 在独立公开看板域名托管'
+            : '已由 bot 托管，等待首轮采集', checked_at: row.checked_at,
       dashboard_url: origin ? origin + '/dashboard/' : null,
       board_url: origin ? boardLocation(origin, String(this.store.get('SELECT full_name FROM installed_repositories WHERE repository_id=? LIMIT 1', repositoryId)?.full_name)).url : null,
       stale: Date.now() - Date.parse(String(row.checked_at)) > CACHE_MS };

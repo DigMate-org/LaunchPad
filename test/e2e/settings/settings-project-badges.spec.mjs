@@ -78,6 +78,10 @@ test('#978 设置页项目管理表：门禁与看板徽章在 1280/1440 完整�
     expect(box.sh <= box.ch + 1, `${width} 行内容不溢出行高`).toBe(true);
   };
   try {
+    h.store.run(
+      "INSERT OR REPLACE INTO settings(key,value) VALUES('public_board.origin',?)",
+      JSON.stringify({ origin: 'https://boards.example.test', checked_at: new Date().toISOString() }),
+    );
     for (const id of ['101', '202']) {
       await repository(admin, a.id, id);
       // A collecting board is a five-character state sentence, the same shape the issue saw truncated next to the

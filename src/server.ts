@@ -293,12 +293,13 @@ export function createControlPlane(options: Options, security: { trustedProxies?
       else res.end();
     }
   };
-  const BOARD_SHARED_CSP = "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; img-src 'self' https: data:; font-src 'self' data:; connect-src 'self' https://api.github.com; frame-ancestors 'none'; base-uri 'none'";
+  // Public boards are served exclusively on a dedicated independent board origin, never on the console host.
   const BOARD_INDEPENDENT_CSP = "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; img-src 'self' https: data:; font-src 'self' data:; connect-src 'self' https://api.github.com; frame-src 'self'; frame-ancestors 'self'; base-uri 'none'";
   // The single business listener. GitHub and Feishu deliveries, external executors and public boards come first: each
   // authenticates itself (signature, token or published board) and never needs a browser session, Origin or CSRF token.
-  // When an independent public-board origin is configured, Host-based isolation runs before every other route so the
-  // board origin never touches cookies, auth, /api/* or console assets, while the console host redirects board paths.
+  // Public boards require an independent origin: Host-based isolation runs before every other route so the board origin
+  // never touches cookies, auth, /api/* or console assets, while the console host redirects board paths when configured
+  // and returns 404 when no independent board origin is configured (never serving boards on the console origin).
   const server = createServer(wrap(async (req, res) => {
     const url = new URL(req.url || '/', 'http://localhost'), path = url.pathname, method = req.method || 'GET';
     const boardOrigin = independentBoardOrigin(store);
@@ -323,16 +324,12 @@ export function createControlPlane(options: Options, security: { trustedProxies?
     if (invokesHostedMedia(req.url || '')) return serveHostedMedia(store, req, res);
     if (method === 'GET' && path === '/.well-known/bot-webhook-probe') { respond(res, 200, onboarding.probe(url.searchParams.get('nonce') || '')); return; }
     if (/^\/(dashboard|boards)(\/|$)/.test(path)) {
-      if (boardOrigin) {
-        if (!['GET', 'HEAD'].includes(method)) return fail(404, 'not_found');
+      if (boardOrigin && ['GET', 'HEAD'].includes(method)) {
         res.writeHead(307, { Location: `${boardOrigin}${path}${url.search}` });
         res.end();
         return;
       }
-      if (options.boards) {
-        res.setHeader('Content-Security-Policy', BOARD_SHARED_CSP);
-        if (await options.boards.serve(req, res, url, { independentHost: false })) return;
-      }
+      return fail(404, 'not_found');
     }
     if (req.method === 'GET' && path === '/healthz') { store.get('SELECT 1'); respond(res, 200, { ok: true }); return; }
     // Readiness carries the data condition liveness must not (#771): a deletion answers 200 once its rows commit and
@@ -701,6 +698,7 @@ export function createControlPlane(options: Options, security: { trustedProxies?
     if (mutation && !consoleOnly && (path.startsWith('/api/repositories') || path.startsWith('/api/installations') || path === '/api/settings')) void options.projects?.reconcile().catch(() => {});
     const activatedRepo = method === 'POST' ? /^\/api\/installations\/([1-9]\d*)\/activate$/.exec(path)?.[1] : undefined;
     if (activatedRepo) githubLogin.identity?.scheduleRepositoryMemberSync(activatedRepo);
+    if (method === 'POST' && path === '/api/onboarding/board-origin') options.boards?.seed();
     respond(res, method === 'POST' ? 201 : 200, result);
   }));
   server.requestTimeout = 30_000; server.headersTimeout = 10_000;

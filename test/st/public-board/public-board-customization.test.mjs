@@ -29,9 +29,9 @@ function rawRequest(origin, path, { method = 'GET', headers = {}, body } = {}) {
   });
 }
 
-test('independent public board origin enforces strict Host isolation, zero cookies, console 307 redirects, and probe verification', async t => {
+test('independent public board origin is strictly required (no single-domain fallback), enforces Host isolation, zero cookies, console 307 redirects, and probe verification', async t => {
   let listenerUrl = '';
-  const f = await publicBoardFixture(t, undefined, {}, store => ({
+  const f = await publicBoardFixture(t, undefined, { independentOrigin: false }, store => ({
     publicOrigin: 'https://deploy-bot.example.com',
     onboarding: new Onboarding(store, {
       probe: async raw => {
@@ -43,22 +43,43 @@ test('independent public board origin enforces strict Host isolation, zero cooki
       },
     }),
   }));
-  const { h, boards, admin } = f;
+  const { h, boards, owner, admin } = f;
   listenerUrl = h.webhook;
-  await f.hook('seed-board');
-  await boards.drain();
+  await repository(admin, owner.id, '101');
 
-  // Shared-host compatibility mode (no independent board origin configured):
-  // boards work on console host with frame-ancestors 'none', while custom_app paths (/apps/*) are rejected with 404.
-  const sharedRes = await rawRequest(h.webhook, '/boards/octo/hello/');
-  assert.equal(sharedRes.status, 200);
-  assert.match(String(sharedRes.headers['content-security-policy']), /frame-ancestors 'none'/);
-  const sharedApps = await rawRequest(h.webhook, '/boards/octo/hello/apps/demo/index.html');
-  assert.equal(sharedApps.status, 404);
+  // Without an independent public board origin:
+  // 1) Webhooks & seed do NOT collect snapshots;
+  // 2) Console host rejects all /dashboard/* and /boards/* routes with 404 (zero single-domain fallback);
+  // 3) Enabling a board or triggering manual collection fails with 409 board_origin_required (disabling stays allowed);
+  // 4) Installations API reports board_state='origin_required', board_url=null, board_origin_configured=false.
+  await f.hook('seed-before-origin');
+  boards.seed();
+  await boards.drain();
+  assert.equal(h.store.get('SELECT count(*) n FROM public_board_jobs').n, 0);
+  for (const blockedPath of ['/dashboard/', '/boards/', '/boards/octo/hello/', '/boards/octo/hello/apps/demo/index.html']) {
+    assert.equal((await rawRequest(h.webhook, blockedPath)).status, 404, `unconfigured ${blockedPath}`);
+  }
+  const enableWithoutOrigin = await admin('/api/installations/101/board', 'PATCH', { enabled: true });
+  assert.equal(enableWithoutOrigin.status, 409);
+  assert.equal(enableWithoutOrigin.value.error, 'board_origin_required');
+  const collectWithoutOrigin = await admin('/api/repositories/101/board/collect', 'POST', {});
+  assert.equal(collectWithoutOrigin.status, 409);
+  assert.equal(collectWithoutOrigin.value.error, 'board_origin_required');
+  const listedBefore = (await admin('/api/installations')).value.repositories.find(r => r.id === '101');
+  assert.equal(listedBefore.board_enabled, true);
+  assert.equal(listedBefore.board_state, 'origin_required');
+  assert.equal(listedBefore.board_url, null);
+  assert.equal(listedBefore.board_origin_configured, false);
+  // Turning off visibility stays allowed even without an independent board origin; clear explicit row afterwards to keep default public visibility.
+  assert.equal((await admin('/api/installations/101/board', 'PATCH', { enabled: false })).status, 200);
+  h.store.run("DELETE FROM public_board_settings WHERE repository_id='101'");
 
   // Set console verified public address via real HTTP API first.
   const setConsole = await admin('/api/onboarding/address', 'POST', { origin: 'https://bot.example.com' });
   assert.equal(setConsole.status, 201);
+  // Console public address alone still NEVER enables single-domain board fallback.
+  assert.equal((await rawRequest(h.webhook, '/boards/octo/hello/', { headers: { Host: 'bot.example.com' } })).status, 404);
+  assert.equal((await admin('/api/installations')).value.repositories.find(r => r.id === '101').board_url, null);
 
   // Rejects same hostname as verified console origin OR deployment BOT_PUBLIC_ORIGIN, plus redirects, forged proofs, and malformed URLs.
   const sameHost = await admin('/api/onboarding/board-origin', 'POST', { origin: 'https://bot.example.com' });
@@ -75,11 +96,13 @@ test('independent public board origin enforces strict Host isolation, zero cooki
   assert.equal((await admin('/api/onboarding/board-origin', 'POST', { origin: 'http://boards.example.com' })).value.error, 'public_https_origin_required');
 
   // Verify and save independent board origin via real HTTP API + real probe!
+  // Saving automatically seeds collection for enabled repositories so boards become live immediately after drain.
   const setBoard = await admin('/api/onboarding/board-origin', 'POST', { origin: 'https://boards.example.com' });
   assert.equal(setBoard.status, 201, JSON.stringify(setBoard.value));
   assert.equal(setBoard.value.public_board_origin.origin, 'https://boards.example.com');
   assert.equal(setBoard.value.public_board_origin.source, 'console');
   assert.ok(setBoard.value.public_board_origin.checked_at);
+  await boards.drain();
 
   // Bidirectional check: updating console address to match the saved board origin is rejected!
   const collideConsole = await admin('/api/onboarding/address', 'POST', { origin: 'https://boards.example.com' });
@@ -156,16 +179,24 @@ test('independent public board origin enforces strict Host isolation, zero cooki
   }
   assert.equal((await rawRequest(h.webhook, '/dashboard/', { method: 'POST', headers: boardHeaders })).status, 404);
 
-  // boardStatus / installations API prioritizes the independent board origin in board_url.
+  // boardStatus / installations API reports published state and the independent board origin URL.
   const listed = (await admin('/api/installations')).value.repositories.find(r => r.id === '101');
+  assert.equal(listed.board_state, 'published');
   assert.equal(listed.board_url, 'https://boards.example.com/boards/octo/hello/');
+  assert.equal(listed.board_origin_configured, true);
 
-  // Clearing board origin via API restores shared-host mode cleanly.
+  // Clearing board origin via API immediately stops public board serving (404 on both hosts, zero fallback to console).
   const delRes = await admin('/api/onboarding/board-origin', 'DELETE', {});
   assert.equal(delRes.status, 200);
   assert.equal(delRes.value.public_board_origin.origin, null);
   assert.equal(delRes.value.public_board_origin.source, 'none');
-  assert.equal((await rawRequest(h.webhook, '/boards/octo/hello/', { headers: { Host: 'bot.example.com' } })).status, 200);
+  assert.equal((await rawRequest(h.webhook, '/boards/octo/hello/', { headers: { Host: 'bot.example.com' } })).status, 404);
+  assert.equal((await rawRequest(h.webhook, '/dashboard/', { headers: { Host: 'bot.example.com' } })).status, 404);
+  assert.equal((await rawRequest(h.webhook, '/boards/octo/hello/', { headers: { Host: 'boards.example.com' } })).status, 404);
+  const listedAfterClear = (await admin('/api/installations')).value.repositories.find(r => r.id === '101');
+  assert.equal(listedAfterClear.board_state, 'origin_required');
+  assert.equal(listedAfterClear.board_url, null);
+  assert.equal(listedAfterClear.board_origin_configured, false);
 });
 
 test('project board config API enforces RBAC and optimistic locking, preserves visibility, and propagates settings through real collectors', async t => {
@@ -277,7 +308,7 @@ test('project board config API enforces RBAC and optimistic locking, preserves v
   assert.equal(dashboardConfig.longOpenIssueDays, 12);
   assert.deepEqual(dashboardConfig.internalContributors['octo/hello'], ['alice', 'bob']);
 
-  const boardsIndex = await (await fetch(h.webhook + '/boards/')).text();
+  const boardsIndex = await (await fetch(f.boardOrigin + '/boards/')).text();
   assert.match(boardsIndex, /研发测试看板/);
 
   // Manual re-collect endpoint works for project_admin while enabled.

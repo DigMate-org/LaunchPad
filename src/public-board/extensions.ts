@@ -924,8 +924,8 @@ export function createBoardExtension(
   const sortOrder = input.sort_order === undefined ? 100 : validateBoardExtensionSortOrder(input.sort_order, 'sort_order');
   const enabled = input.enabled === undefined ? true : (typeof input.enabled === 'boolean' ? input.enabled : fail(400, 'invalid_field', 'enabled'));
   const renderMode = input.render_mode === undefined ? 'declarative' : validateBoardExtensionRenderMode(input.render_mode, 'render_mode');
-  if (renderMode === 'custom_app' && enabled && !independentBoardOrigin(store)) {
-    return fail(409, 'board_origin_required_for_custom_app', 'render_mode');
+  if (enabled && !independentBoardOrigin(store)) {
+    return fail(409, 'board_origin_required', 'enabled');
   }
   const triggers = parseBoardExtensionTriggersInput(input.triggers, defaultBoardExtensionTriggers(), 'triggers');
   const runtime = parseBoardExtensionRuntimeInput(input.runtime, defaultBoardExtensionRuntime(), {
@@ -1042,8 +1042,8 @@ export function updateBoardExtension(
       ? (typeof input.enabled === 'boolean' ? input.enabled : fail(400, 'invalid_field', 'enabled'))
       : current.enabled;
     const renderMode = input.render_mode !== undefined ? validateBoardExtensionRenderMode(input.render_mode, 'render_mode') : current.render_mode;
-    if (renderMode === 'custom_app' && enabled && !independentBoardOrigin(store)) {
-      return fail(409, 'board_origin_required_for_custom_app', 'render_mode');
+    if (enabled && !independentBoardOrigin(store)) {
+      return fail(409, 'board_origin_required', 'enabled');
     }
     const triggers = parseBoardExtensionTriggersInput(input.triggers, current.triggers, 'triggers');
     const runtime = parseBoardExtensionRuntimeInput(input.runtime, current.runtime, {

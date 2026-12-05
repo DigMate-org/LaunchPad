@@ -52,15 +52,18 @@ function adminBoardVisibilityCard() {
       }
       const stateText = !board.enabled
         ? '未公开'
-        : board.state === 'published'
-          ? '已公开（已生成快照）'
-          : '已开启公开，等待首次采集';
+        : board.state === 'origin_required'
+          ? '待配置独立看板域名（暂不可访问）'
+          : board.state === 'published'
+            ? '已公开（已生成快照）'
+            : '已开启公开，等待首次采集';
       const visibilityMode = !board.enabled_explicit
         ? '跟随仓库可见性（公开仓默认开启，私有仓默认关闭）'
         : board.enabled ? '已手动开启（包括私有仓显式公开）' : '已手动关闭';
       const urlNode = (() => {
         if (!board.enabled) return '未开启公开访问';
-        if (!board.url) return '尚未配置公网地址，暂无法生成直达链接';
+        if (!origin.origin) return '需先配置独立公开看板域名后才能对外提供看板';
+        if (!board.url) return '暂无法生成直达链接';
         const wrap = element('span', '', 'project-board-url-row');
         const anchor = link(board.url, '打开公开看板 ↗', 'button-link btn-secondary');
         anchor.setAttribute('aria-label', `打开 ${target.repository.full_name} 公开看板`);
@@ -72,7 +75,7 @@ function adminBoardVisibilityCard() {
           const sourceText = origin.source === 'console' ? '控制台已验证' : '环境变量 BOT_PUBLIC_BOARD_ORIGIN';
           return `${origin.origin}（已跨 Origin 隔离，来源：${sourceText}）`;
         }
-        const wrap = element('span', '未配置独立看板域名（复用控制台域名）。');
+        const wrap = element('span', '未配置独立看板域名（必须配置独立域名后才能使用公开看板）。');
         const accessLink = element('a', '前往「全局设置 → 公网与外部接入」配置');
         accessLink.href = '#/settings/access';
         wrap.append(' ', accessLink);
@@ -110,11 +113,12 @@ function adminBoardVisibilityCard() {
           if (!live()) return;
           feedback.textContent = '';
           errLine.textContent = '公开设置保存失败：' + projectBoardErrorMessage(err);
-          toggleBtn.disabled = board.installed !== true;
+          toggleBtn.disabled = board.installed !== true || (!board.enabled && !origin.origin);
         }
       }, board.enabled ? 'quiet destructive' : 'btn-primary');
-      toggleBtn.disabled = board.installed !== true;
+      toggleBtn.disabled = board.installed !== true || (!board.enabled && !origin.origin);
       if (board.installed !== true) toggleBtn.title = '仓库当前不在 GitHub App 安装范围内';
+      else if (!board.enabled && !origin.origin) toggleBtn.title = '需先在「全局设置 → 公网与外部接入」配置公开看板独立域名';
       const configLink = element('a', '调整看板基础配置 →', 'button-link quiet');
       configLink.href = `#/projects/${id}/members?tab=board`;
       actions.append(toggleBtn, configLink);

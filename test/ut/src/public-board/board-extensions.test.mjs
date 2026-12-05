@@ -472,6 +472,40 @@ test('webhook matching, cooldown coalescing, and cron skip-misfire scheduling wo
   store.run(`INSERT INTO installed_repositories(account_id,repository_id,installation_id,full_name,owner_id,owner_login,private,installed,synced_at)
     VALUES('acc1','101','1','octo/hello','10','octo',0,1,'2026-01-01T00:00:00Z')`);
 
+  // Without an independent public board origin, enabling ANY extension (even declarative) fails with 409 board_origin_required,
+  // while saving a disabled draft succeeds and webhook/schedule triggers stay inert.
+  assert.throws(
+    () => createBoardExtension(store, '101', {
+      slug: 'e2e',
+      title: 'E2E',
+      enabled: true,
+      entry_command: 'node collect.mjs',
+      files: [{ path: 'collect.mjs', content: 'console.log("ok")', encoding: 'utf8' }],
+    }, 'u1'),
+    err => err?.status === 409 && err?.code === 'board_origin_required',
+  );
+  const draftWithoutOrigin = createBoardExtension(store, '101', {
+    slug: 'draft-only',
+    title: 'Draft Only',
+    enabled: false,
+    entry_command: 'node collect.mjs',
+    files: [{ path: 'collect.mjs', content: 'console.log("ok")', encoding: 'utf8' }],
+  }, 'u1');
+  assert.equal(draftWithoutOrigin.enabled, false);
+  assert.equal(boardExtensionWebhook(store, 'acc1', 'workflow_run', {
+    action: 'completed',
+    repository: { id: 101 },
+    workflow: { path: '.github/workflows/nightly.yml' },
+    workflow_run: { id: 699, head_branch: 'main', conclusion: 'success', head_sha: 'b'.repeat(40) },
+  }, { now: 100_000 }).length, 0);
+  assert.equal(claimDueExtensionTriggers(store, 200_000).length, 0);
+
+  // Configure independent board origin to unlock enabled extensions and triggers.
+  store.run(
+    "INSERT INTO settings(key, value) VALUES('public_board.origin', ?)",
+    JSON.stringify({ origin: 'https://boards.example.com', checked_at: '2026-01-01T00:00:00Z' }),
+  );
+
   const created = createBoardExtension(store, '101', {
     slug: 'e2e',
     title: 'E2E',
@@ -538,6 +572,10 @@ test('updateBoardExtension updates active version summary on summary-only and sa
   const store = memStore(t);
   store.run(`INSERT INTO accounts(id,name,type,credentials,created_at) VALUES('acc1','App','github_app','{}','2026-01-01T00:00:00Z')`);
   store.run(`INSERT INTO repositories(id,full_name,owner_id,account_id) VALUES('101','octo/hello','10','acc1')`);
+  store.run(
+    "INSERT INTO settings(key, value) VALUES('public_board.origin', ?)",
+    JSON.stringify({ origin: 'https://boards.example.com', checked_at: '2026-01-01T00:00:00Z' }),
+  );
 
   const created = createBoardExtension(store, '101', {
     slug: 'perf',

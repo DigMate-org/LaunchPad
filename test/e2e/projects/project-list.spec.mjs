@@ -210,6 +210,10 @@ test('项目列表：组织可折叠、状态按类别成列对齐、主列表�
     await expect(gateChip).toHaveText(/发布检查未完成|门禁/);
 
     // A board change on the backend reaches the table without a manual reload: the same poll refreshes the board cell.
+    h.store.run(
+      "INSERT OR REPLACE INTO settings(key,value) VALUES('public_board.origin',?)",
+      JSON.stringify({ origin: 'https://boards.example.test', checked_at: new Date().toISOString() }),
+    );
     const boardCell = row('101').locator('.project-cell[data-label="board"]');
     await expect(boardCell).toHaveText('看板已关闭');
     await admin('/api/installations/101/board', 'PATCH', { enabled: true });

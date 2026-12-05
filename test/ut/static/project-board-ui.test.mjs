@@ -60,6 +60,7 @@ function sampleBoardPayload(overrides = {}) {
 test('project board UI maps server error codes cleanly and parses contributor lists', () => {
   const page = loadConsole(scripts, () => [200, {}]);
   assert.match(page.run(`projectBoardErrorMessage({ code: 'board_config_revision_conflict' })`), /版本已变化/);
+  assert.match(page.run(`projectBoardErrorMessage({ code: 'board_origin_required' })`), /公开看板独立域名/);
   assert.match(page.run(`projectBoardErrorMessage({ code: 'at_least_one_tab_required' })`), /至少需要保留 1 个/);
   assert.match(page.run(`projectBoardErrorMessage({ code: 'duplicate_branch_line_key' })`), /标识符不能重复/);
   assert.match(page.run(`accessOriginError({ code: 'board_origin_must_differ_from_console' })`), /不同的主机名/);
@@ -89,19 +90,38 @@ test('project board UI isolates super-admin visibility toggle into admin card an
   };
 
   // Super admin sees visibility toggle and independent-origin settings link exclusively in #/projects/:id/admin.
+  // When no independent board origin is configured: turning OFF remains enabled, while turning ON is disabled with clear hint.
   const adminRoot = await renderFor('super_admin', {
     can_configure: true,
     can_toggle_visibility: true,
+    board: { ...sampleBoardPayload().board, state: 'origin_required', url: null },
     board_origin: { origin: null, source: 'none', saved_origin: null, checked_at: null, deployment_origin: null, console_origin: null },
   }, 'admin');
   const adminText = textOf(adminRoot);
   assert.match(adminText, /关闭公开看板/);
+  assert.match(adminText, /待配置独立看板域名/);
   assert.match(adminText, /前往「全局设置/);
+  const findBtn = (node, label) => {
+    if (node.tagName === 'BUTTON' && node.textContent.trim() === label) return node;
+    for (const c of node.children || []) { const hit = findBtn(c, label); if (hit) return hit; }
+    return null;
+  };
+  assert.equal(findBtn(adminRoot, '关闭公开看板')?.disabled, false);
+
+  const adminOffNoOrigin = await renderFor('super_admin', {
+    can_configure: true,
+    can_toggle_visibility: true,
+    board: { ...sampleBoardPayload().board, enabled: false, state: 'off', url: null },
+    board_origin: { origin: null, source: 'none', saved_origin: null, checked_at: null, deployment_origin: null, console_origin: null },
+  }, 'admin');
+  assert.equal(findBtn(adminOffNoOrigin, '开启公开看板')?.disabled, true);
 
   // Ordinary project board tab (members?tab=board) has NO visibility toggle and NO super-admin nagging banner for project_admin or super_admin.
+  // Without independent board origin, manual collect is disabled while basic config remains editable.
   const memberRoot = await renderFor('project_admin', {
     can_configure: true,
     can_toggle_visibility: false,
+    board: { ...sampleBoardPayload().board, state: 'origin_required', url: null },
     board_origin: { origin: null, source: 'none', saved_origin: null, checked_at: null, deployment_origin: null, console_origin: null },
   }, 'project');
   const memberText = textOf(memberRoot);
@@ -109,6 +129,7 @@ test('project board UI isolates super-admin visibility toggle into admin card an
   assert.doesNotMatch(memberText, /前往「全局设置/);
   assert.doesNotMatch(memberText, /公开可见性开关由平台超级管理员管理/);
   assert.match(memberText, /立即重新采集/);
+  assert.equal(findBtn(memberRoot, '立即重新采集')?.disabled, true);
   assert.match(memberText, /保存看板配置/);
   assert.equal(memberRoot.querySelector('fieldset').disabled, false);
 
@@ -184,6 +205,7 @@ test('project board extensions UI maps extension error codes, renders extension 
     return [200, {}];
   });
 
+  assert.match(page.run(`boardExtensionErrorMessage({ code: 'board_origin_required' })`), /公开看板独立域名/);
   assert.match(page.run(`boardExtensionErrorMessage({ code: 'board_origin_required_for_custom_app' })`), /独立公开看板域名/);
   assert.match(page.run(`boardExtensionErrorMessage({ code: 'board_extension_secret_in_source' })`), /疑似密钥/);
   assert.match(page.run(`boardExtensionErrorMessage({ code: 'board_output_presigned_url_blocked' })`), /预签名 URL/);

@@ -727,8 +727,8 @@ export async function runBoardExtension(
   const entryCommand = req.draft?.entry_command ?? versionView.entry_command;
   const bundleFiles: BoardExtensionFile[] = req.draft?.files ?? versionView.files ?? [];
 
-  if (req.mode === 'publish' && renderMode === 'custom_app' && !independentBoardOrigin(store)) {
-    return fail(409, 'board_origin_required_for_custom_app');
+  if (req.mode === 'publish' && !independentBoardOrigin(store)) {
+    return fail(409, 'board_origin_required');
   }
   if (
     req.mode === 'publish'
@@ -1189,7 +1189,7 @@ export async function runBoardExtension(
             outputBytes: totalOutBytes,
             outputFiles: outFiles.length,
             logExcerpt,
-            errorCode: 'board_origin_required_for_custom_app',
+            errorCode: 'board_origin_required',
             errorMessage: 'Publishing HTML/sub-page assets under pages/ requires an independent public-board origin.',
           });
         }

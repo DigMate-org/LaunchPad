@@ -10,7 +10,8 @@ const boardExtensionErrorHints = {
   board_extension_version_not_found: '指定的扩展版本不存在。',
   board_extension_run_not_found: '指定的采集运行记录不存在。',
   board_extension_run_in_progress: '该扩展当前已有正式采集任务正在执行，请稍后再试。',
-  board_origin_required_for_custom_app: '启用自定义静态子应用（custom_app）或发布 pages/*.html 报告前，须先在「全局设置 → 公网接入」配置独立公开看板域名。',
+  board_origin_required: '需先由超级管理员在「全局设置 → 公网与外部接入」配置公开看板独立域名后，才能启用或发布看板扩展。',
+  board_origin_required_for_custom_app: '启用自定义静态子应用（custom_app）或发布 pages/*.html 报告前，须先在「全局设置 → 公网与外部接入」配置独立公开看板域名。',
   board_github_read_requires_github_app: '签发单仓只读 GitHub 令牌仅支持 GitHub App 接入的仓库。',
   board_extension_secret_in_source: '检测到脚本源码或入口命令包含疑似密钥、私钥或预签名 URL，已拦截保存；请改用项目密钥环境并通过 bot-secret 读取。',
   board_extension_output_limit_super_admin_only: '项目管理员的输出体积上限为 20 MiB；如需提高至 100 MiB 请联系超级管理员调整。',
@@ -589,7 +590,7 @@ function projectBoardExtensionsSection(ctx) {
     box.append(headRow);
 
     if (!hasIndependentOrigin) {
-      box.append(note('当前未配置独立公开看板域名：声明式扩展（declarative）可正常启用发布；自定义静态子应用（custom_app）需先配置独立域名。'));
+      box.append(note('当前未配置独立公开看板域名：可先保存停用草稿并试跑（dry_run）；须先由超级管理员在「全局设置 → 公网与外部接入」配置独立公开看板域名后，才能启用或发布扩展。'));
     }
     if (flashText) {
       const p = element('p', flashText, 'view-success flash');
@@ -688,8 +689,9 @@ function projectBoardExtensionsSection(ctx) {
             pubBtn.disabled = false;
           }
         }, 'btn-secondary');
-        pubBtn.disabled = !board.enabled || !ext.enabled;
-        if (!board.enabled) pubBtn.title = '请先开启项目公开看板';
+        pubBtn.disabled = !hasIndependentOrigin || !board.enabled || !ext.enabled;
+        if (!hasIndependentOrigin) pubBtn.title = '请先配置公开看板独立域名';
+        else if (!board.enabled) pubBtn.title = '请先开启项目公开看板';
         else if (!ext.enabled) pubBtn.title = '请先启用该扩展';
         actions.append(pubBtn);
 
@@ -753,7 +755,7 @@ function projectBoardExtensionsSection(ctx) {
       slug: isEdit ? activeDetail.slug : '',
       title: isEdit ? activeDetail.title : '',
       sort_order: isEdit ? activeDetail.sort_order : 100,
-      enabled: isEdit ? activeDetail.enabled : true,
+      enabled: isEdit ? activeDetail.enabled : hasIndependentOrigin,
       render_mode: isEdit ? activeDetail.render_mode : 'declarative',
       entry_command: isEdit ? activeDetail.current_version.entry_command : defaultTpl.entry_command,
       summary: isEdit ? (activeDetail.current_version.summary || '') : 'Initial version',
@@ -867,7 +869,7 @@ function projectBoardExtensionsSection(ctx) {
 
     const renderModeSelect = document.createElement('select');
     renderModeSelect.name = 'ext_render_mode';
-    for (const [val, text] of [['declarative', '声明式页签（launchpad.board-tab/v1）'], ['custom_app', '自定义静态子应用（app/index.html，需独立域名）']]) {
+    for (const [val, text] of [['declarative', '声明式页签（launchpad.board-tab/v1）'], ['custom_app', '自定义静态子应用（app/index.html）']]) {
       const opt = document.createElement('option');
       opt.value = val;
       opt.textContent = text;
@@ -877,8 +879,8 @@ function projectBoardExtensionsSection(ctx) {
 
     const customAppHint = element('p', '', 'muted');
     const syncCustomAppHint = () => {
-      if (state.render_mode === 'custom_app' && !hasIndependentOrigin) {
-        customAppHint.textContent = '提示：当前未配置独立公开看板域名，custom_app 扩展须先设为停用保存，或先在「全局设置 → 公网接入」配置独立看板域名后再启用。';
+      if (!hasIndependentOrigin) {
+        customAppHint.textContent = '提示：当前未配置独立公开看板域名，新建或保存扩展时请先取消勾选「启用该扩展页签」保存为停用草稿，或先在「全局设置 → 公网与外部接入」配置独立看板域名后再启用。';
       } else {
         customAppHint.textContent = '';
       }

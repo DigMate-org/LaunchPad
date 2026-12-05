@@ -181,9 +181,9 @@ export function boardOriginView(store: Store): BoardOriginView {
 export function independentBoardOrigin(store: Store): string | undefined {
   return boardOriginView(store).origin || undefined;
 }
-/** Preferred origin for public board URLs: independent board origin first, then the verified console public origin. */
+/** Preferred origin for public board URLs: requires an independent board origin (never falls back to the console origin). */
 export function effectiveBoardOrigin(store: Store): string {
-  return independentBoardOrigin(store) || publicOrigin(store);
+  return independentBoardOrigin(store) || '';
 }
 /** Saved publication choices persist; only repositories without an explicit visibility choice use visibility defaults. */
 export function publishedRepositories(store: Store): Row[] {
@@ -211,9 +211,12 @@ export function publishedRepositories(store: Store): Row[] {
 /** Live publication state, independent of project activation and cached integration checks. */
 export function boardStatus(store: Store, repositoryId: string) {
   const row = publishedRepositories(store).find(repo => String(repo.repository_id) === repositoryId);
-  const origin = effectiveBoardOrigin(store);
-  return { enabled: !!row, state: !row ? 'off' : row.active_path ? 'published' : 'collecting',
-    url: row && origin ? boardLocation(origin, String(row.full_name)).url : null };
+  const origin = independentBoardOrigin(store);
+  return {
+    enabled: !!row,
+    state: !row ? 'off' : !origin ? 'origin_required' : row.active_path ? 'published' : 'collecting',
+    url: row && origin ? boardLocation(origin, String(row.full_name)).url : null,
+  };
 }
 export function queueBoard(store: Store, accountId: string, repositoryId: string, options: QueueBoardOptions = {}): void {
   const cooldownMs = resolveBoardCooldownMs(store, options.cooldownMs);
@@ -262,7 +265,7 @@ export function boardWebhook(store: Store, accountId: string, event: string, pay
   if (typeof repo.private === 'boolean') store.run('UPDATE installed_repositories SET private=? WHERE repository_id=?', Number(repo.private), installed.repository_id);
   const scopes = classifyBoardWebhook(event, payload) ?? (becamePublic ? ['all'] : null);
   if (!scopes) return;
-  if (publishedRepositories(store).some(row => row.account_id === accountId && row.repository_id === installed.repository_id)) {
+  if (independentBoardOrigin(store) && publishedRepositories(store).some(row => row.account_id === accountId && row.repository_id === installed.repository_id)) {
     queueBoard(store, accountId, String(installed.repository_id), { ...options, scopes });
   }
 }

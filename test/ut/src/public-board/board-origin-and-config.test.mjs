@@ -25,6 +25,7 @@ import {
   boardOriginView,
   boardStatus,
   configurePublicBoard,
+  effectiveBoardOrigin,
   independentBoardOrigin,
   publishedRepositories,
 } from '../../../../dist/public-board/state.js';
@@ -253,15 +254,28 @@ test('upgrading legacy public_board_settings preserves explicit visibility and s
   store.run("UPDATE installed_repositories SET private=1 WHERE repository_id='303'");
   assert.deepEqual(publishedRepositories(store).map(r => String(r.repository_id)), ['101']);
 
-  // Independent board origin priority: console setting overrides env deployment origin; boardStatus prefers it over onboarding.public.
+  // Without an independent board origin, public boards NEVER fall back to onboarding.public:
+  // effectiveBoardOrigin stays empty and boardStatus reports state='origin_required' with url=null.
   store.run("INSERT INTO settings VALUES('onboarding.public',?)", JSON.stringify({ origin: 'https://bot.example.com' }));
+  assert.equal(independentBoardOrigin(store), undefined);
+  assert.equal(effectiveBoardOrigin(store), '');
+  assert.deepEqual(boardStatus(store, '101'), { enabled: true, state: 'origin_required', url: null });
+  assert.deepEqual(boardStatus(store, '202'), { enabled: false, state: 'off', url: null });
+
+  // Independent board origin priority: console setting overrides env deployment origin; boardStatus uses independent origin only.
   configurePublicBoard(store, { publicBoardOrigin: 'https://env-boards.example.com' });
   assert.equal(independentBoardOrigin(store), 'https://env-boards.example.com');
+  assert.equal(effectiveBoardOrigin(store), 'https://env-boards.example.com');
   assert.equal(boardOriginView(store).source, 'deployment');
-  assert.equal(boardStatus(store, '101').url, 'https://env-boards.example.com/boards/octo/explicit-on/');
+  assert.deepEqual(boardStatus(store, '101'), {
+    enabled: true,
+    state: 'collecting',
+    url: 'https://env-boards.example.com/boards/octo/explicit-on/',
+  });
 
   store.run("INSERT INTO settings VALUES('public_board.origin',?)", JSON.stringify({ origin: 'https://saved-boards.example.com', checked_at: now }));
   assert.equal(independentBoardOrigin(store), 'https://saved-boards.example.com');
+  assert.equal(effectiveBoardOrigin(store), 'https://saved-boards.example.com');
   assert.equal(boardOriginView(store).source, 'console');
   assert.equal(boardStatus(store, '101').url, 'https://saved-boards.example.com/boards/octo/explicit-on/');
 

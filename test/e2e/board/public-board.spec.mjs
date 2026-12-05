@@ -11,7 +11,7 @@ test('public dashboard and repository board show generic data without console lo
   const cleanup = [], f = await publicBoardFixture({ after: fn => cleanup.push(fn) });
   const errors = []; page.on('pageerror', error => errors.push(error.message));
   // The browser and collectors use only this test's local services.
-  await page.route('**/*', route => new URL(route.request().url()).hostname === '127.0.0.1' ? route.continue() : route.abort());
+  await page.route('**/*', route => ['127.0.0.1', 'localhost'].includes(new URL(route.request().url()).hostname) ? route.continue() : route.abort());
   const capture = async (name, focus) => {
     for (const [width, height] of [[1440, 900], [390, 844]]) {
       await page.setViewportSize({ width, height });
@@ -26,7 +26,7 @@ test('public dashboard and repository board show generic data without console lo
     scheduledNightly(f.state);
     await f.hook('browser-first'); await f.boards.drain();
     await page.setViewportSize({ width: 1440, height: 900 });
-    await page.goto(f.h.webhook + '/dashboard/');
+    await page.goto(f.boardOrigin + '/dashboard/');
     const repoLink = page.getByRole('link', { name: /octo\/hello/ }).first();
     await expect(repoLink).toBeVisible();
     await expect(page.locator('a[href*="github.io"]')).toHaveCount(0);
@@ -34,19 +34,19 @@ test('public dashboard and repository board show generic data without console lo
     const sidebar = page.locator('[data-sidebar="sidebar"]').first();
     for (const text of ['质量门禁', '接入门禁']) await expect(sidebar.getByText(text, { exact: true })).toHaveCount(0);
     await capture('dashboard');
-    await page.goto(f.h.webhook + '/dashboard/#/about');
+    await page.goto(f.boardOrigin + '/dashboard/#/about');
     await expect(page.locator('main').getByText('单仓看板', { exact: true })).toBeVisible();
     await expect(page.getByRole('link', { name: 'docker/control-plane.Dockerfile' })).toHaveAttribute('href', 'https://github.com/agent-CI-Infra/bot/blob/main/docker/control-plane.Dockerfile');
     await expect(page.getByText('质量门禁')).toHaveCount(0);
     await capture('about');
     for (const route of ['gate', 'gate-onboarding', 'sign-in', 'tasks', 'users', 'chats', 'apps', 'settings']) {
-      await page.goto(f.h.webhook + `/dashboard/#/${route}`);
+      await page.goto(f.boardOrigin + `/dashboard/#/${route}`);
       await expect(page.getByRole('link', { name: /octo\/hello/ })).toHaveCount(0);
       await expect(page.getByRole('heading', { level: 1 }).first()).not.toHaveText(/门禁|Sign in|Tasks|Users|Chats|Apps|Settings/);
     }
-    await page.goto(f.h.webhook + '/dashboard/');
+    await page.goto(f.boardOrigin + '/dashboard/');
     await page.getByRole('link', { name: '单仓看板', exact: true }).click();
-    await expect(page).toHaveURL(f.h.webhook + '/boards/');
+    await expect(page).toHaveURL(f.boardOrigin + '/boards/');
     await page.locator('a.card').click();
     await expect(page.locator('#repo-link')).toHaveText('octo/hello');
     await expect(page.locator('#tabs a')).toHaveText(['总览', 'Issue', 'PR', 'CI']);
@@ -94,7 +94,7 @@ test('the Actions calendar shows run details and keeps the date a reader scrolle
       await route.fulfill({ json: legacy });
     }, { times: 1 });
     await page.setViewportSize({ width: 1440, height: 900 });
-    await page.goto(f.h.webhook + '/boards/');
+    await page.goto(f.boardOrigin + '/boards/');
     await page.locator('a.card').click();
     await page.locator('[data-tab="ci"]').click();
     await expect(page.locator('[data-tab="ci"]')).toHaveAttribute('aria-current', 'page');
@@ -227,7 +227,7 @@ test('project board settings customize title, branch lines, thresholds and tab v
   const f = await publicBoardFixture(
     { after: fn => cleanup.push(fn) },
     undefined,
-    {},
+    { independentOrigin: false },
     store => ({
       onboarding: new Onboarding(store, {
         probe: async url => {
@@ -285,14 +285,24 @@ test('project board settings customize title, branch lines, thresholds and tab v
     const boardOriginCard = page.locator('#settings-panel .side-card').filter({
       has: page.getByRole('heading', { name: '公开看板独立域名', exact: true }),
     });
-    await expect(boardOriginCard).toContainText('未配置（复用控制台域名）');
+    await expect(boardOriginCard).toContainText('未配置（公开看板未启用）');
+    // Without an independent board origin, console host serves 404 on board paths (no single-domain fallback).
+    expect((await fetch(f.h.webhook + '/boards/octo/hello/')).status).toBe(404);
     await boardOriginCard.getByLabel('公开看板独立 HTTPS 域名', { exact: true }).fill('https://boards.example.com');
     await boardOriginCard.getByRole('button', { name: '检查并保存', exact: true }).click();
     await expect(boardOriginCard).toContainText('https://boards.example.com');
     await expect(boardOriginCard).toContainText('控制台已验证地址');
     await boardOriginCard.getByRole('button', { name: '清除独立域名', exact: true }).click();
     await page.getByRole('dialog').getByRole('button', { name: '清除', exact: true }).click();
-    await expect(boardOriginCard).toContainText('未配置（复用控制台域名）');
+    await expect(boardOriginCard).toContainText('未配置（公开看板未启用）');
+    expect((await fetch(f.h.webhook + '/boards/octo/hello/')).status).toBe(404);
+
+    // Point independent board origin at local http://localhost:<port> so the browser can exercise the live public board.
+    const localBoardOrigin = f.h.webhook.replace('://127.0.0.1:', '://localhost:');
+    f.h.store.run(
+      "INSERT OR REPLACE INTO settings(key, value) VALUES('public_board.origin', ?)",
+      JSON.stringify({ origin: localBoardOrigin, checked_at: new Date().toISOString() }),
+    );
 
     // 2. Super admin customizes project board settings on #/projects/101/members?tab=board (legacy #/projects/101/board redirects).
     await page.goto(f.h.admin + '/#/projects/101/board');
@@ -338,13 +348,13 @@ test('project board settings customize title, branch lines, thresholds and tab v
 
     // 3. Single-repo public board & /boards/ index render max-length title_label without horizontal overflow at 390px and 1440px,
     // plus customized tab order/visibility, branch lines, and legacy 404 manifest fallback.
-    await page.goto(f.h.webhook + '/boards/');
+    await page.goto(localBoardOrigin + '/boards/');
     await expect(page.locator('.card .label')).toHaveText(maxTitle);
     for (const [width, height] of [[390, 844], [1440, 900]]) {
       await page.setViewportSize({ width, height });
       expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `boards-index-${width}`).toBe(true);
     }
-    await page.goto(f.h.webhook + '/boards/octo/hello/');
+    await page.goto(localBoardOrigin + '/boards/octo/hello/');
     await expect(page.locator('.brand-title')).toHaveText(`${maxTitle} · GitHub 状态看板`);
     await expect(page.locator('#tabs a')).toHaveText(['CI', '总览', 'PR']);
     await expect(page.locator('[data-tab="ci"]')).toHaveAttribute('aria-current', 'page');
@@ -357,13 +367,13 @@ test('project board settings customize title, branch lines, thresholds and tab v
     }
 
     // Navigating to a hidden tab hash snaps cleanly to the first enabled tab (#ci).
-    await page.goto(f.h.webhook + '/boards/octo/hello/#issues');
+    await page.goto(localBoardOrigin + '/boards/octo/hello/#issues');
     await expect(page.locator('[data-tab="ci"]')).toHaveAttribute('aria-current', 'page');
     await expect(page).toHaveURL(/#ci$/);
 
     // Legacy snapshot fallback: when manifest.json returns 404, all 4 built-in tabs still render cleanly.
     await page.route('**/data/manifest.json?*', route => route.fulfill({ status: 404, body: 'not found' }), { times: 1 });
-    await page.goto(f.h.webhook + '/boards/octo/hello/');
+    await page.goto(localBoardOrigin + '/boards/octo/hello/');
     await expect(page.locator('#tabs a')).toHaveText(['总览', 'Issue', 'PR', 'CI']);
 
     // 4. project_admin can manage basic config and reset defaults, but sees no visibility toggle or global settings link.
@@ -590,8 +600,8 @@ test('console multi-file board extension editor and single-repo launchpad.board-
     await writeFile(join(extDir, 'tab.json'), JSON.stringify(tabDoc), 'utf8');
     await f.boards.syncManifestAndPruneExtension('101');
 
-    // 3. Open the public board directly at #e2e and verify dynamic tab nav, all 5 components, interactive controls, and mobile layout.
-    await page.goto(f.h.webhook + '/boards/octo/hello/#e2e');
+    // 3. Open the public board directly at #e2e on the independent board origin and verify dynamic tab nav, all 5 components, interactive controls, and mobile layout.
+    await page.goto(f.boardOrigin + '/boards/octo/hello/#e2e');
     await expect(page.locator('#tabs a[data-tab="e2e"]')).toHaveText('E2E 回归');
     await expect(page.locator('#tabs a[data-tab="e2e"]')).toHaveAttribute('aria-current', 'page');
     const panel = page.locator('#tab-e2e');
@@ -796,12 +806,13 @@ test('custom_app static sub-app renders in adaptive same-origin iframe on indepe
     await page.goto(`${boardOrigin}/boards/octo/hello/apps/prod-metrics/pages/report.html`);
     await expect(page.locator('#detail-ok')).toHaveText('report-ready');
 
-    // 10. Clearing the independent board origin immediately fails closed on shared host: no iframe, clear warning, and /apps/* 404.
+    // 10. Clearing the independent board origin immediately returns 404 across ALL board routes (zero single-domain fallback).
     f.h.store.run("DELETE FROM settings WHERE key='public_board.origin'");
-    await page.goto(`${f.h.webhook}/boards/octo/hello/#prod-metrics`);
-    await expect(page.locator('#tab-prod-metrics')).toContainText('需要独立公开看板域名');
-    await expect(page.locator('iframe[data-ext-app-frame="prod-metrics"]')).toHaveCount(0);
-    expect((await f.get('/boards/octo/hello/apps/prod-metrics/index.html')).status).toBe(404);
+    const clearedBoardRes = await page.goto(`${f.h.webhook}/boards/octo/hello/#prod-metrics`);
+    expect(clearedBoardRes?.status()).toBe(404);
+    expect((await fetch(`${boardOrigin}/boards/octo/hello/`)).status).toBe(404);
+    expect((await fetch(`${boardOrigin}/boards/octo/hello/apps/prod-metrics/index.html`)).status).toBe(404);
+    expect((await fetch(`${f.h.webhook}/dashboard/`)).status).toBe(404);
 
     expect(errors).toEqual([]);
   } finally { for (const fn of cleanup.reverse()) await fn(); }

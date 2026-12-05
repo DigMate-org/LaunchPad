@@ -77,7 +77,12 @@ test('the table names the permission state and keeps the gate, permission and bo
   page.run('updatePermissionBadges(' + JSON.stringify(rows) + ')');
   assert.equal(permission('102').textContent, '正常');
   // The board chip follows a backend change without a manual reload: the same poll that refreshes the task count.
-  rows = rows.map(row => row.id === '101' ? { ...row, board_enabled: true, board_state: 'published' } : row);
+  rows = rows.map(row => row.id === '101' ? { ...row, board_enabled: true, board_state: 'origin_required', board_url: null, board_origin_configured: false } : row);
+  await page.run('refreshProjectActivity()');
+  const waitingChip = cell('101', 'board').querySelector('[data-board-status]');
+  assert.equal(waitingChip.textContent, '待配看板域名');
+  assert.notEqual(waitingChip.tagName, 'A');
+  rows = rows.map(row => row.id === '101' ? { ...row, board_enabled: true, board_state: 'published', board_url: 'https://boards.example.com/boards/fixture/project-101/', board_origin_configured: true } : row);
   await page.run('refreshProjectActivity()');
   assert.equal(cell('101', 'board').querySelector('[data-board-status]').textContent, '查看看板');
 });

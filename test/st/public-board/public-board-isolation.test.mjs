@@ -11,7 +11,7 @@ import { publicBoardFixture } from '../../fixtures/public-board-fixtures.mjs';
 // every repository that is still readable, and the aggregate names the repository it could not read
 // instead of quietly presenting it as a board with no data.
 test('one unreadable snapshot does not take the dashboard or the board index down with it', async t => {
-  const { h, boards, state, hook, get, owner } = await publicBoardFixture(t);
+  const { h, boards, state, hook, get, owner, boardOrigin } = await publicBoardFixture(t);
   state.stars = 7;
   assert.equal((await hook('publish')).status, 200);
   await boards.drain();
@@ -45,7 +45,7 @@ test('one unreadable snapshot does not take the dashboard or the board index dow
   assert.deepEqual(config.data.unavailable, [{ repository: 'octo/broken', file: 'config.json', reason: 'invalid_json' }],
     'a truncated document is reported as invalid JSON, not as a read failure');
 
-  const boardsPage = await fetch(h.webhook + '/boards/');
+  const boardsPage = await fetch(boardOrigin + '/boards/');
   assert.equal(boardsPage.status, 200);
   const html = await boardsPage.text();
   assert.match(html, /\/boards\/octo\/hello\//);

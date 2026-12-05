@@ -24,8 +24,12 @@ test('snapshot, history and dashboard data retain diagnostic text and mask only 
 });
 
 test('verified deliveries update both public contracts through the real local collectors on the webhook listener', async t => {
-  const { h, boards, state, hook, get } = await publicBoardFixture(t);
-  for (const path of ['/dashboard/', '/boards/octo/hello/']) assert.equal((await fetch(h.webhook + path)).status, 200);
+  const { h, boards, state, hook, get, boardOrigin } = await publicBoardFixture(t);
+  for (const path of ['/dashboard/', '/boards/octo/hello/']) assert.equal((await fetch(boardOrigin + path)).status, 200);
+  // Console host redirects board paths to the independent board origin (never serves them directly).
+  const redirected = await fetch(h.webhook + '/dashboard/', { redirect: 'manual' });
+  assert.equal(redirected.status, 307);
+  assert.equal(redirected.headers.get('location'), boardOrigin + '/dashboard/');
   // The console shares the listener; public boards need no session, while its API still does.
   assert.equal((await fetch(h.webhook + '/api/users')).status, 401);
   assert.equal((await hook('bad', { 'X-Hub-Signature-256': 'sha256=' + '0'.repeat(64) })).status, 401);
@@ -49,10 +53,10 @@ test('verified deliveries update both public contracts through the real local co
   for (const path of ['/dashboard/data/gate/index.json', '/dashboard/data/gate/octo/hello.json', '/boards/octo/hello/data/e2e/index.json', '/boards/octo/hello/e2e/1/index.html'])
     assert.equal((await get(path)).status, 404, path);
   assert.equal((await get('/dashboard/data/octo/hello/latest.json')).data.repo.stars, 1);
-  const html = await (await fetch(h.webhook + '/dashboard/')).text();
-  for (const asset of [...html.matchAll(/(?:src|href)="(\/dashboard\/[^"#]+)"/g)].map(m => m[1])) assert.equal((await fetch(h.webhook + asset)).status, 200, asset);
-  assert.equal((await fetch(h.webhook + '/boards/octo/hello/.sync/state.json')).status, 404);
-  assert.equal((await fetch(h.webhook + '/boards/octo/hello/data/%2e%2e/secret.json')).status, 404);
+  const html = await (await fetch(boardOrigin + '/dashboard/')).text();
+  for (const asset of [...html.matchAll(/(?:src|href)="(\/dashboard\/[^"#]+)"/g)].map(m => m[1])) assert.equal((await fetch(boardOrigin + asset)).status, 200, asset);
+  assert.equal((await fetch(boardOrigin + '/boards/octo/hello/.sync/state.json')).status, 404);
+  assert.equal((await fetch(boardOrigin + '/boards/octo/hello/data/%2e%2e/secret.json')).status, 404);
   const generation = job.generation;
   assert.equal((await hook('first')).value.duplicate, true);
   assert.equal(h.store.get('SELECT generation FROM public_board_jobs').generation, generation);
@@ -116,11 +120,11 @@ test('installation seeds initial collection and repositories without CI still ge
 });
 
 test('private exports stay absent until explicit local consent and are withdrawn immediately on uninstall', async t => {
-  const { h, boards, admin, state, hook, get } = await publicBoardFixture(t);
+  const { h, boards, admin, state, hook, get, boardOrigin } = await publicBoardFixture(t);
   state.private = true; h.store.run('UPDATE installed_repositories SET private=1');
   await hook('private-unapproved'); boards.seed(); await boards.drain();
   assert.equal(h.store.get('SELECT count(*) n FROM public_board_jobs').n, 0);
-  assert.equal((await fetch(h.webhook + '/boards/octo/hello/')).status, 404);
+  assert.equal((await fetch(boardOrigin + '/boards/octo/hello/')).status, 404);
   assert.deepEqual((await get('/dashboard/data/index.json')).data.repos, []);
   assert.equal((await admin('/api/installations/101/board', 'PATCH', { enabled: true })).status, 200);
   await hook('private-approved'); await boards.drain();
@@ -128,7 +132,7 @@ test('private exports stay absent until explicit local consent and are withdrawn
   assert.equal((await get('/dashboard/data/index.json')).data.repos.length, 1);
   assert.ok(!state.requests.some(r => r.path.includes('/dashboard') || r.path.endsWith('/pulls') && r.method === 'POST'));
   h.store.run('UPDATE installed_repositories SET installed=0');
-  assert.equal((await fetch(h.webhook + '/boards/octo/hello/data/snapshot.json')).status, 404);
+  assert.equal((await fetch(boardOrigin + '/boards/octo/hello/data/snapshot.json')).status, 404);
   assert.deepEqual((await get('/dashboard/data/index.json')).data.repos, []);
 });
 

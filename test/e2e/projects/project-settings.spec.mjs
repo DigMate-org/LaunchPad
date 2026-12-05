@@ -48,6 +48,14 @@ test('settings preserve a draft across refresh and save errors, with separate co
     await expect(danger.getByRole('button', { name: '禁用项目', exact: true })).toBeEnabled();
     const visibility = page.getByTestId('admin-board-visibility');
     const publish = visibility.getByRole('button', { name: '开启公开看板', exact: true });
+    // Without an independent public-board origin, enabling the board stays disabled.
+    await expect(publish).toBeDisabled();
+    f.h.store.run(
+      "INSERT OR REPLACE INTO settings(key,value) VALUES('public_board.origin',?)",
+      JSON.stringify({ origin: 'https://boards.example.test', checked_at: new Date().toISOString() }),
+    );
+    await page.getByRole('button', { name: '刷新项目设置', exact: true }).click();
+    await expect(publish).toBeEnabled();
     await publish.click(); await expect(dialog).toContainText('私有仓');
     await dialog.getByRole('button', { name: '取消', exact: true }).click(); await expect(publish).toBeVisible();
     await publish.click(); await dialog.getByRole('button', { name: '开启公开看板', exact: true }).click();

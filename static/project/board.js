@@ -28,6 +28,7 @@ const projectBoardErrorHints = {
   at_least_one_tab_required: '至少需要保留 1 个显示的内置页签。',
   invalid_builtin_tabs: '内置页签配置无效，请刷新页面后重试。',
   board_not_enabled: '公开看板尚未开启，请先由超级管理员开启公开看板后再触发采集。',
+  board_origin_required: '需先由超级管理员在「全局设置 → 公网与外部接入」配置公开看板独立域名后才能使用公开看板。',
   repository_not_installed: '该仓库当前不在安装范围内，无法修改公开状态。',
   capability_forbidden: '只有超级管理员或本项目管理员可以修改看板配置。',
   repository_forbidden: '无权访问该项目的看板设置。',
@@ -122,9 +123,11 @@ function projectBoardSection({ showVisibilityToggle = false } = {}) {
     const statusCard = card('公开状态与访问入口', 'h2');
     const stateText = !board.enabled
       ? '未公开'
-      : board.state === 'published'
-        ? '已公开（已生成快照）'
-        : '已开启公开，等待首次采集';
+      : board.state === 'origin_required'
+        ? '待配置独立看板域名（暂不可访问）'
+        : board.state === 'published'
+          ? '已公开（已生成快照）'
+          : '已开启公开，等待首次采集';
     const visibilityMode = !board.enabled_explicit
       ? '跟随仓库可见性（公开仓默认开启，私有仓默认关闭）'
       : board.enabled
@@ -132,7 +135,8 @@ function projectBoardSection({ showVisibilityToggle = false } = {}) {
         : '已手动关闭';
     const urlNode = (() => {
       if (!board.enabled) return '未开启公开访问';
-      if (!board.url) return '尚未配置公网地址，暂无法生成公开看板直达链接';
+      if (!origin.origin) return '需先配置独立公开看板域名后才能对外提供看板';
+      if (!board.url) return '暂无法生成公开看板直达链接';
       const wrap = element('span', '', 'project-board-url-row');
       const anchor = link(board.url, '打开公开看板 ↗', 'button-link btn-secondary');
       anchor.setAttribute('aria-label', `打开 ${target.repository.full_name} 公开看板`);
@@ -144,7 +148,7 @@ function projectBoardSection({ showVisibilityToggle = false } = {}) {
         const sourceText = origin.source === 'console' ? '控制台已验证' : '环境变量 BOT_PUBLIC_BOARD_ORIGIN';
         return `${origin.origin}（已跨 Origin 隔离，来源：${sourceText}）`;
       }
-      const wrap = element('span', '未配置独立看板域名（当前复用控制台域名提供公开看板）。');
+      const wrap = element('span', '未配置独立看板域名（必须配置独立域名后才能使用公开看板）。');
       if (canToggle) {
         const accessLink = element('a', '前往「全局设置 → 公网与外部接入」配置');
         accessLink.href = '#/settings/access';
@@ -193,11 +197,12 @@ function projectBoardSection({ showVisibilityToggle = false } = {}) {
           if (!live()) return;
           actionFeedback.textContent = '';
           actionError.textContent = '公开设置保存失败：' + projectBoardErrorMessage(err);
-          toggleBtn.disabled = board.installed !== true;
+          toggleBtn.disabled = board.installed !== true || (!board.enabled && !origin.origin);
         }
       }, board.enabled ? 'quiet destructive' : 'btn-primary');
-      toggleBtn.disabled = board.installed !== true;
+      toggleBtn.disabled = board.installed !== true || (!board.enabled && !origin.origin);
       if (board.installed !== true) toggleBtn.title = '仓库当前不在 GitHub App 安装范围内';
+      else if (!board.enabled && !origin.origin) toggleBtn.title = '需先在「全局设置 → 公网与外部接入」配置公开看板独立域名';
       statusActions.append(toggleBtn);
     }
 
@@ -214,9 +219,13 @@ function projectBoardSection({ showVisibilityToggle = false } = {}) {
           if (!live()) return;
           actionFeedback.textContent = '';
           actionError.textContent = projectBoardErrorMessage(err);
-          collectBtn.disabled = false;
+          collectBtn.disabled = !origin.origin;
         }
       }, 'btn-secondary');
+      if (!origin.origin) {
+        collectBtn.disabled = true;
+        collectBtn.title = '需先由超级管理员配置公开看板独立域名后才能触发采集';
+      }
       statusActions.append(collectBtn);
     }
 

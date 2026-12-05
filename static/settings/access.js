@@ -34,7 +34,7 @@ function boardOriginBody(view, redraw) {
       body: [
         state.deployment_origin
           ? `清除控制台保存的独立域名后，将回退使用部署环境变量 BOT_PUBLIC_BOARD_ORIGIN（${state.deployment_origin}）。`
-          : '清除后公开看板将回退至控制台域名提供服务（与控制台共用同一 Origin）。',
+          : '清除后公开看板将停止对外提供服务与采集（不再支持复用控制台域名），需重新配置独立域名后才能使用。',
       ],
       action: '清除',
       danger: true,
@@ -49,14 +49,14 @@ function boardOriginBody(view, redraw) {
     }
   }, 'quiet destructive');
   const rows = [
-    ['生效独立域名', state.origin || '未配置（复用控制台域名）'],
+    ['生效独立域名', state.origin || '未配置（公开看板未启用）'],
     ['配置来源', boardOriginSources[state.source] || state.source],
     ['检查时间', state.checked_at ? timestamp(state.checked_at) : null],
     ['环境变量默认值', state.source === 'console' && state.deployment_origin ? state.deployment_origin : null],
   ];
   return [
     facts(rows),
-    note('配置独立 HTTPS 看板域名后，公开看板（/dashboard/*、/boards/*）与控制台跨 Origin 隔离，主机名须与控制台域名不同并保留原始 Host 头转发至 8791。'),
+    note('必须配置独立的 HTTPS 看板域名才能使用公开看板（/dashboard/*、/boards/*）；主机名须与控制台域名不同并保留原始 Host 头转发至 8791，未配置时不提供公开看板服务。'),
     actionForm([field('公开看板独立 HTTPS 域名', origin)], '检查并保存', async () => {
       if (!origin.value.trim()) throw new Error('先填写公开看板独立 HTTPS 域名');
       try {

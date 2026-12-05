@@ -27,6 +27,7 @@ function createFixture(t) {
   store.run("INSERT INTO repositories VALUES('101','acme/board-mgmt','10','acc-1')");
   store.run("INSERT INTO installed_repositories(account_id,repository_id,full_name,owner_id,private,installed,hidden,synced_at) VALUES('acc-1','101','acme/board-mgmt','10',0,1,0,'now')");
   store.run("INSERT INTO policies(repository_id,enabled) VALUES('101',1)");
+  store.run("INSERT INTO settings(key,value) VALUES('public_board.origin',?)", JSON.stringify({ origin: 'https://boards.example.com', checked_at: '2026-12-04T00:00:00Z' }));
   store.run("INSERT INTO tenants(id,github_host,github_account_id,display_name) VALUES('github.com:10','github.com','10','acme')");
   store.run("INSERT INTO identity_projects(project_id,tenant_id) VALUES('101','github.com:10')");
 

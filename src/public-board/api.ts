@@ -11,6 +11,7 @@ import {
 import {
   boardOriginView,
   boardStatus,
+  independentBoardOrigin,
   publishedRepositories,
   queueBoard,
 } from './state.js';
@@ -132,13 +133,14 @@ export function saveProjectBoardSettings(
     );
     store.audit(actorId, 'repository.board.config_updated', repositoryId, repositoryId);
     const published = publishedRepositories(store).find(row => String(row.repository_id) === repositoryId);
-    if (published) {
+    const hasBoardOrigin = Boolean(independentBoardOrigin(store));
+    if (published && hasBoardOrigin) {
       queueBoard(store, String(published.account_id), repositoryId, { immediate: true, scopes: ['all'] });
     }
     return {
       revision: nextRevision,
       config: nextConfig,
-      queued: Boolean(published),
+      queued: Boolean(published && hasBoardOrigin),
     };
   });
 }
@@ -176,6 +178,7 @@ export async function publicBoardApi(
       if (user.context) authorize(user.context, 'config.write', { project_id: repoId });
       fields(input, []);
       return store.transaction(() => {
+        if (!independentBoardOrigin(store)) return fail(409, 'board_origin_required');
         const published = publishedRepositories(store).find(row => String(row.repository_id) === repoId);
         if (!published) return fail(409, 'board_not_enabled');
         queueBoard(store, String(published.account_id), repoId, { immediate: true, scopes: ['all'] });

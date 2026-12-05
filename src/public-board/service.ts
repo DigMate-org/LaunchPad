@@ -184,6 +184,7 @@ export class PublicBoards {
     void this.drainExtensions().catch(() => {});
   }
   seed(): void {
+    if (!independentBoardOrigin(this.store)) return;
     for (const repo of publishedRepositories(this.store)) {
       if (repo.generation == null) queueBoard(this.store, repo.account_id, repo.repository_id, { immediate: true, scopes: ['all'] });
     }
@@ -193,7 +194,7 @@ export class PublicBoards {
   }
   /** Claims due Webhook/Cron extension triggers and starts them concurrently up to per-repo limits. */
   async drainExtensions(): Promise<void> {
-    if (this.closed || !this.options.manager) return;
+    if (this.closed || !this.options.manager || !independentBoardOrigin(this.store)) return;
     const claimed = claimDueExtensionTriggers(this.store, this.now(), {
       activeExtensionIds: this.activePublishExtensions,
       activeCountsByRepo: this.activeExtCountByRepo,
@@ -533,7 +534,7 @@ export class PublicBoards {
         'SELECT id, slug, enabled, render_mode, active_version FROM public_board_extensions WHERE id=?',
         input.extensionId,
       );
-      const stillPublished = publishedRepositories(this.store).some(
+      const stillPublished = Boolean(independentBoardOrigin(this.store)) && publishedRepositories(this.store).some(
         row => String(row.account_id) === input.accountId && String(row.repository_id) === input.repositoryId,
       );
       if (
@@ -625,6 +626,7 @@ export class PublicBoards {
   }
 
   private async work(): Promise<void> {
+    if (!independentBoardOrigin(this.store)) return;
     for (const repo of publishedRepositories(this.store)) {
       const job = this.store.get(`SELECT * FROM public_board_jobs WHERE account_id=? AND repository_id=?
         AND generation>collected_generation AND next_attempt<=?`, repo.account_id, repo.repository_id, this.now());
@@ -636,7 +638,7 @@ export class PublicBoards {
         if (meta.full_name.toLowerCase() !== String(repo.full_name).toLowerCase()) throw new Error('repository_changed');
         if (typeof meta.private !== 'boolean') throw new Error('repository_visibility_unknown');
         this.store.run('UPDATE installed_repositories SET private=? WHERE repository_id=?', Number(meta.private), repo.repository_id);
-        const eligible = () => publishedRepositories(this.store).some(row => row.account_id === repo.account_id && row.repository_id === repo.repository_id);
+        const eligible = () => Boolean(independentBoardOrigin(this.store)) && publishedRepositories(this.store).some(row => row.account_id === repo.account_id && row.repository_id === repo.repository_id);
         if (!eligible()) continue;
         await mkdir(root, { recursive: true }); staging = await mkdtemp(join(root, 'snapshot-'));
         const initialPrev = job.active_path ? String(job.active_path) : undefined;
@@ -736,6 +738,7 @@ export class PublicBoards {
     const path = url.pathname;
     if (!/^\/(dashboard|boards)(\/|$)/.test(path)) return false;
     if (!['GET', 'HEAD'].includes(req.method || '')) return fail(404, 'not_found');
+    if (!serveOptions.independentHost || !independentBoardOrigin(this.store)) return fail(404, 'not_found');
     if (path === '/dashboard') { res.writeHead(308, { Location: '/dashboard/' }); res.end(); return true; }
     const repos = publishedRepositories(this.store), available = repos.filter(row => row.active_path);
     const json = (value: unknown) => { res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' }); res.end(req.method === 'HEAD' ? undefined : JSON.stringify(publicContent(value, configuredRedactor(this.store)))); return true; };

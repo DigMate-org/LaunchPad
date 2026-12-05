@@ -10,7 +10,8 @@ import { commitInstallationProjection } from '../../dist/installations/projectio
 
 const privateKey = generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey.export({ type: 'pkcs8', format: 'pem' });
 export async function publicBoardFixture(t, collector, options = {}, extraServer = undefined) {
-  const boardOptions = { cooldownMs: 0, ...options };
+  const { independentOrigin = true, ...restOptions } = options;
+  const boardOptions = { cooldownMs: 0, ...restOptions };
   // extraRuns, jobs (by run id), checkRuns (by check suite id), artifacts (by run id) and blobs (by artifact id): what
   // a test adds to the one CI run every fixture repository has, such as scheduled runs and the results they report.
   const state = { stars: 1, private: false, requests: [], tokens: 0, revoked: 0, fail: false, runs: true,
@@ -76,9 +77,19 @@ export async function publicBoardFixture(t, collector, options = {}, extraServer
     [{ id: 1, account: { id: 10, login: 'octo', type: 'User' }, repository_selection: 'selected', permissions: {}, events: [] }],
     h.store.all('SELECT * FROM installed_repositories WHERE account_id=?', owner.id), new Date().toISOString());
   h.store.run("INSERT INTO settings VALUES('onboarding.public',?)", JSON.stringify({ origin: h.webhook }));
+  const computeBoardOrigin = () => (independentOrigin ? h.webhook.replace('://127.0.0.1:', '://localhost:') : null);
+  if (independentOrigin) {
+    h.store.run(
+      "INSERT INTO settings VALUES('public_board.origin',?)",
+      JSON.stringify({ origin: computeBoardOrigin(), checked_at: new Date().toISOString() }),
+    );
+  }
   const hook = (id, headers) => h.hook(owner.path, owner.secret, id, { repository: { id: 101, full_name: 'octo/hello', private: state.private } }, { 'X-GitHub-Event': 'push', ...headers });
-  const get = async path => { const response = await fetch(h.webhook + path); return { status: response.status, data: await response.json() }; };
-  return { h, boards, owner, admin, password, state, hook, get };
+  const get = async path => { const response = await fetch((computeBoardOrigin() || h.webhook) + path); return { status: response.status, data: await response.json() }; };
+  return {
+    h, boards, owner, admin, password, state, hook, get,
+    get boardOrigin() { return computeBoardOrigin(); },
+  };
 }
 
 // A scheduled workflow with a run a day that reports its totals in a check run table, one run started by hand and one

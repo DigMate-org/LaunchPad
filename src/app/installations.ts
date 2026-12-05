@@ -3,7 +3,7 @@ import { projectActivityColumns, projectActivityJoin } from './project-activity.
 import { projectListPage } from './project-list.js';
 import { type Store, type Row } from '../storage/database.js';
 import { type Actor, superAdmin } from './auth.js';
-import { boardStatus, publishedRepositories, queueBoard } from '../public-board/state.js';
+import { boardStatus, independentBoardOrigin, publishedRepositories, queueBoard } from '../public-board/state.js';
 import { HttpError, fail, fields, text, type Json } from '../core/security.js';
 import { appEvents, appJwt, appPermissions, missingEvents, missingPermissions, revokeInstallationToken } from '../github/client.js';
 import { appBucket, installationBucket, observe, observeAll, rateLimitView, refused, userBucket, type Bucket } from '../github/rate-limits.js';
@@ -430,6 +430,7 @@ export async function installationApi(store: Store, sync: InstallationSync | und
     if (typeof input.enabled !== 'boolean') return fail(400, 'invalid_board_enabled');
     const id = board[1]!, installed = store.all('SELECT * FROM installed_repositories WHERE repository_id=? AND installed=1', id);
     if (!installed.length) return fail(404, 'repository_not_installed');
+    if (input.enabled && !independentBoardOrigin(store)) return fail(409, 'board_origin_required');
     return store.transaction(() => {
       const now = new Date().toISOString();
       store.run(
@@ -518,6 +519,7 @@ function list(store: Store, url?: URL): Json {
       events_unreadable: events.unreadable,
       available_accounts: candidatesByRepo.get(id) ?? [],
       board_enabled: publication.enabled, board_state: publication.state, board_url: publication.url,
+      board_origin_configured: Boolean(independentBoardOrigin(store)),
       // Whether the owner is trusted (#848): its repository administrators start repositories like this one themselves.
       organization_trusted: !!trustedOrganization(store, String(reg?.owner_id || seen?.owner_id || fallbackSeen!.owner_id)) };
   }).sort((a, b) => Number(b.registered) - Number(a.registered) || a.full_name.localeCompare(b.full_name));

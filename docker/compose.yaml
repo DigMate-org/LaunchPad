@@ -70,7 +70,7 @@ services:
       BOT_GITHUB_OAUTH_CLIENT_ID: "${BOT_GITHUB_OAUTH_CLIENT_ID:-}"
       BOT_GITHUB_OAUTH_CLIENT_SECRET_FILE: "${BOT_GITHUB_OAUTH_CLIENT_SECRET_FILE:-/run/secrets/github-oauth-client-secret}"
       BOT_PUBLIC_ORIGIN: "${BOT_PUBLIC_ORIGIN:-}"
-      # Optional dedicated public-board origin (must use a different hostname from BOT_PUBLIC_ORIGIN).
+      # Dedicated public-board origin required to enable public boards (must use a different hostname from BOT_PUBLIC_ORIGIN).
       BOT_PUBLIC_BOARD_ORIGIN: "${BOT_PUBLIC_BOARD_ORIGIN:-}"
       # Deprecated alias of BOT_PUBLIC_ORIGIN, still read before v0.3.0; startup stops when the two differ.
       BOT_ADMIN_ORIGIN: "${BOT_ADMIN_ORIGIN:-}"

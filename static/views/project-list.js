@@ -30,8 +30,13 @@ function projectListControls(row, { showStatus = true, showTasks = true } = {}) 
   const sync = () => switches.forEach(({control, value, key, caption}) => {
     const on = !!row[key]; control.setAttribute('aria-checked', String(on)); value.textContent = t(on ? 'projects.columns.on' : 'projects.columns.off');
     if (key === 'board_enabled') {
-      control.disabled = pending || row.installed !== true;
-      control.title = row.installed !== true ? t('projects.list.install_scope') : t('projects.list.board_switch_title');
+      const originMissing = !on && row.board_origin_configured === false;
+      control.disabled = pending || row.installed !== true || originMissing;
+      control.title = row.installed !== true
+        ? t('projects.list.install_scope')
+        : originMissing
+          ? t('projects.list.board_origin_required_hint')
+          : t('projects.list.board_switch_title');
       return;
     }
     control.disabled = pending || !registered;
@@ -60,7 +65,11 @@ function projectListControls(row, { showStatus = true, showTasks = true } = {}) 
           const {policy} = await api(`/api/repositories/${row.id}/policy`, 'PATCH', {[key]: !row[key]});
           Object.assign(row, policy); feedback.textContent = t('projects.list.saved', { caption, state: t(row[key] ? 'projects.list.switched_on' : 'projects.list.switched_off'), disabled: !row.enabled ? t('projects.list.still_disabled') : '' });
         }
-      } catch (err) { feedback.classList.add('control-error'); feedback.textContent = t('projects.list.save_failed', { caption, error: readErrorText(err) }); }
+      } catch (err) {
+        feedback.classList.add('control-error');
+        const errText = err?.code === 'board_origin_required' ? t('projects.list.board_origin_required_hint') : readErrorText(err);
+        feedback.textContent = t('projects.list.save_failed', { caption, error: errText });
+      }
       finally { pending = false; features.removeAttribute('aria-busy'); sync(); }
     }, 'project-feature-switch');
     control.setAttribute('role', 'switch'); control.setAttribute('aria-label', t('projects.list.switch_aria', { repo: row.full_name, caption }));
@@ -69,7 +78,12 @@ function projectListControls(row, { showStatus = true, showTasks = true } = {}) 
   }
   group.updateBoard = (next, requestedAt) => {
     if (pending || next.board_enabled === undefined || requestedAt <= boardSavedAt) return;
-    Object.assign(row, {board_enabled: next.board_enabled, board_state: next.board_state, board_url: next.board_url});
+    Object.assign(row, {
+      board_enabled: next.board_enabled,
+      board_state: next.board_state,
+      board_url: next.board_url,
+      ...(next.board_origin_configured !== undefined ? { board_origin_configured: next.board_origin_configured } : {}),
+    });
     sync(); updateBoardChip(group, row);
   };
   sync();
@@ -539,9 +553,23 @@ function integrationChip(caption, tone, href, title) {
 }
 function boardChip(row) {
   const published = row.board_enabled && row.board_state === 'published';
-  const chip = integrationChip(!row.board_enabled ? t('projects.list.board_off') : published ? t('projects.list.board_view') : t('projects.list.board_collecting'),
-    !row.board_enabled ? 'info' : published ? 'success' : 'warning', published ? row.board_url : null,
-    row.board_enabled ? t('projects.list.board_public_hint') : t('projects.list.board_enable_hint'));
+  const originRequired = row.board_enabled && row.board_state === 'origin_required';
+  const chip = integrationChip(
+    !row.board_enabled
+      ? t('projects.list.board_off')
+      : originRequired
+        ? t('projects.list.board_origin_required')
+        : published
+          ? t('projects.list.board_view')
+          : t('projects.list.board_collecting'),
+    !row.board_enabled ? 'info' : published ? 'success' : 'warning',
+    published ? row.board_url : null,
+    !row.board_enabled
+      ? t('projects.list.board_enable_hint')
+      : originRequired
+        ? t('projects.list.board_origin_required_hint')
+        : t('projects.list.board_public_hint'),
+  );
   chip.dataset.boardStatus = ''; return chip;
 }
 function updateBoardChip(group, row) {

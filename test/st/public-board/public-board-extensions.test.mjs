@@ -180,7 +180,9 @@ test('board extensions full lifecycle: CRUD, RBAC, narrow single-env read-only s
     ],
   }, 'admin');
 
-  // Verify custom_app cannot be enabled without an independent public board origin.
+  // Verify neither declarative nor custom_app extensions can be enabled without an independent public board origin.
+  const savedOriginRow = h.store.get("SELECT value FROM settings WHERE key='public_board.origin'");
+  h.store.run("DELETE FROM settings WHERE key='public_board.origin'");
   const blockedCustom = await admin('/api/repositories/101/board/extensions', 'POST', {
     slug: 'prod-metrics',
     title: 'Production Metrics',
@@ -193,7 +195,19 @@ test('board extensions full lifecycle: CRUD, RBAC, narrow single-env read-only s
     ],
   });
   assert.equal(blockedCustom.status, 409);
-  assert.equal(blockedCustom.value.error, 'board_origin_required_for_custom_app');
+  assert.equal(blockedCustom.value.error, 'board_origin_required');
+  const blockedDeclarative = await admin('/api/repositories/101/board/extensions', 'POST', {
+    slug: 'blocked-decl',
+    title: 'Blocked Declarative',
+    render_mode: 'declarative',
+    enabled: true,
+    entry_command: 'node collect.mjs',
+    files: [{ path: 'collect.mjs', content: 'console.log("ok")', encoding: 'utf8' }],
+  });
+  assert.equal(blockedDeclarative.status, 409);
+  assert.equal(blockedDeclarative.value.error, 'board_origin_required');
+  // Restore independent board origin for the rest of the lifecycle test.
+  h.store.run("INSERT OR REPLACE INTO settings(key,value) VALUES('public_board.origin',?)", savedOriginRow.value);
 
   // Verify write-time secret plaintext rejection on creation.
   const leakedSource = await admin('/api/repositories/101/board/extensions', 'POST', {
@@ -335,7 +349,7 @@ console.log('collected run #' + nextCount + ' mode=' + process.env.BOARD_RUN_MOD
   // Ensure GitHub token NEVER entered manager request.command.
   assert.ok(runnerEnv.recordedCommands.every(c => !c.command.includes('ghs_fixture_read')));
   // Dry-run must NOT have published tab.json!
-  assert.equal((await fetch(h.webhook + '/boards/octo/hello/data/ext/e2e/tab.json')).status, 404);
+  assert.equal((await fetch(f.boardOrigin + '/boards/octo/hello/data/ext/e2e/tab.json')).status, 404);
 
   // First publish: state counter starts at #1 (proving dry_run did NOT pollute $BOARD_STATE_DIR!), publishes tab.json & manifest.json.
   const pub1 = await admin('/api/repositories/101/board/extensions/e2e/runs', 'POST', { mode: 'publish' });
@@ -581,7 +595,7 @@ writeFileSync(join(process.env.BOARD_OUT_DIR, 'tab.json'), JSON.stringify({
     enabled: false,
   });
   assert.equal(disabled.status, 200);
-  assert.equal((await fetch(h.webhook + '/boards/octo/hello/data/ext/e2e/tab.json')).status, 404);
+  assert.equal((await fetch(f.boardOrigin + '/boards/octo/hello/data/ext/e2e/tab.json')).status, 404);
   const manifestDisabled = await f.get('/boards/octo/hello/data/manifest.json');
   assert.deepEqual(manifestDisabled.data.extensions, []);
   const publishDisabled = await admin('/api/repositories/101/board/extensions/e2e/runs', 'POST', { mode: 'publish' });
@@ -611,7 +625,7 @@ writeFileSync(join(process.env.BOARD_OUT_DIR, 'tab.json'), JSON.stringify({
   const deleted = await admin('/api/repositories/101/board/extensions/e2e', 'DELETE', {});
   assert.equal(deleted.status, 200);
   assert.equal(deleted.value.deleted, true);
-  assert.equal((await fetch(h.webhook + '/boards/octo/hello/data/ext/e2e/tab.json')).status, 404);
+  assert.equal((await fetch(f.boardOrigin + '/boards/octo/hello/data/ext/e2e/tab.json')).status, 404);
   const manifestAfterDelete = await f.get('/boards/octo/hello/data/manifest.json');
   assert.deepEqual(manifestAfterDelete.data.extensions, []);
 });
@@ -735,14 +749,14 @@ writeFileSync(join(process.env.BOARD_OUT_DIR, 'tab.json'), JSON.stringify({
   });
   assert.equal(disableResp.status, 200);
   // Immediately 404 even while the publish run is still paused in flight.
-  assert.equal((await fetch(h.webhook + '/boards/octo/hello/data/ext/repo-read/tab.json')).status, 404);
+  assert.equal((await fetch(f.boardOrigin + '/boards/octo/hello/data/ext/repo-read/tab.json')).status, 404);
   runnerEnv.control.onWorkspaceCommand = null;
   releaseDisablePause();
   const abortedDisablePub = await inFlightDisablePub;
   assert.equal(abortedDisablePub.status, 201);
   assert.equal(abortedDisablePub.value.run.status, 'failed');
   assert.equal(abortedDisablePub.value.run.error_code, 'board_extension_publish_aborted');
-  assert.equal((await fetch(h.webhook + '/boards/octo/hello/data/ext/repo-read/tab.json')).status, 404);
+  assert.equal((await fetch(f.boardOrigin + '/boards/octo/hello/data/ext/repo-read/tab.json')).status, 404);
 
   // Re-enable, then Race test 2: DELETE extension while publish is paused in-flight -> publish MUST abort cleanly
   // (no crash on finishRun, no resurrected data/ext/ or state/published-ext/ directories!).
@@ -768,7 +782,7 @@ writeFileSync(join(process.env.BOARD_OUT_DIR, 'tab.json'), JSON.stringify({
   assert.equal(abortedDeletePub.status, 201);
   assert.equal(abortedDeletePub.value.run.status, 'failed');
   assert.equal(abortedDeletePub.value.run.error_code, 'board_extension_publish_aborted');
-  assert.equal((await fetch(h.webhook + '/boards/octo/hello/data/ext/repo-read/tab.json')).status, 404);
+  assert.equal((await fetch(f.boardOrigin + '/boards/octo/hello/data/ext/repo-read/tab.json')).status, 404);
   const boardRoot = join(boards.directory, owner.id, '101');
   assert.equal(existsSync(join(boardRoot, 'state/extensions/repo-read')), false);
   assert.equal(existsSync(join(boardRoot, 'state/published-ext/repo-read')), false);
@@ -999,11 +1013,14 @@ ${writeStmt}
   assert.equal(reenabled.status, 200);
   assert.equal((await fetchBoardHost('/boards/octo/hello/apps/prod-metrics/index.html')).status, 200);
 
-  // Removing the independent public board origin immediately blocks /apps/* with 404 and flips manifest independent_origin to false on shared host.
+  // Removing the independent public board origin immediately blocks ALL board paths (no shared-host fallback).
   h.store.run("DELETE FROM settings WHERE key='public_board.origin'");
   assert.equal((await fetch(h.webhook + '/boards/octo/hello/apps/prod-metrics/index.html')).status, 404);
-  const sharedManifest = await (await fetch(h.webhook + '/boards/octo/hello/data/manifest.json')).json();
-  assert.equal(sharedManifest.independent_origin, false);
+  assert.equal((await fetch(h.webhook + '/boards/octo/hello/data/manifest.json')).status, 404);
+  assert.equal((await fetch(h.webhook + '/boards/octo/hello/')).status, 404);
+  const pubWithoutOrigin = await admin('/api/repositories/101/board/extensions/prod-metrics/runs', 'POST', { mode: 'publish' });
+  assert.equal(pubWithoutOrigin.status, 409);
+  assert.equal(pubWithoutOrigin.value.error, 'board_origin_required');
   h.store.run(
     "INSERT OR REPLACE INTO settings(key,value) VALUES('public_board.origin',?)",
     JSON.stringify({ origin: boardOrigin, checked_at: new Date().toISOString() }),
@@ -1150,7 +1167,7 @@ test('bumping redactionFingerprintVersion invalidates v1 snapshots: serve redact
   const servedJson = await f.get('/boards/octo/hello/data/ext/legacy/leak.json');
   assert.equal(servedJson.status, 200);
   assert.equal(servedJson.data.leaked, '[REDACTED]');
-  const servedBin = await fetch(h.webhook + '/boards/octo/hello/data/ext/legacy/chart.png');
+  const servedBin = await fetch(f.boardOrigin + '/boards/octo/hello/data/ext/legacy/chart.png');
   assert.equal(servedBin.status, 404);
 
   // 2. Full-redaction rebuild triggered by the v1 -> v2 mismatch isolates and drops ONLY the tainted `legacy` extension,
@@ -1164,8 +1181,8 @@ test('bumping redactionFingerprintVersion invalidates v1 snapshots: serve redact
   );
   assert.equal(jobAfterRebuild.last_error, null);
   assert.equal(jobAfterRebuild.redaction_fingerprint, v2Fingerprint);
-  assert.equal((await fetch(h.webhook + '/boards/octo/hello/data/ext/legacy/chart.png')).status, 404);
-  assert.equal((await fetch(h.webhook + '/boards/octo/hello/data/ext/legacy/leak.json')).status, 404);
+  assert.equal((await fetch(f.boardOrigin + '/boards/octo/hello/data/ext/legacy/chart.png')).status, 404);
+  assert.equal((await fetch(f.boardOrigin + '/boards/octo/hello/data/ext/legacy/leak.json')).status, 404);
   const manifestAfterIsolate = await f.get('/boards/octo/hello/data/manifest.json');
   assert.equal(manifestAfterIsolate.data.extensions.find(e => e.slug === 'legacy')?.published, false);
   assert.equal(manifestAfterIsolate.data.extensions.find(e => e.slug === 'healthy')?.published, true);
@@ -1174,7 +1191,7 @@ test('bumping redactionFingerprintVersion invalidates v1 snapshots: serve redact
   //    (a) under matching v2 fingerprint, serve uses the fast path without main-thread publicText overhead;
   //    (b) after registering a new secret (fingerprint mismatch), fallback redaction stays bounded & masks the tail secret.
   const tFast0 = performance.now();
-  const fastCsvRes = await fetch(h.webhook + '/boards/octo/hello/data/ext/healthy/large.csv');
+  const fastCsvRes = await fetch(f.boardOrigin + '/boards/octo/hello/data/ext/healthy/large.csv');
   assert.equal(fastCsvRes.status, 200);
   const fastCsvText = await fastCsvRes.text();
   const fastMs = performance.now() - tFast0;
@@ -1192,7 +1209,7 @@ test('bumping redactionFingerprintVersion invalidates v1 snapshots: serve redact
   const v2AfterLateSecret = configuredRedactorFingerprint(h.store);
   assert.notEqual(v2AfterLateSecret, v2Fingerprint);
   const tFallback0 = performance.now();
-  const fallbackCsvRes = await fetch(h.webhook + '/boards/octo/hello/data/ext/healthy/large.csv');
+  const fallbackCsvRes = await fetch(f.boardOrigin + '/boards/octo/hello/data/ext/healthy/large.csv');
   assert.equal(fallbackCsvRes.status, 200);
   const fallbackCsvText = await fallbackCsvRes.text();
   const fallbackMs = performance.now() - tFallback0;
@@ -1206,7 +1223,7 @@ test('bumping redactionFingerprintVersion invalidates v1 snapshots: serve redact
   // rather than serving the straddling non-ASCII secret under the new fingerprint!
   await f.hook('rebuild-with-long-unicode-secret');
   await boards.drain();
-  assert.equal((await fetch(h.webhook + '/boards/octo/hello/data/ext/healthy/large.csv')).status, 404);
+  assert.equal((await fetch(f.boardOrigin + '/boards/octo/hello/data/ext/healthy/large.csv')).status, 404);
 
   // Clean up late secret env and advance back to v2Fingerprint cleanly for Step 4.
   h.store.run("DELETE FROM project_secret_environments WHERE repository_id='101' AND name='large-csv-late-secret'");
@@ -1252,8 +1269,8 @@ test('bumping redactionFingerprintVersion invalidates v1 snapshots: serve redact
     enabled: true,
   });
   assert.equal(reenCached.status, 200);
-  assert.equal((await fetch(h.webhook + '/boards/octo/hello/data/ext/cached-leak/chart.png')).status, 404);
-  assert.equal((await fetch(h.webhook + '/boards/octo/hello/data/ext/cached-leak/tab.json')).status, 404);
+  assert.equal((await fetch(f.boardOrigin + '/boards/octo/hello/data/ext/cached-leak/chart.png')).status, 404);
+  assert.equal((await fetch(f.boardOrigin + '/boards/octo/hello/data/ext/cached-leak/tab.json')).status, 404);
   assert.equal(existsSync(join(boardRoot, 'state/published-ext/cached-leak')), false);
   const manifestAfterReenable = await f.get('/boards/octo/hello/data/manifest.json');
   const cachedEntry = manifestAfterReenable.data.extensions.find(e => e.slug === 'cached-leak');
