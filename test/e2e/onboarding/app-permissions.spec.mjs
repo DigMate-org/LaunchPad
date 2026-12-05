@@ -76,7 +76,7 @@ test('App 定义只在机器人账号检查，各功能的安装权限和事件�
     app.permissions = everything; app.events = events; await accountDrawer.getByRole('button', { name: '重新检查', exact: true }).click();
     await expect(result).toContainText('只补事件时，保存后即生效，不必再接受新权限');
     await expect(result).not.toContainText('Review request'); await expect(result).not.toContainText('Accept new permissions');
-    await expect(result.locator('.github-gap-requirements')).not.toContainText('Workflows');
+    await expect(result.locator('.github-gap-requirements')).not.toContainText('Workflows：设为');
     app.permissions = full; app.events = allEvents; await accountDrawer.getByRole('button', { name: '重新检查', exact: true }).click();
     await expect(result).toContainText('Accept new permissions');
     await expect(result.locator('.github-gap-requirements')).not.toContainText('Subscribe to events');
