@@ -7,6 +7,7 @@ import { boardStatus, independentBoardOrigin, setRepositoryBoardVisibility } fro
 import { HttpError, fail, fields, text, type Json } from '../core/security.js';
 import { appEvents, appJwt, appPermissions, missingEvents, missingPermissions, revokeInstallationToken } from '../github/client.js';
 import { appBucket, installationBucket, observe, observeAll, rateLimitView, refused, userBucket, type Bucket } from '../github/rate-limits.js';
+import { classifyGithubRequest, GithubPacerDeferredError, storeGithubPacer } from '../github/pacer.js';
 import { dropUninstalledIntegrations } from '../projects/integrations.js';
 import { accessGaps, appGaps } from './access.js';
 import { installationSnapshot, installationRef, accountRef, queueInstallationSync, installationExecutionDenied } from '../installations/archive.js';
@@ -163,14 +164,33 @@ export class InstallationSync {
   }
   private async send(path: string, token: string, method = 'GET', body?: Json): Promise<Response> {
     for (const claim of this.leases.values()) this.store.run('UPDATE installation_sync_jobs SET lease_until=? WHERE account_id=? AND lease_token=?', Date.now() + 60_000, claim.accountId, claim.token);
-    let response: Response;
-    try { response = await fetch(this.apiUrl.replace(/\/$/, '') + path, { method, redirect: 'error', signal: AbortSignal.timeout(30000),
-      headers: { Authorization: 'Bearer ' + token, Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28', 'Content-Type': 'application/json' },
-      ...(body ? { body: JSON.stringify(body) } : {}) }); }
-    catch { throw new Error('github_unavailable'); }
     const window = this.windows.get(token);
+    const spec = classifyGithubRequest(method, path, body);
+    let response: Response;
+    try {
+      response = await storeGithubPacer(this.store).run(window, spec, async () => {
+        try {
+          return await fetch(this.apiUrl.replace(/\/$/, '') + path, { method, redirect: 'error', signal: AbortSignal.timeout(30000),
+            headers: { Authorization: 'Bearer ' + token, Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28', 'Content-Type': 'application/json' },
+            ...(body ? { body: JSON.stringify(body) } : {}) });
+        } catch {
+          throw new Error('github_unavailable');
+        }
+      });
+    } catch (error) {
+      if (error instanceof GithubPacerDeferredError) throw new Error('github_rate_limited');
+      throw error;
+    }
     if (window) observe(this.store, window, response.headers, response.status);
-    if (window && [403, 429].includes(response.status) && (response.headers.get('x-ratelimit-remaining') === '0' || response.headers.has('retry-after'))) refused(this.store, window, response.headers);
+    if (window && [403, 429].includes(response.status)) {
+      const headerLimited = response.headers.get('x-ratelimit-remaining') === '0' || response.headers.has('retry-after');
+      if (headerLimited) {
+        refused(this.store, window, response.headers);
+      } else {
+        const text = await response.clone().text().catch(() => '');
+        if (/rate[\s_-]*limit|abuse[\s_-]*(?:detection|detected)/i.test(text)) refused(this.store, window, response.headers);
+      }
+    }
     return response;
   }
   // GET /rate_limit reports every window of a credential without counting against them; a failure keeps the last report.

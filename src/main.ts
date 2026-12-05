@@ -35,6 +35,8 @@ import { DEFAULT_MODEL_GATEWAY_SOCKET, resolveControlPlaneModelGatewaySocket, st
 import { ClusterManager } from './cluster/index.js';
 import { SyncTokenService } from './sync/index.js';
 import { safeShutdown } from './maintenance/safe-shutdown.js';
+import { configureGithubPacing, DEFAULT_GITHUB_PACING } from './github/pacer.js';
+import { configureReviewPacing, DEFAULT_REVIEW_PACING } from './review/pacing.js';
 
 process.umask(0o077);
 commandTimeoutLimit();
@@ -90,6 +92,24 @@ const patrolIntervalMs = (() => {
   return value;
 })();
 const patrolCooldownMs = count('BOT_PR_PATROL_COOLDOWN_MS', 24 * 60 * 60 * 1000, 60_000);
+// Platform-level GitHub API queueing & secondary rate-limit pacing (GitHub REST/GraphQL best practices).
+configureGithubPacing({
+  minWriteIntervalMs: count('BOT_GITHUB_WRITE_INTERVAL_MS', DEFAULT_GITHUB_PACING.minWriteIntervalMs, 0),
+  maxWritesPerMinute: count('BOT_GITHUB_WRITES_PER_MINUTE', DEFAULT_GITHUB_PACING.maxWritesPerMinute, 0),
+  maxWritesPerHour: count('BOT_GITHUB_WRITES_PER_HOUR', DEFAULT_GITHUB_PACING.maxWritesPerHour, 0),
+  maxPointsPerMinute: count('BOT_GITHUB_POINTS_PER_MINUTE', DEFAULT_GITHUB_PACING.maxPointsPerMinute, 0),
+  maxReadConcurrency: count('BOT_GITHUB_READ_CONCURRENCY', DEFAULT_GITHUB_PACING.maxReadConcurrency, 0),
+  maxInlineWaitMs: count('BOT_GITHUB_PACER_MAX_WAIT_MS', DEFAULT_GITHUB_PACING.maxInlineWaitMs, 0),
+});
+// Per-object review cadence & anti-loop guardrails (push debounce, post-review cooldown, hourly burst protection).
+const reviewPushDebounceMs = count('BOT_REVIEW_PUSH_DEBOUNCE_MS', DEFAULT_REVIEW_PACING.pushDebounceMs, 0);
+configureReviewPacing({
+  pushDebounceMs: reviewPushDebounceMs,
+  maxPushDebounceMs: count('BOT_REVIEW_PUSH_DEBOUNCE_MAX_MS', Math.max(reviewPushDebounceMs * 3, DEFAULT_REVIEW_PACING.maxPushDebounceMs), 0),
+  reviewCooldownMs: count('BOT_REVIEW_COOLDOWN_MS', DEFAULT_REVIEW_PACING.reviewCooldownMs, 0),
+  maxRoundsPerHour: count('BOT_REVIEW_MAX_ROUNDS_PER_HOUR', DEFAULT_REVIEW_PACING.maxRoundsPerHour, 0),
+  burstCooldownMs: count('BOT_REVIEW_BURST_COOLDOWN_MS', DEFAULT_REVIEW_PACING.burstCooldownMs, 0),
+});
 const publicBoardCooldownMs = (() => {
   try { return resolveBoardCooldownMs(); }
   catch (error) { console.error(error instanceof Error ? error.message : String(error)); process.exit(1); }

@@ -570,9 +570,12 @@ export async function pushCandidateCommitViaGit(options: {
 
     options.beforePush?.();
     const leaseSpec = `--force-with-lease=refs/heads/${options.branch}:${options.expectedRemoteSha ?? ''}`;
-    const pushed = await runGit(
-      ['push', '--porcelain', leaseSpec, '--', cloneUrl.href, `${commitSha}:refs/heads/${options.branch}`],
-      { cwd: stageDir, env: makeGitHttpEnv(cloneUrl, token), timeoutMs: 10 * 60_000 },
+    const pushed = await options.github.paceWrite(
+      () => runGit(
+        ['push', '--porcelain', leaseSpec, '--', cloneUrl.href, `${commitSha}:refs/heads/${options.branch}`],
+        { cwd: stageDir, env: makeGitHttpEnv(cloneUrl, token), timeoutMs: 10 * 60_000 },
+      ),
+      `git push ${options.branch}`,
     );
     if (pushed.code !== 0) {
       const combined = (pushed.stderr + '\n' + pushed.stdout.toString('utf8')).replaceAll(token, '[REDACTED]');

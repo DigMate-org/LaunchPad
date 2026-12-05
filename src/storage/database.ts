@@ -501,6 +501,10 @@ export class Store implements ReadStore {
     // The bot's summary comment on an Issue or PR, which every later review of it edits instead of adding another comment.
     this.db.exec(`CREATE TABLE IF NOT EXISTS review_summaries(repository_id TEXT NOT NULL REFERENCES repositories(id),object_number INTEGER NOT NULL,
       comment_id TEXT NOT NULL,updated_at TEXT NOT NULL,PRIMARY KEY(repository_id,object_number))`);
+    // Per-object review publish hash & 60-minute publish timestamps for no-op edit suppression and review cadence guardrails.
+    this.db.exec(`CREATE TABLE IF NOT EXISTS review_publish_state(repository_id TEXT NOT NULL REFERENCES repositories(id),object_number INTEGER NOT NULL,
+      content_sha TEXT,last_published_at INTEGER NOT NULL DEFAULT 0,recent_publishes TEXT NOT NULL DEFAULT '[]',updated_at TEXT NOT NULL,
+      PRIMARY KEY(repository_id,object_number))`);
     // Body columns of deliveries before the board and schedule triggers that read them (#1403).
     webhookBodyStorage(this);
     // Durable async processing queue for accepted GitHub webhooks (#1402).

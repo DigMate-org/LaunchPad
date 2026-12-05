@@ -27,12 +27,23 @@ export function finishInstallationSync(store: Store, claim: SyncClaim, error?: u
     if (job?.lease_token !== claim.token) return;
     const superseded = job.generation !== claim.generation || (error as Error)?.message === 'github_installation_sync_superseded';
     const code = error && !superseded ? safeSyncError(error) : null;
+    const now = Date.now();
+    let nextAttempt = code ? now + Math.min(10 * 60_000, 1000 * 2 ** Math.min(job.attempts, 9)) : 0;
+    if (code === 'github_rate_limited' || code === 'github_http_429' || code === 'github_http_403') {
+      const limitRow = store.get(
+        `SELECT MAX(MAX(COALESCE(limited_until, 0), CASE WHEN remaining = 0 THEN COALESCE(reset_at, 0) ELSE 0 END)) AS until
+         FROM github_rate_limits WHERE account_id=?`,
+        claim.accountId,
+      );
+      const limitedUntil = Number(limitRow?.until || 0);
+      if (limitedUntil > now) nextAttempt = Math.max(nextAttempt, Math.min(limitedUntil, now + 60 * 60_000));
+    }
     store.run(`UPDATE installation_sync_attempts SET finished_at=?,result=?,error=? WHERE id=?`,
-      new Date().toISOString(), superseded ? 'superseded' : code ? 'retry' : 'succeeded', code, claim.attemptId);
+      new Date(now).toISOString(), superseded ? 'superseded' : code ? 'retry' : 'succeeded', code, claim.attemptId);
     store.run(`UPDATE installation_sync_jobs SET state=?,completed_generation=CASE WHEN ? THEN completed_generation ELSE ? END,
       lease_token=NULL,lease_until=0,last_error=?,next_attempt=?,attempts=CASE WHEN ? THEN 0 ELSE attempts END WHERE account_id=? AND lease_token=?`,
       superseded ? 'pending' : code ? 'retry' : 'idle', Number(!!error || superseded), claim.generation, code,
-      code ? Date.now() + Math.min(10 * 60_000, 1000 * 2 ** Math.min(job.attempts, 9)) : 0, Number(!error && !superseded), claim.accountId, claim.token);
+      nextAttempt, Number(!error && !superseded), claim.accountId, claim.token);
     if (code) store.run("UPDATE github_installations SET completeness='error',last_error=? WHERE account_id=? AND status<>'deleted'", code, claim.accountId);
     if (!error && !superseded) store.run(`UPDATE installation_events SET result='synchronized' WHERE account_id=?
       AND result IN ('waiting_sync','revocation_applied')`, claim.accountId);

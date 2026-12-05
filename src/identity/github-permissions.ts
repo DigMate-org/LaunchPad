@@ -2,7 +2,8 @@ import type { Store, Row } from '../storage/database.js';
 import { fail, HttpError, type Json } from '../core/security.js';
 import { appJwt, revokeInstallationToken } from '../github/client.js';
 import { acquireReadToken, refuseReadToken, type ReadTokenLease } from './read-tokens.js';
-import { appBucket, installationBucket, observe, refused, type Bucket } from '../github/rate-limits.js';
+import { appBucket, blockedUntil, installationBucket, observe, refused, type Bucket } from '../github/rate-limits.js';
+import { classifyGithubRequest, GithubPacerBlockedError, GithubPacerDeferredError, storeGithubPacer } from '../github/pacer.js';
 import { installationRef, numericId, type InstallationRef } from '../installations/archive.js';
 
 export type CollaboratorRole = 'admin' | 'maintain' | 'write' | 'triage' | 'read';
@@ -170,16 +171,34 @@ export class GitHubPermissions {
       ...(options.body ? { 'Content-Type': 'application/json' } : {}),
       ...(options.ifNoneMatch ? { 'If-None-Match': options.ifNoneMatch } : {}),
     };
+    const method = options.body ? 'POST' : 'GET';
+    const spec = classifyGithubRequest(method, path, options.body);
     try {
-      response = await fetch(new URL(path, this.apiUrl), {
-        method: options.body ? 'POST' : 'GET',
-        redirect: 'error',
-        signal: AbortSignal.timeout(15_000),
-        headers,
-        ...(options.body ? { body: JSON.stringify(options.body) } : {}),
+      response = await storeGithubPacer(this.store).run(bucket, spec, async () => {
+        try {
+          return await fetch(new URL(path, this.apiUrl), {
+            method,
+            redirect: 'error',
+            signal: AbortSignal.timeout(15_000),
+            headers,
+            ...(options.body ? { body: JSON.stringify(options.body) } : {}),
+          });
+        } catch {
+          return fail(502, 'github_verification_unavailable');
+        }
+      }, {
+        checkBlocked: bucket ? () => blockedUntil(this.store, bucket, Date.now(), spec.resource) : undefined,
       });
-    } catch {
-      return fail(502, 'github_verification_unavailable');
+    } catch (error) {
+      if (error instanceof GithubPacerBlockedError) {
+        this.limited(error.until);
+        return fail(429, 'github_rate_limited');
+      }
+      if (error instanceof GithubPacerDeferredError) {
+        this.limited(Date.now() + error.waitMs);
+        return fail(429, 'github_rate_limited');
+      }
+      throw error;
     }
     const limit = rateLimitedUntil(this.store, response, bucket);
     if (limit) { this.limited(limit); return fail(429, 'github_rate_limited'); }

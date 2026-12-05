@@ -511,20 +511,26 @@ export async function publishReviewDelivery(
 
     const labelsCfg = projectLabels(store, String(task.repository_id));
     const rLabel = labelsCfg.review_label;
+    const currentLabels = targetObj?.labels ?? [];
+    const hasReviewLabel = !!rLabel && hasLabelName(currentLabels, rLabel);
     const nhLabelDef = normalized.target.type === 'issue' ? needsHumanIssueLabel(labelsCfg.needs_human_label) : null;
     const wantNeedsHuman = !!nhLabelDef && reviewNeedsHuman(reviewPayload);
-    const hasNeedsHuman = !!nhLabelDef && hasLabelName(targetObj?.labels ?? [], nhLabelDef.name);
+    const hasNeedsHuman = !!nhLabelDef && hasLabelName(currentLabels, nhLabelDef.name);
     let appliedLabels: string[] = [];
-    if (rLabel || normalized.labels.length || wantNeedsHuman) {
+    if ((rLabel && !hasReviewLabel) || normalized.labels.length || (wantNeedsHuman && !hasNeedsHuman)) {
       const available = normalized.labels.length ? repositoryLabels(await github.pages(github.path('/labels'))) : [];
       const chosen = classificationLabels(
         normalized.labels,
         available,
-        targetObj?.labels ?? [],
+        currentLabels,
         [labelsCfg.review_label, labelsCfg.development_label, labelsCfg.developing_label, labelsCfg.needs_human_label],
       );
-      if (wantNeedsHuman && nhLabelDef) await publisher.ensureLabel(nhLabelDef);
-      appliedLabels = [...(rLabel ? [rLabel] : []), ...(wantNeedsHuman && nhLabelDef ? [nhLabelDef.name] : []), ...chosen];
+      if (wantNeedsHuman && !hasNeedsHuman && nhLabelDef) await publisher.ensureLabel(nhLabelDef);
+      appliedLabels = [
+        ...(rLabel && !hasReviewLabel ? [rLabel] : []),
+        ...(wantNeedsHuman && !hasNeedsHuman && nhLabelDef ? [nhLabelDef.name] : []),
+        ...chosen,
+      ];
       if (appliedLabels.length) await publisher.labels(appliedLabels, normalized.target.number);
     }
     if (nhLabelDef && !wantNeedsHuman && hasNeedsHuman) {

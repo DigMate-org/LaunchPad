@@ -79,6 +79,10 @@ BOT_BUILD_CONTEXT=. docker compose --project-directory . -f docker/compose.yaml 
 | `BOT_AGENT_TOOLS_AUTO_INSTALL` | `1` | 设为 `0` 关闭控制面启动时后台自动安装工具卷默认版本（仅由 `src/main.ts` 触发；设为 `0` 后仍可在控制台按 Agent 手动安装） |
 | `BOT_HOST_STORAGE_DIR` | 空 | 可选宿主机整机磁盘采样目录（配合 `scripts/host-storage.py` 定时写入） |
 | `BOT_GITHUB_API_URL` | `https://api.github.com` | GitHub API 地址 |
+| `BOT_GITHUB_WRITE_INTERVAL_MS` / `BOT_GITHUB_WRITES_PER_MINUTE` / `BOT_GITHUB_WRITES_PER_HOUR` | `1500` / `30` / `250` | 平台级 GitHub 写请求串行最小间隔（毫秒）及每分钟/每小时写入软上限（遵循 GitHub Secondary Rate Limit 建议；设为 `0` 关闭对应限制） |
+| `BOT_GITHUB_POINTS_PER_MINUTE` / `BOT_GITHUB_READ_CONCURRENCY` / `BOT_GITHUB_PACER_MAX_WAIT_MS` | `450` / `4` / `20000` | 平台级 GitHub 每分钟积分软上限（写 5 分 / 读 1 分）、单桶读请求最大并发与排队内等待上限（超时转任务 `retry_wait` 释放槽位） |
+| `BOT_REVIEW_PUSH_DEBOUNCE_MS` / `BOT_REVIEW_PUSH_DEBOUNCE_MAX_MS` | `60000` / `180000` | PR 新提交（`synchronize`）检视防抖延迟与连续推送滑动封顶（毫秒，`0` 关闭；显式 `@bot` 立即触发） |
+| `BOT_REVIEW_COOLDOWN_MS` / `BOT_REVIEW_MAX_ROUNDS_PER_HOUR` / `BOT_REVIEW_BURST_COOLDOWN_MS` | `300000` / `4` / `900000` | 单 Issue/PR 检视轮次最小冷却（5 分钟）与单小时满额（4 轮）后高频保护冷却（15 分钟；显式 `@bot` 绕过） |
 | `BOT_GITHUB_OAUTH_CLIENT_ID` / `_SECRET_FILE` | 空 | 未在向导保存 GitHub 登录配置时的部署级 OAuth 默认值 |
 | `BOT_NOTES_RECLAIM_*` / `BOT_NOTES_ORPHAN_*` | 见源码默认 | 删除项目后孤儿笔记卷重试回收与 `/readyz` 告警阈值 |
 

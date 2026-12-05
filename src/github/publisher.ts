@@ -14,6 +14,7 @@ import { assertWorkflowChangesAuthorized, workflowsPermissionMissingDetail } fro
 import { syncBotPullRequestState } from '../review/bot-pr-wake.js';
 import type { GitCache } from '../agent/git-cache.js';
 import { pushCandidateCommitViaGit } from './git-push.js';
+import { objectReviewPublishHistory, recordReviewPublishState, reviewPacingConfig } from '../review/pacing.js';
 
 /**
  * A bot pull request now at `sha`. Only a confirmed head and its refreshed description count, once across retries. `revisions`
@@ -149,11 +150,16 @@ export class Publisher {
     const still=new Set([...kept.values()].map(c=>Number(c.id))),place=(c:any):Place=>({path:String(c.path||''),line:c.line??c.original_line??null,html_url:String(c.html_url||'')});
     const resolved=await this.resolveFixed((result.resolved_comments||[]).map(Number).filter((id:number)=>!still.has(id)).map((id:number)=>earlier.get(id)).filter(Boolean),result.reviewed_sha,objectNumber);
     // Every review publishes one summary discussion comment, even when all findings are inline; later reviews of the same
-    // Issue or PR edit it.
-    const count=this.earlierReviews(objectNumber),body=summaryComment({language,conclusion:!pr&&typeof result.conclusion==='string'?result.conclusion:null,
-      overview:text.overview,discussion:text.discussion,coverage,human,resolved,open:[...kept.values()].map(place),
+    // Issue or PR edit it. Skip a no-op PATCH when nothing semantically changed (same commit, same summary/findings, no
+    // new inline comments, no newly resolved threads, and no explicit person trigger to acknowledge).
+    const count=this.earlierReviews(objectNumber),conclusion=!pr&&typeof result.conclusion==='string'?result.conclusion:null;
+    const openPlaces=[...kept.values()].map(place);
+    const semanticSha=sha(JSON.stringify({language,conclusion,overview:text.overview,discussion:text.discussion,coverage,human,resolved,open:openPlaces,sha:result.reviewed_sha}));
+    const skipUnchanged=!inline.length&&!resolved.length&&!options.trigger?.actor;
+    const body=summaryComment({language,conclusion,
+      overview:text.overview,discussion:text.discussion,coverage,human,resolved,open:openPlaces,
       review:{count:count+1,at:new Date().toISOString().replace('T',' ').slice(0,16)+' UTC',sha:result.reviewed_sha,actor:options.trigger?.actor,url:options.trigger?.url,what:options.trigger?.what}});
-    outputs.push({...await this.summary(body,objectNumber),...(resolved.length?{resolved_threads:resolved.map(r=>r.id)}:{})});
+    outputs.push({...await this.summary(body,objectNumber,{semanticSha,skipUnchanged}),...(resolved.length?{resolved_threads:resolved.map(r=>r.id)}:{})});
     await this.validate();return outputs;
   }
   // How many other reviews of this Issue or PR published a summary comment: other tasks, and this task's earlier rounds.
@@ -173,9 +179,24 @@ export class Publisher {
   // The first review posts the summary comment; later ones replace its body (an edit, so it is safe to repeat). A comment
   // that is gone — or was written by a different GitHub App so PATCH returns non-rate-limit 403 — is posted again and
   // becomes the one later reviews edit. If POST also returns 403, the real permission shortage propagates untouched.
-  async summary(body:string,objectNumber=this.resolveTarget().number){
+  async summary(body:string,objectNumber=this.resolveTarget().number,options:{semanticSha?:string;skipUnchanged?:boolean}={}){
     const issues=this.github.path(`/issues/${objectNumber}/comments`),marker=this.marker('discussion'),payload={body:this.published(body)+'\n\n'+marker};
     const anchor=this.summaryAnchor(objectNumber),comment=(id:string)=>this.github.path('/issues/comments/'+id);
+    if(anchor&&options.skipUnchanged&&options.semanticSha){
+      const nowMs=(reviewPacingConfig().now??Date.now)();
+      const prev=objectReviewPublishHistory(this.store,String(this.task.repository_id),objectNumber,nowMs);
+      if(prev.contentSha&&prev.contentSha===options.semanticSha){
+        const prevRow=this.store.get(`SELECT e.response FROM github_effects e JOIN tasks t ON t.id=e.task_id WHERE t.repository_id=? AND t.object_number=? AND e.kind='comment' AND e.state='sent' ORDER BY e.rowid DESC LIMIT 1`,this.task.repository_id,objectNumber);
+        const prevUrl=(()=>{try{const u=JSON.parse(String(prevRow?.response||'null'))?.html_url;return typeof u==='string'?u:undefined;}catch{return undefined;}})();
+        const skipped={id:Number(anchor),...(prevUrl?{html_url:prevUrl}:{}),unchanged:true};
+        const id=operationId(this.scope+':discussion');
+        if(!this.store.get('SELECT 1 FROM github_effects WHERE id=?',id)){
+          this.store.run("INSERT INTO github_effects VALUES(?,?,?,?, 'sent',?,?)",id,this.task.id,'comment',JSON.stringify({skipped:true,comment_id:anchor}),JSON.stringify(skipped),marker);
+        }
+        this.log({type:'summary_comment_unchanged',comment_id:anchor,reason:'semantic_content_identical'});
+        return skipped;
+      }
+    }
     const result=await this.effect('discussion','comment',payload,async()=>{
       if(anchor){
         try{
@@ -191,8 +212,12 @@ export class Publisher {
       if(anchor){const current=await this.github.request('GET',comment(anchor),undefined,true);if(current&&String(current.body).includes(marker))return current;}
       return (await this.github.pages(issues)).find(c=>String(c.user?.id)===this.github.actorId&&String(c.body).includes(marker));
     },!!anchor);
-    if(/^[1-9]\d*$/.test(String(result?.id??'')))this.store.run(`INSERT INTO review_summaries VALUES(?,?,?,?) ON CONFLICT(repository_id,object_number)
-      DO UPDATE SET comment_id=excluded.comment_id,updated_at=excluded.updated_at`,this.task.repository_id,objectNumber,String(result.id),new Date().toISOString());
+    if(/^[1-9]\d*$/.test(String(result?.id??''))){
+      const nowMs=(reviewPacingConfig().now??Date.now)();
+      this.store.run(`INSERT INTO review_summaries(repository_id,object_number,comment_id,updated_at) VALUES(?,?,?,?) ON CONFLICT(repository_id,object_number)
+        DO UPDATE SET comment_id=excluded.comment_id,updated_at=excluded.updated_at`,this.task.repository_id,objectNumber,String(result.id),new Date(nowMs).toISOString());
+      recordReviewPublishState(this.store,String(this.task.repository_id),objectNumber,options.semanticSha??null,nowMs);
+    }
     return result;
   }
   // The bot's earlier inline comments that the reviewed head fixes, as the review judged, get their threads resolved. Only

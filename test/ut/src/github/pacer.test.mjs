@@ -1,0 +1,254 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { Store } from '../../../../dist/storage/database.js';
+import {
+  classifyGithubRequest,
+  GithubPacer,
+  GithubPacerBlockedError,
+  GithubPacerDeferredError,
+} from '../../../../dist/github/pacer.js';
+import {
+  blockedUntil,
+  installationBucket,
+  observe,
+  parseRetryAfterMs,
+  refused,
+} from '../../../../dist/github/rate-limits.js';
+
+function fakeClock(start = 1_700_000_000_000) {
+  let now = start;
+  const sleeps = [];
+  return {
+    now: () => now,
+    advance: ms => { now += ms; },
+    sleep: async ms => {
+      sleeps.push(ms);
+      now += ms;
+    },
+    sleeps,
+  };
+}
+
+test('classifyGithubRequest separates REST reads/writes, GraphQL queries/mutations, and token/rate_limit routes', () => {
+  assert.deepEqual(classifyGithubRequest('GET', '/repos/a/b/pulls/1'), { lane: 'read', points: 1, countTowardsWriteCaps: false, resource: 'core' });
+  assert.deepEqual(classifyGithubRequest('POST', '/repos/a/b/issues/1/comments', { body: 'hi' }), { lane: 'write', points: 5, countTowardsWriteCaps: true, resource: 'core' });
+  assert.deepEqual(classifyGithubRequest('PATCH', '/repos/a/b/issues/comments/9', { body: 'hi' }), { lane: 'write', points: 5, countTowardsWriteCaps: true, resource: 'core' });
+  assert.deepEqual(classifyGithubRequest('DELETE', '/repos/a/b/issues/1/labels/x'), { lane: 'write', points: 5, countTowardsWriteCaps: true, resource: 'core' });
+  assert.deepEqual(classifyGithubRequest('GET', '/rate_limit'), { lane: 'read', points: 0, countTowardsWriteCaps: false, resource: 'core' });
+  assert.deepEqual(classifyGithubRequest('DELETE', '/installation/token'), { lane: 'read', points: 0, countTowardsWriteCaps: false, resource: 'core' });
+  assert.deepEqual(classifyGithubRequest('POST', '/app/installations/55/access_tokens', {}), { lane: 'read', points: 1, countTowardsWriteCaps: false, resource: 'core' });
+  assert.deepEqual(
+    classifyGithubRequest('POST', '/graphql', { query: 'query { viewer { login } }' }),
+    { lane: 'read', points: 1, countTowardsWriteCaps: false, resource: 'graphql' },
+  );
+  assert.deepEqual(
+    classifyGithubRequest('POST', '/graphql', { query: '# comment\n  mutation($id:ID!) { resolveReviewThread(input:{threadId:$id}) { thread { id } } }' }),
+    { lane: 'write', points: 5, countTowardsWriteCaps: true, resource: 'graphql' },
+  );
+});
+
+test('GithubPacer serializes concurrent writes per bucket with minWriteIntervalMs spacing', async () => {
+  const pacer = new GithubPacer();
+  const clock = fakeClock();
+  const bucket = installationBucket('acc-1', '55', 'org-a');
+  const config = {
+    minWriteIntervalMs: 1500,
+    maxWritesPerMinute: 30,
+    maxWritesPerHour: 250,
+    maxPointsPerMinute: 450,
+    maxReadConcurrency: 4,
+    maxInlineWaitMs: 20_000,
+    now: clock.now,
+    sleep: clock.sleep,
+  };
+  const spec = classifyGithubRequest('POST', '/repos/org-a/repo/issues/1/comments');
+  let active = 0;
+  let maxActive = 0;
+  const starts = [];
+
+  await Promise.all([1, 2, 3].map(idx => pacer.run(bucket, spec, async () => {
+    active += 1;
+    maxActive = Math.max(maxActive, active);
+    starts.push({ idx, at: clock.now() });
+    clock.advance(100);
+    active -= 1;
+    return idx;
+  }, { config })));
+
+  assert.equal(maxActive, 1, 'writes must run strictly serially');
+  assert.deepEqual(starts.map(s => s.idx), [1, 2, 3], 'writes must preserve FIFO order');
+  assert.equal(starts[1].at - (starts[0].at + 100), 1500);
+  assert.equal(starts[2].at - (starts[1].at + 100), 1500);
+  assert.deepEqual(clock.sleeps, [1500, 1500]);
+
+  const snap = pacer.snapshot(bucket.key, clock.now(), config);
+  assert.equal(snap.writes_last_minute, 3);
+  assert.equal(snap.writes_last_hour, 3);
+  assert.equal(snap.points_last_minute, 15);
+  assert.equal(snap.active_write, false);
+  assert.equal(snap.queued_writes, 0);
+});
+
+test('GithubPacer bounds concurrent reads per bucket in FIFO order', async () => {
+  const pacer = new GithubPacer();
+  const bucket = installationBucket('acc-1', '55', 'org-a');
+  const config = {
+    minWriteIntervalMs: 0,
+    maxWritesPerMinute: 0,
+    maxWritesPerHour: 0,
+    maxPointsPerMinute: 0,
+    maxReadConcurrency: 2,
+    maxInlineWaitMs: 5000,
+  };
+  const spec = classifyGithubRequest('GET', '/repos/org-a/repo/pulls/1');
+  let active = 0;
+  let maxActive = 0;
+  const order = [];
+  const gates = [];
+
+  const tasks = [1, 2, 3, 4].map(idx => pacer.run(bucket, spec, async () => {
+    active += 1;
+    maxActive = Math.max(maxActive, active);
+    order.push(idx);
+    await new Promise(resolve => { gates.push(resolve); });
+    active -= 1;
+    return idx;
+  }, { config }));
+
+  // Wait a microtask tick so the first two acquire slots and the rest queue.
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(active, 2);
+  assert.equal(pacer.snapshot(bucket.key, Date.now(), config).queued_reads, 2);
+
+  while (order.length < 4 || gates.length > 0) {
+    const release = gates.shift();
+    if (release) release();
+    await Promise.resolve();
+    await Promise.resolve();
+  }
+  await Promise.all(tasks);
+  assert.equal(maxActive, 2);
+  assert.deepEqual(order, [1, 2, 3, 4]);
+});
+
+test('GithubPacer enforces per-minute/per-hour write caps and defers long waits cleanly', async () => {
+  const pacer = new GithubPacer();
+  const clock = fakeClock();
+  const bucket = installationBucket('acc-1', '77', 'org-b');
+  const spec = classifyGithubRequest('POST', '/repos/org-b/repo/issues/1/comments');
+  const config = {
+    minWriteIntervalMs: 0,
+    maxWritesPerMinute: 2,
+    maxWritesPerHour: 3,
+    maxPointsPerMinute: 450,
+    maxReadConcurrency: 4,
+    maxInlineWaitMs: 10_000,
+    now: clock.now,
+    sleep: clock.sleep,
+  };
+
+  await pacer.run(bucket, spec, async () => 'w1', { config });
+  clock.advance(5000);
+  await pacer.run(bucket, spec, async () => 'w2', { config });
+
+  // 3rd write within 1 minute needs 55s > maxInlineWaitMs (10s) -> deferred immediately.
+  await assert.rejects(
+    pacer.run(bucket, spec, async () => 'w3', { config }),
+    err => err instanceof GithubPacerDeferredError && err.reason === 'writes_per_minute' && err.waitMs === 55_000,
+  );
+
+  // Advance to 52s (8s remaining <= 10s maxInlineWaitMs) -> waits inline and runs.
+  clock.advance(47_000);
+  const r3 = await pacer.run(bucket, spec, async () => 'w3', { config });
+  assert.equal(r3, 'w3');
+  assert.deepEqual(clock.sleeps, [8000]);
+
+  // 4th write hits hourly cap (3/hr) -> deferred until first write expires at +3600s.
+  await assert.rejects(
+    pacer.run(bucket, spec, async () => 'w4', { config }),
+    err => err instanceof GithubPacerDeferredError && err.reason === 'writes_per_hour' && err.waitMs > 3_500_000,
+  );
+});
+
+test('GithubPacer aborts queued followers without invoking fn when an active blockedUntil window appears', async () => {
+  const pacer = new GithubPacer();
+  const clock = fakeClock();
+  const bucket = installationBucket('acc-1', '88', 'org-c');
+  const spec = classifyGithubRequest('POST', '/repos/org-c/repo/issues/1/comments');
+  const config = {
+    minWriteIntervalMs: 1000,
+    maxWritesPerMinute: 30,
+    maxWritesPerHour: 250,
+    maxPointsPerMinute: 450,
+    maxReadConcurrency: 4,
+    maxInlineWaitMs: 20_000,
+    now: clock.now,
+    sleep: clock.sleep,
+  };
+
+  let blocked = null;
+  let secondCalled = false;
+  let releaseFirst;
+  const firstGate = new Promise(resolve => { releaseFirst = resolve; });
+
+  const p1 = pacer.run(bucket, spec, async () => {
+    await firstGate;
+    // Simulate GitHub returning 429 secondary rate limit on request #1.
+    blocked = clock.now() + 60_000;
+    return 'first-hit-limit';
+  }, { config, checkBlocked: () => blocked });
+
+  const p2 = pacer.run(bucket, spec, async () => {
+    secondCalled = true;
+    return 'should-not-run';
+  }, { config, checkBlocked: () => blocked });
+
+  releaseFirst();
+  assert.equal(await p1, 'first-hit-limit');
+  await assert.rejects(p2, err => err instanceof GithubPacerBlockedError && err.until === blocked);
+  assert.equal(secondCalled, false, 'queued follower must never send into an active rate limit');
+});
+
+test('parseRetryAfterMs handles seconds and HTTP-date; silent secondary refusals escalate exponentially and reset on 2xx', t => {
+  const now = Date.parse('2026-12-05T10:00:00.000Z');
+  assert.equal(parseRetryAfterMs('45', now), 45_000);
+  assert.equal(parseRetryAfterMs('Sat, 05 Dec 2026 10:02:00 GMT', now), 120_000);
+  assert.equal(parseRetryAfterMs('invalid-date', now), null);
+
+  const store = new Store(':memory:', Buffer.alloc(32, 7));
+  t.after(() => store.close());
+  const bucket = installationBucket('acc-1', '99', 'org-exp');
+
+  // Consecutive silent secondary refusals without Retry-After escalate 1m -> 2m -> 4m -> 8m -> 15m.
+  const backoffsMin = [];
+  for (let i = 0; i < 5; i++) {
+    const res = refused(store, bucket, new Headers(), now + i * 1000, 'core');
+    assert.equal(res.reported, false);
+    backoffsMin.push(Math.round((res.until - (now + i * 1000)) / 60_000));
+  }
+  assert.deepEqual(backoffsMin, [1, 2, 4, 8, 15]);
+  assert.ok(blockedUntil(store, bucket, now) >= now + 15 * 60_000);
+
+  // A successful 200 response resets the secondary strike counter back to 1m.
+  observe(store, bucket, new Headers({ 'x-ratelimit-limit': '5000', 'x-ratelimit-remaining': '4999', 'x-ratelimit-reset': String(Math.floor((now + 3600_000) / 1000)) }), 200);
+  const resetAfterOk = refused(store, bucket, new Headers(), now + 10_000, 'core');
+  assert.equal(Math.round((resetAfterOk.until - (now + 10_000)) / 60_000), 1);
+});
+
+test('finishInstallationSync aligns retry next_attempt with active github_rate_limits cooldown', async t => {
+  const { claimInstallationSync, finishInstallationSync } = await import('../../../../dist/installations/projection.js');
+  const store = new Store(':memory:', Buffer.alloc(32, 7));
+  t.after(() => store.close());
+  store.run("INSERT INTO accounts(id,name,type,credentials,created_at) VALUES('acc-rl','app','github_app','{}','2026-12-05T00:00:00Z')");
+  const claim = claimInstallationSync(store, 'acc-rl');
+  assert.ok(claim);
+  const now = Date.now();
+  const bucket = installationBucket('acc-rl', '88', 'acme');
+  refused(store, bucket, new Headers({ 'retry-after': '180' }), now, 'core');
+  finishInstallationSync(store, claim, new Error('github_http_429'));
+  const job = store.get('SELECT state,next_attempt,last_error FROM installation_sync_jobs WHERE account_id=?', 'acc-rl');
+  assert.equal(job.state, 'retry');
+  assert.equal(job.last_error, 'github_http_429');
+  assert.ok(job.next_attempt >= now + 175_000, `expected next_attempt >= now+175s, got delta ${job.next_attempt - now}ms`);
+});

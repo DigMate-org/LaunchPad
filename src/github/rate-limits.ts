@@ -1,4 +1,5 @@
 import type { Store } from '../storage/database.js';
+import { storeGithubPacer } from './pacer.js';
 
 // GitHub limits requests per credential and per hour-long window: an App's own JWT, each installation (one organization or
 // user; its tokens are shared by everything working there, task agents included) and a bot account's user. Every response
@@ -21,6 +22,26 @@ export function rateLimitStorage(store: Store): void {
 interface Window { quota: number, remaining: number, used: number, reset_at: number | null }
 const count = (value: unknown) => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value
   : typeof value === 'string' && /^\d{1,15}$/.test(value) ? Number(value) : null;
+// GitHub sends Retry-After as either integer seconds or an HTTP-date (RFC 9110).
+export function parseRetryAfterMs(raw: string | null, now = Date.now()): number | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  if (/^\d{1,15}$/.test(trimmed)) return Number(trimmed) * 1000;
+  const parsed = Date.parse(trimmed);
+  if (Number.isFinite(parsed)) return Math.max(0, parsed - now);
+  return null;
+}
+// Tracks consecutive silent secondary rate-limit refusals per (store, bucket, resource) so bucket-wide cooldowns back
+// off exponentially (1m -> 2m -> 4m -> 8m -> 15m) per GitHub's secondary rate-limit guidance, resetting on any 2xx/3xx.
+const secondaryStrikesByStore = new WeakMap<Store, Map<string, number>>();
+function secondaryStrikes(store: Store): Map<string, number> {
+  let map = secondaryStrikesByStore.get(store);
+  if (!map) { map = new Map(); secondaryStrikesByStore.set(store, map); }
+  return map;
+}
+export function clearSecondaryStrikes(store: Store, bucket: Bucket, resource = 'core'): void {
+  secondaryStrikesByStore.get(store)?.delete(`${bucket.key}:${resource}`);
+}
 // Every GitHub response reports its window, mostly with the same numbers; one upsert and commit per response cost minutes a
 // day under IO pressure (#1401). A report is stored when it changes what readers act on: a new window or quota, the window
 // running out or coming back (blockedUntil), the bucket's names, or remaining moving by a step (1% of the quota). Otherwise
@@ -44,11 +65,13 @@ export function record(store: Store, bucket: Bucket, resource: string, window: W
 }
 // The window a response reports in its x-ratelimit-* headers; a response without them changes nothing. A 401 means the
 // credential was not accepted, and its headers describe the anonymous window, not the bucket's.
-export function observe(store: Store, bucket: Bucket, headers: Headers, status = 200): void {
+export function observe(store: Store, bucket: Bucket, headers: Headers, status = 200, clearStrikes = true): void {
   if (status === 401) return;
+  const resource = (headers.get('x-ratelimit-resource') || 'core').slice(0, 40);
+  if (clearStrikes && status >= 200 && status < 400) clearSecondaryStrikes(store, bucket, resource);
   const quota = count(headers.get('x-ratelimit-limit')), remaining = count(headers.get('x-ratelimit-remaining')), reset = count(headers.get('x-ratelimit-reset'));
   if (quota === null || remaining === null) return;
-  record(store, bucket, headers.get('x-ratelimit-resource') || 'core', { quota, remaining, used: count(headers.get('x-ratelimit-used')) ?? quota - remaining, reset_at: reset === null ? null : reset * 1000 });
+  record(store, bucket, resource, { quota, remaining, used: count(headers.get('x-ratelimit-used')) ?? quota - remaining, reset_at: reset === null ? null : reset * 1000 });
 }
 // The windows GET /rate_limit lists (that request is not counted against them).
 export function observeAll(store: Store, bucket: Bucket, body: any): void {
@@ -62,13 +85,22 @@ export function observeAll(store: Store, bucket: Bucket, body: any): void {
 // so: without Retry-After or a reset the bucket pauses a minute, and the task that was refused backs off on its own.
 // resource is the window the request counts against when GitHub's answer does not name it (REST core, or graphql).
 export function refused(store: Store, bucket: Bucket | undefined, headers: Headers, now = Date.now(), resource = 'core'): { until: number, reported: boolean } {
-  if (bucket) observe(store, bucket, headers);
-  const retryAfter = count(headers.get('retry-after')), reset = count(headers.get('x-ratelimit-reset')), remaining = count(headers.get('x-ratelimit-remaining'));
+  const effectiveResource = (headers.get('x-ratelimit-resource') || resource).slice(0, 40);
+  if (bucket) observe(store, bucket, headers, 429);
+  const retryAfter = parseRetryAfterMs(headers.get('retry-after'), now), reset = count(headers.get('x-ratelimit-reset')), remaining = count(headers.get('x-ratelimit-remaining'));
   const reported = retryAfter !== null || remaining === 0 && reset !== null && reset * 1000 > now;
-  const until = retryAfter !== null ? now + retryAfter * 1000 : reported ? reset! * 1000 : now + 60_000;
+  let silentBackoffMs = 60_000;
+  if (!reported && bucket) {
+    const strikes = secondaryStrikes(store);
+    const key = `${bucket.key}:${effectiveResource}`;
+    const n = (strikes.get(key) ?? 0) + 1;
+    strikes.set(key, n);
+    silentBackoffMs = Math.min(15 * 60_000, 60_000 * 2 ** (n - 1));
+  }
+  const until = retryAfter !== null ? now + retryAfter : reported ? reset! * 1000 : now + silentBackoffMs;
   if (bucket) store.run(`INSERT INTO github_rate_limits(bucket,resource,kind,account_id,installation_id,owner,limited_until,observed_at) VALUES(?,?,?,?,?,?,?,?)
     ON CONFLICT(bucket,resource) DO UPDATE SET limited_until=MAX(COALESCE(limited_until,0),excluded.limited_until),observed_at=excluded.observed_at`,
-  bucket.key, (headers.get('x-ratelimit-resource') || resource).slice(0, 40), bucket.kind, bucket.account_id, bucket.installation_id || null, bucket.owner || null, until, new Date(now).toISOString());
+  bucket.key, effectiveResource, bucket.kind, bucket.account_id, bucket.installation_id || null, bucket.owner || null, until, new Date(now).toISOString());
   return { until, reported };
 }
 // When one of the bucket's windows can be used again, if it is used up or refused right now; null when requests may go.
@@ -102,7 +134,8 @@ export function rateLimitView(store: Store, now = Date.now()) {
     if (!account) accounts.set(row.account_id, account = { account_id: row.account_id, name: row.account_name, type: row.account_type, buckets: [] });
     let bucket = account.buckets.find((b: any) => b.key === row.bucket);
     if (!bucket) account.buckets.push(bucket = { key: row.bucket, kind: row.kind, installation_id: row.installation_id, owner: row.owner, windows: [],
-      blocked_until: blockedUntil(store, { key: row.bucket } as Bucket, now), waiting_tasks: waiting.get(row.bucket) || 0 });
+      blocked_until: blockedUntil(store, { key: row.bucket } as Bucket, now), waiting_tasks: waiting.get(row.bucket) || 0,
+      pacing: storeGithubPacer(store).snapshot(row.bucket, now) });
     // A window whose reset has passed was replaced by a fresh one GitHub has not reported yet: its numbers are history.
     if (row.quota !== null) bucket.windows.push({ resource: row.resource, quota: row.quota, remaining: row.remaining, used: row.used,
       reset_at: row.reset_at, expired: !!row.reset_at && row.reset_at <= now, observed_at: row.observed_at });

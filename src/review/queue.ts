@@ -22,10 +22,13 @@ export function developmentReady(issue: any, label: string) {
 /** The logins assigned to an Issue, for the Manager's facts. */
 export const assigneesOf = (issue: any) => [...(Array.isArray(issue?.assignees) ? issue.assignees : []), ...(issue?.assignee && !issue.assignees?.length ? [issue.assignee] : [])]
   .map((a: any) => String(a?.login || '')).filter(Boolean);
+const normalizeEditText = (value: string) => value.replace(/\r\n/g, '\n').replace(/[ \t]+/g, ' ').replace(/\n+/g, '\n').trim();
 function editedBodyFrom(payload: any, currentBody: unknown): string | null {
   const bodyChange = payload?.changes?.body;
   if (!bodyChange || typeof bodyChange !== 'object' || typeof bodyChange.from !== 'string') return null;
   if (typeof currentBody !== 'string' || bodyChange.from === currentBody) return null;
+  // Ignore whitespace/formatting-only edits so minor spacing tweaks never trigger redundant review rounds.
+  if (normalizeEditText(bodyChange.from) === normalizeEditText(currentBody)) return null;
   return bodyChange.from;
 }
 // Mentions match configured global names plus the repository's bound GitHub App slug (or bot login), case-insensitively

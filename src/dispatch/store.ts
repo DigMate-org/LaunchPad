@@ -7,6 +7,7 @@ import { captureTaskConfiguration, taskPermissions } from '../tasks/configuratio
 import { TaskRecords } from '../tasks/service.js';
 import { recordBotPrDispatchOutcome, refreshBotPrWakeFacts } from '../review/bot-pr-wake.js';
 import { continueDevelopmentTask, continueFinishedReview } from '../review/continuation.js';
+import { reviewPacingDetail, scheduleNewReviewTask, slideQueuedPushDebounce } from '../review/pacing.js';
 import { enqueueEventTask } from '../tasks/event-adapters.js';
 import { ceilingTitles, covers, projectCeiling, writeLevel, type Ceiling } from '../projects/ceiling.js';
 import { projectRefusal, setGrant, sourceRefusal } from '../tasks/grants.js';
@@ -1087,13 +1088,21 @@ function createGenericDispatchedTask(store: Store, event: Row, checked: Decision
       : {}),
   };
 
+  const reviewSchedule = isReview
+    ? scheduleNewReviewTask(store, repo, objectNumber, String(event.type || ''))
+    : null;
+  const savedInputWithPacing = reviewSchedule?.debounceStartedAt
+    ? { ...savedInput, debounce_started_at: reviewSchedule.debounceStartedAt }
+    : savedInput;
+  const nextRunAt = reviewSchedule?.nextRunAt ?? 0;
+
   store.run(
-    `INSERT INTO tasks(id,repository_id,kind,status,summary,unique_key,input,object_number,head_sha,source_delivery_id,created_at,updated_at)
-     VALUES(?,?,'task.request','queued',?,?,?,?,?,?,?,?)`,
-    id, repo, summarizeTaskTitle(goal, 160), key, storedInput(store, savedInput, repo), objectNumber, headSha, event.delivery_id ?? null, now, now,
+    `INSERT INTO tasks(id,repository_id,kind,status,summary,unique_key,input,object_number,head_sha,source_delivery_id,next_run_at,created_at,updated_at)
+     VALUES(?,?,'task.request','queued',?,?,?,?,?,?,?,?,?)`,
+    id, repo, summarizeTaskTitle(goal, 160), key, storedInput(store, savedInputWithPacing, repo), objectNumber, headSha, event.delivery_id ?? null, nextRunAt, now, now,
   );
   new TaskRecords(store).contract(id, contract as any);
-  store.run('UPDATE tasks SET input=? WHERE id=?', storedInput(store, { ...savedInput, contract: new TaskRecords(store).get(id).contract }, repo), id);
+  store.run('UPDATE tasks SET input=? WHERE id=?', storedInput(store, { ...savedInputWithPacing, contract: new TaskRecords(store).get(id).contract }, repo), id);
   setGrant(store, { id, repository_id: repo }, writes, 'role:manager', null);
   captureTaskConfiguration(store, id);
   if (revisionRequests?.length && objectNumber) {
@@ -1106,6 +1115,16 @@ function createGenericDispatchedTask(store: Store, event: Row, checked: Decision
     }
   }
   log(store, id, { type: 'queued', repository_id: repo, detail: `排队中，等待仓库 ${repo} 的虚拟电脑空闲…` });
+  if (reviewSchedule?.reason && reviewSchedule.nextRunAt > 0) {
+    log(store, id, {
+      type: 'review_paced',
+      reason: reviewSchedule.reason,
+      delay_ms: reviewSchedule.delayMs,
+      next_run_at: reviewSchedule.nextRunAt,
+      recent_hour_publishes: reviewSchedule.recentHourPublishes,
+      detail: reviewPacingDetail(reviewSchedule),
+    });
+  }
   return id;
 }
 
@@ -1198,7 +1217,28 @@ function join(store: Store, event: Row, taskId: string, decision: Decision, payl
         const wakeEvents = merge.data?.wake_type
           ? { wake_events: [...(Array.isArray(input.wake_events) ? input.wake_events : []).slice(-19), wake] }
           : {};
-        store.run('UPDATE tasks SET input=? WHERE id=?', storedInput(store, { ...input, ...revision, ...headMove, ...conflictBase, ...wakeEvents, merged_updates: [...(input.merged_updates || []), merge.trigger] }, String(task.repository_id)), taskId);
+        const isQueuedReview = task.status === 'queued' && taskPermissions(store, task).writes.includes('review');
+        const isMentionEvent = event.type === 'issue.mention' || event.type === 'pull_request.mention' || merge.trigger?.reason === 'mention';
+        const isPushEvent = event.type === 'pull_request.synchronize' || merge.trigger?.reason === 'pushed';
+        const slid = isQueuedReview && isPushEvent && !isMentionEvent
+          ? slideQueuedPushDebounce(Number(task.next_run_at || 0), input.debounce_started_at)
+          : null;
+        const nextInput = {
+          ...input,
+          ...revision,
+          ...headMove,
+          ...conflictBase,
+          ...wakeEvents,
+          ...(slid ? { debounce_started_at: slid.debounceStartedAt } : {}),
+          merged_updates: [...(input.merged_updates || []), merge.trigger],
+        };
+        if (isQueuedReview && isMentionEvent && Number(task.next_run_at || 0) > 0) {
+          store.run('UPDATE tasks SET input=?, next_run_at=0 WHERE id=?', storedInput(store, nextInput, String(task.repository_id)), taskId);
+        } else if (slid) {
+          store.run('UPDATE tasks SET input=?, next_run_at=? WHERE id=?', storedInput(store, nextInput, String(task.repository_id)), slid.nextRunAt, taskId);
+        } else {
+          store.run('UPDATE tasks SET input=? WHERE id=?', storedInput(store, nextInput, String(task.repository_id)), taskId);
+        }
       }
     }
   }

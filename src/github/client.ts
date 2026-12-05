@@ -1,7 +1,8 @@
 import { createSign } from 'node:crypto';
 import { type Store, type Row } from '../storage/database.js';
 import { digest } from '../core/security.js';
-import { appBucket, blockedUntil, bucketName, installationBucket, observe, refused, userBucket, utcTime, type Bucket } from './rate-limits.js';
+import { appBucket, blockedUntil, bucketName, clearSecondaryStrikes, installationBucket, observe, refused, userBucket, utcTime, type Bucket } from './rate-limits.js';
+import { classifyGithubRequest, GithubPacerBlockedError, GithubPacerDeferredError, pacingReasonLabel, storeGithubPacer } from './pacer.js';
 import { errorBody, networkReason, Redactor, safePath, stop, TaskError } from '../agent/common.js';
 import { installationExecutionDenied } from '../installations/archive.js';
 import { recordAccountActor } from './mentions.js';
@@ -161,20 +162,43 @@ export class GitHub {
     // A window that is used up (or refused a moment ago) is not sent into: the task waits until GitHub resets it.
     // GraphQL queries have a window of their own, apart from the REST core window.
     const resource = path === '/graphql' ? 'graphql' : 'core';
-    const window = token && token === this.token ? this.tokenWindow : token && token === this.jwt ? this.appWindow : undefined, blocked = window ? blockedUntil(this.store, window, Date.now(), resource) : null;
+    // Short-lived tokens minted via `withPermissions()` belong to the same installation bucket as `this.token`.
+    const window = !token ? undefined : token === this.jwt ? this.appWindow : this.tokenWindow;
+    const blocked = window ? blockedUntil(this.store, window, Date.now(), resource) : null;
     if (blocked) stop('github_rate_limited', 'retry_wait', `GitHub 流控：${bucketName(window!)}本小时的请求额度已用完，${utcTime(blocked)} 重置后继续（${method} ${path} 未发送）。`, blocked - Date.now(), window!.key);
     let response: Response;
     const redirectedDownload = jobLogs || artifactMaxBytes !== undefined;
-    if(method!=='GET')this.beforeWrite?.();
-    // A publication may need the exact credentials that were issued during this guard or refresh.
-    const outgoing = typeof body === 'function' ? body() : body;
-    try { response = await fetch(this.apiUrl.replace(/\/$/, '') + path, { method, redirect: redirectedDownload ? 'manual' : 'error', signal: AbortSignal.timeout(30000),
-      headers: { Authorization: 'Bearer ' + token, Accept: accept, 'X-GitHub-Api-Version': '2022-11-28', 'Content-Type': 'application/json' },
-      ...(outgoing === undefined ? {} : { body: JSON.stringify(outgoing) }) }); }
-    catch (error) { return stop(method === 'GET' ? 'github_unavailable' : 'github_response_unknown', 'retry_wait',
-      this.redactor.text(`GitHub 请求 ${method} ${path} 失败：${networkReason(error,30000)}${method==='GET'?'':'，写入结果尚未确认'}。`)); }
+    const initialSpec = classifyGithubRequest(method, path, typeof body === 'function' ? undefined : body);
+    const runFetch = async (): Promise<Response> => {
+      if (method !== 'GET') this.beforeWrite?.();
+      // A publication may need the exact credentials that were issued during this guard or refresh.
+      const outgoing = typeof body === 'function' ? body() : body;
+      try {
+        return await fetch(this.apiUrl.replace(/\/$/, '') + path, { method, redirect: redirectedDownload ? 'manual' : 'error', signal: AbortSignal.timeout(30000),
+          headers: { Authorization: 'Bearer ' + token, Accept: accept, 'X-GitHub-Api-Version': '2022-11-28', 'Content-Type': 'application/json' },
+          ...(outgoing === undefined ? {} : { body: JSON.stringify(outgoing) }) });
+      } catch (error) {
+        return stop(method === 'GET' ? 'github_unavailable' : 'github_response_unknown', 'retry_wait',
+          this.redactor.text(`GitHub 请求 ${method} ${path} 失败：${networkReason(error,30000)}${method==='GET'?'':'，写入结果尚未确认'}。`));
+      }
+    };
+    try {
+      response = await storeGithubPacer(this.store).run(window, initialSpec, runFetch, {
+        guard: this.guard,
+        checkBlocked: window ? () => blockedUntil(this.store, window, Date.now(), resource) : undefined,
+      });
+    } catch (error) {
+      if (error instanceof GithubPacerBlockedError) {
+        stop('github_rate_limited', 'retry_wait', `GitHub 流控：${bucketName(window!)}本小时的请求额度已用完，${utcTime(error.until)} 重置后继续（${method} ${path} 未发送）。`, error.until - Date.now(), window!.key);
+      }
+      if (error instanceof GithubPacerDeferredError) {
+        const until = Date.now() + error.waitMs;
+        stop('github_rate_limited', 'retry_wait', `GitHub 平台排队限流（${pacingReasonLabel(error.reason)}）：${bucketName(window!)}需等待至 ${utcTime(until)} 后继续（${method} ${path} 未发送）。`, error.waitMs, window!.key);
+      }
+      throw error;
+    }
     this.status = response.status;
-    if (window) observe(this.store, window, response.headers, response.status);
+    if (window) observe(this.store, window, response.headers, response.status, path !== '/graphql');
     if (redirectedDownload && response.status === 302) {
       // Only a fixed Actions job-log or artifact-zip endpoint can enter this branch. The URL is supplied by GitHub,
       // never by a model; signed storage requests deliberately carry no GitHub authorization header.
@@ -285,14 +309,30 @@ export class GitHub {
     const apiPath = this.path(`/contents/${encodedPath}${query}`);
     let response: Response;
     try {
-      response = await fetch(this.apiUrl.replace(/\/$/, '') + apiPath, {
-        method: 'GET',
-        redirect: 'manual',
-        signal: AbortSignal.timeout(30000),
-        headers: { Authorization: 'Bearer ' + token, Accept: 'application/vnd.github.raw+json', 'X-GitHub-Api-Version': '2022-11-28' },
+      response = await storeGithubPacer(this.store).run(window, classifyGithubRequest('GET', apiPath), async () => {
+        try {
+          return await fetch(this.apiUrl.replace(/\/$/, '') + apiPath, {
+            method: 'GET',
+            redirect: 'manual',
+            signal: AbortSignal.timeout(30000),
+            headers: { Authorization: 'Bearer ' + token, Accept: 'application/vnd.github.raw+json', 'X-GitHub-Api-Version': '2022-11-28' },
+          });
+        } catch (error) {
+          return stop('github_unavailable', 'retry_wait', this.redactor.text(`GitHub 请求 GET ${apiPath} 失败：${networkReason(error, 30000)}。`));
+        }
+      }, {
+        guard: this.guard,
+        checkBlocked: window ? () => blockedUntil(this.store, window, Date.now(), 'core') : undefined,
       });
     } catch (error) {
-      return stop('github_unavailable', 'retry_wait', this.redactor.text(`GitHub 请求 GET ${apiPath} 失败：${networkReason(error, 30000)}。`));
+      if (error instanceof GithubPacerBlockedError) {
+        stop('github_rate_limited', 'retry_wait', `GitHub 流控：${bucketName(window!)}本小时的请求额度已用完，${utcTime(error.until)} 重置后继续。`, error.until - Date.now(), window!.key);
+      }
+      if (error instanceof GithubPacerDeferredError) {
+        const until = Date.now() + error.waitMs;
+        stop('github_rate_limited', 'retry_wait', `GitHub 平台排队限流（${pacingReasonLabel(error.reason)}）：${bucketName(window!)}需等待至 ${utcTime(until)} 后继续。`, error.waitMs, window!.key);
+      }
+      throw error;
     }
     this.status = response.status;
     if (window) observe(this.store, window, response.headers, response.status);
@@ -315,18 +355,41 @@ export class GitHub {
     const granted=access.permissions&&typeof access.permissions==='object'?access.permissions:{...permissions};
     try{return await use(token,granted);}finally{await revokeInstallationToken(this.apiUrl,token).catch(()=>false);}
   }
+  // Serializes an out-of-band GitHub write (such as HTTPS git push) through the same per-bucket write queue.
+  async paceWrite<T>(work: () => Promise<T>, label = 'git push'): Promise<T> {
+    const window = this.tokenWindow;
+    try {
+      return await storeGithubPacer(this.store).run(window, { lane: 'write', points: 5, countTowardsWriteCaps: true, resource: 'core' }, work, {
+        guard: this.guard,
+        checkBlocked: window ? () => blockedUntil(this.store, window, Date.now(), 'core') : undefined,
+      });
+    } catch (error) {
+      if (error instanceof GithubPacerBlockedError) {
+        stop('github_rate_limited', 'retry_wait', `GitHub 流控：${bucketName(window!)}处于流控窗口，${utcTime(error.until)} 后继续（${label} 未发送）。`, error.until - Date.now(), window!.key);
+      }
+      if (error instanceof GithubPacerDeferredError) {
+        const until = Date.now() + error.waitMs;
+        stop('github_rate_limited', 'retry_wait', `GitHub 平台排队限流（${pacingReasonLabel(error.reason)}）：${bucketName(window!)}需等待至 ${utcTime(until)} 后继续（${label} 未发送）。`, error.waitMs, window!.key);
+      }
+      throw error;
+    }
+  }
   // A GraphQL request; GitHub answers 200 with errors for a refused or invalid one.
   async graphql(query:string,variables:Record<string,unknown>,token=this.token):Promise<any>{
     const value=await this.request('POST','/graphql',{query,variables},false,token);
+    const window=!token?undefined:token===this.jwt?this.appWindow:this.tokenWindow;
     if(Array.isArray(value?.errors)&&value.errors.length){
-      // A used-up GraphQL window answers 200 with RATE_LIMITED; its headers (already recorded) say when it resets.
-      if(value.errors.some((e:any)=>String(e?.type)==='RATE_LIMITED')){
-        const window=token===this.token?this.tokenWindow:token===this.jwt?this.appWindow:undefined,until=window?blockedUntil(this.store,window,Date.now(),'graphql'):null;
+      // A used-up or secondary-limited GraphQL window answers 200 with RATE_LIMITED or secondary/abuse messages.
+      const secondaryErr = value.errors.some((e:any)=>/secondary[\s_-]*rate[\s_-]*limit|abuse[\s_-]*(?:detection|detected)/i.test(String(e?.message||'')));
+      if(value.errors.some((e:any)=>String(e?.type)==='RATE_LIMITED') || secondaryErr){
+        let until=window?blockedUntil(this.store,window,Date.now(),'graphql'):null;
+        if(secondaryErr && !until){ until = refused(this.store, window, new Headers(), Date.now(), 'graphql').until; }
         stop('github_rate_limited','retry_wait',`GitHub 流控：${window?bucketName(window):'GitHub '}的 GraphQL 额度已用完${until?`，${utcTime(until)} 重置后继续`:'，稍后重试'}。`,until?until-Date.now():undefined,window?.key);
       }
       const denied=value.errors.some((e:any)=>['FORBIDDEN','INSUFFICIENT_SCOPES'].includes(String(e?.type)));
       stop(denied?'github_permission_graphql':'github_graphql_failed',denied?'waiting_permission':'failed',this.redactor.text(`GitHub GraphQL 请求失败：${value.errors.map((e:any)=>String(e?.message||e?.type||'error')).join('; ').slice(0,500)}`));
     }
+    if (window) clearSecondaryStrikes(this.store, window, 'graphql');
     return value?.data;
   }
   async snapshotBlob(sha:string):Promise<any>{

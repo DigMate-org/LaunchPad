@@ -7,6 +7,7 @@ import { traceEvent } from '../tasks/trace.js';
 import { publicationDecision } from '../tasks/publication.js';
 import { heldBy } from '../projects/worktrees.js';
 import { reviewUpdateCursor, reviewUpdateLog, roundUpdatesAfter } from './sessions.js';
+import { reviewPacingDetail, scheduleReviewContinuation } from './pacing.js';
 
 /**
  * #770: a review that has published keeps the Issue or pull request. An update the Manager continues it with (or one that
@@ -369,15 +370,17 @@ export function continueFinishedReview(store: Store, taskId: string): boolean {
     // earlier round answered is in its reopened Pi session, or in previous_result.
     const askedIndex = updates.map(update => update.data?.reason !== 'pushed').lastIndexOf(true), asked = askedIndex < 0 ? null : updates[askedIndex]!.data;
     const latestPushSha = [...updates].reverse().map(update => update.data?.after).find(sha => typeof sha === 'string' && /^[a-f0-9]{40}$/.test(sha)) ?? null;
-    const { comment: _comment, trigger: _trigger, merged_updates: _merged, wait_for_review: _wait, delivery: _delivery, executor_role: _executorRole, ...kept } = input;
+    const schedule = scheduleReviewContinuation(store, task, updates);
+    const { comment: _comment, trigger: _trigger, merged_updates: _merged, wait_for_review: _wait, delivery: _delivery, executor_role: _executorRole, debounce_started_at: _debounce, ...kept } = input;
     const next = { ...kept, ...(kept.generic ? { delivery: null } : {}), ...(kept.target && latestPushSha ? { target: { ...kept.target, ref: latestPushSha }, move_to_sha: latestPushSha } : {}), round, round_started_history_id: roundStartedHistoryId, previous_result: previousResult(task, done), ...(asked ? { trigger: triggerOf(asked) } : {}),
       ...(asked?.comment ? { comment: asked.comment } : {}), merged_updates: updates.filter((_, index) => index !== askedIndex).map(update => triggerOf(update.data)),
+      ...(schedule.debounceStartedAt ? { debounce_started_at: schedule.debounceStartedAt } : {}),
       configuration_revision: Number(configuration) + 1, round_update_cursor: Math.max(...updates.map(update => update.id)) };
     // The round has taken these updates (they are its trigger and merged_updates): its turns are given only what joins later,
     // and a result of this round covers at least these (src/review/sessions.ts).
     store.run(`UPDATE tasks SET status='queued',phase='prepare',input=?,head_sha=coalesce(?,head_sha),workspace_id=NULL,generation=NULL,messages=NULL,result=NULL,model_started=0,publication_started=0,
-      review_update_cursor=?,error_code=NULL,retry_count=0,wait_count=0,retry_error_code=NULL,retry_cycle_started_at=NULL,claim_token=NULL,next_run_at=0,attempt=attempt+1,updated_at=?
-      WHERE id=? AND status='succeeded'`, storedInput(store, next, String(task.repository_id)), latestPushSha, next.round_update_cursor, now, taskId);
+      review_update_cursor=?,error_code=NULL,retry_count=0,wait_count=0,retry_error_code=NULL,retry_cycle_started_at=NULL,claim_token=NULL,next_run_at=?,attempt=attempt+1,updated_at=?
+      WHERE id=? AND status='succeeded'`, storedInput(store, next, String(task.repository_id)), latestPushSha, next.round_update_cursor, schedule.nextRunAt, now, taskId);
     // As when a person adopts the current configuration: the previous round's delivery stays in the task history, the new
     // round submits and is accepted on its own under the configuration captured now. A role instance's Pi session is kept
     // (#1040): its next run reopens it with this round's update, under the current rules and in the current checkout. Other
@@ -390,6 +393,16 @@ export function continueFinishedReview(store: Store, taskId: string): boolean {
     const logged = (value: unknown) => store.run('INSERT INTO task_logs(id,task_id,content,created_at) VALUES(?,?,?,?)', randomId(), taskId, JSON.stringify(value), now);
     logged({ type: 'continued', round, updates: updates.length, reasons,
       detail: `检视第 ${done} 轮已发布，之后收到 ${updates.length} 条更新；任务作为第 ${round} 轮继续，重新打开上一轮的 Pi 会话（会话文件已不在时带上一轮结果的摘要），改写同一条总结评论。` });
+    if (schedule.reason && schedule.nextRunAt > 0) {
+      logged({
+        type: 'review_paced',
+        reason: schedule.reason,
+        delay_ms: schedule.delayMs,
+        next_run_at: schedule.nextRunAt,
+        recent_hour_publishes: schedule.recentHourPublishes,
+        detail: reviewPacingDetail(schedule),
+      });
+    }
     for (const update of updates) logged(reviewUpdateLog(update.data));
     const continued = traceEvent(store, taskId, 'task_continued', { round, updates: updates.map(update => update.id), reasons }, null, 'framework');
     publicationDecision(store, task, 'next_round', { reason: 'published_result_has_uncovered_updates', round, covered_through: Number(task.review_update_cursor || 0),

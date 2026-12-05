@@ -165,6 +165,9 @@ export function ruleDecision(
       return decided({ decision: 'create', option_ids: [], role, writes });
     };
     const continued = (active: boolean) => {
+      // Edited comments/reviews (`trigger.edited === true`) go to the Object Manager so typo/formatting edits can be
+      // ignored per docs/prompts/manager-dispatch.md instead of unconditionally queueing another review round.
+      if (active && (context.facts as any)?.trigger?.edited === true) return null;
       const target = context.continuations.find(task => isObjectContinuation(task) && (!active || !['succeeded', 'completed', 'pr_opened'].includes(task.status)));
       return target ? decided({ decision: 'continue', option_ids: [target.id] }) : null;
     };

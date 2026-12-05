@@ -776,11 +776,14 @@ export async function pushBranchFromWorkspace(params: PushBranchParams): Promise
       }
       const leaseSpec = `--force-with-lease=refs/heads/${branch}:${remoteHeadSha ?? ''}`;
       const pushArgs = ['push', '--porcelain', leaseSpec, '--', cloneUrl.href, `${headSha}:refs/heads/${branch}`];
-      const pushed = await runGit(pushArgs, {
-        cwd: stageDir,
-        env: makeGitHttpEnv(cloneUrl, token),
-        timeoutMs: 10 * 60_000,
-      });
+      const pushed = await github.paceWrite(
+        () => runGit(pushArgs, {
+          cwd: stageDir,
+          env: makeGitHttpEnv(cloneUrl, token),
+          timeoutMs: 10 * 60_000,
+        }),
+        `git push ${branch}`,
+      );
       if (pushed.code !== 0) {
         const combined = (pushed.stderr + '\n' + pushed.stdout.toString('utf8')).replaceAll(token, '[REDACTED]');
         const cleaned = fullRedactor.text(combined).trim().slice(0, 1500);
