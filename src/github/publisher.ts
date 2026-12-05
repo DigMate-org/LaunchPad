@@ -171,12 +171,21 @@ export class Publisher {
     const id=first?.response?JSON.parse(first.response)?.id:null;return /^[1-9]\d*$/.test(String(id??''))?String(id):null;
   }
   // The first review posts the summary comment; later ones replace its body (an edit, so it is safe to repeat). A comment
-  // that is gone is posted again and becomes the one later reviews edit.
+  // that is gone — or was written by a different GitHub App so PATCH returns non-rate-limit 403 — is posted again and
+  // becomes the one later reviews edit. If POST also returns 403, the real permission shortage propagates untouched.
   async summary(body:string,objectNumber=this.resolveTarget().number){
     const issues=this.github.path(`/issues/${objectNumber}/comments`),marker=this.marker('discussion'),payload={body:this.published(body)+'\n\n'+marker};
     const anchor=this.summaryAnchor(objectNumber),comment=(id:string)=>this.github.path('/issues/comments/'+id);
     const result=await this.effect('discussion','comment',payload,async()=>{
-      if(anchor){const updated=await this.github.request('PATCH',comment(anchor),payload,true);if(updated)return updated;}
+      if(anchor){
+        try{
+          const updated=await this.github.request('PATCH',comment(anchor),payload,true);
+          if(updated)return updated;
+        }catch(error){
+          if(!(error instanceof TaskError&&error.code==='github_permission_403'))throw error;
+          this.log({type:'summary_comment_edit_fallback',comment_id:anchor,reason:error.code});
+        }
+      }
       return this.github.request('POST',issues,payload);
     },async()=>{
       if(anchor){const current=await this.github.request('GET',comment(anchor),undefined,true);if(current&&String(current.body).includes(marker))return current;}

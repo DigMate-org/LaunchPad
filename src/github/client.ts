@@ -4,6 +4,7 @@ import { digest } from '../core/security.js';
 import { appBucket, blockedUntil, bucketName, installationBucket, observe, refused, userBucket, utcTime, type Bucket } from './rate-limits.js';
 import { errorBody, networkReason, Redactor, safePath, stop, TaskError } from '../agent/common.js';
 import { installationExecutionDenied } from '../installations/archive.js';
+import { recordAccountActor } from './mentions.js';
 
 type SnapshotTree = {tree:any[],directory_fallback:boolean};
 const treeCache=new WeakMap<object,Map<string,Promise<SnapshotTree>>>();
@@ -388,8 +389,7 @@ export class GitHub {
     if ((identifyActor && !this.actorId) || !this.defaultBranch || !/^[\w.-]+\/[\w.-]+$/.test(this.fullName)) stop('github_repository_invalid',undefined,`GitHub 仓库 ${this.repository.id} 缺少有效的机器人身份、默认分支或仓库全名。`);
     // Remember whom this account acts as (#1104), written only when it changes: a webhook that arrives before the bot's pull
     // request is recorded compares its author with it.
-    if (identifyActor && this.actorId) this.store.run(`INSERT INTO github_actors VALUES(?,?,?,?) ON CONFLICT(account_id) DO UPDATE SET actor_id=excluded.actor_id,login=excluded.login,updated_at=excluded.updated_at
-      WHERE github_actors.actor_id<>excluded.actor_id OR github_actors.login<>excluded.login`, account!.id, this.actorId, this.actorLogin, new Date().toISOString());
+    if (identifyActor && this.actorId) recordAccountActor(this.store, String(account!.id), this.actorLogin, this.actorId);
     return repo;
   }
   authorEmail(): string {

@@ -1,11 +1,12 @@
 // Why an account change was refused, in words instead of the bare server code.
 function accountChangeMessage(err) {
   const code = err.code || String(err.message).replace(/^\d+\s*·\s*/, '');
-  if (code === 'account_has_projects') return '这个账号下还有已登记的项目，先在项目页处理它们，才能删除账号。';
+  if (code === 'account_has_projects') return '这个账号下还有已登记的项目，请先在本页将它们批量迁移到其他账号（或先处理这些项目），才能删除账号。';
   if (code === 'account_not_found') return '这个账号已经不存在，请刷新机器人账号列表。';
   if (code === 'invalid_rsa_private_key') return '这不是有效的 RSA 私钥：GitHub App 账号要保存 App 的私钥（PEM），不是令牌。';
   if (code === 'conflicting_credentials') return '一个账号只能用一种凭据：GitHub App 账号保存私钥，Token 账号保存 Token。';
   if (code === 'confirmation_required') return '删除账号需要再确认一次。';
+  if (typeof accountSwitchErrorMessage === 'function') return accountSwitchErrorMessage(err);
   return readErrorText(err);
 }
 // A registered account row: where its authorization comes from and the way to its own page, in one line. Only a link is
@@ -26,19 +27,161 @@ async function accountDetail(request, id) {
   const draw = async (notice, tone = 'view-success') => {
     content.replaceChildren(element('p', '正在加载…', 'muted'));
     try {
-      const [{ account }, installations] = await Promise.all([api('/api/accounts/' + encodeURIComponent(id)), api('/api/installations')]);
-      const projects = (installations.repositories || []).filter(row => row.account_id === id && row.registered);
-      content.replaceChildren(...(notice ? [element('p', notice, tone)] : []), ...accountDetailBody(account, projects, draw));
+      const [detail, installations] = await Promise.all([api('/api/accounts/' + encodeURIComponent(id)), api('/api/installations')]);
+      const account = detail.account;
+      const projects = Array.isArray(detail.projects)
+        ? detail.projects
+        : (installations.repositories || []).filter(row => row.account_id === id && row.registered);
+      const migrationTargets = Array.isArray(detail.migration_targets) ? detail.migration_targets : [];
+      content.replaceChildren(...(notice ? [element('p', notice, tone)] : []), ...accountDetailBody(account, projects, migrationTargets, draw));
     } catch (err) { content.replaceChildren(note('读不到这个账号：' + accountChangeMessage(err))); }
   };
   await draw('');
   return [section];
 }
-function accountDetailBody(account, projects, redraw) {
+function accountBatchMigrateSection(account, projects, migrationTargets, redraw) {
+  const section = element('section', '', 'account-batch-migrate');
+  section.dataset.testid = 'account-batch-migrate';
+  section.append(
+    element('h3', '批量迁移项目', 'card-sub'),
+    note('将此账号下的已登记项目原子迁移到另一个已安装的 GitHub App 或机器人账号，无损保留全部历史任务、策略、角色、密钥、项目笔记、公开看板与虚拟电脑；迁移清零后即可安全删除旧账号。'),
+  );
+  if (!migrationTargets.length) {
+    section.append(element('p', '当前没有其他可迁移的目标账号。请先在「机器人账号」中添加并安装新的 GitHub App，同步安装列表后再执行批量迁移。', 'muted'));
+    return section;
+  }
+  const id = encodeURIComponent(account.id);
+  const controls = element('div', '', 'account-migrate-controls');
+  const targetSelect = document.createElement('select');
+  targetSelect.setAttribute('aria-label', '迁移目标账号');
+  targetSelect.dataset.testid = 'account-migrate-target';
+  for (const target of migrationTargets) {
+    const kind = target.type === 'github_app' ? `GitHub App${target.app_id ? ` · App ID ${target.app_id}` : ''}` : '用户 Token';
+    const summary = target.credentials_configured
+      ? `${target.ready_count}/${projects.length} 个项目已安装就绪`
+      : '凭据未配置';
+    targetSelect.add(new Option(`${target.name} · ${kind}（${summary}）`, target.id));
+  }
+  const preferred = migrationTargets.find(t => t.credentials_configured && t.ready_count > 0) || migrationTargets[0];
+  if (preferred) targetSelect.value = preferred.id;
+  controls.append(field('选择目标账号', targetSelect));
+
+  const tableHost = element('div', '');
+  const actions = element('div', '', 'actions');
+  const migrateBtn = button('迁移所选项目（0）', async () => {
+    const target = migrationTargets.find(t => t.id === targetSelect.value);
+    const chosenIds = [...tableHost.querySelectorAll('input[type="checkbox"]:checked:not(:disabled)')].map(box => box.value);
+    if (!target || !chosenIds.length) return;
+    const chosenNames = projects.filter(p => chosenIds.includes(String(p.id))).map(p => p.full_name);
+    migrateBtn.disabled = true;
+    try {
+      let result = null;
+      const confirmed = await confirmDialog({
+        title: `批量迁移 ${chosenIds.length} 个项目到 ${target.name}？`,
+        action: '确认迁移',
+        body: [
+          `将从「${account.name}」原子迁移至「${target.name}」：${chosenNames.join('、')}。`,
+          '全部历史任务、策略、角色、密钥、项目笔记、公开看板与虚拟电脑均无损保留；@ 提及触发名立即自适应为新账号（同时保留 @bot）。',
+          '若任意所选项目出现并发运行任务或安装状态变化，整批迁移将原子取消，不会产生部分迁移。',
+        ],
+        run: async () => {
+          try {
+            result = await api(`/api/accounts/${id}/migrate-projects`, 'POST', {
+              target_account_id: target.id,
+              repository_ids: chosenIds,
+            });
+          } catch (err) {
+            throw new Error(accountChangeMessage(err));
+          }
+        },
+      });
+      if (confirmed && result) {
+        if (Array.isArray(repositories)) {
+          for (const repo of repositories) {
+            if (chosenIds.includes(String(repo.id))) repo.account_id = target.id;
+          }
+        }
+        if (typeof forgetConsoleGaps === 'function') forgetConsoleGaps();
+        const tail = result.source_remaining_projects === 0
+          ? '；当前账号下已无绑定项目，现可安全删除旧账号。'
+          : `；当前账号还剩 ${result.source_remaining_projects} 个项目。`;
+        await redraw(`已迁移 ${result.migrated_count} 个项目到 ${target.name}${tail}`);
+      }
+    } finally {
+      syncButton();
+    }
+  }, 'btn-primary');
+  migrateBtn.dataset.testid = 'account-migrate-submit';
+  actions.append(migrateBtn);
+
+  const syncButton = () => {
+    const selectedCount = tableHost.querySelectorAll('input[type="checkbox"]:checked:not(:disabled)').length;
+    migrateBtn.textContent = `迁移所选项目（${selectedCount}）`;
+    migrateBtn.disabled = selectedCount === 0;
+  };
+
+  const renderTable = () => {
+    const target = migrationTargets.find(t => t.id === targetSelect.value);
+    const table = element('table', '', 'rule-table account-migrate-table'), thead = document.createElement('thead'), tbody = document.createElement('tbody'), head = element('tr', '');
+    tableCaption(table, `将 ${account.name} 下的项目迁移至 ${target?.name || '目标账号'} 的安装就绪状态`);
+    for (const caption of ['选择', '项目', '任务状态', '目标账号就绪状态']) head.append(columnHeader(caption));
+    thead.append(head); table.append(thead, tbody);
+    for (const project of projects) {
+      const row = element('tr', '');
+      const candidate = (project.available_accounts || []).find(c => c.account_id === target?.id) || null;
+      const running = Number(project.running_tasks || 0);
+      let statusBadge, eligible = false;
+      if (!target?.credentials_configured) {
+        statusBadge = badge('目标凭据未配置', 'danger');
+      } else if (!candidate || !candidate.installed) {
+        statusBadge = badge('未在目标账号安装', 'warning');
+      } else if (candidate.execution_denied) {
+        statusBadge = badge('目标安装未就绪', 'warning');
+      } else if (running > 0) {
+        statusBadge = badge(`有 ${running} 项任务运行中`, 'warning');
+      } else {
+        statusBadge = badge('已安装就绪', 'success');
+        eligible = true;
+      }
+      const box = document.createElement('input');
+      box.type = 'checkbox';
+      box.value = String(project.id);
+      box.checked = eligible;
+      box.disabled = !eligible;
+      box.setAttribute('aria-label', `选择迁移 ${project.full_name}`);
+      box.addEventListener('change', syncButton);
+      const cell = (label, value) => { const td = element('td'); td.dataset.label = label; td.append(value); return td; };
+      row.append(
+        cell('选择', box),
+        cell('项目', project.full_name),
+        cell('任务状态', running > 0 ? `运行中 ${running} 项` : '空闲'),
+        cell('目标账号就绪状态', statusBadge),
+      );
+      tbody.append(row);
+    }
+    const wrap = element('div', '', 'rule-table-wrap');
+    wrap.append(table);
+    tableHost.replaceChildren(wrap);
+    syncButton();
+  };
+
+  targetSelect.addEventListener('change', renderTable);
+  renderTable();
+  section.append(controls, tableHost, actions);
+  return section;
+}
+
+function accountDetailBody(account, projects, migrationTargets, redraw) {
   const nodes = [], isApp = account.type === 'github_app', id = encodeURIComponent(account.id);
+  const mentionIdentity = account.app_slug
+    ? `@${account.app_slug} / @${account.app_slug}[bot]`
+    : account.actor_login
+      ? `@${account.actor_login}`
+      : null;
   nodes.push(element('h3', account.name, 'card-sub'),
     facts([['类型', isApp ? `GitHub App · App ID ${account.app_id}` : '用户 Token'],
       ['凭据', account.credentials_configured ? '凭据已配置' : '凭据已撤销，需要重新登记'],
+      ...(mentionIdentity ? [['自适应 @ 提及', mentionIdentity]] : []),
       ['登记时间', account.created_at ? timestamp(account.created_at) : '未记录']]));
   // The count is the server's own registered-repository count; the names are the rows this page read alongside it.
   const named = Number(account.project_count ?? projects.length), projectSection = element('section', '');
@@ -46,6 +189,7 @@ function accountDetailBody(account, projects, redraw) {
   if (!projects.length) projectSection.append(element('p', named ? `已登记 ${named} 个项目，但这一页没有读到它们的名字（安装列表可能分页），到项目页查看。` : '这个账号还没有已登记的项目。', 'muted'));
   else for (const project of projects) projectSection.append(element('p', project.full_name));
   nodes.push(projectSection);
+  if (projects.length) nodes.push(accountBatchMigrateSection(account, projects, migrationTargets, redraw));
   // The installations this credential reaches come with the account view, so naming them adds no request of its own. An
   // installation GitHub stopped listing stays as history, a grant that was never read says so instead of "no gaps", and a
   // bot account states it has none at all because a user token does not go through an installation.

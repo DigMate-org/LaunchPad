@@ -188,17 +188,25 @@ export function effectiveBoardOrigin(store: Store): string {
 /** Saved publication choices persist; only repositories without an explicit visibility choice use visibility defaults. */
 export function publishedRepositories(store: Store): Row[] {
   const rows = store.all(`SELECT i.*,j.active_path,j.generation,j.collected_generation,j.redaction_fingerprint,
-      s.config_json AS board_config_json, COALESCE(s.revision, 1) AS board_config_revision
+      s.config_json AS board_config_json, COALESCE(s.revision, 1) AS board_config_revision,
+      CASE WHEN r.account_id=i.account_id THEN 0 ELSE 1 END AS registered_account_rank
     FROM installed_repositories i
+    LEFT JOIN repositories r ON r.id=i.repository_id
     LEFT JOIN public_board_jobs j ON j.account_id=i.account_id AND j.repository_id=i.repository_id
     LEFT JOIN public_board_settings s ON s.repository_id=i.repository_id
     WHERE i.installed=1 AND (
       (s.repository_id IS NOT NULL AND s.enabled_explicit=1 AND s.enabled=1)
       OR ((s.repository_id IS NULL OR s.enabled_explicit=0) AND i.private=0)
     )
-    ORDER BY i.full_name,i.account_id`).filter(row => validRepository(String(row.full_name)) && !installationExecutionDenied(store, String(row.account_id), String(row.repository_id)));
-  // Multiple App accounts can cover the same GitHub repository; publish one dataset per repository.
-  return [...new Map(rows.reverse().map(row => [String(row.repository_id), row])).values()].reverse();
+    ORDER BY registered_account_rank,i.full_name,i.account_id`).filter(row => validRepository(String(row.full_name)) && !installationExecutionDenied(store, String(row.account_id), String(row.repository_id)));
+  // Multiple App accounts can cover the same GitHub repository; publish one dataset per repository, preferring the
+  // account the registered project is currently bound to.
+  const picked = new Map<string, Row>();
+  for (const row of rows) {
+    const id = String(row.repository_id);
+    if (!picked.has(id)) picked.set(id, row);
+  }
+  return [...picked.values()].sort((a, b) => String(a.full_name).localeCompare(String(b.full_name)) || String(a.account_id).localeCompare(String(b.account_id)));
 }
 /** Live publication state, independent of project activation and cached integration checks. */
 export function boardStatus(store: Store, repositoryId: string) {

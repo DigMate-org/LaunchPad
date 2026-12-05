@@ -10,6 +10,7 @@ import { findActiveObjectDevelopment, recordEvent, recordFiltered, type CreateOp
 import { eventFilters, labelDispatched, type EventFilters } from '../dispatch/settings.js';
 import { botPrWakeEvents, syncBotPullRequestState, type BotWakePreflight } from './bot-pr-wake.js';
 import { hasRepositoryActiveWork, linkedIssuePullRequestEvents, queryRepositoryActiveWork } from './pr-overlap.js';
+import { bodyMentionsBot, resolveMentionSpec } from '../github/mentions.js';
 
 export const sameLabel = (name: unknown, label: string) => String(name ?? '').toLowerCase() === label.toLowerCase();
 // A person's go-ahead for development: the development label is on the Issue. Whether the Issue should be developed
@@ -21,30 +22,26 @@ export function developmentReady(issue: any, label: string) {
 /** The logins assigned to an Issue, for the Manager's facts. */
 export const assigneesOf = (issue: any) => [...(Array.isArray(issue?.assignees) ? issue.assignees : []), ...(issue?.assignee && !issue.assignees?.length ? [issue.assignee] : [])]
   .map((a: any) => String(a?.login || '')).filter(Boolean);
-function bodyMentionsBot(body: string): boolean {
-  const configured = process.env.BOT_MENTION_NAMES ?? 'bot,agent-ci-infra-bot';
-  if (configured.trim().toLowerCase() === 'off') return false;
-  const names = configured.split(',').map(name => name.trim()).filter(Boolean);
-  return names.some(name => new RegExp(`(^|[^a-z0-9])@${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![a-z0-9-])`, 'i').test(body));
-}
 function editedBodyFrom(payload: any, currentBody: unknown): string | null {
   const bodyChange = payload?.changes?.body;
   if (!bodyChange || typeof bodyChange !== 'object' || typeof bodyChange.from !== 'string') return null;
   if (typeof currentBody !== 'string' || bodyChange.from === currentBody) return null;
   return bodyChange.from;
 }
-// Mentions are plain text, independent of GitHub accounts. Escape configured names before matching.
-// A new comment (or an edit that newly adds an @bot mention not present in previous.body) on an open Issue or PR.
-export function mentionsBot(event: string, payload: Json): boolean {
+// Mentions match configured global names plus the repository's bound GitHub App slug (or bot login), case-insensitively
+// with literal boundaries. A new comment (or an edit that newly adds a mention not present in previous.body) on an open Issue or PR.
+export function mentionsBot(event: string, payload: Json, store?: Store, repositoryId?: string): boolean {
   const issue = payload.issue as any, comment = payload.comment as any;
   if (event !== 'issue_comment' || (payload.action !== 'created' && payload.action !== 'edited') || botWrote(payload, comment?.body) || issue?.state !== 'open'
     || !Number.isSafeInteger(issue.number) || issue.number < 1 || typeof comment?.body !== 'string'
     || !/^[1-9]\d*$/.test(String(comment.id ?? '')) || typeof comment.id === 'number' && !Number.isSafeInteger(comment.id)) return false;
+  const spec = resolveMentionSpec(store, repositoryId);
+  if (!spec.names.length) return false;
   if (payload.action === 'edited') {
     const previous = editedBodyFrom(payload, comment.body);
-    if (previous === null || bodyMentionsBot(previous)) return false;
+    if (previous === null || bodyMentionsBot(previous, spec)) return false;
   }
-  return bodyMentionsBot(comment.body);
+  return bodyMentionsBot(comment.body, spec);
 }
 // What the bot writes itself carries its marker; a bot account posts as an ordinary GitHub user, so the sender type is not enough.
 const botMarker = /<!-- dept-bot[:-]/;
@@ -242,7 +239,7 @@ export function pullRequestNeeded(store: Store, repositoryId: string, event: str
   if (event !== 'issue_comment' || !(payload.issue as any)?.pull_request) return false;
   const policy = store.get('SELECT * FROM policies WHERE repository_id=?', repositoryId); if (!policy?.enabled) return false;
   const filters = eventFilters(store, repositoryId, policy);
-  if (mentionsBot(event, payload) && filters['pull_request.mention']) return true;
+  if (mentionsBot(event, payload, store, repositoryId) && filters['pull_request.mention']) return true;
   return filters['pull_request.updated'] && updateTrigger(event, payload, otherBotOnBotPullRequest(store, repositoryId, event, payload))?.kind === 'review.pr';
 }
 
@@ -429,7 +426,7 @@ function webhookEvent(store: Store, repositoryId: string, event: string, payload
   // A mention the project does not take, or one on a closed or draft pull request, may still count as an update; when it
   // does not, the mention's reason is the one kept.
   let mention: Stopped | null = null;
-  if (event === 'issue_comment' && mentionsBot(event, payload)) {
+  if (event === 'issue_comment' && mentionsBot(event, payload, store, repositoryId)) {
     const object = p.issue.pull_request ? 'pr' : 'issue', number = Number(p.issue.number), type = object === 'pr' ? 'pull_request.mention' : 'issue.mention';
     if (!filters[type]) mention = filterOff(object === 'pr' ? 'PR 里提到 bot' : 'Issue 里提到 bot');
     else if (object === 'issue' || pullRequestOk(commented, number)) {
@@ -528,7 +525,7 @@ export function queueWebhook(
       '对象已关闭或转为草稿，事件不再分派。', new Date().toISOString(), repositoryId, objType, number);
   }
   // An event a person caused that the filters stop is kept with the reason (#815), so the console can say why nothing happened.
-  const filtered = (code: string, reason: string) => { const record = filteredEvent(repositoryId, event, payload, delivery); if (record) recordFiltered(store, { ...record, code, reason }); return 0; };
+  const filtered = (code: string, reason: string) => { const record = filteredEvent(store, repositoryId, event, payload, delivery); if (record) recordFiltered(store, { ...record, code, reason }); return 0; };
   if (!policy?.enabled) return filtered('project_disabled', '项目已停用，事件不交给 Manager。');
   if (event === 'issues' && !policy.actions_failures_enabled && store.get('SELECT 1 FROM actions_failure_issues WHERE repository_id=? AND number=?', repositoryId, number))
     return filtered('actions_failures_disabled', '这是 Actions 失败提报的 Issue，项目关闭了 Actions 失败处理。');
@@ -557,7 +554,7 @@ export function queueWebhook(
 }
 
 /** The record of a filtered event: only what a person did on an Issue or pull request (#815). */
-function filteredEvent(repositoryId: string, event: string, payload: Json, delivery: string) {
+function filteredEvent(store: Store, repositoryId: string, event: string, payload: Json, delivery: string) {
   const p = payload as any, action = String(p.action || ''), object = p.pull_request ?? p.issue;
   const pr = !!p.pull_request || !!p.issue?.pull_request, number = Number(object?.number);
   if (!object || !Number.isSafeInteger(number) || number < 1) return null;
@@ -566,8 +563,8 @@ function filteredEvent(repositoryId: string, event: string, payload: Json, deliv
     if (editedBodyFrom(p, currentBody) === null) return null;
   }
   const types: Record<string, string> = { 'issues:opened': 'issue.opened', 'issues:edited': 'issue.updated', 'issues:labeled': 'issue.labeled',
-    'issue_comment:created': mentionsBot(event, payload) ? (pr ? 'pull_request.mention' : 'issue.mention') : pr ? 'pull_request.updated' : 'issue.updated',
-    'issue_comment:edited': mentionsBot(event, payload) ? (pr ? 'pull_request.mention' : 'issue.mention') : pr ? 'pull_request.updated' : 'issue.updated',
+    'issue_comment:created': mentionsBot(event, payload, store, repositoryId) ? (pr ? 'pull_request.mention' : 'issue.mention') : pr ? 'pull_request.updated' : 'issue.updated',
+    'issue_comment:edited': mentionsBot(event, payload, store, repositoryId) ? (pr ? 'pull_request.mention' : 'issue.mention') : pr ? 'pull_request.updated' : 'issue.updated',
     'pull_request:opened': 'pull_request.opened', 'pull_request:ready_for_review': 'pull_request.opened', 'pull_request:synchronize': 'pull_request.synchronize',
     'pull_request:labeled': 'pull_request.labeled', 'pull_request:edited': 'pull_request.updated',
     'pull_request_review:submitted': 'pull_request.updated', 'pull_request_review:edited': 'pull_request.updated',

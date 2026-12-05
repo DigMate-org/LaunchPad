@@ -1381,6 +1381,13 @@ button.danger{background:#a02b31;border-color:#a02b31;color:#fff}
 .settings-action-strip{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:var(--space-2) var(--space-3);margin:0 0 var(--space-4);padding:var(--space-3) var(--space-4);background:var(--color-surface);border:1px solid var(--color-border);border-radius:var(--radius-card);min-width:0}
 .settings-action-strip>p{margin:0;flex:1 1 240px;min-width:0}
 .settings-action-strip>a{flex:0 0 auto}
+.account-switch-controls,.account-migrate-controls,.account-switch-guide{display:grid;gap:var(--space-2);margin:var(--space-3) 0;min-width:0}
+.account-switch-controls select,.account-migrate-controls select{width:100%;max-width:100%;min-width:0}
+.account-batch-migrate{display:grid;gap:var(--space-2);margin-top:var(--space-4);min-width:0}
+.account-migrate-table td:first-child input[type="checkbox"]{justify-self:start;width:16px;height:16px;margin:0}
+@media (min-width:761px){
+  .account-migrate-table td:first-child,.account-migrate-table th:first-child{width:56px}
+}
 @media (max-width:767px){
   .project-subtabs{gap:var(--space-1);padding:var(--space-1)}
   .project-subtab{padding:6px 10px;white-space:normal}

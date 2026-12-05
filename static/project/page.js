@@ -134,7 +134,11 @@ async function loadProject(id,section=current.section) {
   const [repo, environment, installed, rules, models] = await Promise.all([api('/api/repositories/' + id), overview ? null : api('/api/environments/' + id).catch(() => null), superUser ? api('/api/installations').catch(() => null) : null, overview ? null : api('/api/repositories/'+id+'/rules').catch(()=>null), overview ? null : api(superUser ? '/api/models' : '/api/models?repository_id='+id).catch(()=>null)]);
   const activeTab = projectQueryParams().get('tab') || '';
   const external = section === 'members' && activeTab === 'external' ? await loadExternalProject(id) : null;
-  Object.assign(target, { external, repository: repo.repository, canConfigure: repo.can_configure, policy: repo.policy, actionsFailures: repo.actions_failures, actionsFailuresSeenAt: new Date().toISOString(), actionsFailuresRead: null, actionsFailuresDelay: 0, concurrencyDefault: repo.task_concurrency_default, environment, environmentReadError:'', installed: installed?.repositories.find(r => r.id === id) || null, rules:rules?.rules,
+  const installedRow = installed?.repositories.find(r => r.id === id) || null;
+  const availableAccounts = Array.isArray(repo.available_accounts)
+    ? repo.available_accounts
+    : (Array.isArray(installedRow?.available_accounts) ? installedRow.available_accounts : []);
+  Object.assign(target, { external, repository: repo.repository, account: repo.account || null, availableAccounts, canConfigure: repo.can_configure, policy: repo.policy, actionsFailures: repo.actions_failures, actionsFailuresSeenAt: new Date().toISOString(), actionsFailuresRead: null, actionsFailuresDelay: 0, concurrencyDefault: repo.task_concurrency_default, environment, environmentReadError:'', installed: installedRow, rules:rules?.rules,
     models:(models?.models||[]).filter(model=>model.repository_id===null||model.repository_id===id) });
 }
 async function reloadProject() {

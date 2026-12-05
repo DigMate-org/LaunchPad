@@ -19,6 +19,10 @@
   - 卸载、暂停、移出仓库或 `all → selected` 范围收缩在 Webhook 事务内立即阻断受影响任务（进入 `waiting_permission` / `github_installation_access_revoked`）。
   - 范围重算确认仓库重新合法后，引擎自动将等待中的任务放回队列，无需人工点击重试。
 - **三类独立回调**：App 注册回调（`/onboarding/github/callback`）、安装 Setup 回调（`/onboarding/github/setup`）与用户 OAuth 回调相互独立；Setup 回调必须经 OAuth 验证会话与安装归属复核，防止伪造 `installation_id`。
+- **尽早持久化账号身份（`github_actors`）**：除首次写任务 `GitHub.connect(..., identifyActor=true)` 外，Onboarding 的 App manifest 回调（`callback`）、选择既有 App（`useApp`）、刷新 App 元数据（`refreshApp`）以及安装同步/权限检查（`InstallationSync.permissions`、`userToken`）均通过 `recordAccountActor()`（`src/github/mentions.ts`）尽早写入 `github_actors`（不以空 `actor_id` 覆盖已有数字 `actor_id`），使新接入 App 在首次发布评论前即可用于自适应 `@` 提及解析与身份展示。
+- **多 App 候选就绪与项目无损切换 / 批量迁移（`src/app/account-switch.ts`）**：
+  - `GET /api/installations` 与超管视角的 `GET /api/repositories/:id` 为每个仓库聚合全部 `installed=1` 覆盖账号作为 `available_accounts`（逐项校验密封凭据存在与 `!installationExecutionDenied` 并标明 `ready` 与 `not_ready_reason`）；新仓库启动（`POST /api/installations/:id/activate`）支持显式传入 `account_id`，未传时优先选择就绪账号。
+  - 单项目热切换（`PATCH /api/repositories/:id/account`）与按旧账号批量迁移（`POST /api/accounts/:id/migrate-projects`）严格仅限 `super_admin`，在单一写事务内复核目标凭据、目标 `installed_repositories(installed=1)` 与 `owner_id`、非 `installationExecutionDenied` 及无并发运行任务/认领/在途 Webhook/看板采集（批次校验失败整批原子回滚），随后更新 `repositories.account_id`、无冲突迁移 `public_board_consents` 与 `public_board_jobs`（`publishedRepositories` 优先采用项目当前绑定的 `repositories.account_id`）、标记仓库成员缓存待刷新并写审计日志（`repository.account_switched` / `account.projects_migrated`）；不触动项目电脑、工作卷/笔记、策略/角色/密钥、历史任务与 `bot_pull_requests`。旧账号下无剩余项目后即可通过 `DELETE /api/accounts/:id` 删除。
 
 ## 3. 本地成员缓存与派生授权（`src/identity/`）
 

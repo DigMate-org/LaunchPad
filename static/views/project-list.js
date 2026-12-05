@@ -442,6 +442,38 @@ function updatePermissionBadges(rows) {
     if (row && chip) chip.replaceWith(permissionCell(row));
   }
 }
+function accountNotReadyReasonText(reason) {
+  if (reason === 'github_credentials_missing') return '凭据未配置';
+  if (reason === 'installation_not_ready') return '安装未就绪（暂停/卸载/待同步）';
+  if (reason === 'repository_not_installed') return '未安装到此仓库';
+  return '暂不可用';
+}
+function accountCandidateLabel(candidate) {
+  const kind = candidate.account_type === 'github_app'
+    ? `GitHub App${candidate.app_id ? ` · App ID ${candidate.app_id}` : ''}`
+    : '用户 Token';
+  const suffix = candidate.ready ? '已就绪' : accountNotReadyReasonText(candidate.not_ready_reason);
+  return `${candidate.account_name} · ${kind}（${suffix}）`;
+}
+function accountSwitchErrorMessage(err) {
+  const code = err?.code || String(err?.message || '').replace(/^\d+\s*·\s*/, '');
+  const map = {
+    account_unchanged: '项目当前已使用该处理账号，无需重复切换。',
+    same_target_account: '目标账号与来源账号相同，请选择另一个账号。',
+    account_not_found: '目标账号不存在，请刷新页面后重试。',
+    repository_not_found: '找不到该项目，请刷新页面后重试。',
+    github_credentials_missing: '目标账号尚未配置有效凭据（私钥或 Token），请先在机器人账号页补齐凭据。',
+    target_account_not_installed: '目标账号尚未安装到该仓库，请先在 GitHub 安装并同步安装列表。',
+    target_installation_not_ready: '目标账号在该仓库的安装未就绪（已暂停、卸载或范围尚未同步），请先核对安装状态。',
+    project_has_running_tasks: '项目仍有运行中的任务，请等待任务结束或停止后再切换账号。',
+    project_busy: '项目正在处理 Webhook 或公开看板采集，请稍后重试。',
+    account_has_no_projects: '当前账号下没有可迁移的已登记项目。',
+    repository_not_on_source_account: '部分所选项目已不在当前账号下，请刷新页面后重试。',
+    invalid_repository_ids: '请至少选择一个需要迁移的项目。',
+  };
+  if (map[code]) return err?.detail ? `${map[code]}（${err.detail}）` : map[code];
+  return readErrorText(err);
+}
 // Deletions answer with a stable code; the ones a person can act on get a sentence.
 const removalErrors = {
   repository_still_accessible: '当前账号仍能访问这个仓库，权限也齐全，不能删除。',
@@ -453,7 +485,7 @@ const removalErrors = {
   manager_unavailable: '虚拟电脑管理服务不可用，容器和网络没能去掉；项目已禁用，记录保留，稍后再删除。',
   repository_deleting: '这个项目正在删除。',
   last_super_admin: '不能删除最后一名活跃的管理员。',
-  account_has_projects: '还有项目使用这个账号，请先删除这些项目。',
+  account_has_projects: '还有项目使用这个账号，请先在账号详情页批量迁移项目，或删除这些项目后再删账号。',
   project_account_pending: '项目的虚拟电脑还有未完成的操作，稍后再删除。',
 };
 function removalMessage(err) {
@@ -547,6 +579,8 @@ function installedActions(row, after, { includeSettings = true } = {}) {
 const activationView = document.createElement('dialog'); activationView.id = 'activation-view'; activationView.setAttribute('aria-labelledby', 'activation-title');
 activationView.innerHTML = `<form id="activation-form" method="dialog"><h2 id="activation-title"></h2>
 <p class="muted">启动后为这个仓库创建虚拟电脑，并开始检视新打开的 Issue 和 PR。启动前收到的事件只存档，不会补跑。</p>
+<label id="activation-account-field" hidden>处理账号（GitHub App / 机器人账号）<select name="account_id"></select></label>
+<p class="muted" id="activation-account-detail" hidden></p>
 <label>检视和开发使用的模型<select name="model_id"></select></label>
 <label>能力上限：bot 在这个项目里最多能写到哪一步<select name="capability_ceiling"></select></label>
 <p class="muted" id="activation-ceiling-detail"></p>
@@ -556,8 +590,29 @@ activationView.innerHTML = `<form id="activation-form" method="dialog"><h2 id="a
 document.body.append(activationView);
 let activationTarget = null;
 async function openActivation(row, after) {
-  activationTarget = { row, after }; const form = $('activation-form'), select = form.elements.model_id;
+  activationTarget = { row, after }; const form = $('activation-form'), select = form.elements.model_id, submit = form.querySelector('[type=submit]');
   $('activation-title').textContent = '启动 ' + row.full_name; $('activation-error').textContent = ''; form.reset(); select.replaceChildren();
+  const candidates = Array.isArray(row.available_accounts) ? row.available_accounts : [];
+  const accountField = $('activation-account-field'), accountSelect = form.elements.account_id, accountDetail = $('activation-account-detail');
+  accountSelect.replaceChildren();
+  if (candidates.length > 1) {
+    accountField.hidden = false; accountDetail.hidden = false;
+    for (const candidate of candidates) {
+      const opt = new Option(accountCandidateLabel(candidate), candidate.account_id);
+      opt.disabled = !candidate.ready;
+      accountSelect.add(opt);
+    }
+    const preferred = candidates.find(c => c.ready && c.account_id === row.account_id) || candidates.find(c => c.ready) || candidates[0];
+    if (preferred) accountSelect.value = preferred.account_id;
+    const anyReady = candidates.some(c => c.ready);
+    accountDetail.textContent = anyReady
+      ? '该仓库已被多个已安装账号覆盖，请选择启动后负责接管 Webhook、评论与写入的处理账号；启动后也可在「超管设置」无损切换。'
+      : '覆盖该仓库的多个账号当前均未就绪（缺少凭据或安装已暂停/待同步），请先在全局设置修复账号后再启动。';
+    submit.disabled = !anyReady;
+  } else {
+    accountField.hidden = true; accountDetail.hidden = true;
+    submit.disabled = false;
+  }
   const models = (await api('/api/models')).models.filter(m => m.repository_id === null || m.repository_id === row.id);
   for (const m of models) select.add(new Option(`${modelChoiceName(m)} · ${m.repository_id ? '本仓库专属' : '部署共享'}${m.key_configured ? '' : '（Key 已撤销）'}`, m.id));
   select.add(new Option('暂不选择（任务会等待模型配置）', ''));
@@ -578,9 +633,15 @@ $('activation-form').addEventListener('submit', async event => {
   event.preventDefault(); const form = event.currentTarget, submit = form.querySelector('[type=submit]'), target = activationTarget; if (!target) return;
   submit.disabled = true;
   try {
-    await api(`/api/installations/${target.row.id}/activate`, 'POST', { model_id: form.elements.model_id.value || null, capability_ceiling: form.elements.capability_ceiling.value,
-      ...(target.row.organization_trusted ? {} : { trust_organization: form.elements.trust_organization.checked }) });
+    const candidates = Array.isArray(target.row.available_accounts) ? target.row.available_accounts : [];
+    const chosenAccountId = candidates.length > 1 ? form.elements.account_id.value : '';
+    await api(`/api/installations/${target.row.id}/activate`, 'POST', {
+      ...(chosenAccountId ? { account_id: chosenAccountId } : {}),
+      model_id: form.elements.model_id.value || null,
+      capability_ceiling: form.elements.capability_ceiling.value,
+      ...(target.row.organization_trusted ? {} : { trust_organization: form.elements.trust_organization.checked }),
+    });
     activationView.close(); await target.after();
-  } catch (err) { $('activation-error').textContent = readErrorText(err); } finally { submit.disabled = false; }
+  } catch (err) { $('activation-error').textContent = accountSwitchErrorMessage(err); } finally { submit.disabled = false; }
 });
 

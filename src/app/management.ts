@@ -20,6 +20,8 @@ import { autoMergePolicy, directBranchWrites, isAutoMergePolicy } from '../githu
 import { saveLabels, validLabel } from '../rules/service.js';
 import { sshAccess } from '../projects/ssh-access.js';
 import { secretAccess } from '../projects/secret-access.js';
+import { accountActorSummary } from '../github/mentions.js';
+import { accountMigrationTargets, accountRegisteredProjects, projectAccountSummary, repositoryAccountCandidates } from './account-switch.js';
 
 export const publicUser = (row: Row) => ({ id: row.id, username: row.username, role: row.role, active: !!row.active });
 // A user created by signing in with GitHub has no local password: the column is NOT NULL, so it carries this sentinel
@@ -131,7 +133,9 @@ function accountInstallations(store: Store, row: Row, now: number): Json[] {
 }
 function accountView(store: Store, row: Row): Json {
   const secret = store.secrets.open(row.credentials, `account:${row.id}`);
+  const actor = accountActorSummary(store, String(row.id), String(row.type || ''));
   return { id: row.id, name: row.name, type: row.type, app_id: row.app_id,
+    actor_login: actor.actor_login, app_slug: actor.app_slug,
     credentials_configured: !!(secret.private_key || secret.token), created_at: row.created_at,
     endpoints: store.all('SELECT id,secret FROM endpoints WHERE account_id=?', row.id).map(e => ({
       id: e.id, webhook_path: `/hooks/github/${row.id}/${e.id}`,
@@ -259,7 +263,11 @@ export async function management(store: Store, user: Actor, method: string, url:
     }
     const id = path.split('/')[3] || '', row = store.get('SELECT * FROM accounts WHERE id=?', id);
     if (!row) return fail(404, 'account_not_found');
-    if (path === `/api/accounts/${id}` && method === 'GET') return { account: accountView(store, row) };
+    if (path === `/api/accounts/${id}` && method === 'GET') return {
+      account: accountView(store, row),
+      projects: accountRegisteredProjects(store, id),
+      migration_targets: accountMigrationTargets(store, id),
+    };
     if (path === `/api/accounts/${id}` && method === 'PATCH') {
       fields(body, ['name', 'private_key', 'token']);
       const key = row.type === 'github_app' ? 'private_key' : 'token', wrong = key === 'token' ? 'private_key' : 'token';
@@ -344,10 +352,17 @@ export async function management(store: Store, user: Actor, method: string, url:
     // administrator sees what an empty field means without reading the global settings.
     const concurrency = () => ({ task_concurrency_default: defaultConcurrency(store) });
     const canConfigure = () => { try { if (user.context) authorize(user.context, 'config.write', { project_id: id }); return true; } catch { return false; } };
-    if (method === 'GET') return { repository: store.get('SELECT * FROM repositories WHERE id=?', id)!, can_configure: canConfigure(), policy: policyView(store, store.get('SELECT * FROM policies WHERE repository_id=?', id), id)!,
-      actions_failures: store.get('SELECT enabled_at,next_scan,error FROM actions_failure_scans WHERE repository_id=?', id) || null,
-      // Role limits have no default on purpose: an empty map means "no per-role limit", not a number we picked.
-      role_concurrency_default: null, ...concurrency() };
+    if (method === 'GET') {
+      const repoRow = store.get('SELECT * FROM repositories WHERE id=?', id)!;
+      return { repository: repoRow, can_configure: canConfigure(), policy: policyView(store, store.get('SELECT * FROM policies WHERE repository_id=?', id), id)!,
+        actions_failures: store.get('SELECT enabled_at,next_scan,error FROM actions_failure_scans WHERE repository_id=?', id) || null,
+        ...(user.role === 'super_admin' ? {
+          account: projectAccountSummary(store, String(repoRow.account_id)),
+          available_accounts: repositoryAccountCandidates(store, id, String(repoRow.account_id)),
+        } : {}),
+        // Role limits have no default on purpose: an empty map means "no per-role limit", not a number we picked.
+        role_concurrency_default: null, ...concurrency() };
+    }
     if (method === 'PATCH' && repoMatch[2]) {
       return updatePolicy(store,user,id,body);
     }

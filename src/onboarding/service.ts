@@ -16,6 +16,7 @@ import { tunnelToken } from './tunnel-token.js';
 import { appSettingsUrl } from '../app/installations.js';
 import type { GitHubLogin } from '../identity/github-login.js';
 import { adoptDefaultModel } from '../service-roles/roles.js';
+import { recordAccountActor } from '../github/mentions.js';
 
 interface Options { tunnelFile?: string; tunnelMetrics?: string; githubUrl?: string; fetcher?: typeof fetch; probe?: typeof probeGet; githubLogin?: GitHubLogin }
 export class Onboarding {
@@ -164,6 +165,7 @@ export class Onboarding {
     const current = this.saved('app');
     if (current?.account_id !== accountId || String(current.app_id) !== String(account.app_id)) return fail(409, 'github_app_changed');
     const value = { ...current, slug: app.slug, ...owner, install_url: githubAppInstallUrl(app.slug) };
+    recordAccountActor(this.store, accountId, `${app.slug}[bot]`);
     this.save('app', value);
     return value;
   }
@@ -207,6 +209,7 @@ export class Onboarding {
       const value = { account_id: account!.id, app_id: String(app.id), slug: app.slug, ...this.owner(app), installations: installations.length, ...(webhookUrl?{webhook_url:webhookUrl}:{}), install_url: githubAppInstallUrl(app.slug) };
       if (typeof app.client_id === 'string') this.store.run('UPDATE accounts SET credentials=? WHERE id=?',
         this.store.secrets.seal({ ...secrets, oauth_client_id: app.client_id }, 'account:' + account!.id), account!.id);
+      recordAccountActor(this.store, String(account!.id), `${app.slug}[bot]`);
       this.save('app', value); this.save('installation_skipped', false); return { app: value };
     }
     if (method === 'POST' && url.pathname === '/api/onboarding/address') {
@@ -278,6 +281,7 @@ export class Onboarding {
       this.store.run('INSERT INTO accounts VALUES(?,?,?,?,?,?)', pending!.account_id, value.name || value.slug, 'github_app', String(value.id), this.store.secrets.seal({ private_key: value.pem,
         ...(typeof value.client_id === 'string' && typeof value.client_secret === 'string' ? { oauth_client_id: value.client_id, oauth_client_secret: value.client_secret } : {}) }, 'account:' + pending!.account_id), new Date().toISOString());
       this.store.run('INSERT INTO endpoints VALUES(?,?,?)', pending!.endpoint_id, pending!.account_id, this.store.secrets.seal({ value: value.webhook_secret }, 'endpoint:' + pending!.endpoint_id));
+      recordAccountActor(this.store, String(pending!.account_id), `${value.slug}[bot]`);
       this.save('app', { account_id: pending!.account_id, app_id: String(value.id), slug: value.slug, ...this.owner(value), install_url: githubAppInstallUrl(value.slug) });
       this.store.run("UPDATE app_manifest_states SET status='completed' WHERE state=?", state); this.store.audit(pending!.user_id, 'onboarding.app_created', pending!.account_id);
     });

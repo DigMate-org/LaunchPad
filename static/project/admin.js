@@ -21,12 +21,132 @@ function projectAdminSection() {
 function adminControlsTab() {
   const layout = element('div', '', 'project-admin-layout');
   layout.append(
+    adminProjectAccountCard(),
     adminBoardVisibilityCard(),
     adminProjectDangerCard(),
     adminLegacyMembersCard(),
     adminTechInfoFold(),
   );
   return [layout];
+}
+
+function adminProjectAccountCard() {
+  const target = current, { repository, account, installed } = target, id = String(target.id);
+  const host = card('处理账号');
+  host.dataset.testid = 'admin-project-account';
+  const candidates = Array.isArray(target.availableAccounts) && target.availableAccounts.length
+    ? target.availableAccounts
+    : (Array.isArray(installed?.available_accounts) ? installed.available_accounts : []);
+  const currentCandidate = candidates.find(c => c.account_id === repository.account_id) || null;
+  const currentName = account?.name || currentCandidate?.account_name || installed?.account_name || repository.account_id;
+  const currentType = account?.type || currentCandidate?.account_type || '';
+  const currentAppId = account?.app_id || currentCandidate?.app_id || null;
+  const currentSlug = account?.app_slug || currentCandidate?.app_slug || null;
+  const currentLabel = currentType === 'github_app'
+    ? `${currentName}（GitHub App${currentAppId ? ` · App ID ${currentAppId}` : ''}）`
+    : currentType === 'bot_account'
+      ? `${currentName}（用户 Token）`
+      : currentName;
+  const installSummary = (() => {
+    if (installed?.installed === false) return '当前账号已移出安装，建议切换到其他已安装就绪的账号';
+    if (currentCandidate && !currentCandidate.ready) return `未就绪（${typeof accountNotReadyReasonText === 'function' ? accountNotReadyReasonText(currentCandidate.not_ready_reason) : currentCandidate.not_ready_reason}）`;
+    if (installed?.installation_id || currentCandidate?.installation_id) return `安装 ${installed?.installation_id || currentCandidate?.installation_id}（已就绪）`;
+    if (installed?.installed === true || currentCandidate?.installed) return '已就绪';
+    return '待同步安装范围';
+  })();
+  const mentionHint = currentSlug
+    ? `@${currentSlug} / @${currentSlug}[bot]（同时保留 @bot）`
+    : account?.actor_login
+      ? `@${account.actor_login}（同时保留 @bot）`
+      : '同步安装列表或首次识别身份后自动启用当前 App 名称（同时保留 @bot）';
+
+  host.append(
+    facts([
+      ['当前处理账号', currentLabel],
+      ['安装状态', installSummary],
+      ['自适应 @ 提及', mentionHint],
+    ]),
+    note('切换处理账号会无损保留全部历史任务、策略、角色、技能、密钥、项目笔记、公开看板与虚拟电脑，仅更新项目绑定的 GitHub 账号；运行中的任务须先结束或停止。'),
+  );
+
+  const others = candidates.filter(c => c.account_id !== repository.account_id);
+  const readyOthers = others.filter(c => c.ready);
+  const feedback = element('p', '', 'view-error');
+  feedback.setAttribute('role', 'alert');
+
+  if (!others.length) {
+    const guide = element('div', '', 'account-switch-guide');
+    guide.dataset.testid = 'admin-account-switch-guide';
+    guide.append(
+      note('当前没有其他覆盖此仓库的已安装账号。请先在「全局设置 → 机器人账号」添加新的 GitHub App、在 GitHub 将其安装到此仓库并同步安装列表，之后即可在此无损切换。'),
+    );
+    const linkWrap = element('div', '', 'actions');
+    const goAccounts = element('a', '前往机器人账号设置', 'button-link btn-secondary');
+    goAccounts.href = '#/settings/github';
+    linkWrap.append(goAccounts);
+    guide.append(linkWrap);
+    host.append(guide);
+    return host;
+  }
+
+  const controls = element('div', '', 'account-switch-controls');
+  const select = document.createElement('select');
+  select.name = 'target_account_id';
+  select.setAttribute('aria-label', '目标处理账号');
+  select.dataset.testid = 'admin-account-switch-select';
+  for (const candidate of others) {
+    const label = typeof accountCandidateLabel === 'function'
+      ? accountCandidateLabel(candidate)
+      : `${candidate.account_name}${candidate.ready ? '（已就绪）' : '（未就绪）'}`;
+    const opt = new Option(label, candidate.account_id);
+    opt.disabled = !candidate.ready;
+    select.add(opt);
+  }
+  const preferred = readyOthers[0] || others[0];
+  if (preferred) select.value = preferred.account_id;
+
+  const switchBtn = button('切换处理账号', async () => {
+    const chosen = others.find(c => c.account_id === select.value);
+    if (!chosen || !chosen.ready) return;
+    feedback.textContent = '';
+    const confirmed = await askConfirm({
+      title: `将 ${repository.full_name} 切换到 ${chosen.account_name}？`,
+      body: [
+        `切换后由「${chosen.account_name}」接管该项目的 Webhook、评论、检视与开发写入。`,
+        '全部历史任务、策略、角色、密钥、项目笔记、公开看板与虚拟电脑均无损保留；@ 提及触发名会立即自适应为新账号（同时保留 @bot）。',
+        '跨 App 编辑历史评论遇 403 时将自动发布新评论并更新锚点；若有正在运行中的任务，服务端将拒绝本次切换。',
+      ],
+      action: '确认切换',
+      run: async () => {
+        try {
+          await api(`/api/repositories/${encodeURIComponent(id)}/account`, 'PATCH', { account_id: chosen.account_id });
+        } catch (err) {
+          throw new Error(typeof accountSwitchErrorMessage === 'function' ? accountSwitchErrorMessage(err) : readErrorText(err));
+        }
+      },
+    });
+    if (!confirmed || current !== target) return;
+    if (Array.isArray(repositories)) {
+      const entry = repositories.find(r => String(r.id) === id);
+      if (entry) entry.account_id = chosen.account_id;
+    }
+    if (typeof forgetConsoleGaps === 'function') forgetConsoleGaps();
+    await reloadWith(`处理账号已切换为 ${chosen.account_name}。`);
+  }, 'btn-primary');
+  switchBtn.dataset.testid = 'admin-account-switch-submit';
+  switchBtn.disabled = !readyOthers.length;
+
+  controls.append(field('切换到目标账号', select));
+  const actions = element('div', '', 'actions');
+  actions.append(switchBtn);
+  if (!readyOthers.length) {
+    const goAccounts = element('a', '查看机器人账号与安装', 'button-link quiet');
+    goAccounts.href = '#/settings/github';
+    actions.append(goAccounts);
+    controls.append(note('覆盖此仓库的其他账号当前均未就绪（缺少凭据或安装已暂停/待同步），请先在全局设置修复后再切换。'));
+  }
+  host.append(controls, actions, feedback);
+  return host;
 }
 
 function adminBoardVisibilityCard() {
@@ -200,7 +320,7 @@ function adminLegacyMembersCard() {
 }
 
 function adminTechInfoFold() {
-  const { repository, installed, environment } = current;
+  const { repository, account, installed, environment } = current;
   const advanced = element('details', '', 'fold basic-advanced');
   advanced.dataset.testid = 'admin-tech-info';
   advanced.append(element('summary', '仓库安装与技术信息'));
@@ -208,7 +328,7 @@ function adminTechInfoFold() {
   tech.append(facts([
     ['仓库 ID', repository.id],
     ['所有者', installed?.owner_login ? `${installed.owner_login}（${repository.owner_id}）` : repository.owner_id],
-    ['处理账号', installed?.account_name || repository.account_id],
+    ['处理账号', account?.name || installed?.account_name || repository.account_id],
     ['安装', !installed ? null : installed.installed === null ? '不在安装列表' : `${installed.installation_id ? '安装 ' + installed.installation_id : '机器人账号可见'}${installed.installed === false ? '（已移出）' : ''}`],
     ['虚拟电脑', projectEnvironmentState()],
     ['机器规格', environment?.environment.computer ? `${environment.environment.computer.cpus} CPU · ${environment.environment.computer.memory_mb} MB` : null],

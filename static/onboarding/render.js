@@ -72,7 +72,7 @@ async function renderOnboarding(request,panel,feedback=''){
       const row=element('div','','row');row.append(element('p',repo.full_name),...installedBadges(repo));
       if(repo.registered)row.append(button('打开项目设置',()=>openProject(repo.id)));
       if(!repo.registered||!repo.enabled||!repo.review_enabled){
-        const activate=button(!repo.registered?'启动并启用检视':!repo.enabled?'重新启用检视':'启用检视',async()=>{activate.disabled=true;try{if(!data.model_id)throw new Error('请先在第 5 步选用模型');await api('/api/installations/'+repo.id+'/activate','POST',{model_id:data.model_id,development_enabled:false});await start();}catch(e){error(e);activate.disabled=false;}});
+        const activate=button(!repo.registered?'启动并启用检视':!repo.enabled?'重新启用检视':'启用检视',async()=>{activate.disabled=true;try{if(!data.model_id)throw new Error('请先在第 5 步选用模型');const chosenAccount=!repo.registered&&data.app?.account_id&&(repo.available_accounts||[]).some(c=>c.account_id===data.app.account_id&&c.ready)?{account_id:data.app.account_id}:{};await api('/api/installations/'+repo.id+'/activate','POST',{...chosenAccount,model_id:data.model_id,development_enabled:false});await start();}catch(e){error(e);activate.disabled=false;}});
         activate.disabled=!data.public_address||!data.app?.installations||data.installation_skipped||repo.installed===false;row.append(activate);
       }
       projects.append(row);

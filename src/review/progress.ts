@@ -379,8 +379,17 @@ async function settle(store: Store, taskId: string, client: GitHub | (() => Prom
     if (digest !== row.body_sha) {
       const marker = `<!-- dept-bot:development-status:${taskId} -->`;
       let id: string | null = row.comment_id ? String(row.comment_id) : null;
-      if (id && !await github.request('PATCH', github.path('/issues/comments/' + id), { body }, true)) id = null;
-      else if (id) update({ body_sha: digest });
+      if (id) {
+        try {
+          if (!await github.request('PATCH', github.path('/issues/comments/' + id), { body }, true)) id = null;
+          else update({ body_sha: digest });
+        } catch (error) {
+          // Editing a comment created by an earlier GitHub App returns non-rate-limit 403; fall back to posting a new
+          // comment and updating comment_id. A subsequent 403 on POST still surfaces as github_permission_403.
+          if (error instanceof TaskError && error.code === 'github_permission_403') id = null;
+          else throw error;
+        }
+      }
       if (!id) {
         // A create whose answer was lost may still have made the comment: find it by its marker before creating another.
         const made = row.posting ? (await github.pages(github.path(`/issues/${number}/comments`))).find(c => String(c.user?.id) === github.actorId && String(c.body ?? '').includes(marker)) : null;

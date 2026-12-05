@@ -822,7 +822,7 @@ function isBotCommentEcho(store: Store, repositoryId: string, event: string, pay
   const botActor = store.hasTable('github_actors')
     ? store.get('SELECT a.actor_id FROM repositories r JOIN github_actors a ON a.account_id=r.account_id WHERE r.id=?', repositoryId)?.actor_id
     : null;
-  if (botActor != null && authorId !== null && String(botActor) === authorId) return true;
+  if (botActor && authorId && String(botActor) === authorId) return true;
 
   for (const match of body.matchAll(/<!-- dept-bot:([a-f0-9]{48}) -->/g)) {
     if (
