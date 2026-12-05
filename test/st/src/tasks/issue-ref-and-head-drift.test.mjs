@@ -301,7 +301,7 @@ test('Issue target.ref selects non-default base branch while keeping trusted ski
     rmSync(root, { recursive: true, force: true });
   });
 
-  store.run('INSERT INTO accounts VALUES(?,?,?,?,?,?)', 'a', 'fixture', 'bot_account', null, store.secrets.seal({ token: 'gh-token' }, 'account:a'), 'now');
+  store.run('INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES(?,?,?,?,?,?)', 'a', 'fixture', 'bot_account', null, store.secrets.seal({ token: 'gh-token' }, 'account:a'), 'now');
   store.run("INSERT INTO repositories VALUES('101','fixture/repo','10','a')");
   store.run('INSERT INTO models(id,repository_id,api_url,model_name,api_key,updated_at) VALUES(?,?,?,?,?,?)', 'm', '101', `http://127.0.0.1:${model.address().port}/v1`, 'fixture', store.secrets.seal({ value: 'model-key' }, 'model:m'), 'now');
   store.run("INSERT INTO policies(repository_id,model_id,enabled,development_enabled,capability_ceiling) VALUES('101','m',1,1,'develop')");

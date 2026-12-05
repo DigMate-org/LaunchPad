@@ -166,7 +166,7 @@ test('manager.check(mode=overview_caretaking) and manual trigger flow through re
     rmSync(dir, { recursive: true, force: true });
   });
 
-  store.run("INSERT INTO accounts VALUES('a','Fixture','bot_account',NULL,'{}','2026-01-01T00:00:00Z')");
+  store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','Fixture','bot_account',NULL,'{}','2026-01-01T00:00:00Z')");
   store.run("INSERT INTO repositories VALUES('101','fixture/project-101','10','a')");
   store.run("INSERT INTO policies(repository_id,enabled) VALUES('101',1)");
   const service = { id: 'svc_project_101' };
@@ -296,7 +296,7 @@ test('caretaking.evaluate prepare -> runEventTeam (unbounded turns past old 24 c
   t.after(() => new Promise(resolve => { modelServer.close(resolve); modelServer.closeAllConnections(); }));
 
   store.run(
-    "INSERT INTO accounts VALUES('a','Fixture','bot_account',NULL,?,'2026-01-01T00:00:00Z')",
+    "INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','Fixture','bot_account',NULL,?,'2026-01-01T00:00:00Z')",
     store.secrets.seal({ token: 'ghp_fixture_token_1234567890' }, 'account:a'),
   );
   store.run("INSERT INTO repositories VALUES('101','fixture/project-101','10','a')");
@@ -506,7 +506,7 @@ test('F2 & F4: prepare preserves GitHub rate-limit TaskError without clearing op
   const ghUrl = `http://127.0.0.1:${ghServer.address().port}`;
 
   store.run(
-    "INSERT INTO accounts VALUES('a','Fixture','bot_account',NULL,?,'2026-01-01T00:00:00Z')",
+    "INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','Fixture','bot_account',NULL,?,'2026-01-01T00:00:00Z')",
     store.secrets.seal({ token: 'ghp_fixture_token_1234567890' }, 'account:a'),
   );
   store.run("INSERT INTO repositories VALUES('101','fixture/project-101','10','a')");

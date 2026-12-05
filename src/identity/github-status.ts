@@ -1,6 +1,7 @@
 import type { Store } from '../storage/database.js';
 import { listEffectiveProjectAccess, listEffectiveScopes } from './authorization.js';
 import { rewriteGithubAppInstallUrl } from '../github/app-install-url.js';
+import { repositoryAccountCandidates, type RepositoryAccountCandidate } from '../app/account-switch.js';
 
 // A computed GitHub connection summary for the identity page: one state, one sentence, and the
 // next step. "已验证" on an identity row only means the binding is live; this object is what
@@ -10,7 +11,10 @@ export type GitHubConnectionState = 'disconnected' | 'reauthorization_required' 
 export type GitHubConnectionAction = 'connect' | 'reconnect' | 'reverify' | 'choose_repos' | 'wait_activation' | 'switch_tenant' | null;
 export interface GitHubRepositoryRef { id: string; full_name: string }
 /** An installed repository waiting to be started; `self_start` when its owner is trusted, so its administrator starts it (#848). */
-export interface PendingRepository extends GitHubRepositoryRef { self_start: boolean }
+export interface PendingRepository extends GitHubRepositoryRef {
+  self_start: boolean;
+  available_accounts?: RepositoryAccountCandidate[];
+}
 export interface GitHubConnection {
   state: GitHubConnectionState; status: string; next_step: string; action: GitHubConnectionAction;
   repository_count: number; repositories: GitHubRepositoryRef[]; pending_repositories: PendingRepository[];
@@ -46,11 +50,24 @@ export function pendingInstalledRepositories(store: Store, principal: string, te
   for (const grant of active) {
     const row = store.get('SELECT installation_ref,project_id FROM scoped_grants WHERE id=?', grant.grant_id);
     if (!row?.installation_ref) continue;
-    const repos = store.all(`SELECT r.repository_id AS id,r.full_name,EXISTS(SELECT 1 FROM trusted_organizations o WHERE o.owner_id=r.owner_id) AS self_start FROM installation_repositories r
+    const repos = store.all(`SELECT r.repository_id AS id,r.full_name,r.owner_id,EXISTS(SELECT 1 FROM trusted_organizations o WHERE o.owner_id=r.owner_id) AS self_start
+      FROM installation_repositories r
+      JOIN github_installations g ON g.ref=r.installation_ref
+      LEFT JOIN accounts a ON a.id=g.account_id
       WHERE r.installation_ref=? AND r.present=1 AND NOT EXISTS(SELECT 1 FROM repositories p WHERE p.id=r.repository_id)
+      AND (a.id IS NULL OR a.scope_owner_id IS NULL OR a.scope_owner_id=r.owner_id)
       AND (? IS NULL OR r.repository_id=?)`, row.installation_ref, row.project_id, row.project_id);
     for (const repo of repos) {
-      if (typeof repo.id === 'string' && typeof repo.full_name === 'string' && repo.full_name) seen.set(repo.id, { id: repo.id, full_name: repo.full_name, self_start: !!repo.self_start });
+      if (typeof repo.id === 'string' && typeof repo.full_name === 'string' && repo.full_name) {
+        const selfStart = !!repo.self_start;
+        const candidates = selfStart ? repositoryAccountCandidates(store, repo.id, null, String(repo.owner_id || '')) : [];
+        seen.set(repo.id, {
+          id: repo.id,
+          full_name: repo.full_name,
+          self_start: selfStart,
+          ...(selfStart && candidates.length ? { available_accounts: candidates } : {}),
+        });
+      }
     }
   }
   return [...seen.values()].sort(byName);

@@ -11,7 +11,7 @@ import { materializeSkillSet, projectSkillScope } from '../../../../dist/roles/s
 function fixture(t) {
   const s = new Store(':memory:', randomBytes(32));
   t.after(() => s.close());
-  s.run("INSERT INTO accounts VALUES('a','fixture','github_app','1','{}','now')");
+  s.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','fixture','github_app','1','{}','now')");
   s.run("INSERT INTO repositories VALUES('r','fixture/manager','o','a')");
   s.run("INSERT INTO models(id,repository_id,api_url,model_name,api_key,updated_at) VALUES('m','r','https://fixture.invalid/v1','fixture',?,'now')", s.secrets.seal({ value: 'fixture' }, 'model:m'));
   s.run("INSERT INTO policies(repository_id,model_id,enabled) VALUES('r','m',1)");

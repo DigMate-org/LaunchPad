@@ -18,7 +18,7 @@ function database(t) {
   return { directory, path };
 }
 function seed(store) {
-  store.run("INSERT INTO accounts VALUES('a','Fixture','bot_account',NULL,'{}','2026-01-01')");
+  store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','Fixture','bot_account',NULL,'{}','2026-01-01')");
   store.run("INSERT INTO repositories VALUES('101','fixture/project','10','a')");
   store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,input) VALUES('t','101','task.request','running','Fixture','{}')");
 }

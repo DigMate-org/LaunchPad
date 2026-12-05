@@ -35,7 +35,7 @@ test('own tasks use the existing engine, executor role, runs, claims and indepen
       tool_calls: [{ id: 'finish-' + requests.length, type: 'function', function: { name, arguments: JSON.stringify(args) } }] } }], usage: { prompt_tokens: 5, completion_tokens: 3 } }));
   }); model.listen(0, '127.0.0.1'); await once(model, 'listening');
   t.after(() => new Promise(r => { model.close(r); model.closeAllConnections(); }));
-  store.run("INSERT INTO accounts VALUES('a','fixture','bot_account',NULL,?,'now')", store.secrets.seal({ token: 'fixture-task-token' }, 'account:a'));
+  store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','fixture','bot_account',NULL,?,'now')", store.secrets.seal({ token: 'fixture-task-token' }, 'account:a'));
   store.run("INSERT INTO repositories VALUES('101','fixture/project-101','10','a')");
   store.run("INSERT INTO models(id,repository_id,api_url,model_name,api_key,updated_at) VALUES('m','101',?,'fixture',?,'now')", 'http://127.0.0.1:' + model.address().port + '/v1', store.secrets.seal({ value: 'fixture-model-key' }, 'model:m'));
   store.run("INSERT INTO policies(repository_id,model_id,enabled,development_enabled) VALUES('101','m',1,0)");

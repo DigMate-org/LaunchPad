@@ -10,7 +10,7 @@ import { eventFilters, saveManager } from '../../../../dist/dispatch/settings.js
 const entries = ['development', 'request', 'review', 'actions'];
 function fixture(t) {
   const s = new Store(':memory:', randomBytes(32)); t.after(() => s.close());
-  s.run("INSERT INTO accounts VALUES('a','fixture','github_app','1','{}','now')");
+  s.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','fixture','github_app','1','{}','now')");
   s.run("INSERT INTO repositories VALUES('r','fixture/project','o','a')");
   s.run("INSERT INTO models(id,repository_id,api_url,model_name,api_key,updated_at) VALUES('m','r','http://127.0.0.1:9/v1','fixture',?,'now')",s.secrets.seal({value:'fixture-key'},'model:m'));
   s.run("INSERT INTO policies(repository_id,enabled,model_id,actions_failures_enabled,event_filters) VALUES('r',1,'m',0,?)",JSON.stringify({'issue.mention':false,'pull_request.synchronize':false}));

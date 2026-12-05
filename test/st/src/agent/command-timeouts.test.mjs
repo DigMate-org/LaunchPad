@@ -67,7 +67,7 @@ async function fixture(t, backend, kind, respond) {
   });
   model.listen(0, '127.0.0.1'); await once(model, 'listening');
   t.after(async () => { await manager.recover(); await new Promise(resolve => { model.close(resolve); model.closeAllConnections(); }); store.close(); rmSync(root, { recursive: true, force: true }); });
-  store.run("INSERT INTO accounts VALUES('a','a','github_app','1','{}','now')");
+  store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','a','github_app','1','{}','now')");
   store.run("INSERT INTO repositories VALUES('101','fixture/commands','o','a')");
   store.run('INSERT INTO models(id,repository_id,api_url,model_name,api_key,updated_at) VALUES(?,?,?,?,?,?)', 'm', '101', `http://127.0.0.1:${model.address().port}/v1`, 'fixture', store.secrets.seal({ value: 'fixture-model-key' }, 'model:m'), 'now');
   store.run("INSERT INTO policies(repository_id,model_id,enabled,development_enabled) VALUES('101','m',1,1)");
@@ -284,7 +284,7 @@ test('#1121 review: a configured timeout keeps the entry description of QA, requ
 function transportWorkspace(t, call) {
   const root = mkdtempSync(join(tmpdir(), 'bot-command-transport-')), store = new Store(':memory:', randomBytes(32));
   t.after(() => { store.close(); rmSync(root, { recursive: true, force: true }); });
-  store.run("INSERT INTO accounts VALUES('a','a','github_app','1','{}','now')");
+  store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','a','github_app','1','{}','now')");
   store.run("INSERT INTO repositories VALUES('101','fixture/commands','o','a')");
   store.run('INSERT INTO tasks(id,repository_id,kind,status,summary,input,attempt,generation,workspace_id) VALUES(?,?,?,?,?,?,?,?,?)',
     't', '101', 'task.request', 'running', 'transport fixture', '{}', 1, 1, randomBytes(24).toString('hex'));

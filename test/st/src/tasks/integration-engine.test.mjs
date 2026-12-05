@@ -91,7 +91,7 @@ export async function fixture(t,mode='clean',options={}){
   return send({},404);
  }catch(e){res.writeHead(500);res.end(JSON.stringify({message:e.message}));}});server.listen(0,'127.0.0.1');await once(server,'listening');const endpoint='http://127.0.0.1:'+server.address().port;
  const s=new Store(join(root,'control.sqlite'),key);t.after(()=>{s.close();server.closeAllConnections();server.close();});
- s.run('INSERT INTO accounts VALUES(?,?,?,?,?,?)','account','fixture','bot_account',null,s.secrets.seal({token:'fixture-token-for-GitHub'},'account:account'),'');s.run("INSERT INTO repositories VALUES('101','fixture/project','10','account')");
+ s.run('INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES(?,?,?,?,?,?)','account','fixture','bot_account',null,s.secrets.seal({token:'fixture-token-for-GitHub'},'account:account'),'');s.run("INSERT INTO repositories VALUES('101','fixture/project','10','account')");
  s.run('INSERT INTO models(id,repository_id,api_url,model_name,api_key,updated_at) VALUES(?,?,?,?,?,?)','m','101',endpoint+'/v1','fixture',s.secrets.seal({value:'fixture-model-key'},'model:m'),'');
  s.run("INSERT INTO policies(repository_id,model_id,enabled,development_enabled) VALUES('101','m',1,1)");
  s.run("INSERT INTO settings VALUES('roles:101',?)",JSON.stringify({enabled:true,harnesses:scriptedHarnesses(),roles:[]}));

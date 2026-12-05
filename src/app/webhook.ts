@@ -125,8 +125,9 @@ export async function acceptWebhook(
     /authorization|cookie|token|secret|signature|key/i.test(key) ? '[REDACTED]' : value]));
 
   const id = randomId();
-  const appControl = status === 200 && isInstallationControlEvent(event)
-    && !!store.get("SELECT 1 FROM accounts WHERE id=? AND type='github_app'", accountId);
+  const accountRow = status === 200 ? store.get('SELECT type,scope_owner_id FROM accounts WHERE id=?', accountId) : undefined;
+  const accountScopeOwnerId = accountRow?.scope_owner_id ? String(accountRow.scope_owner_id) : null;
+  const appControl = status === 200 && isInstallationControlEvent(event) && accountRow?.type === 'github_app';
   // An accepted body goes to its own file before the row that points to it is written (#1403); the write waits for the
   // disk off the event loop. A body the transaction below does not end up pointing to is removed again.
   const body: StoredBody | null = status === 200 && !appControl && bytes.length > inlineDeliveryBytes
@@ -181,7 +182,14 @@ export async function acceptWebhook(
       if (accepted && !duplicate) store.run('INSERT INTO processed_deliveries VALUES(?,?,?)', accountId, endpointId, deliveryId);
 
       // Fail-closed security revocations and privacy narrowing apply before HTTP 200 without external network calls.
-      if (accepted && !duplicate && payload && candidate && typeof candidate === 'object' && (candidate as Json).private === true && repoId) {
+      const candidateOwnerId = candidate && typeof candidate === 'object' && (candidate as Json).owner && typeof (candidate as Json).owner === 'object'
+        ? String(((candidate as Json).owner as Json).id || '')
+        : '';
+      if (
+        accepted && !duplicate && payload && candidate && typeof candidate === 'object'
+        && (candidate as Json).private === true && repoId
+        && (!accountScopeOwnerId || (candidateOwnerId && candidateOwnerId === accountScopeOwnerId))
+      ) {
         store.run('UPDATE installed_repositories SET private=1 WHERE repository_id=?', repoId);
       }
       if (accepted && !duplicate && payload && event === 'github_app_authorization' && action === 'revoked') {

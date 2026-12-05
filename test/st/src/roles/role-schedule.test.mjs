@@ -21,7 +21,7 @@ const tree = c => c.repeat(40);
 async function fixture(t, { roles = [], file = ':memory:', handler } = {}) {
   const key = randomBytes(32);
   const s = new Store(file, key), calls = [];
-  s.run("INSERT INTO accounts VALUES('a','a','github_app','1','{}','now')");
+  s.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','a','github_app','1','{}','now')");
   s.run("INSERT INTO repositories VALUES('r','fixture/stages','o','a')");
   s.run("INSERT INTO repositories VALUES('other','fixture/other','o','a')");
   const server = createServer(async (req, res) => {

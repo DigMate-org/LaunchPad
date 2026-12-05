@@ -80,15 +80,21 @@ export function archiveInstallationEvent(store: Store, accountId: string, endpoi
   const installation = payload.installation as Json | undefined, id = numericId(installation?.id);
   if (!id || !numericId(account.app_id)) return false;
   const ref = installationRef(accountRef(account, id)), now = new Date().toISOString(), hash = createHash('sha256').update(bytes).digest('hex');
+  const target = (event === 'installation_target' ? payload.account : installation?.account) as Json | undefined;
+  const targetId = numericId(target?.id);
+  if (account.scope_owner_id) {
+    const existingTarget = store.get('SELECT target_id FROM github_installations WHERE ref=?', ref)?.target_id;
+    const effectiveTarget = targetId || (existingTarget ? String(existingTarget) : null);
+    if (effectiveTarget !== String(account.scope_owner_id)) return false;
+  }
   const existing = store.get(`SELECT e.* FROM installation_events e JOIN github_installations g ON g.ref=e.installation_ref
     WHERE g.github_host='github.com' AND g.app_id=? AND e.delivery_id=?`, String(account.app_id), deliveryId);
   const eventId = existing?.id || randomId(), receiptId = randomId();
   store.run('INSERT INTO installation_receipts VALUES(?,?,?,?,?,?,?,?)', receiptId, eventId, deliveryRecordId, endpointId, now, hash,
     store.secrets.seal({ body: bytes.toString('base64') }, `installation-receipt:${receiptId}`), Number(!!existing));
   if (existing) return false;
-  const target = (event === 'installation_target' ? payload.account : installation?.account) as Json | undefined;
   store.run(`INSERT OR IGNORE INTO github_installations(ref,github_host,app_id,installation_id,account_id,target_id,target_type,target_login,updated_at)
-    VALUES(?,'github.com',?,?,?,?,?,?,?)`, ref, String(account.app_id), id, accountId, numericId(target?.id), target?.type ? String(target.type) : null, target?.login ? String(target.login) : null, now);
+    VALUES(?,'github.com',?,?,?,?,?,?,?)`, ref, String(account.app_id), id, accountId, targetId, target?.type ? String(target.type) : null, target?.login ? String(target.login) : null, now);
   const before = store.get('SELECT * FROM github_installations WHERE ref=?', ref)!;
   const action = String(payload.action || ''), negative = event === 'installation' && ['deleted', 'suspend'].includes(action);
   const selection = payload.repository_selection || installation?.repository_selection;
@@ -124,8 +130,14 @@ export function archiveInstallationEvent(store: Store, accountId: string, endpoi
 }
 
 export function installationExecutionDenied(store: Store, accountId: string, repositoryId: string): boolean {
-  const account = store.get('SELECT type,app_id FROM accounts WHERE id=?', accountId);
-  if (account?.type !== 'github_app') return false;
+  const account = store.get('SELECT type,app_id,scope_owner_id FROM accounts WHERE id=?', accountId);
+  if (!account) return false;
+  if (account.scope_owner_id) {
+    const repoOwner = store.get('SELECT owner_id FROM repositories WHERE id=?', repositoryId)?.owner_id
+      ?? store.get('SELECT owner_id FROM installed_repositories WHERE account_id=? AND repository_id=?', accountId, repositoryId)?.owner_id;
+    if (repoOwner && String(repoOwner) !== String(account.scope_owner_id)) return true;
+  }
+  if (account.type !== 'github_app') return false;
   const row = store.get(`SELECT g.status,g.scope_pending,r.present FROM installation_repositories r
     JOIN github_installations g ON g.ref=r.installation_ref
     LEFT JOIN installed_repositories i ON i.account_id=? AND i.installation_id=g.installation_id AND i.repository_id=r.repository_id
@@ -164,8 +176,12 @@ export class InstallationArchive {
     installationRef(ref);
     const access = await this.identity?.verifyInstallation(sessionRef, ref);
     if (!access || !numericId(access.github_user_id) || !numericId(access.target_id) || (manage && !access.can_manage)) return fail(403, 'installation_forbidden');
-    const row = this.store.get('SELECT target_id FROM github_installations WHERE ref=?', installationRef(ref));
+    const row = this.store.get('SELECT target_id,account_id FROM github_installations WHERE ref=?', installationRef(ref));
     if (row?.target_id && row.target_id !== access.target_id) return fail(403, 'installation_forbidden');
+    if (row?.account_id) {
+      const acct = this.store.get('SELECT scope_owner_id FROM accounts WHERE id=?', row.account_id);
+      if (acct?.scope_owner_id && String(acct.scope_owner_id) !== access.target_id) return fail(403, 'installation_forbidden');
+    }
     return access;
   }
   async getInstallationSnapshot(sessionRef: string, ref: InstallationRef): Promise<InstallationSnapshot> {
@@ -191,11 +207,13 @@ export class InstallationArchive {
         .map(row => ({ ...row, private: !!row.private, present: !!row.present })) };
   }
   async requestInstallationSync(sessionRef: string, ref: InstallationRef): Promise<Json> {
-    await this.authorize(sessionRef, ref, true);
+    const access = await this.authorize(sessionRef, ref, true);
     const row = this.store.get('SELECT account_id FROM github_installations WHERE ref=?', installationRef(ref)) ||
-      (ref.github_host === 'github.com' ? this.store.get("SELECT id AS account_id FROM accounts WHERE type='github_app' AND app_id=? ORDER BY created_at LIMIT 1", ref.app_id) : null);
+      (ref.github_host === 'github.com' ? this.store.get("SELECT id AS account_id FROM accounts WHERE type='github_app' AND app_id=? AND (scope_owner_id IS NULL OR scope_owner_id=?) ORDER BY created_at LIMIT 1", ref.app_id, access.target_id) : null);
     if (!row) return fail(409, 'installation_credentials_missing');
-    if (!this.store.get('SELECT 1 FROM accounts WHERE id=?', row.account_id)) return fail(409, 'installation_credentials_missing');
+    const acct = this.store.get('SELECT id,scope_owner_id FROM accounts WHERE id=?', row.account_id);
+    if (!acct) return fail(409, 'installation_credentials_missing');
+    if (acct.scope_owner_id && String(acct.scope_owner_id) !== access.target_id) return fail(403, 'installation_forbidden');
     return this.store.transaction(() => ({ contract_version: 1, status: 'pending', generation: queueInstallationSync(this.store, row.account_id) }));
   }
 }

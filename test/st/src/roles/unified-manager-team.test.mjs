@@ -36,7 +36,7 @@ const call = (name, args, id = 'c' + randomBytes(3).toString('hex')) => ({
 async function teamFixture(t, handler, { writes = [], ceiling = 'develop' } = {}) {
   const s = new Store(':memory:', randomBytes(32));
   const requests = [];
-  s.run("INSERT INTO accounts VALUES('a','acme-app','github_app','42',?,'now')", s.secrets.seal({ token: 'ghs_fixture' }, 'account:a'));
+  s.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','acme-app','github_app','42',?,'now')", s.secrets.seal({ token: 'ghs_fixture' }, 'account:a'));
   s.run("INSERT INTO repositories VALUES('r','acme/demo','10','a')");
   s.run("INSERT INTO github_actors(account_id,actor_id,login,updated_at) VALUES('a','9001','acme-bot[bot]','now')");
   s.run(
@@ -199,7 +199,7 @@ test('Task Manager cannot bypass write grants via direct open_pull_request; refu
 test('nominationSource allows latest role_result per delegated worker role (dev, reviewer, test) while rejecting qa, manager, and stale results', t => {
   const s = new Store(':memory:', randomBytes(32));
   t.after(() => s.close());
-  s.run("INSERT INTO accounts VALUES('a','acme-app','github_app','42','{}','now')");
+  s.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','acme-app','github_app','42','{}','now')");
   s.run("INSERT INTO repositories VALUES('r','acme/demo','10','a')");
   s.run("INSERT INTO tasks(id,repository_id,kind,status,summary,input) VALUES('t','r','task.request','running','work','{}')");
   const records = new TaskRecords(s);
@@ -253,7 +253,7 @@ test('nominationSource allows latest role_result per delegated worker role (dev,
 test('migrateRetireWorkTypes settles non-terminal legacy single-agent tasks while preserving terminal history and active unified tasks', t => {
   const s = new Store(':memory:', randomBytes(32));
   t.after(() => s.close());
-  s.run("INSERT INTO accounts VALUES('a','acme-app','github_app','42','{}','now')");
+  s.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','acme-app','github_app','42','{}','now')");
   s.run("INSERT INTO repositories VALUES('r','acme/demo','10','a')");
   s.run("INSERT INTO policies(repository_id,enabled) VALUES('r',1)");
 

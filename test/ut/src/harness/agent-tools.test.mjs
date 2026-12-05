@@ -191,7 +191,7 @@ test('records selected CLI version on task_runs and serves super-admin /api/agen
   const store = new Store(':memory:', randomBytes(32));
   t.after(() => store.close());
   roleRunStorage(store);
-  store.run("INSERT INTO accounts VALUES('a','org','github_app','1','{}','now')");
+  store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','org','github_app','1','{}','now')");
   store.run("INSERT INTO repositories VALUES('r','org/repo','org','a')");
   store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,input,attempt,generation) VALUES('t1','r','task.request','running','test','{}',1,1)");
 
@@ -368,7 +368,7 @@ const toolApiScaffold = async (t, prefix) => {
   const store = new Store(':memory:', randomBytes(32));
   t.after(() => store.close());
   roleRunStorage(store);
-  store.run("INSERT INTO accounts VALUES('a','org','github_app','1','{}','now')");
+  store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','org','github_app','1','{}','now')");
   store.run("INSERT INTO repositories VALUES('r','org/repo','org','a')");
   store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,input,attempt,generation) VALUES('t1','r','task.request','running','test','{}',1,1)");
   return { root, tools, store, upstream, superUser: { id: 'u-super', role: 'super_admin', repositories: [] } };
@@ -483,7 +483,7 @@ test('prune keeps a protected version whose manifest is no longer readable and r
   const store = new Store(':memory:', randomBytes(32));
   t.after(() => store.close());
   roleRunStorage(store);
-  store.run("INSERT INTO accounts VALUES('a','org','github_app','1','{}','now')");
+  store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','org','github_app','1','{}','now')");
   store.run("INSERT INTO repositories VALUES('r','org/repo','org','a')");
   store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,input,attempt,generation) VALUES('t1','r','task.request','running','test','{}',1,1)");
 
@@ -511,7 +511,7 @@ test('the directory kept for an active run is cleared by the next prune once tha
   const store = new Store(':memory:', randomBytes(32));
   t.after(() => store.close());
   roleRunStorage(store);
-  store.run("INSERT INTO accounts VALUES('a','org','github_app','1','{}','now')");
+  store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','org','github_app','1','{}','now')");
   store.run("INSERT INTO repositories VALUES('r','org/repo','org','a')");
   store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,input,attempt,generation) VALUES('t1','r','task.request','running','test','{}',1,1)");
 
@@ -543,7 +543,7 @@ test('prune keeps the Node runtime a protected claude_code directory can no long
   const store = new Store(':memory:', randomBytes(32));
   t.after(() => store.close());
   roleRunStorage(store);
-  store.run("INSERT INTO accounts VALUES('a','org','github_app','1','{}','now')");
+  store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','org','github_app','1','{}','now')");
   store.run("INSERT INTO repositories VALUES('r','org/repo','org','a')");
   store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,input,attempt,generation) VALUES('t1','r','task.request','running','test','{}',1,1)");
 
@@ -578,7 +578,7 @@ test('a broken version no run holds is still cleared while the protected one is 
   const store = new Store(':memory:', randomBytes(32));
   t.after(() => store.close());
   roleRunStorage(store);
-  store.run("INSERT INTO accounts VALUES('a','org','github_app','1','{}','now')");
+  store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','org','github_app','1','{}','now')");
   store.run("INSERT INTO repositories VALUES('r','org/repo','org','a')");
   store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,input,attempt,generation) VALUES('t1','r','task.request','running','test','{}',1,1)");
 
@@ -607,7 +607,7 @@ test('a codex-only prune never reclaims Node runtimes', async t => {
   const store = new Store(':memory:', randomBytes(32));
   t.after(() => store.close());
   roleRunStorage(store);
-  store.run("INSERT INTO accounts VALUES('a','org','github_app','1','{}','now')");
+  store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','org','github_app','1','{}','now')");
   store.run("INSERT INTO repositories VALUES('r','org/repo','org','a')");
   store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,input,attempt,generation) VALUES('t1','r','task.request','running','test','{}',1,1)");
 
@@ -638,7 +638,7 @@ test('an unreadable manifest still names the Node runtime to keep', async t => {
   const store = new Store(':memory:', randomBytes(32));
   t.after(() => store.close());
   roleRunStorage(store);
-  store.run("INSERT INTO accounts VALUES('a','org','github_app','1','{}','now')");
+  store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','org','github_app','1','{}','now')");
   store.run("INSERT INTO repositories VALUES('r','org/repo','org','a')");
   store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,input,attempt,generation) VALUES('t1','r','task.request','running','test','{}',1,1)");
 
@@ -1135,7 +1135,7 @@ test('#1260 /api/environments/:id/cli-config proxies to manager without storing 
 
   const store = new Store(':memory:', randomBytes(32));
   t.after(() => store.close());
-  store.run("INSERT INTO accounts VALUES('a','org','github_app','1','{}','now')");
+  store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','org','github_app','1','{}','now')");
   store.run("INSERT INTO repositories VALUES('101','org/repo','org','a')");
   store.run("INSERT INTO policies(repository_id,enabled) VALUES('101',1)");
 

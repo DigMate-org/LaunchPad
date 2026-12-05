@@ -19,6 +19,7 @@ import { covers, projectCeiling, setCeiling } from '../projects/ceiling.js';
 import { activateActions } from '../actions/storage.js';
 import { recordAccountActor } from '../github/mentions.js';
 import { accountHasCredentials, allRepositoryAccountCandidates } from './account-switch.js';
+import { accountMatchesOwner } from './account-scope.js';
 
 // Installation scope: which repositories each account can see on GitHub. Seeing a repository never registers or
 // enables it; an administrator starts it in the console, and can disable it again.
@@ -69,11 +70,17 @@ function grantInstallation(store: Store, accountId: string, installationId: stri
 // Applied inside the signed delivery's transaction. Returns whether a full sync should follow.
 export function recordInstallationEvent(store: Store, accountId: string, event: string, payload: Json): boolean {
   if (event !== 'installation' && event !== 'installation_repositories') return false;
+  const accountRow = store.get('SELECT scope_owner_id FROM accounts WHERE id=?', accountId);
+  const scopeOwnerId = accountRow?.scope_owner_id ? String(accountRow.scope_owner_id) : null;
   const installation = payload.installation as Json | undefined, account = installation?.account as Json | undefined;
+  const installationOwnerId = account?.id ? String(account.id) : null;
+  if (scopeOwnerId && installationOwnerId !== scopeOwnerId) return false;
   const installationId = installation?.id ? String(installation.id) : null, now = new Date().toISOString();
   // Repository items in these events carry no owner; it is the installation account. The installation object carries
   // what it currently grants, which applies to every repository it covers.
-  const rows = (list: unknown) => (Array.isArray(list) ? list : []).map(r => installed({ ...(r as Json), owner: account }, installationId, installation?.permissions, installation?.events)).filter((r): r is Installed => !!r);
+  const rows = (list: unknown) => (Array.isArray(list) ? list : [])
+    .map(r => installed({ ...(r as Json), owner: account }, installationId, installation?.permissions, installation?.events))
+    .filter((r): r is Installed => !!r && (!scopeOwnerId || r.owner_id === scopeOwnerId));
   if (installationId) grantInstallation(store, accountId, installationId, installation?.permissions, installation?.events, now);
   if (event === 'installation_repositories') {
     upsert(store, accountId, rows(payload.repositories_added), now);
@@ -178,9 +185,11 @@ export class InstallationSync {
     try {
       if (account.type === 'github_app') {
         if (!secrets.private_key) throw new Error('github_credentials_missing');
+        const scopeOwnerId = account.scope_owner_id ? String(account.scope_owner_id) : null;
         const jwt = this.appToken(account, secrets); await this.window(jwt);
         for (const installation of await this.pages('/app/installations', jwt)) {
           if (installation.suspended_at) continue;
+          if (scopeOwnerId && String((installation.account as Json | undefined)?.id ?? '') !== scopeOwnerId) continue;
           const token = this.installationToken(account, installation, await this.request(`/app/installations/${installation.id}/access_tokens`, jwt, 'POST', { permissions: { metadata: 'read' } }));
           await this.window(token); await revokeInstallationToken(this.apiUrl, token).catch(() => false);
         }
@@ -257,12 +266,18 @@ export class InstallationSync {
   }
   private async appAccess(account: Row, secrets: Json, repositoryId: string): Promise<Access> {
     if (!secrets.private_key) throw new Error('github_credentials_missing');
+    const scopeOwnerId = account.scope_owner_id ? String(account.scope_owner_id) : null;
     const jwt = this.appToken(account, secrets), installations = await this.pages('/app/installations', jwt);
     // An App is installed at most once per GitHub account: the owner's installation, or the one the repository was last listed in.
     const seen = this.store.all('SELECT installation_id,owner_id FROM installed_repositories WHERE account_id=? AND repository_id=?', account.id, repositoryId);
     const owners = new Set([this.store.get('SELECT owner_id FROM repositories WHERE id=?', repositoryId)?.owner_id, ...seen.map(r => r.owner_id)].filter(Boolean).map(String));
+    if (scopeOwnerId && owners.size > 0 && !owners.has(scopeOwnerId)) return gone('installation_missing');
     const ids = new Set(seen.map(r => String(r.installation_id || '')).filter(Boolean));
-    const candidates = installations.filter(i => ids.has(String(i.id)) || owners.has(String((i.account as Json | undefined)?.id)));
+    const candidates = installations.filter(i => {
+      const targetOwner = String((i.account as Json | undefined)?.id ?? '');
+      if (scopeOwnerId && targetOwner !== scopeOwnerId) return false;
+      return ids.has(String(i.id)) || owners.has(targetOwner);
+    });
     if (!candidates.length) return gone('installation_missing');
     for (const installation of candidates.filter(i => !i.suspended_at)) {
       const access = await this.request(`/app/installations/${installation.id}/access_tokens`, jwt, 'POST', { permissions: { metadata: 'read' } });
@@ -301,12 +316,14 @@ export class InstallationSync {
     const account = this.store.get('SELECT * FROM accounts WHERE id=?', accountId); if (!account) throw new Error('account_not_found');
     const expected = new Map(this.store.all("SELECT ref,revision FROM github_installations WHERE github_host='github.com' AND app_id=?", String(account.app_id)).map(row => [row.ref, row.revision]));
     const secrets = this.store.secrets.open(account.credentials, `account:${account.id}`), rows: Installed[] = [], installations: Json[] = [], snapshots: Json[] = [];
+    const scopeOwnerId = account.scope_owner_id ? String(account.scope_owner_id) : null;
     try {
       if (account.type === 'github_app') {
         if (!secrets.private_key) throw new Error('github_credentials_missing');
         const jwt = this.appToken(account, secrets); await this.window(jwt);
         for (let installation of await this.pages('/app/installations', jwt)) {
           validateInstallation(installation, String(account.app_id));
+          if (scopeOwnerId && String((installation.account as Json | undefined)?.id ?? '') !== scopeOwnerId) continue;
           const previous = this.store.get('SELECT status FROM github_installations WHERE ref=?', installationRef(accountRef(account, String(installation.id))));
           if (previous?.status === 'suspended' && !installation.suspended_at) {
             const reread = await this.request(`/app/installations/${installation.id}`, jwt);
@@ -325,6 +342,7 @@ export class InstallationSync {
             for (const repo of await this.pages('/installation/repositories', token, 'repositories')) {
               const row = installed(repo, String(installation.id), installation.permissions, installation.events);
               if (!row || row.owner_id !== String((installation.account as Json).id) || rows.some(r => r.repository_id === row.repository_id)) throw new Error('github_invalid_repository');
+              if (scopeOwnerId && row.owner_id !== scopeOwnerId) continue;
               rows.push(row);
             }
             await this.window(token);
@@ -333,7 +351,10 @@ export class InstallationSync {
       } else {
         if (!secrets.token) throw new Error('github_credentials_missing');
         const token = await this.userToken(account, secrets);
-        for (const repo of await this.pages('/user/repos', token)) { const row = installed(repo, null, repo.permissions); if (row) rows.push(row); }
+        for (const repo of await this.pages('/user/repos', token)) {
+          const row = installed(repo, null, repo.permissions);
+          if (row && (!scopeOwnerId || row.owner_id === scopeOwnerId)) rows.push(row);
+        }
         await this.window(token);
       }
     } catch (error) {
@@ -462,7 +483,7 @@ function list(store: Store, url?: URL): Json {
   const candidatesByRepo = allRepositoryAccountCandidates(store, registeredAccountByRepo);
   const scope = new Map<string, Row>();
   const ownerScope = new Map<string, Row>();
-  for (const row of store.all('SELECT i.*,a.name AS account_name,a.type AS account_type FROM installed_repositories i JOIN accounts a ON a.id=i.account_id WHERE i.hidden=0 ORDER BY i.installed DESC')) {
+  for (const row of store.all('SELECT i.*,a.name AS account_name,a.type AS account_type,a.scope_owner_id AS account_scope_owner_id FROM installed_repositories i JOIN accounts a ON a.id=i.account_id WHERE i.hidden=0 AND (a.scope_owner_id IS NULL OR a.scope_owner_id=i.owner_id) ORDER BY i.installed DESC')) {
     const repoId = String(row.repository_id), owner = registered.get(repoId)?.account_id;
     if (owner && String(row.account_id) === String(owner)) ownerScope.set(repoId, row);
     const current = scope.get(repoId);
@@ -534,17 +555,35 @@ function setHidden(store: Store, user: Actor, id: string, input: Json, hidden: b
  * with super administrators. Starting again a project that was disabled stays with super administrators.
  */
 function selfStart(store: Store, user: Actor, id: string, input: Json): Json {
-  fields(input, []);
+  fields(input, ['account_id']);
   if (!user.context || store.get('SELECT 1 FROM repositories WHERE id=?', id)) return fail(403, 'installation_forbidden');
-  if (!pendingInstalledRepositories(store, user.context.principal_id).some(repo => repo.id === id)) return fail(403, 'repository_admin_required');
-  const owner = store.get('SELECT owner_id FROM installed_repositories WHERE repository_id=? AND installed=1', id)?.owner_id;
+  if (!pendingInstalledRepositories(store, user.context.principal_id, user.context.tenant_id).some(repo => repo.id === id)) {
+    return fail(403, 'repository_admin_required');
+  }
+  const owner = store.get(
+    `SELECT i.owner_id FROM installed_repositories i JOIN accounts a ON a.id=i.account_id
+     WHERE i.repository_id=? AND i.installed=1 AND (a.scope_owner_id IS NULL OR a.scope_owner_id=i.owner_id) LIMIT 1`,
+    id,
+  )?.owner_id;
   const trusted = owner && trustedOrganization(store, owner);
   if (!trusted) return fail(403, 'organization_not_trusted');
+  const chosenAccountId = input.account_id !== undefined ? text(input.account_id) : undefined;
+  if (chosenAccountId) {
+    const targetAccount = store.get('SELECT id,scope_owner_id FROM accounts WHERE id=?', chosenAccountId);
+    if (!targetAccount) return fail(404, 'account_not_found');
+    if (!accountMatchesOwner(targetAccount, String(owner))) return fail(403, 'account_scope_mismatch');
+  }
   // A default model deleted or no longer shared since it was chosen is skipped; the project then waits for a model.
   const model = trusted.model_id && store.get('SELECT 1 FROM models WHERE id=? AND repository_id IS NULL', trusted.model_id) ? trusted.model_id : null;
-  return activate(store, user, id, { model_id: model, capability_ceiling: trustCeiling(trusted) }, () => {
-    if (trustedOrganization(store, owner)?.updated_at !== trusted.updated_at) fail(409, 'organization_trust_changed');
-  });
+  return activate(
+    store,
+    user,
+    id,
+    { ...(chosenAccountId ? { account_id: chosenAccountId } : {}), model_id: model, capability_ceiling: trustCeiling(trusted) },
+    () => {
+      if (trustedOrganization(store, owner)?.updated_at !== trusted.updated_at) fail(409, 'organization_trust_changed');
+    },
+  );
 }
 /**
  * `trust_organization` (super administrators, #848): trust the repository's owner as this start does, with the shared model
@@ -559,7 +598,20 @@ function activate(store: Store, user: Actor, id: string, input: Json, check: () 
   const chosenCeiling = requestedCeiling(input);
   if (input.trust_organization !== undefined && typeof input.trust_organization !== 'boolean') fail(400, 'invalid_field', 'trust_organization');
   const registered = store.get('SELECT * FROM repositories WHERE id=?', id);
-  const candidates = store.all('SELECT * FROM installed_repositories WHERE repository_id=? AND installed=1', id);
+  const candidates = store.all(
+    `SELECT i.* FROM installed_repositories i JOIN accounts a ON a.id=i.account_id
+     WHERE i.repository_id=? AND i.installed=1 AND (a.scope_owner_id IS NULL OR a.scope_owner_id=i.owner_id)`,
+    id,
+  );
+  if (!registered && input.account_id) {
+    const requestedAccountId = text(input.account_id);
+    const requestedAccount = store.get('SELECT id,type,credentials,scope_owner_id FROM accounts WHERE id=?', requestedAccountId);
+    const knownOwnerId = candidates[0]?.owner_id
+      ?? store.get('SELECT owner_id FROM installed_repositories WHERE repository_id=? LIMIT 1', id)?.owner_id;
+    if (requestedAccount && knownOwnerId && !accountMatchesOwner(requestedAccount, String(knownOwnerId))) {
+      return fail(403, 'account_scope_mismatch');
+    }
+  }
   const chosen = input.account_id
     ? candidates.find(c => c.account_id === text(input.account_id))
     : candidates.find(c => {
@@ -570,8 +622,9 @@ function activate(store: Store, user: Actor, id: string, input: Json, check: () 
   if (effectiveAccountId && installationExecutionDenied(store, effectiveAccountId, id)) return fail(409, 'installation_not_ready');
   if (!registered && !chosen) return fail(404, 'repository_not_installed');
   if (!registered && input.account_id) {
-    const chosenAccount = store.get('SELECT id,type,credentials FROM accounts WHERE id=?', chosen!.account_id);
+    const chosenAccount = store.get('SELECT id,type,credentials,scope_owner_id FROM accounts WHERE id=?', chosen!.account_id);
     if (!chosenAccount || !accountHasCredentials(store, chosenAccount)) return fail(409, 'github_credentials_missing');
+    if (!accountMatchesOwner(chosenAccount, String(chosen!.owner_id))) return fail(403, 'account_scope_mismatch');
   }
   const model = input.model_id === undefined || input.model_id === null || input.model_id === '' ? null : text(input.model_id);
   const modelRow = model ? store.get('SELECT * FROM models WHERE id=? AND (repository_id IS NULL OR repository_id=?)', model, id) : null;

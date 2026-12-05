@@ -14,7 +14,7 @@ const shaOf = ch => ch.repeat(40);
 function publisherFixture(t, { taskInput = '{}', installationPermissions = null, permissions = {}, isAppInstallation = false, withPermissions, onRequest } = {}) {
   const store = new Store(':memory:', Buffer.alloc(32, 9));
   t.after(() => store.close());
-  store.run("INSERT INTO accounts VALUES('a','fixture','github_app','123','{}','now')");
+  store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','fixture','github_app','123','{}','now')");
   store.run("INSERT INTO repositories VALUES('r','fixture/repo','1','a')");
   store.run(
     "INSERT INTO tasks(id,repository_id,kind,status,summary,input,object_number) VALUES('t','r','task.development','running','fixture',?,1)",

@@ -26,7 +26,7 @@ test('default direct Pi dispatch uses native model streaming, platform task tool
   res.end('data: '+JSON.stringify({id:'chat-direct',model:'fixture',choices:[{index:0,delta:{},finish_reason:'tool_calls'}],usage:{prompt_tokens:10,completion_tokens:10}})+'\n\ndata: [DONE]\n\n');
  });provider.listen(0,'127.0.0.1');await once(provider,'listening');
  t.after(async()=>{await manager.recover();provider.closeAllConnections();await new Promise(r=>provider.close(r));s.close();rmSync(root,{recursive:true,force:true});});
- s.run("INSERT INTO accounts VALUES('a','fixture','github_app','1','{}','now')");s.run("INSERT INTO repositories VALUES('101','fixture/repo','10','a')");
+ s.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','fixture','github_app','1','{}','now')");s.run("INSERT INTO repositories VALUES('101','fixture/repo','10','a')");
  s.run("INSERT INTO models(id,repository_id,api_url,model_name,api_key,updated_at) VALUES('m','101',?,'fixture',?,'now')",'http://127.0.0.1:'+provider.address().port+'/v1',s.secrets.seal({value:'fixture-key'},'model:m'));
  s.run("INSERT INTO policies(repository_id,model_id,enabled) VALUES('101','m',1)");
  roleApi(s,{id:'admin',role:'project_admin',repositories:['101']},'PUT',new URL('http://local/api/repositories/101/roles'),{enabled:true,expected_revision:0,roles:[{role_id:'manager',harness_ref:{id:'pi'}}]});

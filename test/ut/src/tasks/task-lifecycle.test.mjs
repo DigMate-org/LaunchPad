@@ -9,7 +9,7 @@ import { TaskRecords, validateVerdict } from '../../../../dist/tasks/service.js'
 
 function fixture(t,path=':memory:',key=randomBytes(32)) {
  const store=new Store(path,key);t.after(()=>{try{store.close();}catch{}});
- store.run("INSERT OR IGNORE INTO accounts VALUES('a','fixture','bot_account',NULL,'{}','now')");
+ store.run("INSERT OR IGNORE INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','fixture','bot_account',NULL,'{}','now')");
  store.run("INSERT OR IGNORE INTO repositories VALUES('r','fixture/project','o','a')");
  const records=new TaskRecords(store);
  const create=(id,kind='task.request')=>store.run("INSERT INTO tasks(id,repository_id,kind,status,summary) VALUES(?,'r',?,'queued','A real bounded goal')",id,kind);

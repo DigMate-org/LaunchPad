@@ -27,10 +27,12 @@ export function onboardingRepository(store: Store, id: string): Row | undefined 
   const registered = store.get('SELECT id,full_name,owner_id,account_id FROM repositories WHERE id=?', id);
   if (registered) return { ...registered, started: true };
   const installed = store.get(`SELECT i.repository_id AS id,i.full_name,i.owner_id,i.account_id FROM installed_repositories i JOIN accounts a ON a.id=i.account_id
-    WHERE i.repository_id=? AND i.installed=1 AND i.hidden=0 ORDER BY (a.type='github_app') DESC,i.synced_at DESC LIMIT 1`, id)
+    WHERE i.repository_id=? AND i.installed=1 AND i.hidden=0 AND (a.scope_owner_id IS NULL OR a.scope_owner_id=i.owner_id) ORDER BY (a.type='github_app') DESC,i.synced_at DESC LIMIT 1`, id)
     ?? store.get(`SELECT r.repository_id AS id,r.full_name,r.owner_id,g.account_id AS account_id FROM installation_repositories r
       JOIN github_installations g ON g.ref=r.installation_ref
+      JOIN accounts a ON a.id=g.account_id
       WHERE r.repository_id=? AND r.present=1 AND g.status='active'
+      AND (a.scope_owner_id IS NULL OR a.scope_owner_id=r.owner_id)
       AND NOT EXISTS(SELECT 1 FROM installed_repositories h WHERE h.repository_id=r.repository_id AND h.hidden=1)
       ORDER BY g.revision DESC LIMIT 1`, id);
   return installed ? { ...installed, started: false } : undefined;
@@ -63,6 +65,7 @@ export const startRepositoryTool = { type: 'function', function: { name: startRe
   parameters: obj({
     action: { type: 'string', enum: ['start', 'status', 'withdraw'] },
     repository: { type: 'string', minLength: 1, maxLength: 256, description: 'Authorized repository full_name (owner/name) or numeric id.' },
+    account_id: { type: 'string', minLength: 1, maxLength: 128, description: 'Optional covering GitHub account id to bind at start when multiple ready accounts cover this repository.' },
     capability_ceiling: { type: 'string', enum: ['read', 'comment', 'issue', 'develop', 'merge'], description: 'Confirmed capability ceiling for the newly started project.' },
     model_id: { type: 'string', minLength: 1, maxLength: 128, description: 'Shared model id to assign at start (super administrator only).' },
     trust_organization: { type: 'boolean', description: 'Also mark the repository owner organization as trusted (super administrator only).' },
@@ -125,9 +128,10 @@ export class RepositoryOnboarding {
         const model = (args.model_id as string | undefined)
           ?? this.store.get("SELECT m.id FROM settings s JOIN models m ON m.id=json_extract(s.value,'$') AND m.repository_id IS NULL WHERE s.key='onboarding.model' AND json_valid(s.value)")?.id;
         await installationApi(this.store, undefined, user, 'POST', new URL(`http://local/api/installations/${id}/activate`),
-          { ...(args.capability_ceiling ? { capability_ceiling: args.capability_ceiling } : {}), ...(model ? { model_id: model } : {}), ...(args.trust_organization ? { trust_organization: true } : {}) });
+          { ...(args.account_id ? { account_id: args.account_id } : {}), ...(args.capability_ceiling ? { capability_ceiling: args.capability_ceiling } : {}), ...(model ? { model_id: model } : {}), ...(args.trust_organization ? { trust_organization: true } : {}) });
       } else if (trusted) {
-        await installationApi(this.store, undefined, user, 'POST', new URL(`http://local/api/installations/${id}/activate`), {});
+        await installationApi(this.store, undefined, user, 'POST', new URL(`http://local/api/installations/${id}/activate`),
+          { ...(args.account_id ? { account_id: args.account_id } : {}) });
       } else {
         this.apply.requests.openDirect(actor, pending, { capability_ceiling: args.capability_ceiling as string | undefined, summary: args.summary as string | undefined });
         return { state: 'start_requested', repository: { id, full_name: pending.full_name, started: false, organization_trusted: false }, request: this.apply.requests.latest(id) };

@@ -21,7 +21,7 @@ const fixture = createServer(async (req, res) => {
   if (url.pathname === '/fixture/config') { config.redirectUri = body.origin + '/auth/github/callback'; browserFixtureOrigin = body.fixture; return send({ ok: true }); }
   if (url.pathname === '/fixture/owner') { owner = !!body.owner; return send({ ok: true }); }
   if (url.pathname === '/fixture/seed') {
-    store.run(`INSERT OR IGNORE INTO accounts VALUES('fixture','fixture','github_app','123',?,'fixture')`, store.secrets.seal({ private_key: pem }, 'account:fixture'));
+    store.run(`INSERT OR IGNORE INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('fixture','fixture','github_app','123',?,'fixture')`, store.secrets.seal({ private_key: pem }, 'account:fixture'));
     store.run("INSERT OR IGNORE INTO repositories VALUES('101','fixture/project-101','10','fixture')");
     store.run("INSERT OR IGNORE INTO policies(repository_id) VALUES('101')");
     store.run(`INSERT OR IGNORE INTO github_installations(ref,github_host,app_id,installation_id,account_id,target_id,target_type,target_login,

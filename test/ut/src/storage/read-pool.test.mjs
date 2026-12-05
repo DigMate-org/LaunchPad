@@ -113,7 +113,7 @@ test(':memory: store falls back cleanly to main thread while file-backed store o
   store.transaction(() => {
     // Inside an open main-thread write transaction, worker offloading must be disabled so uncommitted writes are never missed.
     assert.equal(store.canUseReadPool(), false);
-    store.run("INSERT INTO accounts VALUES('a','Fixture','bot_account',NULL,'{}','2026-01-01')");
+    store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','Fixture','bot_account',NULL,'{}','2026-01-01')");
     store.run("INSERT INTO repositories VALUES('101','fixture/project-101','10','a')");
     store.run("INSERT INTO policies(repository_id,enabled) VALUES('101',1)");
     store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,created_at,updated_at) VALUES('t1','101','review.issue','succeeded','Review #1',1,'2026-11-20T01:00:00.000Z','2026-11-20T01:05:00.000Z')");

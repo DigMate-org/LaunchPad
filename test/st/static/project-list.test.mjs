@@ -347,7 +347,9 @@ test('a mixed pending group names who starts each repository and gives every row
   assert.equal(rows[0].querySelector('a').href, '#/management');
   assert.equal(rows[1].querySelector('.status').textContent, '启动需超级管理员同意');
   assert.equal(rows[1].querySelector('a').href, '#/management');
-  assert.ok(rows.every(row => !row.querySelector('button')), 'neither 启动 nor 复制提醒 is left on a row');
+  assert.equal(rows[0].querySelector('button')?.dataset.testid, 'self-start-btn', 'trusted org row offers 直接启动 for account selection');
+  assert.equal(rows[0].querySelector('button')?.textContent, '直接启动');
+  assert.ok(!rows[1].querySelector('button'), 'untrusted org row keeps neither 启动 nor 复制提醒');
   // Only trusted organizations: the intro does not mention a super administrator.
   const trusted = page.run(`pendingActivationGroup(${JSON.stringify([{ id: '1', full_name: 'trusted/repo', self_start: true }])})`);
   assert.equal(trusted.querySelector('.project-pending-intro').textContent, '这些仓库已装好 GitHub App。点「开始接入」打开管理助手并自动填入接入提示词：助手先只读分析仓库并提出关键选项，你确认后启动。启动后它们出现在上面的项目列表里。');

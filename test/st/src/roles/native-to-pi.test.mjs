@@ -30,7 +30,7 @@ const builtinIds = rolePool.map(role => role.id).filter(id => id !== 'coordinato
 
 function fixture(t) {
   const s = new Store(':memory:', randomBytes(32));
-  s.run("INSERT INTO accounts VALUES('a','a','github_app','1','{}','now')");
+  s.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','a','github_app','1','{}','now')");
   for (const id of repos) s.run('INSERT INTO repositories VALUES(?,?,?,?)', id, 'fixture/' + id, 'o', 'a');
   s.run("INSERT INTO models(id,repository_id,api_url,model_name,api_key,updated_at) VALUES('m','kept','http://127.0.0.1:9/v1','fixture',?,'now')", s.secrets.seal({ value: 'fixture-key' }, 'model:m'));
   t.after(() => s.close());
@@ -320,7 +320,7 @@ test('Process is gone (#1338): opening a database saved before it moves its Proc
   let s = new Store(path, key);
   // A legacy configuration, a frozen task configuration and a role instance on Process, as a database from before #1338
   // holds them: its one-time marker is not there yet.
-  s.run("INSERT INTO accounts VALUES('a','a','github_app','1','{}','now')");
+  s.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','a','github_app','1','{}','now')");
   s.run("INSERT INTO repositories VALUES('legacy','fixture/legacy','o','a')");
   s.run("INSERT INTO settings VALUES('roles:legacy',?)", JSON.stringify({ enabled: true, harnesses: { test: 'process', dev: 'codex' } }));
   s.run("INSERT INTO tasks(id,repository_id,kind,status,summary,input,attempt,generation) VALUES('t','legacy','task.request','waiting','frozen','{}',1,1)");
@@ -340,7 +340,7 @@ test('the generic container ACP is gone (#1339): roles saved on it, or on the ol
   const directory = mkdtempSync(join(tmpdir(), 'container-acp-retired-')), path = join(directory, 'control.sqlite'), key = randomBytes(32);
   t.after(() => rmSync(directory, { recursive: true, force: true }));
   let s = new Store(path, key);
-  s.run("INSERT INTO accounts VALUES('a','a','github_app','1','{}','now')");
+  s.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','a','github_app','1','{}','now')");
   for (const id of repos) s.run('INSERT INTO repositories VALUES(?,?,?,?)', id, 'fixture/' + id, 'o', 'a');
   // Saved before #1339 (the API no longer takes container_acp): Dev on container_acp next to the tester on iCode; a legacy
   // configuration naming container_acp and the older acp (#705); frozen task configurations and role instances.

@@ -12,7 +12,7 @@ const snapshotRow = (store, id) => store.get('SELECT * FROM task_execution_confi
 function fixture(t) {
   const store = new Store(':memory:', Buffer.alloc(32, 7));
   t.after(() => store.close());
-  store.run("INSERT INTO accounts VALUES('a','Fixture','bot_account',NULL,'{}','now')");
+  store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','Fixture','bot_account',NULL,'{}','now')");
   store.run("INSERT INTO repositories VALUES('101','owner/repo','owner','a')");
   store.run("INSERT INTO models(id,repository_id,api_url,model_name,api_key,updated_at) VALUES('m','101','http://localhost/v1','fixture',?,'now')",
     store.secrets.seal({ value: 'fixture-key' }, 'model:m'));

@@ -46,7 +46,7 @@ function createStoreFixture(t, { memory = false } = {}) {
     await store.closeAsync();
     rmSync(dir, { recursive: true, force: true });
   });
-  store.run("INSERT INTO accounts VALUES('a','Fixture','bot_account',NULL,'{}','2026-01-01T00:00:00Z')");
+  store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','Fixture','bot_account',NULL,'{}','2026-01-01T00:00:00Z')");
   store.run("INSERT INTO repositories VALUES('101','fixture/repo','10','a')");
   store.run("INSERT INTO policies(repository_id,enabled) VALUES('101',1)");
   return { store, dir };

@@ -24,7 +24,7 @@ const projectSettingsSections = [
   ['model', '模型', '项目默认模型、专属模型与 CLI 本地配置'],
   ['machine', '运行环境', '虚拟电脑、预编译构建、工具卷与环境密钥'],
   ['schedules', '定时与通知', '项目定时任务与事件通知'],
-  ['members', '成员与集成', '项目成员、公开看板配置与外部执行端'],
+  ['members', '成员与集成', '项目成员、处理账号、公开看板配置与外部执行端'],
 ];
 const projectSuperSettingsSections = [
   ['admin', '超管设置', '项目启停删除、容器资源与外网覆写、计算节点、SSH 主机与公开可见性', true],

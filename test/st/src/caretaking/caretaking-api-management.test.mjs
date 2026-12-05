@@ -373,7 +373,7 @@ test('ManagementService exposes 4 read queries & 5 write commands, enforces RBAC
   const store = new Store(':memory:', randomBytes(32));
   t.after(() => store.close());
 
-  store.run("INSERT INTO accounts VALUES('acc-1','fixture','github_app','1',?,'now')", store.secrets.seal({ private_key: 'pem-stub' }, 'account:acc-1'));
+  store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('acc-1','fixture','github_app','1',?,'now')", store.secrets.seal({ private_key: 'pem-stub' }, 'account:acc-1'));
   store.run("INSERT INTO repositories VALUES('101','acme/caretaking','10','acc-1')");
   store.run("INSERT INTO repositories VALUES('202','acme/other','10','acc-1')");
   store.run("INSERT INTO installed_repositories(account_id,repository_id,full_name,owner_id,private,installed,hidden,synced_at) VALUES('acc-1','101','acme/caretaking','10',0,1,0,'now')");
@@ -643,7 +643,7 @@ test('F1: ScheduleService validates and registers manager.check with mode=overvi
   t.after(() => store.close());
 
   const now = Date.parse('2026-12-04T00:00:00Z');
-  store.run("INSERT INTO accounts VALUES('acc-1','fixture','github_app','1',?,'now')", store.secrets.seal({ private_key: 'pem-stub' }, 'account:acc-1'));
+  store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('acc-1','fixture','github_app','1',?,'now')", store.secrets.seal({ private_key: 'pem-stub' }, 'account:acc-1'));
   store.run("INSERT INTO repositories VALUES('101','acme/caretaking','10','acc-1')");
   store.run("INSERT INTO installed_repositories(account_id,repository_id,full_name,owner_id,private,installed,hidden,synced_at) VALUES('acc-1','101','acme/caretaking','10',0,1,0,'now')");
   store.run("INSERT INTO policies(repository_id,enabled) VALUES('101',1)");

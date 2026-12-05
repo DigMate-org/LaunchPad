@@ -27,7 +27,7 @@ function fixture(t) {
   const dir = mkdtempSync(join(tmpdir(), 'dispatch-payloads-'));
   const store = new Store(join(dir, 'control.sqlite'), Buffer.alloc(32, 3));
   t.after(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
-  store.run("INSERT INTO accounts VALUES('a','Fixture','bot_account',NULL,'{}','now')");
+  store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','Fixture','bot_account',NULL,'{}','now')");
   store.run("INSERT INTO repositories VALUES('101','owner/project','10','a')");
   store.run("INSERT INTO policies(repository_id,enabled,capability_ceiling) VALUES('101',1,'comment')");
   return store;

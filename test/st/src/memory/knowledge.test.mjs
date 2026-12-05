@@ -46,7 +46,7 @@ function fixture(t) {
   const s = new Store(':memory:', Buffer.alloc(32));
   const manager = new LocalManager('101', dir);
   t.after(() => { s.close(); rmSync(dir, { recursive: true, force: true }); });
-  s.run("INSERT INTO accounts VALUES('a','fixture','github_app','1','{}','now')");
+  s.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','fixture','github_app','1','{}','now')");
   for (const [id, owner] of [['101', '10'], ['102', '10'], ['201', '20']]) {
     s.run('INSERT INTO repositories VALUES(?,?,?,?)', id, 'fixture/' + id, owner, 'a');
   }

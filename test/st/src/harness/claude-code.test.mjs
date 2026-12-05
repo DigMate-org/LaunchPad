@@ -31,7 +31,7 @@ export async function claudeFixture(t, { mode = 'normal', native = false, respon
   chmodSync(sessionsDir, 0o700);
 
   const s = new Store(join(root, 'db'), randomBytes(32));
-  s.run("INSERT INTO accounts VALUES('a','a','github_app','1','{}','now')");
+  s.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','a','github_app','1','{}','now')");
   s.run("INSERT INTO repositories VALUES('r','fixture/OpenToday','o','a')");
   scriptedRoles(s, 'r');
   s.run("INSERT INTO repositories VALUES('other','private/other','o','a')");

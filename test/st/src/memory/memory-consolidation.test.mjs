@@ -228,7 +228,7 @@ test('real Pi SDK runs project consolidation end-to-end with full-history tools,
     rmSync(root, { recursive: true, force: true });
   });
 
-  store.run("INSERT INTO accounts VALUES('a','fixture','bot_account',NULL,?,'now')",
+  store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','fixture','bot_account',NULL,?,'now')",
     store.secrets.seal({ token: secretToken }, 'account:a'));
   store.run("INSERT INTO repositories VALUES('101','fixture/real-pi','10','a')");
   store.run("INSERT INTO models(id,repository_id,api_url,model_name,api_key,updated_at) VALUES('m1','101',?,'pi-consolidation-model',?,'now')",

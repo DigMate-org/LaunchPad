@@ -19,7 +19,7 @@ test('upgrading gives each project the narrowest level its switches and writes a
   const directory = mkdtempSync(join(tmpdir(), 'ceiling-')), database = join(directory, 'control.sqlite'), key = randomBytes(32);
   t.after(() => rmSync(directory, { recursive: true, force: true }));
   let store = new Store(database, key);
-  store.run("INSERT INTO accounts VALUES('a','fixture','bot_account',NULL,'{}','now')");
+  store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','fixture','bot_account',NULL,'{}','now')");
   const projects = { develop: [1, 1, 0, '{}'], review: [1, 0, 0, '{}'], actions: [0, 0, 1, '{}'], reply: [0, 0, 0, '{"reply":{"enabled":true}}'], quiet: [0, 0, 0, '{}'],
     'develop-only': [0, 1, 0, '{"review.pr":{"writes":["reply"]}}'] };
   for (const [id, [review, development, actions, work]] of Object.entries(projects)) {
@@ -53,7 +53,7 @@ test('ceilings saved before the ladder keep what they allowed: comment becomes i
   const directory = mkdtempSync(join(tmpdir(), 'ceiling-ladder-')), database = join(directory, 'control.sqlite'), key = randomBytes(32);
   t.after(() => rmSync(directory, { recursive: true, force: true }));
   let store = new Store(database, key);
-  store.run("INSERT INTO accounts VALUES('a','fixture','bot_account',NULL,'{}','now')");
+  store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','fixture','bot_account',NULL,'{}','now')");
   for (const [id, level] of [['p-read', 'read'], ['p-comment', 'comment'], ['p-develop', 'develop']]) {
     store.run('INSERT INTO repositories VALUES(?,?,?,?)', id, 'fixture/' + id, '1', 'a');
     store.run('INSERT INTO policies(repository_id,enabled,capability_ceiling) VALUES(?,1,?)', id, level);
@@ -119,7 +119,7 @@ test('the policy API sets the ceiling, older switches move it, and task permissi
 
 test('github_write refuses what the ceiling does not allow, for every caller, before anything reaches GitHub', async t => {
   const store = new Store(':memory:', Buffer.alloc(32, 7)); t.after(() => store.close());
-  store.run("INSERT INTO accounts VALUES('a','fixture','bot_account',NULL,?,'now')", store.secrets.seal({ token: 'fixture-token' }, 'account:a'));
+  store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','fixture','bot_account',NULL,?,'now')", store.secrets.seal({ token: 'fixture-token' }, 'account:a'));
   store.run("INSERT INTO repositories VALUES('r','fixture/r','1','a')"); store.run("INSERT INTO policies(repository_id,enabled,capability_ceiling,direct_branch_writes) VALUES('r',1,'develop',1)");
   const repository = store.get("SELECT * FROM repositories WHERE id='r'");
   // The caller's own tier allows everything; only the ceiling refuses.

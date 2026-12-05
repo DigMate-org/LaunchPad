@@ -7,7 +7,7 @@ import {emptyRepositoryFixture} from '../../../fixtures/empty-repository-helpers
 
 function workspaceFixture(t){
   const store=new Store(':memory:',Buffer.alloc(32));t.after(()=>store.close());
-  store.run("INSERT INTO accounts VALUES('account','Fixture','bot_account',NULL,'{}','2026-01-01')");
+  store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('account','Fixture','bot_account',NULL,'{}','2026-01-01')");
   store.run("INSERT INTO repositories VALUES('101','fixture/project','10','account')");
   store.run("INSERT INTO tasks(id,repository_id,kind,status,summary) VALUES('task','101','review.issue','running','Fixture')");
   const calls=[],manager={async call(...args){calls.push(args);return {ok:true,result:{written:true}};}};

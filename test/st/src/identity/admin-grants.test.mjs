@@ -110,7 +110,7 @@ test('an older database keeps its repository grants and stops requiring them to 
   store.db.exec(`DROP TABLE project_admin_assignments; CREATE TABLE project_admin_assignments(user_id TEXT NOT NULL REFERENCES users(id),
       repository_id TEXT NOT NULL REFERENCES repositories(id), PRIMARY KEY(user_id,repository_id));
     INSERT INTO users(id,username,password_hash,role) VALUES('u','someone','x','project_admin');
-    INSERT INTO accounts VALUES('a','fixture','bot_account',NULL,'x','2026-01-01T00:00:00.000Z');
+    INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','fixture','bot_account',NULL,'x','2026-01-01T00:00:00.000Z');
     INSERT INTO repositories VALUES('101','fixture/project-101','10','a');
     INSERT INTO project_admin_assignments VALUES('u','101');`);
   store.close();

@@ -24,7 +24,7 @@ import { randomWorkspaceId } from '../../../fixtures/helpers.mjs';
 function makeStore(t) {
   const store = new Store(':memory:', randomBytes(32));
   t.after(() => store.close());
-  store.run("INSERT INTO accounts VALUES('a','fixture','bot_account',NULL,'{}','now')");
+  store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','fixture','bot_account',NULL,'{}','now')");
   store.run("INSERT INTO repositories VALUES('101','fixture/project','10','a')");
   return store;
 }

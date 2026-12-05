@@ -14,7 +14,7 @@ function fixture(t) {
   const directory = mkdtempSync(join(tmpdir(), 'storage-page-')), store = new Store(join(directory, 'control.sqlite'), Buffer.alloc(32, 4));
   const stalls = new StallMonitor({ log: () => {} });
   t.after(async () => { stalls.stop(); await store.closeAsync(); rmSync(directory, { recursive: true, force: true }); });
-  store.run("INSERT INTO accounts VALUES('a','Fixture','bot_account',NULL,'{}','2026-01-01')");
+  store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','Fixture','bot_account',NULL,'{}','2026-01-01')");
   for (const id of ['101', '102']) store.run('INSERT INTO repositories VALUES(?,?,?,?)', id, 'fixture/project-' + id, '10', 'a');
   // Two finished runs of project 101, one of 102, and one still being written; a blob of 101.
   for (const [repo, run] of [['101', 'r1'], ['101', 'r2'], ['102', 'r3']]) {

@@ -26,7 +26,7 @@ test('legacy GitHub and coordination subsets survive reads and identical saves w
 
 test('framework deliveries follow the work type, not the executing role\'s GitHub write (#381)',t=>{
   const s=new Store(':memory:',Buffer.alloc(32,2));t.after(()=>s.close());
-  s.run("INSERT INTO accounts VALUES('a','fixture','bot_account',NULL,?,'now')",s.secrets.seal({token:'fixture'},'account:a'));
+  s.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','fixture','bot_account',NULL,?,'now')",s.secrets.seal({token:'fixture'},'account:a'));
   s.run("INSERT INTO repositories VALUES('r','fixture/r','10','a')");
   s.run("INSERT INTO tasks(id,repository_id,kind,status,summary) VALUES('t','r','review.pr','queued','Inspect')");
   const config=roleConfiguration(s,'r'),dev=config.roles.find(r=>r.role_id==='dev');
@@ -80,7 +80,7 @@ test('a role saves one GitHub write tier; a write saved per resource before may 
 
 test('saved built-in roles take the new default permissions once; settings and custom roles stay (#381)',t=>{
   const s=new Store(':memory:',Buffer.alloc(32,2));t.after(()=>s.close());
-  s.run("INSERT INTO accounts VALUES('a','fixture','bot_account',NULL,?,'now')",s.secrets.seal({token:'fixture'},'account:a'));
+  s.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','fixture','bot_account',NULL,?,'now')",s.secrets.seal({token:'fixture'},'account:a'));
   s.run("INSERT INTO repositories VALUES('r','fixture/r','10','a')");
   const config=roleConfiguration(s,'r');delete config.legacy;config.revision=4;
   const role=id=>config.roles.find(r=>r.role_id===id);
@@ -106,7 +106,7 @@ test('saved built-in roles take the new default permissions once; settings and c
 
 test('saved roles that write Issues and read Actions take Actions write once; the others keep theirs (#1072)',t=>{
   const s=new Store(':memory:',Buffer.alloc(32,2));t.after(()=>s.close());
-  s.run("INSERT INTO accounts VALUES('a','fixture','bot_account',NULL,?,'now')",s.secrets.seal({token:'fixture'},'account:a'));
+  s.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','fixture','bot_account',NULL,?,'now')",s.secrets.seal({token:'fixture'},'account:a'));
   s.run("INSERT INTO repositories VALUES('r','fixture/r','10','a')");
   const config=roleConfiguration(s,'r');delete config.legacy;config.revision=7;
   const role=id=>config.roles.find(r=>r.role_id===id);
@@ -150,7 +150,7 @@ test('own-task controls are isolated by conversation, principal and authorizatio
 
 test('a resource grant cannot widen a running snapshot, including two concurrent role contexts',async t=>{
   const s=new Store(':memory:',Buffer.alloc(32,2));t.after(()=>s.close());
-  s.run("INSERT INTO accounts VALUES('a','fixture','bot_account',NULL,'{}','now')");s.run("INSERT INTO repositories VALUES('r','fixture/r','10','a')");
+  s.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','fixture','bot_account',NULL,'{}','now')");s.run("INSERT INTO repositories VALUES('r','fixture/r','10','a')");
   s.run("INSERT INTO tasks(id,repository_id,kind,status,summary) VALUES('t','r','review.issue','running','Inspect')");
   const task=s.get("SELECT * FROM tasks WHERE id='t'"),config=roleConfiguration(s,'r');
   const onlyIssue=updatePermissions(fullPermissions(),{github_pull_requests:'none',github_actions:'none',github_checks:'none',github_statuses:'none',github_contents:'none'});

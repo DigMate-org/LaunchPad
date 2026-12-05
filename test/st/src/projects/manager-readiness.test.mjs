@@ -95,7 +95,7 @@ test('reconciliation preserves saved states and pending operation ids throughout
   } });
   const base = await listen(t, server), store = new Store(':memory:', Buffer.alloc(32)); t.after(() => store.close());
   t.after(() => gate.resolve());
-  store.run("INSERT INTO accounts VALUES('account','Fixture','bot_account',NULL,'{}','2026-01-01')");
+  store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('account','Fixture','bot_account',NULL,'{}','2026-01-01')");
   for (const repo of ['101', '202', '303']) {
     store.run('INSERT INTO repositories VALUES(?,?,?,?)', repo, 'fixture/project-' + repo, '10', 'account');
     store.run('INSERT INTO policies(repository_id,enabled) VALUES(?,1)', repo);

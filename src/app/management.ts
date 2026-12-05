@@ -9,7 +9,6 @@ import { createPrivateKey } from 'node:crypto';
 import { Store, type Row } from '../storage/database.js';
 import { type Actor, repository, scope, superAdmin } from './auth.js';
 import { fail, fields, hashPassword, password, randomId, text, type Json } from '../core/security.js';
-import { dropUninstalledIntegrations } from '../projects/integrations.js';
 import { concurrencyValue, defaultConcurrency } from './settings.js';
 import { setDeliveryGates } from '../tasks/grants.js';
 import { policyView, roleBoard, roleConcurrency, roleConcurrencyValue } from '../roles/board.js';
@@ -22,6 +21,7 @@ import { sshAccess } from '../projects/ssh-access.js';
 import { secretAccess } from '../projects/secret-access.js';
 import { accountActorSummary } from '../github/mentions.js';
 import { accountMigrationTargets, accountRegisteredProjects, projectAccountSummary, repositoryAccountCandidates } from './account-switch.js';
+import { accountScopeSummary, deleteAccountRecord } from './account-scope.js';
 
 export const publicUser = (row: Row) => ({ id: row.id, username: row.username, role: row.role, active: !!row.active });
 // A user created by signing in with GitHub has no local password: the column is NOT NULL, so it carries this sentinel
@@ -103,7 +103,7 @@ function installedOrganizations(store: Store): Json[] {
 // What the account detail page needs about one installation, from the last listing GitHub returned: the repositories it
 // still covers and what the grant is short of. An unread grant stays null, and an installation GitHub removed is kept as
 // history (`installed: false`) instead of disappearing from the account.
-function accountInstallations(store: Store, row: Row, now: number): Json[] {
+export function accountInstallations(store: Store, row: Row, now: number): Json[] {
   const groups = new Map<string, { installation_id: string; owner_login: string; installed: boolean; repositories: number;
     permissions: string | null; events: string | null; permissions_at: string | null }>();
   for (const seen of store.all(`SELECT installation_id,owner_login,installed,permissions,events,permissions_at
@@ -131,11 +131,12 @@ function accountInstallations(store: Store, row: Row, now: number): Json[] {
       permissions_stale: !installation.permissions_at || events === null || now - Date.parse(installation.permissions_at) > PERMISSIONS_FRESH_MS };
   });
 }
-function accountView(store: Store, row: Row): Json {
+export function accountView(store: Store, row: Row): Json {
   const secret = store.secrets.open(row.credentials, `account:${row.id}`);
   const actor = accountActorSummary(store, String(row.id), String(row.type || ''));
   return { id: row.id, name: row.name, type: row.type, app_id: row.app_id,
     actor_login: actor.actor_login, app_slug: actor.app_slug,
+    ...accountScopeSummary(store, row),
     credentials_configured: !!(secret.private_key || secret.token), created_at: row.created_at,
     endpoints: store.all('SELECT id,secret FROM endpoints WHERE account_id=?', row.id).map(e => ({
       id: e.id, webhook_path: `/hooks/github/${row.id}/${e.id}`,
@@ -145,7 +146,7 @@ function accountView(store: Store, row: Row): Json {
     // Projects (the console's registered repositories) that were started on this account.
     project_count: Number(store.get('SELECT count(*) AS n FROM repositories WHERE account_id=?', row.id)!.n) };
 }
-function credential(type: string, value: unknown): string {
+export function credential(type: string, value: unknown): string {
   const result = text(value, 32768).replaceAll('\\n', '\n');
   if (type === 'github_app') {
     try { if (createPrivateKey(result).asymmetricKeyType !== 'rsa') throw new Error(); }
@@ -255,7 +256,10 @@ export async function management(store: Store, user: Actor, method: string, url:
       const key = type === 'github_app' ? 'private_key' : 'token';
       const value = credential(type, body[key]), webhookSecret = text(body.webhook_secret, 32768), id = randomId(), endpoint = randomId();
       return store.transaction(() => {
-        store.run('INSERT INTO accounts VALUES(?,?,?,?,?,?)', id, name, type, appId, store.secrets.seal({ [key]: value }, `account:${id}`), new Date().toISOString());
+        store.run(
+          'INSERT INTO accounts(id,name,type,app_id,credentials,created_at,scope_owner_id,created_by) VALUES(?,?,?,?,?,?,NULL,?)',
+          id, name, type, appId, store.secrets.seal({ [key]: value }, `account:${id}`), new Date().toISOString(), user.id,
+        );
         store.run('INSERT INTO endpoints VALUES(?,?,?)', endpoint, id, store.secrets.seal({ value: webhookSecret }, `endpoint:${endpoint}`));
         store.audit(user.id, 'account.created', id);
         return { account: accountView(store, store.get('SELECT * FROM accounts WHERE id=?', id)!) };
@@ -284,17 +288,7 @@ export async function management(store: Store, user: Actor, method: string, url:
     // Projects on the account must be deleted first; its webhook endpoints, installation listing and sealed credentials go with it.
     if (path === `/api/accounts/${id}` && method === 'DELETE') {
       fields(body, ['confirm']); if (body.confirm !== true) fail(400, 'confirmation_required');
-      return store.transaction(() => {
-        if (store.get('SELECT 1 FROM repositories WHERE account_id=?', id)) fail(409, 'account_has_projects');
-        for (const table of ['endpoints', 'installation_syncs', 'installed_repositories', 'processed_deliveries', 'github_actors']) store.run(`DELETE FROM ${table} WHERE account_id=?`, id);
-        if (store.hasTable('app_manifest_states')) store.run('DELETE FROM app_manifest_states WHERE account_id=?', id);
-        // The onboarding wizard must not keep offering an App that is gone.
-        store.run("DELETE FROM settings WHERE key='onboarding.app' AND json_valid(value) AND json_extract(value,'$.account_id')=?", id);
-        dropUninstalledIntegrations(store);
-        store.run('DELETE FROM accounts WHERE id=?', id);
-        store.audit(user.id, 'account.deleted', id);
-        return { deleted: true, id };
-      });
+      return deleteAccountRecord(store, user.id, id, 'account.deleted');
     }
     // Revoking only reports the outcome: the sealed account is empty now, and the console re-reads the account when it
     // needs the rest. No credential value, installation listing or webhook path rides along with the revocation.
@@ -354,11 +348,12 @@ export async function management(store: Store, user: Actor, method: string, url:
     const canConfigure = () => { try { if (user.context) authorize(user.context, 'config.write', { project_id: id }); return true; } catch { return false; } };
     if (method === 'GET') {
       const repoRow = store.get('SELECT * FROM repositories WHERE id=?', id)!;
-      return { repository: repoRow, can_configure: canConfigure(), policy: policyView(store, store.get('SELECT * FROM policies WHERE repository_id=?', id), id)!,
+      const configurable = canConfigure();
+      return { repository: repoRow, can_configure: configurable, policy: policyView(store, store.get('SELECT * FROM policies WHERE repository_id=?', id), id)!,
         actions_failures: store.get('SELECT enabled_at,next_scan,error FROM actions_failure_scans WHERE repository_id=?', id) || null,
-        ...(user.role === 'super_admin' ? {
+        ...(user.role === 'super_admin' || configurable ? {
           account: projectAccountSummary(store, String(repoRow.account_id)),
-          available_accounts: repositoryAccountCandidates(store, id, String(repoRow.account_id)),
+          available_accounts: repositoryAccountCandidates(store, id, String(repoRow.account_id), String(repoRow.owner_id)),
         } : {}),
         // Role limits have no default on purpose: an empty map means "no per-role limit", not a number we picked.
         role_concurrency_default: null, ...concurrency() };

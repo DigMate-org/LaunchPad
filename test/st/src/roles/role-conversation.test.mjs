@@ -38,7 +38,7 @@ async function fixture(t,harness,budget,stall=false){
     writeFileSync(file,JSON.stringify(config));process.env[name]=file;t.after(()=>{if(prior===undefined)delete process.env[name];else process.env[name]=prior;});
   }
   t.after(async()=>{await manager.recover();await new Promise(r=>{server.close(r);server.closeAllConnections();});store.close();rmSync(root,{recursive:true,force:true});});
-  store.run("INSERT INTO accounts VALUES('a','fixture','bot_account',NULL,'{}','now')");store.run("INSERT INTO repositories VALUES('101','fixture/project-101','10','a')");
+  store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','fixture','bot_account',NULL,'{}','now')");store.run("INSERT INTO repositories VALUES('101','fixture/project-101','10','a')");
   const modelUrlSuffix = harness === 'codex' ? '/v1/responses' : harness === 'claude_code' ? '/v1/messages' : '/v1';
   store.run("INSERT INTO models(id,repository_id,api_url,model_name,api_key,updated_at) VALUES('m','101',?,'fixture',?,'now')",'http://127.0.0.1:'+server.address().port+modelUrlSuffix,store.secrets.seal({value:'fixture-model-secret'},'model:m'));
   store.run("INSERT INTO policies(repository_id,enabled,model_id) VALUES('101',1,'m')");
@@ -98,7 +98,7 @@ for(const harness of ['codex','claude_code'])test(`non-task ${harness} uses its 
 test('legacy task role instances and assignment foreign keys survive the nullable-task migration',async t=>{
   const root=mkdtempSync(join(tmpdir(),'role-instance-upgrade-')),file=join(root,'control.sqlite'),key=Buffer.alloc(32,5);let store=new Store(file,key);
   t.after(()=>{store.close();rmSync(root,{recursive:true,force:true});});
-  store.run("INSERT INTO accounts VALUES('a','fixture','bot_account',NULL,'{}','now')");store.run("INSERT INTO repositories VALUES('101','fixture/upgrade','10','a')");
+  store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','fixture','bot_account',NULL,'{}','now')");store.run("INSERT INTO repositories VALUES('101','fixture/upgrade','10','a')");
   store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,input) VALUES('old-task','101','task.request','paused','Old task','{}')");
   store.run("INSERT INTO role_instances(id,task_id,role,definition,harness,session,updated_at) VALUES('old-role','old-task','reviewer','{}','process','[\"old session\"]','now')");
   store.run("INSERT INTO role_assignments(id,task_id,instance_id,revision,status,input_ref) VALUES('old-assignment','old-task','old-role',1,'completed','original-source')");store.close();

@@ -254,7 +254,7 @@ test('M1: immediate CLI startup failure returns started:false and stops with exe
   const root = mkdtempSync(join(tmpdir(), 'harness-startup-fail-'));
   const store = new Store(':memory:', randomBytes(32));
   t.after(() => { store.close(); rmSync(root, { recursive: true, force: true }); });
-  store.run("INSERT INTO accounts VALUES('a','org','github_app','1','{}','now')");
+  store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','org','github_app','1','{}','now')");
   store.run("INSERT INTO repositories VALUES('r','org/repo','org','a')");
   const sharedWsId = hex48();
   store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,input,attempt,workspace_id) VALUES('t1','r','task.request','running','test','{}',1,?)", sharedWsId);
@@ -568,7 +568,7 @@ test('M5 & oversized tool requests: failed tool handler is never re-executed on 
   const root = mkdtempSync(join(tmpdir(), 'harness-m5-'));
   const store = new Store(':memory:', randomBytes(32));
   t.after(() => { store.close(); rmSync(root, { recursive: true, force: true }); });
-  store.run("INSERT INTO accounts VALUES('a','org','github_app','1','{}','now')");
+  store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','org','github_app','1','{}','now')");
   store.run("INSERT INTO repositories VALUES('r','org/repo','org','a')");
   store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,input,attempt) VALUES('t1','r','task.request','running','test','{}',1)");
 
@@ -708,7 +708,7 @@ test('minor lifecycle fixes: createToolDispatch handles JSON null replies, Works
   // 2. Workspace.deliverCleanup delivers interrupt/reap to manager even after task guard throws task_cancelled.
   const store = new Store(':memory:', randomBytes(32));
   t.after(() => store.close());
-  store.run("INSERT INTO accounts VALUES('a','org','github_app','1','{}','now')");
+  store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','org','github_app','1','{}','now')");
   store.run("INSERT INTO repositories VALUES('101','org/repo','org','a')");
   const wsId = hex48();
   store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,input,attempt,generation,workspace_id) VALUES('t1','101','task.request','cancelled','test','{}',1,1,?)", wsId);
@@ -965,7 +965,7 @@ test('claude_code and codex preserve model capabilities.max_output_tokens when s
 
   const store = new Store(':memory:', randomBytes(32));
   t.after(() => store.close());
-  store.run("INSERT INTO accounts VALUES('a','a','github_app','1','{}','now')");
+  store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','a','github_app','1','{}','now')");
   store.run("INSERT INTO repositories VALUES('101','fixture/cap','o','a')");
   store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,input,attempt) VALUES('t1','101','task.request','running','cap test','{}',1)");
   store.run(

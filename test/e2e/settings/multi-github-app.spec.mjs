@@ -1,7 +1,10 @@
 import { test, expect } from '@playwright/test';
 import { generateKeyPairSync } from 'node:crypto';
+import { once } from 'node:events';
 import { harness, setup, account } from '../../fixtures/helpers.mjs';
+import { identityFixture } from '../../fixtures/identity-fixture.mjs';
 import { commitInstallationProjection } from '../../../dist/installations/projection.js';
+import { InstallationSync } from '../../../dist/app/installations.js';
 
 const pem = () => generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey.export({ type: 'pkcs8', format: 'pem' });
 
@@ -55,7 +58,7 @@ async function login(page, url, password) {
   await page.getByRole('button', { name: '登录', exact: true }).click();
 }
 
-test('multi-GitHub-App start picker, project hot switch, account batch migration, adaptive mentions, and responsive layout', async ({ page }) => {
+test('multi-GitHub-App start picker, project members account hot switch, scope badges, account batch migration, adaptive mentions, and responsive layout', async ({ page }) => {
   test.setTimeout(90000);
   const h = await harness();
   const errors = [];
@@ -65,6 +68,7 @@ test('multi-GitHub-App start picker, project hot switch, account batch migration
     const { admin, password } = await setup(h);
     const appA = await account(admin, { name: 'Legacy Org App', type: 'github_app', app_id: '401', private_key: pem(), token: undefined });
     const appB = await account(admin, { name: 'Backup Org App', type: 'github_app', app_id: '402', private_key: pem(), token: undefined });
+    h.store.run("UPDATE accounts SET scope_owner_id='10' WHERE id=?", appB.id);
     h.store.run("INSERT INTO github_actors VALUES(?,'7101','legacy-org-bot[bot]',?)", appA.id, new Date().toISOString());
     h.store.run("INSERT INTO github_actors VALUES(?,'7102','backup-org-bot[bot]',?)", appB.id, new Date().toISOString());
 
@@ -93,15 +97,21 @@ test('multi-GitHub-App start picker, project hot switch, account batch migration
     await expect(page.locator('#activation-view')).toBeHidden();
     expect(h.store.get("SELECT account_id FROM repositories WHERE id='101'").account_id).toBe(appB.id);
 
-    // 2) Project super-admin settings (#/projects/101/admin): switch acme/alpha from Backup Org App back to Legacy Org App,
-    //    and verify adaptive mention_names updates on #/projects/101/basic.
-    await page.goto(h.admin + '/#/projects/101/admin');
-    const accountCard = page.getByTestId('admin-project-account');
+    // 2) Global Settings -> GitHub 连接 clearly distinguishes 平台共享 vs 组织专属 scope badges.
+    await page.goto(h.admin + '/#/settings/github');
+    await expect(page.locator('#settings-panel')).toContainText('平台共享');
+    await expect(page.locator('#settings-panel')).toContainText('组织专属：acme');
+
+    // 3) Project settings -> 成员与集成 -> 处理账号 (#/projects/101/members?tab=account):
+    //    switch acme/alpha from Backup Org App back to Legacy Org App, and verify #/projects/101/admin keeps super-admin controls without account card.
+    await page.goto(h.admin + '/#/projects/101/members?tab=account');
+    const accountCard = page.getByTestId('project-account-card');
     await expect(accountCard).toBeVisible();
     await expect(accountCard).toContainText('Backup Org App');
     await expect(accountCard).toContainText('@backup-org-bot');
-    await page.getByTestId('admin-account-switch-select').selectOption(appA.id);
-    await page.getByTestId('admin-account-switch-submit').click();
+    await expect(accountCard).toContainText('组织专属：acme');
+    await page.getByTestId('project-account-switch-select').selectOption(appA.id);
+    await page.getByTestId('project-account-switch-submit').click();
     const confirmModal = page.locator('dialog.confirm-dialog');
     await expect(confirmModal).toContainText('Legacy Org App');
     await confirmModal.getByRole('button', { name: '确认切换', exact: true }).click();
@@ -110,16 +120,21 @@ test('multi-GitHub-App start picker, project hot switch, account batch migration
     await expect(accountCard).toContainText('@legacy-org-bot');
     expect(h.store.get("SELECT account_id FROM repositories WHERE id='101'").account_id).toBe(appA.id);
 
+    // Super-admin page (#/projects/101/admin) keeps super-admin controls and no longer renders account card.
+    await page.goto(h.admin + '/#/projects/101/admin');
+    await expect(page.getByTestId('admin-project-account')).toHaveCount(0);
+    await expect(page.locator('#project-page')).toContainText('管控与状态');
+
     // Verify adaptive mention_names on project basic triggers card.
     await page.goto(h.admin + '/#/projects/101/basic');
     await expect(page.locator('#project-page')).toContainText('@legacy-org-bot');
     await expect(page.locator('#project-page')).toContainText('@bot');
 
     // Verify guidance copy on repo 303 (only covered by Legacy Org App).
-    await page.goto(h.admin + '/#/projects/303/admin');
-    await expect(page.getByTestId('admin-account-switch-guide')).toContainText('当前没有其他覆盖此仓库的已安装账号');
+    await page.goto(h.admin + '/#/projects/303/members?tab=account');
+    await expect(page.getByTestId('project-account-switch-guide')).toContainText('当前没有其他覆盖此仓库的已安装账号');
 
-    // 3) Account detail batch migration (#/settings/accounts/:appA): shows ready (101, 202) vs not installed (303).
+    // 4) Account detail batch migration (#/settings/accounts/:appA): shows ready (101, 202) vs not installed (303).
     await page.goto(h.admin + '/#/settings/accounts/' + encodeURIComponent(appA.id));
     const migrateSection = page.getByTestId('account-batch-migrate');
     await expect(migrateSection).toBeVisible();
@@ -137,7 +152,7 @@ test('multi-GitHub-App start picker, project hot switch, account batch migration
     expect(h.store.get("SELECT account_id FROM repositories WHERE id='202'").account_id).toBe(appB.id);
     expect(h.store.get("SELECT account_id FROM repositories WHERE id='303'").account_id).toBe(appA.id);
 
-    // 4) Responsive check at 390x844 on both account detail and project super-admin settings (no horizontal overflow).
+    // 5) Responsive check at 390x844 on both account detail and project members account tab (no horizontal overflow).
     await page.setViewportSize({ width: 390, height: 844 });
     await page.goto(h.admin + '/#/settings/accounts/' + encodeURIComponent(appA.id));
     await expect(page.getByTestId('account-batch-migrate')).toBeVisible();
@@ -146,12 +161,211 @@ test('multi-GitHub-App start picker, project hot switch, account batch migration
     expect(mobileCheckboxBox.width).toBeGreaterThanOrEqual(12);
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
 
-    await page.goto(h.admin + '/#/projects/101/admin');
-    await expect(page.getByTestId('admin-project-account')).toBeVisible();
+    await page.goto(h.admin + '/#/projects/101/members?tab=account');
+    await expect(page.getByTestId('project-account-card')).toBeVisible();
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
 
     expect(errors).toEqual([]);
   } finally {
     await h.stop();
+  }
+});
+
+test('trusted organization admin self-service GitHub App creation, self-start account choice, single switch, org batch migration, delete, and strict super-admin isolation', async ({ page }) => {
+  test.setTimeout(90000);
+  const f = await identityFixture(undefined, { github: true });
+  const errors = [];
+  page.on('pageerror', err => errors.push(err.message));
+
+  let cp2Server = null;
+  let store2 = null;
+  try {
+    const { h, state, base, admin } = f;
+    // Create shared model & trust fixture (10) via API before restarting server with InstallationSync bound to mock GitHub.
+    const model = (await admin('/api/models', 'POST', { model_name: 'Shared Org Model', api_url: 'http://127.0.0.1:9/v1', api_key: 'k' })).value.model;
+    expect((await admin('/api/trusted-organizations/10', 'PUT', { model_id: model.id, capability_ceiling: 'develop' })).status).toBe(200);
+
+    // Spin up server with InstallationSync bound to identityFixture's mock GitHub server so sync works inside browser.
+    await h.stop();
+    const { createControlPlane } = await import('../../../dist/server.js');
+    const { GitHubIdentity } = await import('../../../dist/identity/github.js');
+    const { fixtureStore } = await import('../../fixtures/database-fixture.mjs');
+    store2 = fixtureStore(h.database, h.key);
+    const ghIdentity2 = new GitHubIdentity(store2, {
+      clientId: 'fixture-client',
+      clientSecret: 'fixture-secret',
+      redirectUri: 'http://127.0.0.1/auth/github/callback',
+      apiUrl: base,
+      webUrl: base,
+    });
+    const sync2 = new InstallationSync(store2, base);
+    const cp2 = createControlPlane({
+      store: store2,
+      staticDirectory: 'static',
+      githubIdentity: ghIdentity2,
+      githubUrl: base,
+      installations: sync2,
+    }, {});
+    cp2Server = cp2.server;
+    cp2Server.listen(0, '127.0.0.1');
+    await once(cp2Server, 'listening');
+    const appBase = `http://127.0.0.1:${cp2Server.address().port}`;
+    ghIdentity2.config.redirectUri = appBase + '/auth/github/callback';
+
+    const keyOrg = pem();
+    const now = new Date().toISOString();
+    store2.run("INSERT OR REPLACE INTO settings VALUES('onboarding.public',?)", JSON.stringify({ origin: 'https://bot.example.test', verified_at: now }));
+    // Give platform App a known slug and pending repo 103 in trusted org fixture (10).
+    store2.run("INSERT OR REPLACE INTO github_actors VALUES(?,'7001','platform-shared-bot[bot]',?)", f.a.id, now);
+    store2.run(
+      `INSERT INTO installed_repositories(account_id,repository_id,installation_id,full_name,owner_id,owner_login,private,installed,synced_at,permissions,events,permissions_at)
+       VALUES(?, '103', '77', 'fixture/project-103', '10', 'fixture', 0, 1, ?, ?, ?, ?)`,
+      f.a.id, now,
+      JSON.stringify({ contents: 'write', issues: 'write', pull_requests: 'write', metadata: 'read' }),
+      JSON.stringify(['issues', 'pull_request']), now,
+    );
+    store2.run("INSERT OR REPLACE INTO installation_repositories VALUES('github.com/123/77','103','fixture/project-103','10','fixture',0,1,?)", now);
+
+    // Configure mock GitHub server for our new Org Exclusive App (app_id 9400).
+    state.accessible = ['101', '103'];
+    Object.assign(state, { id: 42, login: 'org-admin', owner: true, owners: [{ id: 42, login: 'org-admin' }], permission: 'admin' });
+    state.route = async (path, method, _body, send) => {
+      if (method === 'GET' && path === '/app') {
+        send({
+          id: 9400,
+          slug: 'fixture-own-bot',
+          name: 'Fixture Own Bot',
+          html_url: 'https://github.com/apps/fixture-own-bot',
+          owner: { id: 10, login: 'fixture', type: 'Organization' },
+          permissions: { contents: 'write', issues: 'write', pull_requests: 'write', metadata: 'read' },
+          events: ['issues', 'pull_request'],
+        });
+        return true;
+      }
+      if (method === 'GET' && path === '/app/installations') {
+        send([
+          { id: 940, app_id: 9400, account: { id: 10, login: 'fixture', type: 'Organization' }, repository_selection: 'selected', permissions: { contents: 'write', issues: 'write', pull_requests: 'write', metadata: 'read' }, events: ['issues', 'pull_request'] },
+        ]);
+        return true;
+      }
+      if (method === 'POST' && path === '/app/installations/940/access_tokens') { send({ token: 'tok-940' }); return true; }
+      if (method === 'GET' && path === '/installation/repositories' && state.requests.at(-1)?.authorization === 'Bearer tok-940') {
+        send({
+          total_count: 2,
+          repositories: [
+            { id: 101, full_name: 'fixture/project-101', private: false, owner: { id: 10, login: 'fixture' } },
+            { id: 103, full_name: 'fixture/project-103', private: false, owner: { id: 10, login: 'fixture' } },
+          ],
+        });
+        return true;
+      }
+      if (method === 'GET' && path === '/rate_limit') {
+        send({ resources: { core: { limit: 5000, remaining: 4999, reset: Math.floor(Date.now() / 1000) + 3600 } } });
+        return true;
+      }
+      return false;
+    };
+
+    // 1) Sign in as trusted-org GitHub admin at 1440x900.
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.goto(appBase);
+    await page.getByRole('link', { name: '使用 GitHub 登录' }).click();
+    await expect(page.getByRole('button', { name: '退出登录' })).toBeVisible();
+
+    // 2) Navigate to Personal Settings -> 组织 GitHub App (#/identity/github-apps).
+    await page.goto(appBase + '/#/identity/github-apps');
+    await expect(page.getByTestId('org-github-apps-console')).toBeVisible();
+    await expect(page.getByTestId('org-github-apps-console')).toContainText('fixture');
+    await expect(page.locator('.project-nav a[href="#/identity/github-apps"]')).toBeVisible();
+
+    // Verify Manifest one-click prepare flow produces organization-targeted GitHub App creation form.
+    await page.getByTestId('org-manifest-prepare').click();
+    await expect(page.getByTestId('org-manifest-submit-github')).toBeVisible();
+    await expect(page.locator('.org-app-confirm-form')).toContainText('https://github.com/organizations/fixture/settings/apps/new?state=');
+
+    // Register org-exclusive GitHub App via collapsible manual form (live GET /app owner verification).
+    await page.locator('[data-testid="org-manual-register-fold"] > summary').click();
+    const manualForm = page.getByTestId('org-manual-register-form');
+    await manualForm.locator('input[name="name"]').fill('Fixture 专属 App');
+    await manualForm.locator('input[name="app_id"]').fill('9400');
+    await manualForm.locator('textarea[name="private_key"]').fill(keyOrg);
+    await manualForm.locator('input[name="webhook_secret"]').fill('whsec_e2e_org');
+    await page.getByTestId('org-manual-register-submit').click();
+    await expect(page.getByTestId('org-github-app-detail')).toBeVisible();
+    await expect(page.getByTestId('org-github-app-detail')).toContainText('Fixture 专属 App');
+    await expect(page.getByTestId('org-github-app-detail')).toContainText('@fixture-own-bot');
+
+    // Sync single org App so repos 101 & 103 become covered by the new org App!
+    await page.getByTestId('org-app-sync-btn').click();
+    await expect(page.locator('#identity-panel')).toContainText('安装列表已同步：当前在本组织覆盖 2 个仓库');
+    const orgAppRow = store2.get("SELECT id FROM accounts WHERE scope_owner_id='10'");
+    expect(orgAppRow).toBeTruthy();
+
+    // 3) Self-start pending repo fixture/project-103 from #/projects choosing the new org-exclusive App!
+    await page.goto(appBase + '/#/projects');
+    const pending103 = page.locator('[data-key="pending:103"]');
+    await expect(pending103).toBeVisible();
+    await pending103.getByTestId('self-start-btn').click();
+    const selfStartDialog = page.locator('#self-start-view');
+    await expect(selfStartDialog).toBeVisible();
+    await page.getByTestId('self-start-account-select').selectOption(orgAppRow.id);
+    await page.getByTestId('self-start-submit').click();
+    await expect(selfStartDialog).toBeHidden();
+    expect(store2.get("SELECT account_id FROM repositories WHERE id='103'").account_id).toBe(orgAppRow.id);
+
+    // 4) Switch project 103 in #/projects/103/members?tab=account back to Platform Shared App, and confirm #/projects/103/admin stays inaccessible!
+    await page.goto(appBase + '/#/projects/103/members?tab=account');
+    const projectAccountCard = page.getByTestId('project-account-card');
+    await expect(projectAccountCard).toBeVisible();
+    await expect(projectAccountCard).toContainText('Fixture 专属 App');
+    await page.getByTestId('project-account-switch-select').selectOption(f.a.id);
+    await page.getByTestId('project-account-switch-submit').click();
+    await page.locator('dialog.confirm-dialog').getByRole('button', { name: '确认切换', exact: true }).click();
+    await expect(page.locator('#project-page .view-success.flash')).toContainText('处理账号已切换');
+    expect(store2.get("SELECT account_id FROM repositories WHERE id='103'").account_id).toBe(f.a.id);
+
+    // Non-super-admin cannot enter #/projects/103/admin or #/settings/github!
+    await page.goto(appBase + '/#/projects/103/admin');
+    await expect(page.locator('#project-page')).toContainText('找不到这个页面');
+    await page.goto(appBase + '/#/settings/github');
+    await expect(page.locator('#settings-panel')).toBeHidden();
+    await expect(page.locator('#page-title')).toHaveText('项目');
+
+    // 5) Org-wide batch migration on #/identity/github-apps: move 101 & 103 to Fixture 专属 App, then offboard & delete it!
+    await page.goto(appBase + '/#/identity/github-apps');
+    const orgBatch = page.getByTestId('org-batch-migrate');
+    await expect(orgBatch).toBeVisible();
+    await page.getByTestId('org-batch-migrate-target').selectOption(orgAppRow.id);
+    await page.getByTestId('org-batch-migrate-submit').click();
+    await page.locator('dialog.confirm-dialog').getByRole('button', { name: '确认迁移', exact: true }).click();
+    await expect(page.locator('#identity-panel')).toContainText('已原子迁移 2 个项目');
+    expect(store2.get("SELECT account_id FROM repositories WHERE id='101'").account_id).toBe(orgAppRow.id);
+    expect(store2.get("SELECT account_id FROM repositories WHERE id='103'").account_id).toBe(orgAppRow.id);
+
+    // Responsive 390x844 layout check on #/identity/github-apps/:id & #/projects/103/members?tab=account (zero horizontal overflow).
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.goto(appBase + '/#/identity/github-apps/' + encodeURIComponent(orgAppRow.id));
+    await expect(page.getByTestId('org-github-app-detail')).toBeVisible();
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+
+    // Offboard all projects from org App detail -> Platform Shared App, then delete org App!
+    await page.getByTestId('org-app-batch-migrate-target').selectOption(f.a.id);
+    await page.getByTestId('org-app-batch-migrate-submit').click();
+    await page.locator('dialog.confirm-dialog').getByRole('button', { name: '确认迁移', exact: true }).click();
+    await expect(page.locator('#identity-panel')).toContainText('已原子迁移 2 个项目');
+    await page.getByTestId('org-app-delete-btn').click();
+    await page.locator('dialog.confirm-dialog').getByRole('button', { name: '确认删除', exact: true }).click();
+    await expect(page.getByTestId('org-github-apps-console')).toBeVisible();
+    expect(store2.get('SELECT 1 FROM accounts WHERE id=?', orgAppRow.id)).toBeUndefined();
+
+    await page.goto(appBase + '/#/projects/103/members?tab=account');
+    await expect(page.getByTestId('project-account-card')).toBeVisible();
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+
+    expect(errors).toEqual([]);
+  } finally {
+    if (cp2Server) await new Promise(r => { cp2Server.close(r); cp2Server.closeAllConnections(); });
+    if (store2) await store2.closeAsync();
+    await f.close().catch(() => {});
   }
 });

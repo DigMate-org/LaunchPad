@@ -56,11 +56,12 @@ function accountBatchMigrateSection(account, projects, migrationTargets, redraw)
   targetSelect.setAttribute('aria-label', '迁移目标账号');
   targetSelect.dataset.testid = 'account-migrate-target';
   for (const target of migrationTargets) {
+    const scopeText = target.scope_owner_id ? `组织专属：${target.scope_owner_login || target.scope_owner_id}` : '平台共享';
     const kind = target.type === 'github_app' ? `GitHub App${target.app_id ? ` · App ID ${target.app_id}` : ''}` : '用户 Token';
     const summary = target.credentials_configured
       ? `${target.ready_count}/${projects.length} 个项目已安装就绪`
       : '凭据未配置';
-    targetSelect.add(new Option(`${target.name} · ${kind}（${summary}）`, target.id));
+    targetSelect.add(new Option(`${target.name}（${scopeText}）· ${kind}（${summary}）`, target.id));
   }
   const preferred = migrationTargets.find(t => t.credentials_configured && t.ready_count > 0) || migrationTargets[0];
   if (preferred) targetSelect.value = preferred.id;
@@ -178,10 +179,15 @@ function accountDetailBody(account, projects, migrationTargets, redraw) {
     : account.actor_login
       ? `@${account.actor_login}`
       : null;
+  const scopeLabel = account.scope_owner_id
+    ? `组织专属：${account.scope_owner_login || account.scope_owner_id}（ID ${account.scope_owner_id}，仅限该组织使用）`
+    : '平台共享（可覆盖任意已安装组织）';
   nodes.push(element('h3', account.name, 'card-sub'),
     facts([['类型', isApp ? `GitHub App · App ID ${account.app_id}` : '用户 Token'],
+      ['作用域', scopeLabel],
       ['凭据', account.credentials_configured ? '凭据已配置' : '凭据已撤销，需要重新登记'],
       ...(mentionIdentity ? [['自适应 @ 提及', mentionIdentity]] : []),
+      ...(account.created_by_name ? [['创建人', account.created_by_name]] : []),
       ['登记时间', account.created_at ? timestamp(account.created_at) : '未记录']]));
   // The count is the server's own registered-repository count; the names are the rows this page read alongside it.
   const named = Number(account.project_count ?? projects.length), projectSection = element('section', '');

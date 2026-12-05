@@ -141,7 +141,7 @@ test('a read Docker cannot answer keeps the last numbers and never fails the sto
 function reportFixture(t, docker, disk = { free_bytes: 1, total_bytes: 2 }) {
   const directory = mkdtempSync(join(tmpdir(), 'host-storage-')), store = new Store(join(directory, 'control.sqlite'), Buffer.alloc(32, 4));
   t.after(() => { store.close(); rmSync(directory, { recursive: true, force: true }); });
-  store.run("INSERT INTO accounts VALUES('a','Fixture','bot_account',NULL,'{}','2026-01-01')");
+  store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','Fixture','bot_account',NULL,'{}','2026-01-01')");
   store.run('INSERT INTO repositories VALUES(?,?,?,?)', '101', 'fixture/project-101', '10', 'a');
   const manager = { async call(method, path) {
     assert.equal(`${method} ${path}`, 'GET /v1/storage');

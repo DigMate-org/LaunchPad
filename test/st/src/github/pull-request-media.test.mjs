@@ -47,7 +47,7 @@ test('rejects unselected, wrong Markdown type, unsupported and out-of-scope medi
 function database(t) {
   const store = new Store(':memory:', Buffer.alloc(32, 1));
   t.after(() => store.close());
-  store.run("INSERT INTO accounts VALUES('a','fixture','bot_account',NULL,'{}','now')");
+  store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','fixture','bot_account',NULL,'{}','now')");
   store.run("INSERT INTO repositories VALUES('r','fixture/r','1','a')");
   return store;
 }
@@ -146,7 +146,7 @@ test('hosting issues independent random links with private bytes and exposes onl
   const monitoredPaths = [];
   const h = await harness(t, undefined, { stalls: { request(_method, path) { monitoredPaths.push(path); return () => {}; } } });
   const store = h.store;
-  store.run("INSERT INTO accounts VALUES('a','fixture','bot_account',NULL,'{}','now')");
+  store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','fixture','bot_account',NULL,'{}','now')");
   store.run("INSERT INTO repositories VALUES('r','fixture/r','1','a')");
   store.run("INSERT INTO settings VALUES('onboarding.public',?)", JSON.stringify({ origin: 'https://files.example.test' }));
   const github = { store, repository: { id: 'r' }, redactor: new Redactor(), installationPermissions: { contents: 'write' },
@@ -205,7 +205,7 @@ test('hosting issues independent random links with private bytes and exposes onl
 test('github_write and post_review attach hosted workspace media to Issue/PR comments and reviews', async t => {
   const h = await harness(t);
   const store = h.store;
-  store.run("INSERT INTO accounts VALUES('a','fixture','bot_account',NULL,?,'now')", store.secrets.seal({ token: 'fixture-bot-token' }, 'account:a'));
+  store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','fixture','bot_account',NULL,?,'now')", store.secrets.seal({ token: 'fixture-bot-token' }, 'account:a'));
   store.run("INSERT INTO repositories VALUES('r','fixture/r','10','a')");
   store.run("INSERT INTO policies(repository_id,enabled,review_enabled,development_enabled,capability_ceiling) VALUES('r',1,1,0,'comment')");
   store.run("INSERT INTO settings VALUES('onboarding.public',?)", JSON.stringify({ origin: 'https://files.example.test' }));

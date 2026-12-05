@@ -140,7 +140,7 @@ test('an agent stopped by a full work volume stops the task as disk_full instead
 function storeFixture(t) {
   const directory = mkdtempSync(join(tmpdir(), 'storage-guard-')), store = new Store(join(directory, 'control.sqlite'), Buffer.alloc(32, 5));
   t.after(() => { store.close(); rmSync(directory, { recursive: true, force: true }); });
-  store.run("INSERT INTO accounts VALUES('a','Fixture','bot_account',NULL,'{}','2026-01-01')");
+  store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','Fixture','bot_account',NULL,'{}','2026-01-01')");
   store.run("INSERT INTO repositories VALUES('101','fixture/project-101','10','a')");
   store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,input) VALUES('t','101','task.request','running','Fixture','{}')");
   return store;

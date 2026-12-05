@@ -16,7 +16,7 @@ test('upgrading keeps every project to the shared models it had: a model granted
   // A database from before #850: shared models serve only the projects in model_projects.
   let store = new Store(database, key);
   store.db.exec('ALTER TABLE models DROP COLUMN restricted');
-  store.run("INSERT INTO accounts VALUES('a','fixture','bot_account',NULL,'{}','now')");
+  store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','fixture','bot_account',NULL,'{}','now')");
   for (const id of ['r1', 'r2']) store.run('INSERT INTO repositories VALUES(?,?,?,?)', id, 'fixture/' + id, '1', 'a');
   const model = (id, repository) => store.run("INSERT INTO models(id,repository_id,api_url,model_name,api_key,version,updated_at) VALUES(?,?,'https://model.invalid/v1','fixture',NULL,1,'now')", id, repository);
   model('everywhere', null); model('partly', null); model('nowhere', null); model('own', 'r1');

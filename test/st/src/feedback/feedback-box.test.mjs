@@ -62,7 +62,7 @@ function assertNoReadFeedbackTools(tools) {
 
 test('Entry 1 (project_role): runRole injects submit_feedback, captures authoritative role/env snapshot and untrusted_context, respects toggle', async t => {
   const s = new Store(':memory:', Buffer.alloc(32, 3));
-  s.run("INSERT INTO accounts VALUES('a','a','github_app','1','{}','now')");
+  s.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','a','github_app','1','{}','now')");
   s.run("INSERT INTO repositories VALUES('r','fixture/OpenToday','o','a')");
   scriptedRoles(s, 'r');
   s.run("INSERT INTO tasks(id,repository_id,kind,status,summary,input,attempt,generation) VALUES('t','r','task.request','running','Review external PR',?,1,1)", JSON.stringify({ target: { type: 'pr', number: 12 } }));
@@ -197,7 +197,7 @@ test('Entry 3 (role_conversation): RoleConversations exposes submit_feedback and
     store.close();
     rmSync(root, { recursive: true, force: true });
   });
-  store.run("INSERT INTO accounts VALUES('a','fixture','bot_account',NULL,'{}','now')");
+  store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','fixture','bot_account',NULL,'{}','now')");
   store.run("INSERT INTO repositories VALUES('101','fixture/project-101','10','a')");
   store.run("INSERT INTO models(id,repository_id,api_url,model_name,api_key,updated_at) VALUES('m','101',?,'fixture',?,'now')", `http://127.0.0.1:${server.address().port}/v1`, store.secrets.seal({ value: 'secret-conv-key-1234' }, 'model:m'));
   store.run("INSERT INTO policies(repository_id,enabled,model_id) VALUES('101',1,'m')");

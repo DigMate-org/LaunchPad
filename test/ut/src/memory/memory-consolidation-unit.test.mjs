@@ -91,7 +91,7 @@ test('consolidation storage validates settings, deduplicates nightly runs per lo
     assert.throws(() => saveConsolidationSettings(store, 'u1', { max_concurrency: 99 }), { code: 'invalid_consolidation_concurrency' });
 
     // Project-owned model cannot be used as global consolidation model
-    store.run("INSERT INTO accounts VALUES('a','fixture','bot_account',NULL,'{}','now')");
+    store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','fixture','bot_account',NULL,'{}','now')");
     store.run("INSERT INTO repositories VALUES('101','fixture/p1','10','a')");
     store.run("INSERT INTO models(id,repository_id,api_url,model_name,api_key,updated_at) VALUES('pm1','101','https://m.test/v1','proj-m',?,'now')",
       store.secrets.seal({ value: 'sk-proj' }, 'model:pm1'));
@@ -167,7 +167,7 @@ test('assistant ~/memory/ path validator, fd-anchored symlink defense, and autom
   try {
     // Register a known secret in store so configuredRedactor scrubs it on ~/memory/ writes
     const secretValue = 'ghp_unitTestSecretTokenValue1234567890';
-    store.run("INSERT INTO accounts VALUES('acc1','Test','bot_account',NULL,?,'now')",
+    store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('acc1','Test','bot_account',NULL,?,'now')",
       store.secrets.seal({ token: secretValue }, 'account:acc1'));
 
     const homes = new AssistantHomes(store, root);

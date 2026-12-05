@@ -9,7 +9,7 @@ import {claimQueuedTask} from '../../../../dist/tasks/priority.js';
 const kind="kind='task.request'";
 function fixture(t){
  const s=new Store(':memory:',Buffer.alloc(32,7));t.after(()=>{try{s.close();}catch{}});
- s.run("INSERT OR IGNORE INTO accounts VALUES('a','fixture','bot_account',NULL,'{}','now')");s.run("INSERT OR IGNORE INTO repositories VALUES('r','fixture/repo','o','a')");s.run("INSERT OR IGNORE INTO policies(repository_id,enabled,task_concurrency) VALUES('r',1,2)");
+ s.run("INSERT OR IGNORE INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','fixture','bot_account',NULL,'{}','now')");s.run("INSERT OR IGNORE INTO repositories VALUES('r','fixture/repo','o','a')");s.run("INSERT OR IGNORE INTO policies(repository_id,enabled,task_concurrency) VALUES('r',1,2)");
  const create=(id,status='queued',error=null)=>s.run("INSERT INTO tasks(id,repository_id,kind,status,error_code,summary,input,priority,created_at,updated_at) VALUES(?,'r','task.request',?,?,?,'{}','P2',?,?)",id,status,error,id,new Date().toISOString(),new Date().toISOString());
  return {s,create,commands:new TaskCommands(s),owner:{id:'u',username:'u',role:'super_admin',repositories:[]}};
 }
@@ -53,7 +53,7 @@ const previousReentry=`DROP TRIGGER IF EXISTS task_queue_reentry;
 test('a database written by the previous release adopts the new rule and keeps the tickets it already had',t=>{
  const dir=mkdtempSync(join(tmpdir(),'queue-ticket-')),path=join(dir,'control.sqlite'),key=Buffer.alloc(32,9);
  let s=new Store(path,key);t.after(()=>{try{s.close();}catch{}try{rmSync(dir,{recursive:true,force:true});}catch{}});
- s.run("INSERT OR IGNORE INTO accounts VALUES('a','fixture','bot_account',NULL,'{}','now')");s.run("INSERT OR IGNORE INTO repositories VALUES('r','fixture/repo','o','a')");s.run("INSERT OR IGNORE INTO policies(repository_id,enabled,task_concurrency) VALUES('r',1,2)");
+ s.run("INSERT OR IGNORE INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','fixture','bot_account',NULL,'{}','now')");s.run("INSERT OR IGNORE INTO repositories VALUES('r','fixture/repo','o','a')");s.run("INSERT OR IGNORE INTO policies(repository_id,enabled,task_concurrency) VALUES('r',1,2)");
  const create=id=>s.run("INSERT INTO tasks(id,repository_id,kind,status,summary,input,priority,created_at,updated_at) VALUES(?,'r','task.request','queued',?,'{}','P2',?,?)",id,id,new Date().toISOString(),new Date().toISOString());
  create('kept');create('parked');
  const owner={id:'u',username:'u',role:'super_admin',repositories:[]};

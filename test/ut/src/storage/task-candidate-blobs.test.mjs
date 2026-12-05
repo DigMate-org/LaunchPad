@@ -15,7 +15,7 @@ import { storedContextFileNames } from '../../../../dist/tasks/acceptance.js';
 const files = (count, sha = 'a') => Array.from({ length: count }, (_, i) => ({ path: `src/module-${i}/file-${i}.ts`, sha: sha.repeat(40), status: 'modified' }));
 function fixture(t) {
   const store = new Store(':memory:', Buffer.alloc(32, 4)); t.after(() => store.close());
-  store.run("INSERT INTO accounts VALUES('a','a','github_app','1','{}','now')");
+  store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','a','github_app','1','{}','now')");
   store.run("INSERT INTO repositories VALUES('101','fixture/project','o','a')");
   store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,input,attempt) VALUES('t','101','development.issue','running','Fixture','{}',1)");
   return store;

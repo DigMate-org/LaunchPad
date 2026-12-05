@@ -87,7 +87,7 @@ document.addEventListener('visibilitychange', resumeGithubVerification);
 // #757: the identity sub-pages carry forms of their own — the Feishu app wizard's credentials, the binding page's
 // confirmation string — and none of it depends on the grants a check proves. Ending a check over one of them must not
 // redraw it, or the reader loses what they typed, silently.
-const identityFormAddress = /^#\/identity\/(?:feishu|feishu-apps)(?:[?/]|$)/;
+const identityFormAddress = /^#\/identity\/(?:feishu|feishu-apps|github-apps)(?:[?/]|$)/;
 const typedEntry = field => !field.readOnly && !field.disabled && !['checkbox', 'radio', 'hidden', 'submit', 'button', 'reset', 'file', 'image', 'range', 'color'].includes(String(field.type || '').toLowerCase());
 function identityFormBeingEdited() {
   if (!identityFormAddress.test(location.hash)) return false;

@@ -125,7 +125,7 @@ test('Store logs slow SQL statements, slow commits and multi-statement transacti
 test('PayloadMigration logs slow synchronous read, verify and apply slice steps', async t => {
   const store = new Store(':memory:', randomBytes(32));
   t.after(() => store.close());
-  store.run("INSERT INTO accounts VALUES('a','Fixture','bot_account',NULL,'{}','2026-01-01')");
+  store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','Fixture','bot_account',NULL,'{}','2026-01-01')");
   store.run("INSERT INTO repositories VALUES('101','fixture/project','10','a')");
   store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,input,attempt,generation,workspace_id) VALUES('t0','101','task.request','running','Fixture','{}',1,1,'w')");
   store.run("INSERT INTO task_tools(id,task_id,request,result,state) VALUES('op0','t0',?,?,'completed')",

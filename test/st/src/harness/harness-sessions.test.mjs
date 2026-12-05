@@ -30,7 +30,7 @@ test('a session can accept a later turn and cancellation does not poison its nex
 
 test('Manager and QA run only on Pi; Dev keeps every backend (#1337)',()=>{
  const s=new Store(':memory:',randomBytes(32));try{
- s.run("INSERT INTO accounts VALUES('a','test','github_app','1','{}','now')");s.run("INSERT INTO repositories VALUES('101','fixture/probe','o','a')");s.run("INSERT INTO policies(repository_id,enabled) VALUES('101',1)");
+ s.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','test','github_app','1','{}','now')");s.run("INSERT INTO repositories VALUES('101','fixture/probe','o','a')");s.run("INSERT INTO policies(repository_id,enabled) VALUES('101',1)");
  const admin={id:'admin',role:'project_admin',repositories:['101']},url=new URL('http://local/api/repositories/101/roles');
  const put=roles=>roleApi(s,admin,'PUT',url,{expected_revision:roleApi(s,admin,'GET',url,{}).configuration.revision,enabled:true,roles}).configuration;
  for(const role of ['manager','qa']){
@@ -55,7 +55,7 @@ test('real Pi Manager uses native shell, repository instructions and project Ski
   replyChatCompletion(res,message,{stream:Boolean(body.stream),usage:{prompt_tokens:20,completion_tokens:20}});
  });model.listen(0,'127.0.0.1');await once(model,'listening');
  t.after(async()=>{await manager.recover();model.closeAllConnections();await new Promise(r=>model.close(r));s.close();rmSync(root,{recursive:true,force:true});});
- s.run("INSERT INTO accounts VALUES('a','test','github_app','1','{}','now')");s.run("INSERT INTO repositories VALUES('101','fixture/probe','o','a')");
+ s.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','test','github_app','1','{}','now')");s.run("INSERT INTO repositories VALUES('101','fixture/probe','o','a')");
  s.run("INSERT INTO models(id,repository_id,api_url,model_name,api_key,updated_at) VALUES('m','101',?,'fixture',?,'now')",'http://127.0.0.1:'+model.address().port+'/v1',s.secrets.seal({value:'local-model-test-key'},'model:m'));
  s.run("INSERT INTO policies(repository_id,model_id,enabled) VALUES('101','m',1)");
  const environment=await manager.call('PUT','/v1/projects/101');
@@ -93,7 +93,7 @@ test('public driver sessions keep updated native bindings between sends and reje
  const {roleHarness,registerRoleHarness}=await import('../../../../dist/roles/harness.js');
  registerRoleHarness({...roleHarness('pi'),id:'binding_probe'},spec=>async()=>{await spec.guard();const turn=(spec.harnessState.value.turn??0)+1;spec.harnessState.save({turn});return turn;});
  const s=new Store(':memory:',randomBytes(32));try{
- s.run("INSERT INTO accounts VALUES('a','test','github_app','1','{}','now')");s.run("INSERT INTO repositories VALUES('101','fixture/probe','o','a')");s.run("INSERT INTO tasks(id,repository_id,kind,status,summary,input) VALUES('t','101','task.request','running','session probe','{}')");
+ s.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','test','github_app','1','{}','now')");s.run("INSERT INTO repositories VALUES('101','fixture/probe','o','a')");s.run("INSERT INTO tasks(id,repository_id,kind,status,summary,input) VALUES('t','101','task.request','running','session probe','{}')");
  const spec={store:s,task:s.get("SELECT * FROM tasks WHERE id='t'"),redactor:new Redactor(),guard:async()=>{},system:'test',prompt:'test'};
  const services={guard:spec.guard};const session=roleHarness('binding_probe').createSession(spec,services);
  assert.equal(await session.run(),1);assert.equal(await session.send('next'),2);await session.close();

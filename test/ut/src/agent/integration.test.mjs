@@ -59,7 +59,7 @@ test('textually clean combination can fail behavior verification without losing 
 
 test('integration and explicit merge intent survive SQLite reopen; candidate changes require fresh QA',t=>{
  const root=mkdtempSync(join(tmpdir(),'bot-integration-state-'));t.after(()=>rmSync(root,{recursive:true,force:true}));const key=randomBytes(32),file=join(root,'control.sqlite');let s=new Store(file,key);
- s.run("INSERT INTO accounts VALUES('a','fixture','bot_account',NULL,'{}','')");s.run("INSERT INTO repositories VALUES('101','fixture/project','1','a')");
+ s.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','fixture','bot_account',NULL,'{}','')");s.run("INSERT INTO repositories VALUES('101','fixture/project','1','a')");
  s.run("INSERT INTO tasks(id,repository_id,kind,status,summary,input,workspace_id,head_sha) VALUES('t','101','development.issue','running','goal','{}',?,?)",'a'.repeat(48),'1'.repeat(40));
  let records=new TaskRecords(s);records.contract('t',{goal:'goal',scope:['feature'],criteria:['behavior'],endpoint:'reviewable_pull_request'});
  const old=records.submit('t',[{kind:'code',reference:'source',version:'2'.repeat(40)}],[],{});
@@ -81,7 +81,7 @@ test('memory and execution provenance bind the integrated baseline separately fr
  const {executionBaseline}=await import('../../../../dist/agent/common.js'),{memoryTool,readProjectNote}=await import('../../../../dist/memory/project.js');
  const root=mkdtempSync(join(tmpdir(),'bot-integration-mem-'));t.after(()=>rmSync(root,{recursive:true,force:true}));
  const manager=new LocalManager('101',root);
- const s=new Store(':memory:',randomBytes(32));t.after(()=>s.close());s.run("INSERT INTO accounts VALUES('a','fixture','bot_account',NULL,'{}','')");s.run("INSERT INTO repositories VALUES('101','fixture/project','1','a')");
+ const s=new Store(':memory:',randomBytes(32));t.after(()=>s.close());s.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','fixture','bot_account',NULL,'{}','')");s.run("INSERT INTO repositories VALUES('101','fixture/project','1','a')");
  const ownedHead='1'.repeat(40),baseline='2'.repeat(40),input={snapshot_sha:baseline,integration:{state:'applied'}};
  s.run("INSERT INTO tasks(id,repository_id,kind,status,summary,input,head_sha) VALUES('t','101','development.issue','running','integration',?,?)",JSON.stringify(input),ownedHead);
  authorizeKnowledgeTask(s);const task=s.get("SELECT * FROM tasks WHERE id='t'");assert.equal(executionBaseline(task),baseline);
@@ -92,7 +92,7 @@ test('memory and execution provenance bind the integrated baseline separately fr
 });
 
 test('an optional integration does not revive a withdrawn merge intent',t=>{
- const s=new Store(':memory:',randomBytes(32));t.after(()=>s.close());s.run("INSERT INTO accounts VALUES('a','fixture','bot_account',NULL,'{}','')");s.run("INSERT INTO repositories VALUES('101','fixture/project','1','a')");
+ const s=new Store(':memory:',randomBytes(32));t.after(()=>s.close());s.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','fixture','bot_account',NULL,'{}','')");s.run("INSERT INTO repositories VALUES('101','fixture/project','1','a')");
  s.run("INSERT INTO tasks(id,repository_id,kind,status,summary,input,workspace_id,head_sha) VALUES('t','101','development.issue','running','goal','{}',?,?)",'a'.repeat(48),'1'.repeat(40));
  const records=new TaskRecords(s);records.contract('t',{goal:'goal',scope:[],criteria:['working'],endpoint:'reviewable_pull_request'});s.run("UPDATE tasks SET status='pr_opened' WHERE id='t'");
  s.run('INSERT INTO development_candidates VALUES(?,?)','t',JSON.stringify({source_workspace_id:'a'.repeat(48),local_sha:'3'.repeat(40),tree_sha:'2'.repeat(40),source_tree:'4'.repeat(40),base_sha:'1'.repeat(40)}));
@@ -102,7 +102,7 @@ test('an optional integration does not revive a withdrawn merge intent',t=>{
 });
 
 test('repeating an integration ref cannot report a cancelled pending task as running',t=>{
- const s=new Store(':memory:',randomBytes(32));t.after(()=>s.close());s.run("INSERT INTO accounts VALUES('a','fixture','bot_account',NULL,'{}','')");s.run("INSERT INTO repositories VALUES('101','fixture/project','1','a')");
+ const s=new Store(':memory:',randomBytes(32));t.after(()=>s.close());s.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','fixture','bot_account',NULL,'{}','')");s.run("INSERT INTO repositories VALUES('101','fixture/project','1','a')");
  s.run("INSERT INTO tasks(id,repository_id,kind,status,summary,input,workspace_id) VALUES('t','101','development.issue','cancelled','goal',?,?)",JSON.stringify({integration:{state:'pending',target_base:'6'.repeat(40)}}),'a'.repeat(48));
  s.run('INSERT INTO development_candidates VALUES(?,?)','t',JSON.stringify({source_workspace_id:'a'.repeat(48),local_sha:'3'.repeat(40),tree_sha:'2'.repeat(40),source_tree:'4'.repeat(40)}));
  assert.throws(()=>requestIntegration(s,s.get("SELECT * FROM tasks WHERE id='t'"),'6'.repeat(40),'agent_requested:retry'),{code:'integration_task_cancelled'});assert.equal(s.get("SELECT status FROM tasks WHERE id='t'").status,'cancelled');

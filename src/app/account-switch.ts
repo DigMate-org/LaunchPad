@@ -1,11 +1,13 @@
 import type { Row, Store } from '../storage/database.js';
-import { type Actor, superAdmin } from './auth.js';
+import { type Actor, repository, superAdmin } from './auth.js';
 import { fail, fields, HttpError, text, type Json } from '../core/security.js';
+import { authorize } from '../identity/authorization.js';
 import { installationExecutionDenied } from '../installations/archive.js';
 import { markRepositoryMemberCacheDirty } from '../identity/storage.js';
 import { projectActivityColumns, projectActivityJoin, taskGroupSQL } from './project-activity.js';
 import { accountActorSummary, resolveMentionNames } from '../github/mentions.js';
 import type { RunningBoards, RunningTasks, RunningWebhooks } from '../projects/removal.js';
+import { accountMatchesOwner, requireTrustedOrgAppAccess, resolveScopeOwnerLogin } from './account-scope.js';
 
 export interface AccountSwitchRuntime {
   engine?: RunningTasks;
@@ -21,6 +23,8 @@ export interface RepositoryAccountCandidate extends Json {
   app_id: string | null;
   actor_login: string | null;
   app_slug: string | null;
+  scope_owner_id: string | null;
+  scope_owner_login: string | null;
   installation_id: string | null;
   installed: boolean;
   credentials_configured: boolean;
@@ -58,6 +62,7 @@ function buildCandidate(store: Store, row: Row, repositoryId: string): Repositor
         ? 'installation_not_ready'
         : null;
   const actor = accountActorSummary(store, accountId, String(row.account_type || ''));
+  const scopeOwnerId = row.account_scope_owner_id ? String(row.account_scope_owner_id) : null;
   return {
     account_id: accountId,
     account_name: String(row.account_name || ''),
@@ -65,6 +70,8 @@ function buildCandidate(store: Store, row: Row, repositoryId: string): Repositor
     app_id: row.account_app_id ? String(row.account_app_id) : null,
     actor_login: actor.actor_login,
     app_slug: actor.app_slug,
+    scope_owner_id: scopeOwnerId,
+    scope_owner_login: resolveScopeOwnerLogin(store, scopeOwnerId),
     installation_id: row.installation_id ? String(row.installation_id) : null,
     installed,
     credentials_configured: credentialsConfigured,
@@ -85,28 +92,48 @@ function sortCandidates(candidates: RepositoryAccountCandidate[], currentAccount
   );
 }
 
-/** Candidate accounts that currently list `repositoryId` as installed (`installed=1`), with live readiness flags. */
-export function repositoryAccountCandidates(store: Store, repositoryId: string, currentAccountId?: string | null): RepositoryAccountCandidate[] {
-  const rows = store.all(
-    `SELECT i.account_id, i.repository_id, i.installation_id, i.installed, i.synced_at,
-            a.name AS account_name, a.type AS account_type, a.app_id AS account_app_id, a.credentials AS account_credentials
-     FROM installed_repositories i
-     JOIN accounts a ON a.id = i.account_id
-     WHERE i.repository_id = ? AND i.installed = 1`,
-    repositoryId,
-  );
+/** Candidate accounts that currently list `repositoryId` as installed (`installed=1`), filtered by scope_owner_id. */
+export function repositoryAccountCandidates(
+  store: Store,
+  repositoryId: string,
+  currentAccountId?: string | null,
+  expectedOwnerId?: string | null,
+): RepositoryAccountCandidate[] {
+  const rows = expectedOwnerId
+    ? store.all(
+      `SELECT i.account_id, i.repository_id, i.installation_id, i.installed, i.synced_at,
+              a.name AS account_name, a.type AS account_type, a.app_id AS account_app_id,
+              a.credentials AS account_credentials, a.scope_owner_id AS account_scope_owner_id
+       FROM installed_repositories i
+       JOIN accounts a ON a.id = i.account_id
+       WHERE i.repository_id = ? AND i.installed = 1 AND i.owner_id = ?
+         AND (a.scope_owner_id IS NULL OR a.scope_owner_id = i.owner_id)`,
+      repositoryId,
+      String(expectedOwnerId),
+    )
+    : store.all(
+      `SELECT i.account_id, i.repository_id, i.installation_id, i.installed, i.synced_at,
+              a.name AS account_name, a.type AS account_type, a.app_id AS account_app_id,
+              a.credentials AS account_credentials, a.scope_owner_id AS account_scope_owner_id
+       FROM installed_repositories i
+       JOIN accounts a ON a.id = i.account_id
+       WHERE i.repository_id = ? AND i.installed = 1
+         AND (a.scope_owner_id IS NULL OR a.scope_owner_id = i.owner_id)`,
+      repositoryId,
+    );
   return sortCandidates(rows.map(row => buildCandidate(store, row, repositoryId)), currentAccountId);
 }
 
-/** Batch lookup of candidate accounts for every repository with at least one `installed=1` row. */
+/** Batch lookup of candidate accounts for every repository with at least one scope-valid `installed=1` row. */
 export function allRepositoryAccountCandidates(store: Store, registeredAccountByRepo?: Map<string, string>): Map<string, RepositoryAccountCandidate[]> {
   const byRepo = new Map<string, RepositoryAccountCandidate[]>();
   const rows = store.all(
     `SELECT i.account_id, i.repository_id, i.installation_id, i.installed, i.synced_at,
-            a.name AS account_name, a.type AS account_type, a.app_id AS account_app_id, a.credentials AS account_credentials
+            a.name AS account_name, a.type AS account_type, a.app_id AS account_app_id,
+            a.credentials AS account_credentials, a.scope_owner_id AS account_scope_owner_id
      FROM installed_repositories i
      JOIN accounts a ON a.id = i.account_id
-     WHERE i.installed = 1`,
+     WHERE i.installed = 1 AND (a.scope_owner_id IS NULL OR a.scope_owner_id = i.owner_id)`,
   );
   for (const row of rows) {
     const repoId = String(row.repository_id);
@@ -145,15 +172,19 @@ export function accountRegisteredProjects(store: Store, accountId: string): Json
 }
 
 /** Other accounts in the system with readiness summary against all registered projects currently on `sourceAccountId`. */
-export function accountMigrationTargets(store: Store, sourceAccountId: string): Json[] {
+export function accountMigrationTargets(store: Store, sourceAccountId: string, scopeOwnerId?: string | null): Json[] {
   const projects = accountRegisteredProjects(store, sourceAccountId);
-  const others = store.all('SELECT * FROM accounts WHERE id<>? ORDER BY created_at, id', sourceAccountId);
+  const others = scopeOwnerId
+    ? store.all('SELECT * FROM accounts WHERE id<>? AND (scope_owner_id IS NULL OR scope_owner_id=?) ORDER BY created_at, id', sourceAccountId, scopeOwnerId)
+    : store.all('SELECT * FROM accounts WHERE id<>? ORDER BY created_at, id', sourceAccountId);
   return others.map(other => {
     const id = String(other.id);
     const credentialsConfigured = accountHasCredentials(store, other);
     const actor = accountActorSummary(store, id, String(other.type || ''));
+    const otherScope = other.scope_owner_id ? String(other.scope_owner_id) : null;
     let readyCount = 0;
     for (const project of projects) {
+      if (!accountMatchesOwner(other, String(project.owner_id))) continue;
       const candidates = (project.available_accounts as RepositoryAccountCandidate[]) || [];
       if (credentialsConfigured && candidates.some(c => c.account_id === id && c.ready)) readyCount++;
     }
@@ -164,6 +195,8 @@ export function accountMigrationTargets(store: Store, sourceAccountId: string): 
       app_id: other.app_id ? String(other.app_id) : null,
       actor_login: actor.actor_login,
       app_slug: actor.app_slug,
+      scope_owner_id: otherScope,
+      scope_owner_login: resolveScopeOwnerLogin(store, otherScope),
       credentials_configured: credentialsConfigured,
       ready_count: readyCount,
       total_projects: projects.length,
@@ -175,16 +208,19 @@ export function accountMigrationTargets(store: Store, sourceAccountId: string): 
   );
 }
 
-/** Summarized view of a project's current account for super-admin project settings. */
+/** Summarized view of a project's current account for project and super-admin settings (never contains credentials). */
 export function projectAccountSummary(store: Store, accountId: string): Json | null {
-  const row = store.get('SELECT id,name,type,app_id,credentials FROM accounts WHERE id=?', accountId);
+  const row = store.get('SELECT id,name,type,app_id,credentials,scope_owner_id FROM accounts WHERE id=?', accountId);
   if (!row) return null;
   const actor = accountActorSummary(store, String(row.id), String(row.type || ''));
+  const scopeOwnerId = row.scope_owner_id ? String(row.scope_owner_id) : null;
   return {
     id: String(row.id),
     name: String(row.name),
     type: String(row.type),
     app_id: row.app_id ? String(row.app_id) : null,
+    scope_owner_id: scopeOwnerId,
+    scope_owner_login: resolveScopeOwnerLogin(store, scopeOwnerId),
     credentials_configured: accountHasCredentials(store, row),
     actor_login: actor.actor_login,
     app_slug: actor.app_slug,
@@ -215,6 +251,11 @@ function validateRepoSwitchPreconditions(
   const fullName = String(repo.full_name || repoId);
   const targetId = String(targetAccount.id);
 
+  if (!accountMatchesOwner(targetAccount, String(repo.owner_id))) {
+    throw Object.assign(new HttpError(403, 'account_scope_mismatch'), {
+      detail: `目标账号仅限所属组织使用，不能绑定到仓库 ${fullName}。`,
+    });
+  }
   const installedRow = store.get(
     'SELECT * FROM installed_repositories WHERE account_id=? AND repository_id=? AND installed=1',
     targetId,
@@ -308,7 +349,8 @@ export function switchRepositoryAccount(
   targetAccountId: string,
   runtime?: AccountSwitchRuntime,
 ): Json {
-  superAdmin(user);
+  repository(store, user, repositoryId);
+  if (user.context) authorize(user.context, 'config.write', { project_id: repositoryId });
   const toId = text(targetAccountId);
   const result = store.transaction(() => {
     const repo = store.get('SELECT * FROM repositories WHERE id=?', repositoryId);
@@ -317,6 +359,11 @@ export function switchRepositoryAccount(
     if (!targetAccount) return fail(404, 'account_not_found');
     const fromId = String(repo.account_id);
     if (fromId === toId) conflict('account_unchanged', '项目当前已使用该处理账号。');
+    if (!accountMatchesOwner(targetAccount, String(repo.owner_id))) {
+      throw Object.assign(new HttpError(403, 'account_scope_mismatch'), {
+        detail: `目标账号仅限所属组织使用，不能绑定到仓库 ${String(repo.full_name || repositoryId)}。`,
+      });
+    }
     if (!accountHasCredentials(store, targetAccount)) conflict('github_credentials_missing', '目标账号未配置有效凭据。');
     validateRepoSwitchPreconditions(store, repo, targetAccount, runtime);
     applySingleRepoSwitch(store, user.id, String(repo.id), fromId, toId);
@@ -328,11 +375,203 @@ export function switchRepositoryAccount(
       to_account_id: toId,
       repository: updated,
       account: projectAccountSummary(store, toId),
-      available_accounts: repositoryAccountCandidates(store, repositoryId, toId),
+      available_accounts: repositoryAccountCandidates(store, repositoryId, toId, String(updated.owner_id)),
       mention_names: resolveMentionNames(store, repositoryId),
     };
   });
   runtime?.onSwitched?.([repositoryId]);
+  return result;
+}
+
+/** Registered projects within `ownerId` that `user` has `config.write` permission to manage. */
+export function organizationManagedProjects(store: Store, user: Actor, ownerId: string, filterAccountId?: string): Json[] {
+  const rows = filterAccountId
+    ? store.all(
+      `SELECT r.id, r.full_name, r.owner_id, r.account_id, a.name AS account_name, a.scope_owner_id AS account_scope_owner_id,
+              p.enabled, ${projectActivityColumns}
+       FROM repositories r
+       JOIN accounts a ON a.id = r.account_id
+       JOIN policies p ON p.repository_id = r.id
+       ${projectActivityJoin}
+       WHERE r.owner_id = ? AND r.account_id = ?
+       ORDER BY r.full_name`,
+      ownerId,
+      filterAccountId,
+    )
+    : store.all(
+      `SELECT r.id, r.full_name, r.owner_id, r.account_id, a.name AS account_name, a.scope_owner_id AS account_scope_owner_id,
+              p.enabled, ${projectActivityColumns}
+       FROM repositories r
+       JOIN accounts a ON a.id = r.account_id
+       JOIN policies p ON p.repository_id = r.id
+       ${projectActivityJoin}
+       WHERE r.owner_id = ?
+       ORDER BY r.full_name`,
+      ownerId,
+    );
+  const authorized = rows.filter(row => {
+    if (user.role === 'super_admin') return true;
+    const repoId = String(row.id);
+    if (!user.repositories.includes(repoId)) return false;
+    if (!user.context) return false;
+    try { authorize(user.context, 'config.write', { project_id: repoId }); return true; } catch { return false; }
+  });
+  if (!authorized.length) return [];
+  return authorized.map(row => {
+    const repoId = String(row.id);
+    const scopeOwner = row.account_scope_owner_id ? String(row.account_scope_owner_id) : null;
+    return {
+      id: repoId,
+      full_name: String(row.full_name),
+      owner_id: String(row.owner_id),
+      account_id: String(row.account_id),
+      account_name: String(row.account_name || row.account_id),
+      account_scope_owner_id: scopeOwner,
+      enabled: Boolean(row.enabled),
+      running_tasks: Number(row.running_tasks || 0),
+      queued_tasks: Number(row.queued_tasks || 0),
+      available_accounts: repositoryAccountCandidates(store, repoId, String(row.account_id), ownerId),
+    };
+  });
+}
+
+/** Platform-shared and same-organization exclusive accounts usable as migration targets within `ownerId`. */
+export function organizationMigrationTargets(store: Store, ownerId: string, projects: Json[], excludeAccountId?: string): Json[] {
+  const rows = excludeAccountId
+    ? store.all(
+      'SELECT * FROM accounts WHERE id<>? AND (scope_owner_id IS NULL OR scope_owner_id=?) ORDER BY (scope_owner_id IS NOT NULL) DESC, created_at, id',
+      excludeAccountId,
+      ownerId,
+    )
+    : store.all(
+      'SELECT * FROM accounts WHERE scope_owner_id IS NULL OR scope_owner_id=? ORDER BY (scope_owner_id IS NOT NULL) DESC, created_at, id',
+      ownerId,
+    );
+  return rows.map(other => {
+    const id = String(other.id);
+    const credentialsConfigured = accountHasCredentials(store, other);
+    const actor = accountActorSummary(store, id, String(other.type || ''));
+    const scopeOwner = other.scope_owner_id ? String(other.scope_owner_id) : null;
+    let readyCount = 0;
+    let movableCount = 0;
+    for (const project of projects) {
+      if (String(project.account_id) === id) continue;
+      movableCount++;
+      const candidates = (project.available_accounts as RepositoryAccountCandidate[]) || [];
+      if (credentialsConfigured && candidates.some(c => c.account_id === id && c.ready)) readyCount++;
+    }
+    return {
+      id,
+      name: String(other.name),
+      type: String(other.type),
+      app_id: other.app_id ? String(other.app_id) : null,
+      actor_login: actor.actor_login,
+      app_slug: actor.app_slug,
+      scope_owner_id: scopeOwner,
+      scope_owner_login: resolveScopeOwnerLogin(store, scopeOwner),
+      credentials_configured: credentialsConfigured,
+      ready_count: readyCount,
+      movable_projects: movableCount,
+      total_projects: projects.length,
+    };
+  }).sort((a, b) =>
+    Number(b.ready_count) - Number(a.ready_count)
+    || Number(b.credentials_configured) - Number(a.credentials_configured)
+    || a.name.localeCompare(b.name),
+  );
+}
+
+/**
+ * Atomically migrates caller-managed projects within a trusted organization `ownerId` between platform-shared
+ * accounts and `ownerId`'s own exclusive GitHub Apps. Enforces per-project `config.write` authorization and
+ * strict `scope_owner_id` isolation; any validation failure rolls back the entire batch.
+ */
+export function migrateOrganizationProjects(
+  store: Store,
+  user: Actor,
+  ownerId: string,
+  input: Json,
+  runtime?: AccountSwitchRuntime,
+  fixedSourceAccountId?: string,
+): Json {
+  requireTrustedOrgAppAccess(store, user, ownerId, { requireTrusted: true });
+  fields(input, ['target_account_id', 'repository_ids']);
+  const toId = text(input.target_account_id);
+  if (fixedSourceAccountId && toId === fixedSourceAccountId) fail(400, 'same_target_account');
+
+  let requestedIds: string[] | null = null;
+  if (input.repository_ids !== undefined) {
+    if (!Array.isArray(input.repository_ids) || !input.repository_ids.length || input.repository_ids.length > 1000) {
+      return fail(400, 'invalid_repository_ids');
+    }
+    const rawIds: unknown[] = input.repository_ids;
+    requestedIds = [...new Set(rawIds.map(item => text(item)))];
+  } else if (!fixedSourceAccountId) {
+    return fail(400, 'invalid_repository_ids');
+  }
+
+  const result = store.transaction(() => {
+    const targetAccount = store.get('SELECT * FROM accounts WHERE id=?', toId);
+    if (!targetAccount) return fail(404, 'account_not_found');
+    if (!accountMatchesOwner(targetAccount, ownerId)) {
+      throw Object.assign(new HttpError(403, 'account_scope_mismatch'), {
+        detail: '目标账号仅限其所属组织使用，不能接收其他组织的项目。',
+      });
+    }
+    if (!accountHasCredentials(store, targetAccount)) conflict('github_credentials_missing', '目标账号未配置有效凭据。');
+
+    let selected: Row[];
+    if (requestedIds) {
+      selected = [];
+      for (const repoId of requestedIds) {
+        const repo = store.get('SELECT * FROM repositories WHERE id=?', repoId);
+        if (!repo) return fail(404, 'repository_not_found');
+        if (String(repo.owner_id) !== ownerId) fail(403, 'repository_forbidden');
+        repository(store, user, repoId);
+        if (user.context) authorize(user.context, 'config.write', { project_id: repoId });
+        if (fixedSourceAccountId && String(repo.account_id) !== fixedSourceAccountId) {
+          conflict('repository_not_on_source_account', `项目 ${String(repo.full_name || repoId)} 当前未绑定在来源账号下。`);
+        }
+        if (String(repo.account_id) === toId) {
+          conflict('account_unchanged', `项目 ${String(repo.full_name || repoId)} 当前已使用该目标账号。`);
+        }
+        selected.push(repo);
+      }
+    } else {
+      const candidates = store.all('SELECT * FROM repositories WHERE owner_id=? AND account_id=? ORDER BY full_name, id', ownerId, fixedSourceAccountId!);
+      selected = candidates.filter(repo => {
+        const repoId = String(repo.id);
+        if (user.role === 'super_admin') return true;
+        if (!user.repositories.includes(repoId) || !user.context) return false;
+        try { authorize(user.context, 'config.write', { project_id: repoId }); return true; } catch { return false; }
+      });
+    }
+
+    if (!selected.length) conflict('account_has_no_projects', '没有可迁移的已登记项目。');
+
+    for (const repo of selected) validateRepoSwitchPreconditions(store, repo, targetAccount, runtime);
+
+    const migratedIds: string[] = [];
+    for (const repo of selected) {
+      const repoId = String(repo.id);
+      applySingleRepoSwitch(store, user.id, repoId, String(repo.account_id), toId);
+      migratedIds.push(repoId);
+    }
+    store.audit(user.id, 'organization.projects_migrated', `${ownerId} -> ${toId} (${migratedIds.length})`);
+    const remaining = fixedSourceAccountId
+      ? Number(store.get('SELECT count(*) AS n FROM repositories WHERE account_id=?', fixedSourceAccountId)!.n)
+      : undefined;
+    return {
+      migrated: true,
+      owner_id: ownerId,
+      ...(fixedSourceAccountId ? { from_account_id: fixedSourceAccountId } : {}),
+      to_account_id: toId,
+      migrated_count: migratedIds.length,
+      repository_ids: migratedIds,
+      ...(remaining !== undefined ? { source_remaining_projects: remaining } : {}),
+    };
+  });
+  runtime?.onSwitched?.(result.repository_ids as string[]);
   return result;
 }
 
@@ -411,7 +650,7 @@ export function migrateAccountProjects(
   return result;
 }
 
-/** HTTP API handler for super-admin single-project account switching and per-account batch migration. */
+/** HTTP API handler for project account switching (project admin / super admin) and super-admin per-account batch migration. */
 export function accountSwitchApi(
   store: Store,
   user: Actor,
@@ -423,7 +662,6 @@ export function accountSwitchApi(
   const repoSwitch = /^\/api\/repositories\/([^/]+)\/account$/.exec(url.pathname);
   if (repoSwitch) {
     if (method !== 'PATCH') return fail(405, 'method_not_allowed');
-    superAdmin(user);
     fields(input, ['account_id']);
     return switchRepositoryAccount(store, user, repoSwitch[1]!, text(input.account_id), runtime);
   }

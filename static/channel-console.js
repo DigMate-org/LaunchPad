@@ -2,19 +2,28 @@ titles.preferences = t('nav.preferences'); titles.conversations = t('nav.convers
 
 // Whether the signed-in user may manage their organization's Feishu apps. It belongs to one user: a different sign-in
 // starts from false, and every /api/channels/bindings read updates it, so the nav never depends on the page visited first.
-let personalCanManageApps = false, personalAppsOwner = null;
+let personalCanManageApps = false, personalCanManageGithubApps = false, personalAppsOwner = null;
 function notePersonalApps(data) {
   const next = !!(data?.can_manage_applications && me?.role !== 'super_admin');
   personalAppsOwner = me?.id ?? null;
   if (next !== personalCanManageApps) { personalCanManageApps = next; if (typeof syncConsoleShell === 'function') syncConsoleShell(); }
 }
-function resetPersonalApps() { personalCanManageApps = false; personalAppsOwner = null; }
+function notePersonalGithubApps(data) {
+  const next = !!(data?.can_manage_org_github_apps && me?.role !== 'super_admin');
+  personalAppsOwner = me?.id ?? null;
+  if (next !== personalCanManageGithubApps) { personalCanManageGithubApps = next; if (typeof syncConsoleShell === 'function') syncConsoleShell(); }
+}
+function resetPersonalApps() { personalCanManageApps = false; personalCanManageGithubApps = false; personalAppsOwner = null; }
 function personalSettingsNav() {
   titles.preferences = t('nav.preferences'); titles.conversations = t('nav.conversations');
   if (me && personalAppsOwner !== me.id) {
     // First personal page for this user: read the capability once instead of waiting for the identity overview.
-    personalCanManageApps = false; personalAppsOwner = me.id;
+    personalCanManageApps = false;
+    personalCanManageGithubApps = !!(me.can_manage_org_github_apps && me.role !== 'super_admin');
+    personalAppsOwner = me.id;
     if (me.role !== 'super_admin') { const owner = me; api('/api/channels/bindings').then(data => { if (me === owner) notePersonalApps(data); }).catch(() => {}); }
+  } else if (me && me.role !== 'super_admin' && me.can_manage_org_github_apps && !personalCanManageGithubApps) {
+    personalCanManageGithubApps = true;
   }
   const nav = element('nav', '', 'project-nav'), hash = location.hash;
   nav.setAttribute('aria-label', t('nav.personal_categories'));
@@ -22,11 +31,14 @@ function personalSettingsNav() {
   const activeKey = tab === 'storage' ? 'storage' : tab === 'external' ? 'external'
     : tab === 'conversations' || hash === '#/identity/feishu/conversations' ? 'conversations'
     : /^#\/identity\/memory(?:$|\?|\/)/.test(hash) ? 'memory'
+    : /^#\/identity\/github-apps(?:\/|$|\?)/.test(hash) ? 'github-apps'
     : /^#\/identity\/feishu-apps(?:\/|$)/.test(hash) ? 'feishu-apps'
     : /^#\/identity\/feishu(?:$|\?|\/)/.test(hash) ? 'feishu' : 'identity';
+  const showOrgGithubApps = (personalCanManageGithubApps && me?.role !== 'super_admin') || activeKey === 'github-apps';
   const items = [
     ['identity', '#/identity', t('nav.identity')],
     ['memory', '#/identity/memory', t('nav.personal_memory')],
+    ...(showOrgGithubApps ? [['github-apps', '#/identity/github-apps', t('nav.org_github_apps')]] : []),
     ['feishu', '#/identity/feishu', t('nav.feishu')],
     ...(personalCanManageApps || activeKey === 'feishu-apps' ? [['feishu-apps', '#/identity/feishu-apps', t('nav.feishu_apps')]] : []),
     ['conversations', '#/conversations', t('nav.conversations')],

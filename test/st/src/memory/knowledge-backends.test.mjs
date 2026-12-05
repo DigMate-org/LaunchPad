@@ -29,7 +29,7 @@ test('real Pi mailbox and container Codex stdio MCP share physical project notes
   assert.ok(existsSync('runner/node_modules/@earendil-works/pi-coding-agent/package.json'),'install runner dependencies before backend acceptance');
   const root=mkdtempSync(join(tmpdir(),'knowledge-backend-')),s=new Store(join(root,'knowledge.sqlite'),randomBytes(32)),manager=new LocalManager('101',join(root,'workspace'));
   t.after(async()=>{await manager.recover();s.close();rmSync(root,{recursive:true,force:true});});
-  s.run("INSERT INTO accounts VALUES('a','fixture','github_app','1',?,'now')",s.secrets.seal({token:'pi-registered-secret-77'},'account:a'));
+  s.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','fixture','github_app','1',?,'now')",s.secrets.seal({token:'pi-registered-secret-77'},'account:a'));
   s.run("INSERT INTO repositories VALUES('101','fixture/knowledge','10','a')");
   const env=await manager.call('PUT','/v1/projects/101');
   s.run("INSERT INTO tasks(id,repository_id,kind,status,summary,attempt,generation,workspace_id,input) VALUES('t','101','task.request','running','knowledge fixture',1,?,?, '{}')",env.generation,randomBytes(24).toString('hex'));

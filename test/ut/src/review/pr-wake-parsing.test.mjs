@@ -18,7 +18,7 @@ import { promptedBy } from '../../../../dist/github/text.js';
 function repoFixture(t, policyCols = {}) {
   const store = new Store(':memory:', randomBytes(32));
   t.after(() => store.close());
-  store.run("INSERT INTO accounts VALUES('a','fixture','github_app','1','{}','now')");
+  store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','fixture','github_app','1','{}','now')");
   store.run("INSERT INTO repositories VALUES('r','fixture/project','o','a')");
   store.run(
     "INSERT INTO models(id,repository_id,api_url,model_name,api_key,updated_at) VALUES('m','r','http://127.0.0.1:9/v1','fixture',?,'now')",

@@ -46,8 +46,8 @@ async function fixture(t, respond, app = false) {
   // The GitHub fixture lives for the whole file: count only what this test starts.
   const before = (await (await fetch(url + '/fixture/state')).json()).workflowRuns.length;
   // Read tokens are minted only for a GitHub App installation; a bot account writes with its own token.
-  if (app) store.run("INSERT INTO accounts VALUES('a','a','github_app','123',?,'now')", store.secrets.seal({ private_key: key }, 'account:a'));
-  else store.run("INSERT INTO accounts VALUES('a','a','bot_account',NULL,?,'now')", store.secrets.seal({ token: 'fixture-github-token' }, 'account:a'));
+  if (app) store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','a','github_app','123',?,'now')", store.secrets.seal({ private_key: key }, 'account:a'));
+  else store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','a','bot_account',NULL,?,'now')", store.secrets.seal({ token: 'fixture-github-token' }, 'account:a'));
   store.run("INSERT INTO repositories VALUES('101','fixture/project-101','10','a')");
   store.run('INSERT INTO models(id,repository_id,api_url,model_name,api_key,updated_at) VALUES(?,?,?,?,?,?)', 'm', '101', `http://127.0.0.1:${model.address().port}/v1`, 'fixture', store.secrets.seal({ value: 'fixture-model-key' }, 'model:m'), 'now');
   // Starting a workflow needs the develop ceiling (#1540).

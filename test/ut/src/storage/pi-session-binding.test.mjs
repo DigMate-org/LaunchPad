@@ -16,7 +16,7 @@ const runAccess = () => { const token = 'rrt_' + randomBytes(16).toString('hex')
 // recorded.
 async function run(t, { binding = {}, events = [], final }) {
   const store = new Store(':memory:', randomBytes(32)); t.after(() => store.close());
-  store.run("INSERT INTO accounts VALUES('a','test','github_app','1','{}','now')"); store.run("INSERT INTO repositories VALUES('101','fixture/pi','o','a')");
+  store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','test','github_app','1','{}','now')"); store.run("INSERT INTO repositories VALUES('101','fixture/pi','o','a')");
   const workspace_id = hex48();
   store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,input,attempt,generation,workspace_id) VALUES('t1','101','review.issue','running','review','{}',1,1,?)", workspace_id);
   store.run("INSERT INTO task_runs(id,task_id,kind,attempt,revision,started_at,status,context_snapshot,config_snapshot,role_instance_id,role,recovery_mode) VALUES('run-1','t1','role',1,1,'now','running','{}','{}','inst-1','dev','rebuilt_from_task_records')");

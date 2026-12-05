@@ -45,7 +45,7 @@ async function fixture(t, respond) {
   });
   server.listen(0, '127.0.0.1'); await once(server, 'listening');
   t.after(async () => { await manager.recover(); await new Promise(r => { server.close(r); server.closeAllConnections(); }); s.close(); rmSync(root, { recursive: true, force: true }); });
-  s.run("INSERT INTO accounts VALUES('a','a','github_app','1','{}','now')");
+  s.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','a','github_app','1','{}','now')");
   s.run("INSERT INTO repositories VALUES('101','fixture/backends','o','a')");
   s.run('INSERT INTO models(id,repository_id,api_url,model_name,api_key,updated_at) VALUES(?,?,?,?,?,?)', 'm', '101', `http://127.0.0.1:${server.address().port}/v1`, 'fixture', s.secrets.seal({ value: 'fixture-key' }, 'model:m'), 'now');
   s.run("INSERT INTO policies(repository_id,model_id,enabled,development_enabled) VALUES('101','m',1,1)");
@@ -184,7 +184,7 @@ test('startup migration retires ACP bindings across role settings, role_instance
   const dir = mkdtempSync(join(tmpdir(), 'acp-migration-')), dbPath = join(dir, 'bot.sqlite'), secret = randomBytes(32);
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const first = new Store(dbPath, secret);
-  first.run("INSERT INTO accounts VALUES('a','a','github_app','1','{}','now')");
+  first.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','a','github_app','1','{}','now')");
   first.run("INSERT INTO repositories VALUES('101','fixture/acp','o','a')");
   first.run("INSERT INTO repositories VALUES('102','fixture/legacy','o','a')");
   const v2Roles = {

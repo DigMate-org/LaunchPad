@@ -22,7 +22,7 @@ const baseSha = '0'.repeat(40);
 function seedStore(t) {
   const store = new Store(':memory:', randomBytes(32));
   t.after(() => store.close());
-  store.run("INSERT INTO accounts VALUES('a','fixture','bot_account',NULL,'{}','now')");
+  store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','fixture','bot_account',NULL,'{}','now')");
   store.run("INSERT INTO repositories VALUES('101','fixture/repo','10','a')");
   const now = new Date().toISOString();
   store.run(

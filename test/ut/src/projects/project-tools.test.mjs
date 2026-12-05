@@ -16,7 +16,7 @@ import { environment as runnerEnv } from '../../../../runner/command.mjs';
 function makeStore(t) {
   const store = new Store(':memory:', Buffer.alloc(32, 7));
   t.after(() => store.close());
-  store.run("INSERT INTO accounts VALUES('acc-1','acct','bot_account',NULL,'{}',?)", new Date().toISOString());
+  store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('acc-1','acct','bot_account',NULL,'{}',?)", new Date().toISOString());
   store.run("INSERT INTO repositories VALUES('101','acme/alpha','owner-1','acc-1')");
   store.run("INSERT INTO repositories VALUES('202','acme/beta','owner-1','acc-1')");
   return store;

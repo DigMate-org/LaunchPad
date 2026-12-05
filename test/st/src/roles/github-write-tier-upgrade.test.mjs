@@ -55,7 +55,7 @@ test('a production-shaped database moves onto the ladder: ceilings migrate once,
   const directory = mkdtempSync(join(tmpdir(), 'tier-upgrade-')), database = join(directory, 'control.sqlite'), key = randomBytes(32);
   t.after(() => rmSync(directory, { recursive: true, force: true }));
   let store = new Store(database, key);
-  store.run("INSERT INTO accounts VALUES('a','fixture','bot_account',NULL,'{}','now')");
+  store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','fixture','bot_account',NULL,'{}','now')");
   for (const [id, level] of ceilings) {
     store.run('INSERT INTO repositories VALUES(?,?,?,?)', id, 'fixture/' + id, '1', 'a');
     store.run("INSERT INTO policies(repository_id,enabled,capability_ceiling,auto_merge_policy) VALUES(?,1,?,'disallow')", id, level);
@@ -113,7 +113,7 @@ test('a production-shaped database moves onto the ladder: ceilings migrate once,
 
 test('a change of a role\'s GitHub write tier is audited with its before and after tiers (#1540)', t => {
   const s = new Store(':memory:', randomBytes(32)); t.after(() => s.close());
-  s.run("INSERT INTO accounts VALUES('a','a','github_app','1','{}','now')");
+  s.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','a','github_app','1','{}','now')");
   s.run("INSERT INTO repositories VALUES('r','fixture/r','o','a')");
   s.run("INSERT INTO policies(repository_id,enabled) VALUES('r',1)");
   const admin = { id: 'admin', role: 'project_admin', repositories: ['r'] }, url = new URL('http://local/api/repositories/r/roles');

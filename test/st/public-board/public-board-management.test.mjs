@@ -23,7 +23,7 @@ function createFixture(t) {
   const store = new Store(':memory:', randomBytes(32));
   t.after(() => store.close());
 
-  store.run("INSERT INTO accounts VALUES('acc-1','fixture','github_app','1',?,'now')", store.secrets.seal({ private_key: 'pem-stub' }, 'account:acc-1'));
+  store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('acc-1','fixture','github_app','1',?,'now')", store.secrets.seal({ private_key: 'pem-stub' }, 'account:acc-1'));
   store.run("INSERT INTO repositories VALUES('101','acme/board-mgmt','10','acc-1')");
   store.run("INSERT INTO installed_repositories(account_id,repository_id,full_name,owner_id,private,installed,hidden,synced_at) VALUES('acc-1','101','acme/board-mgmt','10',0,1,0,'now')");
   store.run("INSERT INTO policies(repository_id,enabled) VALUES('101',1)");

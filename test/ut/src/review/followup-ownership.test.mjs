@@ -16,7 +16,7 @@ const item=(extra={})=>({key:residual.key,priority:'P2',reason:'The branch shoul
 
 function fixture(t,{kind='review.pr',number=416,input={action:'opened',pull_request:pullRequest()}}={}){
  const s=new Store(':memory:',Buffer.alloc(32,9));t.after(()=>s.close());
- s.run("INSERT INTO accounts VALUES('a','test','bot_account',NULL,'{}','now')");s.run("INSERT INTO repositories VALUES('r','fixture/repo','o','a')");
+ s.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','test','bot_account',NULL,'{}','now')");s.run("INSERT INTO repositories VALUES('r','fixture/repo','o','a')");
  s.run("INSERT INTO policies(repository_id,enabled) VALUES('r',1)");
  s.run("INSERT INTO tasks(id,repository_id,kind,status,summary,input,object_number,head_sha,created_at,updated_at) VALUES('parent','r',?,'running','parent',?,?,?,'2026-11-11T19:51:00Z','2026-11-11T19:51:00Z')",
   kind,JSON.stringify(input),kind==='task.request'?null:number,kind.endsWith('.pr')?'a'.repeat(40):null);

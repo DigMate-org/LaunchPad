@@ -111,18 +111,37 @@ test('multi-App candidate discovery, explicit start selection, lossless single s
   assert.equal(h.store.get("SELECT account_id FROM repositories WHERE id='101'").account_id, appA.id);
   assert.equal(h.store.get("SELECT account_id FROM repositories WHERE id='202'").account_id, appB.id);
 
-  // Project detail exposes available_accounts to super_admin, hides it from project_admin.
+  // Project detail exposes scoped available_accounts to super_admin and project_admin (with config.write),
+  // while hiding it from a non-admin reader/member and rejecting their switch requests.
   const detailSuper = (await admin('/api/repositories/101')).value;
   assert.equal(detailSuper.account.id, appA.id);
   assert.equal(detailSuper.account.app_slug, 'legacy-app');
   assert.equal(detailSuper.available_accounts.length, 3);
 
-  const member = h.client(), memberPassword = testPassword();
-  await admin('/api/users', 'POST', { username: 'projadmin', password: memberPassword, role: 'project_admin', repository_ids: ['101'] });
-  await member('/api/auth/login', 'POST', { username: 'projadmin', password: memberPassword });
-  const detailMember = (await member('/api/repositories/101')).value;
-  assert.equal(detailMember.available_accounts, undefined);
-  assert.equal((await member('/api/repositories/101/account', 'PATCH', { account_id: appB.id })).status, 403);
+  const projAdmin = h.client(), projAdminPassword = testPassword();
+  await admin('/api/users', 'POST', { username: 'projadmin', password: projAdminPassword, role: 'project_admin', repository_ids: ['101'] });
+  await projAdmin('/api/auth/login', 'POST', { username: 'projadmin', password: projAdminPassword });
+  const detailProjAdmin = (await projAdmin('/api/repositories/101')).value;
+  assert.equal(detailProjAdmin.account.id, appA.id);
+  assert.equal(detailProjAdmin.available_accounts.length, 3);
+  // Project admin can hot-switch 101 directly (switch to appB then back to appA), but cannot access global /api/accounts*.
+  assert.equal((await projAdmin('/api/repositories/101/account', 'PATCH', { account_id: appB.id })).status, 200);
+  assert.equal((await projAdmin('/api/repositories/101/account', 'PATCH', { account_id: appA.id })).status, 200);
+  assert.equal((await projAdmin(`/api/accounts/${appA.id}/migrate-projects`, 'POST', { target_account_id: appB.id })).status, 403);
+  assert.equal((await projAdmin('/api/repositories/202/account', 'PATCH', { account_id: appA.id })).status, 403);
+
+  const readerUser = h.client(), readerPassword = testPassword();
+  await admin('/api/users', 'POST', { username: 'projreader', password: readerPassword, role: 'project_admin', repository_ids: [] });
+  const readerRow = h.store.get("SELECT id FROM users WHERE username='projreader'");
+  h.store.run("INSERT OR IGNORE INTO tenants(id,github_host,github_account_id,display_name) VALUES('github.com:10','github.com','10','fixture')");
+  h.store.run(
+    "INSERT INTO scoped_grants(id,principal_id,tenant_id,project_id,scope,role,capabilities,source,policy,evidence,verified_at) VALUES('grant-reader-101',?,'github.com:10','101','project','reader','[\"tasks.read\"]','explicit_delegation','independent','test reader',?)",
+    readerRow.id, Date.now(),
+  );
+  await readerUser('/api/auth/login', 'POST', { username: 'projreader', password: readerPassword });
+  const detailReader = (await readerUser('/api/repositories/101')).value;
+  assert.equal(detailReader.available_accounts, undefined);
+  assert.equal((await readerUser('/api/repositories/101/account', 'PATCH', { account_id: appB.id })).status, 403);
 
   // Manager view reflects per-project adaptive mention names before switch.
   assert.deepEqual((await admin('/api/repositories/101/manager')).value.manager.mention_names, ['bot', 'agent-ci-infra-bot', 'legacy-app']);
@@ -328,7 +347,7 @@ test('Onboarding callback, use-app, and refreshApp persist GitHub App slug into 
   const { admin } = await setup(h);
   const adminUser = h.store.get("SELECT id FROM users WHERE role='super_admin'");
   const state = 'a'.repeat(48), accountId = 'b'.repeat(48), endpointId = 'c'.repeat(48);
-  h.store.run("INSERT INTO app_manifest_states VALUES(?,?,?,?,?,'pending')", state, adminUser.id, accountId, endpointId, Date.now() + 60_000);
+  h.store.run("INSERT INTO app_manifest_states(state,user_id,account_id,endpoint_id,expires_at,status) VALUES(?,?,?,?,?,'pending')", state, adminUser.id, accountId, endpointId, Date.now() + 60_000);
 
   // 1) Manifest callback persists slug into github_actors.
   const cb = await fetch(`${h.admin}/onboarding/github/callback?code=code-123&state=${state}`, { redirect: 'manual' });

@@ -41,7 +41,7 @@ async function createGatewayRig(t, options = {}) {
   const repoId = '101';
   const taskId = 'task-gw-1';
   const role = options.role ?? 'developer';
-  store.run("INSERT INTO accounts VALUES('acc','org','github_app','1','{}','2026-01-01T00:00:00Z')");
+  store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('acc','org','github_app','1','{}','2026-01-01T00:00:00Z')");
   store.run('INSERT INTO repositories VALUES(?,?,?,?)', repoId, 'org/repo', 'org', 'acc');
   store.run('INSERT INTO policies(repository_id,enabled) VALUES(?,1)', repoId);
   store.run(

@@ -14,7 +14,7 @@ import { defaultPermissions, githubWriteTier, updatePermissions } from '../../..
 const head = 'a'.repeat(40), merged = 'b'.repeat(40);
 async function fixture(t) {
   const store = new Store(':memory:', Buffer.alloc(32, 3)); t.after(() => store.close());
-  store.run("INSERT INTO accounts VALUES('a','fixture','bot_account',NULL,?,'now')", store.secrets.seal({ token: 'fixture-bot-token' }, 'account:a'));
+  store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','fixture','bot_account',NULL,?,'now')", store.secrets.seal({ token: 'fixture-bot-token' }, 'account:a'));
   store.run("INSERT INTO repositories VALUES('r','fixture/r','10','a')");
   // Direct branch writes are allowed here (#1540), so the default-branch moves below reach the auto-merge policy.
   store.run("INSERT INTO policies(repository_id,enabled,capability_ceiling,direct_branch_writes) VALUES('r',1,'merge',1)");

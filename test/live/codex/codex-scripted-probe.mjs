@@ -33,7 +33,7 @@ for(const model of models){
  writeFileSync(join(root,'codex.json'),JSON.stringify({command:'codex',args:['app-server'],env:{CODEX_HOME:join(root,'home')},stateDirectory:join(root,'sessions'),version:'0.166.0',timeoutMs:120000,cancelGraceMs:3000}));
  process.env.BOT_CODEX_CONFIG=join(root,'codex.json');
  const store=new Store(join(root,'control.sqlite'),randomBytes(32));
- store.run("INSERT INTO accounts VALUES('probe','probe','github_app','1','{}','now')");store.run("INSERT INTO repositories VALUES('probe','fixture/codex-probe','fixture','probe')");
+ store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('probe','probe','github_app','1','{}','now')");store.run("INSERT INTO repositories VALUES('probe','fixture/codex-probe','fixture','probe')");
  store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,input) VALUES('probe','probe','task.request','running','Scripted Codex probe','{}')");
  new TaskRecords(store).contract('probe',{goal:'Probe fact: '+fact,scope:['scripted probe'],criteria:['Submit the fact read through the task tools'],endpoint:'report'});
  const fn=(name,properties)=>({type:'function',function:{name,description:name,parameters:{type:'object',properties,required:Object.keys(properties),additionalProperties:false}}});

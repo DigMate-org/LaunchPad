@@ -37,7 +37,7 @@ const PNG_1X1_BASE64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4
 function setupStore(t) {
   const store = new Store(':memory:', randomBytes(32));
   t.after(() => store.close());
-  store.run("INSERT INTO accounts VALUES('a1','acc','bot_account',NULL,?,?)", store.secrets.seal({ token: 'ghp_secret_value_1234567890' }, 'account:a1'), 'now');
+  store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a1','acc','bot_account',NULL,?,?)", store.secrets.seal({ token: 'ghp_secret_value_1234567890' }, 'account:a1'), 'now');
   for (const [id, name] of [['101', 'acme/alpha'], ['102', 'acme/beta']]) {
     store.run("INSERT INTO repositories VALUES(?,?,'10','a1')", id, name);
     store.run('INSERT INTO policies(repository_id) VALUES(?)', id);

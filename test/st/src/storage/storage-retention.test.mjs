@@ -27,7 +27,7 @@ function fixture(t) {
   const directory = mkdtempSync(join(tmpdir(), 'storage-retention-')), store = new Store(join(directory, 'control.sqlite'), Buffer.alloc(32, 8));
   // A test may close the store itself (a shutdown).
   t.after(() => { try { store.close(); } catch {} rmSync(directory, { recursive: true, force: true }); });
-  store.run("INSERT INTO accounts VALUES('a','Fixture','bot_account',NULL,'{}','2026-01-01')");
+  store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','Fixture','bot_account',NULL,'{}','2026-01-01')");
   for (const repo of ['101', '102']) { store.run('INSERT INTO repositories VALUES(?,?,?,?)', repo, 'fixture/project-' + repo, '10', 'a'); store.run('INSERT INTO policies(repository_id) VALUES(?)', repo); }
   return { store, directory };
 }

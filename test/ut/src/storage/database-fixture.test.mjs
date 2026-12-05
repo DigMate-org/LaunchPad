@@ -33,7 +33,7 @@ test('schema fixtures have fresh Store defaults, isolated data and the same dura
     assert.equal(store.get('PRAGMA foreign_keys').foreign_keys, 1);
     assert.deepEqual(store.all('PRAGMA foreign_key_check'), []);
   }
-  first.store.run("INSERT INTO accounts VALUES('fixture','fixture','github_app','1','{}','now')");
+  first.store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('fixture','fixture','github_app','1','{}','now')");
   assert.equal(second.store.get('SELECT count(*) n FROM accounts').n, 0);
 });
 
@@ -46,7 +46,7 @@ test('schema fixtures generate current timestamps and reopening retains that dat
   t.mock.timers.tick(60_000);
   const second = f.open('second');
   assert.ok(roles(second.store).every(row => row.created_at === new Date(now + 60_000).toISOString()));
-  first.store.run("INSERT INTO accounts VALUES('kept','kept','github_app','1','{}','now')");
+  first.store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('kept','kept','github_app','1','{}','now')");
   f.close(first.store);
   const reopened = fixtureStore(first.path, first.key);
   try {

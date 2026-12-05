@@ -14,7 +14,7 @@ import { HttpError } from '../../../../dist/core/security.js';
 function fixture(t) {
   const directory = mkdtempSync(join(tmpdir(), 'storage-stale-')), store = new Store(join(directory, 'control.sqlite'), Buffer.alloc(32, 4));
   t.after(() => { store.close(); rmSync(directory, { recursive: true, force: true }); });
-  store.run("INSERT INTO accounts VALUES('a','Fixture','bot_account',NULL,'{}','2026-01-01')");
+  store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','Fixture','bot_account',NULL,'{}','2026-01-01')");
   store.run("INSERT INTO repositories VALUES('101','fixture/project-101','10','a')");
   const state = { error: null, reads: 0, answer: null };
   const manager = { async call(method, path) {

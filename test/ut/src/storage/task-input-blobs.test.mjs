@@ -39,7 +39,7 @@ const input = () => ({
 function fixture(t) {
   const directory = mkdtempSync(join(tmpdir(), 'task-input-')); t.after(() => rmSync(directory, { recursive: true, force: true }));
   const store = new Store(join(directory, 'control.sqlite'), key); t.after(() => store.close());
-  store.run("INSERT INTO accounts VALUES('a','Fixture','bot_account',NULL,'{}','2026-01-01')");
+  store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','Fixture','bot_account',NULL,'{}','2026-01-01')");
   store.run("INSERT INTO repositories VALUES('101','o/r','10','a')");
   return store;
 }

@@ -59,7 +59,7 @@ const below = tier => ceilingLevels[ceilingLevels.indexOf(tier) - 1];
 
 async function fixture(t) {
   const store = new Store(':memory:', Buffer.alloc(32, 9)); t.after(() => store.close());
-  store.run("INSERT INTO accounts VALUES('a','fixture','bot_account',NULL,?,'now')", store.secrets.seal({ token: 'fixture-bot-token' }, 'account:a'));
+  store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','fixture','bot_account',NULL,?,'now')", store.secrets.seal({ token: 'fixture-bot-token' }, 'account:a'));
   store.run("INSERT INTO repositories VALUES('r','fixture/r','10','a')");
   store.run("INSERT INTO policies(repository_id,enabled,capability_ceiling,auto_merge_policy,direct_branch_writes) VALUES('r',1,'merge','allow_all',1)");
   const requests = [];

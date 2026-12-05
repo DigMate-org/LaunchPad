@@ -11,7 +11,7 @@ import { nominationSchema } from '../../../../dist/roles/catalog.js';
 
 function fixture(t) {
   const s = new Store(':memory:', Buffer.alloc(32, 9)); t.after(() => s.close());
-  s.run("INSERT INTO accounts VALUES('a','fixture','bot_account',NULL,'{}','now')"); s.run("INSERT INTO repositories VALUES('r','fixture/r','1','a')");
+  s.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','fixture','bot_account',NULL,'{}','now')"); s.run("INSERT INTO repositories VALUES('r','fixture/r','1','a')");
   s.run("INSERT INTO tasks(id,repository_id,kind,status,summary,input) VALUES('t','r','task.request','running','t','{}')");
   const result = role => traceEvent(s, 't', 'role_result', { role, result: { summary: role } });
   return { s, result };

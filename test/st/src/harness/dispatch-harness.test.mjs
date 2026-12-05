@@ -21,7 +21,7 @@ test('event dispatch uses a real Pi session and retains native binding without a
   replyChatCompletion(res,{role:'assistant',tool_calls:[{id:'d'+calls,type:'function',function:{name:'ignore_event',arguments:JSON.stringify({reason:'This event is informational.'})}}]},{stream:Boolean(body.stream),usage:{prompt_tokens:10,completion_tokens:10}});
  });provider.listen(0,'127.0.0.1');await once(provider,'listening');
  t.after(async()=>{await manager.recover();provider.closeAllConnections();await new Promise(r=>provider.close(r));s.close();rmSync(root,{recursive:true,force:true});});
- s.run("INSERT INTO accounts VALUES('a','fixture','github_app','1','{}','now')");s.run("INSERT INTO repositories VALUES('101','fixture/repo','10','a')");
+ s.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','fixture','github_app','1','{}','now')");s.run("INSERT INTO repositories VALUES('101','fixture/repo','10','a')");
  s.run("INSERT INTO models(id,repository_id,api_url,model_name,api_key,updated_at) VALUES('m','101',?,'fixture',?,'now')",'http://127.0.0.1:'+provider.address().port+'/v1',s.secrets.seal({value:'fixture-key'},'model:m'));
  s.run("INSERT INTO policies(repository_id,model_id,enabled) VALUES('101','m',1)");
  // No role configuration: the defaults run the Manager on Pi (#1068).

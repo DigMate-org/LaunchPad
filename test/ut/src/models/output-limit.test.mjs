@@ -127,7 +127,7 @@ test('requestModel transparently downgrades on 400 output-limit errors, caches t
 
   const store = new Store(':memory:', randomBytes(32));
   t.after(() => store.close());
-  store.run("INSERT INTO accounts VALUES('a','a','github_app','1','{}','now')");
+  store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','a','github_app','1','{}','now')");
   store.run("INSERT INTO repositories VALUES('101','fixture/repo','o','a')");
   store.run(
     'INSERT INTO models(id,repository_id,api_url,model_name,api_key,version,updated_at) VALUES(?,?,?,?,?,?,?)',
@@ -180,7 +180,7 @@ test('passthrough model gateway steps down unknown 400 output caps, caches per c
 
   const store = new Store(':memory:', randomBytes(32));
   t.after(() => store.close());
-  store.run("INSERT INTO accounts VALUES('a','a','github_app','1','{}','now')");
+  store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','a','github_app','1','{}','now')");
   store.run("INSERT INTO repositories VALUES('101','fixture/repo','o','a')");
   store.run(
     'INSERT INTO models(id,repository_id,api_url,model_name,api_key,version,updated_at) VALUES(?,?,?,?,?,?,?)',
@@ -269,7 +269,7 @@ test('passthrough gateway reaches <=2048 ladder rungs on vague 400 errors and do
 
   const store = new Store(':memory:', randomBytes(32));
   t.after(() => store.close());
-  store.run("INSERT INTO accounts VALUES('a','a','github_app','1','{}','now')");
+  store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','a','github_app','1','{}','now')");
   store.run("INSERT INTO repositories VALUES('101','fixture/repo','o','a')");
   store.run(
     'INSERT INTO models(id,repository_id,api_url,model_name,api_key,version,updated_at) VALUES(?,?,?,?,?,?,?)',

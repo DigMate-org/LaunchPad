@@ -231,6 +231,9 @@ export class Store implements ReadStore {
       const names = this.all(`PRAGMA table_info(${table})`).map(row => row.name);
       for (const [name, type] of Object.entries(columns)) if (!names.includes(name)) this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${name} ${type}`);
     };
+    // Organization-scoped GitHub App isolation: NULL scope_owner_id means platform-shared; non-NULL pins the account to one GitHub owner_id.
+    extend('accounts', { scope_owner_id: 'TEXT', created_by: 'TEXT' });
+    this.db.exec('CREATE INDEX IF NOT EXISTS accounts_scope_owner ON accounts(scope_owner_id)');
     // Direct jump host fields and mandatory pre-save verification gate (#1434).
     extend('ssh_targets', {
       jump_host: 'TEXT',

@@ -140,7 +140,7 @@ test('pruneUnusedSkillSets protects running task hashes and grace window, remove
   const store = new Store(join(dir, 'control.sqlite'), randomBytes(32));
   t.after(() => store.close());
 
-  store.run("INSERT INTO accounts VALUES('a','Fixture','bot_account',NULL,'{}','2026-01-01')");
+  store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','Fixture','bot_account',NULL,'{}','2026-01-01')");
   store.run("INSERT INTO repositories VALUES('101','fixture/live','o','a')");
   store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,input) VALUES('t1','101','task.request','running','live','{}')");
 

@@ -10,7 +10,7 @@ import {createTaskToolDispatcher} from '../../../../dist/roles/task-tools.js';
 import {Redactor,TaskError} from '../../../../dist/agent/common.js';
 function fixture(t){
  const s=new Store(':memory:',Buffer.alloc(32,8));t.after(()=>s.close());
- s.run("INSERT INTO accounts VALUES('a','fixture','bot_account',NULL,'{}','now')");s.run("INSERT INTO repositories VALUES('r','fixture/r','1','a')");s.run("INSERT INTO policies(repository_id,enabled) VALUES('r',1)");
+ s.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','fixture','bot_account',NULL,'{}','now')");s.run("INSERT INTO repositories VALUES('r','fixture/r','1','a')");s.run("INSERT INTO policies(repository_id,enabled) VALUES('r',1)");
  for(const id of ['parent','child','stranger'])s.run("INSERT INTO tasks(id,repository_id,kind,status,summary,input) VALUES(?,'r','task.development','running',?,'{}')",id,id);
  attachChild(s,'parent','child');const records=new TaskRecords(s);for(const id of ['parent','child'])records.contract(id,{goal:id,scope:[id],criteria:['all required behavior'],endpoint:'reviewable_pull_request'});
  const revision=records.get('child').revision;s.run("UPDATE tasks SET status='pr_opened',result=? WHERE id='child'",JSON.stringify({summary:'child complete',change_title:'Child capability'}));s.run("UPDATE task_records SET candidate=?,acceptance=? WHERE task_id='child'",JSON.stringify({id:'child-candidate',revision,artifacts:[{kind:'code',reference:'task:child:candidate',version:'c'.repeat(40)}]}),JSON.stringify({outcome:'pass',revision,candidate_id:'child-candidate'}));

@@ -10,7 +10,7 @@ import {operationRequestText} from '../../../../dist/storage/payloads.js';
 import {sanitizeTrajectoryInput} from '../../../../manager/projects.mjs';
 test('private runner configs retain only a digest and redacted body, including durable trajectory replay',async t=>{
  const root=mkdtempSync(join(tmpdir(),'private-runner-')),s=new Store(join(root,'control.sqlite'),Buffer.alloc(32,7));t.after(()=>{s.close();rmSync(root,{recursive:true,force:true});});
- s.run("INSERT INTO accounts VALUES('a','fixture','github_app','1','{}','now')");s.run("INSERT INTO repositories VALUES('r','fixture/repo','1','a')");
+ s.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','fixture','github_app','1','{}','now')");s.run("INSERT INTO repositories VALUES('r','fixture/repo','1','a')");
  s.run("INSERT INTO tasks(id,repository_id,kind,status,summary,input,workspace_id) VALUES('t','r','task.request','running','private config','{}','workspace')");
  const secret='fixture-native-provider-secret',base64=Buffer.from(JSON.stringify({native_model:{key:secret}})).toString('base64');let deliveries=0;
  const manager={call:async(_m,_p,body)=>{assert.equal(body.request.base64,base64);deliveries++;return {ok:true,result:{saved:true}};}};

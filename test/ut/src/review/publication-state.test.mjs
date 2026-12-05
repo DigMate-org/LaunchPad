@@ -9,7 +9,7 @@ import {TaskRecords} from '../../../../dist/tasks/service.js';
 const sha=c=>c.repeat(40);
 function fixture(t){
  const s=new Store(':memory:',Buffer.alloc(32,3));t.after(()=>s.close());
- s.run("INSERT INTO accounts VALUES('a','fixture','bot_account',NULL,'{}','now')");s.run("INSERT INTO repositories VALUES('r','fixture/repo','1','a')");
+ s.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','fixture','bot_account',NULL,'{}','now')");s.run("INSERT INTO repositories VALUES('r','fixture/repo','1','a')");
  s.run("INSERT INTO tasks(id,repository_id,kind,status,summary,input,object_number) VALUES('t','r','development.issue','running','fixture','{}',1)");
  const branch='bot/issue-1-t';s.run("INSERT INTO bot_branches VALUES('r',?,'t')",branch);
  const task=s.get("SELECT * FROM tasks WHERE id='t'"),writes=[];let head=null,tree,commits=0,fail=false;

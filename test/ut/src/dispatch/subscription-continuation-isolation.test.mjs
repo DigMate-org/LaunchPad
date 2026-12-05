@@ -26,7 +26,7 @@ function createFixture(t) {
   const store = new Store(':memory:', randomBytes(32));
   t.after(() => store.close());
   const now = '2026-11-27T06:00:00.000Z';
-  store.run('INSERT INTO accounts VALUES(?,?,?,?,?,?)', 'a', 'fixture', 'bot_account', null, store.secrets.seal({ token: 'gh-tok' }, 'account:a'), now);
+  store.run('INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES(?,?,?,?,?,?)', 'a', 'fixture', 'bot_account', null, store.secrets.seal({ token: 'gh-tok' }, 'account:a'), now);
   store.run("INSERT INTO repositories VALUES('101','openJiuwen-ai/sciencediscovery','10','a')");
   store.run('INSERT INTO models(id,repository_id,api_url,model_name,api_key,updated_at) VALUES(?,?,?,?,?,?)', 'm', '101', 'http://127.0.0.1:9/v1', 'fixture', store.secrets.seal({ value: 'k' }, 'model:m'), now);
   store.run("INSERT INTO policies(repository_id,model_id,enabled,review_enabled,development_enabled,capability_ceiling) VALUES('101','m',1,1,1,'develop')");

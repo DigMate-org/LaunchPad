@@ -92,7 +92,7 @@ test('catalog API exposes snapshot health, authorizes refresh and keeps metadata
 import {externalModelPricing,recordExternalModelRequest} from '../../../../dist/metrics/accounting.js';
 test('external harness receipts use official catalog prices without a configured model, then prefer visible manual prices without double counting',async t=>{
   const store=storeFor(t);await install(store);
-  store.run("INSERT INTO accounts VALUES('a','a','github_app','1','{}','now')");store.run("INSERT INTO repositories VALUES('101','fixture/catalog','o','a')");
+  store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','a','github_app','1','{}','now')");store.run("INSERT INTO repositories VALUES('101','fixture/catalog','o','a')");
   const task={id:null,repository_id:'101'};assert.equal(externalModelPricing(store,task,'DeepSeek-Flash').input_per_million,0.15);
   const receipt={key:'receipt',source:'codex_events',model:'deepseek-flash',started_at:new Date().toISOString(),input_tokens:1000,output_tokens:500,cached_input_tokens:100,finished:true};
   const id=recordExternalModelRequest(store,task,'catalog-run',receipt);recordExternalModelRequest(store,task,'catalog-run',receipt);

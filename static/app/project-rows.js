@@ -58,6 +58,11 @@ function pendingActivationGroup(pending) {
     // #979: the group intro already says a super administrator starts these; only a row that differs carries its own note.
     if (repo.self_start) { const note = element('p', t('projects.list.pending_trusted')); note.title = note.textContent; content.append(note); }
     status.append(repo.self_start ? element('span', t('projects.list.pending_self_start'), 'status status-info') : element('span', t('projects.list.pending_approval'), 'status status-warning'));
+    if (repo.self_start && typeof openSelfStart === 'function') {
+      const startBtn = button('直接启动', () => openSelfStart(repo, () => start()), 'quiet');
+      startBtn.dataset.testid = 'self-start-btn';
+      actions.append(startBtn);
+    }
     actions.append(onboardingEntry(repo));
     line.append(content, status, actions); list.append(line);
   }

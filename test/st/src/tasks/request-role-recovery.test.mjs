@@ -59,7 +59,7 @@ async function fixture(t, respond) {
     return new Promise(resolve => { model.closeAllConnections(); model.close(resolve); });
   });
 
-  store.run('INSERT INTO accounts VALUES(?,?,?,?,?,?)', 'a', 'fixture', 'bot_account', null, store.secrets.seal({ token: 'fixture-github-token' }, 'account:a'), 'now');
+  store.run('INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES(?,?,?,?,?,?)', 'a', 'fixture', 'bot_account', null, store.secrets.seal({ token: 'fixture-github-token' }, 'account:a'), 'now');
   store.run("INSERT INTO repositories VALUES('101','fixture/project-101','10','a')");
   scriptedRoles(store, '101');
   store.run('INSERT INTO models(id,repository_id,api_url,model_name,api_key,updated_at) VALUES(?,?,?,?,?,?)', 'm', '101', 'http://127.0.0.1:' + model.address().port + '/v1', 'fixture', store.secrets.seal({ value: 'fixture-model-key' }, 'model:m'), 'now');

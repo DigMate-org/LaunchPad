@@ -21,7 +21,7 @@ spec => async () => { await blocked(); return spec.finish.validate({ summary: 'o
 /** One project with `count` runnable tasks, a project model, and the default role configuration. */
 async function fixture(t, { count = 3, project = 'r', name = 'fixture/project' } = {}) {
   const s = new Store(':memory:', randomBytes(32));
-  s.run("INSERT INTO accounts VALUES('a','a','github_app','1','{}','now')");
+  s.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','a','github_app','1','{}','now')");
   s.run('INSERT INTO repositories VALUES(?,?,?,?)', project, name, 'o', 'a');
   const records = new TaskRecords(s), tasks = [];
   for (let i = 1; i <= count; i++) {

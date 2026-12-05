@@ -237,7 +237,7 @@ test('#1121 dev -> test -> reviewer -> qa share one task workspace, read precedi
 
   const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
   store.run(
-    "INSERT INTO accounts VALUES('a','fixture','github_app','123',?,'now')",
+    "INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','fixture','github_app','123',?,'now')",
     store.secrets.seal({ private_key: privateKey.export({ type: 'pkcs8', format: 'pem' }) }, 'account:a'),
   );
   store.run("INSERT INTO repositories VALUES('101','fixture/project-101','10','a')");

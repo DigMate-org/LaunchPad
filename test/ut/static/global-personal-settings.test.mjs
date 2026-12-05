@@ -192,3 +192,33 @@ test('Personal Settings separates 个人助手记忆 (#/identity/memory) from �
   assert.equal(page.run('personalSettingsNav()').querySelector('a[aria-current=page]').textContent, '个人助手记忆');
   assert.equal(page.run('pageTitleFor(false, null)'), '个人助手记忆');
 });
+
+test('Personal Settings exposes 组织 GitHub App (#/identity/github-apps) only when non-super-admin holds trusted org management capability', () => {
+  const page = loadConsole(scripts, (method, path) => {
+    if (path === '/api/channels/bindings') return [200, { bindings: [], can_manage_applications: false }];
+    throw new Error(`Unexpected request: ${method} ${path}`);
+  });
+  page.run("me = { id: 'u-trusted', role: 'project_admin', username: 'orgadmin', csrf_token: 'csrf', can_manage_org_github_apps: true }; tab = 'identity'; location.hash = '#/identity/github-apps';");
+  const nav = page.run('personalSettingsNav()');
+  assert.deepEqual(
+    nav.querySelectorAll('a').map(a => [a.textContent, a.href]),
+    [
+      ['身份与权限', '#/identity'],
+      ['个人助手记忆', '#/identity/memory'],
+      ['组织 GitHub App', '#/identity/github-apps'],
+      ['飞书绑定', '#/identity/feishu'],
+      ['飞书会话', '#/conversations'],
+      ['外部执行端', '#/external'],
+      ['存储', '#/storage'],
+    ],
+  );
+  assert.equal(nav.querySelector('a[aria-current=page]').textContent, '组织 GitHub App');
+  assert.equal(page.run('pageTitleFor(false, null)'), '组织 GitHub App');
+  assert.equal(page.run("unknownAddress('#/identity/github-apps')"), false);
+  assert.equal(page.run("unknownAddress('#/identity/github-apps/acc-org-1')"), false);
+
+  // Without can_manage_org_github_apps on another route, the entry stays hidden.
+  page.run("resetPersonalApps(); me = { id: 'u-plain', role: 'project_admin', username: 'plain', csrf_token: 'csrf', can_manage_org_github_apps: false }; location.hash = '#/identity';");
+  const plainNav = page.run('personalSettingsNav()');
+  assert.equal(plainNav.querySelectorAll('a').some(a => a.href === '#/identity/github-apps'), false);
+});

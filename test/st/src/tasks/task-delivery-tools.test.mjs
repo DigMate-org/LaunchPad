@@ -63,7 +63,7 @@ async function engineFixture(t, { manager, dev, qa }) {
   const engine = new TaskEngine(store, computer, gh + '/github');
   t.after(async () => { await engine.close(); await computer.recover(); await new Promise(r => { model.close(r); model.closeAllConnections(); });
     await new Promise(r => { github.close(r); github.closeAllConnections(); }); store.close(); rmSync(root, { recursive: true, force: true }); });
-  store.run('INSERT INTO accounts VALUES(?,?,?,?,?,?)', 'a', 'fixture', 'bot_account', null, store.secrets.seal({ token: 'delivery-fixture-token' }, 'account:a'), 'now');
+  store.run('INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES(?,?,?,?,?,?)', 'a', 'fixture', 'bot_account', null, store.secrets.seal({ token: 'delivery-fixture-token' }, 'account:a'), 'now');
   store.run("INSERT INTO repositories VALUES('101','fixture/project-101','10','a')");
   store.run('INSERT INTO models(id,repository_id,api_url,model_name,api_key,updated_at) VALUES(?,?,?,?,?,?)', 'm', '101', 'http://127.0.0.1:' + model.address().port + '/v1', 'fixture', store.secrets.seal({ value: 'delivery-model-token' }, 'model:m'), 'now');
   store.run("INSERT INTO policies(repository_id,model_id,enabled,development_enabled,capability_ceiling,test_command) VALUES('101','m',1,1,'develop','exit 1')");
@@ -263,7 +263,7 @@ const noGithubWrites = s => setGithubWrites(s, 'read'), restoreGithubWrites = s 
 // Grants without a model: the ceilings, the source, older tasks and the post_review boundary.
 function grantFixture(t) {
   const s = new Store(':memory:', Buffer.alloc(32, 9)); t.after(() => s.close());
-  s.run("INSERT INTO accounts VALUES('a','fixture','bot_account',NULL,'{}','now')"); s.run("INSERT INTO repositories VALUES('r','fixture/r','1','a')");
+  s.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','fixture','bot_account',NULL,'{}','now')"); s.run("INSERT INTO repositories VALUES('r','fixture/r','1','a')");
   s.run("INSERT INTO policies(repository_id,enabled,development_enabled,capability_ceiling) VALUES('r',1,1,'develop')");
   const cfg = roleConfiguration(s, 'r'); cfg.enabled = true; s.run("INSERT INTO settings VALUES('roles:r',?)", JSON.stringify(cfg));
   s.run("INSERT INTO tasks(id,repository_id,kind,status,summary,input) VALUES('parent','r','task.request','running','Parent','{}')");

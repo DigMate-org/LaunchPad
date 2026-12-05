@@ -7,6 +7,7 @@ import { revokeIdentity } from './bindings.js';
 import { githubConnection } from './github-status.js';
 import { sshAccess } from '../projects/ssh-access.js';
 import { secretAccess } from '../projects/secret-access.js';
+import { canManageAnyOrgGithubApp } from '../app/account-scope.js';
 
 // A grant names two people: the holder and, when one was recorded, the person who granted it. Both resolve the same
 // way — verified GitHub identity first, then local username, then the raw id — so the console never guesses at one.
@@ -72,6 +73,7 @@ export function identityApi(store: Store, user: Actor, token: string, method: st
     const tenants = store.all('SELECT * FROM tenants').filter(t => platform || scopes.some(s => s.tenant_id === t.id && s.state === 'active'));
     return { actor: context, tenants, scopes,
       identities: store.all('SELECT id,provider,host,display_name,status,verified_at FROM external_identities WHERE principal_id=?', context.principal_id),
+      can_manage_org_github_apps: canManageAnyOrgGithubApp(store, user),
       github_connection: githubConnection(store, context.principal_id, { visible: user.repositories, tenant: context.tenant_id }) };
   }
   if (path === '/api/identity/tenant' && method === 'POST') {

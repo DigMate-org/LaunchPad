@@ -15,7 +15,7 @@ configureModelRetry({ baseMs: 1 });
 
 async function fixture(t) {
   const store = new Store(':memory:', Buffer.alloc(32, 3)); t.after(() => store.close());
-  store.run("INSERT INTO accounts VALUES('a','test','github_app','1','{}',?)", new Date().toISOString());
+  store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','test','github_app','1','{}',?)", new Date().toISOString());
   store.run("INSERT INTO repositories VALUES('r','fixture/repo','o','a')");
   const requests = []; let respond = () => ({ choices: [{ message: { content: 'done' } }], usage: { prompt_tokens: 5, completion_tokens: 2 } });
   const server = createServer(async (req, res) => {

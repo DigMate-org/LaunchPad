@@ -21,7 +21,7 @@ const sha = 'a'.repeat(40);
 const owner = 'user:owner';
 
 function seed(s) {
-  s.run("INSERT INTO accounts VALUES('a','a','github_app','1','{}','now')");
+  s.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','a','github_app','1','{}','now')");
   s.run("INSERT INTO repositories VALUES('101','fixture/OpenToday','o','a')");
   s.run("INSERT INTO repositories VALUES('202','private/other','o','a')");
   s.run("INSERT INTO tasks(id,repository_id,kind,status,summary,head_sha) VALUES('t','101','task.request','running','memory filter followup',?)", sha);

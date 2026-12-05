@@ -12,9 +12,15 @@ export class InstallationSetup {
   readonly archive: InstallationArchive;
   constructor(readonly store: Store, identity?: InstallationIdentity) { this.archive = new InstallationArchive(store, identity); }
   begin(accountId: string, expectedTargetId: string | null = null): { state: string; expires_in: number } {
-    if (!this.store.get("SELECT 1 FROM accounts WHERE id=? AND type='github_app'", accountId)) return fail(404, 'account_not_found');
+    const account = this.store.get("SELECT id,scope_owner_id FROM accounts WHERE id=? AND type='github_app'", accountId);
+    if (!account) return fail(404, 'account_not_found');
     const state = randomId(), now = Date.now();
     if (expectedTargetId !== null && !numericId(expectedTargetId)) return fail(400, 'invalid_installation_target');
+    if (account.scope_owner_id) {
+      const scopedOwner = String(account.scope_owner_id);
+      if (expectedTargetId !== null && expectedTargetId !== scopedOwner) return fail(403, 'account_scope_mismatch');
+      expectedTargetId = scopedOwner;
+    }
     this.store.run('INSERT INTO installation_setup_states VALUES(?,?,NULL,NULL,?,NULL,?,?)', digest(state), accountId, expectedTargetId, now + 30 * 60_000, new Date(now).toISOString());
     return { state, expires_in: 1800 };
   }
@@ -54,6 +60,7 @@ export class InstallationSetup {
     const access = await this.archive.identity?.verifyInstallation(row.identity_session_ref, ref);
     if (!access || !numericId(access.github_user_id) || !numericId(access.target_id)) return fail(403, 'installation_forbidden');
     if (row.expected_target_id && row.expected_target_id !== access.target_id) return fail(403, 'installation_forbidden');
+    if (account.scope_owner_id && String(account.scope_owner_id) !== access.target_id) return fail(403, 'installation_forbidden');
     const projection = this.store.get('SELECT * FROM github_installations WHERE ref=?', installationRef(ref));
     if (projection?.target_id && projection.target_id !== access.target_id) return fail(403, 'installation_forbidden');
     if (!projection || projection.completeness !== 'complete') {

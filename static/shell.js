@@ -453,6 +453,7 @@ function consoleIconName(href) {
   if (/^\/conversations/.test(path)) return 'messages';
   if (/\/costs(?:\/|$)/.test(path)) return 'chart';
   if (/feishu/.test(path)) return 'message';
+  if (/github-apps/.test(path)) return 'bot';
   if (/^\/identity/.test(path)) return 'badge';
   if (/\/external(\/|$)/.test(path)) return 'plug';
   if (/storage/.test(path)) return 'drive';

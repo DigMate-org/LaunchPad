@@ -70,7 +70,7 @@ test('fetch_github_media Path A maps same-repo /pr-media/<token> locally with ze
   const otherToken = registerHostedMedia(f.h.store, '202', otherBlob, 'png', png.length);
 
   // Switch repo 101 to a bot_account and leave GitHub API completely unreachable (proves zero network + no github_read_token).
-  f.h.store.run("INSERT INTO accounts VALUES('pat-acc','pat','bot_account',NULL,?,'now')", f.h.store.secrets.seal({ token: 'pat-secret' }, 'account:pat-acc'));
+  f.h.store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('pat-acc','pat','bot_account',NULL,?,'now')", f.h.store.secrets.seal({ token: 'pat-secret' }, 'account:pat-acc'));
   f.h.store.run("UPDATE repositories SET account_id='pat-acc' WHERE id='101'");
 
   const workspaceId = randomWorkspaceId();

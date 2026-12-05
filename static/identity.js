@@ -203,6 +203,18 @@ async function renderIdentity() {
   panel.classList.remove('identity-feishu-page');
   // Organization and repository admins add and manage their organization's Feishu apps here, with the same wizard
   // super administrators use in global settings (#424).
+  if (/^#\/identity\/github-apps(?:\/|$|\?)/.test(location.hash)) {
+    const setup = element('div', '', 'org-github-apps-page');
+    $('count').textContent = '';
+    panel.replaceChildren(setup);
+    try {
+      if (typeof renderOrgGithubApps === 'function') await renderOrgGithubApps(setup, request);
+      else setup.replaceChildren(consoleState(t('identity.org_github_apps_failed'), '当前环境未加载组织 GitHub App 管理模块。', { tone: 'error' }));
+    } catch (err) {
+      if (current()) panel.replaceChildren(consoleState(t('identity.org_github_apps_failed'), typeof accountSwitchErrorMessage === 'function' ? accountSwitchErrorMessage(err) : readErrorText(err), { tone: 'error', retry: () => render().catch(error) }));
+    }
+    return;
+  }
   if (/^#\/identity\/feishu-apps(?:\/|$)/.test(location.hash)) {
     const setup = element('div', '', 'feishu-setup');
     panel.replaceChildren(consoleState(t('identity.feishu_apps_loading'), t('identity.feishu_apps_loading_detail')));
@@ -256,6 +268,7 @@ async function renderIdentity() {
     return;
   }
   if (!current()) return;
+  if (typeof notePersonalGithubApps === 'function') notePersonalGithubApps(data);
   const keepAdvancedOpen = Boolean(panel.querySelector('details.identity-advanced[open]'));
   $('count').textContent = '';
   const scopes = data.scopes.filter(g => !data.actor.tenant_id || !g.tenant_id || g.tenant_id === data.actor.tenant_id);
@@ -346,6 +359,14 @@ async function renderIdentity() {
   }
   const disabledHint = element('p', '', 'muted identity-disabled-hint');
   disabledHint.hidden = true;
+  if (data.can_manage_org_github_apps && me?.role !== 'super_admin') {
+    const orgAppsRow = element('div', '', 'actions');
+    const orgAppsLink = element('a', t('identity.manage_org_github_apps'), 'button-link btn-secondary');
+    orgAppsLink.href = '#/identity/github-apps';
+    orgAppsLink.dataset.testid = 'identity-org-github-apps-link';
+    orgAppsRow.append(orgAppsLink);
+    overview.append(orgAppsRow);
+  }
   overview.append(feedback, disabledHint);
   const selection = card(t('identity.scope')), select = document.createElement('select'), form = document.createElement('form');
   select.setAttribute('aria-label', t('identity.tenant_label'));

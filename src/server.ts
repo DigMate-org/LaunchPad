@@ -12,6 +12,8 @@ import { actor, publicActor, session, sessionToken, superAdmin } from './app/aut
 import { sendBrowserEvidence } from './browser/evidence.js';
 import { management } from './app/management.js';
 import { accountSwitchApi } from './app/account-switch.js';
+import { orgGithubAppsApi } from './app/org-github-apps.js';
+import { canManageAnyOrgGithubApp } from './app/account-scope.js';
 import { models } from './app/models.js';
 import { queriesAsync } from './app/queries.js';
 import { taskChecksApi } from './tasks/external-links.js';
@@ -167,7 +169,7 @@ export function createControlPlane(options: Options, security: { trustedProxies?
   if (options.installations && !options.installations.onSynced) {
     options.installations.onSynced = () => githubLogin.identity?.scheduleMemberSync();
   }
-  const onboarding = options.onboarding || new Onboarding(store);
+  const onboarding = options.onboarding || new Onboarding(store, options.githubUrl ? { githubUrl: options.githubUrl } : undefined);
   onboarding.options.githubLogin = githubLogin;
   const installationSetup = options.installationSetup || new InstallationSetup(store, {
     verifyInstallation: (session, installation) => githubLogin.identity?.verifyInstallation(session, installation) || Promise.resolve(null),
@@ -421,9 +423,8 @@ export function createControlPlane(options: Options, security: { trustedProxies?
       } return;
     }
     if (method === 'GET' && path === '/onboarding/github/callback') {
-      await onboarding.callback(url.searchParams.get('code') || '', url.searchParams.get('state') || '');
-      // The App now exists; continue with user-login configuration inside global settings.
-      res.writeHead(303, { Location: '/#/settings/onboarding/2' }); res.end(); return;
+      const outcome = await onboarding.callback(url.searchParams.get('code') || '', url.searchParams.get('state') || '');
+      res.writeHead(303, { Location: outcome.redirect }); res.end(); return;
     }
     if (method === 'GET' && path === '/onboarding/github/setup') {
       res.setHeader('Cache-Control', 'no-store'); res.setHeader('Referrer-Policy', 'no-referrer');
@@ -431,7 +432,7 @@ export function createControlPlane(options: Options, security: { trustedProxies?
       const status = result && typeof result === 'object' && !Array.isArray(result) && typeof (result as { status?: unknown }).status === 'string' ? (result as { status: string }).status : 'ready';
       res.writeHead(303, { Location: githubSetupReturnPath(status) }); res.end(); return;
     }
-    const assets: Record<string, [string, string]> = { '/': ['index.html', 'text/html'], '/locale-boot.js': ['locale-boot.js', 'text/javascript'], '/app.js': ['app.js', 'text/javascript'], '/i18n.js': ['i18n.js', 'text/javascript'], '/channels.js': ['channels.js', 'text/javascript'], '/feishu-setup.js': ['feishu-setup.js', 'text/javascript'], '/identity.js': ['identity.js', 'text/javascript'], '/management.js': ['management.js','text/javascript'], '/schedules.js': ['schedules.js','text/javascript'], '/subscriptions.js':['subscriptions.js','text/javascript'], '/subscriptions.css':['subscriptions.css','text/css'], '/schedule-records.js':['schedule-records.js','text/javascript'], '/schedule-records.css':['schedule-records.css','text/css'], '/style.css': ['style.css', 'text/css'],
+    const assets: Record<string, [string, string]> = { '/': ['index.html', 'text/html'], '/locale-boot.js': ['locale-boot.js', 'text/javascript'], '/app.js': ['app.js', 'text/javascript'], '/i18n.js': ['i18n.js', 'text/javascript'], '/channels.js': ['channels.js', 'text/javascript'], '/feishu-setup.js': ['feishu-setup.js', 'text/javascript'], '/org-github-apps.js': ['org-github-apps.js', 'text/javascript'], '/identity.js': ['identity.js', 'text/javascript'], '/management.js': ['management.js','text/javascript'], '/schedules.js': ['schedules.js','text/javascript'], '/subscriptions.js':['subscriptions.js','text/javascript'], '/subscriptions.css':['subscriptions.css','text/css'], '/schedule-records.js':['schedule-records.js','text/javascript'], '/schedule-records.css':['schedule-records.css','text/css'], '/style.css': ['style.css', 'text/css'],
       '/views.js': ['views.js', 'text/javascript'], '/views.css': ['views.css', 'text/css'], '/metrics.js':['metrics.js','text/javascript'], '/costs.js':['costs.js','text/javascript'], '/costs.css':['costs.css','text/css'],'/design.js':['design.js','text/javascript'], '/design.css':['design.css','text/css'], '/external.js':['external.js','text/javascript'], '/release.js':['release.js','text/javascript'], '/release.css':['release.css','text/css'], '/project.js': ['project.js', 'text/javascript'], '/manager.js': ['manager.js', 'text/javascript'], '/roles.js': ['roles.js', 'text/javascript'], '/settings.js': ['settings.js', 'text/javascript'], '/onboarding.js': ['onboarding.js', 'text/javascript'],
       '/knowledge.js':['knowledge.js','text/javascript'], '/knowledge.css':['knowledge.css','text/css'],
       '/memory-consolidation.js':['memory-consolidation.js','text/javascript'], '/memory-consolidation.css':['memory-consolidation.css','text/css'],
@@ -539,7 +540,14 @@ export function createControlPlane(options: Options, security: { trustedProxies?
     if (!user) return fail(401, 'login_required');
     if (method === 'GET' && sendBrowserEvidence(store, user, url, req, res)) return;
     // github_verification: the progress of a GitHub permission check running for this account (at sign-in, say), else null.
-    if (path === '/api/auth/me' && method === 'GET') { respond(res, 200, { ...publicActor(user), github_verification: githubIdentity?.verification(user.id) ?? null }); return; }
+    if (path === '/api/auth/me' && method === 'GET') {
+      respond(res, 200, {
+        ...publicActor(user),
+        can_manage_org_github_apps: canManageAnyOrgGithubApp(store, user),
+        github_verification: githubIdentity?.verification(user.id) ?? null,
+      });
+      return;
+    }
     if (path === '/api/identity/github/bind' && method === 'POST') {
       fields(input, ['setup_state']);
       if (!githubIdentity) return fail(503, 'github_login_not_configured');
@@ -679,7 +687,13 @@ export function createControlPlane(options: Options, security: { trustedProxies?
     if (path === '/api/agent-tools/install' || path === '/api/agent-tools/upgrade') res.setTimeout(1_200_000);
     if (mutation && (path.startsWith('/api/nodes/') || /^\/api\/repositories\/[^/]+\/node$/.test(path))) res.setTimeout(300_000);
     if (mutation && /^\/api\/repositories\/[^/]+\/board\/extensions\/[^/]+\/runs$/.test(path)) res.setTimeout(960_000);
-    const result = await store.withAuthorizationGuard(guard, async () => syncTokensApi(sync.tokens, user, method, url, input) ?? await clusterApi(cluster, user, method, url, input, { origin: mutation && req.headers.origin || deploymentOrigin(req), imageTag: options.imageTag, relayBinaries, onRebound: () => { void options.projects?.reconcile().catch(() => {}); } }) ?? feedbackApi(store, current, method, url, input) ?? evalApi(store, current, method, url, input) ?? await consolidationApi.api(current, method, url, input) ?? identityApi(store, current, sessionToken(req), method, url, input) ?? await releases.api(user,method,url,input) ?? await settingsApi(store,user,method,path,input,options.imageTag,options.projects?.manager,assistants) ?? await agentToolsApi(store,agentTools,user,method,path,input) ?? await assistantComputersApi(assistants,user,method,path) ?? await storage.api(user,method,path,input) ?? serviceRolesApi(store,user,method,path,input) ?? trustedOrganizationsApi(store,user,method,path,input) ?? await boardApi(store,user,method,url,input) ?? overviewApi(store,user,method,url,input) ?? await publicBoardApi(store,user,method,url,input,options.boards) ?? await onboarding.api(user,method,url,input, mutation && req.headers.origin || deploymentOrigin(req), writableOrigins(req)) ?? await managementApi.manager(context,method,url,input) ?? await managementApi.task(context,method,url,input) ?? await managerApi(store,rules,user,method,url,input) ?? await rules.api(user,method,url,input) ?? await skillLibraryApi(store,current,method,url,input,{githubUrl:options.githubUrl}) ?? external.api(user,method,url,input) ?? await sshTargetsApi(store,user,method,url,input) ?? projectSecretsApi(store,user,method,url,input,()=>secretAccess.reconcile()) ?? await knowledgeFilesApi(store,options.projects?.manager,user,method,url,input) ?? await projectTools.api(user,method,url,input) ?? await options.engine?.api(user,method,url,input) ?? taskCommands.api(user,method,url,input) ?? await removal.api(user,method,url,input) ?? await installationApi(store, options.installations, user, method, url, input, githubIdentity ? { verifyInstallation: (_ref, installation) => githubIdentity.verifyInstallation(sessionToken(req), installation) } : undefined) ?? await options.projects?.api(user, method, url, input) ?? (options.integrations ? await integrationsApi(store, options.integrations, user, method, url, input) : undefined) ?? retiredApi(url) ?? accountSwitchApi(store, user, method, url, input, { engine: options.engine, webhooks, boards: options.boards, onSwitched: ids => { for (const id of ids) githubLogin.identity?.scheduleRepositoryMemberSync(id); } }) ?? await management(store, user, method, url, input) ?? await models(store, user, method, url, input)
+    const switchRuntime = {
+      engine: options.engine,
+      webhooks,
+      boards: options.boards,
+      onSwitched: (ids: string[]) => { for (const id of ids) githubLogin.identity?.scheduleRepositoryMemberSync(id); },
+    };
+    const result = await store.withAuthorizationGuard(guard, async () => syncTokensApi(sync.tokens, user, method, url, input) ?? await clusterApi(cluster, user, method, url, input, { origin: mutation && req.headers.origin || deploymentOrigin(req), imageTag: options.imageTag, relayBinaries, onRebound: () => { void options.projects?.reconcile().catch(() => {}); } }) ?? feedbackApi(store, current, method, url, input) ?? evalApi(store, current, method, url, input) ?? await consolidationApi.api(current, method, url, input) ?? identityApi(store, current, sessionToken(req), method, url, input) ?? await releases.api(user,method,url,input) ?? await settingsApi(store,user,method,path,input,options.imageTag,options.projects?.manager,assistants) ?? await agentToolsApi(store,agentTools,user,method,path,input) ?? await assistantComputersApi(assistants,user,method,path) ?? await storage.api(user,method,path,input) ?? serviceRolesApi(store,user,method,path,input) ?? trustedOrganizationsApi(store,user,method,path,input) ?? await boardApi(store,user,method,url,input) ?? overviewApi(store,user,method,url,input) ?? await publicBoardApi(store,user,method,url,input,options.boards) ?? await onboarding.api(user,method,url,input, mutation && req.headers.origin || deploymentOrigin(req), writableOrigins(req)) ?? await orgGithubAppsApi(store, user, method, url, input, mutation && req.headers.origin || deploymentOrigin(req), { onboarding, sync: options.installations, installationSetup, githubUrl: options.githubUrl, runtime: switchRuntime, identitySessionRef: () => githubIdentity ? githubIdentity.sessionReference(sessionToken(req)) : null, onSynced: () => githubLogin.identity?.scheduleMemberSync() }) ?? await managementApi.manager(context,method,url,input) ?? await managementApi.task(context,method,url,input) ?? await managerApi(store,rules,user,method,url,input) ?? await rules.api(user,method,url,input) ?? await skillLibraryApi(store,current,method,url,input,{githubUrl:options.githubUrl}) ?? external.api(user,method,url,input) ?? await sshTargetsApi(store,user,method,url,input) ?? projectSecretsApi(store,user,method,url,input,()=>secretAccess.reconcile()) ?? await knowledgeFilesApi(store,options.projects?.manager,user,method,url,input) ?? await projectTools.api(user,method,url,input) ?? await options.engine?.api(user,method,url,input) ?? taskCommands.api(user,method,url,input) ?? await removal.api(user,method,url,input) ?? await installationApi(store, options.installations, user, method, url, input, githubIdentity ? { verifyInstallation: (_ref, installation) => githubIdentity.verifyInstallation(sessionToken(req), installation) } : undefined) ?? await options.projects?.api(user, method, url, input) ?? (options.integrations ? await integrationsApi(store, options.integrations, user, method, url, input) : undefined) ?? retiredApi(url) ?? accountSwitchApi(store, user, method, url, input, switchRuntime) ?? await management(store, user, method, url, input) ?? await models(store, user, method, url, input)
       ?? await taskChecksApi(store, user, method, url, options.githubUrl) ?? (method === 'GET' ? await costsApi(store,user,url) ?? await queriesAsync(store, user, url) : undefined));
     if (!result) return fail(404, 'not_found');
     // List visibility, board publication/configuration, account switching, skill library metadata and notes never change the desired state of a project computer.

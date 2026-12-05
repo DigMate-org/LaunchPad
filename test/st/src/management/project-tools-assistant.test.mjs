@@ -24,7 +24,7 @@ function createFixtureStore(t) {
   const store = new Store(':memory:', Buffer.alloc(32, 9));
   t.after(() => store.close());
   const now = new Date().toISOString();
-  store.run("INSERT INTO accounts VALUES('acc-1','acct','bot_account',NULL,'{}',?)", now);
+  store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('acc-1','acct','bot_account',NULL,'{}',?)", now);
   store.run("INSERT INTO repositories VALUES('101','acme/alpha','10','acc-1')");
   store.run("INSERT INTO repositories VALUES('202','acme/beta','10','acc-1')");
   store.run("INSERT INTO policies(repository_id,review_enabled,development_enabled,enabled) VALUES('101',1,1,1)");

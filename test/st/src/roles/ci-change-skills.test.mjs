@@ -20,7 +20,7 @@ const call = (name, args, id) => ({ role: 'assistant', content: null, tool_calls
 
 async function fixture(t, input, summary = 'implement feature') {
   const s = new Store(':memory:', randomBytes(32)), requests = [];
-  s.run("INSERT INTO accounts VALUES('a','a','github_app','1','{}','now')");
+  s.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','a','github_app','1','{}','now')");
   s.run("INSERT INTO repositories VALUES('r','fixture/ci','o','a')");
   s.run("INSERT INTO tasks(id,repository_id,kind,status,summary,input) VALUES('t','r','task.request','running',?,?)", summary, JSON.stringify(input));
   new TaskRecords(s).contract('t', { goal: 'Update code', scope: ['src/'], criteria: ['Tests pass'], endpoint: 'artifact' });
@@ -76,7 +76,7 @@ test('Dev and Reviewer read layered-ci-gates from explicit ci-gates bundle; unbi
 test('workflowChanges and pullRequestPermissions still detect .github/workflows/ deterministically from contract, PR diff, or parent candidate (#1269)', async t => {
   const s = new Store(':memory:', randomBytes(32));
   t.after(() => s.close());
-  s.run("INSERT INTO accounts VALUES('a','a','github_app','1','{}','now')");
+  s.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','a','github_app','1','{}','now')");
   s.run("INSERT INTO repositories VALUES('r','fixture/ci','o','a')");
 
   // 1. PR diff files touching .github/workflows/ci.yml

@@ -32,7 +32,7 @@ const paths = ['add.mjs', 'add.test.mjs'];
 let active = code, lastTest = null;
 const snapshot = () => { git(['add', '.']); if (git(['status', '--porcelain'])) git(['commit', '-m', 'Repair arithmetic probe']); return { local_sha: git(['rev-parse', 'HEAD']), tree_sha: git(['rev-parse', 'HEAD^{tree}']) }; };
 try {
-  store.run("INSERT OR IGNORE INTO accounts VALUES('probe','Claude probe','github_app','1','{}','now')");
+  store.run("INSERT OR IGNORE INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('probe','Claude probe','github_app','1','{}','now')");
   store.run("INSERT OR IGNORE INTO repositories VALUES('probe','fixture/claude-code-probe','fixture','probe')");
   store.run("INSERT OR IGNORE INTO tasks(id,repository_id,kind,status,summary,input,attempt) VALUES('probe','probe','task.request','running','Claude Code live probe','{}',1)");
   const records = new TaskRecords(store);

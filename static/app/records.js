@@ -11,8 +11,10 @@ function accountLine(row) {
   const extra = [];
   if (row.type === 'github_app' && row.credentials_configured) extra.push(appPermissionCheck(row));
   if (row.endpoints.length) { const endpoints = element('details', ''); endpoints.append(element('summary', `${row.endpoints.length} 个 Webhook 入口`), ...row.endpoints.map(e => element('code', e.webhook_path))); extra.push(endpoints); }
-  return settingsRow(row.name, row.type === 'github_app' ? 'GitHub App · App ID ' + row.app_id : '机器人账号（Token）', extra,
-    [element('span', row.credentials_configured ? '凭据已配置' : '凭据已撤销', 'status status-' + (row.credentials_configured ? 'success' : 'warning'))],
+  const scopeText = row.scope_owner_id ? `组织专属：${row.scope_owner_login || row.scope_owner_id}` : '平台共享';
+  const scopeBadge = element('span', scopeText, 'status status-' + (row.scope_owner_id ? 'info' : 'neutral'));
+  return settingsRow(row.name, `${row.type === 'github_app' ? 'GitHub App · App ID ' + row.app_id : '机器人账号（Token）'} · ${scopeText}`, extra,
+    [scopeBadge, element('span', row.credentials_configured ? '凭据已配置' : '凭据已撤销', 'status status-' + (row.credentials_configured ? 'success' : 'warning'))],
     [button('删除', () => deleteAccount(row).catch(error), 'quiet destructive')]);
 }
 // Session actors and user-list records carry the same GitHub login in different fields.

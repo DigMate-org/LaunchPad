@@ -34,7 +34,7 @@ const open = (t, path) => { const store = new Store(path, key); t.after(() => { 
 // conversation payloads sealed.
 const legacy = (store, options) => withLegacyOperationHistory(store, () => legacyRows(store, options));
 function legacyRows(store, { tasks = 3, operations = 4, size = 3000, runs = true } = {}) {
-  store.run("INSERT INTO accounts VALUES('a','Fixture','bot_account',NULL,'{}','2026-01-01')");
+  store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','Fixture','bot_account',NULL,'{}','2026-01-01')");
   store.run("INSERT INTO repositories VALUES('101','fixture/project','10','a')");
   store.run("INSERT INTO models(id,repository_id,api_url,model_name,api_key,updated_at) VALUES('m','101','http://model','fixture',NULL,'now')");
   const ids = [];
@@ -119,7 +119,7 @@ async function migrate(store, options = {}, extraPhases = []) {
 
 test('large history and review bodies keep the same SQL metadata and read back byte-for-byte after migration', async t => {
   const store = open(t, database(t));
-  store.run("INSERT INTO accounts VALUES('a','Fixture','bot_account',NULL,'{}','now')");
+  store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','Fixture','bot_account',NULL,'{}','now')");
   store.run("INSERT INTO repositories VALUES('101','fixture/project','10','a')");
   store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,input) VALUES('body','101','task.request','running','Fixture','{}')");
   const records = new TaskRecords(store);
@@ -309,7 +309,7 @@ test('slices stay short: the event loop is never blocked for long while the migr
 
 test('moving run snapshots keeps at most openFiles migration files open, however many tasks there are', async t => {
   const store = open(t, database(t));
-  store.run("INSERT INTO accounts VALUES('a','Fixture','bot_account',NULL,'{}','2026-01-01')");
+  store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','Fixture','bot_account',NULL,'{}','2026-01-01')");
   store.run("INSERT INTO repositories VALUES('101','fixture/project','10','a')");
   // Only runs: no later phase appends to (and so closes) the same task files.
   store.transaction(() => {
@@ -377,7 +377,7 @@ test('a slice whose read-back runs out of descriptors is read again instead of f
 
 test('webhook bodies written before #1403 move to their own files and read the same; refused, small and removed ones stay', async t => {
   const store = open(t, database(t));
-  store.run("INSERT INTO accounts VALUES('a','Fixture','bot_account',NULL,'{}','2026-01-01')");
+  store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','Fixture','bot_account',NULL,'{}','2026-01-01')");
   store.run("INSERT INTO repositories VALUES('101','fixture/project','10','a')");
   const insert = (id, status, body, removed = null, repository = '101') => store.run(`INSERT INTO deliveries(id,account_id,endpoint_id,repository_id,delivery_id,event,route,status,duplicate,received_at,
     http_status,request_headers,payload,body_complete,response,payload_removed_at) VALUES(?,'a',NULL,?,?,'pull_request','pull_request.opened',?,0,'2026-11-01T00:00:00Z',200,'{}',?,1,'{}',?)`,
@@ -407,7 +407,7 @@ test('webhook bodies written before #1403 move to their own files and read the s
 
 test('candidates, their history copies and context files written before #1403 move to blobs and read the same', async t => {
   const store = open(t, database(t));
-  store.run("INSERT INTO accounts VALUES('a','Fixture','bot_account',NULL,'{}','2026-01-01')");
+  store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','Fixture','bot_account',NULL,'{}','2026-01-01')");
   store.run("INSERT INTO repositories VALUES('101','fixture/project','10','a')");
   const list = (count, sha) => Array.from({ length: count }, (_, i) => ({ path: `src/module-${i}/file-${i}.ts`, sha: sha.repeat(40) }));
   const candidate = (id, count) => ({ id, revision: 1, artifacts: [{ kind: 'report', reference: 'r', version: 'v', content: 'done' },
@@ -459,7 +459,7 @@ test('candidates, their history copies and context files written before #1403 mo
 // task_tools row), and before #1266 every task log line as a runtime_log row.
 test('operation history copies become pointers to their task_tools rows and read the same; log copies go while their line exists', async t => {
   const store = open(t, database(t));
-  store.run("INSERT INTO accounts VALUES('a','Fixture','bot_account',NULL,'{}','2026-01-01')");
+  store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','Fixture','bot_account',NULL,'{}','2026-01-01')");
   store.run("INSERT INTO repositories VALUES('101','fixture/project','10','a')");
   store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,input) VALUES('t','101','task.request','running','Fixture','{}')");
   const run = beginRun(store, { id: 't' }, 'execution', {}), scope = runScope('101', 't', run.id);
@@ -532,7 +532,7 @@ test('operation history copies become pointers to their task_tools rows and read
 // and report text inline. Its 3a phases are finished at the end of the tables; the 3b phases move the rest.
 test('candidate bodies written before phase 3b move to blobs and read the same', async t => {
   const store = open(t, database(t));
-  store.run("INSERT INTO accounts VALUES('a','Fixture','bot_account',NULL,'{}','2026-01-01')");
+  store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','Fixture','bot_account',NULL,'{}','2026-01-01')");
   store.run("INSERT INTO repositories VALUES('101','fixture/project','10','a')");
   const list = Array.from({ length: 60 }, (_, i) => ({ path: `src/module-${i}/file-${i}.ts`, sha: 'a'.repeat(40) })), big = label => label + ':' + 'x'.repeat(3000);
   const candidate = id => ({ id, revision: 1, artifacts: [{ kind: 'report', reference: 'r', version: 'v', content: { summary: big('report ' + id), findings: [] } },

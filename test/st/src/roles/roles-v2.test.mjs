@@ -41,7 +41,7 @@ const isController = body => body.tools?.some(tool => tool.function.name === 'de
 /** One project r with its own models m (default), m2 and m3, another project with model other, and a running task t. */
 async function fixture(t, handler) {
   const s = new Store(':memory:', randomBytes(32)), requests = [];
-  s.run("INSERT INTO accounts VALUES('a','a','github_app','1','{}','now')");
+  s.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','a','github_app','1','{}','now')");
   s.run("INSERT INTO repositories VALUES('r','fixture/OpenToday','o','a')"); s.run("INSERT INTO repositories VALUES('other','private/other','o','a')");
   s.run("INSERT INTO tasks(id,repository_id,kind,status,summary,input,attempt,generation) VALUES('t','r','task.request','running','implement fixture','{}',1,1)");
   const records = new TaskRecords(s); records.contract('t', { goal: 'implement fixture', scope: ['fixture'], criteria: ['Actual result'], endpoint: 'artifact' });

@@ -23,9 +23,9 @@ function withMentionEnv(t, value) {
 function seedStore(t) {
   const store = new Store(':memory:', Buffer.alloc(32, 7));
   t.after(() => store.close());
-  store.run("INSERT INTO accounts VALUES('app-a','Alpha App','github_app','1001','{}','2026-01-01')");
-  store.run("INSERT INTO accounts VALUES('app-b','Beta App','github_app','1002','{}','2026-01-01')");
-  store.run("INSERT INTO accounts VALUES('bot-c','Carol Token','bot_account',NULL,'{}','2026-01-01')");
+  store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('app-a','Alpha App','github_app','1001','{}','2026-01-01')");
+  store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('app-b','Beta App','github_app','1002','{}','2026-01-01')");
+  store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('bot-c','Carol Token','bot_account',NULL,'{}','2026-01-01')");
   store.run("INSERT INTO repositories VALUES('101','org/repo-a','10','app-a')");
   store.run("INSERT INTO repositories VALUES('202','org/repo-b','10','app-b')");
   store.run("INSERT INTO repositories VALUES('303','org/repo-c','10','bot-c')");

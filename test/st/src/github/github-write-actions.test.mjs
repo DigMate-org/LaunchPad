@@ -12,7 +12,7 @@ import { defaultPermissions, githubWriteTier, permissionTools, updatePermissions
 // develop tier (#1540) from the ceiling and the role, and always asks GitHub for the run it started. Reruns need issue.
 async function fixture(t) {
   const store = new Store(':memory:', Buffer.alloc(32, 2)); t.after(() => store.close());
-  store.run("INSERT INTO accounts VALUES('a','fixture','bot_account',NULL,?,'now')", store.secrets.seal({ token: 'fixture-bot-token' }, 'account:a'));
+  store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','fixture','bot_account',NULL,?,'now')", store.secrets.seal({ token: 'fixture-bot-token' }, 'account:a'));
   store.run("INSERT INTO repositories VALUES('r','fixture/r','10','a')");
   store.run("INSERT INTO policies(repository_id,enabled,review_enabled,development_enabled) VALUES('r',1,1,0)");
   const requests = [];

@@ -7,7 +7,7 @@ import { attachExternalLinks, parseTaskTargetMeta, taskTargetSelectSQL } from '.
 function createFixture(t) {
   const store = new Store(':memory:', randomBytes(32));
   t.after(() => { try { store.close(); } catch {} });
-  store.run("INSERT INTO accounts VALUES('acc-1','fixture','bot_account',NULL,'{}','2026-11-24T00:00:00Z')");
+  store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('acc-1','fixture','bot_account',NULL,'{}','2026-11-24T00:00:00Z')");
   store.run("INSERT INTO repositories VALUES('101','fixture/project-101','owner-1','acc-1')");
   store.run("INSERT INTO repositories VALUES('202','fixture/project-202','owner-1','acc-1')");
   return store;

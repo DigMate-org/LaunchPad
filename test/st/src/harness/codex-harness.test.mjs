@@ -29,7 +29,7 @@ function fixture(t, env = {}, config = {}) {
   mkdirSync(sessionsDir, { recursive: true, mode: 0o700 });
   const key = randomBytes(32), file = join(root, 'db'), home = join(root, 'codex-home');
   let s = new Store(file, key);
-  s.run("INSERT INTO accounts VALUES('a','a','github_app','1','{}','now')");
+  s.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','a','github_app','1','{}','now')");
   s.run("INSERT INTO repositories VALUES('r','fixture/OpenToday','o','a')");
   scriptedRoles(s, 'r');
   s.run("INSERT INTO tasks(id,repository_id,kind,status,summary,input) VALUES('t','r','task.request','running','codex fixture','{}')");

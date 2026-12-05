@@ -270,7 +270,7 @@ test('#769 the unified Manager review is offered the workspace choice; a review 
 const computers = new Map();
 function computerStore(root) {
   if (!computers.has(root)) { const store = new Store(':memory:', Buffer.alloc(32, 9));
-    store.run("INSERT INTO accounts VALUES('a','test','github_app','1','{}',?)", new Date().toISOString()); store.run("INSERT INTO repositories VALUES('101','fixture/project-101','10','a')"); computers.set(root, store); }
+    store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','test','github_app','1','{}',?)", new Date().toISOString()); store.run("INSERT INTO repositories VALUES('101','fixture/project-101','10','a')"); computers.set(root, store); }
   return computers.get(root);
 }
 function computerTask(root, kind = 'development.issue') {

@@ -9,7 +9,7 @@ import { beginRun,endRun,interruptRuns,taskTrace,traceSource,traceSnapshot,trace
 import { runSnapshot } from '../../../../dist/storage/payloads.js';
 import { TaskRecords } from '../../../../dist/tasks/service.js';
 import { queries } from '../../../../dist/app/queries.js';
-function seed(s){s.run("INSERT INTO accounts VALUES('a','a','github_app','1','{}','now')");s.run("INSERT INTO repositories VALUES('r','a/OpenToday','o','a')");s.run("INSERT INTO tasks(id,repository_id,kind,status,summary,input) VALUES('t','r','task.request','running','OpenToday release report','{}')");}
+function seed(s){s.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','a','github_app','1','{}','now')");s.run("INSERT INTO repositories VALUES('r','a/OpenToday','o','a')");s.run("INSERT INTO tasks(id,repository_id,kind,status,summary,input) VALUES('t','r','task.request','running','OpenToday release report','{}')");}
 const url=(q='')=>new URL('http://local/api/tasks/t/events'+(q?q+'&':'?')+'include_data=1');
 test('run snapshots survive reopen and input/config changes; interrupted run and recovery have stable ancestry',()=>{
  const dir=mkdtempSync(join(tmpdir(),'bot155-')),path=join(dir,'db');let s=new Store(path,Buffer.alloc(32));try{seed(s);

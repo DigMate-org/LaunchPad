@@ -94,7 +94,7 @@ async function fixture(t) {
   const prior = process.env.BOT_AGENT_TOOLS_DIR;
   process.env.BOT_AGENT_TOOLS_DIR = tools;
   t.after(() => { if (prior === undefined) delete process.env.BOT_AGENT_TOOLS_DIR; else process.env.BOT_AGENT_TOOLS_DIR = prior; });
-  store.run("INSERT INTO accounts VALUES('a','a','github_app','1','{}','now')");
+  store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','a','github_app','1','{}','now')");
   store.run("INSERT INTO repositories VALUES('1','fixture/ACP','o','a')");
   store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,input) VALUES('task','1','task.request','running','ACP fixture','{}')");
   store.run("INSERT INTO models(id,repository_id,api_url,model_name,api_key,updated_at) VALUES('model','1',?,'acp-model',?,'now')",

@@ -1,6 +1,6 @@
 // Only Apps registered in this system are offered. Creating an App and installing it stay one-time steps of the wizard.
 function appBody(view, redraw) {
-  const saved = view.onboarding.app, apps = view.accounts.filter(account => account.type === 'github_app'), origin = view.onboarding.public_address?.origin;
+  const saved = view.onboarding.app, apps = view.accounts.filter(account => account.type === 'github_app' && !account.scope_owner_id), origin = view.onboarding.public_address?.origin;
   const message = element('p', '', 'view-error'), list = element('ul', '', 'history'); message.setAttribute('role', 'alert');
   const nodes = [saved ? facts([['名称', apps.find(app => app.id === saved.account_id)?.name], ['Slug', saved.slug], ['App ID', saved.app_id], ['已确认安装数', saved.installations], ['Webhook 地址', saved.webhook_url]]) : note('还没有选择 GitHub App。')];
   if (saved?.webhook_url && origin && !saved.webhook_url.startsWith(origin + '/')) nodes.push(element('p', 'App 的 webhook 不在当前公网地址下。点当前 App 的「重新检查」，把它改到新地址。', 'endpoint-warning'));

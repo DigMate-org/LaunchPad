@@ -80,7 +80,7 @@ async function appFixture(t, granted, extra = {}) {
   server.listen(0, '127.0.0.1'); await once(server, 'listening'); t.after(() => new Promise(resolve => { server.close(resolve); server.closeAllConnections(); }));
   const store = new Store(':memory:', Buffer.alloc(32, 7)); t.after(() => store.close());
   const privateKey = generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey.export({ type: 'pkcs8', format: 'pem' });
-  store.run("INSERT INTO accounts VALUES('a','fixture','github_app','123',?,'now')", store.secrets.seal({ private_key: privateKey }, 'account:a'));
+  store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','fixture','github_app','123',?,'now')", store.secrets.seal({ private_key: privateKey }, 'account:a'));
   store.run("INSERT INTO repositories VALUES('r','fixture/r','1','a')"); store.run("INSERT INTO policies(repository_id,enabled,capability_ceiling,direct_branch_writes) VALUES('r',1,'merge',1)");
   const repository = store.get("SELECT * FROM repositories WHERE id='r'"), apiUrl = 'http://127.0.0.1:' + server.address().port;
   // The caller's own permission allows every write: only the rules under test refuse.
@@ -191,7 +191,7 @@ test('upgrading ends unfinished gate onboarding tasks and drops its settings, se
   const directory = mkdtempSync(join(tmpdir(), 'retired-')), database = join(directory, 'control.sqlite'), key = randomBytes(32);
   t.after(() => rmSync(directory, { recursive: true, force: true }));
   let store = new Store(database, key);
-  store.run("INSERT INTO accounts VALUES('a','fixture','bot_account',NULL,'{}','now')"); store.run("INSERT INTO repositories VALUES('r','fixture/r','1','a')");
+  store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','fixture','bot_account',NULL,'{}','now')"); store.run("INSERT INTO repositories VALUES('r','fixture/r','1','a')");
   store.run(`INSERT INTO policies(repository_id,enabled,work_settings,task_models) VALUES('r',1,?,?)`,
     JSON.stringify({ 'gate.onboarding': { enabled: true }, 'review.pr': { enabled: true } }), JSON.stringify({ 'gate.onboarding': 'm1', 'review.pr': 'm2' }));
   const old = '## 检视 PR `review.pr`\n\nRead the diff.\n\n## 接入门禁 `gate.onboarding`\n\nDesign the gates.\n';
@@ -350,7 +350,7 @@ test('ordinary development task (open_pull_request) modifies .github/workflows/ 
     rmSync(root, { recursive: true, force: true });
   });
 
-  store.run('INSERT INTO accounts VALUES(?,?,?,?,?,?)', 'a', 'fixture', 'bot_account', null, store.secrets.seal({ token: 'wf-submit-token' }, 'account:a'), 'now');
+  store.run('INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES(?,?,?,?,?,?)', 'a', 'fixture', 'bot_account', null, store.secrets.seal({ token: 'wf-submit-token' }, 'account:a'), 'now');
   store.run("INSERT INTO repositories VALUES('101','fixture/project-101','10','a')");
   store.run('INSERT INTO models(id,repository_id,api_url,model_name,api_key,updated_at) VALUES(?,?,?,?,?,?)', 'm', '101', 'http://127.0.0.1:' + model.address().port + '/v1', 'fixture', store.secrets.seal({ value: 'wf-model-token' }, 'model:m'), 'now');
   store.run("INSERT INTO policies(repository_id,model_id,enabled,development_enabled,capability_ceiling,test_command) VALUES('101','m',1,1,'develop','true')");
@@ -515,7 +515,7 @@ test('Manager-dispatched PR revision (development.pr) updates .github/workflows/
     const engine = new TaskEngine(store, computer, 'http://127.0.0.1:' + ghServer.address().port);
     try {
       const privateKey = generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey.export({ type: 'pkcs8', format: 'pem' });
-      store.run("INSERT INTO accounts VALUES('a','fixture','github_app','123',?,'now')", store.secrets.seal({ private_key: privateKey }, 'account:a'));
+      store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','fixture','github_app','123',?,'now')", store.secrets.seal({ private_key: privateKey }, 'account:a'));
       store.run("INSERT INTO repositories VALUES('101','fixture/project-101','10','a')");
       store.run('INSERT INTO models(id,repository_id,api_url,model_name,api_key,updated_at) VALUES(?,?,?,?,?,?)', 'm', '101', 'http://127.0.0.1:' + model.address().port + '/v1', 'fixture', store.secrets.seal({ value: 'wf-model-token' }, 'model:m'), 'now');
       store.run("INSERT INTO policies(repository_id,model_id,enabled,development_enabled,capability_ceiling) VALUES('101','m',1,1,'develop')");

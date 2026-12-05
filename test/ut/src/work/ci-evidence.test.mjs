@@ -6,7 +6,7 @@ import {collectCheckEvidence} from '../../../../dist/github/ci-evidence.js';
 const sha='a'.repeat(40);
 function fixture(t,{annotationsError=false,logError=false,external=false,mismatch=false}={}){
  const s=new Store(':memory:',Buffer.alloc(32,4));t.after(()=>s.close());
- s.run("INSERT INTO accounts VALUES('a','fixture','bot_account',NULL,'{}','now')");s.run("INSERT INTO repositories VALUES('r','fixture/project','o','a')");
+ s.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','fixture','bot_account',NULL,'{}','now')");s.run("INSERT INTO repositories VALUES('r','fixture/project','o','a')");
  s.run("INSERT INTO tasks(id,repository_id,kind,status,summary) VALUES('t','r','development.issue','running','fixture')");
  const paths=[],github={fullName:'fixture/project',path:p=>p,async request(method,path){paths.push(path);
   if(path.includes('annotations')){if(annotationsError)throw {code:'github_http_403'};return path.endsWith('page=1')?Array.from({length:100},()=>({message:'The job was not started because account payments failed'})):[];}

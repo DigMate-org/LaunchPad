@@ -20,7 +20,7 @@ import '../../../fixtures/scripted-driver.mjs';
 
 function fixture(t) {
   const s = new Store(':memory:', Buffer.alloc(32, 2)); t.after(() => s.close());
-  s.run("INSERT INTO accounts VALUES('a','fixture','bot_account',NULL,?,'now')", s.secrets.seal({ token: 'fixture-bot-token' }, 'account:a'));
+  s.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','fixture','bot_account',NULL,?,'now')", s.secrets.seal({ token: 'fixture-bot-token' }, 'account:a'));
   for (const id of ['r', 'other']) {
     s.run('INSERT INTO repositories VALUES(?,?,?,?)', id, 'fixture/' + id, '10', 'a');
     s.run('INSERT INTO policies(repository_id,enabled,review_enabled,development_enabled) VALUES(?,1,1,1)', id);

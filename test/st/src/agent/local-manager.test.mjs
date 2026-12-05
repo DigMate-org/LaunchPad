@@ -49,7 +49,7 @@ test('local model transport retries preserve the same running agent adapter', as
   server.listen(0,'127.0.0.1'); await once(server,'listening');
   t.after(() => new Promise(resolve => server.close(resolve)));
   const store = new Store(':memory:',randomBytes(32)); t.after(() => store.close());
-  store.run("INSERT INTO accounts VALUES('a','test','bot_account',NULL,'{}','')");
+  store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','test','bot_account',NULL,'{}','')");
   store.run("INSERT INTO repositories VALUES('123','fixture/repo','10','a')");
   store.run('INSERT INTO models(id,repository_id,api_url,model_name,api_key,updated_at) VALUES(?,?,?,?,?,?)','m','123',`http://127.0.0.1:${server.address().port}/v1`,'test',store.secrets.seal({value:'fixture-model-token'},'model:m'),'');
   store.run("INSERT INTO policies(repository_id,model_id) VALUES('123','m')");

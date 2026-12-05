@@ -52,8 +52,15 @@ export function validateInstallation(installation: Json, appId: string): void {
 
 // Called only after every installation and repository page succeeded, in the snapshot's commit transaction.
 export function commitInstallationProjection(store: Store, account: Row, installations: Json[], repos: Row[], now: string): void {
+  const scopeOwnerId = account.scope_owner_id ? String(account.scope_owner_id) : null;
+  const scopedInstallations = scopeOwnerId
+    ? installations.filter(inst => String((inst.account as Json | undefined)?.id ?? '') === scopeOwnerId)
+    : installations;
+  const scopedRepos = scopeOwnerId
+    ? repos.filter(r => String(r.owner_id ?? '') === scopeOwnerId)
+    : repos;
   const seen = new Set<string>();
-  for (const installation of installations) {
+  for (const installation of scopedInstallations) {
     const id = String(installation.id), ref = installationRef(accountRef(account, id)), target = installation.account as Json;
     seen.add(ref);
     store.run(`INSERT OR IGNORE INTO github_installations(ref,github_host,app_id,installation_id,account_id,updated_at)
@@ -63,7 +70,7 @@ export function commitInstallationProjection(store: Store, account: Row, install
     const status = before.status === 'deleted' ? 'deleted' : installation.suspended_at ? 'suspended' : 'active';
     const permissions = JSON.stringify(installation.permissions), events = JSON.stringify(installation.events);
     const previousIds = store.all('SELECT repository_id FROM installation_repositories WHERE installation_ref=? AND present=1', ref).map(r => r.repository_id);
-    const incoming = status === 'active' ? repos.filter(r => r.installation_id === id) : [];
+    const incoming = status === 'active' ? scopedRepos.filter(r => r.installation_id === id) : [];
     const removed = previousIds.filter(repositoryId => !incoming.some(r => r.repository_id === repositoryId));
     const scopeChanged = status !== before.status || before.repository_selection !== installation.repository_selection ||
       previousIds.length !== incoming.length || removed.length > 0 || incoming.some(r => {
@@ -107,7 +114,7 @@ export function commitInstallationProjection(store: Store, account: Row, install
     emitInstallationEvent(store, row, 'installation.access_revoked', 'authoritative_sync');
   }
   // Stable repository IDs survive renames/transfers. Administrative activation and hidden flags are never changed here.
-  for (const r of repos) {
+  for (const r of scopedRepos) {
     const collision = store.get('SELECT id FROM repositories WHERE full_name=? AND id<>?', r.full_name, r.repository_id);
     if (!collision) store.run('UPDATE repositories SET full_name=?,owner_id=? WHERE id=? AND account_id=?', r.full_name, r.owner_id, r.repository_id, account.id);
   }

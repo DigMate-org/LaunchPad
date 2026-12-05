@@ -17,7 +17,7 @@ const T = 'a'.repeat(48), M = 'b'.repeat(48);
 function open() {
   const directory = mkdtempSync(join(tmpdir(), 'pi-mailbox-'));
   const value = new Store(join(directory, 'control.sqlite'), Buffer.alloc(32, 7));
-  value.run("INSERT INTO accounts VALUES('a','Fixture','bot_account',NULL,'{}','2026-01-01')");
+  value.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','Fixture','bot_account',NULL,'{}','2026-01-01')");
   value.run("INSERT INTO repositories VALUES('101','fixture/project','10','a')");
   value.run("INSERT INTO tasks(id,repository_id,kind,status,summary,input) VALUES('t','101','task.request','running','Fixture','{}')");
   return { value, close: () => { value.close(); rmSync(directory, { recursive: true, force: true }); } };

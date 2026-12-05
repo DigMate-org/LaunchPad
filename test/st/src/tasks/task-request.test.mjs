@@ -95,7 +95,7 @@ test('historical ordinary tasks omit retired guidance, correct invalid paths, an
   return send(call('submit_delivery',{summary:'Reported observed code',artifacts:[{path:'report.md',description:'Observed repository fact'}],evidence:[],unknowns:[]},'submit-delivery'));
  });
  model.listen(0,'127.0.0.1');await once(model,'listening');t.after(()=>new Promise(r=>{model.close(r);model.closeAllConnections();}));
- store.run('INSERT INTO accounts VALUES(?,?,?,?,?,?)','a','fixture','bot_account',null,store.secrets.seal({token:'fixture-github-token'},'account:a'),'now');
+ store.run('INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES(?,?,?,?,?,?)','a','fixture','bot_account',null,store.secrets.seal({token:'fixture-github-token'},'account:a'),'now');
  store.run("INSERT INTO repositories VALUES('101','fixture/project-101','10','a')");
   // These historical tasks and the follow-ups they create run in process, as they did before #1068.
   scriptedRoles(store,'101');
@@ -188,7 +188,7 @@ test('default and saved-disabled projects execute an ordinary request with Manag
   model.listen(0,'127.0.0.1');await once(model,'listening');
   const engine=new TaskEngine(store,manager,gh+'/github');
   t.after(async()=>{await engine.close();await manager.recover();await new Promise(resolve=>{model.close(resolve);model.closeAllConnections();});await new Promise(resolve=>{github.close(resolve);github.closeAllConnections();});store.close();rmSync(root,{recursive:true,force:true});});
-  store.run('INSERT INTO accounts VALUES(?,?,?,?,?,?)','a','fixture','bot_account',null,store.secrets.seal({token:'manager-fixture-token'},'account:a'),'now');
+  store.run('INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES(?,?,?,?,?,?)','a','fixture','bot_account',null,store.secrets.seal({token:'manager-fixture-token'},'account:a'),'now');
   store.run("INSERT INTO repositories VALUES('101','fixture/project-101','10','a')");
   store.run('INSERT INTO models(id,repository_id,api_url,model_name,api_key,updated_at) VALUES(?,?,?,?,?,?)','m','101','http://127.0.0.1:'+model.address().port+'/v1','fixture',store.secrets.seal({value:'manager-model-token'},'model:m'),'now');
   store.run("INSERT INTO policies(repository_id,model_id,enabled) VALUES('101','m',1)");

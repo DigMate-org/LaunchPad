@@ -448,12 +448,16 @@ function accountNotReadyReasonText(reason) {
   if (reason === 'repository_not_installed') return '未安装到此仓库';
   return '暂不可用';
 }
+function accountScopeText(account) {
+  return account?.scope_owner_id ? `组织专属：${account.scope_owner_login || account.scope_owner_id}` : '平台共享';
+}
 function accountCandidateLabel(candidate) {
   const kind = candidate.account_type === 'github_app'
     ? `GitHub App${candidate.app_id ? ` · App ID ${candidate.app_id}` : ''}`
     : '用户 Token';
+  const scope = accountScopeText(candidate);
   const suffix = candidate.ready ? '已就绪' : accountNotReadyReasonText(candidate.not_ready_reason);
-  return `${candidate.account_name} · ${kind}（${suffix}）`;
+  return `${candidate.account_name}（${scope}）· ${kind}（${suffix}）`;
 }
 function accountSwitchErrorMessage(err) {
   const code = err?.code || String(err?.message || '').replace(/^\d+\s*·\s*/, '');
@@ -462,7 +466,7 @@ function accountSwitchErrorMessage(err) {
     same_target_account: '目标账号与来源账号相同，请选择另一个账号。',
     account_not_found: '目标账号不存在，请刷新页面后重试。',
     repository_not_found: '找不到该项目，请刷新页面后重试。',
-    github_credentials_missing: '目标账号尚未配置有效凭据（私钥或 Token），请先在机器人账号页补齐凭据。',
+    github_credentials_missing: '目标账号尚未配置有效凭据（私钥或 Token），请先补齐凭据。',
     target_account_not_installed: '目标账号尚未安装到该仓库，请先在 GitHub 安装并同步安装列表。',
     target_installation_not_ready: '目标账号在该仓库的安装未就绪（已暂停、卸载或范围尚未同步），请先核对安装状态。',
     project_has_running_tasks: '项目仍有运行中的任务，请等待任务结束或停止后再切换账号。',
@@ -470,6 +474,17 @@ function accountSwitchErrorMessage(err) {
     account_has_no_projects: '当前账号下没有可迁移的已登记项目。',
     repository_not_on_source_account: '部分所选项目已不在当前账号下，请刷新页面后重试。',
     invalid_repository_ids: '请至少选择一个需要迁移的项目。',
+    account_scope_mismatch: '目标账号为其他组织专属账号，禁止跨组织绑定或切换。',
+    organization_not_trusted: '该组织尚未加入「受信任的组织」，不支持自助创建或管理组织专属 GitHub App。',
+    org_github_app_forbidden: '你没有该受信任组织的管理权限，无法操作此组织专属 GitHub App。',
+    org_github_app_limit_reached: '该组织的专属 GitHub App 数量已达上限，请先迁移并删除旧 App。',
+    app_owner_mismatch: '该 GitHub App 的归属组织与当前受信任组织不一致，已拒绝接入。',
+    manifest_owner_mismatch: 'GitHub 回调返回的 App 归属组织与发起的受信任组织不一致，已拒绝创建。',
+    org_scoped_app_not_allowed: '组织专属 GitHub App 不可设为全局初始化默认 App。',
+    public_address_not_verified: '平台尚未验证公网 HTTPS 地址，请先由超级管理员完成配置。',
+    github_app_check_failed: '向 GitHub 核验该 App 凭据失败，请确认 App ID 与 RSA 私钥正确且网络可达。',
+    invalid_rsa_private_key: '这不是有效的 RSA 私钥（PEM）。',
+    account_has_projects: '该账号下仍有已登记项目，请先将全部项目迁出清零后再删除。',
   };
   if (map[code]) return err?.detail ? `${map[code]}（${err.detail}）` : map[code];
   return readErrorText(err);
@@ -606,7 +621,7 @@ async function openActivation(row, after) {
     if (preferred) accountSelect.value = preferred.account_id;
     const anyReady = candidates.some(c => c.ready);
     accountDetail.textContent = anyReady
-      ? '该仓库已被多个已安装账号覆盖，请选择启动后负责接管 Webhook、评论与写入的处理账号；启动后也可在「超管设置」无损切换。'
+      ? '该仓库已被多个已安装账号覆盖，请选择启动后负责接管 Webhook、评论与写入的处理账号；启动后也可在「设置 → 成员与集成 → 处理账号」无损切换。'
       : '覆盖该仓库的多个账号当前均未就绪（缺少凭据或安装已暂停/待同步），请先在全局设置修复账号后再启动。';
     submit.disabled = !anyReady;
   } else {
@@ -643,5 +658,91 @@ $('activation-form').addEventListener('submit', async event => {
     });
     activationView.close(); await target.after();
   } catch (err) { $('activation-error').textContent = accountSwitchErrorMessage(err); } finally { submit.disabled = false; }
+});
+
+// Self-start dialog for trusted organization repository admins: uses organization defaults (model & capability ceiling)
+// and lets the administrator pick a covering GitHub App / account when multiple ready accounts cover the repository.
+const selfStartView = document.createElement('dialog');
+selfStartView.id = 'self-start-view';
+selfStartView.setAttribute('aria-labelledby', 'self-start-title');
+const selfStartForm = document.createElement('form');
+selfStartForm.id = 'self-start-form';
+selfStartForm.method = 'dialog';
+const selfStartTitle = element('h2', '');
+selfStartTitle.id = 'self-start-title';
+const selfStartIntro = element('p', '该仓库所属组织已受信任，启动后将自动应用组织默认共享模型与能力上限；启动后可在项目「设置 → 成员与集成 → 处理账号」随时无损切换账号。', 'muted');
+const selfStartSelect = document.createElement('select');
+selfStartSelect.name = 'account_id';
+selfStartSelect.dataset.testid = 'self-start-account-select';
+const selfStartAccountField = element('label', '选择处理账号（平台共享 / 本组织专属）');
+selfStartAccountField.id = 'self-start-account-field';
+selfStartAccountField.hidden = true;
+selfStartAccountField.append(selfStartSelect);
+const selfStartDetail = element('p', '', 'muted');
+selfStartDetail.id = 'self-start-account-detail';
+const selfStartError = element('p', '', 'view-error');
+selfStartError.id = 'self-start-error';
+selfStartError.setAttribute('role', 'alert');
+const selfStartCancel = element('button', '取消', 'quiet');
+selfStartCancel.type = 'button';
+selfStartCancel.id = 'self-start-cancel';
+const selfStartSubmit = element('button', '确认启动', 'btn-primary');
+selfStartSubmit.type = 'submit';
+selfStartSubmit.dataset.testid = 'self-start-submit';
+const selfStartActions = element('div', '', 'actions');
+selfStartActions.append(selfStartCancel, selfStartSubmit);
+selfStartForm.append(selfStartTitle, selfStartIntro, selfStartAccountField, selfStartDetail, selfStartError, selfStartActions);
+selfStartView.append(selfStartForm);
+if (document.body) document.body.append(selfStartView);
+let selfStartTarget = null;
+function openSelfStart(repo, after) {
+  selfStartTarget = { repo, after };
+  selfStartTitle.textContent = '自助启动 ' + repo.full_name;
+  selfStartError.textContent = '';
+  selfStartSelect.replaceChildren();
+  const candidates = Array.isArray(repo.available_accounts) ? repo.available_accounts : [];
+  if (candidates.length > 1) {
+    selfStartAccountField.hidden = false;
+    for (const candidate of candidates) {
+      const opt = new Option(accountCandidateLabel(candidate), candidate.account_id);
+      opt.disabled = !candidate.ready;
+      selfStartSelect.add(opt);
+    }
+    const preferred = candidates.find(c => c.ready && c.scope_owner_id) || candidates.find(c => c.ready) || candidates[0];
+    if (preferred) selfStartSelect.value = preferred.account_id;
+    const anyReady = candidates.some(c => c.ready);
+    selfStartDetail.textContent = anyReady
+      ? '该仓库已被多个可用账号覆盖，请选择负责接管 Webhook、评论与写入的处理账号。'
+      : '覆盖该仓库的账号当前均未就绪（缺少凭据或安装未就绪），请先检查组织 GitHub App 安装状态。';
+    selfStartSubmit.disabled = !anyReady;
+  } else if (candidates.length === 1) {
+    selfStartAccountField.hidden = true;
+    selfStartDetail.textContent = `处理账号：${accountCandidateLabel(candidates[0])}`;
+    selfStartSubmit.disabled = !candidates[0].ready;
+  } else {
+    selfStartAccountField.hidden = true;
+    selfStartDetail.textContent = '将自动使用当前已安装的可用处理账号。';
+    selfStartSubmit.disabled = false;
+  }
+  selfStartView.showModal();
+}
+selfStartCancel.addEventListener('click', () => selfStartView.close());
+selfStartForm.addEventListener('submit', async event => {
+  event.preventDefault();
+  const target = selfStartTarget;
+  if (!target) return;
+  selfStartSubmit.disabled = true;
+  selfStartError.textContent = '';
+  try {
+    const candidates = Array.isArray(target.repo.available_accounts) ? target.repo.available_accounts : [];
+    const chosenAccountId = candidates.length > 1 ? selfStartSelect.value : '';
+    await api(`/api/installations/${target.repo.id}/activate`, 'POST', chosenAccountId ? { account_id: chosenAccountId } : {});
+    selfStartView.close();
+    await target.after();
+  } catch (err) {
+    selfStartError.textContent = accountSwitchErrorMessage(err);
+  } finally {
+    selfStartSubmit.disabled = false;
+  }
 });
 

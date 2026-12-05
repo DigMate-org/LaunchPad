@@ -33,7 +33,7 @@ const sha = c => c.repeat(40), hash = c => c.repeat(64);
 /** Project r with model m and a running task t; project other with task o. usage() decides the reported token usage. */
 async function fixture(t, handler, { usage = () => ({ prompt_tokens: 100, completion_tokens: 20, prompt_tokens_details: { cached_tokens: 40 } }) } = {}) {
   const s = new Store(':memory:', randomBytes(32));
-  s.run("INSERT INTO accounts VALUES('a','a','github_app','1','{}','now')");
+  s.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','a','github_app','1','{}','now')");
   s.run("INSERT INTO repositories VALUES('r','fixture/OpenToday','o','a')"); s.run("INSERT INTO repositories VALUES('other','private/other','o','a')");
   // RoleRun protocol cases drive roles in process, as on the configuration a project had before #1068.
   scriptedRoles(s, 'r');

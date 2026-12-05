@@ -623,7 +623,7 @@ test('Pi task agent native read tool sends workspace image when image_input=true
     rmSync(root, { recursive: true, force: true });
   });
 
-  store.run("INSERT INTO accounts VALUES('a','a','github_app','1','{}','now')");
+  store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','a','github_app','1','{}','now')");
   store.run("INSERT INTO repositories VALUES('101','fixture/repo','o','a')");
   store.run("INSERT INTO models(id,repository_id,api_url,model_name,api_key,updated_at) VALUES('m','101',?,'vision-task-model',?,'now')",
     `http://127.0.0.1:${provider.address().port}/v1`, store.secrets.seal({ value: 'task-key' }, 'model:m'));

@@ -13,7 +13,7 @@ const pass={outcome:'pass',reason:'Actual goal complete',gaps:[],residuals:[],co
 const residual={key:'docs',description:'Stale E2E tooling description',evidence:'docs/known-issues.md says E2E is absent although package.json has test:e2e',impact:'Reader confusion',nonblocking_reason:'Core delivery and required journeys are verified',goal:'Correct only stale E2E tooling description',criteria:['Tooling description agrees with package.json']};
 function fixture(t,path=':memory:'){
  const key=Buffer.alloc(32,7),s=new Store(path,key);t.after(()=>{try{s.close();}catch{}});
- s.run("INSERT OR IGNORE INTO accounts VALUES('a','fixture','bot_account',NULL,'{}','now')");s.run("INSERT OR IGNORE INTO repositories VALUES('r','fixture/repo','o','a')");s.run("INSERT OR IGNORE INTO policies(repository_id,enabled,task_concurrency) VALUES('r',1,2)");
+ s.run("INSERT OR IGNORE INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','fixture','bot_account',NULL,'{}','now')");s.run("INSERT OR IGNORE INTO repositories VALUES('r','fixture/repo','o','a')");s.run("INSERT OR IGNORE INTO policies(repository_id,enabled,task_concurrency) VALUES('r',1,2)");
  const create=(id,priority='P2',status='queued')=>{s.run("INSERT INTO tasks(id,repository_id,kind,status,summary,input,priority,created_at,updated_at) VALUES(?,'r','task.request',?,?,'{}',?,?,?)",id,status,id,priority,new Date().toISOString(),new Date().toISOString());return s.get('SELECT * FROM tasks WHERE id=?',id);};
  return {s,key,create,records:new TaskRecords(s)};
 }

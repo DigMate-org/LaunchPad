@@ -255,9 +255,9 @@ async function createRealGitHubFixture(t, { app = false, installationPermissions
   if (app) {
     const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
     const pem = privateKey.export({ type: 'pkcs1', format: 'pem' }).toString();
-    store.run('INSERT INTO accounts VALUES(?,?,?,?,?,?)', 'a', 'fixture-app', 'github_app', '77', store.secrets.seal({ private_key: pem }, 'account:a'), 'now');
+    store.run('INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES(?,?,?,?,?,?)', 'a', 'fixture-app', 'github_app', '77', store.secrets.seal({ private_key: pem }, 'account:a'), 'now');
   } else {
-    store.run('INSERT INTO accounts VALUES(?,?,?,?,?,?)', 'a', 'fixture', 'bot_account', null, store.secrets.seal({ token: 'fixture-token' }, 'account:a'), 'now');
+    store.run('INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES(?,?,?,?,?,?)', 'a', 'fixture', 'bot_account', null, store.secrets.seal({ token: 'fixture-token' }, 'account:a'), 'now');
   }
   store.run("INSERT INTO repositories VALUES('101','fixture/repo','10','a')");
   store.run("INSERT INTO policies(repository_id,enabled,development_enabled,capability_ceiling,test_command) VALUES('101',1,1,'develop','exit 1')");

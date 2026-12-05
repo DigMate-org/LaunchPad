@@ -14,7 +14,7 @@ import { rolePool, roleTemplate, systemInstructions } from '../../../../dist/rol
 function createStore(t) {
   const store = new Store(':memory:', Buffer.alloc(32, 7));
   t.after(() => store.close());
-  store.run("INSERT INTO accounts VALUES('acct-1','fixture-app','github_app','42',?,'now')", store.secrets.seal({ token: 'ghs_fixture' }, 'account:acct-1'));
+  store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('acct-1','fixture-app','github_app','42',?,'now')", store.secrets.seal({ token: 'ghs_fixture' }, 'account:acct-1'));
   store.run("INSERT INTO repositories VALUES('101','acme/demo','10','acct-1')");
   store.run("INSERT INTO policies(repository_id,enabled,capability_ceiling) VALUES('101',1,'develop')");
   store.run("INSERT INTO github_actors(account_id,actor_id,login,updated_at) VALUES('acct-1','9001','acme-bot[bot]','now')");
