@@ -298,55 +298,7 @@ function installedBadges(row) {
   badges.push(permissionBadge(row));
   return badges;
 }
-// GitHub's own wording for App permissions, shared by the project list and the App permission check.
-const permissionNames = { contents: 'Contents', issues: 'Issues', pull_requests: 'Pull requests', statuses: 'Commit statuses', actions: 'Actions', checks: 'Checks', metadata: 'Metadata', workflows: 'Workflows' };
-// What GitHub needs before an event can be ticked. Workflow run is easy to mistake for the Workflows permission, which
-// only lets an App edit .github/workflows files (a PR changing workflows needs it, Actions failure analysis does not).
-const eventPermissionNotes = {
-  workflow_run: '这是事件订阅，不是 Workflows 权限：GitHub 只要求 App 至少有 Actions「Read-only」，不需要 Workflows；App 没有 Actions 权限时这个选项不会出现，先补 Actions。',
-  check_run: 'GitHub 要求 App 至少有 Checks「Read-only」权限。',
-  check_suite: 'GitHub 要求 App 至少有 Checks「Read-only」权限。',
-  status: 'GitHub 要求 App 至少有 Commit statuses「Read-only」权限。',
-  push: 'GitHub 要求 App 至少有 Contents「Read-only」权限。',
-  release: 'GitHub 要求 App 至少有 Contents「Read-only」权限。',
-};
-// GitHub's names for the webhook events under Permissions & events → Subscribe to events.
-const eventNames = { issues: 'Issues', pull_request: 'Pull request', issue_comment: 'Issue comment', pull_request_review: 'Pull request review', pull_request_review_comment: 'Pull request review comment', check_run: 'Check run', check_suite: 'Check suite', status: 'Status', workflow_run: 'Workflow run', push: 'Push', release: 'Release' };
-const accessNames = { read: 'Read-only', write: 'Read and write', admin: 'Admin' }, roleNames = { read: 'Read', triage: 'Triage', write: 'Write' };
-// Access gaps (access_gaps) name the features they stop; src/app/access.ts holds what each feature needs.
-// The values are dictionary keys so the visible chip and its title read in the console's language (#527).
-const featureNames = { review: 'projects.list.gap.feature.review', review_threads: 'projects.list.gap.feature.review_threads', development: 'projects.list.gap.feature.development', ci_reads: 'projects.list.gap.feature.ci_reads', ci_checks: 'projects.list.gap.feature.ci_checks', board: 'projects.list.gap.feature.board', release: 'projects.list.gap.feature.release', ci_changes: 'projects.list.gap.feature.ci_changes', actions_failures: 'projects.list.gap.feature.actions_failures', actions_dispatch: 'projects.list.gap.feature.actions_dispatch' };
-const featureName = feature => featureNames[feature] ? t(featureNames[feature]) : feature;
-const featureImpact = {
-  review: '读不到代码或发不出检视意见', review_threads: '检视照常发布，但作者修复后的行内意见不会自动关闭', development: '推不了分支、开不了或更新不了 PR', ci_reads: '任务看不到 Actions、检查和提交状态',
-  ci_checks: '控制台任务列表与详情收不到或读不到检查状态',
-  board: '采集不到看板数据', release: '打不了标签、写不了 Release、重跑不了发布运行', ci_changes: '推不了改动 .github/workflows 的 bot 分支，这类 PR 开不出来',
-  actions_failures: '无法读取运行并生成失败事件',
-  actions_dispatch: '定时任务、管理助手和飞书群触发不了工作流（例如定时触发 Nightly）',
-};
-// What a missing event stops, in the words of the triggers it carries (src/review/queue.ts, src/actions).
-const eventImpact = {
-  issues: '新 Issue 不检视，编辑后不重新检视，加开发标签不会开始开发，关闭后相关任务不会自动取消',
-  issue_comment: 'Issue 和 PR 下的评论不会触发检视跟进', pull_request: 'PR 打开、转为可检视、推送新提交或编辑后不检视，关闭后相关任务不会自动取消',
-  pull_request_review: '提交 PR 检视意见后不会触发跟进', pull_request_review_comment: 'PR 行内评论和回复不会触发跟进',
-  check_run: '控制台任务列表与详情收不到实时的 GitHub Actions 作业检查推送，PR 作业级检查失败也无法实时唤醒',
-  check_suite: '控制台与 PR 检查失败分析收不到套组级检查推送（如 startup_failure 或无作业检查的失败）',
-  status: '控制台任务列表与详情收不到实时的提交状态检查推送',
-  workflow_run: '默认分支和版本标签上的失败运行不会生成排查事件，且绑定 workflow_run 的看板扩展不会自动触发',
-  push: '绑定 push 的看板扩展不会在分支推送时自动触发',
-  release: '绑定 release 的看板扩展不会在发布事件时自动触发',
-};
 const gapLabels = { permission: 'projects.list.gap.kind.permission', role: 'projects.list.gap.kind.role', event: 'projects.list.gap.kind.event', account: 'projects.list.gap.kind.account' };
-// Whether a stopped feature is in use on this row: on, off, or run by hand (releases and CI change PRs have no switch).
-function featureState(row, feature) {
-  const active = !!row.enabled, on = { review: row.review_enabled, review_threads: row.review_enabled, development: row.development_enabled, ci_reads: row.review_enabled || row.development_enabled,
-    ci_checks: row.review_enabled || row.development_enabled, board: row.board_enabled, actions_failures: row.actions_failures_enabled }[feature];
-  if (feature === 'release' || feature === 'ci_changes') return row.registered === false ? 'off' : 'manual';
-  // Starting a workflow has no switch: an agent does it when a schedule, a person or a group asks.
-  if (feature === 'actions_dispatch') return active ? 'manual' : 'off';
-  return feature === 'board' ? on ? 'on' : 'off' : active && on ? 'on' : 'off';
-}
-const stateNames = { on: '已开启', off: '未开启', manual: '手动使用时' };
 function gapWhat(gap) {
   if (gap.kind === 'permission') return t('projects.list.gap.permission', { permission: permissionNames[gap.name] || gap.name,
     required: accessNames[gap.required] || gap.required, current: gap.current ? accessNames[gap.current] || gap.current : t('projects.list.gap.no_access') });
@@ -354,18 +306,11 @@ function gapWhat(gap) {
   if (gap.kind === 'role') return t('projects.list.gap.role', { required: roleNames.write, current: roleNames[gap.current] || gap.current || t('projects.list.gap.role_none') });
   return t('projects.list.gap.account');
 }
-function gapHow(gap, row) {
-  const owner = row.owner_login ? `（${row.owner_login}）` : '';
-  if (gap.kind === 'permission') return `GitHub App 管理员在 App 设置的 Permissions & events 中把 ${permissionNames[gap.name] || gap.name} 设为「${accessNames[gap.required] || gap.required}」并保存；新增权限要由安装所有者${owner}在 GitHub 的安装设置里接受。App 已经有这项权限时，只需接受安装上的待批准变更。`;
-  if (gap.kind === 'event') return `GitHub App 管理员在 App 设置的 Permissions & events → Subscribe to events 勾选 ${eventNames[gap.name] || gap.name} 并保存。${eventPermissionNotes[gap.name] || ''}GitHub 只在新增权限时要求安装所有者批准；App 已经勾选但这里仍显示未订阅时，到安装设置接受待批准的变更。`;
-  if (gap.kind === 'role') return '在仓库 Settings → Collaborators and teams 把机器人账号的角色改为 Write 或更高。';
-  return '这些功能只用 GitHub App 安装令牌。在「系统初始化」创建 GitHub App 并安装到这个仓库，项目改用该 App 账号后才能使用。';
+function gapHow(gap) {
+  return t(gap.kind === 'role' ? 'github_gaps.role_how' : 'github_gaps.account_how');
 }
 function gapImpact(gap, row) {
-  const used = gap.features.map(feature => `${featureName(feature)}（${stateNames[featureState(row, feature)]}）`).join('、');
-  if (!gap.features.length) return '接入基线要求这一级别；各功能目前用到的级别已经满足，暂不影响使用。';
-  if (gap.kind === 'event') return `${eventImpact[gap.name] || '相关触发不会到达'}。涉及：${used}。`;
-  return gap.features.map(feature => `${featureName(feature)}（${stateNames[featureState(row, feature)]}）：${featureImpact[feature] || '无法使用'}`).join('；') + '。';
+  return githubGapImpact([gap], row);
 }
 function gapSummary(gap) {
   const names = gap.features.map(featureName).join(t('projects.list.gap.features'));
@@ -396,16 +341,29 @@ function warningIcon() {
 const accessView = document.createElement('dialog'); accessView.className = 'access-dialog'; accessView.setAttribute('aria-labelledby', 'access-gap-title');
 document.body.append(accessView);
 function openAccessGaps(row) {
-  const title = element('h2', '权限与事件缺口 · ' + row.full_name); title.id = 'access-gap-title';
-  const list = element('ol', '', 'access-gaps');
-  for (const gap of row.access_gaps) {
-    const item = element('li', ''), facts = element('dl', '');
-    for (const [term, text] of [['缺少', gapWhat(gap)], ['怎么操作', gapHow(gap, row)], ['会影响什么', gapImpact(gap, row)]]) facts.append(element('dt', term), element('dd', text));
-    item.append(facts); list.append(item);
+  const title = element('h2', t('github_gaps.dialog_title', { repository: row.full_name })); title.id = 'access-gap-title';
+  const appGaps = row.access_gaps.filter(gap => ['permission', 'event'].includes(gap.kind));
+  const otherGaps = row.access_gaps.filter(gap => !['permission', 'event'].includes(gap.kind));
+  const nodes = [title, element('p', t('github_gaps.dialog_intro'), 'muted')];
+  const guidance = githubGapGuidance(appGaps, {
+    row, appPermissionsUrl: row.app_permissions_url, installationId: row.installation_id,
+    targetType: row.installation_target_type, targetLogin: row.installation_target_login || row.owner_login,
+    githubHost: row.github_host, recheck: 'sync',
+  });
+  if (guidance) nodes.push(guidance);
+  if (otherGaps.length) {
+    const list = element('ol', '', 'access-gaps');
+    for (const gap of otherGaps) {
+      const item = element('li', ''), facts = element('dl', '');
+      for (const [key, text] of [['missing', gapWhat(gap)], ['how', gapHow(gap)], ['impact', gapImpact(gap, row)]])
+        facts.append(element('dt', t('github_gaps.fact_' + key)), element('dd', text));
+      item.append(facts); list.append(item);
+    }
+    nodes.push(list);
   }
-  const close = button('关闭', () => accessView.close(), 'quiet'), actions = element('div', '', 'actions');
-  actions.append(close);
-  accessView.replaceChildren(title, element('p', '对照所有功能检查，未开启的功能也列出。改完后点「同步安装列表」重新读取。', 'muted'), list, actions);
+  const close = button(t('github_gaps.close'), () => accessView.close(), 'quiet'), actions = element('div', '', 'actions');
+  actions.append(close); nodes.push(actions);
+  accessView.replaceChildren(...nodes);
   accessView.showModal(); close.focus();
 }
 // #544 review: the permission column names its state instead of being empty. A grant that was never read (null) or whose

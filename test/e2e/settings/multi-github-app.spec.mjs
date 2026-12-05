@@ -343,9 +343,12 @@ test('trusted organization admin self-service GitHub App creation, self-start ac
     await page.getByTestId('org-app-check-perm-btn').click();
     const orgPermResult = page.getByTestId('org-app-perm-result');
     await expect(orgPermResult).toContainText('检视和开发所需的 App 权限和事件订阅齐全。');
-    await expect(orgPermResult).toContainText('Workflows：改为「Read and write」（当前「No access」），CI 工作流改动需要');
-    await expect(orgPermResult).toContainText('Subscribe to events：勾选 Push，看板需要');
-    await expect(orgPermResult).toContainText('Subscribe to events：勾选 Release，看板需要');
+    await expect(orgPermResult).toContainText('Workflows：设为可读写（Read and write）；当前没有这项权限（No access）');
+    await expect(orgPermResult).toContainText('推不了改动 .github/workflows 的 bot 分支，这类 PR 开不出来');
+    await expect(orgPermResult).toContainText('Subscribe to events：勾选 Push');
+    await expect(orgPermResult).toContainText('Subscribe to events：勾选 Release');
+    await expect(orgPermResult).toContainText('绑定 push 的看板扩展不会在分支推送时自动触发');
+    await expect(orgPermResult).toContainText('Accept new permissions');
     await expect(orgPermResult.getByRole('link', { name: '打开 App 的 Permissions & events' })).toHaveAttribute(
       'href',
       'https://github.com/organizations/fixture/settings/apps/fixture-own-bot/permissions',

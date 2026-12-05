@@ -22,6 +22,7 @@ import { secretAccess } from '../projects/secret-access.js';
 import { accountActorSummary } from '../github/mentions.js';
 import { accountMigrationTargets, accountRegisteredProjects, projectAccountSummary, repositoryAccountCandidates } from './account-switch.js';
 import { accountScopeSummary, deleteAccountRecord } from './account-scope.js';
+import { accountAppPermissionsUrl } from './github-links.js';
 
 export const publicUser = (row: Row) => ({ id: row.id, username: row.username, role: row.role, active: !!row.active });
 // A user created by signing in with GitHub has no local password: the column is NOT NULL, so it carries this sentinel
@@ -136,6 +137,7 @@ export function accountView(store: Store, row: Row): Json {
   const actor = accountActorSummary(store, String(row.id), String(row.type || ''));
   return { id: row.id, name: row.name, type: row.type, app_id: row.app_id,
     actor_login: actor.actor_login, app_slug: actor.app_slug,
+    app_permissions_url: accountAppPermissionsUrl(store, row) || null,
     ...accountScopeSummary(store, row),
     credentials_configured: !!(secret.private_key || secret.token), created_at: row.created_at,
     endpoints: store.all('SELECT id,secret FROM endpoints WHERE account_id=?', row.id).map(e => ({

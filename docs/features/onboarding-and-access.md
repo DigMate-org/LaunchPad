@@ -24,7 +24,7 @@
 首次登录后（未登记任何账号时自动进入），或在「全局设置 → 公网与外部接入」点击「重新运行初始化向导」（`#/settings/onboarding`），超级管理员按七步完成整套部署接入：
 
 1. **公网 HTTPS 入口**：准备唯一 HTTPS 域名（控制台、登录、GitHub 回调与 Webhook 共用业务端口 `8791`）。可选自建 HTTPS 反向代理或内置 Cloudflare Tunnel（粘贴 token 或完整 `cloudflared` 命令，路由指向 `http://webhook:8791`），点击「检查并使用」校验本实例归属后生效。
-2. **仓库 GitHub App**：选用已登记 App 或通过 manifest 创建新 App（默认仅申请完整仓库级权限 `contents`、`issues`、`pull_requests`、`statuses`、`actions`、`checks`、`workflows` 写及 `metadata` 读，不申请组织级权限；订阅 `issues`、`pull_request`、`issue_comment`、`pull_request_review`、`pull_request_review_comment`、`check_run`、`check_suite`、`status`、`workflow_run`、`push`、`release`，新建后无权限或事件缺口；运行时令牌仍按需最小授权，仅 bot PR 推送涉及 `.github/workflows/` 的分支前按需申请 `workflows: write`）。已有 App 可随时使用「检查权限和事件订阅」核对基线与扩展功能缺项并按提示补齐。
+2. **仓库 GitHub App**：选用已登记 App 或通过 manifest 创建新 App（默认仅申请完整仓库级权限 `contents`、`issues`、`pull_requests`、`statuses`、`actions`、`checks`、`workflows` 写及 `metadata` 读，不申请组织级权限；订阅 `issues`、`pull_request`、`issue_comment`、`pull_request_review`、`pull_request_review_comment`、`check_run`、`check_suite`、`status`、`workflow_run`、`push`、`release`，新建后无权限或事件缺口；运行时令牌仍按需最小授权，仅 bot PR 推送涉及 `.github/workflows/` 的分支前按需申请 `workflows: write`）。已有 App 可随时使用「检查权限和事件订阅」核对基线与扩展功能缺项。权限检查结果、全局「GitHub 连接」展开区和项目缺口对话框使用同一套指引：先说清实际影响，再由 App 所有者在 `Permissions & events` 修改并保存；提高或新增权限时，各安装的组织或个人管理员还需点 `Review request` → `Accept new permissions`，只补事件则保存后即生效；最后回控制台重新检查或同步。能确认地址时提供 App 与安装配置页直达链接，否则显示 GitHub 页面路径。
 3. **GitHub 用户登录**：使用**独立的 OAuth App**（不复用仓库 GitHub App），填写 Homepage URL 与 `<统一入口>/auth/github/callback`，填入 Client ID 与 Client Secret 后启用。
 4. **安装到 GitHub 账号**：输入组织名、个人账号名或仓库链接解析目标账号，跳转到 GitHub 定向安装页选择仓库范围，返回后点击「重新检查安装」。
 5. **配置模型**：添加部署共享模型（可设置供应商名称和接口协议，名称留空时取地址主机名、重名自动加序号；支持「获取模型列表」与「测试模型」），保存为一个独立的供应商。

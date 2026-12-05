@@ -22,32 +22,17 @@ function permissionCheckError(err){
   return t('permissions.check_failed_unknown');
 }
 function permissionReport(report){
-  const rows=[],name=item=>permissionNames[item.permission]||item.permission,
-    joined=list=>list.join(t('permissions.list_separator')),
-    events=list=>joined(list.map(event=>eventNames[event]||event)),
-    features=gap=>joined(gap.features.map(feature=>translatedOr('permissions.feature.'+feature,featureNames[feature]||feature))),
-    current=value=>value?(accessNames[value]||value):t('permissions.no_access'),
-    note=gap=>{const text=translatedOr('permissions.event_note.'+gap.name,null);return text?t('permissions.event_note_suffix',{note:text}):'';};
-  const appEvents=report.app.missing_events||[],featureGaps=report.app.feature_gaps||[],baseline=!report.app.missing.length&&!appEvents.length;
+  const rows=[],appEvents=report.app.missing_events||[],featureGaps=report.app.feature_gaps||[],baseline=!report.app.missing.length&&!appEvents.length;
   const settings=()=>githubLinkElement(t('permissions.open_settings'),report.app.settings_url);
   if(baseline&&!featureGaps.length)return [element('p',t('permissions.all_complete'),'view-success'),settings()];
-  if(!baseline){
-    const list=element('ul','');
-    for(const item of report.app.missing)list.append(element('li',t('permissions.missing_permission_item',
-      {permission:name(item),required:accessNames[item.required]||item.required,current:current(item.current)})));
-    if(appEvents.length)list.append(element('li',t('permissions.missing_events_item',{events:events(appEvents)})));
-    rows.push(element('p',t('permissions.missing_intro')),list);
-  }else rows.push(element('p',t('permissions.baseline_ok'),'view-success'));
-  // Only some features need these; they never fail the baseline check, but the project list flags them on every repository.
-  if(featureGaps.length){
-    const list=element('ul','');
-    for(const gap of featureGaps)list.append(element('li',gap.kind==='permission'
-      ?t('permissions.feature_permission_item',{permission:permissionNames[gap.name]||gap.name,required:accessNames[gap.required]||gap.required,
-        current:current(gap.current),features:features(gap)})
-      :t('permissions.feature_event_item',{event:eventNames[gap.name]||gap.name,features:features(gap),note:note(gap)})));
-    rows.push(element('p',t('permissions.features_intro')),list);
-  }
-  rows.push(settings(),element('p',t('permissions.recheck_hint'),'muted'));return rows;
+  if(baseline)rows.push(element('p',t('permissions.baseline_ok'),'view-success'));
+  const gaps=Array.isArray(report.app.gaps)?report.app.gaps:[
+    ...report.app.missing.map(item=>({kind:'permission',name:item.permission,required:item.required,current:item.current,features:[]})),
+    ...appEvents.map(name=>({kind:'event',name,features:[]})),...featureGaps,
+  ];
+  const guidance=githubGapGuidance(gaps,{appPermissionsUrl:report.app.settings_url,recheck:'check'});
+  if(guidance)rows.push(guidance);else rows.push(settings(),element('p',t('permissions.recheck_hint'),'muted'));
+  return rows;
 }
 function appPermissionCheck(account){
   const box=element('div','','permission-check'),result=element('div','','permission-result');result.setAttribute('role','status');

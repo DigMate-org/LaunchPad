@@ -83,5 +83,5 @@
 具备开发交付权限的任务（包括控制台/管理助手新建的开发任务、Issue 自动开发任务以及 Manager 派发的 bot PR 修订任务）均可按正常 PR 流程修改 `.github/workflows/`，不再需要单独的任务级控制台强制确认；`github_write` 工具仍禁止直接写入工作流文件：
 
 1. bot 在项目电脑内按仓库实际技术栈与脚本修改 workflow（涉及 `.github/workflows/` 或门禁设计时自动附带内置 `layered-ci-gates` Skill），经过自主验证与独立 QA 后提交候选快照。
-2. 发布阶段当候选改动实际涉及 `.github/workflows/` 时，控制面仅在推送该 bot 分支前自动在 GitHub App 安装令牌中按需申请 `workflows: write` 权限；若 GitHub App 安装未开通 `Workflows: Read and write`，任务会停在 `waiting_permission` 并给出清晰的 `github_workflows_permission_missing` 权限开通提示。
+2. 发布阶段当候选改动实际涉及 `.github/workflows/` 时，控制面仅在推送该 bot 分支前自动在 GitHub App 安装令牌中按需申请 `workflows: write` 权限；若 GitHub App 安装未开通 `Workflows: Read and write`，任务会停在 `waiting_permission` 并给出 `github_workflows_permission_missing` 指引：App 所有者先在 `Permissions & events` 设置权限并保存，安装管理员再接受新权限，完成后回控制台同步并重试。
 3. CI 改动必须由人类维护者在 GitHub 检视并合并 PR 后才在默认分支生效（控制面 `github_write` 永不直接写 `.github/workflows/`，且即使在 `auto_merge_policy=allow_all` 下也强制拒绝合并或入队包含 `.github/workflows/` 改动的 PR）。

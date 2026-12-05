@@ -552,11 +552,14 @@ test('the project list marks reduced permissions, refreshes stale ones once, and
   // Actions failure analysis is off here, and its missing event is still reported.
   assert.deepEqual([permission(actionsRow).textContent, permission(actionsRow).hidden], ['事件未订阅', false]); assert.ok(permission(actionsRow).classList.contains('status-info'));
   permission(actionsRow).listeners.click[0]();
-  const view = page.run('accessView'), facts = view.querySelectorAll('dd').map(dd => dd.textContent);
-  assert.equal(view.open, true); assert.deepEqual(view.querySelectorAll('dt').map(dt => dt.textContent), ['缺少', '怎么操作', '会影响什么']);
-  assert.equal(facts[0], '未订阅事件 Workflow run');
-  assert.match(facts[1], /Subscribe to events 勾选 Workflow run/);
-  assert.equal(facts[2], '默认分支和版本标签上的失败运行不会生成排查事件，且绑定 workflow_run 的看板扩展不会自动触发。涉及：Actions 失败分析（未开启）。');
+  const view = page.run('accessView');
+  assert.equal(view.open, true); assert.deepEqual(view.querySelectorAll('dt'), []);
+  const requirements = view.querySelectorAll('.github-gap-requirements > li').map(item => item.textContent);
+  assert.deepEqual(requirements, ['Subscribe to events：勾选 Workflow run']);
+  const steps = view.querySelectorAll('.github-gap-steps > li').map(item => item.querySelector('p')?.textContent || item.textContent);
+  assert.equal(steps.length, 2); assert.match(steps[0], /保存后即生效，不必再接受新权限/); assert.match(steps[1], /同步安装列表/);
+  assert.ok(!steps.some(step => /Review request|Accept new permissions/.test(step)));
+  assert.equal(view.querySelector('.github-gap-impact p').textContent, '默认分支和版本标签上的失败运行不会生成排查事件，且绑定 workflow_run 的看板扩展不会自动触发（涉及：Actions 失败分析（未开启））。');
   view.close();
   assert.ok(removed.querySelectorAll('.status').some(chip => chip.textContent === '已移出安装'));
   for (const line of [removed, first, third]) {
@@ -572,7 +575,9 @@ test('the project list marks reduced permissions, refreshes stale ones once, and
   assert.match(permission(third).title, /未订阅事件 Pull request review/);
   // A gap the opened dialog explains per feature, naming whether each is on, off or used by hand.
   permission(third).listeners.click[0]();
-  assert.equal(page.run('accessView').querySelectorAll('dd')[2].textContent, '发版本（手动使用时）：打不了标签、写不了 Release、重跑不了发布运行；触发 Actions 工作流（手动使用时）：定时任务、管理助手和飞书群触发不了工作流（例如定时触发 Nightly）。');
+  const impact = page.run('accessView').querySelector('.github-gap-impact p').textContent;
+  assert.ok(impact.includes('发版本（手动使用时）：打不了标签、写不了 Release、重跑不了发布运行；触发 Actions 工作流（手动使用时）：定时任务、管理助手和飞书群触发不了工作流（例如定时触发 Nightly）'));
+  assert.ok(impact.includes('提交 PR 检视意见后不会触发跟进（涉及：检视（已开启）、开发（未开启））'));
   page.run('accessView').close();
   // The five-second task refresh reads the list again but leaves permission badges alone.
   page.requests.length = 0; listing = listing.map(r => ({ ...r, access_gaps: [], permissions_stale: false, running_tasks: 2 })); const badge = permission(first);

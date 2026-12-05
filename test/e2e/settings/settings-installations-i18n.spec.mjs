@@ -36,6 +36,14 @@ const report = {
     slug: 'fixture-app', owner: 'fixture',
     missing: [{ permission: 'actions', required: 'write', current: null }, { permission: 'statuses', required: 'write', current: 'read' }],
     missing_events: ['issue_comment', 'pull_request_review'],
+    gaps: [
+      { kind: 'permission', name: 'actions', required: 'write', current: null, features: ['ci_reads', 'board', 'release', 'actions_failures', 'actions_dispatch'] },
+      { kind: 'permission', name: 'statuses', required: 'write', current: 'read', features: ['ci_reads', 'ci_checks'] },
+      { kind: 'event', name: 'issue_comment', features: ['review', 'development'] },
+      { kind: 'event', name: 'pull_request_review', features: ['review', 'development'] },
+      { kind: 'permission', name: 'workflows', required: 'write', current: null, features: ['ci_changes'] },
+      { kind: 'event', name: 'workflow_run', features: ['actions_failures'] },
+    ],
     feature_gaps: [{ kind: 'permission', name: 'workflows', required: 'write', current: null, features: ['ci_changes'] },
       { kind: 'event', name: 'workflow_run', features: ['actions_failures'] }],
     settings_url: 'https://github.com/organizations/fixture/settings/apps/fixture-app/permissions'
@@ -66,6 +74,7 @@ async function stubArchive(page, accountId = 'acc-1') {
       app_id: '123',
       actor_login: null,
       app_slug: 'fixture-app',
+      app_permissions_url: 'https://github.com/organizations/fixture/settings/apps/fixture-app/permissions',
       scope_owner_id: null,
       scope_owner_login: null,
       created_by: null,
@@ -109,7 +118,11 @@ async function stubArchive(page, accountId = 'acc-1') {
         scope_version: 2,
         permissions_version: 1,
         evidence: archive.evidence,
-        access_gaps: null,
+        access_gaps: [
+          { kind: 'permission', name: 'workflows', required: 'write', current: null, features: ['ci_changes'] },
+          { kind: 'event', name: 'push', features: ['board'] },
+          { kind: 'event', name: 'release', features: ['board'] },
+        ],
         permissions_checked_at: at,
         permissions_stale: false,
         repository_count: 1,
@@ -176,6 +189,15 @@ test('English 界面：统一 GitHub 连接页与展开安装档案不再出现�
     // Expand all 3 levels (Bot -> Organization -> Repository + installation archive evidence).
     await panel(page).getByTestId('github-toggle-all').click();
     await expect(panel(page)).toContainText('Installation archive & evidence');
+    const orgGuide = panel(page).locator('.gh-org-drawer').getByTestId('github-gap-guidance');
+    await expect(orgGuide).toContainText('The bot cannot push branches that change .github/workflows, so it cannot open those PRs');
+    await expect(orgGuide).toContainText('Board extensions bound to push do not trigger automatically when a branch is pushed');
+    await expect(orgGuide).toContainText('Board extensions bound to release do not trigger automatically when a release is published');
+    await expect(orgGuide).toContainText('Workflows: set to Read and write (currently No access)');
+    await expect(orgGuide).toContainText('Review request');
+    await expect(orgGuide).toContainText('Accept new permissions');
+    await expect(orgGuide.getByRole('link', { name: "Open the App's Permissions & events" })).toHaveAttribute('href', 'https://github.com/organizations/fixture/settings/apps/fixture-app/permissions');
+    await expect(orgGuide.getByRole('link', { name: 'Open the fixture-org installation settings' })).toHaveAttribute('href', 'https://github.com/organizations/fixture-org/settings/installations/77');
     for (const [width, height] of viewports) {
       await page.setViewportSize({ width, height });
       await expect(panel(page).getByText('正在加载…')).toHaveCount(0);
@@ -199,12 +221,18 @@ test('English 界面：统一 GitHub 连接页与展开安装档案不再出现�
     const widget = panel(page).locator('.permission-check').first();
     await widget.getByRole('button', { name: 'Check permissions and events', exact: true }).click();
     const result = widget.locator('.permission-result');
-    await expect(result).toContainText('Actions: set to "Read and write" (currently "No access")');
-    await expect(result).toContainText('Subscribe to events: tick Issue comment, Pull request review (without them, comments, reviews and review replies do not trigger a review)');
+    await expect(result).toContainText('Actions: set to Read and write (currently No access)');
+    await expect(result).toContainText('Subscribe to events: tick Issue comment');
+    await expect(result).toContainText('Subscribe to events: tick Pull request review');
+    await expect(result).toContainText('Comments on Issues and PRs do not trigger review follow-up');
     // A feature gap usually names one feature, so the sentence has to read as well for one as for many.
-    await expect(result).toContainText('Workflows: set to "Read and write" (currently "No access"); needed for CI workflow changes');
-    await expect(result).toContainText('Subscribe to events: tick Workflow run; needed for Actions failure analysis. This is an event subscription, not the Workflows permission');
-    await expect(result).toContainText("Open the App's Permissions & events");
+    await expect(result).toContainText('Workflows: set to Read and write (currently No access)');
+    await expect(result).toContainText('The bot cannot push branches that change .github/workflows, so it cannot open those PRs');
+    await expect(result).toContainText('Subscribe to events: tick Workflow run');
+    await expect(result).toContainText('This is an event subscription, not the Workflows permission');
+    await expect(result).toContainText('Review request');
+    await expect(result).toContainText('Accept new permissions');
+    await expect(result.getByRole('link', { name: "Open the App's Permissions & events" })).toHaveAttribute('href', report.app.settings_url);
     expect(cjkWords(await result.innerText()), 'Chinese text left in the English permission report').toEqual([]);
     // Measure widths with the full tree and permission report open.
     for (const [width, height] of viewports) {
@@ -238,7 +266,7 @@ test('English 界面：安装档案详情不再出现中文', async ({ page }) =
     // The App section's check opens an English report here too, and the control that queues a re-sync still works.
     const widget = panel(page).locator('.permission-check').first();
     await widget.getByRole('button', { name: 'Check permissions and events', exact: true }).click();
-    await expect(widget.locator('.permission-result')).toContainText('Actions: set to "Read and write" (currently "No access")');
+    await expect(widget.locator('.permission-result')).toContainText('Actions: set to Read and write (currently No access)');
     expect(cjkWords(await widget.locator('.permission-result').innerText()), 'Chinese text left in the English detail report').toEqual([]);
     await panel(page).getByRole('button', { name: 'Re-sync' }).click();
     await expect(panel(page)).toContainText('queued');
@@ -261,10 +289,10 @@ test('English 界面：账号展开区的权限检查报告不再出现中文', 
     await expect(drawer.locator('.permission-check').getByRole('button', { name: 'Check permissions and events', exact: true })).toBeVisible();
     await drawer.locator('.permission-check button').first().click();
     const result = drawer.locator('.permission-result');
-    await expect(result).toContainText('Actions: set to "Read and write" (currently "No access")');
-    await expect(result).toContainText('Subscribe to events: tick Issue comment, Pull request review (without them, comments, reviews and review replies do not trigger a review)');
-    await expect(result).toContainText('needed for CI workflow changes');
-    await expect(result).toContainText('needed for Actions failure analysis');
+    await expect(result).toContainText('Actions: set to Read and write (currently No access)');
+    await expect(result).toContainText('Subscribe to events: tick Issue comment');
+    await expect(result).toContainText('The bot cannot push branches that change .github/workflows');
+    await expect(result).toContainText('Runs cannot be read to generate failure events');
     await expect(result).toContainText("Open the App's Permissions & events");
     expect(cjkWords(await result.innerText()), 'Chinese text left in the English account-row report').toEqual([]);
     for (const [width, height] of [[1440, 900], [390, 844]]) {
@@ -283,6 +311,15 @@ test('中文界面：统一 GitHub 连接页与安装档案详情原文清晰且
     await signIn(page, f, '/#/settings/installations');
     await expect(panel(page).locator('.side-card').first()).toBeVisible();
     await panel(page).getByTestId('github-toggle-all').click();
+    const orgGuide = panel(page).locator('.gh-org-drawer').getByTestId('github-gap-guidance');
+    await expect(orgGuide).toContainText('推不了改动 .github/workflows 的 bot 分支，这类 PR 开不出来');
+    await expect(orgGuide).toContainText('绑定 push 的看板扩展不会在分支推送时自动触发');
+    await expect(orgGuide).toContainText('绑定 release 的看板扩展不会在发布事件时自动触发');
+    await expect(orgGuide).toContainText('Workflows：设为可读写（Read and write）；当前没有这项权限（No access）');
+    await expect(orgGuide).toContainText('Review request');
+    await expect(orgGuide).toContainText('Accept new permissions');
+    await expect(orgGuide.getByRole('link', { name: '打开 fixture-org 的安装配置页' })).toHaveAttribute('href', 'https://github.com/organizations/fixture-org/settings/installations/77');
+    await expect(orgGuide).not.toContainText('缺少授权或事件：');
     for (const [width, height] of viewports) {
       await page.setViewportSize({ width, height });
       for (const word of ['机器人与组织仓库', '挂载的组织与安装', '挂载的仓库', '安装档案与授权证据', '所属账号', '状态', '最近成功同步', '查看安装详情']) {
@@ -291,18 +328,23 @@ test('中文界面：统一 GitHub 连接页与安装档案详情原文清晰且
       expect(await panel(page).innerText(), `a raw dictionary key is visible at ${width}px`).not.toContain('settings.installations.');
       expect(await panel(page).innerText(), `a raw github key is visible at ${width}px`).not.toContain('settings.github.');
     }
-    // The Chinese widget keeps its own words, byte for byte, including the punctuation of the report.
+    // The Chinese widget uses the same structured guidance and keeps GitHub's own control names in English.
     await page.setViewportSize({ width: 1440, height: 900 });
     const widget = panel(page).locator('.permission-check').first();
     await widget.getByRole('button', { name: '检查权限和事件订阅', exact: true }).click();
     const result = widget.locator('.permission-result');
-    await expect(result).toContainText('Actions：改为「Read and write」（当前「No access」）');
-    await expect(result).toContainText('Subscribe to events：勾选 Issue comment、Pull request review（缺少时评论、检视或检视回复不会触发检视）');
-    await expect(result).toContainText('App 所有者打开 Permissions & events，把下列各项改好，然后点一次「Save changes」。');
-    await expect(result).toContainText('Workflows：改为「Read and write」（当前「No access」），CI 工作流改动需要');
-    await expect(result).toContainText('Subscribe to events：勾选 Workflow run，Actions 失败分析需要。这是事件订阅，不是 Workflows 权限');
-    await expect(result).toContainText('打开 App 的 Permissions & events');
-    await expect(result).toContainText('改完后点「重新检查」。');
+    await expect(result).toContainText('Actions：设为可读写（Read and write）；当前没有这项权限（No access）');
+    await expect(result).toContainText('Subscribe to events：勾选 Issue comment');
+    await expect(result).toContainText('Subscribe to events：勾选 Pull request review');
+    await expect(result).toContainText('App 所有者打开该 App 的 Permissions & events');
+    await expect(result).toContainText('Workflows：设为可读写（Read and write）；当前没有这项权限（No access）');
+    await expect(result).toContainText('推不了改动 .github/workflows 的 bot 分支，这类 PR 开不出来');
+    await expect(result).toContainText('Subscribe to events：勾选 Workflow run');
+    await expect(result).toContainText('这是事件订阅，不是 Workflows 权限');
+    await expect(result).toContainText('Review request');
+    await expect(result).toContainText('Accept new permissions');
+    await expect(result.getByRole('link', { name: '打开 App 的 Permissions & events' })).toHaveAttribute('href', report.app.settings_url);
+    await expect(result).toContainText('回到控制台点「重新检查」');
     await page.goto(f.h.admin + '/#/settings/installations/github.com/123/77');
     await expect(panel(page).locator('table.rule-table')).toHaveCount(2);
     for (const word of ['安装档案详情', '状态', '重新同步', '最近安装事件']) await expect(panel(page)).toContainText(word);

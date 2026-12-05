@@ -82,6 +82,22 @@ function ghSplitGaps(org, account) {
   return { unread: false, baseline, optional };
 }
 
+function ghRenderGapDetails(org, account, gaps, baseline) {
+  const box = element('div', '', 'gh-gap-details' + (baseline ? ' endpoint-warning' : ''));
+  const guidance = githubGapGuidance(gaps, {
+    appPermissionsUrl: account?.app_permissions_url, installationId: org.installation_id,
+    targetType: org.target_type, targetLogin: org.target_login, githubHost: org.github_host, recheck: 'sync',
+  });
+  if (guidance) box.append(guidance);
+  const other = gaps.filter(gap => !['permission', 'event'].includes(gap.kind));
+  if (other.length) {
+    const gapText = other.map(gapWhat).join(t('settings.installations.grant_separator'));
+    const blocked = [...new Set(other.flatMap(gap => (gap.features || []).map(feature => translatedOr('permissions.feature.' + feature, featureNames[feature] || feature))))].join(t('settings.installations.grant_separator'));
+    box.append(element('p', blocked ? t('settings.github.org_gaps_detail', { gaps: gapText, features: blocked }) : t('settings.github.org_gaps_detail_only', { gaps: gapText })));
+  }
+  return box;
+}
+
 function ghGapSummaryBadge(org, account) {
   if (org.status === 'deleted') return badge(t('settings.github.gaps_historical'), 'neutral');
   const split = ghSplitGaps(org, account);
@@ -445,13 +461,7 @@ function ghRenderOrgArchiveFacts(org, account) {
   box.append(gridFacts, facts([[t('settings.installations.fact_granted'), granted || t('settings.installations.permissions_missing')]]));
   const split = ghSplitGaps(org, account);
   const shownGaps = [...split.baseline, ...split.optional];
-  if (shownGaps.length) {
-    const gapText = shownGaps.map(gapWhat).join(t('settings.installations.grant_separator'));
-    const blocked = [...new Set(shownGaps.flatMap(gap => (gap.features || []).map(feature => translatedOr('permissions.feature.' + feature, featureNames[feature] || feature))))].join(t('settings.installations.grant_separator'));
-    box.append(element('p', blocked
-      ? t('settings.github.org_gaps_detail', { gaps: gapText, features: blocked })
-      : t('settings.github.org_gaps_detail_only', { gaps: gapText }), split.baseline.length ? 'endpoint-warning' : 'muted'));
-  }
+  if (shownGaps.length) box.append(ghRenderGapDetails(org, account, shownGaps, split.baseline.length));
   if (!evidence.requester) box.append(note(t('settings.installations.requester_note')));
   if (org.error) box.append(element('p', t('settings.installations.sync_error', { message: org.error }), 'view-error'));
   return box;
@@ -512,13 +522,7 @@ function ghRenderOrgTable(account, orgs, options) {
       } else {
         const split = ghSplitGaps(org, account);
         const shownGaps = [...split.baseline, ...split.optional];
-        if (shownGaps.length) {
-          const gapText = shownGaps.map(gapWhat).join(t('settings.installations.grant_separator'));
-          const blocked = [...new Set(shownGaps.flatMap(gap => (gap.features || []).map(feature => translatedOr('permissions.feature.' + feature, featureNames[feature] || feature))))].join(t('settings.installations.grant_separator'));
-          drawer.append(element('p', blocked
-            ? t('settings.github.org_gaps_detail', { gaps: gapText, features: blocked })
-            : t('settings.github.org_gaps_detail_only', { gaps: gapText }), split.baseline.length ? 'endpoint-warning' : 'muted'));
-        }
+        if (shownGaps.length) drawer.append(ghRenderGapDetails(org, account, shownGaps, split.baseline.length));
       }
       detailTd.replaceChildren(drawer);
     };

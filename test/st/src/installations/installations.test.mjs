@@ -17,6 +17,7 @@ import { Workspace } from '../../../../dist/agent/workspace.js';
 import { Redactor } from '../../../../dist/agent/common.js';
 import { command } from '../../../../runner/command.mjs';
 import { appEvents } from '../../../../dist/github/client.js';
+import { installationSettingsUrl } from '../../../../dist/app/github-links.js';
 
 const installation = { id: 77, account: { id: 10, login: 'fixture', type: 'Organization' } };
 const added = (...ids) => ({ action: 'added', installation, repository_selection: 'all', repositories_removed: [],
@@ -355,6 +356,25 @@ test('a task read token reaches runner commands only as GH_TOKEN and GITHUB_TOKE
   assert.equal(JSON.parse(readFileSync(join(dir, 'agent', 'token-replies', `${id}.json`), 'utf8')).token, token);
 });
 
+test('GitHub guidance links preserve the App origin and installation target', () => {
+  const app = { html_url: 'https://github.example.com/apps/fixture-app' };
+  assert.equal(installationSettingsUrl(app, { type: 'Organization', login: 'fixture org' }, 7),
+    'https://github.example.com/organizations/fixture%20org/settings/installations/7');
+  assert.equal(installationSettingsUrl(app, { type: 'User', login: 'someone' }, 8), 'https://github.example.com/settings/installations/8');
+  assert.equal(installationSettingsUrl(app, { type: null, login: 'fixture' }, 7), '');
+  assert.equal(installationSettingsUrl(app, { type: 'Organization', login: 'fixture' }, null), '');
+});
+
+test('console installation links require a complete target and keep a non-github.com host', () => {
+  const page = loadConsole(['static/app.js', 'static/views.js']);
+  const link = options => page.run(`githubGapInstallationUrl(${JSON.stringify(options)})`);
+  assert.equal(link({ installationId: '7', targetType: 'Organization', targetLogin: 'fixture-org', githubHost: 'github.example.com' }),
+    'https://github.example.com/organizations/fixture-org/settings/installations/7');
+  assert.equal(link({ installationId: '8', targetType: 'User', targetLogin: 'someone', githubHost: 'github.com' }), 'https://github.com/settings/installations/8');
+  assert.equal(link({ installationId: '8', targetType: null, targetLogin: 'someone' }), '');
+  assert.equal(page.run("githubGapSafeUrl('javascript:alert(1)')"), '');
+});
+
 test('the global permission check measures only the App definition and keeps its GitHub settings link', async t => {
   const full = { contents: 'write', issues: 'write', pull_requests: 'write', statuses: 'write', actions: 'write', checks: 'write', metadata: 'read' };
   const events = ['issues', 'pull_request', 'issue_comment', 'pull_request_review', 'pull_request_review_comment'];
@@ -375,6 +395,9 @@ test('the global permission check measures only the App definition and keeps its
   assert.deepEqual(report.app.missing_events, ['issue_comment', 'pull_request_review', 'pull_request_review_comment']);
   assert.deepEqual(report.app.missing.map(m => [m.permission, m.required, m.current]), [['statuses', 'write', 'read'], ['actions', 'write', null], ['checks', 'write', null]]);
   assert.equal(report.app.settings_url, 'https://github.com/organizations/fixture/settings/apps/fixture-app/permissions');
+  assert.equal((await admin(`/api/accounts/${a.id}`)).value.account.app_permissions_url, report.app.settings_url);
+  assert.ok(report.app.gaps.some(gap => gap.kind === 'permission' && gap.name === 'workflows' && gap.features.includes('ci_changes')));
+  assert.ok(report.app.gaps.some(gap => gap.kind === 'event' && gap.name === 'push' && gap.features.includes('board')));
   assert.equal(report.installations, undefined);
   app.permissions = full; report = await check(); assert.equal(report.ok, false);
   // Even when installation listing is unavailable, a complete App definition passes; workflow_run is not required.
@@ -393,6 +416,7 @@ test('the global permission check measures only the App definition and keeps its
   assert.deepEqual([report.ok, report.app.feature_gaps], [true, []]);
   app.owner = { login: 'someone', type: 'User' }; report = await check();
   assert.equal(report.app.settings_url, 'https://github.com/settings/apps/fixture-app/permissions');
+  assert.equal((await admin(`/api/accounts/${a.id}`)).value.account.app_permissions_url, report.app.settings_url);
   assert.deepEqual(requests, ['/app', '/app', '/app', '/app', '/app']);
   assert.equal((await admin(`/api/accounts/${bot.id}/permissions`)).status, 409);
 });

@@ -22,6 +22,7 @@ import { recordAccountActor } from '../github/mentions.js';
 import { accountHasCredentials, allRepositoryAccountCandidates } from './account-switch.js';
 import { accountMatchesOwner } from './account-scope.js';
 import { githubConnectionsView } from './github-connections.js';
+import { accountAppPermissionsUrl, appSettingsUrl, rememberAppSettings } from './github-links.js';
 
 // Installation scope: which repositories each account can see on GitHub. Seeing a repository never registers or
 // enables it; an administrator starts it in the console, and can disable it again.
@@ -96,15 +97,6 @@ export function recordInstallationEvent(store: Store, accountId: string, event: 
   return true;
 }
 
-// Links shown to the administrator stay on the GitHub host the App lives on.
-function githubOrigin(value: unknown): string {
-  try { const url = new URL(String(value)); return url.protocol === 'https:' ? url.origin : 'https://github.com'; } catch { return 'https://github.com'; }
-}
-/** An App's settings page (General): organization-owned Apps live under the organization, others under the owner's settings. */
-export function appSettingsUrl(app: { slug?: unknown; html_url?: unknown; owner?: { login?: unknown; type?: unknown } | null }): string {
-  const slug = encodeURIComponent(String(app.slug || '')), origin = githubOrigin(app.html_url);
-  return app.owner?.type === 'Organization' ? `${origin}/organizations/${encodeURIComponent(String(app.owner.login))}/settings/apps/${slug}` : `${origin}/settings/apps/${slug}`;
-}
 export class InstallationSync {
   private readonly running = new Map<string, Promise<Json>>();
   private readonly leases = new Map<string, SyncClaim>();
@@ -255,12 +247,13 @@ export class InstallationSync {
     try { app = await this.request('/app', jwt); }
     catch (error) { return fail(502, /^[a-z_0-9]+$/.test((error as Error).message) ? (error as Error).message : 'github_unavailable'); }
     if (typeof app?.slug === 'string' && app.slug.trim()) recordAccountActor(this.store, accountId, `${app.slug.trim()}[bot]`);
+    rememberAppSettings(this.store, accountId, app);
     const owner = app.owner as Json | undefined, settings = appSettingsUrl(app) + '/permissions';
-    const appMissing = missingPermissions(app.permissions), appEventsMissing = missingEvents(app.events);
+    const appMissing = missingPermissions(app.permissions), appEventsMissing = missingEvents(app.events), gaps = appGaps(app.permissions, app.events);
     // What only some features need beyond the baseline; reported alongside, without failing the baseline check.
-    const featureGaps = appGaps(app.permissions, app.events).filter(gap => gap.kind === 'permission' ? !appMissing.some(item => item.permission === gap.name) : !appEventsMissing.includes(gap.name));
+    const featureGaps = gaps.filter(gap => gap.kind === 'permission' ? !appMissing.some(item => item.permission === gap.name) : !appEventsMissing.includes(gap.name));
     return { required: appPermissions, required_events: appEvents, app: { slug: String(app.slug || ''), owner: String(owner?.login || ''), missing: appMissing, missing_events: appEventsMissing,
-      feature_gaps: featureGaps, settings_url: settings }, ok: !appMissing.length && !appEventsMissing.length };
+      gaps, feature_gaps: featureGaps, settings_url: settings }, ok: !appMissing.length && !appEventsMissing.length };
   }
   // Asked before a project is deleted, because the list's flags may be stale. 'gone' covers a deleted repository, one no
   // longer in the installation (even when it is public and anyone can still read it), a suspended or missing installation,
@@ -497,7 +490,10 @@ function readEvents(value: string | null): { missing: string[] | null; unreadabl
 function list(store: Store, url?: URL): Json {
   const registered = new Map(store.all(`SELECT r.id,r.full_name,r.owner_id,r.account_id,p.enabled,p.review_enabled,p.development_enabled,p.capability_ceiling,p.actions_failures_enabled,p.model_id,
     e.state AS environment_state,${projectActivityColumns} FROM repositories r JOIN policies p ON p.repository_id=r.id LEFT JOIN project_environments e ON e.repository_id=r.id ${projectActivityJoin}`).map(r => [r.id, r]));
-  const accountsById = new Map(store.all('SELECT id,name,type,app_id,credentials FROM accounts').map(a => [String(a.id), a]));
+  const accountsById = new Map(store.all('SELECT id,name,type,app_id,credentials,scope_owner_id FROM accounts').map(a => [String(a.id), a]));
+  const installationTargets = new Map<string, Row>(store.hasTable('github_installations')
+    ? store.all('SELECT account_id,installation_id,github_host,target_type,target_login FROM github_installations').map(row => [`${row.account_id}/${row.installation_id}`, row])
+    : []);
   const registeredAccountByRepo = new Map([...registered.entries()].map(([id, row]) => [String(id), String(row.account_id)]));
   const candidatesByRepo = allRepositoryAccountCandidates(store, registeredAccountByRepo);
   const scope = new Map<string, Row>();
@@ -522,6 +518,8 @@ function list(store: Store, url?: URL): Json {
     const listed = !!seen?.installed, publication = boardStatus(store, id);
     const accountId = String(reg?.account_id || seen?.account_id || fallbackSeen!.account_id);
     const boundAccount = accountsById.get(accountId);
+    const installationTarget = seen?.installation_id ? installationTargets.get(`${accountId}/${seen.installation_id}`) : undefined;
+    const appPermissionsUrl = boundAccount ? accountAppPermissionsUrl(store, boundAccount) : '';
     // Only a repository the account still lists can be short of permissions; one that left the installation has its own badge.
     const events = listed && seen!.account_type === 'github_app' ? readEvents(seen!.events) : { missing: [] as string[], unreadable: false };
     const permissions = { permission_missing: listed ? permissionGap(seen!.account_type, seen!.permissions) : null, events_missing: listed ? events.missing : null,
@@ -531,6 +529,9 @@ function list(store: Store, url?: URL): Json {
     return { id, full_name: reg?.full_name || seen?.full_name || fallbackSeen!.full_name, owner_id: reg?.owner_id || seen?.owner_id || fallbackSeen!.owner_id,
       owner_login: seen?.owner_login || fallbackSeen?.owner_login || '', private: !!(seen ?? fallbackSeen)?.private,
       account_id: accountId, account_name: boundAccount?.name || seen?.account_name || null, installation_id: seen?.installation_id || null,
+      app_permissions_url: appPermissionsUrl || null, github_host: String(installationTarget?.github_host || 'github.com'),
+      installation_target_type: installationTarget?.target_type ? String(installationTarget.target_type) : null,
+      installation_target_login: installationTarget?.target_login ? String(installationTarget.target_login) : null,
       installed: seen ? !!seen.installed : null, synced_at: seen?.synced_at || null, registered: !!reg, enabled: !!reg?.enabled,
       review_enabled: !!reg?.review_enabled, development_enabled: !!reg?.development_enabled, capability_ceiling: reg ? projectCeiling(store, String(reg.id), reg) : null, actions_failures_enabled: !!reg?.actions_failures_enabled, model_id: reg?.model_id || null, environment_state: reg?.environment_state || null,
       running_tasks: reg?.running_tasks || 0, queued_tasks: reg?.queued_tasks || 0, ...permissions,

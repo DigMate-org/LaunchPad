@@ -13,7 +13,7 @@ import { installationAccount, accountInstallUrl } from './installation-target.js
 import { githubAppInstallUrl, withGithubAppInstallUrl } from '../github/app-install-url.js';
 import { InstallationSetup } from '../installations/setup.js';
 import { tunnelToken } from './tunnel-token.js';
-import { appSettingsUrl } from '../app/installations.js';
+import { appSettingsUrl, githubOrigin, installationSettingsUrl } from '../app/github-links.js';
 import type { GitHubLogin } from '../identity/github-login.js';
 import { adoptDefaultModel } from '../service-roles/roles.js';
 import { recordAccountActor } from '../github/mentions.js';
@@ -148,9 +148,10 @@ export class Onboarding {
     const installed=await get((organization?'/orgs/':'/users/')+encodeURIComponent(targetAccount.login)+'/installation','Bearer '+jwt);
     if(installed&&(!Number.isSafeInteger(installed.id)||installed.id<=0||String(installed.account?.id)!==String(targetAccount.id)||String(installed.app_id)!==String(account.app_id)))return fail(502,'installation_target_lookup_failed');
     const intent = !installed ? new InstallationSetup(this.store).begin(account.id, String(targetAccount.id)) : null;
-    const installUrl = new URL(installed?(organization?`https://github.com/organizations/${encodeURIComponent(targetAccount.login)}/settings/installations/${installed.id}`:`https://github.com/settings/installations/${installed.id}`):accountInstallUrl(app.slug,targetAccount.id));
+    const installUrl = new URL(installed ? installationSettingsUrl({ html_url: app.settings_url }, targetAccount, installed.id) : accountInstallUrl(app.slug, targetAccount.id));
     if (intent) installUrl.searchParams.set('state', intent.state);
-    return {account:{id:String(targetAccount.id),login:targetAccount.login,type:targetAccount.type,html_url:'https://github.com/'+targetAccount.login},installed:!!installed,
+    const origin = githubOrigin(app.settings_url);
+    return {account:{id:String(targetAccount.id),login:targetAccount.login,type:targetAccount.type,html_url:origin+'/'+encodeURIComponent(targetAccount.login)},installed:!!installed,
       install_url:installUrl.href};
   }
   // The App's owner decides where its settings page lives.

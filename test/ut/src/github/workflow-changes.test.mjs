@@ -344,4 +344,9 @@ test('failures.ts classifies github_workflows_permission_missing and legacy work
   assert.match(explainFailure('workflow_changes_not_confirmed', 'waiting_permission').action, /已移除该限制/);
   assert.match(explainFailure('workflow_changes_not_confirmed', 'waiting_permission').action, /点「重试」即可继续/);
   assert.match(explainFailure('github_workflows_permission_missing', 'waiting_permission').action, /Workflows: Read and write/);
+  assert.match(explainFailure('github_workflows_permission_missing', 'waiting_permission').action, /Review request.*Accept new permissions/);
+  const eventAction = explainFailure('actions_workflow_run_subscription_missing', 'waiting_permission').action;
+  assert.match(eventAction, /保存后即生效，不必再接受新权限/);
+  assert.doesNotMatch(eventAction, /Review request|Accept new permissions/);
+  assert.match(explainFailure('actions_permission_missing', 'waiting_permission').action, /Review request.*Accept new permissions/);
 });

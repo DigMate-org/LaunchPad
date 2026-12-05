@@ -8,5 +8,6 @@
  * views/timeline.js
  * views/task-records.js
  * views/task-cards.js
+ * views/github-gap-guidance.js
  * views/project-list.js
  */

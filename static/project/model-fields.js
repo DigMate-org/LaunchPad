@@ -50,11 +50,9 @@ function writeActionsPolicy(policy, text) {
 // rather than only in this node. A failed refresh keeps the last readable answer and says it may no longer be current.
 function showActionsFailureStatus(message, status, read, policy = actionsPolicyNote(message)) {
   const readable = status?.error ? status.error === 'actions_workflow_run_subscription_missing'
-    ? '配置错误：此仓库使用的 App 安装未订阅 Webhook 事件「Workflow run」，失败运行无法生成排查事件。'
-      + `请 App 管理员在 App 设置的 Permissions & events → Subscribe to events 勾选「Workflow run」并保存。${eventPermissionNotes.workflow_run}`
+    ? t('github_gaps.failure.actions_event')
     : status.error === 'actions_permission_missing'
-    ? '配置错误：此仓库使用的 App 安装没有 Actions 权限，GitHub 也不会向它投递「Workflow run」事件，Actions 失败分析已停止。'
-      + '请 App 管理员在 Permissions & events 为 Actions 授予至少「Read-only」，再由安装所有者接受新权限。不需要 Workflows 权限。'
+    ? t('github_gaps.failure.actions_permission')
     : /^model_/.test(status.error) ? `Actions 失败分析在等模型：${status.error}。请在「模型」页检查项目默认模型，或在「角色」页检查对应角色的模型设置。`
     : `Actions 失败处理已暂停：${status.error}。请检查账号授权或日志读取状态。`
     : status ? actionsPolicySentence : '等待检查 App 事件订阅。';
