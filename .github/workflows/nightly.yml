@@ -9,12 +9,16 @@ on:
 permissions:
   contents: read
 
+# One run per ref at a time; a newer run cancels the older one. On main this also keeps latest from moving back to an
+# earlier commit (images.yml has no concurrency group of its own).
 concurrency:
   group: nightly-${{ github.ref }}
   cancel-in-progress: true
 
-# Reuse the same definitions as the PR checks. The called workflows see the caller's
-# event, so Images only builds here: publishing requires a push to main.
+# checks.yml and codeql.yml are the same definitions the pull requests run. Images are built only here: on main (the
+# schedule, or a manual run on main) images.yml publishes the sha-<12-character commit> images of the commit and moves
+# latest to them; a manual run on any other branch only builds them. Publishing does not wait for checks: every commit
+# of main already passed them in the merge queue, so a flaky test here should not hold back a day's images.
 jobs:
   checks:
     uses: ./.github/workflows/checks.yml
@@ -22,8 +26,10 @@ jobs:
   images:
     permissions:
       contents: read
-      packages: write # Required by images.yml; its publish steps only run on main pushes.
+      packages: write # Push the images to GHCR; images.yml only does so on main.
     uses: ./.github/workflows/images.yml
+    with:
+      publish: ${{ github.ref == 'refs/heads/main' }}
 
   codeql:
     permissions:

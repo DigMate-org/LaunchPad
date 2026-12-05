@@ -1,32 +1,34 @@
 name: Images
 
-# Builds the deployment images that docker/compose.yaml runs. Pull requests and the merge queue only build them; pushes to
-# main publish ghcr.io/agent-ci-infra/<name> with the tags sha-<12-character commit> and latest. release.yml later
-# adds a version tag to the sha- images of the tagged commit.
+# Builds the deployment images that docker/compose.yaml runs. Only nightly.yml calls this workflow: pull requests, the
+# merge queue and pushes to main build no images. A call with publish on a run of main pushes each image to
+# ghcr.io/agent-ci-infra/<name> as sha-<12-character commit>; once all four are there, the latest job moves latest to
+# them, so latest is the main commit of the most recent Nightly that published. release.yml later adds a version tag to
+# the sha- images of the tagged commit.
 on:
-  push:
-    branches: [main]
-  pull_request:
-  merge_group:
   workflow_call:
+    inputs:
+      publish:
+        description: Push the images and move latest to them. Honoured only on refs/heads/main; other refs only build.
+        type: boolean
+        default: false
 
 permissions:
   contents: read
   packages: write
 
-# A newer push to main cancels the older run, so latest never moves back to an earlier commit.
-# Keep Nightly builds separate from publishing runs, even though both use refs/heads/main.
-concurrency:
-  group: images-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+# No concurrency group here: nightly.yml, the only caller, runs once per ref at a time and a newer run cancels the
+# older one, so latest never moves back to an earlier commit of main.
 
 jobs:
   image:
     name: ${{ matrix.name }}
     runs-on: ubuntu-latest
-    # #734: the slowest recent leg was bot-control-plane at 85 s (run 43825073032); 10 minutes is over seven times that,
-    # but it keeps a wedged image build from holding the required image check for the platform's 360-minute default.
-    timeout-minutes: 10
+    # #734 sized this at 10 minutes while it was a required check (slowest leg bot-control-plane at 85 s, run 43825073032).
+    # Publishing now builds bot-project-computer twice (load for the smoke test, then push from the builder's cache), and a
+    # daily build meets a day of changes in the layer cache. 20 minutes still ends a wedged build long before the
+    # platform's 360-minute default.
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -45,7 +47,14 @@ jobs:
             description: Optional Cloudflare Tunnel connector for the webhook listener.
     env:
       IMAGE: ghcr.io/agent-ci-infra/${{ matrix.name }}
-      PUBLISH: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+      # latest names a commit of main, so a call from any other ref only builds, even when asked to publish.
+      PUBLISH: ${{ inputs.publish && github.ref == 'refs/heads/main' }}
+      # The source label links the package to this repository. Both builds of an image use the same labels.
+      LABELS: |
+        org.opencontainers.image.source=https://github.com/agent-CI-Infra/bot
+        org.opencontainers.image.revision=${{ github.sha }}
+        org.opencontainers.image.licenses=Apache-2.0
+        org.opencontainers.image.description=${{ matrix.description }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -64,48 +73,41 @@ jobs:
       - name: Tags
         id: tags
         run: |
-          # PR and merge-queue builds load the project/assistant computer image locally for the smoke step.
-          # Publishing to GHCR still uses only the registry tags; load and push cannot be combined.
+          # The project/assistant computer image is loaded locally for the smoke step. Load and push cannot be combined,
+          # so when publishing it is pushed by a second build after the smoke step passed; the others push directly.
           smoke=false
           case "${{ matrix.name }}" in
             bot-project-computer) smoke=true ;;
           esac
-          if [ "$PUBLISH" = "true" ]; then
-            echo "list=$IMAGE:sha-${GITHUB_SHA::12},$IMAGE:latest" >> "$GITHUB_OUTPUT"
-          elif [ "$smoke" = "true" ]; then
-            echo "list=${{ matrix.name }}:ci" >> "$GITHUB_OUTPUT"
+          published="$IMAGE:sha-${GITHUB_SHA::12}"
+          if [ "$smoke" = "true" ]; then
+            echo "build=${{ matrix.name }}:ci" >> "$GITHUB_OUTPUT"
+          elif [ "$PUBLISH" = "true" ]; then
+            echo "build=$published" >> "$GITHUB_OUTPUT"
           fi
+          echo "published=$published" >> "$GITHUB_OUTPUT"
           echo "smoke=$smoke" >> "$GITHUB_OUTPUT"
 
-      - uses: docker/build-push-action@v7
+      - name: Build
+        uses: docker/build-push-action@v7
         with:
           context: .
           file: ${{ matrix.dockerfile }}
           platforms: linux/amd64
-          push: ${{ env.PUBLISH == 'true' }}
-          load: ${{ env.PUBLISH != 'true' && steps.tags.outputs.smoke == 'true' }}
-          tags: ${{ steps.tags.outputs.list }}
-          # The source label links the package to this repository.
-          labels: |
-            org.opencontainers.image.source=https://github.com/agent-CI-Infra/bot
-            org.opencontainers.image.revision=${{ github.sha }}
-            org.opencontainers.image.licenses=Apache-2.0
-            org.opencontainers.image.description=${{ matrix.description }}
+          push: ${{ env.PUBLISH == 'true' && steps.tags.outputs.smoke != 'true' }}
+          load: ${{ steps.tags.outputs.smoke == 'true' }}
+          tags: ${{ steps.tags.outputs.build }}
+          labels: ${{ env.LABELS }}
           cache-from: type=gha,scope=${{ matrix.name }}
-          # #1115: only a run that publishes, or the Nightly run that calls this workflow, may write the cache. A pull
-          # request or merge queue run falls to the empty string below. Some PR runs hold a read-only token there and
-          # buildx fails the whole build after the image is built ("failed to reserve cache: cache write denied"); a
-          # writable one just fills a cache entry per PR that nothing reads, squeezing the quota. Both read main's
-          # cache instead, the rule checks.yml states for the test cache. A called workflow sees the caller's event,
-          # so Nightly arrives as schedule or workflow_dispatch with PUBLISH false: both names belong in the condition,
-          # as in checks.yml. images.yml has no workflow_dispatch trigger of its own -- a manual run dispatches
-          # nightly.yml -- so a dispatch here is that caller's event, and merge_group is meant to fall empty too.
-          cache-to: ${{ (env.PUBLISH == 'true' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && format('type=gha,scope={0}', matrix.name) || '' }}
+          # #1115: only runs of main write the cache. Actions caches are per ref and every ref can read main's, while an
+          # entry written by a manual run on another branch is read by nothing and only squeezes the quota (the rule
+          # checks.yml states for the test cache).
+          cache-to: ${{ github.ref == 'refs/heads/main' && format('type=gha,scope={0}', matrix.name) || '' }}
 
       # Start the preinstalled browser and virtual desktop as the runtime user in the hardened sandbox (read-only root,
       # tmpfs /tmp, no capabilities). This catches missing writable HOME/XDG paths or broken desktop binaries.
       - name: Smoke the Chromium and virtual desktop wrappers
-        if: env.PUBLISH != 'true' && steps.tags.outputs.smoke == 'true'
+        if: steps.tags.outputs.smoke == 'true'
         run: |
           docker run --rm --user 10001:10001 --network none --read-only \
             --tmpfs /tmp:size=512m,mode=1777 --cap-drop ALL --security-opt no-new-privileges:true \
@@ -118,13 +120,56 @@ jobs:
             "${{ matrix.name }}:ci" \
             run -- sh -c 'xdpyinfo -display "$DISPLAY" >/dev/null && printf desktop-ok'
 
+      # The same build as the Build step, so every layer comes from the builder's cache: what is pushed is what the
+      # smoke step ran, and an image that fails the smoke step is never published.
+      - name: Publish the smoke-tested image
+        if: env.PUBLISH == 'true' && steps.tags.outputs.smoke == 'true'
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: ${{ matrix.dockerfile }}
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.tags.outputs.published }}
+          labels: ${{ env.LABELS }}
+          cache-from: type=gha,scope=${{ matrix.name }}
+
       # A new GHCR package starts private and the REST API cannot change that; an organization owner makes it public
       # once in the package settings. Until then anonymous pulls fail, so say so in the run instead of failing it.
       - name: Check anonymous pull
         if: env.PUBLISH == 'true'
+        env:
+          PUBLISHED: ${{ steps.tags.outputs.published }}
         run: |
-          if DOCKER_CONFIG="$(mktemp -d)" docker manifest inspect "$IMAGE:latest" > /dev/null 2>&1; then
-            echo "$IMAGE:latest can be pulled anonymously."
+          if DOCKER_CONFIG="$(mktemp -d)" docker manifest inspect "$PUBLISHED" > /dev/null 2>&1; then
+            echo "$PUBLISHED can be pulled anonymously."
           else
             echo "::warning title=$IMAGE is not public::Anonymous pulls fail until an organization owner sets the package visibility to Public (package settings, Danger Zone)."
           fi
+
+  # latest moves only once every image of the commit is published (bot-project-computer after its smoke step), so the
+  # four latest images always come from one commit and a failed build or smoke test leaves all of them where they were.
+  latest:
+    name: latest
+    needs: image
+    if: inputs.publish && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      # The images of the matrix above.
+      IMAGES: bot-control-plane bot-computer-manager bot-project-computer bot-cloudflare-tunnel
+    steps:
+      - uses: docker/setup-buildx-action@v4
+
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # Nothing is rebuilt: latest becomes another tag of the sha- image, the way release.yml adds version tags.
+      - name: Move latest to this commit
+        run: |
+          for name in $IMAGES; do
+            docker buildx imagetools create --tag "ghcr.io/agent-ci-infra/$name:latest" "ghcr.io/agent-ci-infra/$name:sha-${GITHUB_SHA::12}"
+          done

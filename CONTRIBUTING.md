@@ -110,10 +110,10 @@ npm run test:e2e
 ## CI 与合入流程
 
 - `main` 分支仅允许经 Pull Request 通过 **rebase + Merge Queue** 合入，禁止强推。
-- PR 与合并队列必须通过全部必需检查：
-  - [`.github/workflows/checks.yml`](.github/workflows/checks.yml)：`unit`（`npm run check`、两片并行 `npm test`、Compose 配置校验）与 `e2e`（`npm run test:e2e`）。
-  - [`.github/workflows/images.yml`](.github/workflows/images.yml)：四个 Docker 镜像构建及项目电脑基础镜像的 Chromium/虚拟桌面冒烟测试。
-- 每日定时 [`.github/workflows/nightly.yml`](.github/workflows/nightly.yml) 复用上述工作流并执行 [`.github/workflows/codeql.yml`](.github/workflows/codeql.yml) 代码扫描。
+- PR 与合并队列必须通过 [`.github/workflows/checks.yml`](.github/workflows/checks.yml) 的全部必需检查：`unit`（`npm run check`、两片并行 `npm test`、Compose 配置校验）与 `e2e`（`npm run test:e2e`）。PR、合并队列和合入 `main` 都不构建 Docker 镜像。
+- [`.github/workflows/nightly.yml`](.github/workflows/nightly.yml) 每天北京时间 0 点运行（也可在 Actions 页手动运行），复用 `checks.yml`，执行 [`.github/workflows/codeql.yml`](.github/workflows/codeql.yml) 代码扫描，并由 [`.github/workflows/images.yml`](.github/workflows/images.yml) 构建四个 Docker 镜像、对项目电脑基础镜像做 Chromium/虚拟桌面冒烟测试：
+  - 在 `main` 上运行（定时或手动）时发布该提交的 `sha-<12 位提交>` 镜像，四个镜像都发布成功后把 `latest` 移到该提交；冒烟不通过的项目电脑镜像不发布，`latest` 也不移动。
+  - 在其他分支手动运行只构建、不发布。镜像问题要到合入后的 Nightly 才会在 CI 暴露，因此改动 `docker/` 或镜像内容时，合入前请在本地叠加 `docker/compose.build.yaml` 构建验证，或在该分支手动运行 Nightly。
 - 请保持分支提交历史线性整洁，避免混入 merge commit 或与当前 PR 无关的改动。
 
 ## 参考文档

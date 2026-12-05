@@ -1,7 +1,8 @@
 name: Checks
 
-# Source checks for pull requests and the merge queue. Together with the image builds in images.yml, the jobs here
-# are the required status checks of main, so they must also run on merge_group or the queue never merges.
+# Source checks for pull requests and the merge queue. The jobs here are the required status checks of main, so they
+# must also run on merge_group or the queue never merges. Docker images are not built for pull requests or the merge
+# queue: nightly.yml builds and publishes them once a day (images.yml).
 on:
   pull_request:
   merge_group:

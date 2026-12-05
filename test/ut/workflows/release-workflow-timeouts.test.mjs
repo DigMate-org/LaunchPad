@@ -15,8 +15,8 @@ const minutes = (name, job) => job?.['timeout-minutes'];
 const docs = readFileSync('docs/features/deployment-and-operations.md', 'utf8');
 
 test('the release and deploy jobs of the release workflow stop at a declared time instead of the platform ceiling', () => {
-  // release waits up to 30 minutes for the Images run of the tagged commit (seq 1 60, sleep 30) and then tags, so a
-  // hang in the registry or in gh must end on its own shortly after that wait.
+  // release waits up to 30 minutes for the Nightly images of the tagged commit (seq 1 60, sleep 30) and then tags, so
+  // a hang in the registry or in gh must end on its own shortly after that wait.
   assert.equal(minutes('release', workflow.jobs.release), 45, 'jobs.release.timeout-minutes');
   assert.equal(minutes('deploy', deploy), 170, 'jobs.deploy.timeout-minutes');
   // The deploy job covers the manager's 30-minute start plus the 85-minute health loop plus pull and recreate; a value
@@ -55,7 +55,7 @@ test('the remote commands of the Deploy step are bounded on the server, and the 
   // The heredoc markers are how the deploy test and the server receive the script unchanged.
   assert.ok(script.includes("<<'SCRIPT'\n") && script.trimEnd().endsWith('SCRIPT'), 'the remote script keeps its <<\'SCRIPT\' ... SCRIPT markers');
   // Timeouts only: the waits and the steps of a normal release stay as they are.
-  assert.ok(/for attempt in \$\(seq 1 60\); do/.test(text) && script.includes('for i in $(seq 1 1700); do'), 'the Images wait and the 1700-round health wait are unchanged');
+  assert.ok(/for attempt in \$\(seq 1 60\); do/.test(text) && script.includes('for i in $(seq 1 1700); do'), 'the Nightly images wait and the 1700-round health wait are unchanged');
 });
 
 test('the Deploy step comment counts the inspect calls of the health loop in the 165-minute budget', () => {

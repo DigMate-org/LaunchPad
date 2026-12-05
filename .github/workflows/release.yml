@@ -1,9 +1,10 @@
 name: Release
 
-# Pushing a tag v* releases a commit of main. Nothing is rebuilt: the sha-<12-character commit> images that
-# images.yml published for that commit also get the tag as their version, so a release runs exactly the images the
-# merge queue checked. Then a GitHub release is created and the version is deployed to the server of the production
-# environment; until that environment names a server, deployment is skipped with a notice.
+# Pushing a tag v* releases a commit of main. Nothing is rebuilt: the sha-<12-character commit> images that Nightly
+# published for that commit (images.yml) also get the tag as their version, so a release runs exactly the images Nightly
+# built and smoke-tested. Only a commit Nightly ran on main has them: the head of main at a scheduled run, or at a
+# manual run of Nightly on main. Then a GitHub release is created and the version is deployed to the server of the
+# production environment; until that environment names a server, deployment is skipped with a notice.
 # A manual run only checks SSH connectivity; it never publishes or deploys a version.
 on:
   push:
@@ -28,12 +29,12 @@ jobs:
     name: release
     if: github.event_name == 'push'
     runs-on: ubuntu-latest
-    # The wait for the Images run below is 30 minutes at most; a registry or gh call that hangs ends shortly after it.
+    # The wait for the Nightly images below is 30 minutes at most; a registry or gh call that hangs ends shortly after it.
     timeout-minutes: 45
     permissions:
-      actions: read     # find the Images run of the tagged commit
+      actions: read     # find a Nightly run of the tagged commit that is still going
       contents: write   # create the GitHub release
-      packages: write   # add the version tag to the images
+      packages: write   # read the images and add the version tag to them
     env:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
@@ -42,41 +43,45 @@ jobs:
         with:
           persist-credentials: false
 
+      - uses: docker/setup-buildx-action@v4
+
+      # Before looking for the images too: a GHCR package may still be private.
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
       - name: Wait for the images of the tagged commit
         id: commit
         run: |
           sha=$(git rev-parse HEAD)
+          short=${sha::12}
           # The comparison <sha>...main is "ahead" or "identical" only when main contains the commit.
           status=$(gh api "repos/$GH_REPO/compare/$sha...main" --jq .status)
           if [ "$status" != ahead ] && [ "$status" != identical ]; then
             echo "::error title=$TAG is not on main::$TAG points at $sha, which main does not contain. Delete the tag and tag a commit of main."
             exit 1
           fi
-          # A tag pushed right after a merge may arrive while main is still publishing; wait up to 30 minutes.
+          # Only Nightly on main publishes sha- images (images.yml), and only for the commit it ran on. While a Nightly
+          # run of this commit is still going, its images may yet arrive: wait for them, 30 minutes at most. Without
+          # such a run, a missing image never comes, so stop at once.
           for attempt in $(seq 1 60); do
-            run=$(gh run list --workflow images.yml --event push --commit "$sha" --limit 1 --json status,conclusion --jq '.[0] // empty | "\(.status) \(.conclusion)"')
-            case "$run" in
-              "completed success") echo "short=${sha::12}" >> "$GITHUB_OUTPUT"; exit 0 ;;
-              # Still no run after two minutes means the commit was not the head of a push to main; a cancelled
-              # or failed run never published either.
-              ""|completed*)
-                if [ -n "$run" ] || [ "$attempt" -ge 4 ]; then
-                  echo "::error title=No images for $TAG::main did not publish images for $sha (Images run: ${run:-none}). Tag the latest commit of main instead."
-                  exit 1
-                fi ;;
-            esac
+            missing=
+            for name in $IMAGES; do
+              docker buildx imagetools inspect "ghcr.io/agent-ci-infra/$name:sha-$short" > /dev/null 2>&1 || missing+=" $name"
+            done
+            if [ -z "$missing" ]; then echo "short=$short" >> "$GITHUB_OUTPUT"; exit 0; fi
+            running=$(gh run list --workflow nightly.yml --branch main --commit "$sha" --json status --jq 'map(select(.status != "completed")) | length')
+            if [ "$running" = 0 ]; then
+              echo "::error title=No images for $TAG::GHCR has no sha-$short image of:$missing, and no Nightly run of $sha on main is in progress. Tag a commit whose images Nightly published, or run Nightly manually on main and tag the commit it ran on once it has published."
+              exit 1
+            fi
+            echo "Waiting for the Nightly run of $sha to publish:$missing ($attempt/60)"
             sleep 30
           done
-          echo "::error title=No images for $TAG::The Images run of $sha did not finish within 30 minutes."
+          echo "::error title=No images for $TAG::The Nightly run of $sha did not publish the images of:$missing within 30 minutes."
           exit 1
-
-      - uses: docker/setup-buildx-action@v4
-
-      - uses: docker/login-action@v4
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Tag the images
         env:

@@ -52,7 +52,7 @@ BOT_BUILD_CONTEXT=. docker compose --project-directory . -f docker/compose.yaml 
 
 | 变量 | 默认值 | 说明 |
 | --- | --- | --- |
-| `BOT_IMAGE_TAG` | `latest` | 固定镜像标签，如 `v0.4.8` 或 `sha-<12 位提交>` |
+| `BOT_IMAGE_TAG` | `latest` | 固定镜像标签，如 `v0.4.8` 或 `sha-<12 位提交>`。镜像由每天北京时间 0 点的 Nightly 在 `main` 上构建发布，`latest` 指向最近一次发布成功的 Nightly 所构建的提交，不一定是 `main` 的最新提交 |
 | `BOT_PORT` | `8791` | 业务端口的宿主机映射端口 |
 | `BOT_BIND_ADDRESS` | `127.0.0.1` | 宿主机绑定地址；反向代理在另一台机器时才改为 `0.0.0.0` 并配防火墙 |
 | `BOT_PUBLIC_ORIGIN` | 空 | 统一公网 HTTPS 入口（如 `https://bot.example.com`，不含路径）；同时作为合法写 Origin |
@@ -173,9 +173,9 @@ BOT_NODE_LABELS=region=cn-east,arch=amd64 \
 
 ### 标签发版与自动化部署（`release.yml`）
 
-在 `main` 最新已构建镜像的提交上推送 `v*` 标签（如 `git tag v1.2.0 origin/main && git push origin v1.2.0`），[`.github/workflows/release.yml`](../../.github/workflows/release.yml) 会依次完成：
+只有 Nightly 在 `main` 上运行过的提交才有镜像：定时运行时 `main` 的最新提交，或在 `main` 上手动运行 Nightly 时的最新提交（Nightly 运行记录里能看到它构建的提交）。在这样的提交上推送 `v*` 标签（如 `git tag v1.2.0 <提交> && git push origin v1.2.0`）；要发布更新的提交，先在 Actions 页对 `main` 手动运行 Nightly，等镜像发布后再打标签。[`.github/workflows/release.yml`](../../.github/workflows/release.yml) 会依次完成：
 
-1. 校验该提交位于 `main` 并等待对应 `sha-<12 位提交>` 镜像发布完成；
+1. 校验该提交位于 `main`，并确认四个 `sha-<12 位提交>` 镜像已在 GHCR。该提交的 Nightly 仍在运行时最多等待 30 分钟；没有在运行的 Nightly 时直接失败，并提示改给 Nightly 已发布镜像的提交打标签，或先在 `main` 上手动运行 Nightly；
 2. 不重新构建，直接为四个镜像追加版本标签；
 3. 创建 GitHub Release（带预发布后缀如 `-rc.1` 自动标记为 Pre-release）；
 4. 若仓库 `production` Environment 配置了部署变量（`DEPLOY_HOST`、`DEPLOY_PORT`、`DEPLOY_USER`、`DEPLOY_PATH`、`DEPLOY_KNOWN_HOSTS`、`DEPLOY_SSH_KEY` 及可选跳板机 `DEPLOY_JUMP_*`），则经 SSH 自动发布：写入对应版本的 `compose.yaml` 与 `.env` 中的 `BOT_IMAGE_TAG`，拉取镜像（含固定版本的 `searxng`）、清理中断残留的替换容器，然后先对运行中的版本执行**安全停机**（`node dist/safe-shutdown.js --wait 15m --annotate`，见上文），再重建服务；新版本启动后自动继续暂停的工作。安全停机不阻塞发版：到达上限仍未暂停的工作、尚无该命令的旧版本或未运行的 `bot` 只在 Actions 中留下警告（逐条列出没暂停的工作），照常重建；部署在重建 `bot` 之前失败时，失败处理会解除旧 `bot` 的暂停。由于运行中的版本必须已经带有这个命令，包含安全停机的第一个版本发布时仍按原方式重建。
