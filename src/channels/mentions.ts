@@ -6,13 +6,17 @@
 /** Distinct people one message may notify; further mentions become plain text. */
 export const mentionLimit = 10;
 const openId = /^ou_[A-Za-z0-9_-]{1,64}$/;
-// Models writing Chinese often quote with “…” or ‘…’; the id inside is checked the same way afterwards.
-const openTag = /^<at\s+(?:user_id|id)\s*=\s*(?:["“”]([^"“”<>]*)["“”]|['‘’]([^'‘’<>]*)['‘’]|([^\s"'“”‘’<>=`/]+))\s*>$/i;
+const openTag = /^<at\s+(?:user_id|id)\s*=([^<>]*)>$/i;
+// Models writing Chinese quote the id with “…” or ‘…’, sometimes nested in ASCII quotes ("“ou_…”"): drop any mix around it.
+const edgeQuotes = /^[\s"'“”‘’]+|[\s"'“”‘’]+$/g;
 
-/** The id named by a complete `<at user_id=…>` or `<at id=…>` open tag, or undefined when the tag has another shape. */
+/**
+ * The id named by an `<at user_id=…>` or `<at id=…>` open tag, or undefined for any other tag. A value that is still not a bare
+ * id (another attribute, a quote inside) comes back as written: MentionGate refuses it, so it reads as @Name, never as markup.
+ */
 export function mentionTarget(tag: string): string | undefined {
   const m = openTag.exec(tag.trim());
-  return m ? (m[1] ?? m[2] ?? m[3] ?? '').trim() : undefined;
+  return m ? m[1]!.replace(edgeQuotes, '') : undefined;
 }
 
 /** A display name safe inside a tag or as plain text: no markup brackets, no line breaks, bounded. */
@@ -61,5 +65,5 @@ export function plainPostMentions(value: string): string {
 
 /** The open_ids a text tries to mention, to decide whether a stale member list is worth re-reading first. */
 export function mentionIds(value: string): string[] {
-  return [...value.matchAll(/<at\s+(?:user_id|id)\s*=\s*["'“”‘’]?(ou_[A-Za-z0-9_-]{1,64})/gi)].map(m => m[1]!);
+  return [...value.matchAll(/<at\s+(?:user_id|id)\s*=[\s"'“”‘’]*(ou_[A-Za-z0-9_-]{1,64})/gi)].map(m => m[1]!);
 }

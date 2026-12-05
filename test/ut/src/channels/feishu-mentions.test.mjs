@@ -21,6 +21,10 @@ test('post Markdown renders a native mention only for an admitted open_id; every
   // Models writing Chinese often use curly quotes; the id inside is checked all the same.
   assert.equal(feishuMarkdown('<at user_id=“ou_alice”>A</at> <at user_id=‘ou_mallory’>M</at>', '', gate()), '<at user_id="ou_alice">王小明</at> @M');
   assert.equal(sanitizeCardMarkdown('<at id=“ou_bob”></at>', '', s => s, gate()), '<at id=ou_bob></at>');
+  // They also nest curly quotes in ASCII ones. A user_id/id tag that still holds no bare id reads as the name, never as markup.
+  assert.equal(feishuMarkdown('<at user_id="“ou_alice”">A</at> <at user_id=\'‘ou_bob’\'>B</at> <at user_id="ou_alice" x="1">X</at>', '', gate()),
+    '<at user_id="ou_alice">王小明</at> <at user_id="ou_bob">B</at> @X');
+  assert.equal(sanitizeCardMarkdown('<at id="“ou_bob”"></at> <at id="ou_alice" x="1">X</at>', '', s => s, gate()), '<at id=ou_bob></at> @X');
   // Without a gate (private chats, task results, notices) no mention renders, but the name stays readable.
   assert.equal(feishuMarkdown('<at user_id="ou_alice">Alice</at> 你好'), '@Alice 你好');
 });
@@ -79,5 +83,6 @@ test('a staged card mentions only in markdown and lark_md text, and tells the mo
 });
 
 test('mentionIds finds the open_ids a text tries to mention, in both forms', () => {
-  assert.deepEqual(mentionIds('<at user_id="ou_a">A</at> <at id=ou_b></at> <at user_id=“ou_c”>C</at> <at id=all></at> `x`'), ['ou_a', 'ou_b', 'ou_c']);
+  assert.deepEqual(mentionIds('<at user_id="ou_a">A</at> <at id=ou_b></at> <at user_id=“ou_c”>C</at> <at user_id="“ou_d”">D</at> <at id=all></at> `x`'),
+    ['ou_a', 'ou_b', 'ou_c', 'ou_d']);
 });
