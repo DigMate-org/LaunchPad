@@ -22,16 +22,21 @@ import {
   getBoardExtensionDetail,
   getBoardExtensionRow,
   getBoardExtensionRun,
-  getBoardExtensionVersion,
   listBoardExtensionRuns,
-  listBoardExtensionVersions,
   listBoardExtensions,
   parseBoardExtensionDraftOverride,
-  rollbackBoardExtension,
   updateBoardExtension,
   type BoardExtensionDraftOverride,
   type BoardExtensionRunMode,
 } from './extensions.js';
+import {
+  BOARD_SCRIPTS_LIMITS,
+  deleteBoardScript,
+  listBoardScripts,
+  readBoardScript,
+  saveBoardScript,
+} from './scripts.js';
+import { assertHumanBoardAdminActor } from './management.js';
 import type { PublicBoards } from './service.js';
 
 function canConfigureRepository(user: Actor, repositoryId: string): boolean {
@@ -40,6 +45,13 @@ function canConfigureRepository(user: Actor, repositoryId: string): boolean {
     return true;
   } catch {
     return false;
+  }
+}
+
+function assertBoardScriptsAccess(store: Store, user: Actor, repositoryId: string): void {
+  if (user.context) {
+    assertHumanBoardAdminActor(store, user.context);
+    authorize(user.context, 'config.write', { project_id: repositoryId });
   }
 }
 
@@ -190,7 +202,40 @@ export async function publicBoardApi(
     return fail(405, 'method_not_allowed');
   }
 
-  // 2. Project board extension collection: /api/repositories/:id/board/extensions[/...]
+  // 2. Project independent board scripts directory: /api/repositories/:id/board/scripts
+  const scriptsMatch = /^\/api\/repositories\/([^/]+)\/board\/scripts$/.exec(url.pathname);
+  if (scriptsMatch) {
+    const repoId = scriptsMatch[1]!;
+    repository(store, user, repoId);
+    assertBoardScriptsAccess(store, user, repoId);
+    if (!boards) return fail(503, 'board_service_unavailable');
+
+    if (method === 'GET') {
+      const targetPath = url.searchParams.get('path');
+      if (targetPath !== null) {
+        const script = await readBoardScript(boards.directory, repoId, targetPath);
+        return {
+          script: script as unknown as Json,
+          limits: BOARD_SCRIPTS_LIMITS as unknown as Json,
+        };
+      }
+      const listed = await listBoardScripts(boards.directory, repoId);
+      return listed as unknown as Json;
+    }
+    if (method === 'PUT') {
+      const saved = await saveBoardScript(store, boards.directory, repoId, input, user.id);
+      return saved as unknown as Json;
+    }
+    if (method === 'DELETE') {
+      fields(input, ['path']);
+      const targetPath = input.path !== undefined ? input.path : url.searchParams.get('path');
+      const deleted = await deleteBoardScript(store, boards.directory, repoId, targetPath, user.id);
+      return deleted as unknown as Json;
+    }
+    return fail(405, 'method_not_allowed');
+  }
+
+  // 3. Project custom static-site tabs: /api/repositories/:id/board/extensions[/...]
   const extListMatch = /^\/api\/repositories\/([^/]+)\/board\/extensions$/.exec(url.pathname);
   if (extListMatch) {
     const repoId = extListMatch[1]!;
@@ -214,7 +259,7 @@ export async function publicBoardApi(
     return fail(405, 'method_not_allowed');
   }
 
-  const extMatch = /^\/api\/repositories\/([^/]+)\/board\/extensions\/([^/]+)(?:\/(versions|rollback|runs)(?:\/([^/]+))?)?$/.exec(url.pathname);
+  const extMatch = /^\/api\/repositories\/([^/]+)\/board\/extensions\/([^/]+)(?:\/(runs)(?:\/([^/]+))?)?$/.exec(url.pathname);
   if (!extMatch) return undefined;
 
   const repoId = extMatch[1]!;
@@ -241,16 +286,10 @@ export async function publicBoardApi(
         isSuperAdmin: user.role === 'super_admin',
       });
       if (boards && updated.metadataChanged) {
-        await boards.syncManifestAndPruneExtension(
-          repoId,
-          updated.renderModeChanged && updated.detail.render_mode !== 'custom_app'
-            ? { pruneAppSlug: slug }
-            : {},
-        ).catch(() => {});
+        await boards.syncManifestAndPruneExtension(repoId).catch(() => {});
       }
       return {
         extension: updated.detail as unknown as Json,
-        version_created: updated.versionCreated,
       };
     }
     if (method === 'DELETE') {
@@ -261,31 +300,6 @@ export async function publicBoardApi(
       return deleted;
     }
     return fail(405, 'method_not_allowed');
-  }
-
-  if (sub === 'versions') {
-    if (method !== 'GET') return fail(405, 'method_not_allowed');
-    const row = getBoardExtensionRow(store, repoId, slug);
-    if (!row) return fail(404, 'board_extension_not_found');
-    const extId = String(row.id);
-    if (!subId) {
-      const limit = Number(url.searchParams.get('limit') || 50);
-      return {
-        versions: listBoardExtensionVersions(store, extId, Number.isFinite(limit) ? limit : 50) as unknown as Json,
-      };
-    }
-    if (!/^[1-9]\d*$/.test(subId)) return fail(404, 'board_extension_version_not_found');
-    const version = getBoardExtensionVersion(store, extId, Number(subId), true);
-    if (!version) return fail(404, 'board_extension_version_not_found');
-    return { version: version as unknown as Json };
-  }
-
-  if (sub === 'rollback' && !subId) {
-    if (method !== 'POST') return fail(405, 'method_not_allowed');
-    if (user.context) authorize(user.context, 'config.write', { project_id: repoId });
-    const detail = rollbackBoardExtension(store, repoId, slug, input, user.id);
-    if (boards) await boards.syncManifestAndPruneExtension(repoId).catch(() => {});
-    return { extension: detail as unknown as Json };
   }
 
   if (sub === 'runs') {
@@ -305,20 +319,10 @@ export async function publicBoardApi(
     }
     if (method === 'POST' && !subId) {
       if (user.context) authorize(user.context, 'config.write', { project_id: repoId });
-      fields(input, ['mode', 'version', 'draft']);
+      fields(input, ['mode', 'draft']);
       const mode: BoardExtensionRunMode = input.mode === undefined
         ? 'dry_run'
         : (input.mode === 'dry_run' || input.mode === 'publish' ? input.mode : fail(400, 'invalid_board_extension_run_mode', 'mode'));
-      let version: number | undefined;
-      if (input.version !== undefined) {
-        if (typeof input.version !== 'number' || !Number.isSafeInteger(input.version) || input.version < 1) {
-          return fail(400, 'invalid_board_extension_version', 'version');
-        }
-        if (mode !== 'dry_run') {
-          return fail(400, 'board_extension_version_dry_run_only', 'version');
-        }
-        version = input.version;
-      }
       let draft: BoardExtensionDraftOverride | undefined;
       if (input.draft !== undefined) {
         if (mode !== 'dry_run') return fail(400, 'board_extension_draft_dry_run_only', 'draft');
@@ -332,7 +336,6 @@ export async function publicBoardApi(
         mode,
         triggerKind: 'manual',
         triggerRef: `user:${user.id}`,
-        version,
         draft,
       });
       const freshDetail = getBoardExtensionDetail(store, repoId, slug);

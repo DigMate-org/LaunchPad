@@ -294,7 +294,7 @@ export function createControlPlane(options: Options, security: { trustedProxies?
     }
   };
   // Public boards are served exclusively on a dedicated independent board origin, never on the console host.
-  const BOARD_INDEPENDENT_CSP = "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; img-src 'self' https: data:; font-src 'self' data:; connect-src 'self' https://api.github.com; frame-src 'self'; frame-ancestors 'self'; base-uri 'none'";
+  const BOARD_INDEPENDENT_CSP = "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; worker-src 'self' blob:; img-src 'self' https: data: blob:; font-src 'self' data:; connect-src 'self' https:; object-src 'none'; frame-src 'self'; frame-ancestors 'self'; base-uri 'self'";
   // The single business listener. GitHub and Feishu deliveries, external executors and public boards come first: each
   // authenticates itself (signature, token or published board) and never needs a browser session, Origin or CSRF token.
   // Public boards require an independent origin: Host-based isolation runs before every other route so the board origin
@@ -487,7 +487,8 @@ export function createControlPlane(options: Options, security: { trustedProxies?
       const noteWrite = (['PUT','POST'].includes(method) && /^\/api\/repositories\/[^/]+\/knowledge-files(?:\/[^/]+)?$/.test(path)) || method === 'PUT' && (/^\/api\/repositories\/[^/]+\/notes\/[^/]+$/.test(path) || /^\/api\/repositories\/[^/]+\/manager$/.test(path));
       const skillWrite = (method === 'POST' && /^\/api\/repositories\/[^/]+\/skills$/.test(path))
         || (method === 'PUT' && /^\/api\/repositories\/[^/]+\/skills\/[^/]+$/.test(path));
-      const boardExtensionWrite = (method === 'POST' && /^\/api\/repositories\/[^/]+\/board\/extensions$/.test(path))
+      const boardExtensionWrite = (method === 'PUT' && /^\/api\/repositories\/[^/]+\/board\/scripts$/.test(path))
+        || (method === 'POST' && /^\/api\/repositories\/[^/]+\/board\/extensions$/.test(path))
         || (method === 'PUT' && /^\/api\/repositories\/[^/]+\/board\/extensions\/[^/]+$/.test(path))
         || (method === 'POST' && /^\/api\/repositories\/[^/]+\/board\/extensions\/[^/]+\/runs$/.test(path))
         || (method === 'POST' && path === '/api/management/commands');

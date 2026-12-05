@@ -141,20 +141,20 @@ test('project board UI isolates super-admin visibility toggle into admin card an
   assert.equal(roRoot.querySelector('fieldset').disabled, true);
 });
 
-test('project board extensions UI maps extension error codes, renders extension cards, and opens multi-file editor with templates', async () => {
+test('project board UI renders project board scripts card and custom static-site tabs manager without legacy templates or version history', async () => {
   const sampleExt = {
     id: 'ext-1',
     repository_id: '101',
-    slug: 'e2e',
-    title: 'E2E 回归',
+    slug: 'docs',
+    title: '项目文档',
     sort_order: 10,
     enabled: true,
-    render_mode: 'declarative',
-    active_version: 2,
-    latest_version: 2,
+    command: 'bash "$BOARD_SCRIPTS_DIR/build.sh"',
+    output_dir: 'dist',
+    routing_mode: 'spa',
     revision: 4,
     triggers: {
-      webhooks: [{ event: 'workflow_run', action: 'completed', workflow: 'nightly.yml', branch: 'main' }],
+      webhooks: [{ event: 'push', branch: 'main', paths: ['docs/**'] }],
       schedule: { cron: '30 2 * * *', timezone: 'Asia/Shanghai' },
       cooldown_ms: 300000,
     },
@@ -163,8 +163,7 @@ test('project board extensions UI maps extension error codes, renders extension 
       secret_environment: 'board-obs',
       ssh_target_aliases: ['obs-jump'],
       github_read: true,
-      checkout_default_branch: false,
-      max_output_bytes: 20 * 1024 * 1024,
+      max_output_bytes: 50 * 1024 * 1024,
     },
     next_scheduled_at: Date.parse('2026-12-05T02:30:00+08:00'),
     last_collected_at: Date.parse('2026-12-04T02:31:00+08:00'),
@@ -177,40 +176,35 @@ test('project board extensions UI maps extension error codes, renders extension 
   };
   const sampleDetail = {
     ...sampleExt,
-    current_version: {
-      extension_id: 'ext-1',
-      version: 2,
-      content_hash: 'h2',
-      entry_command: 'python3 collect.py',
-      summary: 'Add matrix',
-      file_count: 1,
-      total_bytes: 120,
-      created_by: 'u-1',
-      created_at: '2026-12-04T02:00:00Z',
-      files: [{ path: 'collect.py', content: 'print("ok")\n', encoding: 'utf8', executable: true }],
-    },
-    versions: [
-      { extension_id: 'ext-1', version: 2, content_hash: 'h2', entry_command: 'python3 collect.py', summary: 'Add matrix', file_count: 1, total_bytes: 120, created_by: 'u-1', created_at: '2026-12-04T02:00:00Z' },
-      { extension_id: 'ext-1', version: 1, content_hash: 'h1', entry_command: 'python3 collect.py', summary: 'Init', file_count: 1, total_bytes: 80, created_by: 'u-1', created_at: '2026-12-03T10:00:00Z' },
-    ],
     recent_runs: [],
   };
 
   const page = loadConsole(scripts, (method, path) => {
     if (method === 'GET' && path === '/api/repositories/101/board') return [200, sampleBoardPayload()];
+    if (method === 'GET' && path === '/api/repositories/101/board/scripts') {
+      return [200, {
+        files: [{ path: 'build.sh', bytes: 88, executable: true, updated_at: '2026-12-04T02:00:00Z' }],
+        total_bytes: 88,
+        limits: { max_files: 200, max_file_bytes: 1024 * 1024, max_total_bytes: 16 * 1024 * 1024, max_path_length: 240 },
+      }];
+    }
+    if (method === 'GET' && path === '/api/repositories/101/board/scripts?path=build.sh') {
+      return [200, { script: { path: 'build.sh', content: '#!/usr/bin/env bash\necho ok\n', encoding: 'utf8', executable: true, bytes: 28, updated_at: '2026-12-04T02:00:00Z' } }];
+    }
     if (method === 'GET' && path === '/api/repositories/101/board/extensions') return [200, { extensions: [sampleExt] }];
-    if (method === 'GET' && path === '/api/repositories/101/board/extensions/e2e') return [200, { extension: sampleDetail }];
+    if (method === 'GET' && path === '/api/repositories/101/board/extensions/docs') return [200, { extension: sampleDetail }];
     if (method === 'GET' && path === '/api/repositories/101/secrets') return [200, { environments: [{ name: 'board-obs', description: 'OBS readonly' }] }];
     if (method === 'GET' && path === '/api/repositories/101/ssh-targets') return [200, { targets: [{ alias: 'obs-jump', destination: 'u@host', verified: true }] }];
     return [200, {}];
   });
 
-  assert.match(page.run(`boardExtensionErrorMessage({ code: 'board_origin_required' })`), /公开看板独立域名/);
-  assert.match(page.run(`boardExtensionErrorMessage({ code: 'board_origin_required_for_custom_app' })`), /独立公开看板域名/);
-  assert.match(page.run(`boardExtensionErrorMessage({ code: 'board_extension_secret_in_source' })`), /疑似密钥/);
+  assert.match(page.run(`boardExtensionErrorMessage({ code: 'board_origin_required' })`), /独立公开看板域名/);
+  assert.match(page.run(`boardExtensionErrorMessage({ code: 'board_script_secret_blocked' })`), /疑似密钥/);
+  assert.match(page.run(`boardExtensionErrorMessage({ code: 'board_output_index_missing' })`), /index\.html/);
   assert.match(page.run(`boardExtensionErrorMessage({ code: 'board_output_presigned_url_blocked' })`), /预签名 URL/);
-  assert.match(page.run(`boardExtensionTriggerSummary(${JSON.stringify(sampleExt.triggers)})`), /Webhook 1 条.*定时 30 2 \* \* \*/);
-  assert.ok(page.run(`BOARD_EXTENSION_TEMPLATES.length >= 3`));
+  assert.match(page.run(`boardExtensionErrorMessage({ code: 'board_extension_output_limit_super_admin_only' })`), /50 MiB.*200 MiB/);
+  assert.match(page.run(`boardExtensionTriggerSummary(${JSON.stringify(sampleExt.triggers)})`), /push\(docs\/\*\*\).*定时 30 2 \* \* \*/);
+  assert.equal(page.run(`typeof BOARD_EXTENSION_TEMPLATES`), 'undefined');
 
   page.run(`
     me = { id: 'u-1', role: 'project_admin', csrf_token: 'csrf' };
@@ -221,32 +215,38 @@ test('project board extensions UI maps extension error codes, renders extension 
   await settle();
 
   const text = textOf(nodes[0]);
-  assert.match(text, /自定义扩展页签/);
-  assert.match(text, /E2E 回归/);
+  assert.match(text, /项目看板脚本/);
+  assert.match(text, /build\.sh/);
+  assert.match(text, /自定义静态标签/);
+  assert.match(text, /项目文档/);
+  assert.match(text, /SPA 回退/);
   assert.match(text, /密钥环境 board-obs/);
   assert.match(text, /SSH obs-jump/);
-  assert.match(text, /新建扩展页签/);
+  assert.match(text, /新建静态标签/);
+  assert.doesNotMatch(text, /声明式|launchpad\.board-tab\/v1|不可变版本历史/);
 
-  // Click "编辑" to open the multi-file editor and verify version history + narrow grant bindings appear.
-  const findButton = (node, label) => {
-    if (node.tagName === 'BUTTON' && node.textContent.trim() === label) return node;
-    for (const c of node.children || []) {
-      const hit = findButton(c, label);
-      if (hit) return hit;
-    }
-    return null;
+  const findButtons = (node, label, acc = []) => {
+    if (node.tagName === 'BUTTON' && node.textContent.trim() === label) acc.push(node);
+    for (const c of node.children || []) findButtons(c, label, acc);
+    return acc;
   };
-  const editBtn = findButton(nodes[0], '编辑');
-  assert.ok(editBtn, 'edit button should exist');
-  editBtn.click();
-  await settle();
-  await settle();
+  const editButtons = findButtons(nodes[0], '编辑');
+  assert.equal(editButtons.length, 2, 'should have edit buttons for both board script and static tab');
 
+  // Open script editor.
+  editButtons[0].click();
+  await settle();
+  await settle();
+  assert.match(textOf(nodes[0]), /编辑脚本：build\.sh/);
+
+  // Open static-tab editor.
+  editButtons[1].click();
+  await settle();
+  await settle();
   const editorText = textOf(nodes[0]);
-  assert.match(editorText, /编辑扩展：E2E 回归/);
-  assert.match(editorText, /内置模板一键填充/);
-  assert.match(editorText, /collect\.py/);
-  assert.match(editorText, /不可变版本历史与回滚/);
-  assert.match(editorText, /回滚至此版本/);
+  assert.match(editorText, /编辑静态标签：项目文档/);
+  assert.match(editorText, /静态站路由模式/);
   assert.match(editorText, /试跑当前草稿/);
+  assert.match(editorText, /立即发布/);
+  assert.doesNotMatch(editorText, /内置模板一键填充|不可变版本历史与回滚|回滚至此版本/);
 });

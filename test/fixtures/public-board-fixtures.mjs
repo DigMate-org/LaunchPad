@@ -1,6 +1,6 @@
 import { createServer } from 'node:http';
 import { once } from 'node:events';
-import { generateKeyPairSync } from 'node:crypto';
+import { createHash, generateKeyPairSync } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -14,8 +14,17 @@ export async function publicBoardFixture(t, collector, options = {}, extraServer
   const boardOptions = { cooldownMs: 0, ...restOptions };
   // extraRuns, jobs (by run id), checkRuns (by check suite id), artifacts (by run id) and blobs (by artifact id): what
   // a test adds to the one CI run every fixture repository has, such as scheduled runs and the results they report.
+  const defaultBlobContent = '# octo/hello\n';
+  const defaultBlobBuf = Buffer.from(defaultBlobContent, 'utf8');
+  const defaultBlobSha = createHash('sha1').update(`blob ${defaultBlobBuf.length}\0`).update(defaultBlobBuf).digest('hex');
   const state = { stars: 1, private: false, requests: [], tokens: 0, revoked: 0, fail: false, runs: true,
-    extraRuns: [], jobs: {}, checkRuns: {}, artifacts: {}, blobs: {} };
+    extraRuns: [], jobs: {}, checkRuns: {}, artifacts: {}, blobs: {},
+    git: {
+      commitSha: 'a'.repeat(40),
+      treeSha: 'b'.repeat(40),
+      tree: [{ path: 'README.md', type: 'blob', sha: defaultBlobSha, mode: '100644' }],
+      blobs: { [defaultBlobSha]: defaultBlobContent },
+    } };
   const meta = () => ({ id: 101, full_name: 'octo/hello', name: 'hello', owner: { id: 10, login: 'octo' },
     private: state.private, visibility: state.private ? 'private' : 'public', default_branch: 'main',
     html_url: 'https://github.com/octo/hello', stargazers_count: state.stars, forks_count: 0, open_issues_count: 0,

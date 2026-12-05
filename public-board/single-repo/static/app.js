@@ -717,7 +717,14 @@
     if (!mainEl) return;
     const extIds = new Set(tabs.filter((t) => t.extension).map((t) => t.id));
     mainEl.querySelectorAll('section.tab-extension').forEach((sec) => {
-      if (!extIds.has(sec.dataset.extSlug)) sec.remove();
+      const slug = sec.dataset.extSlug;
+      if (!extIds.has(slug)) {
+        if (slug && STATE.ext[slug]?.resizeObserver) {
+          try { STATE.ext[slug].resizeObserver.disconnect(); } catch { /* ignore */ }
+          STATE.ext[slug].resizeObserver = null;
+        }
+        sec.remove();
+      }
     });
     for (const tab of tabs) {
       if (!tab.extension) continue;
@@ -762,35 +769,94 @@
   function extStateOf(slug) {
     if (!STATE.ext[slug]) {
       STATE.ext[slug] = {
-        key: null,
-        doc: null,
-        loading: false,
-        error: null,
         appHeight: null,
         reloadNonce: 0,
-        resizedByMessage: false,
+        resizedByMessageDoc: null,
         lastSyncedHash: '',
-        ui: window.GSBDeclarative?.createExtUiState() || null,
+        resizeObserver: null,
       };
     }
     return STATE.ext[slug];
   }
 
-  function bindCustomAppIframe(panel, slug, st) {
-    const frame = panel.querySelector(`iframe[data-ext-app-frame="${CSS.escape ? CSS.escape(slug) : slug}"]`);
+  function disconnectExtResizeObserver(st) {
+    if (st?.resizeObserver) {
+      try { st.resizeObserver.disconnect(); } catch { /* ignore */ }
+      st.resizeObserver = null;
+    }
+  }
+
+  function measureStaticTabHeight(frame) {
+    const doc = frame.contentDocument;
+    if (!doc) return 0;
+    const body = doc.body;
+    const root = doc.documentElement;
+    const view = doc.defaultView;
+    const bodyStyle = body && view ? view.getComputedStyle(body) : null;
+    const rootStyle = root && view ? view.getComputedStyle(root) : null;
+    const marginV = bodyStyle
+      ? (parseFloat(bodyStyle.marginTop) || 0) + (parseFloat(bodyStyle.marginBottom) || 0)
+      : 0;
+    const rootPadV = rootStyle
+      ? (parseFloat(rootStyle.paddingTop) || 0) + (parseFloat(rootStyle.paddingBottom) || 0)
+        + (parseFloat(rootStyle.borderTopWidth) || 0) + (parseFloat(rootStyle.borderBottomWidth) || 0)
+      : 0;
+    const bodyMetric = body
+      ? Math.ceil(Math.max(body.scrollHeight || 0, body.offsetHeight || 0, body.getBoundingClientRect().height || 0) + marginV + rootPadV)
+      : 0;
+    const rootBox = root
+      ? Math.ceil(Math.max(root.offsetHeight || 0, root.getBoundingClientRect().height || 0))
+      : 0;
+    const frameH = frame.clientHeight || 0;
+    const rootOverflow = root && (root.scrollHeight || 0) > frameH + 1 ? Math.ceil(root.scrollHeight) : 0;
+    return Math.max(bodyMetric, rootBox, rootOverflow);
+  }
+
+  function bindStaticTabIframe(panel, slug, st) {
+    const escapedSlug = CSS.escape ? CSS.escape(slug) : slug;
+    const frame = panel.querySelector(`iframe[data-ext-app-frame="${escapedSlug}"]`);
     if (!frame || frame.dataset.boundLoad === '1') return;
     frame.dataset.boundLoad = '1';
-    const loadingEl = panel.querySelector(`[data-ext-app-loading="${CSS.escape ? CSS.escape(slug) : slug}"]`);
-    frame.addEventListener('load', () => {
-      if (loadingEl) loadingEl.classList.add('hidden');
-      if (st.resizedByMessage) return;
+    const loadingEl = panel.querySelector(`[data-ext-app-loading="${escapedSlug}"]`);
+    let rafId = 0;
+
+    const syncHeight = () => {
+      rafId = 0;
+      if (!frame.isConnected) {
+        disconnectExtResizeObserver(st);
+        return;
+      }
       try {
         const doc = frame.contentDocument;
-        const measured = doc ? Math.max(doc.documentElement?.scrollHeight || 0, doc.body?.scrollHeight || 0) : 0;
-        const clamped = window.GSBDeclarative?.clampFrameHeight?.(measured);
-        if (clamped) {
+        if (!doc || st.resizedByMessageDoc === doc) return;
+        const measured = measureStaticTabHeight(frame);
+        const clamped = window.GSBStaticTab?.clampFrameHeight?.(measured);
+        if (clamped && Math.abs(clamped - (st.appHeight || 0)) >= 1) {
           frame.style.height = `${clamped}px`;
           st.appHeight = clamped;
+        }
+      } catch {
+        /* cross-origin or detached document; fall back to default height or incoming board:resize */
+      }
+    };
+
+    const scheduleSync = () => {
+      if (rafId) return;
+      rafId = window.requestAnimationFrame ? window.requestAnimationFrame(syncHeight) : setTimeout(syncHeight, 16);
+    };
+
+    frame.addEventListener('load', () => {
+      if (loadingEl) loadingEl.classList.add('hidden');
+      disconnectExtResizeObserver(st);
+      try {
+        const doc = frame.contentDocument;
+        if (!doc) return;
+        if (st.resizedByMessageDoc !== doc) syncHeight();
+        if (typeof ResizeObserver === 'function' && doc.body) {
+          const ro = new ResizeObserver(() => scheduleSync());
+          ro.observe(doc.body);
+          if (doc.documentElement && doc.documentElement !== doc.body) ro.observe(doc.documentElement);
+          st.resizeObserver = ro;
         }
       } catch {
         /* fallback to default height or incoming board:resize */
@@ -800,104 +866,54 @@
 
   function renderSingleExtension(extMeta) {
     const panel = $(`#tab-${extMeta.slug}`);
-    if (!panel || !window.GSBDeclarative) return;
+    if (!panel || !window.GSBStaticTab) return;
     const st = extStateOf(extMeta.slug);
     try {
-      if (extMeta.render_mode === 'custom_app') {
-        const independentOrigin = STATE.manifest?.independent_origin === true;
-        const expectedKey = `${extMeta.active_version}:${extMeta.last_collected_at ?? ''}:${st.reloadNonce || 0}:${independentOrigin ? '1' : '0'}`;
-        const existingFrame = panel.querySelector(`iframe[data-ext-app-frame="${CSS.escape ? CSS.escape(extMeta.slug) : extMeta.slug}"]`);
-        if (independentOrigin && extMeta.published && existingFrame && existingFrame.dataset.extAppKey === expectedKey) {
-          const bannerSlot = panel.querySelector('.ext-app-banner-slot');
-          if (bannerSlot && window.GSBDeclarative.renderExtensionBanners) {
-            bannerSlot.innerHTML = window.GSBDeclarative.renderExtensionBanners(extMeta, st);
-          }
-          if (STATE.tab === extMeta.slug) {
-            const subHash = window.GSBDeclarative.sanitizeCustomAppSubHash?.(STATE.hashSection || '') || '';
-            if (subHash !== st.lastSyncedHash) {
-              st.lastSyncedHash = subHash;
-              const openLink = panel.querySelector(`a[data-ext-app-open="${CSS.escape ? CSS.escape(extMeta.slug) : extMeta.slug}"]`);
-              const nextOpenHref = window.GSBDeclarative.buildCustomAppFrameUrl?.(extMeta, { subHash });
-              if (openLink && nextOpenHref) openLink.setAttribute('href', nextOpenHref);
-              try {
-                existingFrame.contentWindow?.postMessage({ type: 'board:hash', hash: subHash }, location.origin);
-              } catch { /* ignore */ }
-            }
-          }
-          return;
+      const escapedSlug = CSS.escape ? CSS.escape(extMeta.slug) : extMeta.slug;
+      const independentOrigin = STATE.manifest?.independent_origin === true;
+      const expectedKey = `${extMeta.revision ?? 1}:${extMeta.last_collected_at ?? ''}:${st.reloadNonce || 0}:${independentOrigin ? '1' : '0'}`;
+      const existingFrame = panel.querySelector(`iframe[data-ext-app-frame="${escapedSlug}"]`);
+      if (independentOrigin && extMeta.published && existingFrame && existingFrame.dataset.extAppKey === expectedKey) {
+        const bannerSlot = panel.querySelector('.ext-app-banner-slot');
+        if (bannerSlot && window.GSBStaticTab.renderExtensionBanners) {
+          bannerSlot.innerHTML = window.GSBStaticTab.renderExtensionBanners(extMeta);
         }
-        // Only mount a custom_app iframe when its tab is active (or once already mounted) so inactive tabs stay lightweight.
-        if (STATE.tab !== extMeta.slug && !existingFrame) {
-          return;
+        if (STATE.tab === extMeta.slug) {
+          const subHash = window.GSBStaticTab.sanitizeSubHash?.(STATE.hashSection || '') || '';
+          if (subHash !== st.lastSyncedHash) {
+            st.lastSyncedHash = subHash;
+            const openLink = panel.querySelector(`a[data-ext-app-open="${escapedSlug}"]`);
+            const nextOpenHref = window.GSBStaticTab.buildStaticTabFrameUrl?.(extMeta, { subHash });
+            if (openLink && nextOpenHref) openLink.setAttribute('href', nextOpenHref);
+            try {
+              existingFrame.contentWindow?.postMessage({ type: 'board:hash', hash: subHash }, location.origin);
+            } catch { /* ignore */ }
+          }
         }
-        const initialSubHash = STATE.tab === extMeta.slug
-          ? (window.GSBDeclarative.sanitizeCustomAppSubHash?.(STATE.hashSection || '') || '')
-          : '';
-        st.resizedByMessage = false;
-        st.lastSyncedHash = initialSubHash;
-        panel.innerHTML = window.GSBDeclarative.renderExtensionTab(extMeta, st, {
-          date,
-          ago,
-          independentOrigin,
-          subHash: initialSubHash,
-          reloadNonce: st.reloadNonce || 0,
-        });
-        bindCustomAppIframe(panel, extMeta.slug, st);
         return;
       }
-
-      panel.innerHTML = window.GSBDeclarative.renderExtensionTab(extMeta, st, { date, ago });
-      if (STATE.tab === extMeta.slug) {
-        window.GSBDeclarative.drawCharts(panel, extMeta.slug, st, showTip);
-        if (STATE.hashSection) {
-          const target = $(`#ext-${extMeta.slug}-sec-${CSS.escape ? CSS.escape(STATE.hashSection) : STATE.hashSection}`);
-          if (target) {
-            STATE.hashSection = null;
-            target.scrollIntoView({ behavior: 'smooth', block: 'start' });
-          }
-        }
+      // Only mount a static-tab iframe when its tab is active (or once already mounted) so inactive tabs stay lightweight.
+      if (STATE.tab !== extMeta.slug && !existingFrame) {
+        return;
       }
+      disconnectExtResizeObserver(st);
+      const initialSubHash = STATE.tab === extMeta.slug
+        ? (window.GSBStaticTab.sanitizeSubHash?.(STATE.hashSection || '') || '')
+        : '';
+      st.resizedByMessageDoc = null;
+      st.lastSyncedHash = initialSubHash;
+      panel.innerHTML = window.GSBStaticTab.renderStaticTab(extMeta, st, {
+        date,
+        ago,
+        independentOrigin,
+        subHash: initialSubHash,
+        reloadNonce: st.reloadNonce || 0,
+      });
+      bindStaticTabIframe(panel, extMeta.slug, st);
     } catch (err) {
       console.error(err);
-      panel.innerHTML = `<div class="banner error"><span class="icon">⛔</span><div><div class="title">该扩展标签页渲染出错</div><div class="mono">${esc(err && err.stack ? err.stack.split('\n').slice(0, 2).join(' | ') : String(err))}</div><div class="hint">其他标签页不受影响；请检查扩展输出的 tab.json 或反馈给维护者。</div></div></div>`;
+      panel.innerHTML = `<div class="banner error"><span class="icon">⛔</span><div><div class="title">该自定义静态标签页渲染出错</div><div class="mono">${esc(err && err.stack ? err.stack.split('\n').slice(0, 2).join(' | ') : String(err))}</div><div class="hint">其他标签页不受影响；请检查该静态标签的构建输出或反馈给维护者。</div></div></div>`;
     }
-  }
-
-  async function ensureExtensionLoaded(extMeta, force = false) {
-    if (!extMeta || extMeta.render_mode !== 'declarative' || !extMeta.published || !extMeta.data_path) return;
-    const st = extStateOf(extMeta.slug);
-    const cacheKey = `${extMeta.active_version}:${extMeta.last_collected_at ?? ''}:${extMeta.data_path}`;
-    if (!force && st.key === cacheKey && (st.doc || st.loading)) return;
-    st.key = cacheKey;
-    st.loading = true;
-    st.error = null;
-    renderSingleExtension(extMeta);
-    try {
-      const sep = extMeta.data_path.includes('?') ? '&' : '?';
-      const doc = await fetchJson(`${extMeta.data_path}${sep}ts=${Date.now()}`);
-      if (st.key !== cacheKey) return;
-      st.doc = doc;
-      st.error = null;
-    } catch (err) {
-      if (st.key !== cacheKey) return;
-      st.error = err.name === 'AbortError'
-        ? `读取扩展数据超时（${FETCH_TIMEOUT_MS / 1000} 秒）`
-        : `读取扩展数据失败：${err.message}`;
-    } finally {
-      if (st.key === cacheKey) {
-        st.loading = false;
-        const freshMeta = manifestExtensions().find((e) => e.slug === extMeta.slug) || extMeta;
-        renderSingleExtension(freshMeta);
-      }
-    }
-  }
-
-  function drawActiveExtCharts() {
-    const extMeta = manifestExtensions().find((e) => e.slug === STATE.tab);
-    if (!extMeta || extMeta.render_mode !== 'declarative' || !window.GSBDeclarative) return;
-    const panel = $(`#tab-${extMeta.slug}`);
-    const st = STATE.ext[extMeta.slug];
-    if (panel && st?.doc) window.GSBDeclarative.drawCharts(panel, extMeta.slug, st, showTip);
   }
 
   function renderShell() {
@@ -966,14 +982,12 @@
     for (const extMeta of manifestExtensions()) {
       if (!enabledSet.has(extMeta.slug)) continue;
       renderSingleExtension(extMeta);
-      if (STATE.tab === extMeta.slug) void ensureExtensionLoaded(extMeta);
     }
     restoreCalendarOffset();
     try { if (window.GSBBoard) window.GSBBoard.onSnapshot(snap); } catch (err) { console.error(err); }
     mountBoard();
     drawTrends();
     drawScheduled();
-    drawActiveExtCharts();
   }
 
   function renderAll() { renderShell(); renderTabs(); }
@@ -1033,7 +1047,6 @@
   async function refresh() {
     if(STATE.status?.refreshing)return;
     STATE.status={refreshing:true};renderShell();
-    for (const st of Object.values(STATE.ext)) st.key = null;
     await load();
   }
   function showRenderError(err) {
@@ -1080,13 +1093,6 @@
     }
     const act = ev.target.closest('[data-action="refresh"]');
     if (act) { ev.preventDefault(); refresh(); return; }
-    const extJump = ev.target.closest('[data-ext-jump]');
-    if (extJump) {
-      const targetId = extJump.dataset.extJump;
-      const el = document.getElementById(targetId);
-      if (el) el.scrollIntoView({ behavior: 'smooth', block: 'start' });
-      return;
-    }
     const extAppReload = ev.target.closest('[data-ext-app-reload]');
     if (extAppReload) {
       const slug = extAppReload.dataset.extAppReload;
@@ -1098,106 +1104,8 @@
       }
       return;
     }
-    const extRetry = ev.target.closest('[data-ext-retry]');
-    if (extRetry) {
-      const extMeta = manifestExtensions().find((e) => e.slug === extRetry.dataset.extRetry);
-      if (extMeta) void ensureExtensionLoaded(extMeta, true);
-      return;
-    }
-    const extDetail = ev.target.closest('[data-ext-detail]');
-    if (extDetail) {
-      const st = STATE.ext[extDetail.dataset.extSlug];
-      const payload = st?.ui?.details?.get(extDetail.dataset.extDetail);
-      if (payload && window.GSBDeclarative) window.GSBDeclarative.renderDetailDrawer($('#drawer'), payload);
-      return;
-    }
-    const extDrawerClose = ev.target.closest('[data-ext-drawer-close]');
-    if (extDrawerClose) {
-      $('#drawer')?.classList.add('hidden');
-      return;
-    }
-    const extMatStatus = ev.target.closest('[data-ext-matrix-status]');
-    if (extMatStatus) {
-      const slug = extMatStatus.dataset.extSlug;
-      const extMeta = manifestExtensions().find((e) => e.slug === slug);
-      if (extMeta) {
-        const st = extStateOf(slug);
-        st.ui.matrixStatus[extMatStatus.dataset.extMatrixStatus] = extMatStatus.dataset.val || '';
-        renderSingleExtension(extMeta);
-      }
-      return;
-    }
-    const extSort = ev.target.closest('[data-ext-sort]');
-    if (extSort) {
-      const slug = extSort.dataset.extSlug;
-      const key = extSort.dataset.extSort;
-      const col = Number(extSort.dataset.extCol);
-      const extMeta = manifestExtensions().find((e) => e.slug === slug);
-      if (extMeta && Number.isFinite(col)) {
-        const st = extStateOf(slug);
-        const cur = st.ui.tableSort[key];
-        st.ui.tableSort[key] = cur && cur.col === col
-          ? { col, dir: cur.dir === 'asc' ? 'desc' : 'asc' }
-          : { col, dir: 'desc' };
-        renderSingleExtension(extMeta);
-      }
-      return;
-    }
-    const extTreeToggle = ev.target.closest('[data-ext-tree-toggle]');
-    if (extTreeToggle) {
-      const slug = extTreeToggle.dataset.extSlug;
-      const key = extTreeToggle.dataset.extTreeToggle;
-      const extMeta = manifestExtensions().find((e) => e.slug === slug);
-      if (extMeta) {
-        const st = extStateOf(slug);
-        st.ui.treeCollapsed[key] = !st.ui.treeCollapsed[key];
-        renderSingleExtension(extMeta);
-      }
-      return;
-    }
-    const extTsBtn = ev.target.closest('[data-ext-ts-series]');
-    if (extTsBtn) {
-      const slug = extTsBtn.dataset.extSlug;
-      const secId = extTsBtn.dataset.extTsSec;
-      const idx = Number(extTsBtn.dataset.extTsSeries);
-      const extMeta = manifestExtensions().find((e) => e.slug === slug);
-      if (extMeta && Number.isFinite(idx)) {
-        const st = extStateOf(slug);
-        if (!st.ui.tsHidden[secId]) st.ui.tsHidden[secId] = new Set();
-        if (st.ui.tsHidden[secId].has(idx)) st.ui.tsHidden[secId].delete(idx);
-        else st.ui.tsHidden[secId].add(idx);
-        renderSingleExtension(extMeta);
-      }
-      return;
-    }
-  });
-  document.addEventListener('change', (ev) => {
-    const extFilter = ev.target.closest('[data-ext-filter]');
-    if (!extFilter) return;
-    const slug = extFilter.dataset.extSlug;
-    const extMeta = manifestExtensions().find((e) => e.slug === slug);
-    if (!extMeta) return;
-    const st = extStateOf(slug);
-    st.ui.filters[extFilter.dataset.extFilter] = extFilter.value;
-    renderSingleExtension(extMeta);
   });
   document.addEventListener('input', (ev) => {
-    const extSearch = ev.target.closest('[data-ext-matrix-q], [data-ext-table-q], [data-ext-tree-q]');
-    if (extSearch) {
-      const slug = extSearch.dataset.extSlug;
-      const extMeta = manifestExtensions().find((e) => e.slug === slug);
-      if (!extMeta) return;
-      const st = extStateOf(slug);
-      let attr; let secId;
-      if (extSearch.dataset.extMatrixQ != null) { attr = 'data-ext-matrix-q'; secId = extSearch.dataset.extMatrixQ; st.ui.matrixSearch[secId] = extSearch.value; }
-      else if (extSearch.dataset.extTableQ != null) { attr = 'data-ext-table-q'; secId = extSearch.dataset.extTableQ; st.ui.tableSearch[secId] = extSearch.value; }
-      else { attr = 'data-ext-tree-q'; secId = extSearch.dataset.extTreeQ; st.ui.treeSearch[secId] = extSearch.value; }
-      const pos = extSearch.selectionStart;
-      renderSingleExtension(extMeta);
-      const again = document.querySelector(`[data-ext-slug="${slug}"][${attr}="${secId}"]`);
-      if (again) { again.focus(); try { again.setSelectionRange(pos, pos); } catch (e) {} }
-      return;
-    }
     const el = ev.target.closest('[data-filter]');
     if (!el) return;
     STATE.filters[el.dataset.filter] = el.value;
@@ -1212,7 +1120,7 @@
   document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') { clearTimeout(STATE.pollTimer); load(); } });
 
   window.addEventListener('message', (ev) => {
-    if (ev.origin !== location.origin || !window.GSBDeclarative?.parseCustomAppMessage) return;
+    if (ev.origin !== location.origin || !window.GSBStaticTab?.parseStaticTabMessage) return;
     const frames = document.querySelectorAll('iframe[data-ext-app-frame]');
     let matchedFrame = null;
     for (const frame of frames) {
@@ -1223,13 +1131,13 @@
     }
     if (!matchedFrame) return;
     const slug = matchedFrame.dataset.extAppFrame;
-    const msg = window.GSBDeclarative.parseCustomAppMessage(ev.data, slug);
+    const msg = window.GSBStaticTab.parseStaticTabMessage(ev.data, slug);
     if (!msg) return;
     const st = extStateOf(slug);
     if (msg.type === 'board:resize') {
       matchedFrame.style.height = `${msg.height}px`;
       st.appHeight = msg.height;
-      st.resizedByMessage = true;
+      try { st.resizedByMessageDoc = matchedFrame.contentDocument || true; } catch { st.resizedByMessageDoc = true; }
       const loadingEl = document.querySelector(`[data-ext-app-loading="${CSS.escape ? CSS.escape(slug) : slug}"]`);
       if (loadingEl) loadingEl.classList.add('hidden');
       return;
@@ -1239,7 +1147,7 @@
       STATE.hashSection = msg.hash || null;
       const extMeta = manifestExtensions().find((e) => e.slug === slug);
       const openLink = document.querySelector(`a[data-ext-app-open="${CSS.escape ? CSS.escape(slug) : slug}"]`);
-      const nextOpenHref = extMeta ? window.GSBDeclarative.buildCustomAppFrameUrl?.(extMeta, { subHash: msg.hash }) : null;
+      const nextOpenHref = extMeta ? window.GSBStaticTab.buildStaticTabFrameUrl?.(extMeta, { subHash: msg.hash }) : null;
       if (openLink && nextOpenHref) openLink.setAttribute('href', nextOpenHref);
       if (STATE.tab === slug) {
         const targetHash = msg.hash ? `#${slug}/${msg.hash}` : `#${slug}`;
@@ -1260,12 +1168,10 @@
     const activeExt = manifestExtensions().find((e) => e.slug === STATE.tab);
     if (activeExt) {
       renderSingleExtension(activeExt);
-      void ensureExtensionLoaded(activeExt);
     }
     restoreCalendarOffset();
     drawTrends();
     drawScheduled();
-    drawActiveExtCharts();
   }
   window.addEventListener('hashchange', onLocationRouteChange);
   window.addEventListener('popstate', onLocationRouteChange);
@@ -1296,7 +1202,7 @@
   });
   document.addEventListener('focusout', () => tipEl.classList.add('hidden'));
   let trendResize = null;
-  window.addEventListener('resize', () => { clearTimeout(trendResize); trendResize = setTimeout(() => { drawTrends(); drawScheduled(); drawActiveExtCharts(); }, 150); });
+  window.addEventListener('resize', () => { clearTimeout(trendResize); trendResize = setTimeout(() => { drawTrends(); drawScheduled(); }, 150); });
   // Trend controls: range presets, custom dates and series toggles redraw only that chart.
   document.addEventListener('click', (ev) => {
     const control = ev.target.closest('[data-trend-kind] button');

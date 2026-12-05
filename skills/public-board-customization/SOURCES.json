@@ -3,9 +3,9 @@
   "revision": "0e754ece59f2afdd72621603263dfebe20771cc2",
   "license": "Apache-2.0",
   "references": [
-    "src/public-board/tab-schema.ts",
+    "src/public-board/scripts.ts",
     "src/public-board/extensions.ts",
     "src/public-board/management.ts"
   ],
-  "adaptation": "Original built-in skill authored for launchpad's customizable project public board workflow and launchpad.board-tab/v1 schema."
+  "adaptation": "Original built-in skill authored for launchpad's customizable project public board workflow (independent board scripts directory and custom static-site tabs)."
 }

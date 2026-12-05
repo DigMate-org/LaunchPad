@@ -325,7 +325,7 @@ export class Store implements ReadStore {
       updated_at: 'TEXT',
       updated_by: 'TEXT',
     });
-    // Versioned project public-board extensions, immutable script/asset versions, and deterministic run history (#1541).
+    // Custom static-site public-board tabs and deterministic build run history.
     this.db.exec(`CREATE TABLE IF NOT EXISTS public_board_extensions(
         id TEXT PRIMARY KEY,
         repository_id TEXT NOT NULL,
@@ -333,9 +333,9 @@ export class Store implements ReadStore {
         title TEXT NOT NULL,
         sort_order INTEGER NOT NULL DEFAULT 100,
         enabled INTEGER NOT NULL DEFAULT 1 CHECK(enabled IN (0,1)),
-        render_mode TEXT NOT NULL DEFAULT 'declarative' CHECK(render_mode IN ('declarative','custom_app')),
-        active_version INTEGER NOT NULL DEFAULT 1,
-        latest_version INTEGER NOT NULL DEFAULT 1,
+        command TEXT NOT NULL DEFAULT '',
+        output_dir TEXT,
+        routing_mode TEXT NOT NULL DEFAULT 'static' CHECK(routing_mode IN ('static','spa')),
         revision INTEGER NOT NULL DEFAULT 1,
         triggers_json TEXT NOT NULL DEFAULT '{}',
         runtime_json TEXT NOT NULL DEFAULT '{}',
@@ -357,24 +357,10 @@ export class Store implements ReadStore {
         ON public_board_extensions(enabled, next_scheduled_at);
       CREATE INDEX IF NOT EXISTS idx_public_board_extensions_pending
         ON public_board_extensions(enabled, pending_trigger_at);
-      CREATE TABLE IF NOT EXISTS public_board_extension_versions(
-        extension_id TEXT NOT NULL REFERENCES public_board_extensions(id) ON DELETE CASCADE,
-        version INTEGER NOT NULL,
-        content_hash TEXT NOT NULL,
-        entry_command TEXT NOT NULL,
-        files_json TEXT NOT NULL,
-        file_count INTEGER NOT NULL DEFAULT 0,
-        total_bytes INTEGER NOT NULL DEFAULT 0,
-        summary TEXT NOT NULL DEFAULT '',
-        created_by TEXT NOT NULL,
-        created_at TEXT NOT NULL,
-        PRIMARY KEY(extension_id, version)
-      );
       CREATE TABLE IF NOT EXISTS public_board_extension_runs(
         id TEXT PRIMARY KEY,
         extension_id TEXT NOT NULL REFERENCES public_board_extensions(id) ON DELETE CASCADE,
         repository_id TEXT NOT NULL,
-        version INTEGER NOT NULL,
         mode TEXT NOT NULL CHECK(mode IN ('publish','dry_run')),
         trigger_kind TEXT NOT NULL CHECK(trigger_kind IN ('webhook','schedule','manual','assistant')),
         trigger_ref TEXT,
@@ -394,6 +380,108 @@ export class Store implements ReadStore {
         ON public_board_extension_runs(extension_id, started_at DESC, id DESC);
       CREATE INDEX IF NOT EXISTS idx_public_board_ext_runs_repo
         ON public_board_extension_runs(repository_id, status, started_at DESC);`);
+    // Smooth migration for databases created with legacy declarative/versioned board extension tables.
+    const extCols = new Set(this.all('PRAGMA table_info(public_board_extensions)').map(c => String(c.name)));
+    const runCols = new Set(this.all('PRAGMA table_info(public_board_extension_runs)').map(c => String(c.name)));
+    const hasLegacyVersions = this.hasTable('public_board_extension_versions');
+    const hasLegacyExt = extCols.has('render_mode') || extCols.has('active_version') || !extCols.has('command') || !extCols.has('routing_mode');
+    const hasLegacyRuns = runCols.has('version');
+    if (hasLegacyExt || hasLegacyVersions || hasLegacyRuns) {
+      this.db.exec('PRAGMA foreign_keys = OFF;');
+      try {
+        this.transaction(() => {
+          if (hasLegacyExt) {
+            const commandExpr = hasLegacyVersions && extCols.has('active_version')
+              ? `COALESCE((SELECT v.entry_command FROM public_board_extension_versions v WHERE v.extension_id = e.id AND v.version = e.active_version), '')`
+              : (extCols.has('command') ? 'e.command' : "''");
+            const outputDirExpr = extCols.has('output_dir') ? 'e.output_dir' : 'NULL';
+            const routingModeExpr = extCols.has('routing_mode')
+              ? `CASE WHEN e.routing_mode IN ('static','spa') THEN e.routing_mode ELSE 'static' END`
+              : `'static'`;
+            this.db.exec(`CREATE TABLE public_board_extensions_migrated(
+                id TEXT PRIMARY KEY,
+                repository_id TEXT NOT NULL,
+                slug TEXT NOT NULL,
+                title TEXT NOT NULL,
+                sort_order INTEGER NOT NULL DEFAULT 100,
+                enabled INTEGER NOT NULL DEFAULT 1 CHECK(enabled IN (0,1)),
+                command TEXT NOT NULL DEFAULT '',
+                output_dir TEXT,
+                routing_mode TEXT NOT NULL DEFAULT 'static' CHECK(routing_mode IN ('static','spa')),
+                revision INTEGER NOT NULL DEFAULT 1,
+                triggers_json TEXT NOT NULL DEFAULT '{}',
+                runtime_json TEXT NOT NULL DEFAULT '{}',
+                next_scheduled_at INTEGER,
+                pending_trigger_json TEXT,
+                pending_trigger_at INTEGER,
+                last_collected_at INTEGER,
+                last_status TEXT,
+                last_error TEXT,
+                created_by TEXT NOT NULL,
+                updated_by TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                UNIQUE(repository_id, slug)
+              );
+              INSERT INTO public_board_extensions_migrated
+                (id, repository_id, slug, title, sort_order, enabled, command, output_dir, routing_mode, revision,
+                 triggers_json, runtime_json, next_scheduled_at, pending_trigger_json, pending_trigger_at,
+                 last_collected_at, last_status, last_error, created_by, updated_by, created_at, updated_at)
+              SELECT e.id, e.repository_id, e.slug, e.title, e.sort_order, e.enabled, ${commandExpr}, ${outputDirExpr}, ${routingModeExpr}, e.revision,
+                     e.triggers_json, e.runtime_json, e.next_scheduled_at, e.pending_trigger_json, e.pending_trigger_at,
+                     e.last_collected_at, e.last_status, e.last_error, e.created_by, e.updated_by, e.created_at, e.updated_at
+                FROM public_board_extensions e;
+              DROP TABLE public_board_extensions;
+              ALTER TABLE public_board_extensions_migrated RENAME TO public_board_extensions;
+              CREATE INDEX IF NOT EXISTS idx_public_board_extensions_repo
+                ON public_board_extensions(repository_id, sort_order, slug);
+              CREATE INDEX IF NOT EXISTS idx_public_board_extensions_schedule
+                ON public_board_extensions(enabled, next_scheduled_at);
+              CREATE INDEX IF NOT EXISTS idx_public_board_extensions_pending
+                ON public_board_extensions(enabled, pending_trigger_at);`);
+          }
+          if (hasLegacyVersions) {
+            this.db.exec('DROP TABLE IF EXISTS public_board_extension_versions;');
+          }
+          if (hasLegacyRuns) {
+            this.db.exec(`CREATE TABLE public_board_extension_runs_migrated(
+                id TEXT PRIMARY KEY,
+                extension_id TEXT NOT NULL REFERENCES public_board_extensions(id) ON DELETE CASCADE,
+                repository_id TEXT NOT NULL,
+                mode TEXT NOT NULL CHECK(mode IN ('publish','dry_run')),
+                trigger_kind TEXT NOT NULL CHECK(trigger_kind IN ('webhook','schedule','manual','assistant')),
+                trigger_ref TEXT,
+                status TEXT NOT NULL CHECK(status IN ('queued','running','succeeded','failed','rejected')),
+                started_at INTEGER,
+                finished_at INTEGER,
+                duration_ms INTEGER,
+                output_bytes INTEGER NOT NULL DEFAULT 0,
+                output_files INTEGER NOT NULL DEFAULT 0,
+                log_excerpt TEXT,
+                preview_json TEXT,
+                error_code TEXT,
+                error_message TEXT,
+                created_at TEXT NOT NULL
+              );
+              INSERT INTO public_board_extension_runs_migrated
+                (id, extension_id, repository_id, mode, trigger_kind, trigger_ref, status, started_at, finished_at,
+                 duration_ms, output_bytes, output_files, log_excerpt, preview_json, error_code, error_message, created_at)
+              SELECT id, extension_id, repository_id, mode, trigger_kind, trigger_ref, status, started_at, finished_at,
+                     duration_ms, output_bytes, output_files, log_excerpt, preview_json, error_code, error_message, created_at
+                FROM public_board_extension_runs
+               WHERE extension_id IN (SELECT id FROM public_board_extensions);
+              DROP TABLE public_board_extension_runs;
+              ALTER TABLE public_board_extension_runs_migrated RENAME TO public_board_extension_runs;
+              CREATE INDEX IF NOT EXISTS idx_public_board_ext_runs_ext
+                ON public_board_extension_runs(extension_id, started_at DESC, id DESC);
+              CREATE INDEX IF NOT EXISTS idx_public_board_ext_runs_repo
+                ON public_board_extension_runs(repository_id, status, started_at DESC);`);
+          }
+        });
+      } finally {
+        this.db.exec('PRAGMA foreign_keys = ON;');
+      }
+    }
     // Gate/dashboard connection status per repository.
     this.db.exec(`CREATE TABLE IF NOT EXISTS repo_integrations(repository_id TEXT PRIMARY KEY,
         gate_state TEXT NOT NULL DEFAULT 'unknown',gate_detail TEXT NOT NULL DEFAULT '',
@@ -401,10 +489,6 @@ export class Store implements ReadStore {
       PRAGMA user_version=5;`);
     // wait_count: how many times in a row the task stopped for the same reason, so each automatic wait lasts longer.
     extend('tasks', { wait_count: 'INTEGER NOT NULL DEFAULT 0' });
-    extend('public_board_extension_versions', {
-      file_count: 'INTEGER NOT NULL DEFAULT 0',
-      total_bytes: 'INTEGER NOT NULL DEFAULT 0',
-    });
     // rate_limit_bucket: the GitHub window (github_rate_limits.bucket) that refused the task's last request, while it waits.
     extend('tasks', { rate_limit_bucket: 'TEXT' });
     extend('tasks', { review_update_cursor: 'INTEGER NOT NULL DEFAULT 0', model_started: 'INTEGER NOT NULL DEFAULT 0', publication_started: 'INTEGER NOT NULL DEFAULT 0' });

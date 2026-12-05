@@ -99,7 +99,7 @@ const BUILTIN_SKILL_LABELS: Record<string, { name: string; description: string }
   },
   'public-board-customization': {
     name: '公开看板定制',
-    description: '配置项目公开看板基础参数、编写确定性扩展采集脚本、占位登记密钥并经试跑验证后发布。',
+    description: '配置项目公开看板基础参数、维护项目级独立看板脚本与自定义静态站标签、占位登记密钥并经试跑验证后发布。',
   },
 };
 

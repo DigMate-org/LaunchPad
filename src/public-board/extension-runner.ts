@@ -1,5 +1,7 @@
-import { mkdir, mkdtemp, open, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { copyFile, link, lstat, mkdir, mkdtemp, open, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { dirname, extname, join, posix, resolve } from 'node:path';
+import { gunzipSync, gzipSync } from 'node:zlib';
 import type { Row, Store } from '../storage/database.js';
 import type { Manager } from '../projects/service.js';
 import type { GitCache } from '../agent/git-cache.js';
@@ -12,15 +14,12 @@ import { sshAccess } from '../projects/ssh-access.js';
 import { RUNNER_TRANSFER_CHUNK_BYTES } from '../../runner/command-policy.mjs';
 import {
   BOARD_EXTENSION_LIMITS,
-  decodeExtensionFileBytes,
   getBoardExtensionRow,
   getBoardExtensionRun,
-  getBoardExtensionVersion,
   projectExtensionRow,
   pruneBoardExtensionRuns,
   type BoardExtensionDraftOverride,
-  type BoardExtensionFile,
-  type BoardExtensionRenderMode,
+  type BoardExtensionRoutingMode,
   type BoardExtensionRunMode,
   type BoardExtensionRunStatus,
   type BoardExtensionRunView,
@@ -28,14 +27,15 @@ import {
   type BoardExtensionTriggerKind,
   type BoardExtensionView,
 } from './extensions.js';
+import { loadBoardScriptsForRun } from './scripts.js';
 import {
-  ACTIVE_WEB_CONTENT_EXTENSIONS,
   ALLOWED_APP_OUTPUT_EXTENSIONS,
-  ALLOWED_DATA_EXT_OUTPUT_EXTENSIONS,
-  scanPublicBoardBuffer,
   validateBoardRelativePath,
 } from './security-scan.js';
-import { validateBoardTabDocument } from './tab-schema.js';
+import {
+  BoardStagingSecurityError,
+  runScanBoardDirectoryWorker,
+} from './redaction-worker.js';
 import { independentBoardOrigin, publishedRepositories } from './state.js';
 
 const READ_GITHUB_PERMISSIONS = {
@@ -47,14 +47,16 @@ const READ_GITHUB_PERMISSIONS = {
   metadata: 'read',
 };
 const EPHEMERAL_GITHUB_SECRET_ENV = '__board_github';
-const MAX_SINGLE_EXPORT_BYTES = 30 * 1024 * 1024;
-const BLOB_DOWNLOAD_CHUNK_BYTES = 256 * 1024;
+const MAX_SINGLE_EXPORT_BYTES = 29 * 1024 * 1024;
+const BLOB_DOWNLOAD_CHUNK_BYTES = 1024 * 1024;
+const BUNDLE_PART_RAW_TARGET = 16 * 1024 * 1024;
+const BUNDLE_MAGIC = Buffer.from('LPBB1\0', 'ascii');
 const MAX_LOG_EXCERPT_CHARS = 32_000;
-const MAX_PREVIEW_JSON_BYTES = 64 * 1024;
+const MAX_PREVIEW_FILES = 200;
 
-export interface CollectedBoardFile {
+export interface CollectedBoardFileMeta {
   path: string;
-  bytes: Buffer;
+  bytes: number;
 }
 
 export type { BoardExtensionDraftOverride };
@@ -66,7 +68,6 @@ export interface RunBoardExtensionRequest {
   triggerKind: BoardExtensionTriggerKind;
   triggerRef?: string | null;
   triggerContext?: Record<string, unknown>;
-  version?: number;
   draft?: BoardExtensionDraftOverride;
 }
 
@@ -74,13 +75,11 @@ export interface PublishExtensionOutputsInput {
   accountId: string;
   repositoryId: string;
   extensionId: string;
-  expectedVersion: number;
+  expectedRevision: number;
   fullName: string;
   slug: string;
-  renderMode: BoardExtensionRenderMode;
-  outFiles: readonly CollectedBoardFile[];
-  appFiles: readonly CollectedBoardFile[];
-  stateFiles: readonly CollectedBoardFile[];
+  appStageDir: string;
+  stateStageDir: string;
   redactorValues: readonly string[];
   finishedAt: number;
 }
@@ -96,32 +95,258 @@ export interface BoardExtensionRunnerDeps {
 }
 
 /**
+ * Packs a list of regular files into one or more compressed `LPBB1` binary parts (each well under
+ * the runner's 30 MiB single-file export limit) so multi-thousand-file transfers finish in a handful of RPCs.
+ */
+export function packBoardBundleParts(
+  files: ReadonlyArray<{ path: string; bytes: Buffer; executable?: boolean }>,
+  partRawTarget = BUNDLE_PART_RAW_TARGET,
+): Buffer[] {
+  if (!files.length) return [];
+  const parts: Buffer[] = [];
+  let chunks: Buffer[] = [];
+  let rawBytes = 0;
+
+  const flush = () => {
+    if (!chunks.length) return;
+    const raw = Buffer.concat(chunks);
+    const gz = gzipSync(raw, { level: 1 });
+    if (gz.length < raw.length) {
+      parts.push(Buffer.concat([BUNDLE_MAGIC, Buffer.from([1]), gz]));
+    } else {
+      parts.push(Buffer.concat([BUNDLE_MAGIC, Buffer.from([0]), raw]));
+    }
+    chunks = [];
+    rawBytes = 0;
+  };
+
+  for (const file of files) {
+    const pathBuf = Buffer.from(file.path, 'utf8');
+    const header = Buffer.allocUnsafe(9 + pathBuf.length);
+    header[0] = file.executable ? 1 : 0;
+    header.writeUInt32BE(pathBuf.length, 1);
+    pathBuf.copy(header, 5);
+    header.writeUInt32BE(file.bytes.length, 5 + pathBuf.length);
+    const entrySize = header.length + file.bytes.length;
+    if (chunks.length > 0 && rawBytes + entrySize > partRawTarget) {
+      flush();
+    }
+    chunks.push(header, file.bytes);
+    rawBytes += entrySize;
+  }
+  flush();
+  return parts;
+}
+
+/**
+ * Unpacks one `LPBB1` bundle part into a destination directory with strict decompression bounds,
+ * POSIX path validation, duplicate-path rejection, and optional extension allowlist checks.
+ */
+export async function unpackBoardBundlePartToDir(
+  partBytes: Buffer,
+  targetDir: string,
+  options: {
+    forbidHidden: boolean;
+    allowedExtensions?: ReadonlySet<string>;
+    maxDecompressedBytes: number;
+    maxRemainingFiles: number;
+    maxRemainingBytes: number;
+    maxSingleFileBytes: number;
+    seenLower: Set<string>;
+    fileMetas: CollectedBoardFileMeta[];
+  },
+): Promise<{ addedFiles: number; addedBytes: number }> {
+  if (partBytes.length < 7 || !partBytes.subarray(0, 6).equals(BUNDLE_MAGIC)) {
+    throw Object.assign(new Error('board_output_bundle_invalid'), { runnerCode: 'board_output_export_invalid' });
+  }
+  const compressionFlag = partBytes[6];
+  let payload: Buffer;
+  if (compressionFlag === 0) {
+    payload = partBytes.subarray(7);
+    if (payload.length > options.maxDecompressedBytes) {
+      throw Object.assign(new Error('board_output_size_limit_exceeded'), { runnerCode: 'board_output_size_limit_exceeded' });
+    }
+  } else if (compressionFlag === 1) {
+    try {
+      payload = gunzipSync(partBytes.subarray(7), { maxOutputLength: options.maxDecompressedBytes });
+    } catch {
+      throw Object.assign(new Error('board_output_bundle_corrupt_or_oversized'), { runnerCode: 'board_output_size_limit_exceeded' });
+    }
+  } else {
+    throw Object.assign(new Error('board_output_bundle_invalid'), { runnerCode: 'board_output_export_invalid' });
+  }
+
+  let offset = 0;
+  let addedFiles = 0;
+  let addedBytes = 0;
+  while (offset < payload.length) {
+    if (offset + 9 > payload.length) {
+      throw Object.assign(new Error('board_output_bundle_truncated'), { runnerCode: 'board_output_export_truncated' });
+    }
+    const pathLen = payload.readUInt32BE(offset + 1);
+    offset += 5;
+    if (pathLen < 1 || pathLen > 1024 || offset + pathLen + 4 > payload.length) {
+      throw Object.assign(new Error('board_output_bundle_invalid'), { runnerCode: 'board_output_export_invalid' });
+    }
+    const rawPath = payload.subarray(offset, offset + pathLen).toString('utf8');
+    offset += pathLen;
+    const dataLen = payload.readUInt32BE(offset);
+    offset += 4;
+    if (offset + dataLen > payload.length) {
+      throw Object.assign(new Error('board_output_bundle_truncated'), { runnerCode: 'board_output_export_truncated' });
+    }
+    const fileBytes = payload.subarray(offset, offset + dataLen);
+    offset += dataLen;
+
+    const checked = validateBoardRelativePath(rawPath, { forbidHidden: options.forbidHidden });
+    if (!checked.ok) {
+      throw Object.assign(new Error(checked.reason), { runnerCode: checked.code });
+    }
+    const lower = checked.path.toLowerCase();
+    if (options.seenLower.has(lower)) {
+      throw Object.assign(new Error(`Duplicate path ${checked.path}`), { runnerCode: 'board_output_duplicate_path' });
+    }
+    options.seenLower.add(lower);
+
+    if (options.allowedExtensions && !options.allowedExtensions.has(extname(checked.path).toLowerCase())) {
+      throw Object.assign(
+        new Error(`Unsupported static site file type for ${checked.path} (sourcemaps, archives, and unknown binaries are not allowed).`),
+        { runnerCode: 'board_output_unsupported_file_type' },
+      );
+    }
+    if (fileBytes.length > options.maxSingleFileBytes) {
+      throw Object.assign(new Error(`File ${checked.path} exceeds single-file size limit.`), { runnerCode: 'board_output_file_too_large' });
+    }
+    addedFiles++;
+    if (addedFiles > options.maxRemainingFiles) {
+      throw Object.assign(new Error('Output file count limit exceeded.'), { runnerCode: 'board_output_file_limit_exceeded' });
+    }
+    addedBytes += fileBytes.length;
+    if (addedBytes > options.maxRemainingBytes) {
+      throw Object.assign(new Error('Total output size limit exceeded.'), { runnerCode: 'board_output_size_limit_exceeded' });
+    }
+
+    const dst = join(targetDir, ...checked.path.split('/'));
+    await mkdir(dirname(dst), { recursive: true });
+    await writeFile(dst, fileBytes, { mode: 0o600 });
+    options.fileMetas.push({ path: checked.path, bytes: fileBytes.length });
+  }
+  return { addedFiles, addedBytes };
+}
+
+/**
  * Self-contained Node ESM wrapper executed inside the project computer (`node ../context/_runner/run.mjs`).
- * Sets standard `BOARD_*` environment variables, optionally fetches the ephemeral in-memory `GITHUB_TOKEN`
- * from the daemon SecretBroker (never writing it to disk), enforces read-only `$BOARD_PREV_DIR`, spawns
- * the extension's `entry_command`, and writes a verified manifest of regular files from `$BOARD_OUT_DIR`
- * (and `$BOARD_STATE_DIR` in publish mode).
+ * - Unpacks read-only `$BOARD_SCRIPTS_DIR` and `$BOARD_PREV_DIR` plus writable `$BOARD_STATE_DIR`
+ * - Creates persistent `$BOARD_CACHE_DIR` inside the container volume (`/workspace/.board-build-cache/<repo_id>`)
+ * - Injects all standard `BOARD_*` environment variables (including `BOARD_BASE_PATH`) and optional in-memory `GITHUB_TOKEN`
+ * - Runs `config.command` with `cwd = $BOARD_REPO_DIR` (trusted default branch checkout)
+ * - Validates output directory (`config.output_dir` inside `$BOARD_REPO_DIR` or `$BOARD_OUT_DIR`), checks `index.html` and
+ *   static asset allowlist, and packs outputs & state into compressed `LPBB1` parts for fast control-plane retrieval.
  */
 const CONTAINER_WRAPPER_SCRIPT = `
-import { chmod, lstat, mkdir, readdir, readFile, writeFile } from 'node:fs/promises';
+import { chmod, lstat, mkdir, readdir, readFile, realpath, writeFile } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { request as httpRequest } from 'node:http';
 import { spawn } from 'node:child_process';
-import { dirname, extname, join, posix, resolve } from 'node:path';
+import { dirname, extname, join, posix, resolve, sep } from 'node:path';
+import { gunzipSync, gzipSync } from 'node:zlib';
+
+const MAGIC = Buffer.from('LPBB1\\0', 'ascii');
+const PART_RAW_TARGET = 16 * 1024 * 1024;
 
 const runnerDir = dirname(new URL(import.meta.url).pathname);
 const contextDir = resolve(runnerDir, '..');
-const scriptDir = join(contextDir, 'script');
+const workspaceDir = resolve(contextDir, '..');
+const tasksDir = resolve(workspaceDir, '..');
+const volumeRoot = resolve(tasksDir, '..');
+const scriptsDir = join(contextDir, 'scripts');
 const prevDir = join(contextDir, 'prev');
 const stateDir = join(contextDir, 'state');
 const outDir = join(contextDir, 'out');
-const repoDir = resolve(contextDir, '..', 'repo');
+const repoDir = join(workspaceDir, 'repo');
 const triggerFile = join(contextDir, 'trigger.json');
 const config = JSON.parse(await readFile(join(runnerDir, 'config.json'), 'utf8'));
+const cacheDir = join(volumeRoot, '.board-build-cache', String(config.repository_id || 'default').replace(/[^A-Za-z0-9._-]/g, '_'));
+const allowedExts = new Set(config.allowed_extensions || []);
 
 function runnerFail(code, detail) {
   process.stderr.write('__BOARD_RUNNER_ERROR__:' + code + ':' + String(detail || '').replace(/[\\r\\n]+/g, ' ').slice(0, 400) + '\\n');
   process.exit(97);
+}
+
+async function unpackSeedParts(partNames, targetDir, trackExecutables) {
+  const executables = [];
+  for (const name of partNames || []) {
+    const raw = await readFile(join(runnerDir, name));
+    if (raw.length < 7 || !raw.subarray(0, 6).equals(MAGIC)) {
+      runnerFail('board_seed_invalid', name);
+    }
+    const payload = raw[6] === 1 ? gunzipSync(raw.subarray(7)) : raw.subarray(7);
+    let offset = 0;
+    while (offset < payload.length) {
+      const flags = payload[offset];
+      const pathLen = payload.readUInt32BE(offset + 1);
+      offset += 5;
+      const rel = payload.subarray(offset, offset + pathLen).toString('utf8');
+      offset += pathLen;
+      const dataLen = payload.readUInt32BE(offset);
+      offset += 4;
+      const data = payload.subarray(offset, offset + dataLen);
+      offset += dataLen;
+      const segs = rel.split('/');
+      if (!rel || rel.startsWith('/') || rel.includes('\\\\') || segs.some(s => !s || s === '.' || s === '..')) {
+        runnerFail('board_seed_invalid_path', rel);
+      }
+      const dst = join(targetDir, ...segs);
+      await mkdir(dirname(dst), { recursive: true });
+      await writeFile(dst, data, { mode: (flags & 1) ? 0o755 : 0o600 });
+      if (trackExecutables && (flags & 1)) executables.push(rel);
+    }
+  }
+  return executables;
+}
+
+async function packDirParts(rootDir, files, partPrefix) {
+  const parts = [];
+  let chunks = [];
+  let rawBytes = 0;
+  let count = 0;
+  let idx = 0;
+
+  const flush = async () => {
+    if (!chunks.length) return;
+    const raw = Buffer.concat(chunks);
+    const gz = gzipSync(raw, { level: 1 });
+    const packed = gz.length < raw.length
+      ? Buffer.concat([MAGIC, Buffer.from([1]), gz])
+      : Buffer.concat([MAGIC, Buffer.from([0]), raw]);
+    const fileName = partPrefix + '-' + idx + '.bin';
+    idx++;
+    await writeFile(join(runnerDir, fileName), packed, { mode: 0o600 });
+    parts.push({ file: fileName, size: packed.length, raw_bytes: raw.length, count });
+    chunks = [];
+    rawBytes = 0;
+    count = 0;
+  };
+
+  for (const item of files) {
+    const data = await readFile(join(rootDir, ...item.path.split('/')));
+    const pathBuf = Buffer.from(item.path, 'utf8');
+    const header = Buffer.allocUnsafe(9 + pathBuf.length);
+    header[0] = 0;
+    header.writeUInt32BE(pathBuf.length, 1);
+    pathBuf.copy(header, 5);
+    header.writeUInt32BE(data.length, 5 + pathBuf.length);
+    const entrySize = header.length + data.length;
+    if (chunks.length > 0 && rawBytes + entrySize > PART_RAW_TARGET) {
+      await flush();
+    }
+    chunks.push(header, data);
+    rawBytes += entrySize;
+    count++;
+  }
+  await flush();
+  return parts;
 }
 
 async function fetchEphemeralGithubToken() {
@@ -181,18 +406,19 @@ async function fetchEphemeralGithubToken() {
   return res.data.value;
 }
 
-async function setReadOnly(dir) {
+async function setReadOnly(dir, executableSet = new Set(), prefix = '') {
   let entries;
   try { entries = await readdir(dir, { withFileTypes: true }); } catch { return; }
   for (const entry of entries) {
     const full = join(dir, entry.name);
+    const rel = prefix ? posix.join(prefix, entry.name) : entry.name;
     const info = await lstat(full).catch(() => null);
     if (!info || info.isSymbolicLink()) continue;
     if (info.isDirectory()) {
-      await setReadOnly(full);
+      await setReadOnly(full, executableSet, rel);
       await chmod(full, 0o555).catch(() => {});
     } else if (info.isFile()) {
-      await chmod(full, 0o444).catch(() => {});
+      await chmod(full, executableSet.has(rel) ? 0o555 : 0o444).catch(() => {});
     }
   }
   await chmod(dir, 0o555).catch(() => {});
@@ -214,7 +440,7 @@ async function restoreWritable(dir) {
   }
 }
 
-async function scanTree(rootDir, limits, forbidHidden) {
+async function scanTree(rootDir, limits, forbidHidden, checkAllowedExt) {
   const files = [];
   let totalBytes = 0;
   async function walk(dir, prefix) {
@@ -237,6 +463,9 @@ async function scanTree(rootDir, limits, forbidHidden) {
       if (info.isDirectory()) {
         await walk(full, rel);
       } else if (info.isFile()) {
+        if (checkAllowedExt && !allowedExts.has(extname(rel).toLowerCase())) {
+          runnerFail('board_output_unsupported_file_type', rel);
+        }
         if (info.size > limits.maxSingleFileBytes) {
           runnerFail('board_output_file_too_large', rel);
         }
@@ -255,14 +484,18 @@ async function scanTree(rootDir, limits, forbidHidden) {
   return { files, totalBytes };
 }
 
-await mkdir(scriptDir, { recursive: true });
+await mkdir(scriptsDir, { recursive: true });
 await mkdir(prevDir, { recursive: true });
 await mkdir(stateDir, { recursive: true });
 await mkdir(outDir, { recursive: true });
+await mkdir(repoDir, { recursive: true });
+await mkdir(cacheDir, { recursive: true, mode: 0o700 });
 
-for (const rel of config.executables || []) {
-  await chmod(join(scriptDir, ...rel.split('/')), 0o755).catch(() => {});
-}
+const scriptExecutables = await unpackSeedParts(config.script_parts, scriptsDir, true);
+await unpackSeedParts(config.prev_parts, prevDir, false);
+await unpackSeedParts(config.state_parts, stateDir, false);
+
+await setReadOnly(scriptsDir, new Set(scriptExecutables));
 await setReadOnly(prevDir);
 
 const triggerJson = await readFile(triggerFile, 'utf8');
@@ -273,18 +506,21 @@ const childEnv = {
   BOARD_RUN_MODE: config.mode,
   BOARD_TRIGGER_JSON: triggerJson,
   BOARD_TRIGGER_FILE: triggerFile,
+  BOARD_REPO_DIR: repoDir,
+  BOARD_SCRIPTS_DIR: scriptsDir,
   BOARD_PREV_DIR: prevDir,
   BOARD_STATE_DIR: stateDir,
   BOARD_OUT_DIR: outDir,
-  BOARD_REPO_DIR: config.has_repo ? repoDir : '',
+  BOARD_BASE_PATH: config.base_path,
+  BOARD_CACHE_DIR: cacheDir,
   ...(config.github_api_url ? { BOT_GITHUB_API_URL: config.github_api_url } : {}),
 };
 if (config.has_github_token) {
   childEnv.GITHUB_TOKEN = await fetchEphemeralGithubToken();
 }
 
-const child = spawn('/bin/sh', ['-c', config.entry_command], {
-  cwd: scriptDir,
+const child = spawn('/bin/sh', ['-c', config.command], {
+  cwd: repoDir,
   stdio: 'inherit',
   env: childEnv,
 });
@@ -298,31 +534,63 @@ const exitResult = await new Promise(resolvePromise => {
 });
 
 await restoreWritable(prevDir);
+await restoreWritable(scriptsDir);
 
 if (exitResult.code !== 0) {
   if (exitResult.detail) process.stderr.write('board-runner: ' + exitResult.detail + '\\n');
   process.exit(exitResult.code);
 }
 
-const outScan = await scanTree(outDir, {
+let collectDir = outDir;
+if (typeof config.output_dir === 'string' && config.output_dir) {
+  const candidate = resolve(repoDir, ...config.output_dir.split('/'));
+  let info;
+  try { info = await lstat(candidate); } catch {
+    runnerFail('board_output_dir_invalid', 'Configured output_dir does not exist: ' + config.output_dir);
+  }
+  if (!info.isDirectory() || info.isSymbolicLink()) {
+    runnerFail('board_output_dir_invalid', 'Configured output_dir must be a regular directory: ' + config.output_dir);
+  }
+  const realRepo = await realpath(repoDir);
+  const realCand = await realpath(candidate);
+  if (!realCand.startsWith(realRepo + sep)) {
+    runnerFail('board_output_dir_invalid', 'Configured output_dir escapes repository root: ' + config.output_dir);
+  }
+  collectDir = realCand;
+}
+
+const outScan = await scanTree(collectDir, {
   maxBytes: config.max_output_bytes,
   maxFiles: config.max_output_files,
   maxSingleFileBytes: config.max_single_file_bytes,
-}, true);
+}, true, true);
+
+if (!outScan.files.some(f => f.path === 'index.html')) {
+  runnerFail('board_output_index_missing', 'Static site output must contain index.html at root.');
+}
+
+const outParts = await packDirParts(collectDir, outScan.files, 'out-part');
 
 const stateScan = config.mode === 'publish'
   ? await scanTree(stateDir, {
       maxBytes: config.max_state_bytes,
       maxFiles: config.max_state_files,
       maxSingleFileBytes: config.max_single_file_bytes,
-    }, false)
+    }, false, false)
   : { files: [], totalBytes: 0 };
 
+const stateParts = config.mode === 'publish'
+  ? await packDirParts(stateDir, stateScan.files, 'state-part')
+  : [];
+
 await writeFile(join(runnerDir, 'manifest.json'), JSON.stringify({
+  format: 'lpbb1',
   out: outScan.files,
   out_bytes: outScan.totalBytes,
+  out_parts: outParts,
   state: stateScan.files,
   state_bytes: stateScan.totalBytes,
+  state_parts: stateParts,
 }), { mode: 0o600 });
 `.trimStart();
 
@@ -345,8 +613,8 @@ function parseRunnerErrorMarker(output: string): { code: string; detail: string 
 async function readLocalTreeFiles(
   rootDir: string,
   limits: { maxBytes: number; maxFiles: number },
-): Promise<CollectedBoardFile[]> {
-  const out: CollectedBoardFile[] = [];
+): Promise<Array<{ path: string; bytes: Buffer }>> {
+  const out: Array<{ path: string; bytes: Buffer }> = [];
   let totalBytes = 0;
   const walk = async (dir: string, prefix: string): Promise<void> => {
     let entries;
@@ -356,12 +624,12 @@ async function readLocalTreeFiles(
     for (const entry of entries) {
       const full = join(dir, entry.name);
       const rel = prefix ? posix.join(prefix, entry.name) : entry.name;
-      if (entry.isDirectory()) {
+      const info = await lstat(full).catch(() => null);
+      if (!info || info.isSymbolicLink()) continue;
+      if (info.isDirectory()) {
         await walk(full, rel);
-      } else if (entry.isFile()) {
+      } else if (info.isFile()) {
         if (out.length >= limits.maxFiles) return;
-        const info = await stat(full).catch(() => null);
-        if (!info || !info.isFile()) continue;
         if (totalBytes + info.size > limits.maxBytes) continue;
         const bytes = await readFile(full);
         totalBytes += bytes.length;
@@ -419,6 +687,24 @@ async function uploadContextFile(
   }
 }
 
+async function uploadSeedBundle(
+  manager: Manager,
+  repositoryId: string,
+  generation: number,
+  workspaceId: string,
+  prefix: string,
+  files: ReadonlyArray<{ path: string; bytes: Buffer; executable?: boolean }>,
+): Promise<string[]> {
+  const parts = packBoardBundleParts(files);
+  const names: string[] = [];
+  for (let i = 0; i < parts.length; i++) {
+    const name = `${prefix}-${i}.bin`;
+    await uploadContextFile(manager, repositoryId, generation, workspaceId, `_runner/${name}`, parts[i]!);
+    names.push(name);
+  }
+  return names;
+}
+
 async function downloadExportedFile(
   manager: Manager,
   repositoryId: string,
@@ -470,12 +756,20 @@ async function prepareDefaultBranchCheckout(
   workspaceId: string,
   github: GitHub,
   redactor: Redactor,
-): Promise<void> {
-  const meta = await github.request('GET', github.path(''));
-  const defaultBranch = typeof meta?.default_branch === 'string' && meta.default_branch.trim() ? meta.default_branch.trim() : 'main';
-  const encodedBranch = defaultBranch.split('/').map(encodeURIComponent).join('/');
-  const refData = await github.request('GET', github.path(`/git/ref/heads/${encodedBranch}`));
-  const commitSha = String(refData?.object?.sha || '');
+): Promise<{ defaultBranch: string; commitSha: string }> {
+  let meta: any;
+  let defaultBranch = 'main';
+  let commitSha = '';
+  try {
+    meta = await github.request('GET', github.path(''));
+    defaultBranch = typeof meta?.default_branch === 'string' && meta.default_branch.trim() ? meta.default_branch.trim() : 'main';
+    const encodedBranch = defaultBranch.split('/').map(encodeURIComponent).join('/');
+    const refData = await github.request('GET', github.path(`/git/ref/heads/${encodedBranch}`));
+    commitSha = String(refData?.object?.sha || '');
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    throw Object.assign(new Error(`Failed to resolve default branch HEAD: ${msg}`), { runnerCode: 'board_repo_checkout_failed' });
+  }
   if (!/^[a-f0-9]{40}$/.test(commitSha)) {
     throw Object.assign(new Error('default_branch_commit_not_found'), { runnerCode: 'board_repo_checkout_failed' });
   }
@@ -533,7 +827,7 @@ async function prepareDefaultBranchCheckout(
           sha: commitSha,
           tree_sha: listing.tree_sha,
         }, { timeoutMs: 0 });
-        return;
+        return { defaultBranch, commitSha };
       }
     } catch (err) {
       if ((err as any)?.runnerCode === 'credential_in_repository') throw err;
@@ -542,8 +836,14 @@ async function prepareDefaultBranchCheckout(
   }
 
   // Fallback path: copy default-branch tree files directly from GitHub API into workspace repo/.
-  const commit = await github.request('GET', github.path(`/git/commits/${commitSha}`));
-  const tree = await repositoryTree(github, String(commit.tree.sha));
+  let tree: any;
+  try {
+    const commit = await github.request('GET', github.path(`/git/commits/${commitSha}`));
+    tree = await repositoryTree(github, String(commit.tree.sha));
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    throw Object.assign(new Error(`Failed to fetch default branch tree: ${msg}`), { runnerCode: 'board_repo_checkout_failed' });
+  }
   await execRunner(manager, repositoryId, generation, {
     type: 'workspace_init',
     workspace_id: workspaceId,
@@ -570,20 +870,51 @@ async function prepareDefaultBranchCheckout(
       if (data.length === 0) break;
     }
   }
+  return { defaultBranch, commitSha };
 }
 
-export async function replaceDirectoryAtomically(targetDir: string, files: readonly CollectedBoardFile[]): Promise<void> {
+const linkFallbackCodes = new Set(['EXDEV', 'EPERM', 'ENOTSUP', 'ENOSYS', 'EMLINK']);
+
+async function linkOrCopyFile(source: string, target: string): Promise<void> {
+  await mkdir(dirname(target), { recursive: true });
+  try {
+    await link(source, target);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException)?.code;
+    if (code && linkFallbackCodes.has(code)) await copyFile(source, target);
+    else throw error;
+  }
+}
+
+export async function copyDirectoryTree(sourceDir: string, targetDir: string): Promise<void> {
+  await mkdir(targetDir, { recursive: true });
+  const walk = async (dir: string, prefix: string): Promise<void> => {
+    let entries;
+    try { entries = await readdir(dir, { withFileTypes: true }); }
+    catch (err) { if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') return; throw err; }
+    for (const entry of entries) {
+      const src = join(dir, entry.name);
+      const rel = prefix ? posix.join(prefix, entry.name) : entry.name;
+      const dst = join(targetDir, ...rel.split('/'));
+      if (entry.isDirectory()) {
+        await mkdir(dst, { recursive: true });
+        await walk(src, rel);
+      } else if (entry.isFile()) {
+        await linkOrCopyFile(src, dst);
+      }
+    }
+  };
+  await walk(sourceDir, '');
+}
+
+export async function replaceDirectoryFromStage(targetDir: string, sourceStageDir: string): Promise<void> {
   const parent = dirname(targetDir);
   await mkdir(parent, { recursive: true });
   const staging = await mkdtemp(join(parent, '.ext-stage-'));
   const backup = `${targetDir}.old.${process.pid}.${Math.random().toString(16).slice(2, 10)}`;
   let movedOld = false;
   try {
-    for (const file of files) {
-      const dst = join(staging, ...file.path.split('/'));
-      await mkdir(dirname(dst), { recursive: true });
-      await writeFile(dst, file.bytes, { mode: 0o600 });
-    }
+    await copyDirectoryTree(sourceStageDir, staging);
     try {
       await rename(targetDir, backup);
       movedOld = true;
@@ -630,75 +961,33 @@ function resolveRepositoryAndAccount(store: Store, repositoryId: string): { acco
   return fail(404, 'repository_not_found');
 }
 
-function buildAppFilesFromBundle(
-  bundleFiles: readonly BoardExtensionFile[],
-  outFiles: readonly CollectedBoardFile[],
-): CollectedBoardFile[] {
-  const byPath = new Map<string, Buffer>();
-  for (const file of bundleFiles) {
-    if (!file.path.startsWith('app/')) continue;
-    const sub = file.path.slice(4);
-    const checked = validateBoardRelativePath(sub, { forbidHidden: true });
-    if (!checked.ok) continue;
-    byPath.set(checked.path, decodeExtensionFileBytes(file));
-  }
-  for (const out of outFiles) {
-    if (!out.path.startsWith('pages/')) continue;
-    byPath.set(out.path, out.bytes);
-  }
-  return [...byPath.entries()]
-    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
-    .map(([path, bytes]) => ({ path, bytes }));
-}
-
 function buildDryRunPreview(
-  renderMode: BoardExtensionRenderMode,
-  outFiles: readonly CollectedBoardFile[],
-  appFiles: readonly CollectedBoardFile[],
-  redactor: Redactor,
-  tabValidation: ReturnType<typeof validateBoardTabDocument> | null,
-  tabDoc: unknown,
+  routingMode: BoardExtensionRoutingMode,
+  outputDir: string | null,
+  hasIndependentOrigin: boolean,
+  fileMetas: readonly CollectedBoardFileMeta[],
+  totalBytes: number,
+  commitSha: string | null,
 ): Json {
-  let tabPreview: Json | null = null;
-  if (renderMode === 'declarative' && tabDoc && typeof tabDoc === 'object' && !Array.isArray(tabDoc)) {
-    const cleaned = redactor.clean(tabDoc);
-    const encoded = JSON.stringify(cleaned);
-    if (Buffer.byteLength(encoded, 'utf8') <= MAX_PREVIEW_JSON_BYTES) {
-      tabPreview = cleaned as Json;
-    } else {
-      const doc = cleaned as Record<string, unknown>;
-      tabPreview = {
-        schema: doc.schema ?? null,
-        generated_at: doc.generated_at ?? null,
-        summary: doc.summary ?? null,
-        truncated: true,
-        total_bytes: Buffer.byteLength(encoded, 'utf8'),
-        sections: Array.isArray(doc.sections)
-          ? doc.sections.map((s: any) => ({ id: s?.id ?? null, type: s?.type ?? null, title: s?.title ?? null }))
-          : [],
-      };
-    }
-  }
   return {
-    render_mode: renderMode,
-    files: outFiles.map(f => ({ path: f.path, bytes: f.bytes.length })),
-    ...(renderMode === 'custom_app'
-      ? { app_files: appFiles.map(f => ({ path: f.path, bytes: f.bytes.length })) }
-      : {}),
-    ...(tabValidation
-      ? {
-          schema_valid: tabValidation.ok,
-          ...(tabValidation.ok ? { schema_summary: tabValidation.summary } : { schema_errors: tabValidation.errors }),
-        }
-      : {}),
-    ...(tabPreview ? { tab_preview: tabPreview } : {}),
+    routing_mode: routingMode,
+    output_dir: outputDir,
+    independent_origin: hasIndependentOrigin,
+    has_index_html: fileMetas.some(f => f.path === 'index.html'),
+    ...(commitSha ? { commit_sha: commitSha } : {}),
+    total_files: fileMetas.length,
+    total_bytes: totalBytes,
+    truncated: fileMetas.length > MAX_PREVIEW_FILES,
+    files: fileMetas.slice(0, MAX_PREVIEW_FILES).map(f => ({ path: f.path, bytes: f.bytes })),
   };
 }
 
 /**
- * Executes a public-board extension deterministically on the project's computer (zero LLM calls),
- * validates and fail-closed-scans outputs, and either returns a non-mutating `dry_run` preview or
- * atomically publishes outputs & state in `publish` mode.
+ * Executes a custom static-site public-board tab build deterministically on the project's computer (zero LLM calls):
+ * checks out the trusted default branch into `$BOARD_REPO_DIR` (`cwd`), injects read-only `$BOARD_SCRIPTS_DIR` and
+ * `$BOARD_PREV_DIR` plus `$BOARD_OUT_DIR` / `$BOARD_STATE_DIR` / `$BOARD_BASE_PATH` / `$BOARD_CACHE_DIR`,
+ * retrieves verified static-site outputs via chunked compressed bundles, runs off-main-thread fail-closed scanning,
+ * and either returns a non-mutating `dry_run` preview or atomically publishes in `publish` mode.
  */
 export async function runBoardExtension(
   deps: BoardExtensionRunnerDeps,
@@ -712,22 +1001,17 @@ export async function runBoardExtension(
   if (req.draft && req.mode !== 'dry_run') {
     return fail(400, 'board_extension_draft_dry_run_only', 'draft');
   }
-  if (req.version !== undefined && req.mode !== 'dry_run') {
-    return fail(400, 'board_extension_version_dry_run_only', 'version');
-  }
   if (req.mode === 'publish' && !ext.enabled) {
     return fail(409, 'board_extension_disabled');
   }
-  const targetVersionNumber = req.version ?? ext.active_version;
-  const versionView = getBoardExtensionVersion(store, ext.id, targetVersionNumber, true);
-  if (!versionView) return fail(404, 'board_extension_version_not_found', 'version');
 
-  const renderMode: BoardExtensionRenderMode = req.draft?.render_mode ?? ext.render_mode;
+  const command = req.draft?.command ?? ext.command;
+  const outputDir = req.draft !== undefined ? req.draft.output_dir : ext.output_dir;
+  const routingMode: BoardExtensionRoutingMode = req.draft?.routing_mode ?? ext.routing_mode;
   const runtime: BoardExtensionRuntime = req.draft?.runtime ?? ext.runtime;
-  const entryCommand = req.draft?.entry_command ?? versionView.entry_command;
-  const bundleFiles: BoardExtensionFile[] = req.draft?.files ?? versionView.files ?? [];
 
-  if (req.mode === 'publish' && !independentBoardOrigin(store)) {
+  const hasIndependentOrigin = Boolean(independentBoardOrigin(store));
+  if (req.mode === 'publish' && !hasIndependentOrigin) {
     return fail(409, 'board_origin_required');
   }
   if (
@@ -744,12 +1028,11 @@ export async function runBoardExtension(
 
   store.run(
     `INSERT INTO public_board_extension_runs
-      (id, extension_id, repository_id, version, mode, trigger_kind, trigger_ref, status, started_at, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, 'running', ?, ?)`,
+      (id, extension_id, repository_id, mode, trigger_kind, trigger_ref, status, started_at, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, 'running', ?, ?)`,
     runId,
     ext.id,
     req.repositoryId,
-    targetVersionNumber,
     req.mode,
     req.triggerKind,
     req.triggerRef ?? null,
@@ -811,7 +1094,6 @@ export async function runBoardExtension(
       id: runId,
       extension_id: ext.id,
       repository_id: req.repositoryId,
-      version: targetVersionNumber,
       mode: req.mode,
       trigger_kind: req.triggerKind,
       trigger_ref: req.triggerRef ?? null,
@@ -828,6 +1110,14 @@ export async function runBoardExtension(
       created_at: createdAtIso,
     };
   };
+
+  if (!command.trim()) {
+    return finishRun({
+      status: 'rejected',
+      errorCode: 'invalid_board_extension_command',
+      errorMessage: 'Build command must not be empty.',
+    });
+  }
 
   const accountType = store.get('SELECT type FROM accounts WHERE id=?', accountId)?.type;
   const githubIsApp = accountType === 'github_app';
@@ -878,34 +1168,28 @@ export async function runBoardExtension(
   let secretGrant: { payload: Json; close: () => void } | null = null;
   let sshGrant: { payload: Json; close: () => void } | null = null;
   let logExcerpt: string | null = null;
+  let outStageDir: string | null = null;
+  let stateStageDir: string | null = null;
 
   try {
-    // 1. Mint read-only GitHub token when requested by runtime config (GitHub App only) or default-branch checkout.
-    let github: GitHub | null = null;
-    if (runtime.github_read || runtime.checkout_default_branch) {
-      github = new GitHub(store, repoRow, redactor, async () => {}, deps.apiUrl);
-      await github.connect(false, undefined, READ_GITHUB_PERMISSIONS, false);
-      githubToken = github.token;
-      if (githubToken) redactor.addExact(githubToken);
-    }
+    // 1. Always check out the trusted default branch into $BOARD_REPO_DIR (control plane only; never untrusted PRs).
+    const github = new GitHub(store, repoRow, redactor, async () => {}, deps.apiUrl);
+    await github.connect(false, undefined, READ_GITHUB_PERMISSIONS, false);
+    githubToken = github.token;
+    if (githubToken) redactor.addExact(githubToken);
 
-    // 2. Prepare isolated workspace (with optional trusted default-branch read-only checkout).
-    if (runtime.checkout_default_branch && github) {
-      await prepareDefaultBranchCheckout(deps, deps.manager, req.repositoryId, generation, workspaceId, github, redactor);
-    } else {
-      await execRunner(deps.manager, req.repositoryId, generation, {
-        type: 'workspace_init',
-        workspace_id: workspaceId,
-      });
-    }
+    const checkout = await prepareDefaultBranchCheckout(deps, deps.manager, req.repositoryId, generation, workspaceId, github, redactor);
     workspaceCreated = true;
-
-    // 3. Upload extension bundle scripts, previous published outputs, persisted private state, trigger context, and runner wrapper.
-    const executables: string[] = [];
-    for (const file of bundleFiles) {
-      await uploadContextFile(deps.manager, req.repositoryId, generation, workspaceId, `script/${file.path}`, decodeExtensionFileBytes(file));
-      if (file.executable) executables.push(file.path);
+    // Minimize installation token lifetime when the build does not request runtime GitHub API access.
+    if (!runtime.github_read && githubToken && githubIsApp) {
+      await revokeInstallationToken(deps.apiUrl, githubToken).catch(() => false);
+      githubToken = null;
     }
+
+    // 2. Pack & upload project independent board scripts ($BOARD_SCRIPTS_DIR), previous published site ($BOARD_PREV_DIR),
+    //    and persisted private state ($BOARD_STATE_DIR) as compressed bundle parts.
+    const scriptFiles = await loadBoardScriptsForRun(deps.boardDirectory, req.repositoryId);
+    const scriptParts = await uploadSeedBundle(deps.manager, req.repositoryId, generation, workspaceId, 'seed-scripts', scriptFiles);
 
     const boardRoot = resolve(deps.boardDirectory, accountId, req.repositoryId);
     const jobRow = store.get(
@@ -913,33 +1197,31 @@ export async function runBoardExtension(
       accountId,
       req.repositoryId,
     );
-    const prevExtDir = typeof jobRow?.active_path === 'string' && jobRow.active_path
-      ? join(jobRow.active_path, 'board/data/ext', ext.slug)
-      : join(boardRoot, 'state/published-ext', ext.slug);
-    const prevFiles = await readLocalTreeFiles(prevExtDir, {
-      maxBytes: runtime.max_output_bytes,
+    const prevAppDir = typeof jobRow?.active_path === 'string' && jobRow.active_path
+      ? join(jobRow.active_path, 'board/apps', ext.slug)
+      : join(boardRoot, 'state/published-apps', ext.slug);
+    const prevFiles = await readLocalTreeFiles(prevAppDir, {
+      maxBytes: Math.min(runtime.max_output_bytes, BOARD_EXTENSION_LIMITS.max_output_bytes_project_admin),
       maxFiles: BOARD_EXTENSION_LIMITS.max_output_files,
     });
-    for (const f of prevFiles) {
-      await uploadContextFile(deps.manager, req.repositoryId, generation, workspaceId, `prev/${f.path}`, f.bytes);
-    }
+    const prevParts = await uploadSeedBundle(deps.manager, req.repositoryId, generation, workspaceId, 'seed-prev', prevFiles);
 
     const stateDir = join(boardRoot, 'state/extensions', ext.slug);
     const stateSeedFiles = await readLocalTreeFiles(stateDir, {
       maxBytes: BOARD_EXTENSION_LIMITS.max_state_bytes,
       maxFiles: BOARD_EXTENSION_LIMITS.max_state_files,
     });
-    for (const f of stateSeedFiles) {
-      await uploadContextFile(deps.manager, req.repositoryId, generation, workspaceId, `state/${f.path}`, f.bytes);
-    }
+    const stateParts = await uploadSeedBundle(deps.manager, req.repositoryId, generation, workspaceId, 'seed-state', stateSeedFiles);
 
+    const basePath = `/boards/${fullName.toLowerCase()}/apps/${ext.slug}/`;
     const triggerPayload = {
       kind: req.triggerKind,
       ref: req.triggerRef ?? null,
       repository: fullName,
       slug: ext.slug,
       mode: req.mode,
-      version: targetVersionNumber,
+      default_branch: checkout.defaultBranch,
+      commit_sha: checkout.commitSha,
       ...(req.triggerContext || {}),
     };
     await uploadContextFile(
@@ -957,19 +1239,24 @@ export async function runBoardExtension(
       workspaceId,
       '_runner/config.json',
       Buffer.from(JSON.stringify({
-        entry_command: entryCommand,
+        repository_id: req.repositoryId,
+        command,
+        output_dir: outputDir,
         repo: fullName,
         slug: ext.slug,
         mode: req.mode,
-        executables,
+        base_path: basePath,
+        script_parts: scriptParts,
+        prev_parts: prevParts,
+        state_parts: stateParts,
+        allowed_extensions: [...ALLOWED_APP_OUTPUT_EXTENSIONS],
         max_output_bytes: runtime.max_output_bytes,
         max_output_files: BOARD_EXTENSION_LIMITS.max_output_files,
         max_state_bytes: BOARD_EXTENSION_LIMITS.max_state_bytes,
         max_state_files: BOARD_EXTENSION_LIMITS.max_state_files,
-        max_single_file_bytes: Math.min(runtime.max_output_bytes, MAX_SINGLE_EXPORT_BYTES),
-        has_repo: runtime.checkout_default_branch,
-        has_github_token: runtime.github_read && Boolean(githubToken),
-        github_api_url: runtime.github_read ? deps.apiUrl : undefined,
+        max_single_file_bytes: Math.min(runtime.max_output_bytes, BOARD_EXTENSION_LIMITS.max_single_output_file_bytes),
+        has_github_token: runtime.github_read && githubIsApp && Boolean(githubToken),
+        github_api_url: runtime.github_read && githubIsApp ? deps.apiUrl : undefined,
       }), 'utf8'),
     );
     await uploadContextFile(
@@ -981,8 +1268,8 @@ export async function runBoardExtension(
       Buffer.from(CONTAINER_WRAPPER_SCRIPT, 'utf8'),
     );
 
-    // 4. Issue narrow read-only secret grant (single environment + optional in-memory GitHub read token) & explicit SSH aliases.
-    if (runtime.secret_environment || (runtime.github_read && githubToken)) {
+    // 3. Issue narrow read-only secret grant (single environment + optional in-memory GitHub App read token) & explicit SSH aliases.
+    if (runtime.secret_environment || (runtime.github_read && githubIsApp && githubToken)) {
       const issued = secretAccess.issue({
         store,
         repository: req.repositoryId,
@@ -991,7 +1278,7 @@ export async function runBoardExtension(
         live: () => runActive,
         allowedEnvironments: runtime.secret_environment ? [runtime.secret_environment] : [],
         allowAdd: false,
-        ...(runtime.github_read && githubToken
+        ...(runtime.github_read && githubIsApp && githubToken
           ? {
               ephemeralEnvironment: {
                 name: EPHEMERAL_GITHUB_SECRET_ENV,
@@ -1014,7 +1301,7 @@ export async function runBoardExtension(
       if (issued) sshGrant = { payload: issued.payload as unknown as Json, close: issued.close };
     }
 
-    // 5. Execute the deterministic collection script on the project computer.
+    // 4. Execute the deterministic build script on the project computer.
     const timeoutMs = runtime.timeout_seconds * 1000;
     const cmdResult = await execRunner(
       deps.manager,
@@ -1040,7 +1327,7 @@ export async function runBoardExtension(
         status: 'failed',
         logExcerpt,
         errorCode: 'board_extension_timeout',
-        errorMessage: `Collection script timed out after ${runtime.timeout_seconds}s.`,
+        errorMessage: `Build script timed out after ${runtime.timeout_seconds}s.`,
       });
     }
     const exitCode = Number(cmdResult?.exit_code ?? cmdResult?.code ?? -1);
@@ -1053,90 +1340,80 @@ export async function runBoardExtension(
         errorCode: marker?.code || 'board_extension_command_failed',
         errorMessage: marker
           ? redactor.text(marker.detail || marker.code)
-          : `Collection script exited with code ${exitCode}.`,
+          : `Build command exited with code ${exitCode}.`,
       });
     }
 
-    // 6. Retrieve verified manifest and stream output/state files back to control plane with defense-in-depth limits.
+    // 5. Retrieve verified manifest and stream output/state bundles directly to temp staging directories on disk.
     const manifestBytes = await downloadExportedFile(
       deps.manager,
       req.repositoryId,
       generation,
       workspaceId,
       '../context/_runner/manifest.json',
-      4 * 1024 * 1024,
+      8 * 1024 * 1024,
     );
     const manifest = JSON.parse(manifestBytes.toString('utf8')) as {
+      format?: string;
       out?: Array<{ path: string; size: number }>;
+      out_parts?: Array<{ file: string; size: number; raw_bytes: number; count: number }>;
       state?: Array<{ path: string; size: number }>;
+      state_parts?: Array<{ file: string; size: number; raw_bytes: number; count: number }>;
     };
-    const rawOutList = Array.isArray(manifest.out) ? manifest.out : [];
-    const rawStateList = req.mode === 'publish' && Array.isArray(manifest.state) ? manifest.state : [];
-    if (rawOutList.length > BOARD_EXTENSION_LIMITS.max_output_files) {
-      return finishRun({
-        status: 'rejected',
-        logExcerpt,
-        errorCode: 'board_output_file_limit_exceeded',
-        errorMessage: `Output file count ${rawOutList.length} exceeds limit ${BOARD_EXTENSION_LIMITS.max_output_files}.`,
-      });
-    }
 
-    const outFiles: CollectedBoardFile[] = [];
+    outStageDir = await mkdtemp(join(tmpdir(), 'board-ext-out-'));
+    stateStageDir = await mkdtemp(join(tmpdir(), 'board-ext-state-'));
+    const outFileMetas: CollectedBoardFileMeta[] = [];
+    const seenOutLower = new Set<string>();
     let totalOutBytes = 0;
-    for (const item of rawOutList) {
-      const checked = validateBoardRelativePath(item?.path, { forbidHidden: true });
-      if (!checked.ok) {
-        return finishRun({
-          status: 'rejected',
-          logExcerpt,
-          errorCode: checked.code,
-          errorMessage: checked.reason,
-        });
-      }
-      const expectedSize = Number(item?.size ?? 0);
-      if (!Number.isSafeInteger(expectedSize) || expectedSize < 0 || expectedSize > MAX_SINGLE_EXPORT_BYTES) {
-        return finishRun({
-          status: 'rejected',
-          logExcerpt,
-          errorCode: 'board_output_file_too_large',
-          errorMessage: `Invalid output file size for ${checked.path}.`,
-        });
-      }
-      const bytes = expectedSize === 0
-        ? Buffer.alloc(0)
-        : await downloadExportedFile(
-            deps.manager,
-            req.repositoryId,
-            generation,
-            workspaceId,
-            `../context/out/${checked.path}`,
-            Math.min(runtime.max_output_bytes, MAX_SINGLE_EXPORT_BYTES),
-          );
-      totalOutBytes += bytes.length;
-      if (totalOutBytes > runtime.max_output_bytes) {
-        return finishRun({
-          status: 'rejected',
-          logExcerpt,
-          errorCode: 'board_output_size_limit_exceeded',
-          errorMessage: `Total output size exceeds limit (${runtime.max_output_bytes} bytes).`,
-        });
-      }
-      outFiles.push({ path: checked.path, bytes });
-    }
 
-    const stateFiles: CollectedBoardFile[] = [];
-    if (req.mode === 'publish') {
-      if (rawStateList.length > BOARD_EXTENSION_LIMITS.max_state_files) {
+    if (manifest.format === 'lpbb1' && Array.isArray(manifest.out_parts)) {
+      for (const part of manifest.out_parts) {
+        if (!part || typeof part.file !== 'string' || !/^out-part-\d+\.bin$/.test(part.file)) {
+          throw Object.assign(new Error('board_output_export_invalid'), { runnerCode: 'board_output_export_invalid' });
+        }
+        const remainingBytes = runtime.max_output_bytes - totalOutBytes;
+        const remainingFiles = BOARD_EXTENSION_LIMITS.max_output_files - outFileMetas.length;
+        if (remainingBytes < 0 || remainingFiles <= 0) {
+          throw Object.assign(new Error('Output limits exceeded.'), { runnerCode: 'board_output_size_limit_exceeded' });
+        }
+        const partBytes = await downloadExportedFile(
+          deps.manager,
+          req.repositoryId,
+          generation,
+          workspaceId,
+          `../context/_runner/${part.file}`,
+          MAX_SINGLE_EXPORT_BYTES,
+        );
+        const maxDecompressed = Math.min(
+          remainingBytes + remainingFiles * 1048,
+          Math.max(Number(part.raw_bytes || 0), 0) + 1024,
+        );
+        const unpacked = await unpackBoardBundlePartToDir(partBytes, outStageDir, {
+          forbidHidden: true,
+          allowedExtensions: ALLOWED_APP_OUTPUT_EXTENSIONS,
+          maxDecompressedBytes: Math.max(1024, maxDecompressed),
+          maxRemainingFiles: remainingFiles,
+          maxRemainingBytes: remainingBytes,
+          maxSingleFileBytes: Math.min(runtime.max_output_bytes, BOARD_EXTENSION_LIMITS.max_single_output_file_bytes),
+          seenLower: seenOutLower,
+          fileMetas: outFileMetas,
+        });
+        totalOutBytes += unpacked.addedBytes;
+      }
+    } else {
+      // Compatibility fallback for simple unit-test mock managers that populate ../context/out/* directly.
+      const rawOutList = Array.isArray(manifest.out) ? manifest.out : [];
+      if (rawOutList.length > BOARD_EXTENSION_LIMITS.max_output_files) {
         return finishRun({
           status: 'rejected',
           logExcerpt,
-          errorCode: 'board_state_file_limit_exceeded',
-          errorMessage: `State file count ${rawStateList.length} exceeds limit ${BOARD_EXTENSION_LIMITS.max_state_files}.`,
+          errorCode: 'board_output_file_limit_exceeded',
+          errorMessage: `Output file count ${rawOutList.length} exceeds limit ${BOARD_EXTENSION_LIMITS.max_output_files}.`,
         });
       }
-      let totalStateBytes = 0;
-      for (const item of rawStateList) {
-        const checked = validateBoardRelativePath(item?.path, { forbidHidden: false });
+      for (const item of rawOutList) {
+        const checked = validateBoardRelativePath(item?.path, { forbidHidden: true });
         if (!checked.ok) {
           return finishRun({
             status: 'rejected',
@@ -1145,13 +1422,32 @@ export async function runBoardExtension(
             errorMessage: checked.reason,
           });
         }
-        const expectedSize = Number(item?.size ?? 0);
-        if (!Number.isSafeInteger(expectedSize) || expectedSize < 0 || expectedSize > MAX_SINGLE_EXPORT_BYTES) {
+        const lower = checked.path.toLowerCase();
+        if (seenOutLower.has(lower)) {
           return finishRun({
             status: 'rejected',
             logExcerpt,
-            errorCode: 'board_state_file_too_large',
-            errorMessage: `Invalid state file size for ${checked.path}.`,
+            errorCode: 'board_output_duplicate_path',
+            errorMessage: `Duplicate output file path: ${checked.path}`,
+          });
+        }
+        seenOutLower.add(lower);
+        if (!ALLOWED_APP_OUTPUT_EXTENSIONS.has(extname(checked.path).toLowerCase())) {
+          return finishRun({
+            status: 'rejected',
+            logExcerpt,
+            errorCode: 'board_output_unsupported_file_type',
+            errorMessage: `Unsupported static site file type for ${checked.path}.`,
+          });
+        }
+        const expectedSize = Number(item?.size ?? 0);
+        const maxSingle = Math.min(runtime.max_output_bytes, BOARD_EXTENSION_LIMITS.max_single_output_file_bytes);
+        if (!Number.isSafeInteger(expectedSize) || expectedSize < 0 || expectedSize > maxSingle) {
+          return finishRun({
+            status: 'rejected',
+            logExcerpt,
+            errorCode: 'board_output_file_too_large',
+            errorMessage: `Invalid output file size for ${checked.path}.`,
           });
         }
         const bytes = expectedSize === 0
@@ -1161,179 +1457,185 @@ export async function runBoardExtension(
               req.repositoryId,
               generation,
               workspaceId,
-              `../context/state/${checked.path}`,
-              Math.min(BOARD_EXTENSION_LIMITS.max_state_bytes, MAX_SINGLE_EXPORT_BYTES),
+              `../context/out/${checked.path}`,
+              maxSingle,
             );
-        totalStateBytes += bytes.length;
-        if (totalStateBytes > BOARD_EXTENSION_LIMITS.max_state_bytes) {
+        totalOutBytes += bytes.length;
+        if (totalOutBytes > runtime.max_output_bytes) {
           return finishRun({
             status: 'rejected',
             logExcerpt,
-            errorCode: 'board_state_size_limit_exceeded',
-            errorMessage: `Total state size exceeds limit (${BOARD_EXTENSION_LIMITS.max_state_bytes} bytes).`,
+            errorCode: 'board_output_size_limit_exceeded',
+            errorMessage: `Total output size exceeds limit (${runtime.max_output_bytes} bytes).`,
           });
         }
-        stateFiles.push({ path: checked.path, bytes });
+        const dst = join(outStageDir, ...checked.path.split('/'));
+        await mkdir(dirname(dst), { recursive: true });
+        await writeFile(dst, bytes, { mode: 0o600 });
+        outFileMetas.push({ path: checked.path, bytes: bytes.length });
       }
     }
 
-    // 6b. Enforce data/ vs apps/ content-type isolation and strict extension allowlists (rejecting active web docs in data/,
-    // archives like .zip/.tar.gz, and opaque binaries that cannot be fail-closed inspected).
-    const hasIndependentOrigin = Boolean(independentBoardOrigin(store));
-    const dataOutFiles: CollectedBoardFile[] = [];
-    for (const file of outFiles) {
-      if (file.path.startsWith('pages/')) {
-        if (!hasIndependentOrigin) {
+    if (!outFileMetas.some(f => f.path === 'index.html')) {
+      return finishRun({
+        status: 'rejected',
+        outputBytes: totalOutBytes,
+        outputFiles: outFileMetas.length,
+        logExcerpt,
+        errorCode: 'board_output_index_missing',
+        errorMessage: 'Static site output must contain index.html at root.',
+      });
+    }
+
+    // Retrieve private persistent state in publish mode.
+    if (req.mode === 'publish') {
+      const stateMetas: CollectedBoardFileMeta[] = [];
+      const seenStateLower = new Set<string>();
+      let totalStateBytes = 0;
+      if (manifest.format === 'lpbb1' && Array.isArray(manifest.state_parts)) {
+        for (const part of manifest.state_parts) {
+          if (!part || typeof part.file !== 'string' || !/^state-part-\d+\.bin$/.test(part.file)) {
+            throw Object.assign(new Error('board_state_export_invalid'), { runnerCode: 'board_state_export_invalid' });
+          }
+          const remainingBytes = BOARD_EXTENSION_LIMITS.max_state_bytes - totalStateBytes;
+          const remainingFiles = BOARD_EXTENSION_LIMITS.max_state_files - stateMetas.length;
+          if (remainingBytes < 0 || remainingFiles <= 0) {
+            throw Object.assign(new Error('State limits exceeded.'), { runnerCode: 'board_state_size_limit_exceeded' });
+          }
+          const partBytes = await downloadExportedFile(
+            deps.manager,
+            req.repositoryId,
+            generation,
+            workspaceId,
+            `../context/_runner/${part.file}`,
+            MAX_SINGLE_EXPORT_BYTES,
+          );
+          const maxDecompressed = Math.min(
+            remainingBytes + remainingFiles * 1048,
+            Math.max(Number(part.raw_bytes || 0), 0) + 1024,
+          );
+          const unpacked = await unpackBoardBundlePartToDir(partBytes, stateStageDir, {
+            forbidHidden: false,
+            maxDecompressedBytes: Math.max(1024, maxDecompressed),
+            maxRemainingFiles: remainingFiles,
+            maxRemainingBytes: remainingBytes,
+            maxSingleFileBytes: Math.min(BOARD_EXTENSION_LIMITS.max_state_bytes, BOARD_EXTENSION_LIMITS.max_single_output_file_bytes),
+            seenLower: seenStateLower,
+            fileMetas: stateMetas,
+          });
+          totalStateBytes += unpacked.addedBytes;
+        }
+      } else {
+        const rawStateList = Array.isArray(manifest.state) ? manifest.state : [];
+        if (rawStateList.length > BOARD_EXTENSION_LIMITS.max_state_files) {
           return finishRun({
             status: 'rejected',
-            outputBytes: totalOutBytes,
-            outputFiles: outFiles.length,
             logExcerpt,
-            errorCode: 'board_origin_required',
-            errorMessage: 'Publishing HTML/sub-page assets under pages/ requires an independent public-board origin.',
+            errorCode: 'board_state_file_limit_exceeded',
+            errorMessage: `State file count ${rawStateList.length} exceeds limit ${BOARD_EXTENSION_LIMITS.max_state_files}.`,
           });
         }
-        continue;
+        for (const item of rawStateList) {
+          const checked = validateBoardRelativePath(item?.path, { forbidHidden: false });
+          if (!checked.ok) {
+            return finishRun({
+              status: 'rejected',
+              logExcerpt,
+              errorCode: checked.code,
+              errorMessage: checked.reason,
+            });
+          }
+          const expectedSize = Number(item?.size ?? 0);
+          if (!Number.isSafeInteger(expectedSize) || expectedSize < 0 || expectedSize > BOARD_EXTENSION_LIMITS.max_state_bytes) {
+            return finishRun({
+              status: 'rejected',
+              logExcerpt,
+              errorCode: 'board_state_file_too_large',
+              errorMessage: `Invalid state file size for ${checked.path}.`,
+            });
+          }
+          const bytes = expectedSize === 0
+            ? Buffer.alloc(0)
+            : await downloadExportedFile(
+                deps.manager,
+                req.repositoryId,
+                generation,
+                workspaceId,
+                `../context/state/${checked.path}`,
+                BOARD_EXTENSION_LIMITS.max_state_bytes,
+              );
+          totalStateBytes += bytes.length;
+          if (totalStateBytes > BOARD_EXTENSION_LIMITS.max_state_bytes) {
+            return finishRun({
+              status: 'rejected',
+              logExcerpt,
+              errorCode: 'board_state_size_limit_exceeded',
+              errorMessage: `Total state size exceeds limit (${BOARD_EXTENSION_LIMITS.max_state_bytes} bytes).`,
+            });
+          }
+          const dst = join(stateStageDir, ...checked.path.split('/'));
+          await mkdir(dirname(dst), { recursive: true });
+          await writeFile(dst, bytes, { mode: 0o600 });
+        }
       }
-      const extLower = extname(file.path).toLowerCase();
-      if (ACTIVE_WEB_CONTENT_EXTENSIONS.has(extLower)) {
-        return finishRun({
-          status: 'rejected',
-          outputBytes: totalOutBytes,
-          outputFiles: outFiles.length,
-          logExcerpt,
-          errorCode: 'board_output_active_content_blocked',
-          errorMessage: `Active web file ${file.path} is not allowed under $BOARD_OUT_DIR root (place HTML reports under pages/ on an independent board origin).`,
-        });
-      }
-      if (!ALLOWED_DATA_EXT_OUTPUT_EXTENSIONS.has(extLower)) {
-        return finishRun({
-          status: 'rejected',
-          outputBytes: totalOutBytes,
-          outputFiles: outFiles.length,
-          logExcerpt,
-          errorCode: 'board_output_unsupported_file_type',
-          errorMessage: `Unsupported public data file type for ${file.path} (archives and arbitrary binary files are not allowed).`,
-        });
-      }
-      dataOutFiles.push(file);
     }
 
-    const appFiles = (renderMode === 'custom_app' || outFiles.some(f => f.path.startsWith('pages/')))
-      ? buildAppFilesFromBundle(renderMode === 'custom_app' ? bundleFiles : [], outFiles)
-      : [];
-    for (const file of appFiles) {
-      if (!ALLOWED_APP_OUTPUT_EXTENSIONS.has(extname(file.path).toLowerCase())) {
-        return finishRun({
-          status: 'rejected',
-          outputBytes: totalOutBytes,
-          outputFiles: outFiles.length,
-          logExcerpt,
-          errorCode: 'board_output_unsupported_file_type',
-          errorMessage: `Unsupported public app asset file type for ${file.path} (archives and arbitrary binary files are not allowed).`,
-        });
-      }
-    }
     const redactorValues = [...redactor.values];
 
-    // 7. Fail-closed security scan on ALL public output files and custom_app static assets.
-    for (const file of [...dataOutFiles, ...appFiles]) {
-      const violation = scanPublicBoardBuffer(file.bytes, file.path, redactorValues);
-      if (violation) {
+    // 6. Off-main-thread fail-closed security scan (and JSON syntax check) on all static-site output files.
+    try {
+      await runScanBoardDirectoryWorker({
+        directory: outStageDir,
+        redactorValues,
+        validateJson: true,
+      });
+    } catch (scanErr) {
+      if (scanErr instanceof BoardStagingSecurityError) {
         return finishRun({
           status: 'rejected',
           outputBytes: totalOutBytes,
-          outputFiles: outFiles.length,
+          outputFiles: outFileMetas.length,
           logExcerpt,
-          errorCode: violation.code,
-          errorMessage: `Blocked output file ${violation.file} (${violation.reason}).`,
+          errorCode: scanErr.code,
+          errorMessage: `Blocked output file ${scanErr.file} (${scanErr.reason}).`,
         });
       }
-    }
-
-    // 8. Validate JSON syntax on all .json output files and validate launchpad.board-tab/v1 in declarative mode.
-    let parsedTabDoc: unknown = null;
-    for (const file of outFiles) {
-      if (!file.path.endsWith('.json')) continue;
-      let parsed: unknown;
-      try {
-        parsed = JSON.parse(file.bytes.toString('utf8'));
-      } catch {
+      if ((scanErr as any)?.code === 'board_output_invalid_json') {
         return finishRun({
           status: 'rejected',
           outputBytes: totalOutBytes,
-          outputFiles: outFiles.length,
+          outputFiles: outFileMetas.length,
           logExcerpt,
           errorCode: 'board_output_invalid_json',
-          errorMessage: `Output file ${file.path} is not valid JSON.`,
+          errorMessage: redactor.text(scanErr instanceof Error ? scanErr.message : String(scanErr)).slice(0, 500),
         });
       }
-      if (file.path === 'tab.json') parsedTabDoc = parsed;
+      throw scanErr;
     }
 
-    let tabValidation: ReturnType<typeof validateBoardTabDocument> | null = null;
-    if (renderMode === 'declarative') {
-      if (parsedTabDoc === null) {
-        return finishRun({
-          status: 'rejected',
-          outputBytes: totalOutBytes,
-          outputFiles: outFiles.length,
-          logExcerpt,
-          errorCode: 'board_tab_missing',
-          errorMessage: 'Declarative extension must write $BOARD_OUT_DIR/tab.json.',
-        });
-      }
-      tabValidation = validateBoardTabDocument(parsedTabDoc);
-      if (!tabValidation.ok) {
-        const preview = buildDryRunPreview(renderMode, outFiles, appFiles, redactor, tabValidation, null);
-        return finishRun({
-          status: 'rejected',
-          outputBytes: totalOutBytes,
-          outputFiles: outFiles.length,
-          logExcerpt,
-          preview,
-          errorCode: 'board_tab_schema_invalid',
-          errorMessage: tabValidation.errors.slice(0, 3).map(e => `${e.path}: ${e.message}`).join('; ').slice(0, 500),
-        });
-      }
-    } else if (renderMode === 'custom_app') {
-      if (!appFiles.some(f => f.path === 'index.html')) {
-        return finishRun({
-          status: 'rejected',
-          outputBytes: totalOutBytes,
-          outputFiles: outFiles.length,
-          logExcerpt,
-          errorCode: 'board_custom_app_index_missing',
-          errorMessage: 'Custom app extension must include app/index.html.',
-        });
-      }
-    }
-
-    // 9. Dry-run returns sanitized preview & diagnostics without mutating active_path or persisted state.
+    // 7. Dry-run returns sanitized preview & diagnostics without mutating active_path or persisted state.
     if (req.mode === 'dry_run') {
-      const preview = buildDryRunPreview(renderMode, outFiles, appFiles, redactor, tabValidation, parsedTabDoc);
+      const preview = buildDryRunPreview(routingMode, outputDir, hasIndependentOrigin, outFileMetas, totalOutBytes, checkout.commitSha);
       return finishRun({
         status: 'succeeded',
         outputBytes: totalOutBytes,
-        outputFiles: outFiles.length,
+        outputFiles: outFileMetas.length,
         logExcerpt,
         preview,
       });
     }
 
-    // 10. Publish mode: atomically persist private state and merge into live board snapshot.
+    // 8. Publish mode: atomically merge into live board snapshot and persist private state.
     const finishedAt = deps.now();
     await deps.publishOutputs({
       accountId,
       repositoryId: req.repositoryId,
       extensionId: ext.id,
-      expectedVersion: targetVersionNumber,
+      expectedRevision: ext.revision,
       fullName,
       slug: ext.slug,
-      renderMode,
-      outFiles: dataOutFiles,
-      appFiles,
-      stateFiles,
+      appStageDir: outStageDir,
+      stateStageDir,
       redactorValues,
       finishedAt,
     });
@@ -1341,16 +1643,24 @@ export async function runBoardExtension(
     return finishRun({
       status: 'succeeded',
       outputBytes: totalOutBytes,
-      outputFiles: outFiles.length,
+      outputFiles: outFileMetas.length,
       logExcerpt,
     });
   } catch (err) {
+    if (err instanceof BoardStagingSecurityError) {
+      return finishRun({
+        status: 'rejected',
+        logExcerpt,
+        errorCode: err.code,
+        errorMessage: `Blocked output file ${err.file} (${err.reason}).`,
+      });
+    }
     const code = typeof (err as any)?.code === 'string' && String((err as any).code).startsWith('board_output_')
       ? String((err as any).code)
       : typeof (err as any)?.runnerCode === 'string'
         ? String((err as any).runnerCode)
         : 'board_extension_run_failed';
-    const status: BoardExtensionRunStatus = code.startsWith('board_output_') ? 'rejected' : 'failed';
+    const status: BoardExtensionRunStatus = code.startsWith('board_output_') || code.startsWith('board_state_') ? 'rejected' : 'failed';
     const message = redactor.text(err instanceof Error ? err.message : String(err)).slice(0, 500);
     return finishRun({
       status,
@@ -1365,6 +1675,8 @@ export async function runBoardExtension(
     if (githubToken && githubIsApp) {
       await revokeInstallationToken(deps.apiUrl, githubToken).catch(() => false);
     }
+    if (outStageDir) await rm(outStageDir, { recursive: true, force: true }).catch(() => {});
+    if (stateStageDir) await rm(stateStageDir, { recursive: true, force: true }).catch(() => {});
     if (workspaceCreated) {
       await execRunner(deps.manager, req.repositoryId, generation, {
         type: 'reap',

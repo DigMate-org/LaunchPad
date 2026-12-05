@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createHash, randomBytes } from 'node:crypto';
+import http from 'node:http';
+import { once } from 'node:events';
+import { createHash, generateKeyPairSync, randomBytes } from 'node:crypto';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -19,15 +21,44 @@ import { managementAssistant, groupAssistant } from '../../../dist/service-roles
 import { createProjectSecretEnvironment } from '../../../dist/projects/secrets.js';
 import { validateCall } from '../../../manager/project-runner-calls.mjs';
 
-function createFixture(t) {
+const testAppPrivateKey = generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey.export({ type: 'pkcs8', format: 'pem' });
+
+async function createFixture(t) {
   const store = new Store(':memory:', randomBytes(32));
   t.after(() => store.close());
 
-  store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('acc-1','fixture','github_app','1',?,'now')", store.secrets.seal({ private_key: 'pem-stub' }, 'account:acc-1'));
+  const readmeContent = '# board-mgmt\n';
+  const readmeBuf = Buffer.from(readmeContent, 'utf8');
+  const readmeSha = createHash('sha1').update(`blob ${readmeBuf.length}\0`).update(readmeBuf).digest('hex');
+  const commitSha = 'a'.repeat(40);
+  const treeSha = 'b'.repeat(40);
+  const github = http.createServer(async (req, res) => {
+    const path = new URL(req.url, 'http://fake').pathname;
+    let raw = ''; for await (const chunk of req) raw += chunk;
+    const body = raw ? JSON.parse(raw) : undefined;
+    const send = (code, val) => { res.writeHead(code, { 'Content-Type': 'application/json' }); res.end(val == null ? '' : JSON.stringify(val)); };
+    if (path === '/installation/token') return send(204);
+    if (path === '/repos/acme/board-mgmt/installation') return send(200, { id: 1, account: { id: 10, login: 'acme' }, permissions: { contents: 'read' } });
+    if (path === '/app/installations/1/access_tokens') return send(201, { token: 'ghs_mgmt_fixture', expires_at: '2099-01-01T00:00:00Z', permissions: body?.permissions });
+    if (path === '/repos/acme/board-mgmt' || path === '/repositories/101') return send(200, { id: 101, full_name: 'acme/board-mgmt', owner: { id: 10, login: 'acme' }, default_branch: 'main', private: false });
+    if (path.endsWith('/git/ref/heads/main')) return send(200, { object: { sha: commitSha } });
+    if (path.endsWith(`/git/commits/${commitSha}`)) return send(200, { sha: commitSha, tree: { sha: treeSha } });
+    if (path.endsWith(`/git/trees/${treeSha}`)) return send(200, { sha: treeSha, truncated: false, tree: [{ path: 'README.md', mode: '100644', type: 'blob', sha: readmeSha }] });
+    if (path.endsWith(`/git/blobs/${readmeSha}`)) return send(200, { sha: readmeSha, encoding: 'base64', content: Buffer.from(readmeContent).toString('base64') });
+    return send(404, {});
+  });
+  github.listen(0, '127.0.0.1');
+  await once(github, 'listening');
+  t.after(() => new Promise(resolve => { github.close(resolve); github.closeAllConnections?.(); }));
+  const githubUrl = `http://127.0.0.1:${github.address().port}`;
+
+  store.run(
+    "INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('acc-1','fixture','github_app','1',?,'now')",
+    store.secrets.seal({ private_key: String(testAppPrivateKey) }, 'account:acc-1'),
+  );
   store.run("INSERT INTO repositories VALUES('101','acme/board-mgmt','10','acc-1')");
-  store.run("INSERT INTO installed_repositories(account_id,repository_id,full_name,owner_id,private,installed,hidden,synced_at) VALUES('acc-1','101','acme/board-mgmt','10',0,1,0,'now')");
+  store.run("INSERT INTO installed_repositories(account_id,repository_id,installation_id,full_name,owner_id,private,installed,hidden,synced_at) VALUES('acc-1','101','1','acme/board-mgmt','10',0,1,0,'now')");
   store.run("INSERT INTO policies(repository_id,enabled) VALUES('101',1)");
-  store.run("INSERT INTO settings(key,value) VALUES('public_board.origin',?)", JSON.stringify({ origin: 'https://boards.example.com', checked_at: '2026-12-04T00:00:00Z' }));
   store.run("INSERT INTO tenants(id,github_host,github_account_id,display_name) VALUES('github.com:10','github.com','10','acme')");
   store.run("INSERT INTO identity_projects(project_id,tenant_id) VALUES('101','github.com:10')");
 
@@ -75,7 +106,7 @@ function createFixture(t) {
     now, now,
   );
 
-  // Mock manager simulating deterministic workspace execution for dry_run & publish.
+  // Mock manager simulating deterministic workspace execution for dry_run.
   const filesByWs = new Map();
   const blobs = new Map();
   const mockManager = {
@@ -89,28 +120,20 @@ function createFixture(t) {
         const ws = filesByWs.get(req.workspace_id) || new Map();
         filesByWs.set(req.workspace_id, ws);
         if (req.type === 'workspace_init') return { ok: true, result: { workspace_id: req.workspace_id } };
-        if (req.type === 'workspace_context') {
+        if (req.type === 'workspace_write' || req.type === 'workspace_context') {
           const prev = Number(req.offset || 0) > 0 ? (ws.get(req.path) || Buffer.alloc(0)) : Buffer.alloc(0);
           const chunk = Buffer.from(req.base64 || '', 'base64');
           ws.set(req.path, Buffer.concat([prev, chunk]));
           return { ok: true, result: { bytes: ws.get(req.path).length } };
         }
         if (req.type === 'workspace_command') {
-          const tab = {
-            schema: 'launchpad.board-tab/v1',
-            generated_at: '2026-12-04T09:00:00Z',
-            summary: 'Dry-run verification tab',
-            sections: [
-              { id: 'kpi', type: 'kpi_strip', title: '概览', items: [{ label: '通过率', value: 98.5, unit: '%', tone: 'good' }] },
-            ],
-          };
-          const tabBuf = Buffer.from(JSON.stringify(tab), 'utf8');
-          ws.set('../context/out/tab.json', tabBuf);
+          const indexBuf = Buffer.from('<!doctype html><html><body><h1>Dry-run static site</h1></body></html>', 'utf8');
+          ws.set('../context/out/index.html', indexBuf);
           ws.set('../context/_runner/manifest.json', Buffer.from(JSON.stringify({
-            out: [{ path: 'tab.json', size: tabBuf.length }],
+            out: [{ path: 'index.html', size: indexBuf.length }],
             state: [],
           }), 'utf8'));
-          return { ok: true, result: { exit_code: 0, output: 'collected 1 section\n', timed_out: false } };
+          return { ok: true, result: { exit_code: 0, output: 'built static site\n', timed_out: false } };
         }
         if (req.type === 'workspace_export') {
           const data = ws.get(req.path);
@@ -134,15 +157,15 @@ function createFixture(t) {
     },
   };
 
-  return { store, mockManager };
+  return { store, mockManager, githubUrl };
 }
 
-test('ManagementService supports full board query/command lifecycle, secret fail-closed scanning, optimistic locking, and strict RBAC', async t => {
-  const { store, mockManager } = createFixture(t);
+test('ManagementService supports board config, independent scripts, static-site tabs, secret scanning, optimistic locking, and strict RBAC', async t => {
+  const { store, mockManager, githubUrl } = await createFixture(t);
   const boardDir = await mkdtemp(join(tmpdir(), 'board-mgmt-'));
   t.after(() => rm(boardDir, { recursive: true, force: true }));
 
-  const boards = new PublicBoards(store, boardDir, 'https://api.github.example', undefined, { manager: mockManager });
+  const boards = new PublicBoards(store, boardDir, githubUrl, undefined, { manager: mockManager });
   const service = new ManagementService(store, new RuleService(store), new TaskCommands(store), undefined);
   service.boards = boards;
 
@@ -151,7 +174,6 @@ test('ManagementService supports full board query/command lifecycle, secret fail
   const groupActor = resolvePrincipalActor(store, 'p-group', 'github.com:10', undefined, 'im');
   const boundActor = resolvePrincipalActor(store, 'u-bound-svc', 'github.com:10', undefined, 'im');
 
-  // Register a real project secret to verify fail-closed blocking on board.extension.save.
   createProjectSecretEnvironment(store, '101', {
     name: 'board-obs',
     variables: [{ name: 'OBS_SK', is_secret: true, value: 'SUPER_SECRET_OBS_VALUE_987654' }],
@@ -191,39 +213,8 @@ test('ManagementService supports full board query/command lifecycle, secret fail
   assert.equal(settingsReceipt.state, 'succeeded');
   assert.equal(settingsReceipt.result.config.title_label, 'Nightly 看板');
   assert.equal(settingsReceipt.result.config.stale_days, 21);
-  assert.deepEqual(settingsReceipt.result.config.branch_lines[0].historical_refs, [
-    { ref: 'release/0.9', before: '2026-01-01T00:00:00Z' },
-  ]);
-  assert.equal(settingsReceipt.result.config.builtin_tabs.find(t => t.id === 'ci').enabled, false);
 
-  // Schema contract checks: string historical_refs and partial builtin_tabs must be rejected up front with 400.
-  const cfgAfterSettings = await service.query(adminActor, { operation: 'get_board_config', target: { project_id: '101' }, arguments: {} });
-  await assert.rejects(
-    () => service.submit(adminActor, {
-      operation: 'board.settings.update',
-      target: { project_id: '101' },
-      arguments: { branch_lines: [{ key: 'rel-1', ref: 'release/1.0', historical_refs: ['release/0.9'] }] },
-      expected_revision: cfgAfterSettings.revision,
-      idempotency_key: 'board-settings-bad-hist',
-      source_conversation: 'c-1',
-      source_message: 'm-1b',
-    }),
-    err => err.status === 400,
-  );
-  await assert.rejects(
-    () => service.submit(adminActor, {
-      operation: 'board.settings.update',
-      target: { project_id: '101' },
-      arguments: { builtin_tabs: [{ id: 'ci', enabled: false }] },
-      expected_revision: cfgAfterSettings.revision,
-      idempotency_key: 'board-settings-partial-tabs',
-      source_conversation: 'c-1',
-      source_message: 'm-1c',
-    }),
-    err => err.status === 400,
-  );
-
-  // Stale revision must fail with 409 management_revision_conflict.
+  // Stale revision fails with 409 management_revision_conflict.
   await assert.rejects(
     () => service.submit(adminActor, {
       operation: 'board.settings.update',
@@ -237,91 +228,145 @@ test('ManagementService supports full board query/command lifecycle, secret fail
     err => err.status === 409 && err.code === 'management_revision_conflict',
   );
 
-  // 2. Secret embedded in script source is rejected fail-closed and NEVER stored in management_commands.
-  const cfg2 = await service.query(adminActor, { operation: 'get_board_config', target: { project_id: '101' }, arguments: {} });
-  const leakedReceipt = await service.submit(adminActor, {
+  // 2. Project independent board scripts directory: list, secret-blocked save (never stored in management_commands!), clean save, read, delete.
+  const scripts0 = await service.query(adminActor, { operation: 'list_board_scripts', target: { project_id: '101' }, arguments: {} });
+  assert.deepEqual(scripts0.files, []);
+
+  const leakedScriptReceipt = await service.submit(adminActor, {
+    operation: 'board.script.save',
+    target: { project_id: '101' },
+    arguments: {
+      path: 'build.py',
+      content: 'SECRET = "SUPER_SECRET_OBS_VALUE_987654"\n',
+      executable: true,
+    },
+    expected_revision: scripts0.revision,
+    idempotency_key: 'script-save-secret',
+    source_conversation: 'c-1',
+    source_message: 'm-s1',
+  });
+  assert.equal(leakedScriptReceipt.state, 'failed');
+  assert.equal(leakedScriptReceipt.result.error, 'board_script_secret_blocked');
+  const scriptAuditRow = store.get('SELECT arguments, result FROM management_commands WHERE id=?', leakedScriptReceipt.id);
+  assert.doesNotMatch(String(scriptAuditRow.arguments), /SUPER_SECRET_OBS_VALUE_987654/);
+  assert.doesNotMatch(String(scriptAuditRow.result), /SUPER_SECRET_OBS_VALUE_987654/);
+  const persistedScriptArgs = JSON.parse(scriptAuditRow.arguments);
+  assert.equal(persistedScriptArgs.content, undefined);
+  assert.ok(typeof persistedScriptArgs.sha256 === 'string' && persistedScriptArgs.sha256.length === 64);
+
+  const savedScript = await service.submit(adminActor, {
+    operation: 'board.script.save',
+    target: { project_id: '101' },
+    arguments: {
+      path: 'scripts/build.sh',
+      content: '#!/usr/bin/env bash\necho "<h1>Hi</h1>" > "$BOARD_OUT_DIR/index.html"\n',
+      executable: true,
+    },
+    expected_revision: scripts0.revision,
+    idempotency_key: 'script-save-ok',
+    source_conversation: 'c-1',
+    source_message: 'm-s2',
+  });
+  assert.equal(savedScript.state, 'succeeded');
+  assert.equal(savedScript.result.script.path, 'scripts/build.sh');
+  assert.equal(savedScript.result.script.executable, true);
+
+  const scripts1 = await service.query(adminActor, { operation: 'list_board_scripts', target: { project_id: '101' }, arguments: {} });
+  assert.notEqual(scripts1.revision, scripts0.revision, 'saving a board script must bump project revision');
+  assert.equal(scripts1.files.length, 1);
+  assert.equal(scripts1.files[0].path, 'scripts/build.sh');
+
+  const readScript = await service.query(adminActor, {
+    operation: 'read_board_script',
+    target: { project_id: '101' },
+    arguments: { path: 'scripts/build.sh' },
+  });
+  assert.match(readScript.script.content, /BOARD_OUT_DIR\/index\.html/);
+  assert.equal(readScript.script.executable, true);
+
+  // 3. Static-site tab lifecycle: enabling without independent origin fails with board_origin_required;
+  //    configuring independent origin unlocks enabled static tabs.
+  const noOriginReceipt = await service.submit(adminActor, {
     operation: 'board.extension.save',
     target: { project_id: '101' },
     arguments: {
-      slug: 'e2e',
-      title: 'E2E 回归',
-      render_mode: 'declarative',
-      entry_command: 'python3 collect.py --token SUPER_SECRET_OBS_VALUE_987654',
-      files: [{ path: 'collect.py', content: 'SK = "SUPER_SECRET_OBS_VALUE_987654"\n' }],
+      slug: 'docs',
+      title: '项目文档',
+      enabled: true,
+      command: 'bash "$BOARD_SCRIPTS_DIR/scripts/build.sh"',
     },
-    expected_revision: cfg2.revision,
+    expected_revision: scripts1.revision,
+    idempotency_key: 'ext-no-origin',
+    source_conversation: 'c-1',
+    source_message: 'm-3a',
+  });
+  assert.equal(noOriginReceipt.state, 'failed');
+  assert.equal(noOriginReceipt.result.error, 'board_origin_required');
+
+  store.run(
+    "INSERT OR REPLACE INTO settings(key,value) VALUES('public_board.origin',?)",
+    JSON.stringify({ origin: 'https://boards.mgmt.test', checked_at: new Date().toISOString() }),
+  );
+
+  // Secret in command is rejected fail-closed and NEVER stored in management_commands.
+  const leakedCmdReceipt = await service.submit(adminActor, {
+    operation: 'board.extension.save',
+    target: { project_id: '101' },
+    arguments: {
+      slug: 'docs',
+      title: '项目文档',
+      command: 'python3 build.py --token SUPER_SECRET_OBS_VALUE_987654',
+    },
+    expected_revision: scripts1.revision,
     idempotency_key: 'ext-save-secret',
     source_conversation: 'c-1',
     source_message: 'm-3',
   });
-  assert.equal(leakedReceipt.state, 'failed');
-  assert.equal(leakedReceipt.result.error, 'board_extension_secret_in_source');
-  const rawAuditRow = store.get('SELECT arguments, result FROM management_commands WHERE id=?', leakedReceipt.id);
+  assert.equal(leakedCmdReceipt.state, 'failed');
+  assert.equal(leakedCmdReceipt.result.error, 'board_extension_secret_in_source');
+  const rawAuditRow = store.get('SELECT arguments, result FROM management_commands WHERE id=?', leakedCmdReceipt.id);
   assert.doesNotMatch(String(rawAuditRow.arguments), /SUPER_SECRET_OBS_VALUE_987654/);
   assert.doesNotMatch(String(rawAuditRow.result), /SUPER_SECRET_OBS_VALUE_987654/);
 
-  // 3. Create v1, update to v2, query extension/versions, dry_run, rollback to v1, and delete.
-  const saveV1 = await service.submit(adminActor, {
+  // Create & update custom static-site tab.
+  const saveTab = await service.submit(adminActor, {
     operation: 'board.extension.save',
     target: { project_id: '101' },
     arguments: {
-      slug: 'e2e',
-      title: 'E2E 回归',
-      render_mode: 'declarative',
-      entry_command: 'python3 collect.py',
-      files: [{ path: 'collect.py', content: 'print("v1")\n' }],
+      slug: 'docs',
+      title: '项目文档',
+      command: 'bash "$BOARD_SCRIPTS_DIR/scripts/build.sh"',
+      output_dir: null,
+      routing_mode: 'spa',
+      triggers: { webhooks: [{ event: 'push', branch: 'main', paths: ['docs/**'] }], cooldown_ms: 0 },
       runtime: { secret_environment: 'board-obs', timeout_seconds: 120 },
-      summary: 'Initial v1',
     },
-    expected_revision: cfg2.revision,
-    idempotency_key: 'ext-save-v1',
+    expected_revision: scripts1.revision,
+    idempotency_key: 'ext-save-1',
     source_conversation: 'c-1',
     source_message: 'm-4',
   });
-  assert.equal(saveV1.state, 'succeeded');
-  assert.equal(saveV1.result.created, true);
-  assert.equal(saveV1.result.extension.active_version, 1);
+  assert.equal(saveTab.state, 'succeeded');
+  assert.equal(saveTab.result.created, true);
+  assert.equal(saveTab.result.extension.routing_mode, 'spa');
+  assert.equal(saveTab.result.extension.command, 'bash "$BOARD_SCRIPTS_DIR/scripts/build.sh"');
 
   const list1 = await service.query(adminActor, { operation: 'list_board_extensions', target: { project_id: '101' }, arguments: {} });
   assert.equal(list1.extensions.length, 1);
-  assert.equal(list1.extensions[0].slug, 'e2e');
+  assert.equal(list1.extensions[0].slug, 'docs');
 
-  const saveV2 = await service.submit(adminActor, {
-    operation: 'board.extension.save',
-    target: { project_id: '101' },
-    arguments: {
-      slug: 'e2e',
-      files: [{ path: 'collect.py', content: 'print("v2")\n' }],
-      summary: 'Upgrade v2',
-    },
-    expected_revision: list1.revision,
-    idempotency_key: 'ext-save-v2',
-    source_conversation: 'c-1',
-    source_message: 'm-5',
-  });
-  assert.equal(saveV2.state, 'succeeded');
-  assert.equal(saveV2.result.created, false);
-  assert.equal(saveV2.result.version_created, true);
-  assert.equal(saveV2.result.extension.active_version, 2);
+  const detail = await service.query(adminActor, { operation: 'get_board_extension', target: { project_id: '101' }, arguments: { slug: 'docs' } });
+  assert.equal(detail.extension.routing_mode, 'spa');
 
-  const detail = await service.query(adminActor, { operation: 'get_board_extension', target: { project_id: '101' }, arguments: { slug: 'e2e' } });
-  assert.equal(detail.extension.current_version.version, 2);
-  assert.equal(detail.extension.current_version.files[0].content, 'print("v2")\n');
-
-  const versions = await service.query(adminActor, { operation: 'list_board_extension_versions', target: { project_id: '101' }, arguments: { slug: 'e2e' } });
-  assert.deepEqual(versions.versions.map(v => v.version), [2, 1]);
-
-  // Embedded secret in draft override must be rejected identically through BOTH REST API and ManagementService.
-  const secretDraft = {
-    files: [{ path: 'collect.py', content: 'LEAK = "SUPER_SECRET_OBS_VALUE_987654"\n' }],
-  };
+  // Embedded secret in draft override command rejected identically via REST API and ManagementService.
+  const secretDraft = { command: 'echo SUPER_SECRET_OBS_VALUE_987654' };
   const restAdmin = { id: 'u-admin', username: 'projadmin', role: 'project_admin', repositories: ['101'], context: adminActor };
   await assert.rejects(
     () => publicBoardApi(
       store,
       restAdmin,
       'POST',
-      new URL('http://local/api/repositories/101/board/extensions/e2e/runs'),
+      new URL('http://local/api/repositories/101/board/extensions/docs/runs'),
       { mode: 'dry_run', draft: secretDraft },
       boards,
     ),
@@ -330,7 +375,7 @@ test('ManagementService supports full board query/command lifecycle, secret fail
   const draftLeakReceipt = await service.submit(adminActor, {
     operation: 'board.extension.run',
     target: { project_id: '101' },
-    arguments: { slug: 'e2e', mode: 'dry_run', draft: secretDraft },
+    arguments: { slug: 'docs', mode: 'dry_run', draft: secretDraft },
     expected_revision: detail.revision,
     idempotency_key: 'ext-dryrun-secret-draft',
     source_conversation: 'c-1',
@@ -339,70 +384,27 @@ test('ManagementService supports full board query/command lifecycle, secret fail
   assert.equal(draftLeakReceipt.state, 'failed');
   assert.equal(draftLeakReceipt.result.error, 'board_extension_secret_in_source');
 
-  // Pagination past 200 versions uses SQL OFFSET instead of truncating at 200.
-  const extRow = store.get("SELECT id FROM public_board_extensions WHERE repository_id='101' AND slug='e2e'");
-  store.transaction(() => {
-    for (let v = 3; v <= 205; v++) {
-      store.run(
-        `INSERT INTO public_board_extension_versions
-           (extension_id, version, content_hash, entry_command, files_json, file_count, total_bytes, summary, created_by, created_at)
-         VALUES(?, ?, ?, 'python3 collect.py', '[]', 0, 0, ?, 'u-admin', '2026-12-04T00:00:00.000Z')`,
-        extRow.id,
-        v,
-        `hash-${v}`,
-        `Synthetic v${v}`,
-      );
-    }
-  });
-  const deepPage1 = await service.query(adminActor, {
-    operation: 'list_board_extension_versions',
-    target: { project_id: '101' },
-    arguments: { slug: 'e2e', offset: 202, limit: 2 },
-  });
-  assert.deepEqual(deepPage1.versions.map(v => v.version), [3, 2]);
-  assert.equal(deepPage1.next_offset, 204);
-  const deepPage2 = await service.query(adminActor, {
-    operation: 'list_board_extension_versions',
-    target: { project_id: '101' },
-    arguments: { slug: 'e2e', offset: 204, limit: 2 },
-  });
-  assert.deepEqual(deepPage2.versions.map(v => v.version), [1]);
-  assert.equal(deepPage2.next_offset, null);
-  store.run('DELETE FROM public_board_extension_versions WHERE extension_id=? AND version >= 3', extRow.id);
-
-  // Dry-run via ManagementService executes deterministically with trigger_kind='assistant'.
+  // Dry-run executes deterministically with trigger_kind='assistant' and returns file preview.
   const dryRunReceipt = await service.submit(adminActor, {
     operation: 'board.extension.run',
     target: { project_id: '101' },
-    arguments: { slug: 'e2e', mode: 'dry_run' },
+    arguments: { slug: 'docs', mode: 'dry_run' },
     expected_revision: detail.revision,
     idempotency_key: 'ext-dryrun-1',
     source_conversation: 'c-1',
     source_message: 'm-6',
   });
-  assert.equal(dryRunReceipt.state, 'succeeded');
-  assert.equal(dryRunReceipt.result.run.status, 'succeeded');
+  assert.equal(dryRunReceipt.state, 'succeeded', JSON.stringify(dryRunReceipt.result));
+  assert.equal(dryRunReceipt.result.run.status, 'succeeded', JSON.stringify(dryRunReceipt.result.run));
   assert.equal(dryRunReceipt.result.run.trigger_kind, 'assistant');
-  assert.equal(dryRunReceipt.result.run.preview.schema_valid, true);
+  assert.equal(dryRunReceipt.result.run.preview.has_index_html, true);
+  assert.equal(dryRunReceipt.result.run.preview.total_files, 1);
 
-  const runs = await service.query(adminActor, { operation: 'list_board_extension_runs', target: { project_id: '101' }, arguments: { slug: 'e2e' } });
+  const runs = await service.query(adminActor, { operation: 'list_board_extension_runs', target: { project_id: '101' }, arguments: { slug: 'docs' } });
   assert.equal(runs.runs.length, 1);
   assert.equal(runs.runs[0].mode, 'dry_run');
 
-  // Rollback to v1.
-  const rb = await service.submit(adminActor, {
-    operation: 'board.extension.rollback',
-    target: { project_id: '101' },
-    arguments: { slug: 'e2e', version: 1 },
-    expected_revision: runs.revision,
-    idempotency_key: 'ext-rb-1',
-    source_conversation: 'c-1',
-    source_message: 'm-7',
-  });
-  assert.equal(rb.state, 'succeeded');
-  assert.equal(rb.result.extension.active_version, 1);
-
-  // 4. RBAC boundaries: collaborator (no config.write), group service principal, channel-bound principal, and ChannelServiceBindings are ALL refused on BOTH board queries AND commands.
+  // 4. RBAC boundaries: collaborator (no config.write), group service principal, channel-bound principal, and ChannelServiceBindings are ALL refused.
   const bindings = new ChannelServiceBindings(store, new ChannelEmployees(store));
   const bindingRow = store.get("SELECT * FROM channel_service_bindings WHERE id='bind-1'");
   for (const op of BOARD_MANAGEMENT_QUERIES) {
@@ -427,10 +429,11 @@ test('ManagementService supports full board query/command lifecycle, secret fail
   ]) {
     for (const [qOp, qArgs] of [
       ['get_board_config', {}],
+      ['list_board_scripts', {}],
+      ['read_board_script', { path: 'scripts/build.sh' }],
       ['list_board_extensions', {}],
-      ['get_board_extension', { slug: 'e2e' }],
-      ['list_board_extension_versions', { slug: 'e2e' }],
-      ['list_board_extension_runs', { slug: 'e2e' }],
+      ['get_board_extension', { slug: 'docs' }],
+      ['list_board_extension_runs', { slug: 'docs' }],
     ]) {
       await assert.rejects(
         () => service.query(forbiddenActor, { operation: qOp, target: { project_id: '101' }, arguments: qArgs }),
@@ -438,38 +441,58 @@ test('ManagementService supports full board query/command lifecycle, secret fail
         `${label} must be denied ${qOp}`,
       );
     }
-    await assert.rejects(
-      () => service.submit(forbiddenActor, {
-        operation: 'board.extension.delete',
-        target: { project_id: '101' },
-        arguments: { slug: 'e2e' },
-        expected_revision: latestRev,
-        idempotency_key: `forbid-${label}`,
-        source_conversation: 'c-forbid',
-        source_message: 'm-forbid',
-      }),
-      err => err.status === 403 && err.code === 'capability_forbidden',
-      `${label} must be denied board.extension.delete`,
-    );
+    for (const [cOp, cArgs] of [
+      ['board.script.save', { path: 'x.sh', content: 'echo 1' }],
+      ['board.script.delete', { path: 'scripts/build.sh' }],
+      ['board.extension.delete', { slug: 'docs' }],
+    ]) {
+      await assert.rejects(
+        () => service.submit(forbiddenActor, {
+          operation: cOp,
+          target: { project_id: '101' },
+          arguments: cArgs,
+          expected_revision: latestRev,
+          idempotency_key: `forbid-${label}-${cOp}`,
+          source_conversation: 'c-forbid',
+          source_message: 'm-forbid',
+        }),
+        err => err.status === 403 && err.code === 'capability_forbidden',
+        `${label} must be denied ${cOp}`,
+      );
+    }
   }
 
-  // Admin can delete cleanly.
-  const del = await service.submit(adminActor, {
+  // Admin can delete both the static tab and the script cleanly.
+  const delExt = await service.submit(adminActor, {
     operation: 'board.extension.delete',
     target: { project_id: '101' },
-    arguments: { slug: 'e2e' },
+    arguments: { slug: 'docs' },
     expected_revision: latestRev,
     idempotency_key: 'ext-del-1',
     source_conversation: 'c-1',
     source_message: 'm-8',
   });
-  assert.equal(del.state, 'succeeded');
-  assert.equal(del.result.deleted, true);
-  const afterDel = await service.query(adminActor, { operation: 'list_board_extensions', target: { project_id: '101' }, arguments: {} });
-  assert.equal(afterDel.extensions.length, 0);
+  assert.equal(delExt.state, 'succeeded');
+  assert.equal(delExt.result.deleted, true);
+
+  const afterExtDel = await service.query(adminActor, { operation: 'list_board_scripts', target: { project_id: '101' }, arguments: {} });
+  assert.equal(afterExtDel.files.length, 1, 'deleting static tab must not delete project board scripts');
+
+  const delScript = await service.submit(adminActor, {
+    operation: 'board.script.delete',
+    target: { project_id: '101' },
+    arguments: { path: 'scripts/build.sh' },
+    expected_revision: afterExtDel.revision,
+    idempotency_key: 'script-del-1',
+    source_conversation: 'c-1',
+    source_message: 'm-9',
+  });
+  assert.equal(delScript.state, 'succeeded');
+  assert.equal(delScript.result.deleted, true);
+  assert.deepEqual((await service.query(adminActor, { operation: 'list_board_scripts', target: { project_id: '101' }, arguments: {} })).files, []);
 });
 
-test('built-in public-board-customization skill is bound to management-assistant (not group-assistant) and resolves SKILL.md & board-tab-v1 reference', t => {
+test('built-in public-board-customization skill is bound to management-assistant (not group-assistant) and documents static tabs & board scripts', t => {
   const store = new Store(':memory:', randomBytes(32));
   t.after(() => store.close());
 
@@ -477,11 +500,11 @@ test('built-in public-board-customization skill is bound to management-assistant
   assert.ok(mgmtWeb.skillIds.includes('public-board-customization'));
   assert.ok(mgmtWeb.skills.some(s => s.slug === 'public-board-customization'));
   const mainDoc = readSkill({ path: 'public-board-customization/SKILL.md' }, mgmtWeb);
+  assert.match(mainDoc.content, /board\.script\.save/);
   assert.match(mainDoc.content, /board\.extension\.save/);
+  assert.match(mainDoc.content, /BOARD_SCRIPTS_DIR/);
+  assert.match(mainDoc.content, /BOARD_BASE_PATH/);
   assert.match(mainDoc.content, /dry_run/);
-  const refDoc = readSkill({ path: 'public-board-customization/references/board-tab-v1.md' }, mgmtWeb);
-  assert.match(refDoc.content, /launchpad\.board-tab\/v1/);
-  assert.match(refDoc.content, /breakdown_tree/);
 
   const groupFeishu = resolveServiceRoleSkills(store, null, groupAssistant, 'feishu');
   assert.ok(!groupFeishu.skillIds.includes('public-board-customization'), 'group-assistant must not receive public-board customization skill');

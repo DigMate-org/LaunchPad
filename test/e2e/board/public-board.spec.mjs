@@ -447,7 +447,7 @@ test('independent public board origin redirects console board routes and isolate
   } finally { for (const fn of cleanup.reverse()) await fn(); }
 });
 
-test('console multi-file board extension editor and single-repo launchpad.board-tab/v1 declarative renderer work end-to-end (#1541)', async ({ page }) => {
+test('console manages project board scripts and custom static-site tabs end-to-end without horizontal overflow', async ({ page }) => {
   const cleanup = [];
   const f = await publicBoardFixture({ after: fn => cleanup.push(fn) });
   const errors = []; page.on('pageerror', error => errors.push(error.message));
@@ -455,193 +455,76 @@ test('console multi-file board extension editor and single-repo launchpad.board-
   try {
     const activated = await f.admin('/api/installations/101/activate', 'POST', { account_id: f.owner.id });
     expect(activated.status).toBe(201);
-    await f.hook('ext-phase3-init');
+    const port = new URL(f.h.webhook).port;
+    f.h.store.run(
+      "INSERT OR REPLACE INTO settings(key, value) VALUES('public_board.origin', ?)",
+      JSON.stringify({ origin: `http://localhost:${port}`, checked_at: new Date().toISOString() }),
+    );
+    await f.hook('console-static-tabs-init');
     await f.boards.drain();
 
-    // 1. Log in as admin and create, edit (v2), and roll back (v1) a multi-file board extension in #/projects/101/board.
     await page.setViewportSize({ width: 1440, height: 900 });
     await page.goto(f.h.admin + '/#/projects/101/board');
     await page.getByLabel('用户名', { exact: true }).fill('administrator');
     await page.getByLabel('密码', { exact: true }).fill(f.password);
     await page.getByRole('button', { name: '登录', exact: true }).click();
-    await expect(page.getByTestId('board-extensions-card')).toBeVisible();
 
+    const scriptsCard = page.getByTestId('board-scripts-card');
+    const extCard = page.getByTestId('board-extensions-card');
+    await expect(scriptsCard).toBeVisible();
+    await expect(extCard).toBeVisible();
+
+    // 1. Create and edit a script inside the project-level independent board scripts directory.
+    await page.getByTestId('board-script-create-btn').click();
+    await expect(page.getByTestId('board-script-editor')).toBeVisible();
+    await scriptsCard.locator('input[name="board_script_path"]').fill('scripts/build.sh');
+    await scriptsCard.locator('input[name="board_script_exec"]').check();
+    await scriptsCard.locator('textarea[name="board_script_content"]').fill('#!/usr/bin/env bash\nmkdir -p "$BOARD_OUT_DIR"\necho "<h1>OK</h1>" > "$BOARD_OUT_DIR/index.html"\n');
+    await page.getByTestId('board-script-save-btn').click();
+    await expect(scriptsCard).toContainText('已保存看板脚本 scripts/build.sh');
+    await expect(scriptsCard.locator('[data-script-path="scripts/build.sh"]')).toContainText('可执行 (+x)');
+
+    // 2. Create a custom static-site tab referencing $BOARD_SCRIPTS_DIR with push paths filter and SPA routing.
     await page.getByTestId('board-ext-create-btn').click();
-    await expect(page.getByTestId('board-extension-editor')).toBeVisible();
-    await page.locator('input[name="ext_slug"]').fill('e2e');
-    await page.locator('input[name="ext_title"]').fill('E2E 回归');
-    await page.locator('input[name="ext_cron"]').fill('30 2 * * *');
-    await page.locator('input[name="ext_new_file_path"]').fill('helper.py');
-    await page.getByRole('button', { name: '新建文件', exact: true }).click();
-    await page.locator('textarea[name="ext_file_content"]').fill('def score(): return 4.6\n');
+    const editor = page.getByTestId('board-extension-editor');
+    await expect(editor).toBeVisible();
+    await editor.locator('input[name="ext_slug"]').fill('docs');
+    await editor.locator('input[name="ext_title"]').fill('项目文档');
+    await editor.locator('select[name="ext_routing_mode"]').selectOption('spa');
+    await editor.locator('input[name="ext_command"]').fill('bash "$BOARD_SCRIPTS_DIR/scripts/build.sh"');
+    await editor.locator('input[name="ext_output_dir"]').fill('dist');
+    await editor.locator('input[name="ext_cron"]').fill('30 2 * * *');
+    await editor.getByRole('button', { name: '添加 Webhook 规则', exact: true }).click();
+    await editor.locator('input[name="wh_paths_0"]').fill('docs/**, README.md');
 
     for (const [width, height] of [[390, 844], [1440, 900]]) {
       await page.setViewportSize({ width, height });
-      expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `ext-editor-${width}`).toBe(true);
+      expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `static-tab-editor-${width}`).toBe(true);
     }
 
     await page.getByTestId('board-ext-save-btn').click();
-    await expect(page.getByTestId('board-extension-editor')).toContainText('已创建（v1）');
+    await expect(editor).toContainText('静态标签「项目文档」已创建');
+    await editor.getByRole('button', { name: '← 返回静态标签列表', exact: true }).click();
+    await expect(extCard.locator('[data-ext-slug="docs"]')).toContainText('SPA 回退');
+    await expect(extCard.locator('[data-ext-slug="docs"]')).toContainText('$BOARD_REPO_DIR/dist');
+    await expect(extCard.locator('[data-ext-slug="docs"]')).toContainText('push(docs/**, README.md)');
 
-    // Modify file to generate immutable v2, then roll back to v1 via version history.
-    await page.locator('textarea[name="ext_file_content"]').fill('print("v2")\n');
-    await page.locator('input[name="ext_summary"]').fill('Add v2 matrix output');
-    await page.getByTestId('board-ext-save-btn').click();
-    await expect(page.getByTestId('board-extension-editor')).toContainText('生成新版本 v2');
-    await expect(page.getByTestId('board-ext-versions')).toContainText('Add v2 matrix output');
-
-    await page.getByTestId('board-ext-versions').getByRole('button', { name: '回滚至此版本', exact: true }).click();
-    await page.getByRole('dialog').getByRole('button', { name: '确认回滚', exact: true }).click();
-    await expect(page.getByTestId('board-extension-editor')).toContainText('已回滚至 v1');
-
-    // 2. Seed a validated declarative tab.json covering all 5 components + filters and sync manifest.json.
-    const activeJob = f.h.store.get('SELECT active_path FROM public_board_jobs WHERE repository_id=?', '101');
-    const extDir = join(String(activeJob.active_path), 'board/data/ext/e2e');
-    await mkdir(extDir, { recursive: true });
-    const tabDoc = {
-      schema: 'launchpad.board-tab/v1',
-      generated_at: '2026-12-04T04:00:00Z',
-      summary: '最近 7 天夜间 E2E 回归（涵盖 5 类声明式组件）',
-      filters: [
-        { id: 'branch', label: '分支', options: ['main', 'release/1.2'], default: 'main' },
-      ],
-      sections: [
-        {
-          id: 'overview-kpi',
-          type: 'kpi_strip',
-          title: '最新运行概览',
-          items: [
-            { label: '严格通过率', value: 94.3, unit: '%', delta: '+2.8%', tone: 'good' },
-            { label: 'AI 综合评分', value: 4.52, unit: '/5', tone: 'good' },
-            { label: '新增退化', value: 1, tone: 'bad' },
-          ],
-        },
-        {
-          id: 'main-trend',
-          type: 'timeseries',
-          title: '主干通过率趋势',
-          filter_values: { branch: 'main' },
-          x_labels: ['12/01', '12/02', '12/03', '12/04'],
-          series: [
-            { name: '通过率', values: [88.6, 90.0, 91.5, 94.3], unit: '%', tone: 'good' },
-          ],
-          runs: [
-            { conclusion: 'success', sha: '1111111' },
-            { conclusion: 'success', sha: '2222222' },
-            { conclusion: 'failure', sha: '3333333', detail: '1 项超时' },
-            { conclusion: 'success', sha: '4444444' },
-          ],
-        },
-        {
-          id: 'release-kpi',
-          type: 'kpi_strip',
-          title: '发布分支回归摘要',
-          filter_values: { branch: 'release/1.2' },
-          items: [{ label: '发布阻塞数', value: 0, tone: 'good' }],
-        },
-        {
-          id: 'scenario-matrix',
-          type: 'matrix',
-          title: '核心场景每日矩阵',
-          columns: ['12/03', '12/04'],
-          rows: [
-            {
-              group: '核心对话',
-              name: '多轮工具调用',
-              cells: [
-                { status: 'fail', text: '2.1', detail: '工具执行超时 30s' },
-                { status: 'pass', text: '4.7' },
-              ],
-            },
-            {
-              group: '文档处理',
-              name: 'PDF 报告导出',
-              cells: [
-                { status: 'pass', text: '4.6' },
-                { status: 'pass', text: '4.8' },
-              ],
-            },
-          ],
-        },
-        {
-          id: 'issues-table',
-          type: 'grouped_table',
-          title: '异常与退化分列',
-          groups: [
-            {
-              name: '产品失败',
-              tone: 'bad',
-              columns: ['场景', '耗时(s)', '原因'],
-              rows: [
-                ['PDF 导出', 12, '字体回退'],
-                ['多轮工具调用', 30, { text: '超时', tone: 'bad', detail: '等待外部响应超 30 秒' }],
-              ],
-            },
-          ],
-        },
-        {
-          id: 'cov-tree',
-          type: 'breakdown_tree',
-          title: '模块覆盖率目录树',
-          metrics: [{ id: 'lines', label: '行覆盖率', unit: '%' }],
-          entries: [
-            {
-              path: 'src',
-              label: 'src/',
-              values: { lines: 88.5 },
-              children: [
-                { path: 'src/core', label: 'core/', values: { lines: 94.2 }, tone: 'good' },
-              ],
-            },
-          ],
-        },
-      ],
-    };
-    await writeFile(join(extDir, 'tab.json'), JSON.stringify(tabDoc), 'utf8');
-    await f.boards.syncManifestAndPruneExtension('101');
-
-    // 3. Open the public board directly at #e2e on the independent board origin and verify dynamic tab nav, all 5 components, interactive controls, and mobile layout.
-    await page.goto(f.boardOrigin + '/boards/octo/hello/#e2e');
-    await expect(page.locator('#tabs a[data-tab="e2e"]')).toHaveText('E2E 回归');
-    await expect(page.locator('#tabs a[data-tab="e2e"]')).toHaveAttribute('aria-current', 'page');
-    const panel = page.locator('#tab-e2e');
-    await expect(panel).toBeVisible();
-    await expect(panel.locator('.ext-toc')).toBeVisible();
-    await expect(panel.locator('#ext-e2e-sec-main-trend svg .trend-line')).toHaveCount(1);
-    await expect(panel.locator('#ext-e2e-sec-release-kpi')).toHaveCount(0);
-
-    // Filter switching swaps visible sections cleanly.
-    await panel.locator('select[data-ext-filter="branch"]').selectOption('release/1.2');
-    await expect(panel.locator('#ext-e2e-sec-release-kpi')).toBeVisible();
-    await expect(panel.locator('#ext-e2e-sec-main-trend')).toHaveCount(0);
-    await panel.locator('select[data-ext-filter="branch"]').selectOption('main');
-    await expect(panel.locator('#ext-e2e-sec-main-trend')).toBeVisible();
-
-    // Clicking a matrix cell opens the detail drawer; closing hides it.
-    await panel.locator('button.ext-cell.fail').click();
-    await expect(page.locator('#drawer')).toBeVisible();
-    await expect(page.locator('#drawer')).toContainText('工具执行超时 30s');
-    await page.locator('#drawer [data-ext-drawer-close]').click();
-    await expect(page.locator('#drawer')).toBeHidden();
-
-    // Breakdown tree collapse/expand works cleanly.
-    await expect(panel.locator('.ext-tree')).toContainText('core/');
-    await panel.locator('.ext-tree-toggle').first().click();
-    await expect(panel.locator('.ext-tree')).not.toContainText('core/');
-    await panel.locator('.ext-tree-toggle').first().click();
-    await expect(panel.locator('.ext-tree')).toContainText('core/');
-
-    for (const [width, height] of [[1440, 900], [390, 844]]) {
+    for (const [width, height] of [[390, 844], [1440, 900]]) {
       await page.setViewportSize({ width, height });
-      await page.waitForTimeout(250);
-      expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `declarative-tab-${width}`).toBe(true);
+      expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `static-tab-list-${width}`).toBe(true);
     }
+
+    // 3. Delete the board script cleanly via confirm dialog.
+    await scriptsCard.locator('[data-script-path="scripts/build.sh"]').getByRole('button', { name: '删除', exact: true }).click();
+    await page.getByRole('dialog').getByRole('button', { name: '确认删除', exact: true }).click();
+    await expect(scriptsCard).toContainText('已删除脚本 scripts/build.sh');
+    await expect(scriptsCard.locator('[data-script-path="scripts/build.sh"]')).toHaveCount(0);
 
     expect(errors).toEqual([]);
   } finally { for (const fn of cleanup.reverse()) await fn(); }
 });
 
-test('custom_app static sub-app renders in adaptive same-origin iframe on independent board origin with postMessage bridge and shared-origin isolation (#1541)', async ({ page }) => {
+test('custom static-site tabs support zero-intrusive ResizeObserver auto-height, static/spa hosting, optional postMessage bridge, and shared-origin isolation', async ({ page }) => {
   const cleanup = [];
   const f = await publicBoardFixture({ after: fn => cleanup.push(fn) });
   const errors = []; page.on('pageerror', error => errors.push(error.message));
@@ -655,42 +538,71 @@ test('custom_app static sub-app renders in adaptive same-origin iframe on indepe
       "INSERT OR REPLACE INTO settings(key, value) VALUES('public_board.origin', ?)",
       JSON.stringify({ origin: boardOrigin, checked_at: new Date().toISOString() }),
     );
-    await f.hook('custom-app-phase4-init');
+    await f.hook('static-tabs-e2e-init');
     await f.boards.drain();
 
-    // 1. Register a custom_app extension via API (now unlocked because independent public board origin is configured).
-    const created = await f.admin('/api/repositories/101/board/extensions', 'POST', {
+    // 1. Register two custom static-site tabs: a plain static docs site (no postMessage code) and an SPA app with optional postMessage bridge.
+    const plainCreated = await f.admin('/api/repositories/101/board/extensions', 'POST', {
+      slug: 'plain-docs',
+      title: '纯静态文档',
+      sort_order: 10,
+      enabled: true,
+      command: 'echo ok',
+      routing_mode: 'static',
+    });
+    expect(plainCreated.status).toBe(201);
+
+    const spaCreated = await f.admin('/api/repositories/101/board/extensions', 'POST', {
       slug: 'prod-metrics',
       title: '生产监控',
-      render_mode: 'custom_app',
+      sort_order: 20,
       enabled: true,
-      entry_command: 'python3 collect.py',
-      files: [
-        { path: 'collect.py', content: 'print("ok")\n', encoding: 'utf8' },
-        { path: 'app/index.html', content: '<!doctype html><html><body>placeholder</body></html>', encoding: 'utf8' },
-      ],
+      command: 'echo ok',
+      routing_mode: 'spa',
     });
-    expect(created.status).toBe(201);
+    expect(spaCreated.status).toBe(201);
 
-    // 2. Seed published custom_app assets + extension data + secondary pages/report.html into active snapshot.
+    // 2. Seed published static sites under board/apps/<slug>/ in the active snapshot.
     const activeJob = f.h.store.get('SELECT active_path FROM public_board_jobs WHERE repository_id=?', '101');
-    const dataDir = join(String(activeJob.active_path), 'board/data/ext/prod-metrics');
-    const appDir = join(String(activeJob.active_path), 'board/apps/prod-metrics');
-    const pagesDir = join(appDir, 'pages');
-    await mkdir(dataDir, { recursive: true });
-    await mkdir(pagesDir, { recursive: true });
+    const plainDir = join(String(activeJob.active_path), 'board/apps/plain-docs');
+    const spaDir = join(String(activeJob.active_path), 'board/apps/prod-metrics');
+    await mkdir(join(plainDir, 'guide'), { recursive: true });
+    await mkdir(spaDir, { recursive: true });
+
+    // Plain static HTML page with ZERO postMessage calls: tests zero-intrusive parent ResizeObserver auto-height (grow & shrink).
     await writeFile(
-      join(dataDir, 'metrics.json'),
-      JSON.stringify({ service: 'gateway', p99_ms: 42, error_rate: 0.12, errors: ['timeout-upstream'] }),
+      join(plainDir, 'index.html'),
+      `<!doctype html>
+<html lang="zh-CN">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>纯静态文档</title></head>
+<body style="margin:0;padding:16px;font-family:system-ui,sans-serif">
+  <h1>零侵入自适应静态页</h1>
+  <button id="toggle-tall" type="button">切换展开</button>
+  <div id="tall-box" style="height:260px;background:#eef2f7;margin-top:12px">compact</div>
+  <script>
+    let expanded = false;
+    document.getElementById('toggle-tall').addEventListener('click', () => {
+      expanded = !expanded;
+      const box = document.getElementById('tall-box');
+      box.style.height = expanded ? '980px' : '260px';
+      box.textContent = expanded ? 'expanded' : 'compact';
+    });
+  </script>
+</body>
+</html>`,
+      'utf8',
+    );
+    await writeFile(join(plainDir, 'guide/index.html'), '<!doctype html><html><body><h1 id="guide-ok">嵌套文档指南</h1></body></html>', 'utf8');
+    await writeFile(join(plainDir, '404.html'), '<!doctype html><html><body><h1 id="custom-404">自定义 404 页面</h1></body></html>', 'utf8');
+
+    // Interactive SPA static site using optional board:hash + board:resize postMessage bridge & local JSON asset.
+    await writeFile(
+      join(spaDir, 'metrics.json'),
+      JSON.stringify({ service: 'gateway', p99_ms: 42 }),
       'utf8',
     );
     await writeFile(
-      join(pagesDir, 'report.html'),
-      '<!doctype html><html lang="zh-CN"><body><h1>二级 HTML 详细报告</h1><p id="detail-ok">report-ready</p></body></html>',
-      'utf8',
-    );
-    await writeFile(
-      join(appDir, 'index.html'),
+      join(spaDir, 'index.html'),
       `<!doctype html>
 <html lang="zh-CN">
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>生产监控</title></head>
@@ -698,17 +610,14 @@ test('custom_app static sub-app renders in adaptive same-origin iframe on indepe
   <h1 id="app-title">生产实时监控</h1>
   <div id="metrics">loading</div>
   <div id="active-view">overview</div>
-  <div>
-    <button id="go-errors" type="button">查看异常详情</button>
-    <a id="drill-report" href="./pages/report.html">二级报告</a>
-  </div>
+  <button id="go-errors" type="button">查看异常详情</button>
   <script src="./app.js"></script>
 </body>
 </html>`,
       'utf8',
     );
     await writeFile(
-      join(appDir, 'app.js'),
+      join(spaDir, 'app.js'),
       `(async () => {
   const slug = location.pathname.split('/apps/')[1]?.split('/')[0] || '';
   const viewEl = document.getElementById('active-view');
@@ -719,7 +628,7 @@ test('custom_app static sub-app renders in adaptive same-origin iframe on indepe
     const height = view === 'errors' ? 1120 : 780;
     window.parent.postMessage({ type: 'board:resize', slug, height }, location.origin);
   };
-  const res = await fetch('../../data/ext/' + encodeURIComponent(slug) + '/metrics.json', { cache: 'no-store' });
+  const res = await fetch('./metrics.json', { cache: 'no-store' });
   const data = await res.json();
   metricsEl.textContent = data.service + ' p99=' + data.p99_ms + 'ms';
   applyView(location.hash);
@@ -749,69 +658,87 @@ test('custom_app static sub-app renders in adaptive same-origin iframe on indepe
     await expect(page.getByTestId('board-extensions-card')).toBeVisible();
     expect((await page.context().cookies(f.h.admin)).length).toBeGreaterThan(0);
 
-    // 4. Open the custom_app extension tab directly on the independent board origin with a deep sub-hash.
+    // 4. Open the plain static tab: verify zero-intrusive ResizeObserver grows AND shrinks iframe height without postMessage!
+    await page.goto(`${boardOrigin}/boards/octo/hello/#plain-docs`);
+    await expect(page.locator('#tabs a[data-tab="plain-docs"]')).toHaveText('纯静态文档');
+    const plainFrameEl = page.locator('iframe[data-ext-app-frame="plain-docs"]');
+    const plainFrame = page.frameLocator('iframe[data-ext-app-frame="plain-docs"]');
+    await expect(plainFrame.locator('#tall-box')).toHaveText('compact');
+    await expect(page.locator('[data-ext-app-loading="plain-docs"]')).toBeHidden();
+
+    const compactHeight = await plainFrameEl.evaluate(el => parseInt(getComputedStyle(el).height, 10));
+    expect(compactHeight).toBeGreaterThanOrEqual(280);
+    expect(compactHeight).toBeLessThan(650);
+
+    await plainFrame.locator('#toggle-tall').click();
+    await expect(plainFrame.locator('#tall-box')).toHaveText('expanded');
+    await expect.poll(() => plainFrameEl.evaluate(el => parseInt(getComputedStyle(el).height, 10))).toBeGreaterThan(1000);
+
+    await plainFrame.locator('#toggle-tall').click();
+    await expect(plainFrame.locator('#tall-box')).toHaveText('compact');
+    await expect.poll(() => plainFrameEl.evaluate(el => parseInt(getComputedStyle(el).height, 10))).toBeLessThan(650);
+
+    // 5. Switch to the SPA tab and verify postMessage board:hash / board:resize, keep-alive, cookie isolation, and responsive layout.
     await page.goto(`${boardOrigin}/boards/octo/hello/#prod-metrics/overview`);
     await expect(page.locator('#tabs a[data-tab="prod-metrics"]')).toHaveText('生产监控');
-    await expect(page.locator('#tabs a[data-tab="prod-metrics"]')).toHaveAttribute('aria-current', 'page');
+    const spaFrameEl = page.locator('iframe[data-ext-app-frame="prod-metrics"]');
+    const spaFrame = page.frameLocator('iframe[data-ext-app-frame="prod-metrics"]');
+    await expect(spaFrame.locator('#metrics')).toHaveText('gateway p99=42ms');
+    await expect(spaFrame.locator('#active-view')).toHaveText('view:overview');
+    await expect(spaFrameEl).toHaveCSS('height', '780px');
 
-    const frameLocator = page.frameLocator('iframe[data-ext-app-frame="prod-metrics"]');
-    await expect(frameLocator.locator('#metrics')).toHaveText('gateway p99=42ms');
-    await expect(frameLocator.locator('#active-view')).toHaveText('view:overview');
-    await expect(page.locator('[data-ext-app-loading="prod-metrics"]')).toBeHidden();
-
-    // Adaptive height applied via board:resize postMessage.
-    const frameEl = page.locator('iframe[data-ext-app-frame="prod-metrics"]');
-    await expect(frameEl).toHaveCSS('height', '780px');
-
-    // Independent origin carries zero console cookies and rejects /api/auth/me even from inside the custom_app iframe.
     expect(await page.context().cookies(boardOrigin)).toEqual([]);
-    const iframeApiStatus = await frameLocator.locator('body').evaluate(async () => (await fetch('/api/auth/me')).status);
+    const iframeApiStatus = await spaFrame.locator('body').evaluate(async () => (await fetch('/api/auth/me')).status);
     expect(iframeApiStatus).toBe(404);
 
-    // Stamp the iframe element in DOM to verify neither hash sync nor snapshot refresh destroys/reloads it.
-    await frameEl.evaluate((el) => { el.dataset.liveStamp = 'keep-alive-1'; });
-
-    // 5. Child -> parent board:hash (push: true) + board:resize updates URL, open-in-new-tab href, and height without reloading iframe.
-    await frameLocator.locator('#go-errors').click();
+    await spaFrameEl.evaluate((el) => { el.dataset.liveStamp = 'keep-alive-1'; });
+    await spaFrame.locator('#go-errors').click();
     await expect(page).toHaveURL(new RegExp(`^http://localhost:${port}/boards/octo/hello/#prod-metrics/errors$`));
-    await expect(frameEl).toHaveCSS('height', '1120px');
+    await expect(spaFrameEl).toHaveCSS('height', '1120px');
     await expect(page.locator('a[data-ext-app-open="prod-metrics"]')).toHaveAttribute('href', /#errors$/);
-    expect(await frameEl.getAttribute('data-live-stamp')).toBe('keep-alive-1');
+    expect(await spaFrameEl.getAttribute('data-live-stamp')).toBe('keep-alive-1');
 
-    // 6. Browser Back sends parent -> child board:hash into the SAME live iframe DOM element without reload.
     await page.goBack();
     await expect(page).toHaveURL(new RegExp(`^http://localhost:${port}/boards/octo/hello/#prod-metrics/overview$`));
-    await expect(frameLocator.locator('#active-view')).toHaveText('view:overview');
-    await expect(frameEl).toHaveCSS('height', '780px');
-    expect(await frameEl.getAttribute('data-live-stamp')).toBe('keep-alive-1');
+    await expect(spaFrame.locator('#active-view')).toHaveText('view:overview');
+    await expect(spaFrameEl).toHaveCSS('height', '780px');
+    expect(await spaFrameEl.getAttribute('data-live-stamp')).toBe('keep-alive-1');
 
-    // 7. Clicking snapshot refresh keeps the live custom_app iframe intact when version/timestamp are unchanged.
     await page.getByRole('button', { name: '刷新视图' }).click();
-    await expect(frameLocator.locator('#metrics')).toHaveText('gateway p99=42ms');
-    expect(await frameEl.getAttribute('data-live-stamp')).toBe('keep-alive-1');
+    await expect(spaFrame.locator('#metrics')).toHaveText('gateway p99=42ms');
+    expect(await spaFrameEl.getAttribute('data-live-stamp')).toBe('keep-alive-1');
 
-    // 8. Responsive check at 1440x900 and 390x844 has zero horizontal overflow.
     for (const [width, height] of [[1440, 900], [390, 844]]) {
       await page.setViewportSize({ width, height });
       await page.waitForTimeout(200);
-      expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `custom-app-${width}`).toBe(true);
+      expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `static-tab-${width}`).toBe(true);
     }
     await page.setViewportSize({ width: 1440, height: 900 });
 
-    // 9. Clicking explicit reload replaces the iframe cleanly, and secondary pages/report.html is directly reachable.
+    // Explicit reload replaces the iframe cleanly.
     await page.locator('[data-ext-app-reload="prod-metrics"]').click();
-    await expect(frameLocator.locator('#metrics')).toHaveText('gateway p99=42ms');
-    expect(await frameEl.getAttribute('data-live-stamp')).toBeNull();
+    await expect(spaFrame.locator('#metrics')).toHaveText('gateway p99=42ms');
+    expect(await spaFrameEl.getAttribute('data-live-stamp')).toBeNull();
 
-    await page.goto(`${boardOrigin}/boards/octo/hello/apps/prod-metrics/pages/report.html`);
-    await expect(page.locator('#detail-ok')).toHaveText('report-ready');
+    // 6. Direct static hosting checks: subdir default index.html, static 404.html, and SPA fallback route.
+    await page.goto(`${boardOrigin}/boards/octo/hello/apps/plain-docs/guide`);
+    await expect(page).toHaveURL(`${boardOrigin}/boards/octo/hello/apps/plain-docs/guide/`);
+    await expect(page.locator('#guide-ok')).toHaveText('嵌套文档指南');
 
-    // 10. Clearing the independent board origin immediately returns 404 across ALL board routes (zero single-domain fallback).
+    const res404 = await page.goto(`${boardOrigin}/boards/octo/hello/apps/plain-docs/does-not-exist`);
+    expect(res404?.status()).toBe(404);
+    await expect(page.locator('#custom-404')).toHaveText('自定义 404 页面');
+
+    const spaRouteRes = await page.goto(`${boardOrigin}/boards/octo/hello/apps/prod-metrics/deep/client/route`);
+    expect(spaRouteRes?.status()).toBe(200);
+    await expect(page.locator('#app-title')).toHaveText('生产实时监控');
+
+    // 7. Clearing the independent board origin immediately returns 404 across ALL board routes (zero single-domain fallback).
     f.h.store.run("DELETE FROM settings WHERE key='public_board.origin'");
     const clearedBoardRes = await page.goto(`${f.h.webhook}/boards/octo/hello/#prod-metrics`);
     expect(clearedBoardRes?.status()).toBe(404);
     expect((await fetch(`${boardOrigin}/boards/octo/hello/`)).status).toBe(404);
-    expect((await fetch(`${boardOrigin}/boards/octo/hello/apps/prod-metrics/index.html`)).status).toBe(404);
+    expect((await fetch(`${boardOrigin}/boards/octo/hello/apps/prod-metrics/`)).status).toBe(404);
     expect((await fetch(`${f.h.webhook}/dashboard/`)).status).toBe(404);
 
     expect(errors).toEqual([]);

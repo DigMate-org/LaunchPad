@@ -16,37 +16,41 @@ import { saveProjectBoardSettings } from './api.js';
 import {
   BOARD_EXTENSION_LIMITS,
   createBoardExtension,
-  decodeExtensionFileBytes,
   deleteBoardExtensionRecord,
   getBoardExtensionDetail,
   getBoardExtensionRow,
-  getBoardExtensionVersion,
   listBoardExtensionRuns,
-  listBoardExtensionVersions,
   listBoardExtensions,
   parseBoardExtensionDraftOverride,
   projectExtensionRow,
-  rollbackBoardExtension,
   updateBoardExtension,
-  type BoardExtensionDetailView,
   type BoardExtensionDraftOverride,
   type BoardExtensionRunMode,
 } from './extensions.js';
+import {
+  BOARD_SCRIPTS_LIMITS,
+  deleteBoardScript,
+  listBoardScripts,
+  readBoardScript,
+  saveBoardScript,
+} from './scripts.js';
 import type { PublicBoards } from './service.js';
 
 export const BOARD_MANAGEMENT_QUERIES = [
   'get_board_config',
+  'list_board_scripts',
+  'read_board_script',
   'list_board_extensions',
   'get_board_extension',
-  'list_board_extension_versions',
   'list_board_extension_runs',
 ] as const;
 
 export const BOARD_MANAGEMENT_COMMANDS = [
   'board.settings.update',
+  'board.script.save',
+  'board.script.delete',
   'board.extension.save',
   'board.extension.run',
-  'board.extension.rollback',
   'board.extension.delete',
 ] as const;
 
@@ -59,7 +63,8 @@ export function boardConsolePath(projectId: string): string {
 
 /**
  * Enforces that only a human administrator's personal management assistant (or direct human session),
- * never a service principal or Feishu group-assistant binding, may mutate public-board config or extensions.
+ * never a service principal or Feishu group-assistant binding, may read/write board scripts or mutate
+ * public-board config and custom static-site tabs.
  */
 export function assertHumanBoardAdminActor(store: Store, actor: ActorContext): void {
   const principal = store.get('SELECT kind FROM principals WHERE id=?', actor.principal_id);
@@ -81,31 +86,11 @@ function canConfigureBoard(actor: ActorContext, repositoryId: string): boolean {
   }
 }
 
-function summarizeFileEntries(rawFiles: unknown): unknown {
-  if (!Array.isArray(rawFiles)) return rawFiles;
-  return rawFiles.map(item => {
-    if (!item || typeof item !== 'object' || Array.isArray(item)) return item;
-    const f = item as Record<string, unknown>;
-    const encoding = f.encoding === 'base64' ? 'base64' : 'utf8';
-    const content = typeof f.content === 'string' ? f.content : '';
-    const bytes = encoding === 'base64'
-      ? Buffer.from(content.replace(/\s+/g, ''), 'base64')
-      : Buffer.from(content, 'utf8');
-    return {
-      path: typeof f.path === 'string' ? f.path : '',
-      encoding,
-      ...(f.executable === true ? { executable: true } : {}),
-      bytes: bytes.length,
-      sha256: createHash('sha256').update(bytes).digest('hex'),
-    };
-  });
-}
-
 /**
- * Strips raw file bodies before persisting `board.extension.save` / `board.extension.run` draft arguments
- * into `management_commands`, using redacted `cleanedArgs` for all scalar/metadata fields while computing
- * deterministic byte/SHA-256 summaries from `rawArgs` for idempotency hashing without storing secrets or
- * megabytes of source code in command history.
+ * Strips raw script contents before persisting `board.script.save` into `management_commands` and
+ * redacts command metadata for `board.extension.save` / `board.extension.run`, computing deterministic
+ * byte/SHA-256 summaries from `rawArgs` for idempotency hashing without storing secrets or large files
+ * in command history.
  */
 export function sanitizeBoardExtensionCommandArgs(
   store: Store,
@@ -115,43 +100,24 @@ export function sanitizeBoardExtensionCommandArgs(
   rawArgs: Json = cleanedArgs,
 ): Json {
   let compact: Json = cleanedArgs;
-  if (operation === 'board.extension.save' && rawArgs.files !== undefined) {
-    compact = { ...cleanedArgs, files: summarizeFileEntries(rawArgs.files) as Json };
-  } else if (operation === 'board.extension.run' && rawArgs.draft && typeof rawArgs.draft === 'object' && !Array.isArray(rawArgs.draft)) {
-    const rawDraft = rawArgs.draft as Json;
-    if (rawDraft.files !== undefined) {
-      const baseDraft = (cleanedArgs.draft && typeof cleanedArgs.draft === 'object' && !Array.isArray(cleanedArgs.draft)
-        ? cleanedArgs.draft
-        : rawDraft) as Json;
-      compact = {
-        ...cleanedArgs,
-        draft: {
-          ...baseDraft,
-          files: summarizeFileEntries(rawDraft.files) as Json,
-        },
-      };
-    }
+  if (operation === 'board.script.save') {
+    const encoding = rawArgs.encoding === 'base64' ? 'base64' : 'utf8';
+    const content = typeof rawArgs.content === 'string' ? rawArgs.content : '';
+    const bytes = encoding === 'base64'
+      ? Buffer.from(content.replace(/\s+/g, ''), 'base64')
+      : Buffer.from(content, 'utf8');
+    const { content: _ignoredContent, ...rest } = cleanedArgs;
+    compact = {
+      ...rest,
+      encoding,
+      bytes: bytes.length,
+      sha256: createHash('sha256').update(bytes).digest('hex'),
+    };
   }
   return configuredRedactor(store, projectId).clean(compact) as Json;
 }
 
-function stripExtensionDetailFiles(detail: BoardExtensionDetailView): Json {
-  const { files, ...verWithoutFiles } = detail.current_version;
-  return {
-    ...detail,
-    current_version: {
-      ...verWithoutFiles,
-      files: (files ?? []).map(f => ({
-        path: f.path,
-        encoding: f.encoding,
-        ...(f.executable ? { executable: true } : {}),
-        bytes: decodeExtensionFileBytes(f).length,
-      })),
-    },
-  } as unknown as Json;
-}
-
-export function runBoardManagementQuery(
+export async function runBoardManagementQuery(
   store: Store,
   actor: ActorContext,
   user: Actor,
@@ -159,7 +125,8 @@ export function runBoardManagementQuery(
   projectId: string,
   args: Record<string, any>,
   projectRevision: string,
-): Json {
+  boards?: PublicBoards,
+): Promise<Json> {
   assertHumanBoardAdminActor(store, actor);
   authorize(actor, 'config.write', { project_id: projectId });
   const repo = store.get('SELECT id, full_name FROM repositories WHERE id=?', projectId);
@@ -209,6 +176,33 @@ export function runBoardManagementQuery(
     } as unknown as Json;
   }
 
+  if (operation === 'list_board_scripts') {
+    if (!boards) return fail(503, 'board_service_unavailable');
+    const listed = await listBoardScripts(boards.directory, projectId);
+    return {
+      project_id: projectId,
+      project_name: fullName,
+      revision: projectRevision,
+      ...listed,
+      console_path: consolePath,
+    } as unknown as Json;
+  }
+
+  if (operation === 'read_board_script') {
+    if (!boards) return fail(503, 'board_service_unavailable');
+    const targetPath = typeof args.path === 'string' ? args.path.trim() : '';
+    if (!targetPath) return fail(400, 'invalid_management_arguments', 'path');
+    const script = await readBoardScript(boards.directory, projectId, targetPath);
+    return {
+      project_id: projectId,
+      project_name: fullName,
+      revision: projectRevision,
+      script,
+      limits: BOARD_SCRIPTS_LIMITS,
+      console_path: consolePath,
+    } as unknown as Json;
+  }
+
   if (operation === 'list_board_extensions') {
     return {
       project_id: projectId,
@@ -227,49 +221,22 @@ export function runBoardManagementQuery(
   if (operation === 'get_board_extension') {
     const detail = getBoardExtensionDetail(store, projectId, slug);
     if (!detail) return fail(404, 'board_extension_not_found');
-    const includeFiles = args.include_files !== false;
-    let selectedVersion = detail.current_version;
-    if (args.version !== undefined) {
-      const found = getBoardExtensionVersion(store, detail.id, Number(args.version), includeFiles);
-      if (!found) return fail(404, 'board_extension_version_not_found');
-      selectedVersion = found;
-    } else if (!includeFiles) {
-      selectedVersion = getBoardExtensionVersion(store, detail.id, detail.active_version, false) ?? detail.current_version;
-    }
     return {
       project_id: projectId,
       project_name: fullName,
       revision: projectRevision,
       board_origin: origin,
-      extension: {
-        ...detail,
-        current_version: selectedVersion,
-      },
-      console_path: consolePath,
-    } as unknown as Json;
-  }
-
-  const extRow = getBoardExtensionRow(store, projectId, slug);
-  if (!extRow) return fail(404, 'board_extension_not_found');
-  const extId = String(extRow.id);
-  const offset = Number.isSafeInteger(args.offset) && args.offset >= 0 ? args.offset : 0;
-  const limit = Number.isSafeInteger(args.limit) && args.limit >= 1 ? Math.min(100, args.limit) : 25;
-
-  if (operation === 'list_board_extension_versions') {
-    const rows = listBoardExtensionVersions(store, extId, limit + 1, offset);
-    const hasMore = rows.length > limit;
-    const slice = hasMore ? rows.slice(0, limit) : rows;
-    return {
-      project_id: projectId,
-      slug: String(extRow.slug),
-      revision: projectRevision,
-      versions: slice,
-      next_offset: hasMore ? offset + limit : null,
+      extension: detail,
       console_path: consolePath,
     } as unknown as Json;
   }
 
   if (operation === 'list_board_extension_runs') {
+    const extRow = getBoardExtensionRow(store, projectId, slug);
+    if (!extRow) return fail(404, 'board_extension_not_found');
+    const extId = String(extRow.id);
+    const offset = Number.isSafeInteger(args.offset) && args.offset >= 0 ? args.offset : 0;
+    const limit = Number.isSafeInteger(args.limit) && args.limit >= 1 ? Math.min(100, args.limit) : 25;
     const rows = listBoardExtensionRuns(store, extId, limit + 1, offset);
     const hasMore = rows.length > limit;
     const slice = hasMore ? rows.slice(0, limit) : rows;
@@ -313,6 +280,24 @@ export async function executeBoardManagementCommand(
     } as unknown as Json;
   }
 
+  if (operation === 'board.script.save') {
+    if (!boards) return fail(503, 'board_service_unavailable');
+    const saved = await saveBoardScript(store, boards.directory, projectId, args, user.id);
+    return {
+      ...saved,
+      configuration_url: configUrl,
+    } as unknown as Json;
+  }
+
+  if (operation === 'board.script.delete') {
+    if (!boards) return fail(503, 'board_service_unavailable');
+    const deleted = await deleteBoardScript(store, boards.directory, projectId, args.path, user.id);
+    return {
+      ...deleted,
+      configuration_url: configUrl,
+    } as unknown as Json;
+  }
+
   if (operation === 'board.extension.save') {
     const slug = typeof args.slug === 'string' ? args.slug.trim().toLowerCase() : '';
     if (!slug) return fail(400, 'invalid_board_extension_slug', 'slug');
@@ -322,8 +307,7 @@ export async function executeBoardManagementCommand(
       if (boards) await boards.syncManifestAndPruneExtension(projectId).catch(() => {});
       return {
         created: true,
-        version_created: true,
-        extension: stripExtensionDetailFiles(created),
+        extension: created as unknown as Json,
         configuration_url: configUrl,
       };
     }
@@ -338,17 +322,11 @@ export async function executeBoardManagementCommand(
       { isSuperAdmin },
     );
     if (boards && updated.metadataChanged) {
-      await boards.syncManifestAndPruneExtension(
-        projectId,
-        updated.renderModeChanged && updated.detail.render_mode !== 'custom_app'
-          ? { pruneAppSlug: slug }
-          : {},
-      ).catch(() => {});
+      await boards.syncManifestAndPruneExtension(projectId).catch(() => {});
     }
     return {
       created: false,
-      version_created: updated.versionCreated,
-      extension: stripExtensionDetailFiles(updated.detail),
+      extension: updated.detail as unknown as Json,
       configuration_url: configUrl,
     };
   }
@@ -360,14 +338,6 @@ export async function executeBoardManagementCommand(
     const mode: BoardExtensionRunMode = args.mode === undefined
       ? 'dry_run'
       : (args.mode === 'dry_run' || args.mode === 'publish' ? args.mode : fail(400, 'invalid_board_extension_run_mode', 'mode'));
-    let version: number | undefined;
-    if (args.version !== undefined) {
-      if (typeof args.version !== 'number' || !Number.isSafeInteger(args.version) || args.version < 1) {
-        return fail(400, 'invalid_board_extension_version', 'version');
-      }
-      if (mode !== 'dry_run') return fail(400, 'board_extension_version_dry_run_only', 'version');
-      version = args.version;
-    }
     let draft: BoardExtensionDraftOverride | undefined;
     if (args.draft !== undefined) {
       if (mode !== 'dry_run') return fail(400, 'board_extension_draft_dry_run_only', 'draft');
@@ -380,36 +350,14 @@ export async function executeBoardManagementCommand(
       mode,
       triggerKind: 'assistant',
       triggerRef: `principal:${actor.principal_id}`,
-      version,
       draft,
     });
     const fresh = getBoardExtensionDetail(store, projectId, slug);
     const live = boardStatus(store, projectId);
     return {
       run: run as unknown as Json,
-      ...(fresh ? { extension: stripExtensionDetailFiles(fresh) } : {}),
+      ...(fresh ? { extension: fresh as unknown as Json } : {}),
       board_url: live.url ? `${live.url}#${encodeURIComponent(slug)}` : null,
-      configuration_url: configUrl,
-    };
-  }
-
-  if (operation === 'board.extension.rollback') {
-    const slug = typeof args.slug === 'string' ? args.slug.trim().toLowerCase() : '';
-    if (!slug) return fail(400, 'invalid_board_extension_slug', 'slug');
-    const existing = getBoardExtensionRow(store, projectId, slug);
-    if (!existing) return fail(404, 'board_extension_not_found');
-    const current = projectExtensionRow(existing);
-    const rolled = rollbackBoardExtension(
-      store,
-      projectId,
-      slug,
-      { expected_revision: current.revision, version: args.version },
-      user.id,
-    );
-    if (boards) await boards.syncManifestAndPruneExtension(projectId).catch(() => {});
-    return {
-      rolled_back: true,
-      extension: stripExtensionDetailFiles(rolled),
       configuration_url: configUrl,
     };
   }

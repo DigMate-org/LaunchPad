@@ -55,6 +55,73 @@ export function matchesBranchPattern(branch: string, pattern: string): boolean {
 }
 
 /**
+ * Matches a repository file path against a glob pattern supporting `*` (within a path segment)
+ * and `**` (across path segments), using dynamic programming / linear-bounded matching (zero regex backtracking).
+ */
+export function matchesPathPattern(filePath: string, pattern: string): boolean {
+  const f = filePath.replace(/^\/+/, '').trim();
+  const p = pattern.replace(/^\/+/, '').trim();
+  if (!f || !p) return false;
+  if (!p.includes('*')) return f === p || f.startsWith(`${p.replace(/\/+$/, '')}/`);
+
+  const fSegs = f.split('/').filter(Boolean);
+  const pSegs = p.split('/').filter(Boolean);
+  const matchSeg = (seg: string, pat: string): boolean => {
+    if (!pat.includes('*')) return seg === pat;
+    let si = 0, pi = 0, star = -1, match = 0;
+    while (si < seg.length) {
+      if (pi < pat.length && pat[pi] === '*') {
+        star = pi++;
+        match = si;
+      } else if (pi < pat.length && pat[pi] === seg[si]) {
+        pi++;
+        si++;
+      } else if (star !== -1) {
+        pi = star + 1;
+        si = ++match;
+      } else {
+        return false;
+      }
+    }
+    while (pi < pat.length && pat[pi] === '*') pi++;
+    return pi === pat.length;
+  };
+
+  let fi = 0, pi = 0, starPi = -1, starFi = 0;
+  while (fi < fSegs.length) {
+    if (pi < pSegs.length && pSegs[pi] === '**') {
+      starPi = pi++;
+      starFi = fi;
+    } else if (pi < pSegs.length && matchSeg(fSegs[fi]!, pSegs[pi]!)) {
+      fi++;
+      pi++;
+    } else if (starPi !== -1) {
+      pi = starPi + 1;
+      fi = ++starFi;
+    } else {
+      return false;
+    }
+  }
+  while (pi < pSegs.length && pSegs[pi] === '**') pi++;
+  return pi === pSegs.length;
+}
+
+function collectPushChangedFiles(payload: Record<string, any>): string[] {
+  const commits = Array.isArray(payload.commits) ? payload.commits : [];
+  const changed = new Set<string>();
+  for (const c of commits) {
+    if (!c || typeof c !== 'object') continue;
+    for (const key of ['added', 'modified', 'removed']) {
+      if (!Array.isArray(c[key])) continue;
+      for (const file of c[key]) {
+        if (typeof file === 'string' && file.trim()) changed.add(file.trim());
+      }
+    }
+  }
+  return [...changed];
+}
+
+/**
  * Matches a GitHub Actions workflow by workflow name, full path, basename, or trailing path suffix (case-insensitive).
  */
 export function matchesWorkflowPattern(workflowName: string, workflowPath: string, pattern: string): boolean {
@@ -138,6 +205,11 @@ export function matchExtensionWebhookRule(
     if (!ref.startsWith('refs/heads/')) return null;
     const branch = ref.slice('refs/heads/'.length);
     if (rule.branch && !matchesBranchPattern(branch, rule.branch)) return null;
+    const changedFiles = collectPushChangedFiles(payload);
+    if (rule.paths?.length) {
+      const hitPath = changedFiles.some(file => rule.paths!.some(pat => matchesPathPattern(file, pat)));
+      if (!hitPath) return null;
+    }
     const sha = typeof payload.after === 'string' ? payload.after : '';
     return {
       matched: true,
@@ -147,6 +219,7 @@ export function matchExtensionWebhookRule(
         event: 'push',
         branch,
         sha: sha || null,
+        ...(changedFiles.length ? { changed_files: changedFiles.slice(0, 100) } : {}),
       },
     };
   }

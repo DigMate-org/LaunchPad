@@ -117,9 +117,9 @@ test('a project whose repository GitHub answers 404 for is deleted with its reco
   h.store.run("INSERT INTO external_deliveries(id,subscription_id,repository_id,source_id,version,created_at) VALUES('forward-101','sub-101','101',?,1,?)", delivery, now);
   h.store.run("INSERT INTO external_event_cursors VALUES('client-101',1)");
   h.store.run("INSERT INTO public_board_settings(repository_id,enabled,enabled_explicit,config_json,revision) VALUES('101',0,1,'{\"title_label\":\"fixture\"}',2)");
-  h.store.run(`INSERT INTO public_board_extensions(id,repository_id,slug,title,created_by,updated_by,created_at,updated_at) VALUES('ext-101','101','e2e','E2E','u1','u1',?,?)`, now, now);
-  h.store.run(`INSERT INTO public_board_extension_versions(extension_id,version,content_hash,entry_command,files_json,created_by,created_at) VALUES('ext-101',1,'hash','node collect.mjs','[]','u1',?)`, now);
-  h.store.run(`INSERT INTO public_board_extension_runs(id,extension_id,repository_id,version,mode,trigger_kind,status,created_at) VALUES('ext-run-101','ext-101','101',1,'publish','manual','succeeded',?)`, now);
+  h.store.run(`INSERT INTO settings(key,value) VALUES('board_scripts_rev:101','3')`);
+  h.store.run(`INSERT INTO public_board_extensions(id,repository_id,slug,title,command,created_by,updated_by,created_at,updated_at) VALUES('ext-101','101','e2e','E2E','node build.mjs','u1','u1',?,?)`, now, now);
+  h.store.run(`INSERT INTO public_board_extension_runs(id,extension_id,repository_id,mode,trigger_kind,status,created_at) VALUES('ext-run-101','ext-101','101','publish','manual','succeeded',?)`, now);
   h.store.run("INSERT INTO repo_integrations(repository_id,checked_at) VALUES('101',?)", now);
   for (const repoId of ['101', '202']) {
     const createdEnv = await admin(`/api/repositories/${repoId}/secrets`, 'POST', {

@@ -4,14 +4,14 @@ import { dirname, extname, join, posix } from 'node:path';
 import { Redactor, publicContent, publicText } from '../../runner/credential-redaction.mjs';
 import {
   ALLOWED_APP_OUTPUT_EXTENSIONS,
-  ALLOWED_DATA_EXT_OUTPUT_EXTENSIONS,
+  buildPublicBoardRedactor,
   scanPublicBoardBuffer,
   scanPublicBoardText,
   type SecurityViolationCode,
 } from './security-scan.js';
 
-// Retired outputs from the removed gate and E2E views (#938) are dropped when inheriting an older snapshot.
-export const RETIRED_PREV_PATHS = ['gate.json', 'board/e2e', 'board/data/e2e'] as const;
+// Retired outputs from removed gate/E2E views (#938) and retired declarative data/ext outputs are dropped when inheriting an older snapshot.
+export const RETIRED_PREV_PATHS = ['gate.json', 'board/e2e', 'board/data/e2e', 'board/data/ext'] as const;
 
 export class BoardStagingSecurityError extends Error {
   constructor(
@@ -26,7 +26,6 @@ export class BoardStagingSecurityError extends Error {
 
 export interface SeedExtensionCacheEntry {
   slug: string;
-  extCacheDir?: string;
   appCacheDir?: string;
 }
 
@@ -40,11 +39,11 @@ export interface FinalizeBoardStagingInput {
   skipPrevPaths?: readonly string[];
   /** Relative path prefixes (POSIX) whose staged files must pass fail-closed secret/PEM/presigned-URL scanning. */
   failClosedPrefixes?: readonly string[];
-  /** Optional published-ext/published-apps caches to scan fail-closed off the main thread before seeding into staging. */
+  /** Optional published-apps caches to scan fail-closed off the main thread before seeding into staging. */
   seedCaches?: readonly SeedExtensionCacheEntry[];
   /**
-   * When true during fullRedaction, a reused historical extension file under board/data/ext/<slug>/ or
-   * board/apps/<slug>/ that fails fail-closed scanning drops only that extension slug (and updates manifest.json)
+   * When true during fullRedaction, a reused historical extension file under board/apps/<slug>/
+   * that fails fail-closed scanning drops only that extension slug (and updates manifest.json)
    * instead of failing the entire repository's built-in board snapshot.
    */
   isolateFailClosedSlugs?: boolean;
@@ -58,6 +57,18 @@ export interface FinalizeBoardStagingResult {
   reusedFiles: number;
   rewrittenFiles: number;
   droppedExtensionSlugs: string[];
+}
+
+export interface ScanBoardDirectoryInput {
+  mode: 'scan_directory';
+  directory: string;
+  redactorValues: string[];
+  validateJson?: boolean;
+}
+
+export interface ScanBoardDirectoryResult {
+  scannedFiles: number;
+  totalBytes: number;
 }
 
 const linkFallbackCodes = new Set(['EXDEV', 'EPERM', 'ENOTSUP', 'ENOSYS', 'EMLINK']);
@@ -97,7 +108,7 @@ function matchesPrefix(rel: string, prefixes: readonly string[]): boolean {
 }
 
 function extractExtensionSlug(rel: string): string | null {
-  const match = /^board\/(?:data\/ext|apps)\/([^/]+)\//.exec(rel);
+  const match = /^board\/apps\/([^/]+)\//.exec(rel);
   return match ? match[1]! : null;
 }
 
@@ -132,12 +143,13 @@ function isCachedTreeSafe(
   files: ReadonlyArray<{ rel: string; bytes: Buffer }>,
   allowedExtensions: ReadonlySet<string>,
   redactor: Redactor,
+  scanRedactor: Redactor,
   redactorValues: readonly string[],
 ): boolean {
   for (const file of files) {
     const ext = extname(file.rel).toLowerCase();
     if (!allowedExtensions.has(ext)) return false;
-    if (scanPublicBoardBuffer(file.bytes, file.rel, redactorValues)) return false;
+    if (scanPublicBoardBuffer(file.bytes, file.rel, redactorValues, { redactor: scanRedactor })) return false;
     const text = file.bytes.toString('utf8');
     if (publicText(text, redactor) !== text) return false;
     if (ext === '.json') {
@@ -161,7 +173,62 @@ async function writeTreeFiles(targetDir: string, files: ReadonlyArray<{ rel: str
 }
 
 /**
- * Redacts newly written JSON files in `stagingDir`, enforces fail-closed security scans on extension
+ * Off-main-thread fail-closed security scanner for a staged custom static-site output directory.
+ * Used during `dry_run` and before publishing when no built-in snapshot exists yet.
+ */
+export async function scanBoardDirectoryFailClosed(input: ScanBoardDirectoryInput): Promise<ScanBoardDirectoryResult> {
+  const redactor = new Redactor();
+  for (const value of input.redactorValues) redactor.addExact(value);
+  const scanRedactor = buildPublicBoardRedactor(input.redactorValues);
+  let scannedFiles = 0;
+  let totalBytes = 0;
+
+  const walk = async (dir: string, prefix: string): Promise<void> => {
+    let list;
+    try { list = await readdir(dir, { withFileTypes: true }); }
+    catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') return;
+      throw err;
+    }
+    list.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+    for (const entry of list) {
+      const rel = prefix ? posix.join(prefix, entry.name) : entry.name;
+      const fullPath = join(dir, entry.name);
+      if (entry.isDirectory()) {
+        await walk(fullPath, rel);
+      } else if (entry.isFile()) {
+        const bytes = await readFile(fullPath);
+        scannedFiles++;
+        totalBytes += bytes.length;
+        const violation = scanPublicBoardBuffer(bytes, rel, input.redactorValues, { redactor: scanRedactor });
+        if (violation) {
+          throw new BoardStagingSecurityError(violation.code, violation.file, violation.reason);
+        }
+        const text = bytes.toString('utf8');
+        if (publicText(text, redactor) !== text) {
+          throw new BoardStagingSecurityError('board_output_secret_blocked', rel, 'redactor_modified_output');
+        }
+        if (input.validateJson !== false && extname(rel).toLowerCase() === '.json') {
+          let parsed: unknown;
+          try {
+            parsed = JSON.parse(text);
+          } catch {
+            throw Object.assign(new Error(`Output file ${rel} is not valid JSON.`), { code: 'board_output_invalid_json', file: rel });
+          }
+          if (JSON.stringify(publicContent(parsed, redactor)) !== JSON.stringify(parsed)) {
+            throw new BoardStagingSecurityError('board_output_secret_blocked', rel, 'redactor_modified_json_output');
+          }
+        }
+      }
+    }
+  };
+
+  await walk(input.directory, '');
+  return { scannedFiles, totalBytes };
+}
+
+/**
+ * Redacts newly written JSON files in `stagingDir`, enforces fail-closed security scans on custom static-site
  * output prefixes, scans & seeds cached extension outputs off the main thread, merges unchanged files
  * from `prevDir` via hard links (re-redacting historical JSON & extension files when `fullRedaction` is true),
  * and extracts the repository name from `board/data/snapshot.json` without touching the main event loop.
@@ -169,6 +236,7 @@ async function writeTreeFiles(targetDir: string, files: ReadonlyArray<{ rel: str
 export async function finalizeBoardStaging(input: FinalizeBoardStagingInput): Promise<FinalizeBoardStagingResult> {
   const redactor = new Redactor();
   for (const value of input.redactorValues) redactor.addExact(value);
+  const scanRedactor = buildPublicBoardRedactor(input.redactorValues);
   const failClosedPrefixes = input.failClosedPrefixes ?? [];
   const written = new Set<string>();
   const alreadyValidated = new Set<string>();
@@ -176,29 +244,14 @@ export async function finalizeBoardStaging(input: FinalizeBoardStagingInput): Pr
   let snapshotRepoName: string | null | undefined;
   let redactedFiles = 0, reusedFiles = 0, rewrittenFiles = 0;
 
-  // Off-main-thread fail-closed scan and seeding of cached published-ext / published-apps trees.
+  // Off-main-thread fail-closed scan and seeding of cached published-apps trees.
   if (input.seedCaches?.length) {
     for (const seed of input.seedCaches) {
-      const cachedExt = seed.extCacheDir ? await readTreeFilesForScan(seed.extCacheDir) : null;
       const cachedApp = seed.appCacheDir ? await readTreeFilesForScan(seed.appCacheDir) : null;
-      let tainted = false;
-      if (cachedExt && !isCachedTreeSafe(cachedExt, ALLOWED_DATA_EXT_OUTPUT_EXTENSIONS, redactor, input.redactorValues)) {
-        tainted = true;
-        await rm(seed.extCacheDir!, { recursive: true, force: true }).catch(() => {});
-      }
-      if (cachedApp && !isCachedTreeSafe(cachedApp, ALLOWED_APP_OUTPUT_EXTENSIONS, redactor, input.redactorValues)) {
-        tainted = true;
+      if (cachedApp && !isCachedTreeSafe(cachedApp, ALLOWED_APP_OUTPUT_EXTENSIONS, redactor, scanRedactor, input.redactorValues)) {
         await rm(seed.appCacheDir!, { recursive: true, force: true }).catch(() => {});
-      }
-      if (tainted) {
         droppedExtensionSlugs.add(seed.slug);
         continue;
-      }
-      if (cachedExt && cachedExt.length > 0) {
-        await writeTreeFiles(join(input.stagingDir, 'board/data/ext', seed.slug), cachedExt);
-        for (const f of cachedExt) {
-          alreadyValidated.add(posix.join('board/data/ext', seed.slug, f.rel));
-        }
       }
       if (cachedApp && cachedApp.length > 0) {
         await writeTreeFiles(join(input.stagingDir, 'board/apps', seed.slug), cachedApp);
@@ -211,7 +264,7 @@ export async function finalizeBoardStaging(input: FinalizeBoardStagingInput): Pr
 
   async function scanFailClosed(sourcePath: string, rel: string): Promise<void> {
     const bytes = await readFile(sourcePath);
-    const violation = scanPublicBoardBuffer(bytes, rel, input.redactorValues);
+    const violation = scanPublicBoardBuffer(bytes, rel, input.redactorValues, { redactor: scanRedactor });
     if (violation) {
       throw new BoardStagingSecurityError(violation.code, violation.file, violation.reason);
     }
@@ -224,7 +277,7 @@ export async function finalizeBoardStaging(input: FinalizeBoardStagingInput): Pr
   async function redactJson(sourcePath: string, targetPath: string, rel: string, sameFile: boolean, failClosed: boolean): Promise<void> {
     const raw = await readFile(sourcePath, 'utf8');
     if (failClosed) {
-      const violation = scanPublicBoardText(raw, rel, input.redactorValues);
+      const violation = scanPublicBoardText(raw, rel, input.redactorValues, { redactor: scanRedactor });
       if (violation) {
         throw new BoardStagingSecurityError(violation.code, violation.file, violation.reason);
       }
@@ -329,10 +382,8 @@ export async function finalizeBoardStaging(input: FinalizeBoardStagingInput): Pr
   // Remove any isolated tainted extension outputs from staging & caches, and reflect published: false in manifest.json.
   if (droppedExtensionSlugs.size > 0) {
     for (const slug of droppedExtensionSlugs) {
-      await rm(join(input.stagingDir, 'board/data/ext', slug), { recursive: true, force: true }).catch(() => {});
       await rm(join(input.stagingDir, 'board/apps', slug), { recursive: true, force: true }).catch(() => {});
       if (input.stateRoot) {
-        await rm(join(input.stateRoot, 'published-ext', slug), { recursive: true, force: true }).catch(() => {});
         await rm(join(input.stateRoot, 'published-apps', slug), { recursive: true, force: true }).catch(() => {});
       }
     }
@@ -363,22 +414,24 @@ export async function finalizeBoardStaging(input: FinalizeBoardStagingInput): Pr
   return { snapshotRepoName, redactedFiles, reusedFiles, rewrittenFiles, droppedExtensionSlugs: [...droppedExtensionSlugs] };
 }
 
-type WorkerResponse =
-  | { ok: true; result: FinalizeBoardStagingResult }
-  | { ok: false; error: string; security?: { code: SecurityViolationCode; file: string; reason: string } };
+type WorkerResponse<T = FinalizeBoardStagingResult> =
+  | { ok: true; result: T }
+  | { ok: false; error: string; code?: string; security?: { code: SecurityViolationCode; file: string; reason: string } };
 
 export function runFinalizeBoardStagingWorker(input: FinalizeBoardStagingInput): Promise<FinalizeBoardStagingResult> {
   return new Promise((resolvePromise, rejectPromise) => {
     const worker = new Worker(new URL('./redaction-worker.js', import.meta.url), { workerData: input });
     let settled = false;
-    worker.once('message', (message: WorkerResponse) => {
+    worker.once('message', (message: WorkerResponse<FinalizeBoardStagingResult>) => {
       settled = true;
       if (message.ok) {
         resolvePromise(message.result);
       } else if (message.security) {
         rejectPromise(new BoardStagingSecurityError(message.security.code, message.security.file, message.security.reason));
       } else {
-        rejectPromise(new Error(message.error || 'board_redaction_failed'));
+        const err = new Error(message.error || 'board_redaction_failed');
+        if (message.code) (err as any).code = message.code;
+        rejectPromise(err);
       }
     });
     worker.once('error', error => {
@@ -394,19 +447,62 @@ export function runFinalizeBoardStagingWorker(input: FinalizeBoardStagingInput):
   });
 }
 
-if (!isMainThread && parentPort && workerData && typeof workerData === 'object' && 'stagingDir' in workerData) {
-  finalizeBoardStaging(workerData as FinalizeBoardStagingInput).then(
-    result => parentPort!.postMessage({ ok: true, result }),
-    error => {
-      if (error instanceof BoardStagingSecurityError) {
-        parentPort!.postMessage({
-          ok: false,
-          error: error.message,
-          security: { code: error.code, file: error.file, reason: error.reason },
-        });
+export function runScanBoardDirectoryWorker(input: Omit<ScanBoardDirectoryInput, 'mode'>): Promise<ScanBoardDirectoryResult> {
+  return new Promise((resolvePromise, rejectPromise) => {
+    const payload: ScanBoardDirectoryInput = { mode: 'scan_directory', ...input };
+    const worker = new Worker(new URL('./redaction-worker.js', import.meta.url), { workerData: payload });
+    let settled = false;
+    worker.once('message', (message: WorkerResponse<ScanBoardDirectoryResult>) => {
+      settled = true;
+      if (message.ok) {
+        resolvePromise(message.result);
+      } else if (message.security) {
+        rejectPromise(new BoardStagingSecurityError(message.security.code, message.security.file, message.security.reason));
       } else {
-        parentPort!.postMessage({ ok: false, error: error instanceof Error ? error.message : 'board_redaction_failed' });
+        const err = new Error(message.error || 'board_scan_failed');
+        if (message.code) (err as any).code = message.code;
+        rejectPromise(err);
       }
-    },
-  );
+    });
+    worker.once('error', error => {
+      if (settled) return;
+      settled = true;
+      rejectPromise(error);
+    });
+    worker.once('exit', code => {
+      if (settled) return;
+      settled = true;
+      rejectPromise(new Error(`board scan worker exited with code ${code}`));
+    });
+  });
+}
+
+if (!isMainThread && parentPort && workerData && typeof workerData === 'object') {
+  const handleError = (error: unknown) => {
+    if (error instanceof BoardStagingSecurityError) {
+      parentPort!.postMessage({
+        ok: false,
+        error: error.message,
+        security: { code: error.code, file: error.file, reason: error.reason },
+      });
+    } else {
+      parentPort!.postMessage({
+        ok: false,
+        error: error instanceof Error ? error.message : 'board_redaction_failed',
+        ...(typeof (error as any)?.code === 'string' ? { code: (error as any).code } : {}),
+      });
+    }
+  };
+
+  if ((workerData as any).mode === 'scan_directory') {
+    scanBoardDirectoryFailClosed(workerData as ScanBoardDirectoryInput).then(
+      result => parentPort!.postMessage({ ok: true, result }),
+      handleError,
+    );
+  } else if ('stagingDir' in workerData) {
+    finalizeBoardStaging(workerData as FinalizeBoardStagingInput).then(
+      result => parentPort!.postMessage({ ok: true, result }),
+      handleError,
+    );
+  }
 }

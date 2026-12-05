@@ -89,24 +89,16 @@ export const ACTIVE_WEB_CONTENT_EXTENSIONS = new Set([
 ]);
 
 /**
- * Strict extension allowlist for public data files under `/boards/<owner>/<repo>/data/ext/<slug>/*`.
- * Blocks active documents (.html/.svg/.js/.xml), archives (.zip/.tar/.gz/.tgz/.7z), and opaque binary blobs
- * whose compressed or structured contents cannot be fail-closed inspected.
- */
-export const ALLOWED_DATA_EXT_OUTPUT_EXTENSIONS = new Set([
-  '.json', '.txt', '.csv', '.tsv', '.md',
-  '.png', '.jpg', '.jpeg', '.webp', '.gif', '.woff2',
-]);
-
-/**
- * Strict extension allowlist for static sub-app assets under `/boards/<owner>/<repo>/apps/<slug>/*`
- * (requires an independent public-board origin). Still blocks archives (.zip/.tar/.gz/.7z), PDFs, and opaque binaries.
+ * Strict extension allowlist for custom static-site tab assets under `/boards/<owner>/<repo>/apps/<slug>/*`
+ * (requires an independent public-board origin). Blocks sourcemaps (`.map`), archives (`.zip`/`.tar`/`.gz`/`.7z`),
+ * PDFs, and arbitrary binary blobs whose contents cannot be safely inspected.
  */
 export const ALLOWED_APP_OUTPUT_EXTENSIONS = new Set([
   '.html', '.htm', '.css', '.js', '.mjs', '.json', '.svg',
-  '.txt', '.md', '.csv', '.tsv',
-  '.png', '.jpg', '.jpeg', '.webp', '.gif', '.ico',
-  '.woff', '.woff2', '.ttf',
+  '.txt', '.md', '.csv', '.tsv', '.xml', '.webmanifest',
+  '.png', '.jpg', '.jpeg', '.webp', '.avif', '.gif', '.ico',
+  '.woff', '.woff2', '.ttf', '.otf',
+  '.wasm',
 ]);
 
 /**
@@ -159,8 +151,18 @@ export function hasPresignedUrlParameter(value: string): string | null {
 
 const EMPTY_REDACTOR = new Redactor();
 
+export function buildPublicBoardRedactor(redactorValues: readonly string[] = []): Redactor {
+  const redactor = new Redactor();
+  for (const secret of redactorValues) {
+    if (typeof secret === 'string' && secret.length >= 6) {
+      redactor.addExact(secret);
+    }
+  }
+  return redactor;
+}
+
 /**
- * Fail-closed content scanner for public-board extension source files and published outputs.
+ * Fail-closed content scanner for public-board scripts and published static-site outputs.
  * Detects PEM private keys, cloud presigned URLs, raw/base64/base64url/URL-encoded forms of
  * registered credentials (including ephemeral run tokens), and high-confidence token prefixes.
  * Never echoes secret or URL values in diagnostics.
@@ -169,7 +171,7 @@ export function scanPublicBoardText(
   text: string,
   file: string,
   redactorValues: readonly string[] = [],
-  options: { checkPresignedUrls?: boolean; checkPatternTokens?: boolean } = {},
+  options: { checkPresignedUrls?: boolean; checkPatternTokens?: boolean; redactor?: Redactor } = {},
 ): SecurityViolation | null {
   if (PRIVATE_KEY_RE.test(text)) {
     return {
@@ -188,17 +190,14 @@ export function scanPublicBoardText(
       };
     }
   }
-  const valueRedactor = new Redactor();
-  for (const secret of redactorValues) {
-    if (typeof secret === 'string' && secret.length >= 6) {
-      if (text.includes(secret)) {
-        return {
-          code: 'board_output_secret_blocked',
-          file,
-          reason: 'registered_credential_match',
-        };
-      }
-      valueRedactor.addExact(secret);
+  const valueRedactor = options.redactor ?? buildPublicBoardRedactor(redactorValues);
+  for (const secret of valueRedactor.values) {
+    if (secret.length >= 6 && text.includes(secret)) {
+      return {
+        code: 'board_output_secret_blocked',
+        file,
+        reason: 'registered_credential_match',
+      };
     }
   }
   if (valueRedactor.values.size > 0) {
@@ -256,13 +255,14 @@ export function scanPublicBoardBuffer(
   bytes: Buffer,
   file: string,
   redactorValues: readonly string[] = [],
-  options: { checkPresignedUrls?: boolean; checkPatternTokens?: boolean } = {},
+  options: { checkPresignedUrls?: boolean; checkPatternTokens?: boolean; redactor?: Redactor } = {},
 ): SecurityViolation | null {
   if (!bytes.length) return null;
   const text = bytes.toString('utf8');
   const textViolation = scanPublicBoardText(text, file, redactorValues, options);
   if (textViolation) return textViolation;
-  for (const secret of redactorValues) {
+  const secrets = options.redactor ? options.redactor.values : redactorValues;
+  for (const secret of secrets) {
     if (typeof secret === 'string' && secret.length >= 6 && bytes.includes(Buffer.from(secret, 'utf8'))) {
       return { code: 'board_output_secret_blocked', file, reason: 'registered_credential_match' };
     }
