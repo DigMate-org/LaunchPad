@@ -45,6 +45,10 @@ test('classifyGithubRequest separates REST reads/writes, GraphQL queries/mutatio
     classifyGithubRequest('POST', '/graphql', { query: '# comment\n  mutation($id:ID!) { resolveReviewThread(input:{threadId:$id}) { thread { id } } }' }),
     { lane: 'write', points: 5, countTowardsWriteCaps: true, resource: 'graphql' },
   );
+  assert.deepEqual(
+    classifyGithubRequest('GET', '/search/issues?q=repo:a/b+is:open'),
+    { lane: 'read', points: 1, countTowardsWriteCaps: false, resource: 'search' },
+  );
 });
 
 test('GithubPacer serializes concurrent writes per bucket with minWriteIntervalMs spacing', async () => {
@@ -295,4 +299,70 @@ test('GithubPacer overview aggregates 60-minute timeline, reads/writes, deferred
   assert.equal(ov.buckets.length, 2);
   const lastBin = ov.timeline.at(-1);
   assert.deepEqual([lastBin.writes, lastBin.reads, lastBin.points, lastBin.deferred, lastBin.blocked], [2, 1, 11, 1, 2]);
+});
+
+test('GithubPacer enforces platform-wide global read concurrency and global points/min across distinct buckets', async () => {
+  const pacer = new GithubPacer();
+  const clock = fakeClock();
+  const b1 = installationBucket('acc-1', '101', 'org-1');
+  const b2 = installationBucket('acc-2', '202', 'org-2');
+  const readSpec = classifyGithubRequest('GET', '/repos/a/b/issues');
+
+  // 1. Global read concurrency cap = 2 across 2 buckets (each bucket allows 4, global caps total at 2).
+  const concCfg = {
+    minWriteIntervalMs: 0,
+    maxWritesPerMinute: 0,
+    maxWritesPerHour: 0,
+    maxPointsPerMinute: 0,
+    maxReadConcurrency: 4,
+    maxGlobalReadConcurrency: 2,
+    maxGlobalPointsPerMinute: 0,
+    maxInlineWaitMs: 5000,
+  };
+  let active = 0;
+  let maxActive = 0;
+  const releases = [];
+  const work = [b1, b2, b1, b2].map((b, i) => pacer.run(b, readSpec, async () => {
+    active += 1;
+    maxActive = Math.max(maxActive, active);
+    await new Promise(resolve => { releases.push(resolve); });
+    active -= 1;
+    return i;
+  }, { config: concCfg }));
+
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(active, 2, 'global concurrency cap must bound reads across buckets');
+  while (releases.length > 0 || active > 0) {
+    const fn = releases.shift();
+    if (fn) fn();
+    await Promise.resolve();
+    await Promise.resolve();
+  }
+  await Promise.all(work);
+  assert.equal(maxActive, 2);
+
+  // 2. Global points/min cap = 3 across distinct buckets defers 4th read when wait exceeds maxInlineWaitMs.
+  const ptsPacer = new GithubPacer();
+  const ptsCfg = {
+    minWriteIntervalMs: 0,
+    maxWritesPerMinute: 0,
+    maxWritesPerHour: 0,
+    maxPointsPerMinute: 100,
+    maxReadConcurrency: 4,
+    maxGlobalReadConcurrency: 12,
+    maxGlobalPointsPerMinute: 3,
+    maxInlineWaitMs: 10_000,
+    now: clock.now,
+    sleep: clock.sleep,
+  };
+  await ptsPacer.run(b1, readSpec, async () => 'p1', { config: ptsCfg });
+  clock.advance(1000);
+  await ptsPacer.run(b2, readSpec, async () => 'p2', { config: ptsCfg });
+  clock.advance(1000);
+  await ptsPacer.run(b1, readSpec, async () => 'p3', { config: ptsCfg });
+  await assert.rejects(
+    ptsPacer.run(b2, readSpec, async () => 'p4', { config: ptsCfg }),
+    err => err instanceof GithubPacerDeferredError && err.reason === 'global_points_per_minute',
+  );
 });

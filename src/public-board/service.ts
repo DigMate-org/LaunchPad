@@ -7,8 +7,10 @@ import { promisify } from 'node:util';
 import type { Store, Row } from '../storage/database.js';
 import type { Manager } from '../projects/service.js';
 import type { GitCache } from '../agent/git-cache.js';
-import { GitHub, revokeInstallationToken } from '../github/client.js';
-import { Redactor } from '../agent/common.js';
+import { GitHub } from '../github/client.js';
+import { openGithubApiProxy, storeGithubGateway, type GithubApiProxyHandle } from '../github/gateway.js';
+import { backgroundQuotaBlockedUntil, blockedUntil } from '../github/rate-limits.js';
+import { Redactor, TaskError } from '../agent/common.js';
 import { fail } from '../core/security.js';
 import {
   readProjectBoardSettings,
@@ -583,6 +585,7 @@ export class PublicBoards {
       if (!job) continue;
       const root = resolve(this.directory, repo.account_id, repo.repository_id), github = new GitHub(this.store, { ...repo, id: repo.repository_id }, new Redactor(), async () => {}, this.apiUrl);
       let staging: string | undefined;
+      let proxy: GithubApiProxyHandle | undefined;
       try {
         const meta = await github.connect(false, undefined, readPermissions, false);
         if (meta.full_name.toLowerCase() !== String(repo.full_name).toLowerCase()) throw new Error('repository_changed');
@@ -594,10 +597,23 @@ export class PublicBoards {
         const initialPrev = job.active_path ? String(job.active_path) : undefined;
         const dirtyScopes = parseBoardScopes(job.dirty_scopes);
         const settings = readProjectBoardSettings(this.store, String(repo.repository_id), String(repo.full_name));
+        // Route 100% of built-in collector traffic through the unified GitHub quota pool & pacer;
+        // the real GitHub credential stays in control-plane memory and never enters subprocess env.
+        proxy = await openGithubApiProxy({
+          store: this.store,
+          apiUrl: this.apiUrl,
+          token: github.token,
+          bucket: github.bucket,
+          readOnly: true,
+          priority: 'background',
+          allowedRepoFullName: String(repo.full_name),
+          allowedRepoId: String(repo.repository_id),
+        });
+        github.redactor.add(proxy.token);
         await this.collector({
           repository: repo,
-          token: github.token,
-          apiUrl: this.apiUrl,
+          token: proxy.token,
+          apiUrl: proxy.url,
           directory: staging,
           stateDirectory: join(root, 'state'),
           allowPrivate: !!meta.private,
@@ -665,13 +681,29 @@ export class PublicBoards {
           staging = undefined;
           if (prevDirectory) setTimeout(() => { void rm(prevDirectory, { recursive: true, force: true }).catch(() => {}); }, 60_000).unref();
         });
-      } catch {
+      } catch (error) {
+        const nowMs = this.now();
         const attempts = Number(job.attempts) + 1;
-        this.store.run(`UPDATE public_board_jobs SET attempts=?,next_attempt=?,last_error='collection_failed' WHERE account_id=? AND repository_id=?`,
-          attempts, this.now() + Math.min(15 * 60_000, 1000 * 2 ** Math.min(attempts, 10)), repo.account_id, repo.repository_id);
+        const backoffUntil = nowMs + Math.min(15 * 60_000, 1000 * 2 ** Math.min(attempts, 10));
+        const rateLimitUntil = Math.max(
+          proxy?.lastRateLimitUntil ?? 0,
+          github.bucket ? (backgroundQuotaBlockedUntil(this.store, github.bucket, nowMs, 'core') ?? 0) : 0,
+          github.bucket ? (backgroundQuotaBlockedUntil(this.store, github.bucket, nowMs, 'graphql') ?? 0) : 0,
+          github.bucket ? (blockedUntil(this.store, github.bucket, nowMs, 'core') ?? 0) : 0,
+          github.bucket ? (blockedUntil(this.store, github.bucket, nowMs, 'graphql') ?? 0) : 0,
+          error instanceof TaskError && error.code === 'github_rate_limited' && error.retryAfterMs !== undefined
+            ? nowMs + error.retryAfterMs
+            : 0,
+        );
+        const isRateLimited = rateLimitUntil > nowMs || (error instanceof TaskError && error.code === 'github_rate_limited');
+        this.store.run(`UPDATE public_board_jobs SET attempts=?,next_attempt=?,last_error=? WHERE account_id=? AND repository_id=?`,
+          attempts, Math.max(backoffUntil, rateLimitUntil), isRateLimited ? 'github_rate_limited' : 'collection_failed', repo.account_id, repo.repository_id);
       } finally {
+        if (proxy) await proxy.close().catch(() => {});
         if (staging) await rm(staging, { recursive: true, force: true });
-        if (github.token && this.store.get('SELECT type FROM accounts WHERE id=?', repo.account_id)?.type === 'github_app') await revokeInstallationToken(this.apiUrl, github.token).catch(() => false);
+        if (github.token && this.store.get('SELECT type FROM accounts WHERE id=?', repo.account_id)?.type === 'github_app') {
+          await storeGithubGateway(this.store).revokeToken(this.apiUrl, github.token, { by: 'public_board', bucket: github.bucket }).catch(() => false);
+        }
       }
     }
   }

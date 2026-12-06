@@ -24,6 +24,10 @@ export interface GithubPacingConfig {
   maxPointsPerMinute: number;
   maxReadConcurrency: number;
   maxInlineWaitMs: number;
+  /** Platform-wide concurrent read cap across all buckets in this quota pool (0 disables). */
+  maxGlobalReadConcurrency?: number;
+  /** Platform-wide points/min cap across all buckets in this quota pool (0 disables). */
+  maxGlobalPointsPerMinute?: number;
   now?: () => number;
   sleep?: (ms: number) => Promise<void>;
 }
@@ -35,16 +39,23 @@ export const DEFAULT_GITHUB_PACING: Readonly<Omit<GithubPacingConfig, 'now' | 's
   maxPointsPerMinute: 450,
   maxReadConcurrency: 4,
   maxInlineWaitMs: 20_000,
+  maxGlobalReadConcurrency: 12,
+  maxGlobalPointsPerMinute: 1200,
 });
 
 export type GithubRequestLane = 'read' | 'write';
-export type GithubPacingReason = 'write_interval' | 'writes_per_minute' | 'writes_per_hour' | 'points_per_minute';
+export type GithubPacingReason =
+  | 'write_interval'
+  | 'writes_per_minute'
+  | 'writes_per_hour'
+  | 'points_per_minute'
+  | 'global_points_per_minute';
 
 export interface GithubRequestSpec {
   lane: GithubRequestLane;
   points: number;
   countTowardsWriteCaps: boolean;
-  resource: 'core' | 'graphql';
+  resource: 'core' | 'graphql' | 'search';
 }
 
 export interface GithubPacingMinutePoint {
@@ -63,6 +74,8 @@ export interface GithubPacerLimitsSnapshot {
   max_points_per_minute: number;
   max_read_concurrency: number;
   max_inline_wait_ms: number;
+  max_global_read_concurrency: number;
+  max_global_points_per_minute: number;
 }
 
 export interface GithubPacerSnapshot {
@@ -124,7 +137,7 @@ export class GithubPacerBlockedError extends Error {
   constructor(
     readonly until: number,
     readonly bucketKey: string,
-    readonly resource: 'core' | 'graphql',
+    readonly resource: 'core' | 'graphql' | 'search',
   ) {
     super(`GitHub bucket ${bucketKey} (${resource}) blocked until ${until}`);
     this.name = 'GithubPacerBlockedError';
@@ -178,6 +191,9 @@ export function classifyGithubRequest(method: string, path: string, body?: unkno
     }
     return { lane: 'read', points: 1, countTowardsWriteCaps: false, resource: 'graphql' };
   }
+  if ((cleanPath === '/search' || cleanPath.startsWith('/search/')) && (upper === 'GET' || upper === 'HEAD')) {
+    return { lane: 'read', points: 1, countTowardsWriteCaps: false, resource: 'search' };
+  }
   if (upper === 'GET' || upper === 'HEAD') {
     return { lane: 'read', points: 1, countTowardsWriteCaps: false, resource: 'core' };
   }
@@ -222,11 +238,16 @@ function limitsSnapshot(cfg: GithubPacingConfig): GithubPacerLimitsSnapshot {
     max_points_per_minute: cfg.maxPointsPerMinute,
     max_read_concurrency: cfg.maxReadConcurrency,
     max_inline_wait_ms: cfg.maxInlineWaitMs,
+    max_global_read_concurrency: cfg.maxGlobalReadConcurrency ?? 0,
+    max_global_points_per_minute: cfg.maxGlobalPointsPerMinute ?? 0,
   };
 }
 
 export class GithubPacer {
   private readonly buckets = new Map<string, BucketState>();
+  private globalActiveReads = 0;
+  private readonly globalReadWaiters: Array<() => void> = [];
+  private readonly globalPointEvents: Array<{ at: number; points: number }> = [];
 
   private state(bucketKey: string, bucket?: Bucket): BucketState {
     let s = this.buckets.get(bucketKey);
@@ -268,6 +289,9 @@ export class GithubPacer {
     const minCutoff = now - MINUTE_MS;
     while (s.pointEvents.length > 0 && s.pointEvents[0]!.at <= minCutoff) {
       s.pointEvents.shift();
+    }
+    while (this.globalPointEvents.length > 0 && this.globalPointEvents[0]!.at <= minCutoff) {
+      this.globalPointEvents.shift();
     }
     const oldestMinute = minuteBucketStart(now) - (TIMELINE_MINUTES - 1) * MINUTE_MS;
     for (const minute of s.minutes.keys()) {
@@ -346,6 +370,24 @@ export class GithubPacer {
       }
     }
 
+    const globalPointsCap = cfg.maxGlobalPointsPerMinute ?? 0;
+    if (spec.points > 0 && globalPointsCap > 0) {
+      let total = 0;
+      for (const e of this.globalPointEvents) total += e.points;
+      if (total + spec.points > globalPointsCap) {
+        let remaining = total + spec.points;
+        let releaseAt = now + MINUTE_MS;
+        for (const e of this.globalPointEvents) {
+          remaining -= e.points;
+          if (remaining <= globalPointsCap) {
+            releaseAt = e.at + MINUTE_MS;
+            break;
+          }
+        }
+        consider(releaseAt, 'global_points_per_minute');
+      }
+    }
+
     return { waitUntil, reason };
   }
 
@@ -358,7 +400,10 @@ export class GithubPacer {
       s.readTimestamps.push(at);
       this.bumpMinute(s, at, { reads: 1, points: spec.points });
     }
-    if (spec.points > 0) s.pointEvents.push({ at, points: spec.points });
+    if (spec.points > 0) {
+      s.pointEvents.push({ at, points: spec.points });
+      this.globalPointEvents.push({ at, points: spec.points });
+    }
   }
 
   private async awaitBudget(
@@ -443,17 +488,31 @@ export class GithubPacer {
       }
     }
 
-    // Read lane: bounded FIFO concurrency semaphore.
+    // Read lane: bounded per-bucket FIFO concurrency semaphore + unified global read pool semaphore.
     if (cfg.maxReadConcurrency > 0 && s.activeReads >= cfg.maxReadConcurrency) {
       await new Promise<void>(resolve => {
         s.readWaiters.push(resolve);
       });
     }
     s.activeReads += 1;
+    const globalReadCap = cfg.maxGlobalReadConcurrency ?? 0;
+    let acquiredGlobal = false;
     try {
+      if (globalReadCap > 0 && this.globalActiveReads >= globalReadCap) {
+        await new Promise<void>(resolve => {
+          this.globalReadWaiters.push(resolve);
+        });
+      }
+      this.globalActiveReads += 1;
+      acquiredGlobal = true;
       await this.awaitBudget(bucket.key, s, spec, cfg, options);
       return await fn();
     } finally {
+      if (acquiredGlobal) {
+        this.globalActiveReads = Math.max(0, this.globalActiveReads - 1);
+        const nextGlobal = this.globalReadWaiters.shift();
+        if (nextGlobal) nextGlobal();
+      }
       s.activeReads = Math.max(0, s.activeReads - 1);
       const next = s.readWaiters.shift();
       if (next) next();
@@ -595,5 +654,6 @@ export function pacingReasonLabel(reason: GithubPacingReason): string {
     case 'writes_per_minute': return '每分钟写入配额限流';
     case 'writes_per_hour': return '每小时写入配额限流';
     case 'points_per_minute': return '每分钟 API 积分限流';
+    case 'global_points_per_minute': return '全局每分钟 API 积分限流';
   }
 }

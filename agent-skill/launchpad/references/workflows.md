@@ -100,6 +100,8 @@ python3 scripts/launchpad.py call task_get '{"project":"owner/repo","task_id":"<
      }
    }'
    ```
+   *(Tip: whenever data comes from CI, prefer `$BOARD_DATA_DIR` via GitHub Actions OIDC ingest in Section 3b and incremental caching in `$BOARD_STATE_DIR` to conserve the shared GitHub quota pool. When `runtime.github_read: true` is needed, always send GitHub API requests to `$GITHUB_API_URL` / `$BOT_GITHUB_API_URL` with `$GITHUB_TOKEN` — never hardcode `https://api.github.com` — so requests stay inside Launchpad's unified GitHub gateway & quota pool.)*
+
 3. **Dry-run first**, inspect logs and output preview:
    ```sh
    python3 scripts/launchpad.py call board_extension_run '{"project":"owner/repo","slug":"metrics","mode":"dry_run"}'

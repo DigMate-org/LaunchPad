@@ -25,7 +25,7 @@ import { runRole, roleExecutionModel } from '../roles/run.js';
 import { SubmissionError } from '../roles/submission-error.js';
 import { assertManagedExecution, taskReadScopes } from './management.js';
 import { ReadTokens } from '../agent/read-token.js';
-import { RepositoryExplorer, workspaceRepositoryTools } from '../agent/exploration.js';
+import { RepositoryExplorer, unifiedGithubAccessGuidance, workspaceRepositoryTools } from '../agent/exploration.js';
 import {
   eventSubscriptionInstructions,
   eventSubscriptionToolNames,
@@ -1696,7 +1696,7 @@ export async function runRequest(
               : software()
                 ? "This contract explicitly ends in a reviewable pull request. Submit the code through submit_delivery with change_title, any labels the repository rules ask for, and verification evidence."
                 : 'Your result is delivered through submit_delivery, not published to GitHub.'
-          } ${writable ? 'You may implement in this task checkout.' : 'Do not modify tracked source files.'} Read ../context/*.json and ../notes if present. Use fetch_github_media (into ../context/media/ or /tmp/) for Issue/PR screenshots/videos (/pr-media/ or GitHub URLs) instead of shell fetch; use ffmpeg for video keyframes if needed. Keep conclusions concise and cite actual verification.${eventSubscriptionInstructions} ${taskRecordInstructions}${repoSkillIndex.length ? skillBoundary : ''}`,
+          } ${writable ? 'You may implement in this task checkout.' : 'Do not modify tracked source files.'} Read ../context/*.json and ../notes if present. ${unifiedGithubAccessGuidance} Use fetch_github_media (into ../context/media/ or /tmp/) for Issue/PR screenshots/videos (/pr-media/ or GitHub URLs) instead of shell fetch; use ffmpeg for video keyframes if needed. Keep conclusions concise and cite actual verification.${eventSubscriptionInstructions} ${taskRecordInstructions}${repoSkillIndex.length ? skillBoundary : ''}`,
           prompt: JSON.stringify({
             bot_identity: botIdentity,
             delivery_context: buildDeliveryContext(store, task),

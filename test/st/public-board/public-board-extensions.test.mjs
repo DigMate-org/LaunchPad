@@ -11,6 +11,7 @@ import { fileURLToPath } from 'node:url';
 import { publicBoardFixture } from '../../fixtures/public-board-fixtures.mjs';
 import { account, repository, testPassword } from '../../fixtures/helpers.mjs';
 import { createModelGatewayHub } from '../../../dist/harness/model-gateway.js';
+import { storeGithubPacer } from '../../../dist/github/pacer.js';
 import { configuredRedactor, configuredRedactorFingerprint } from '../../../dist/core/redaction.js';
 import { sshAccess } from '../../../dist/projects/ssh-access.js';
 import { createProjectSecretEnvironment } from '../../../dist/projects/secrets.js';
@@ -304,12 +305,32 @@ if (!bucket.ok || bucket.stdout !== 'dm-e2e-reports') throw new Error('OBS_BUCKE
 if (runCli(['get', 'prod-deploy', 'DEPLOY_KEY']).ok) throw new Error('cross-env secret was NOT blocked');
 if (runCli(['add', 'board-obs', 'HACK', '--plain', '--value', '1']).ok) throw new Error('secret write was NOT blocked');
 
-// Verify ephemeral GITHUB_TOKEN.
-const ghRes = await fetch(process.env.BOT_GITHUB_API_URL + '/repos/octo/hello', {
+// Verify unified paced GitHub proxy (real installation token never enters container; both BOT_GITHUB_API_URL & GITHUB_API_URL point to local bridge).
+if (!process.env.GITHUB_API_URL || process.env.GITHUB_API_URL !== process.env.BOT_GITHUB_API_URL) {
+  throw new Error('GITHUB_API_URL must match BOT_GITHUB_API_URL: ' + process.env.GITHUB_API_URL);
+}
+if (!/^http:\\/\\/127\\.0\\.0\\.1:\\d+$/.test(process.env.GITHUB_API_URL)) {
+  throw new Error('GITHUB_API_URL must point to local unified proxy bridge: ' + process.env.GITHUB_API_URL);
+}
+if (String(process.env.GITHUB_TOKEN || '').includes('ghs_fixture_read')) {
+  throw new Error('Real GitHub installation token must never enter container!');
+}
+const ghRes = await fetch(process.env.GITHUB_API_URL + '/repos/octo/hello', {
   headers: { Authorization: 'Bearer ' + process.env.GITHUB_TOKEN },
 });
 if (!ghRes.ok) throw new Error('GitHub API failed: ' + ghRes.status);
 const ghMeta = await ghRes.json();
+// Write attempts and cross-repo reads must be blocked fail-closed by the unified gateway.
+const writeBlocked = await fetch(process.env.GITHUB_API_URL + '/repos/octo/hello/issues', {
+  method: 'POST',
+  headers: { Authorization: 'Bearer ' + process.env.GITHUB_TOKEN, 'Content-Type': 'application/json' },
+  body: JSON.stringify({ title: 'nope' }),
+});
+if (writeBlocked.status !== 403) throw new Error('Expected 403 for write through read-only proxy, got ' + writeBlocked.status);
+const crossRepoBlocked = await fetch(process.env.GITHUB_API_URL + '/repos/other/repo', {
+  headers: { Authorization: 'Bearer ' + process.env.GITHUB_TOKEN },
+});
+if (crossRepoBlocked.status !== 403) throw new Error('Expected 403 for cross-repo read, got ' + crossRepoBlocked.status);
 
 // Check $BOARD_PREV_DIR read-only and $BOARD_STATE_DIR counter.
 const stateFile = join(process.env.BOARD_STATE_DIR, 'counter.json');
@@ -394,6 +415,7 @@ console.log('built static site #' + nextCount);
   assert.equal(dryRun.value.run.preview.total_files, 2);
   assert.ok(state.tokens > tokensBefore);
   assert.ok(state.revoked > revokedBefore);
+  assert.ok(storeGithubPacer(h.store).snapshot('installation:1').reads_last_minute >= 1, 'extension github_read must enter unified quota pool');
   assert.ok(runnerEnv.recordedCommands.every(c => !c.command.includes('ghs_fixture_read')));
   assert.equal((await fetchBoard('/boards/octo/hello/apps/e2e/index.html')).status, 404);
 

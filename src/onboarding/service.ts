@@ -7,6 +7,8 @@ import { fail, fields, randomId, text, type Json } from '../core/security.js';
 import { publicOrigin, probeGet, registrationPath, sameOriginHostname, setupPath } from './public-url.js';
 import { boardOriginView, consoleOriginCandidates } from '../public-board/state.js';
 import { appJwt } from '../github/client.js';
+import { anonymousBucket, appBucket } from '../github/rate-limits.js';
+import { storeGithubGateway } from '../github/gateway.js';
 import { allEvents, allPermissions } from '../app/access.js';
 import { defaults } from '../rules/service.js';
 import { installationAccount, accountInstallUrl } from './installation-target.js';
@@ -128,10 +130,11 @@ export class Onboarding {
     const name=installationAccount(target),app=this.saved('app');
     const account=app&&this.store.get("SELECT * FROM accounts WHERE id=? AND type='github_app'",app.account_id);
     if(!account||!app.slug)return fail(409,'github_app_not_selected');
-    const get=async(path:string,authorization?:string):Promise<any>=>{
+    const get=async(path:string,token?:string,bucket=anonymousBucket()):Promise<any>=>{
       let response:Response;
-      try{response=await(this.options.fetcher||fetch)((this.options.githubUrl||'https://api.github.com')+path,{redirect:'error',signal:AbortSignal.timeout(10000),
-        headers:{Accept:'application/vnd.github+json','X-GitHub-Api-Version':'2022-11-28',...(authorization?{Authorization:authorization}:{})}});}
+      try{({response}=await storeGithubGateway(this.store).request({
+        apiUrl:this.options.githubUrl||'https://api.github.com',method:'GET',path,token,bucket,timeoutMs:10000,fetcher:this.options.fetcher,
+      }));}
       catch{return fail(502,'installation_target_lookup_failed');}
       if(response.status===404)return null;
       if(!response.ok)return fail(response.status===403||response.status===429?503:502,'installation_target_lookup_failed');
@@ -145,7 +148,7 @@ export class Onboarding {
     try{const secrets=this.store.secrets.open(account.credentials,'account:'+account.id);jwt=appJwt(String(account.app_id),String(secrets.private_key||''));}
     catch{return fail(502,'github_app_check_failed');}
     const organization=targetAccount.type==='Organization';
-    const installed=await get((organization?'/orgs/':'/users/')+encodeURIComponent(targetAccount.login)+'/installation','Bearer '+jwt);
+    const installed=await get((organization?'/orgs/':'/users/')+encodeURIComponent(targetAccount.login)+'/installation',jwt,appBucket(account.id));
     if(installed&&(!Number.isSafeInteger(installed.id)||installed.id<=0||String(installed.account?.id)!==String(targetAccount.id)||String(installed.app_id)!==String(account.app_id)))return fail(502,'installation_target_lookup_failed');
     const intent = !installed ? new InstallationSetup(this.store).begin(account.id, String(targetAccount.id)) : null;
     const installUrl = new URL(installed ? installationSettingsUrl({ html_url: app.settings_url }, targetAccount, installed.id) : accountInstallUrl(app.slug, targetAccount.id));
@@ -168,9 +171,14 @@ export class Onboarding {
     let app: any, owner: Json;
     try {
       const secrets = this.store.secrets.open(account.credentials, 'account:' + accountId);
-      const response = await (this.options.fetcher || fetch)((this.options.githubUrl || 'https://api.github.com') + '/app', {
-        redirect: 'error', signal: AbortSignal.timeout(10000),
-        headers: { Authorization: 'Bearer ' + appJwt(account.app_id, String(secrets.private_key || '')), Accept: 'application/vnd.github+json' },
+      const { response } = await storeGithubGateway(this.store).request({
+        apiUrl: this.options.githubUrl || 'https://api.github.com',
+        method: 'GET',
+        path: '/app',
+        token: appJwt(account.app_id, String(secrets.private_key || '')),
+        bucket: appBucket(accountId),
+        timeoutMs: 10000,
+        fetcher: this.options.fetcher,
       });
       if (!response.ok) throw new Error();
       app = await response.json(); owner = this.owner(app);
@@ -212,13 +220,14 @@ export class Onboarding {
       const secrets = this.store.secrets.open(account!.credentials, 'account:' + account!.id), jwt = appJwt(account!.app_id, String(secrets.private_key || ''));
       let app: any, installations: any,webhookUrl:string|undefined;
       try {
-        const get = async (path: string) => { const r = await (this.options.fetcher || fetch)((this.options.githubUrl || 'https://api.github.com') + path, { redirect: 'error', signal: AbortSignal.timeout(30000), headers: { Authorization: 'Bearer ' + jwt, Accept: 'application/vnd.github+json' } }); if (!r.ok) throw new Error(); return r.json(); };
+        const gateway = storeGithubGateway(this.store), bucket = appBucket(account!.id), apiUrl = this.options.githubUrl || 'https://api.github.com';
+        const get = async (path: string) => { const { response: r } = await gateway.request({ apiUrl, method: 'GET', path, token: jwt, bucket, timeoutMs: 30000, fetcher: this.options.fetcher }); if (!r.ok) throw new Error(); return r.json(); };
         app = await get('/app'); installations = await get('/app/installations?per_page=100'); if (!app.slug || !Array.isArray(installations)) throw new Error();
         if(input.update_webhook===true){
           const address=this.saved('public'),endpoint=this.store.get('SELECT id FROM endpoints WHERE account_id=? ORDER BY rowid LIMIT 1',account!.id);
           if(!address?.origin||!endpoint)fail(409,'public_address_not_verified');
           webhookUrl=address.origin+`/hooks/github/${account!.id}/${endpoint!.id}`;
-          const r=await(this.options.fetcher||fetch)((this.options.githubUrl||'https://api.github.com')+'/app/hook/config',{method:'PATCH',redirect:'error',signal:AbortSignal.timeout(30000),headers:{Authorization:'Bearer '+jwt,'Content-Type':'application/json',Accept:'application/vnd.github+json'},body:JSON.stringify({url:webhookUrl,content_type:'json'})});
+          const { response: r } = await gateway.request({ apiUrl, method: 'PATCH', path: '/app/hook/config', token: jwt, bucket, body: { url: webhookUrl, content_type: 'json' }, timeoutMs: 30000, fetcher: this.options.fetcher });
           if(!r.ok)throw new Error();const confirmed:any=await get('/app/hook/config');if(confirmed.url!==webhookUrl)throw new Error();
         }
       } catch { return fail(502, 'github_app_check_failed'); }
@@ -362,7 +371,14 @@ export class Onboarding {
     let value: any;
     try {
       // GitHub's manifest-code conversion is deliberately unauthenticated: do not attach a PAT.
-      const response = await (this.options.fetcher || fetch)((this.options.githubUrl || 'https://api.github.com') + '/app-manifests/' + code + '/conversions', { method: 'POST', redirect: 'error', signal: AbortSignal.timeout(30000), headers: { Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28' } });
+      const { response } = await storeGithubGateway(this.store).request({
+        apiUrl: this.options.githubUrl || 'https://api.github.com',
+        method: 'POST',
+        path: '/app-manifests/' + code + '/conversions',
+        bucket: anonymousBucket(),
+        timeoutMs: 30000,
+        fetcher: this.options.fetcher,
+      });
       if (!response.ok) throw new Error(); value = await response.json();
       if (!value.id || !value.slug || !value.webhook_secret || createPrivateKey(value.pem).asymmetricKeyType !== 'rsa') throw new Error();
     } catch { this.store.run("UPDATE app_manifest_states SET status='failed' WHERE state=?", state); return fail(502, 'manifest_conversion_failed'); }

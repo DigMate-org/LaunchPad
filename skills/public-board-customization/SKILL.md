@@ -67,7 +67,7 @@ Narrow runtime grants:
 
 - **Secret environment** (`runtime.secret_environment`): single read-only environment via short-lived `rsec_…` token. Invoke helpers via `bot-secret run <env> -- python3 ...` or read a key via `bot-secret get <env> <VAR>`. Never hardcode secrets in scripts or commands.
 - **SSH targets** (`runtime.ssh_target_aliases`): explicit list of verified SSH aliases via short-lived `rsg_…` grant.
-- **GitHub read** (`runtime.github_read: true`): short-lived read-only installation token injected as `GITHUB_TOKEN` (with `GITHUB_API_URL`) on GitHub App repositories only; revoked immediately after the run.
+- **GitHub read** (`runtime.github_read: true`): routes read-only repository API calls through the control plane's **unified GitHub gateway & quota pool** on GitHub App repositories only. Inside the build script, **always** send GitHub API requests to `$GITHUB_API_URL` (alias `$BOT_GITHUB_API_URL`) with `Authorization: Bearer $GITHUB_TOKEN` (also exported as `GH_TOKEN`) instead of hardcoding `https://api.github.com` — the real installation token never enters the container, all requests share platform pacing & rate-limit protection, and calls work even when container egress is disabled. To conserve the shared GitHub quota pool, prefer `$BOARD_DATA_DIR` (GitHub Actions OIDC ingest) and `$BOARD_STATE_DIR` incremental caching whenever they satisfy the requirement, and only enable `runtime.github_read: true` when live GitHub API reads are genuinely needed.
 
 ## Static Site Hosting & Embedding Notes
 

@@ -1,5 +1,6 @@
 import { type Store } from '../storage/database.js';
 import { GitHub, missingPermissions } from '../github/client.js';
+import { storeGithubGateway } from '../github/gateway.js';
 import { Redactor } from '../agent/common.js';
 import { digest, fail, fields, randomId, text, type Json } from '../core/security.js';
 import { authenticate, tokenAudience } from './identity.js';
@@ -41,7 +42,7 @@ export class TokenBroker {
       return {grant_id:grant,token:github.token,token_type:'Bearer',expires_at:github.expiresAt,repository_id:repo.id,permissions:github.permissions};
     }catch{
       // The GitHub request may already have minted a token. Consume this identity even after an unknown result.
-      if(github.token){try{await fetch((this.githubUrl||'https://api.github.com').replace(/\/$/,'')+'/installation/token',{method:'DELETE',redirect:'error',signal:AbortSignal.timeout(10000),headers:{Authorization:'Bearer '+github.token,Accept:'application/vnd.github+json'}});}catch{}}
+      if(github.token){try{await storeGithubGateway(this.store).revokeToken(this.githubUrl||'https://api.github.com',github.token,{by:'external_broker',bucket:github.bucket});}catch{}}
       this.store.run("UPDATE external_grants SET state='failed' WHERE id=?",grant);
       // connect refuses before minting when the installation lacks a requested permission: name them instead of a bare 502.
       const missing=github.installationPermissions&&!github.token?missingPermissions(github.installationPermissions,permissions):[];
@@ -53,8 +54,8 @@ export class TokenBroker {
     fields(body,['grant_id','token']);const id=text(body.grant_id),token=text(body.token,16384);
     const row=this.store.get("SELECT g.*,c.repository_id FROM external_grants g JOIN external_clients c ON c.id=g.client_id WHERE g.id=? AND g.token_hash=?",id,digest(token));
     if(!row)fail(401,'external_unauthorized');if(row!.state==='revoked')return {ok:true};
-    let response:Response;try{response=await fetch((this.githubUrl||'https://api.github.com').replace(/\/$/,'')+'/installation/token',{method:'DELETE',redirect:'error',signal:AbortSignal.timeout(10000),headers:{Authorization:'Bearer '+token,Accept:'application/vnd.github+json'}});}catch{return fail(502,'external_revoke_unavailable');}
-    if(![204,401].includes(response.status))fail(502,'external_revoke_unavailable');
+    let revoked:boolean;try{revoked=await storeGithubGateway(this.store).revokeToken(this.githubUrl||'https://api.github.com',token,{by:'external_broker'});}catch{return fail(502,'external_revoke_unavailable');}
+    if(!revoked)fail(502,'external_revoke_unavailable');
     this.store.run("UPDATE external_grants SET state='revoked' WHERE id=?",id);return {ok:true};
   }
 }

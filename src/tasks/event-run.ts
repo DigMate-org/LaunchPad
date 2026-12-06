@@ -93,7 +93,7 @@ export async function runEventTeam(options: {
     type: 'function',
     function: {
       name: 'github_read_token',
-      description: 'Exchange a short-lived read-only GitHub token for this repository. Later run_command calls get it as GH_TOKEN and GITHUB_TOKEN for https://api.github.com; it cannot write anything. The token value is never shown to you.',
+      description: 'Initialize read-only GitHub access for this repository. Always prefer the unified platform GitHub tools (github_read, github_search, read_job_log, download_artifact, fetch_github_media) whenever they satisfy your requirement so requests stay inside the platform\'s unified GitHub quota pool and pacer; later run_command calls also receive GH_TOKEN/GITHUB_TOKEN strictly as a read-only fallback for https://api.github.com when unified tools cannot cover the needed endpoint. It cannot write anything and the token value is never shown to you.',
       parameters: { type: 'object', properties: {}, required: [], additionalProperties: false },
     },
   };

@@ -11,6 +11,8 @@ function rateLimitWindowName(resource) {
 function pacingBucketLabel(bucket) {
   if (bucket.kind === 'app') return t('settings.github.rate_who_app');
   if (bucket.kind === 'user') return t('settings.github.rate_who_user', { owner: bucket.owner || t('settings.github.rate_login_unknown') });
+  if (bucket.kind === 'oauth') return t('settings.github.rate_who_oauth');
+  if (bucket.kind === 'anonymous') return t('settings.github.rate_who_anonymous');
   return bucket.owner
     ? t('settings.github.rate_who_install_owner', { owner: bucket.owner, id: bucket.installation_id || bucket.key })
     : t('settings.github.rate_who_install', { id: bucket.installation_id || bucket.key });

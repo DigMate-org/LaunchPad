@@ -1,11 +1,14 @@
 import { createSign } from 'node:crypto';
 import { type Store, type Row } from '../storage/database.js';
 import { digest } from '../core/security.js';
-import { appBucket, blockedUntil, bucketName, clearSecondaryStrikes, installationBucket, observe, refused, userBucket, utcTime, type Bucket } from './rate-limits.js';
-import { classifyGithubRequest, GithubPacerBlockedError, GithubPacerDeferredError, pacingReasonLabel, storeGithubPacer } from './pacer.js';
+import { appBucket, blockedUntil, bucketName, clearSecondaryStrikes, installationBucket, refused, userBucket, utcTime, type Bucket } from './rate-limits.js';
+import { GithubPacerBlockedError, GithubPacerDeferredError, pacingReasonLabel } from './pacer.js';
+import { GithubGatewayNetworkError, revokeInstallationToken, revokedByBot, storeGithubGateway, type GithubGatewayResult } from './gateway.js';
 import { errorBody, networkReason, Redactor, safePath, stop, TaskError } from '../agent/common.js';
 import { installationExecutionDenied } from '../installations/archive.js';
 import { recordAccountActor } from './mentions.js';
+
+export { revokeInstallationToken };
 
 type SnapshotTree = {tree:any[],directory_fallback:boolean};
 const treeCache=new WeakMap<object,Map<string,Promise<SnapshotTree>>>();
@@ -66,18 +69,6 @@ export function missingPermissions(granted: unknown, required: Record<string,str
 }
 // What a task agent may read with its own token. Every value is read; installations that lack one simply omit it.
 export const agentReadPermissions: Record<string,string> = { metadata:'read', contents:'read', issues:'read', pull_requests:'read', actions:'read', checks:'read', statuses:'read' };
-// Installation tokens this process revoked, by digest (never the value) and for two hours, so that GitHub refusing one
-// can be told apart from a token the bot itself revoked while something still held it (#711).
-const revocations = new Map<string, { at: number, by: string }>();
-function revokedByBot(token: string) { return revocations.get(digest(token)); }
-export async function revokeInstallationToken(apiUrl: string, token: string, by = 'control_plane') {
-  const now = Date.now();
-  for (const [key, value] of revocations) { if (now - value.at < 2 * 3600_000) break; revocations.delete(key); }
-  revocations.set(digest(token), { at: now, by });
-  const response = await fetch(apiUrl.replace(/\/$/, '') + '/installation/token', { method:'DELETE', redirect:'error', signal:AbortSignal.timeout(10000),
-    headers:{ Authorization:'Bearer ' + token, Accept:'application/vnd.github+json' } });
-  return [204, 401].includes(response.status);
-}
 // The account's actor (an App's bot user, or the bot account's user) rarely changes, so connect looks it up once an hour per
 // account and credential rather than on every task.
 const actors = new Map<string, { at: number, id: string, login: string }>();
@@ -148,8 +139,10 @@ export class GitHub {
   }
   /** Revokes every installation token this client minted, once each; a Token account's own token is left alone. */
   async revokeTokens(by: string) {
-    for (const entry of this.minted) if (!entry.revoked) { entry.revoked = true; await revokeInstallationToken(this.apiUrl, entry.token, by).catch(() => false); }
+    for (const entry of this.minted) if (!entry.revoked) { entry.revoked = true; await storeGithubGateway(this.store).revokeToken(this.apiUrl, entry.token, { by, bucket: this.tokenWindow }).catch(() => false); }
   }
+  /** The active quota bucket for this client's installation or user token. */
+  get bucket(): Bucket | undefined { return this.tokenWindow; }
   // replaced: the token a first 401 replaced. GitHub answers 401 for a token that expired or was revoked; an installation
   // token this client minted is then minted again and the request sent once more. Only a second 401 stops the task.
   async request(method: string, path: string, body?: unknown, allow404 = false, token = this.token, allowEmptyRepository = false, snapshotBlob = false, jobLogs = false, replaced?: string, artifactMaxBytes?: number, accept = 'application/vnd.github+json'): Promise<any> {
@@ -159,49 +152,46 @@ export class GitHub {
       stop('github_installation_access_revoked', 'waiting_permission', 'GitHub App 安装已暂停、卸载或正在核实范围，等待安装同步确认。');
     const renewable = !!token && token === this.token && !!this.installationId && !!this.tokenRequest;
     if (renewable) { await this.fresh(); token = this.token; }
-    // A window that is used up (or refused a moment ago) is not sent into: the task waits until GitHub resets it.
-    // GraphQL queries have a window of their own, apart from the REST core window.
-    const resource = path === '/graphql' ? 'graphql' : 'core';
     // Short-lived tokens minted via `withPermissions()` belong to the same installation bucket as `this.token`.
     const window = !token ? undefined : token === this.jwt ? this.appWindow : this.tokenWindow;
-    const blocked = window ? blockedUntil(this.store, window, Date.now(), resource) : null;
-    if (blocked) {
-      storeGithubPacer(this.store).recordBlocked(window);
-      stop('github_rate_limited', 'retry_wait', `GitHub 流控：${bucketName(window!)}本小时的请求额度已用完，${utcTime(blocked)} 重置后继续（${method} ${path} 未发送）。`, blocked - Date.now(), window!.key);
-    }
-    let response: Response;
     const redirectedDownload = jobLogs || artifactMaxBytes !== undefined;
-    const initialSpec = classifyGithubRequest(method, path, typeof body === 'function' ? undefined : body);
-    const runFetch = async (): Promise<Response> => {
-      if (method !== 'GET') this.beforeWrite?.();
-      // A publication may need the exact credentials that were issued during this guard or refresh.
-      const outgoing = typeof body === 'function' ? body() : body;
-      try {
-        return await fetch(this.apiUrl.replace(/\/$/, '') + path, { method, redirect: redirectedDownload ? 'manual' : 'error', signal: AbortSignal.timeout(30000),
-          headers: { Authorization: 'Bearer ' + token, Accept: accept, 'X-GitHub-Api-Version': '2022-11-28', 'Content-Type': 'application/json' },
-          ...(outgoing === undefined ? {} : { body: JSON.stringify(outgoing) }) });
-      } catch (error) {
-        return stop(method === 'GET' ? 'github_unavailable' : 'github_response_unknown', 'retry_wait',
-          this.redactor.text(`GitHub 请求 ${method} ${path} 失败：${networkReason(error,30000)}${method==='GET'?'':'，写入结果尚未确认'}。`));
-      }
-    };
+    let gatewayResult: GithubGatewayResult;
     try {
-      response = await storeGithubPacer(this.store).run(window, initialSpec, runFetch, {
+      gatewayResult = await storeGithubGateway(this.store).request({
+        apiUrl: this.apiUrl,
+        method,
+        path,
+        token,
+        bucket: window,
+        body,
+        headers: { Accept: accept },
+        redirect: redirectedDownload ? 'manual' : 'error',
+        timeoutMs: 30000,
         guard: this.guard,
-        checkBlocked: window ? () => blockedUntil(this.store, window, Date.now(), resource) : undefined,
+        beforeWrite: this.beforeWrite,
+        clearStrikes: path !== '/graphql',
+        checkBlocked: !!window,
+        observeRateLimit: !!window,
+        recordRefusal: !!window,
       });
     } catch (error) {
       if (error instanceof GithubPacerBlockedError) {
-        stop('github_rate_limited', 'retry_wait', `GitHub 流控：${bucketName(window!)}本小时的请求额度已用完，${utcTime(error.until)} 重置后继续（${method} ${path} 未发送）。`, error.until - Date.now(), window!.key);
+        const targetBucket = window ?? { key: error.bucketKey, kind: 'anonymous', account_id: '__anonymous__' } as Bucket;
+        stop('github_rate_limited', 'retry_wait', `GitHub 流控：${bucketName(targetBucket)}本小时的请求额度已用完，${utcTime(error.until)} 重置后继续（${method} ${path} 未发送）。`, error.until - Date.now(), targetBucket.key);
       }
       if (error instanceof GithubPacerDeferredError) {
+        const targetBucket = window ?? { key: error.bucketKey, kind: 'anonymous', account_id: '__anonymous__' } as Bucket;
         const until = Date.now() + error.waitMs;
-        stop('github_rate_limited', 'retry_wait', `GitHub 平台排队限流（${pacingReasonLabel(error.reason)}）：${bucketName(window!)}需等待至 ${utcTime(until)} 后继续（${method} ${path} 未发送）。`, error.waitMs, window!.key);
+        stop('github_rate_limited', 'retry_wait', `GitHub 平台排队限流（${pacingReasonLabel(error.reason)}）：${bucketName(targetBucket)}需等待至 ${utcTime(until)} 后继续（${method} ${path} 未发送）。`, error.waitMs, targetBucket.key);
+      }
+      if (error instanceof GithubGatewayNetworkError) {
+        return stop(method === 'GET' ? 'github_unavailable' : 'github_response_unknown', 'retry_wait',
+          this.redactor.text(`GitHub 请求 ${method} ${path} 失败：${networkReason(error.causeError, 30000)}${method==='GET'?'':'，写入结果尚未确认'}。`));
       }
       throw error;
     }
+    let response = gatewayResult.response;
     this.status = response.status;
-    if (window) observe(this.store, window, response.headers, response.status, path !== '/graphql');
     if (redirectedDownload && response.status === 302) {
       // Only a fixed Actions job-log or artifact-zip endpoint can enter this branch. The URL is supplied by GitHub,
       // never by a model; signed storage requests deliberately carry no GitHub authorization header.
@@ -244,7 +234,7 @@ export class GitHub {
       const explain=(message:string,note='')=>this.redactor.text(`GitHub 请求 ${method} ${path} 返回 HTTP ${response.status}${note}`
         +(message?'：'+message:'')+(requestId?`（GitHub 请求 ID：${requestId}）`:''));
       // Without a time from GitHub the task backs off on its own (a minute, doubling up to 15 minutes).
-      if(limited){const now=Date.now(),{until,reported}=refused(this.store,window,response.headers,now,resource);
+      if(limited){const now=Date.now(),{until,reported}=gatewayResult.rateLimited ?? refused(this.store,window,response.headers,now,gatewayResult.spec.resource);
         stop('github_rate_limited','retry_wait',explain(said||'rate limit exceeded',reported?`，${utcTime(until)} 后重试`:'，GitHub 未给出恢复时间，稍后重试（每次等待加倍）'),reported?until-now:undefined,window?.key);}
       // The second 401 in a row says which tokens GitHub refused, so a person can tell a revoked installation from a bot fault.
       const again = response.status === 401 && replaced ? this.redactor.text(
@@ -305,43 +295,42 @@ export class GitHub {
     const renewable = !!token && !!this.installationId && !!this.tokenRequest;
     if (renewable) { await this.fresh(); token = this.token; }
     const window = this.tokenWindow;
-    const blocked = window ? blockedUntil(this.store, window, Date.now(), 'core') : null;
-    if (blocked) {
-      storeGithubPacer(this.store).recordBlocked(window);
-      stop('github_rate_limited', 'retry_wait', `GitHub 流控：${bucketName(window!)}本小时的请求额度已用完，${utcTime(blocked)} 重置后继续。`, blocked - Date.now(), window!.key);
-    }
     const encodedPath = filePath.split('/').map(encodeURIComponent).join('/');
     const query = ref ? `?ref=${encodeURIComponent(ref)}` : '';
     const apiPath = this.path(`/contents/${encodedPath}${query}`);
     let response: Response;
     try {
-      response = await storeGithubPacer(this.store).run(window, classifyGithubRequest('GET', apiPath), async () => {
-        try {
-          return await fetch(this.apiUrl.replace(/\/$/, '') + apiPath, {
-            method: 'GET',
-            redirect: 'manual',
-            signal: AbortSignal.timeout(30000),
-            headers: { Authorization: 'Bearer ' + token, Accept: 'application/vnd.github.raw+json', 'X-GitHub-Api-Version': '2022-11-28' },
-          });
-        } catch (error) {
-          return stop('github_unavailable', 'retry_wait', this.redactor.text(`GitHub 请求 GET ${apiPath} 失败：${networkReason(error, 30000)}。`));
-        }
-      }, {
+      const result = await storeGithubGateway(this.store).request({
+        apiUrl: this.apiUrl,
+        method: 'GET',
+        path: apiPath,
+        token,
+        bucket: window,
+        headers: { Accept: 'application/vnd.github.raw+json' },
+        redirect: 'manual',
+        timeoutMs: 30000,
         guard: this.guard,
-        checkBlocked: window ? () => blockedUntil(this.store, window, Date.now(), 'core') : undefined,
+        checkBlocked: !!window,
+        observeRateLimit: !!window,
+        recordRefusal: !!window,
       });
+      response = result.response;
     } catch (error) {
       if (error instanceof GithubPacerBlockedError) {
-        stop('github_rate_limited', 'retry_wait', `GitHub 流控：${bucketName(window!)}本小时的请求额度已用完，${utcTime(error.until)} 重置后继续。`, error.until - Date.now(), window!.key);
+        const targetBucket = window ?? { key: error.bucketKey, kind: 'anonymous', account_id: '__anonymous__' } as Bucket;
+        stop('github_rate_limited', 'retry_wait', `GitHub 流控：${bucketName(targetBucket)}本小时的请求额度已用完，${utcTime(error.until)} 重置后继续。`, error.until - Date.now(), targetBucket.key);
       }
       if (error instanceof GithubPacerDeferredError) {
+        const targetBucket = window ?? { key: error.bucketKey, kind: 'anonymous', account_id: '__anonymous__' } as Bucket;
         const until = Date.now() + error.waitMs;
-        stop('github_rate_limited', 'retry_wait', `GitHub 平台排队限流（${pacingReasonLabel(error.reason)}）：${bucketName(window!)}需等待至 ${utcTime(until)} 后继续。`, error.waitMs, window!.key);
+        stop('github_rate_limited', 'retry_wait', `GitHub 平台排队限流（${pacingReasonLabel(error.reason)}）：${bucketName(targetBucket)}需等待至 ${utcTime(until)} 后继续。`, error.waitMs, targetBucket.key);
+      }
+      if (error instanceof GithubGatewayNetworkError) {
+        return stop('github_unavailable', 'retry_wait', this.redactor.text(`GitHub 请求 GET ${apiPath} 失败：${networkReason(error.causeError, 30000)}。`));
       }
       throw error;
     }
     this.status = response.status;
-    if (window) observe(this.store, window, response.headers, response.status);
     if (response.status === 401 && renewable && !replaced) {
       await response.body?.cancel();
       if (this.token === token) await this.renew('after_401'); else await this.renewing;
@@ -359,23 +348,24 @@ export class GitHub {
     const access=await this.request('POST',`/app/installations/${this.installationId}/access_tokens`,{repository_ids:[Number(this.repository.id)],permissions},false,this.appToken());
     const token=String(access?.token||'');if(!token)stop('github_token_missing','waiting_permission',`GitHub 未返回安装 ${this.installationId} 的访问令牌。`);this.redactor.add(token);
     const granted=access.permissions&&typeof access.permissions==='object'?access.permissions:{...permissions};
-    try{return await use(token,granted);}finally{await revokeInstallationToken(this.apiUrl,token).catch(()=>false);}
+    try{return await use(token,granted);}finally{await storeGithubGateway(this.store).revokeToken(this.apiUrl,token,{bucket:this.tokenWindow}).catch(()=>false);}
   }
   // Serializes an out-of-band GitHub write (such as HTTPS git push) through the same per-bucket write queue.
   async paceWrite<T>(work: () => Promise<T>, label = 'git push'): Promise<T> {
     const window = this.tokenWindow;
     try {
-      return await storeGithubPacer(this.store).run(window, { lane: 'write', points: 5, countTowardsWriteCaps: true, resource: 'core' }, work, {
+      return await storeGithubGateway(this.store).paceOperation(window, { lane: 'write', points: 5, countTowardsWriteCaps: true, resource: 'core' }, work, {
         guard: this.guard,
-        checkBlocked: window ? () => blockedUntil(this.store, window, Date.now(), 'core') : undefined,
       });
     } catch (error) {
       if (error instanceof GithubPacerBlockedError) {
-        stop('github_rate_limited', 'retry_wait', `GitHub 流控：${bucketName(window!)}处于流控窗口，${utcTime(error.until)} 后继续（${label} 未发送）。`, error.until - Date.now(), window!.key);
+        const targetBucket = window ?? { key: error.bucketKey, kind: 'anonymous', account_id: '__anonymous__' } as Bucket;
+        stop('github_rate_limited', 'retry_wait', `GitHub 流控：${bucketName(targetBucket)}处于流控窗口，${utcTime(error.until)} 后继续（${label} 未发送）。`, error.until - Date.now(), targetBucket.key);
       }
       if (error instanceof GithubPacerDeferredError) {
+        const targetBucket = window ?? { key: error.bucketKey, kind: 'anonymous', account_id: '__anonymous__' } as Bucket;
         const until = Date.now() + error.waitMs;
-        stop('github_rate_limited', 'retry_wait', `GitHub 平台排队限流（${pacingReasonLabel(error.reason)}）：${bucketName(window!)}需等待至 ${utcTime(until)} 后继续（${label} 未发送）。`, error.waitMs, window!.key);
+        stop('github_rate_limited', 'retry_wait', `GitHub 平台排队限流（${pacingReasonLabel(error.reason)}）：${bucketName(targetBucket)}需等待至 ${utcTime(until)} 后继续（${label} 未发送）。`, error.waitMs, targetBucket.key);
       }
       throw error;
     }

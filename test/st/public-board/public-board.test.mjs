@@ -4,6 +4,8 @@ import { credentialExamples, maskedExamples } from '../../fixtures/public-creden
 import { readFile, readdir, mkdir, stat, writeFile } from 'node:fs/promises';
 import { calendarRuns, publicBoardFixture } from '../../fixtures/public-board-fixtures.mjs';
 import { PublicBoards } from '../../../dist/public-board/service.js';
+import { storeGithubPacer } from '../../../dist/github/pacer.js';
+import { installationBucket, record as recordRateLimit } from '../../../dist/github/rate-limits.js';
 import { testPassword } from '../../fixtures/helpers.mjs';
 
 test('snapshot, history and dashboard data retain diagnostic text and mask only matching credentials', async t => {
@@ -370,4 +372,43 @@ test('noise events are filtered, cooldown coalesces repeated webhooks, and uncha
   // The previous snapshot remains immutable on disk during its 60s concurrent-read grace period.
   const secondDisk = JSON.parse(await readFile(secondActive + '/board/data/history/records/issues/000000000000.json', 'utf8'));
   assert.equal(secondDisk['1'].body, `historical shard mentioning ${rotatedSecret}`);
+});
+
+test('built-in public board collection routes through the unified GitHub quota pool, hides real installation tokens, and backs off on rate limit', async t => {
+  const observed = [];
+  const { h, boards, owner, hook } = await publicBoardFixture(t, async input => {
+    observed.push({ token: input.token, apiUrl: input.apiUrl });
+    // Real installation token must stay in control plane; collector gets an ephemeral proxy token & loopback URL.
+    assert.match(input.token, /^ghpx_/);
+    assert.ok(!input.token.includes('ghs_fixture_read'));
+    assert.notEqual(input.apiUrl, boards.apiUrl);
+    const res = await fetch(`${input.apiUrl}/repos/octo/hello`, {
+      headers: { Authorization: `Bearer ${input.token}` },
+    });
+    if (res.status === 429) throw new Error('rate_limited_from_proxy');
+    assert.equal(res.status, 200);
+    await mkdir(input.directory + '/board/data', { recursive: true });
+    await writeFile(input.directory + '/board/data/snapshot.json', JSON.stringify({ repository: { name: input.repository.full_name } }));
+    await writeFile(input.directory + '/summary.json', JSON.stringify({ repo: input.repository.full_name }));
+  });
+
+  await hook('unified-pool-ok');
+  await boards.drain();
+  assert.equal(observed.length, 1);
+  const instKey = 'installation:1';
+  assert.ok(storeGithubPacer(h.store).snapshot(instKey).reads_last_minute >= 1, 'collector reads must enter unified pacer');
+
+  // When the shared installation quota pool enters background low-quota reserve (<=5%), collector gets 429 and job aligns next_attempt to reset_at.
+  const resetAt = Date.now() + 900_000;
+  recordRateLimit(h.store, installationBucket(owner.id, '1', 'octo'), 'core', {
+    quota: 5000,
+    remaining: 100,
+    used: 4900,
+    reset_at: resetAt,
+  });
+  await hook('unified-pool-reserved');
+  await boards.drain();
+  const job = h.store.get('SELECT last_error, next_attempt FROM public_board_jobs');
+  assert.equal(job.last_error, 'github_rate_limited');
+  assert.ok(job.next_attempt >= resetAt, `expected next_attempt >= resetAt (${resetAt}), got ${job.next_attempt}`);
 });

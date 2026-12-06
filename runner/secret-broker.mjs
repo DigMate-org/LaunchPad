@@ -5,12 +5,30 @@ import { peerCredentials, processStat } from './ssh-agent.mjs';
 import { SECRET_AGENT_SOCKET, validSecretGrant } from './secret-config.mjs';
 
 const MAX_REQUEST_BYTES = 1024 * 1024;
+const MAX_GITHUB_RESPONSE_BYTES = 48 * 1024 * 1024;
 const ALLOWED_ROUTES = new Set([
   '/v1/secrets/list',
   '/v1/secrets/get',
   '/v1/secrets/env',
   '/v1/secrets/add',
 ]);
+const GITHUB_PROXY_METHODS = new Set(['GET', 'HEAD', 'POST']);
+const GITHUB_PROXY_RESP_HEADERS = [
+  'content-type',
+  'etag',
+  'last-modified',
+  'link',
+  'location',
+  'cache-control',
+  'vary',
+  'retry-after',
+  'x-ratelimit-limit',
+  'x-ratelimit-remaining',
+  'x-ratelimit-used',
+  'x-ratelimit-reset',
+  'x-ratelimit-resource',
+  'x-github-request-id',
+];
 
 function upstreamOptions(upstream, path, secret, contentLength) {
   const target = upstream.socketPath
@@ -30,6 +48,59 @@ function upstreamOptions(upstream, path, secret, contentLength) {
       'content-length': contentLength,
     },
   };
+}
+
+function forwardGithubUpstream(upstream, method, path, reqHeaders, bodyBuf) {
+  return new Promise(resolve => {
+    const target = upstream.socketPath
+      ? { socketPath: upstream.socketPath }
+      : (() => {
+        const url = new URL(upstream.url);
+        return { host: url.hostname, port: Number(url.port) };
+      })();
+    const headers = {};
+    if (typeof reqHeaders.authorization === 'string') headers.authorization = reqHeaders.authorization;
+    if (typeof reqHeaders.accept === 'string') headers.accept = reqHeaders.accept;
+    if (typeof reqHeaders['content-type'] === 'string') headers['content-type'] = reqHeaders['content-type'];
+    if (typeof reqHeaders['if-none-match'] === 'string') headers['if-none-match'] = reqHeaders['if-none-match'];
+    if (typeof reqHeaders['if-modified-since'] === 'string') headers['if-modified-since'] = reqHeaders['if-modified-since'];
+    if (typeof reqHeaders['x-bot-github-proxy-origin'] === 'string') headers['x-bot-github-proxy-origin'] = reqHeaders['x-bot-github-proxy-origin'];
+    if (bodyBuf.length > 0) headers['content-length'] = bodyBuf.length;
+
+    const req = httpRequest({ ...target, path, method, timeout: 65_000, headers }, res => {
+      const chunks = [];
+      let size = 0;
+      res.on('data', chunk => {
+        size += chunk.length;
+        if (size <= MAX_GITHUB_RESPONSE_BYTES) chunks.push(chunk);
+        else req.destroy();
+      });
+      res.on('end', () => {
+        const outHeaders = {};
+        for (const name of GITHUB_PROXY_RESP_HEADERS) {
+          if (typeof res.headers[name] === 'string') outHeaders[name] = res.headers[name];
+        }
+        resolve({
+          status: res.statusCode || 502,
+          headers: outHeaders,
+          body: Buffer.concat(chunks),
+        });
+      });
+      res.on('error', () => resolve({
+        status: 503,
+        headers: { 'content-type': 'application/json; charset=utf-8' },
+        body: Buffer.from(JSON.stringify({ ok: false, error: 'github_proxy_unavailable' })),
+      }));
+    });
+    req.on('timeout', () => req.destroy());
+    req.on('error', () => resolve({
+      status: 503,
+      headers: { 'content-type': 'application/json; charset=utf-8' },
+      body: Buffer.from(JSON.stringify({ ok: false, error: 'github_proxy_unavailable' })),
+    }));
+    if (bodyBuf.length > 0) req.end(bodyBuf);
+    else req.end();
+  });
 }
 
 function forwardUpstream(upstream, path, secret, bodyBuf) {
@@ -276,7 +347,8 @@ export class SecretBroker {
     };
 
     const route = req.url || '';
-    if (req.method !== 'POST' || !ALLOWED_ROUTES.has(route)) {
+    const isGithubRoute = route.startsWith('/v1/github/') && GITHUB_PROXY_METHODS.has((req.method || '').toUpperCase());
+    if (!isGithubRoute && (req.method !== 'POST' || !ALLOWED_ROUTES.has(route))) {
       req.resume();
       reply(404, { ok: false, error: 'not_found' });
       return;
@@ -315,6 +387,16 @@ export class SecretBroker {
     const verified = this.authorize(peer.pid, peer.start);
     if (!verified || verified.grant !== registration.grant) {
       reply(401, { ok: false, error: 'secret_caller_denied' });
+      return;
+    }
+
+    if (isGithubRoute) {
+      const bodyBuf = chunks.length ? Buffer.concat(chunks) : Buffer.alloc(0);
+      const upstream = await forwardGithubUpstream(this.upstream, (req.method || 'GET').toUpperCase(), route, req.headers, bodyBuf);
+      if (!res.writableEnded && !res.destroyed) {
+        res.writeHead(upstream.status, { 'cache-control': 'no-store', ...upstream.headers });
+        res.end(upstream.body);
+      }
       return;
     }
 

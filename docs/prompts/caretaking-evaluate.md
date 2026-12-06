@@ -20,7 +20,7 @@ You are executing a strictly read-only repository health and goal progress evalu
 2. Run fast, bounded read-only checks on the checked-out trusted base branch:
    - Compute 30-day high-churn hotspots (`git log --since='30 days ago' --name-only --pretty=format:`) and line counts of top hotspot files; include the top hotspots in `hotspots_30d`.
    - Inspect core docs (`README.md`, `CONTRIBUTING.md`, `AGENTS.md`/`CLAUDE.md`, `docs/`), developer scripts/lockfiles/entrypoints, `.github/workflows/`, test directory structure vs recent code changes, and repository hygiene (untracked/temp artifacts, oversized hotspots, secret/config hygiene).
-   - Use `github_read` or `github_search` only when an active goal or specific dimension needs additional Issue/PR/workflow context beyond `caretaking_context.json`.
+   - Prefer the platform's unified GitHub tools (`github_read` or `github_search`, routed through the unified GitHub quota pool) over shell `gh` or direct HTTP requests only when an active goal or specific dimension needs additional Issue/PR/workflow context beyond `caretaking_context.json`.
 
 ## Six fixed health dimensions and L1-L5 scoring rubric
 

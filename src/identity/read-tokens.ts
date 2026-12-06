@@ -1,6 +1,7 @@
 import type { Row, Store } from '../storage/database.js';
 import { fail, type Json } from '../core/security.js';
-import { renewBeforeMs, revokeInstallationToken } from '../github/client.js';
+import { renewBeforeMs } from '../github/client.js';
+import { storeGithubGateway } from '../github/gateway.js';
 
 /**
  * Read-only installation tokens of the member-cache sync (#1411), kept in control-plane memory: one per account,
@@ -31,10 +32,10 @@ function pool(store: Store): Pool {
   return found;
 }
 
-async function revoke(entry: Entry): Promise<void> {
+async function revoke(store: Store, entry: Entry): Promise<void> {
   if (entry.revoked || entry.holders) return;
   entry.revoked = true;
-  await revokeInstallationToken(entry.apiUrl, entry.token).catch(() => false);
+  await storeGithubGateway(store).revokeToken(entry.apiUrl, entry.token, { by: 'member_cache_read_token' }).catch(() => false);
 }
 
 // Takes the token out of the cache; it is revoked now or, while held, by its last release. `gone`: GitHub no longer
@@ -44,7 +45,7 @@ function retire(store: Store, entry: Entry, gone = false): Promise<void> {
   if (tokens.get(entry.key) === entry) tokens.delete(entry.key);
   entry.retired = true;
   if (gone) entry.revoked = true;
-  return revoke(entry);
+  return revoke(store, entry);
 }
 
 function lease(store: Store, entry: Entry, reused: boolean): ReadTokenLease {
@@ -56,7 +57,7 @@ function lease(store: Store, entry: Entry, reused: boolean): ReadTokenLease {
       if (released) return;
       released = true; entry.holders--;
       if (drop && !entry.retired) await retire(store, entry);
-      else if (entry.retired) await revoke(entry);
+      else if (entry.retired) await revoke(store, entry);
     },
   };
 }

@@ -63,7 +63,13 @@ cfg.config.internalContributors = {
 const summary = await collectRepo(
   { owner, name, fullName: full },
   cfg,
-  new GitHubClient({ token: process.env.GITHUB_TOKEN, apiBase: process.env.BOT_GITHUB_API_URL }),
+  new GitHubClient({
+    token: process.env.GITHUB_TOKEN,
+    apiBase: process.env.BOT_GITHUB_API_URL,
+    // When running behind the platform's unified GitHub gateway, fail fast on 429/exhaustion
+    // so PublicBoards reschedules public_board_jobs.next_attempt cleanly instead of sleeping in-process.
+    ...(process.env.BOT_GITHUB_API_URL ? { maxWaitMs: 0 } : {}),
+  }),
   new Date(),
   () => {},
   {

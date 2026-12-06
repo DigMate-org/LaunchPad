@@ -5,12 +5,16 @@ import { storeGithubPacer } from './pacer.js';
 // user; its tokens are shared by everything working there, task agents included) and a bot account's user. Every response
 // reports the window it counts against: the limit, what is left and when it resets. The latest report is kept per bucket
 // and resource, so a task waits for the window to reset instead of sending into it, and the global settings show it.
-export interface Bucket { key: string, kind: 'app' | 'installation' | 'user', account_id: string, installation_id?: string | null, owner?: string | null }
+export interface Bucket { key: string, kind: 'app' | 'installation' | 'user' | 'oauth' | 'anonymous', account_id: string, installation_id?: string | null, owner?: string | null }
 export const appBucket = (accountId: string): Bucket => ({ key: 'app:' + accountId, kind: 'app', account_id: accountId });
 // A Token account's requests count against its GitHub user, shared with every other token of that user; owner is the login.
 export const userBucket = (accountId: string, login?: string | null): Bucket => ({ key: 'user:' + accountId, kind: 'user', account_id: accountId, owner: login || null });
 export const installationBucket = (accountId: string, installationId: string, owner?: string | null): Bucket =>
   ({ key: 'installation:' + installationId, kind: 'installation', account_id: accountId, installation_id: installationId, owner: owner || null });
+export const oauthBucket = (clientId?: string | null): Bucket =>
+  ({ key: 'oauth:' + (clientId || 'default'), kind: 'oauth', account_id: '__oauth__', owner: clientId || null });
+export const anonymousBucket = (): Bucket =>
+  ({ key: 'anonymous:global', kind: 'anonymous', account_id: '__anonymous__', owner: null });
 // The windows shown; GitHub reports others (code scanning uploads, manifests) that the bot does not use.
 export const shownResources = ['core', 'graphql', 'search'];
 
@@ -110,10 +114,28 @@ export function blockedUntil(store: Store, bucket: Bucket, now = Date.now(), res
   const until = row ? Math.max(Number(row.limited_until || 0), row.remaining === 0 ? Number(row.reset_at || 0) : 0) : 0;
   return until > now ? until : null;
 }
+/**
+ * Background quota fence: in addition to `blockedUntil`, yields the final 5% (capped at 200 requests, only for
+ * buckets with primary quota >= 1000) of an hourly window to interactive tasks/reviews so bulk background traffic
+ * (such as public-board refreshes) never starves interactive GitHub work.
+ */
+export function backgroundQuotaBlockedUntil(store: Store, bucket: Bucket, now = Date.now(), resource = 'core'): number | null {
+  const hard = blockedUntil(store, bucket, now, resource);
+  if (hard) return hard;
+  const row = store.get('SELECT quota,remaining,reset_at FROM github_rate_limits WHERE bucket=? AND resource=?', bucket.key, resource);
+  if (!row || row.quota === null || row.remaining === null || row.reset_at === null) return null;
+  const quota = Number(row.quota), remaining = Number(row.remaining), resetAt = Number(row.reset_at);
+  if (!Number.isFinite(quota) || !Number.isFinite(remaining) || !Number.isFinite(resetAt) || resetAt <= now) return null;
+  const reserve = quota >= 1000 ? Math.min(200, Math.floor(quota * 0.05)) : 0;
+  return reserve > 0 && remaining <= reserve ? resetAt : null;
+}
 // Whose requests share the bucket, as messages and the console name it.
 export function bucketName(bucket: Bucket): string {
-  return bucket.kind === 'app' ? 'GitHub App 自身（JWT）' : bucket.kind === 'user' ? `Token 用户 ${bucket.owner || '（登录名未读到）'}`
-    : `${bucket.owner ? bucket.owner + ' 上的 ' : ''}App 安装（${bucket.installation_id}）`;
+  if (bucket.kind === 'app') return 'GitHub App 自身（JWT）';
+  if (bucket.kind === 'user') return `Token 用户 ${bucket.owner || '（登录名未读到）'}`;
+  if (bucket.kind === 'oauth') return 'GitHub OAuth 登录校验';
+  if (bucket.kind === 'anonymous') return 'GitHub 匿名请求（全局）';
+  return `${bucket.owner ? bucket.owner + ' 上的 ' : ''}App 安装（${bucket.installation_id}）`;
 }
 export const utcTime = (ms: number) => new Date(ms).toISOString().replace('T', ' ').slice(0, 19) + ' UTC';
 
@@ -136,7 +158,8 @@ export function rateLimitView(store: Store, now = Date.now()) {
   const bucketBlockUntil = (key: string) => {
     const core = blockedUntil(store, { key } as Bucket, now, 'core') || 0;
     const graphql = blockedUntil(store, { key } as Bucket, now, 'graphql') || 0;
-    const max = Math.max(core, graphql);
+    const search = blockedUntil(store, { key } as Bucket, now, 'search') || 0;
+    const max = Math.max(core, graphql, search);
     return max > now ? max : null;
   };
   for (const row of store.all(`SELECT l.*,a.name AS account_name,a.type AS account_type FROM github_rate_limits l JOIN accounts a ON a.id=l.account_id

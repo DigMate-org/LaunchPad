@@ -5,7 +5,9 @@ import { gunzipSync, gzipSync } from 'node:zlib';
 import type { Row, Store } from '../storage/database.js';
 import type { Manager } from '../projects/service.js';
 import type { GitCache } from '../agent/git-cache.js';
-import { GitHub, repositoryTree, revokeInstallationToken } from '../github/client.js';
+import { GitHub, repositoryTree } from '../github/client.js';
+import { githubProxyAccess, storeGithubGateway } from '../github/gateway.js';
+import type { Bucket } from '../github/rate-limits.js';
 import { Redactor } from '../agent/common.js';
 import { configuredRedactor } from '../core/redaction.js';
 import { fail, randomId, type Json } from '../core/security.js';
@@ -245,9 +247,10 @@ export async function unpackBoardBundlePartToDir(
  *   static asset allowlist, and packs outputs & state into compressed `LPBB1` parts for fast control-plane retrieval.
  */
 const CONTAINER_WRAPPER_SCRIPT = `
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { chmod, lstat, mkdir, readdir, readFile, realpath, writeFile } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
-import { request as httpRequest } from 'node:http';
+import { createServer as createHttpServer, request as httpRequest } from 'node:http';
 import { spawn } from 'node:child_process';
 import { dirname, extname, join, posix, resolve, sep } from 'node:path';
 import { gunzipSync, gzipSync } from 'node:zlib';
@@ -351,31 +354,34 @@ async function packDirParts(rootDir, files, partPrefix) {
   return parts;
 }
 
-async function fetchEphemeralGithubToken() {
+function resolveSecretTransport() {
   const local = process.env.BOT_LOCAL_EXECUTION === 'true';
   const defaultSock = '/run/bot-runner/secret-agent.sock';
-  let transport;
   if (!local) {
     const sock = process.env.BOT_SECRET_BROKER === '1' && typeof process.env.BOT_SECRET_SOCK === 'string' && process.env.BOT_SECRET_SOCK.startsWith('/run/bot-runner/')
       ? process.env.BOT_SECRET_SOCK
       : defaultSock;
-    transport = { kind: 'broker', socketPath: sock };
-  } else if (process.env.BOT_SECRET_BROKER === '1' && typeof process.env.BOT_SECRET_SOCK === 'string' && process.env.BOT_SECRET_SOCK.startsWith('/')) {
-    transport = { kind: 'broker', socketPath: process.env.BOT_SECRET_SOCK };
-  } else if (existsSync(defaultSock)) {
-    transport = { kind: 'broker', socketPath: defaultSock };
-  } else {
-    const gwUrl = process.env.BOT_SECRET_GATEWAY_URL;
-    const grant = process.env.BOT_SECRET_GRANT;
-    if (typeof gwUrl === 'string' && typeof grant === 'string') {
-      const parsed = new URL(gwUrl);
-      if (parsed.protocol === 'http:' && (parsed.hostname === '127.0.0.1' || parsed.hostname === '[::1]' || parsed.hostname === '::1') && parsed.port) {
-        transport = { kind: 'loopback', host: parsed.hostname.replace(/^\\[|\\]$/g, ''), port: Number(parsed.port), grant };
-      }
-    }
-    if (!transport) transport = { kind: 'broker', socketPath: defaultSock };
+    return { kind: 'broker', socketPath: sock, local };
   }
-  const body = Buffer.from(JSON.stringify({ environment: '__board_github', variable: 'GITHUB_TOKEN' }), 'utf8');
+  if (process.env.BOT_SECRET_BROKER === '1' && typeof process.env.BOT_SECRET_SOCK === 'string' && process.env.BOT_SECRET_SOCK.startsWith('/')) {
+    return { kind: 'broker', socketPath: process.env.BOT_SECRET_SOCK, local };
+  }
+  if (existsSync(defaultSock)) {
+    return { kind: 'broker', socketPath: defaultSock, local };
+  }
+  const gwUrl = process.env.BOT_SECRET_GATEWAY_URL;
+  const grant = process.env.BOT_SECRET_GRANT;
+  if (typeof gwUrl === 'string' && typeof grant === 'string') {
+    const parsed = new URL(gwUrl);
+    if (parsed.protocol === 'http:' && (parsed.hostname === '127.0.0.1' || parsed.hostname === '[::1]' || parsed.hostname === '::1') && parsed.port) {
+      return { kind: 'loopback', host: parsed.hostname.replace(/^\\[|\\]$/g, ''), port: Number(parsed.port), grant, local };
+    }
+  }
+  return { kind: 'broker', socketPath: defaultSock, local };
+}
+
+async function fetchEphemeralGithubProxyGrant(transport) {
+  const body = Buffer.from(JSON.stringify({ environment: '__board_github', variable: 'GITHUB_PROXY_GRANT' }), 'utf8');
   const headers = {
     'content-type': 'application/json',
     'content-length': body.length,
@@ -406,6 +412,116 @@ async function fetchEphemeralGithubToken() {
     runnerFail('board_github_token_unavailable', res.data?.error || 'secret_broker_unavailable');
   }
   return res.data.value;
+}
+
+async function startLocalGithubBridge(proxyGrant, transport) {
+  const localToken = 'ghpx_' + randomBytes(24).toString('base64url');
+  const expectedDigest = createHash('sha256').update(localToken).digest();
+  const modelGatewaySock = '/run/model-gateway/gateway.sock';
+  const upstreamTarget = !transport.local && existsSync(modelGatewaySock)
+    ? { socketPath: modelGatewaySock }
+    : transport.kind === 'loopback'
+      ? { host: transport.host, port: transport.port }
+      : { socketPath: transport.socketPath };
+
+  let bridgeUrl = '';
+  const server = createHttpServer((req, res) => {
+    const authHeader = typeof req.headers.authorization === 'string' ? req.headers.authorization.trim() : '';
+    const presented = /^bearer\\s+/i.test(authHeader)
+      ? authHeader.replace(/^bearer\\s+/i, '').trim()
+      : /^token\\s+/i.test(authHeader)
+        ? authHeader.replace(/^token\\s+/i, '').trim()
+        : '';
+    const digestBuf = presented ? createHash('sha256').update(presented).digest() : null;
+    if (!digestBuf || !timingSafeEqual(digestBuf, expectedDigest)) {
+      req.resume();
+      res.writeHead(401, { 'content-type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ error: 'github_proxy_unauthorized', message: 'Invalid GitHub proxy token.' }));
+      return;
+    }
+
+    const chunks = [];
+    let size = 0;
+    let overflow = false;
+    req.on('data', chunk => {
+      if (overflow) return;
+      size += chunk.length;
+      if (size > 1024 * 1024) {
+        overflow = true;
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('error', () => {
+      if (!res.writableEnded && !res.destroyed) {
+        res.writeHead(400, { 'content-type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ error: 'invalid_request' }));
+      }
+    });
+    req.on('end', () => {
+      if (overflow) {
+        res.writeHead(413, { 'content-type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ error: 'payload_too_large' }));
+        return;
+      }
+      const bodyBuf = chunks.length ? Buffer.concat(chunks) : Buffer.alloc(0);
+      const rawPath = req.url && req.url.startsWith('/') ? req.url : '/' + (req.url || '');
+      const headers = {
+        authorization: 'Bearer ' + proxyGrant,
+        'x-bot-github-proxy-origin': bridgeUrl,
+      };
+      if (typeof req.headers.accept === 'string') headers.accept = req.headers.accept;
+      if (typeof req.headers['content-type'] === 'string') headers['content-type'] = req.headers['content-type'];
+      if (typeof req.headers['if-none-match'] === 'string') headers['if-none-match'] = req.headers['if-none-match'];
+      if (typeof req.headers['if-modified-since'] === 'string') headers['if-modified-since'] = req.headers['if-modified-since'];
+      if (bodyBuf.length > 0) headers['content-length'] = bodyBuf.length;
+
+      const upstream = httpRequest({
+        ...upstreamTarget,
+        path: '/v1/github' + rawPath,
+        method: (req.method || 'GET').toUpperCase(),
+        headers,
+        timeout: 65000,
+      }, upRes => {
+        const outHeaders = { ...upRes.headers };
+        delete outHeaders['transfer-encoding'];
+        delete outHeaders.connection;
+        if (!res.headersSent && !res.destroyed) {
+          res.writeHead(upRes.statusCode || 502, outHeaders);
+        }
+        upRes.pipe(res);
+      });
+      upstream.on('timeout', () => upstream.destroy());
+      upstream.on('error', () => {
+        if (!res.headersSent && !res.destroyed) {
+          res.writeHead(502, { 'content-type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ error: 'github_proxy_unavailable', message: 'Control-plane GitHub gateway unavailable.' }));
+        } else if (!res.writableEnded && !res.destroyed) {
+          res.end();
+        }
+      });
+      if (bodyBuf.length > 0) upstream.end(bodyBuf);
+      else upstream.end();
+    });
+  });
+
+  await new Promise((resolveListen, rejectListen) => {
+    server.once('error', rejectListen);
+    server.listen(0, '127.0.0.1', () => {
+      server.off('error', rejectListen);
+      resolveListen();
+    });
+  });
+  const addr = server.address();
+  bridgeUrl = 'http://127.0.0.1:' + addr.port;
+  return {
+    url: bridgeUrl,
+    token: localToken,
+    close: () => new Promise(resolveClose => {
+      server.closeAllConnections?.();
+      server.close(() => resolveClose());
+    }),
+  };
 }
 
 async function setReadOnly(dir, executableSet = new Set(), prefix = '') {
@@ -519,25 +635,36 @@ const childEnv = {
   BOARD_OUT_DIR: outDir,
   BOARD_BASE_PATH: config.base_path,
   BOARD_CACHE_DIR: cacheDir,
-  ...(config.github_api_url ? { BOT_GITHUB_API_URL: config.github_api_url } : {}),
 };
-if (config.has_github_token) {
-  childEnv.GITHUB_TOKEN = await fetchEphemeralGithubToken();
+let githubBridge = null;
+if (config.has_github_proxy) {
+  const secretTransport = resolveSecretTransport();
+  const proxyGrant = await fetchEphemeralGithubProxyGrant(secretTransport);
+  githubBridge = await startLocalGithubBridge(proxyGrant, secretTransport);
+  childEnv.BOT_GITHUB_API_URL = githubBridge.url;
+  childEnv.GITHUB_API_URL = githubBridge.url;
+  childEnv.GITHUB_TOKEN = githubBridge.token;
+  childEnv.GH_TOKEN = githubBridge.token;
 }
 
-const child = spawn('/bin/sh', ['-c', config.command], {
-  cwd: repoDir,
-  stdio: 'inherit',
-  env: childEnv,
-});
-const forward = sig => { try { child.kill(sig); } catch {} };
-process.on('SIGINT', () => forward('SIGINT'));
-process.on('SIGTERM', () => forward('SIGTERM'));
+let exitResult;
+try {
+  const child = spawn('/bin/sh', ['-c', config.command], {
+    cwd: repoDir,
+    stdio: 'inherit',
+    env: childEnv,
+  });
+  const forward = sig => { try { child.kill(sig); } catch {} };
+  process.on('SIGINT', () => forward('SIGINT'));
+  process.on('SIGTERM', () => forward('SIGTERM'));
 
-const exitResult = await new Promise(resolvePromise => {
-  child.on('error', err => resolvePromise({ code: 126, detail: err.message }));
-  child.on('exit', (code, signal) => resolvePromise({ code: signal ? 128 : (code ?? 0), signal }));
-});
+  exitResult = await new Promise(resolvePromise => {
+    child.on('error', err => resolvePromise({ code: 126, detail: err.message }));
+    child.on('exit', (code, signal) => resolvePromise({ code: signal ? 128 : (code ?? 0), signal }));
+  });
+} finally {
+  if (githubBridge) await githubBridge.close().catch(() => {});
+}
 
 await restoreWritable(prevDir);
 await restoreWritable(dataDir);
@@ -1172,6 +1299,8 @@ export async function runBoardExtension(
   let runActive = true;
   let workspaceCreated = false;
   let githubToken: string | null = null;
+  let githubBucket: Bucket | undefined;
+  let githubProxyGrant: { grant: string; close: () => void } | null = null;
   let secretGrant: { payload: Json; close: () => void } | null = null;
   let sshGrant: { payload: Json; close: () => void } | null = null;
   let logExcerpt: string | null = null;
@@ -1183,13 +1312,14 @@ export async function runBoardExtension(
     const github = new GitHub(store, repoRow, redactor, async () => {}, deps.apiUrl);
     await github.connect(false, undefined, READ_GITHUB_PERMISSIONS, false);
     githubToken = github.token;
+    githubBucket = github.bucket;
     if (githubToken) redactor.addExact(githubToken);
 
     const checkout = await prepareDefaultBranchCheckout(deps, deps.manager, req.repositoryId, generation, workspaceId, github, redactor);
     workspaceCreated = true;
     // Minimize installation token lifetime when the build does not request runtime GitHub API access.
     if (!runtime.github_read && githubToken && githubIsApp) {
-      await revokeInstallationToken(deps.apiUrl, githubToken).catch(() => false);
+      await storeGithubGateway(store).revokeToken(deps.apiUrl, githubToken, { by: 'board_extension', bucket: githubBucket }).catch(() => false);
       githubToken = null;
     }
 
@@ -1266,8 +1396,7 @@ export async function runBoardExtension(
         max_state_bytes: BOARD_EXTENSION_LIMITS.max_state_bytes,
         max_state_files: BOARD_EXTENSION_LIMITS.max_state_files,
         max_single_file_bytes: Math.min(runtime.max_output_bytes, BOARD_EXTENSION_LIMITS.max_single_output_file_bytes),
-        has_github_token: runtime.github_read && githubIsApp && Boolean(githubToken),
-        github_api_url: runtime.github_read && githubIsApp ? deps.apiUrl : undefined,
+        has_github_proxy: runtime.github_read && githubIsApp && Boolean(githubToken),
       }), 'utf8'),
     );
     await uploadContextFile(
@@ -1279,8 +1408,23 @@ export async function runBoardExtension(
       Buffer.from(CONTAINER_WRAPPER_SCRIPT, 'utf8'),
     );
 
-    // 3. Issue narrow read-only secret grant (single environment + optional in-memory GitHub App read token) & explicit SSH aliases.
-    if (runtime.secret_environment || (runtime.github_read && githubIsApp && githubToken)) {
+    // 3. Issue narrow read-only secret grant (single environment + optional unified GitHub proxy grant) & explicit SSH aliases.
+    // The real GitHub installation token stays on the control plane; container scripts reach GitHub via the paced proxy.
+    if (runtime.github_read && githubIsApp && githubToken) {
+      githubProxyGrant = githubProxyAccess.issue({
+        store,
+        apiUrl: deps.apiUrl,
+        token: githubToken,
+        bucket: githubBucket,
+        readOnly: true,
+        priority: 'background',
+        allowedRepoFullName: fullName,
+        allowedRepoId: req.repositoryId,
+        live: () => runActive,
+      });
+      redactor.addExact(githubProxyGrant.grant);
+    }
+    if (runtime.secret_environment || githubProxyGrant) {
       const issued = secretAccess.issue({
         store,
         repository: req.repositoryId,
@@ -1289,11 +1433,11 @@ export async function runBoardExtension(
         live: () => runActive,
         allowedEnvironments: runtime.secret_environment ? [runtime.secret_environment] : [],
         allowAdd: false,
-        ...(runtime.github_read && githubIsApp && githubToken
+        ...(githubProxyGrant
           ? {
               ephemeralEnvironment: {
                 name: EPHEMERAL_GITHUB_SECRET_ENV,
-                variables: { GITHUB_TOKEN: githubToken },
+                variables: { GITHUB_PROXY_GRANT: githubProxyGrant.grant },
               },
             }
           : {}),
@@ -1681,10 +1825,11 @@ export async function runBoardExtension(
     });
   } finally {
     runActive = false;
+    try { githubProxyGrant?.close(); } catch {}
     try { secretGrant?.close(); } catch {}
     try { sshGrant?.close(); } catch {}
     if (githubToken && githubIsApp) {
-      await revokeInstallationToken(deps.apiUrl, githubToken).catch(() => false);
+      await storeGithubGateway(store).revokeToken(deps.apiUrl, githubToken, { by: 'board_extension', bucket: githubBucket }).catch(() => false);
     }
     if (outStageDir) await rm(outStageDir, { recursive: true, force: true }).catch(() => {});
     if (stateStageDir) await rm(stateStageDir, { recursive: true, force: true }).catch(() => {});

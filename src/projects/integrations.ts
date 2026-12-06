@@ -1,7 +1,10 @@
 import { boardLocation, effectiveBoardOrigin, independentBoardOrigin, publishedRepositories, boardStatus } from '../public-board/state.js';
 import type { Json } from '../core/security.js';
 import type { Store, Row } from '../storage/database.js';
-import { appJwt, revokeInstallationToken } from '../github/client.js';
+import { appJwt } from '../github/client.js';
+import { appBucket, installationBucket, userBucket, type Bucket } from '../github/rate-limits.js';
+import { GithubPacerBlockedError, GithubPacerDeferredError } from '../github/pacer.js';
+import { GithubGatewayNetworkError, storeGithubGateway } from '../github/gateway.js';
 
 /** How long a status stays fresh before the console re-checks it. */
 const CACHE_MS = 10 * 60_000;
@@ -49,50 +52,65 @@ export function dropUninstalledIntegrations(store: Store): void {
 export class IntegrationChecker {
   constructor(readonly store: Store, readonly apiUrl = 'https://api.github.com') {}
 
-  private async request(method: string, path: string, token: string, body?: unknown): Promise<any | null> {
+  private async request(method: string, path: string, token: string, bucket: Bucket, body?: unknown): Promise<any | null> {
     let response: Response;
     try {
-      response = await fetch(this.apiUrl.replace(/\/$/, '') + path, { method, redirect: 'error', signal: AbortSignal.timeout(15000),
-        headers: { Authorization: 'Bearer ' + token, Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28',
-          ...(body === undefined ? {} : { 'Content-Type': 'application/json' }) },
-        ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
-    } catch { throw new Error('github_unavailable'); }
+      ({ response } = await storeGithubGateway(this.store).request({
+        apiUrl: this.apiUrl,
+        method,
+        path,
+        token,
+        bucket,
+        body,
+        timeoutMs: 15000,
+      }));
+    } catch (error) {
+      if (error instanceof GithubPacerBlockedError || error instanceof GithubPacerDeferredError) {
+        throw new Error('github_rate_limited');
+      }
+      if (error instanceof GithubGatewayNetworkError) {
+        throw new Error('github_unavailable');
+      }
+      throw new Error('github_unavailable');
+    }
     if (response.status === 404) return null;
     if (!response.ok) throw new Error('github_http_' + response.status);
     const text = await response.text(); return text ? JSON.parse(text) : {};
   }
-  private get(path: string, token: string): Promise<any | null> { return this.request('GET', path, token); }
+  private get(path: string, token: string, bucket: Bucket): Promise<any | null> { return this.request('GET', path, token, bucket); }
   /** Resolves the App installation on the repository and mints a read-only token limited to it. */
-  private async appToken(full: string, repositoryId: string, credentials: { appId: string; privateKey: string }): Promise<string | null> {
+  private async appToken(accountId: string, full: string, repositoryId: string, credentials: { appId: string; privateKey: string }): Promise<{ token: string; bucket: Bucket } | null> {
     const jwt = appJwt(credentials.appId, credentials.privateKey);
-    const installation = await this.get(`/repos/${full}/installation`, jwt);
+    const jwtBucket = appBucket(accountId);
+    const installation = await this.get(`/repos/${full}/installation`, jwt, jwtBucket);
     if (!installation?.id) return null;
-    const access = await this.request('POST', `/app/installations/${encodeURIComponent(String(installation.id))}/access_tokens`, jwt,
+    const access = await this.request('POST', `/app/installations/${encodeURIComponent(String(installation.id))}/access_tokens`, jwt, jwtBucket,
       { repository_ids: [Number(repositoryId)], permissions: READ_PERMISSIONS });
     const token = typeof access?.token === 'string' ? access.token : '';
     if (!token) throw new Error('github_token_missing');
-    return token;
+    const owner = typeof installation.account?.login === 'string' ? installation.account.login : null;
+    return { token, bucket: installationBucket(accountId, String(installation.id), owner) };
   }
-  private async file(repo: string, path: string, token: string): Promise<GitHubFile | null> {
-    const value = await this.get(`/repos/${repo}/contents/${path.split('/').map(encodeURIComponent).join('/')}`, token);
+  private async file(repo: string, path: string, token: string, bucket: Bucket): Promise<GitHubFile | null> {
+    const value = await this.get(`/repos/${repo}/contents/${path.split('/').map(encodeURIComponent).join('/')}`, token, bucket);
     if (!value || Array.isArray(value) || value.type !== 'file' || typeof value.content !== 'string') return null;
     return { text: Buffer.from(value.content, 'base64').toString('utf8'), sha: String(value.sha) };
   }
 
-  private async gate(full: string, token: string): Promise<{ state: GateState; detail: string }> {
+  private async gate(full: string, token: string, bucket: Bucket): Promise<{ state: GateState; detail: string }> {
     try {
-      const config = await this.file(full, '.github/ci-gates.json', token);
+      const config = await this.file(full, '.github/ci-gates.json', token, bucket);
       // A gate job in ci-gates.yml sits beside a repository's own ci.yml, so that file wins when both exist.
-      const separate = await this.file(full, '.github/workflows/ci-gates.yml', token);
-      const workflow = separate ?? await this.file(full, '.github/workflows/ci.yml', token);
+      const separate = await this.file(full, '.github/workflows/ci-gates.yml', token, bucket);
+      const workflow = separate ?? await this.file(full, '.github/workflows/ci.yml', token, bucket);
       if (!config && !workflow) return { state: 'none', detail: '未见 ci-gates 配置和 CI workflow' };
       if (!config) return { state: 'none', detail: '有 CI workflow，但没有 ci-gates 配置' };
       if (!workflow) return { state: 'configured', detail: '有门禁配置，但没有 CI workflow 运行它' };
-      const flows: any = await this.get(`/repos/${full}/actions/workflows`, token).catch(() => null);
+      const flows: any = await this.get(`/repos/${full}/actions/workflows`, token, bucket).catch(() => null);
       const flow = separate ? flows?.workflows?.find((w: any) => String(w.path) === '.github/workflows/ci-gates.yml')
         : flows?.workflows?.find((w: any) => w.name === 'CI' || /(?:^|\/)ci\.ya?ml$/.test(String(w.path)));
       if (!flow) return { state: 'configured', detail: '已配置，尚未看到 CI workflow' };
-      const runs: any = await this.get(`/repos/${full}/actions/workflows/${flow.id}/runs?per_page=1`, token).catch(() => null);
+      const runs: any = await this.get(`/repos/${full}/actions/workflows/${flow.id}/runs?per_page=1`, token, bucket).catch(() => null);
       const run = runs?.workflow_runs?.[0];
       if (!run) return { state: 'configured', detail: '已配置，还没有运行记录' };
       const recent = Date.now() - Date.parse(String(run.created_at)) < 30 * 86400_000;
@@ -118,25 +136,27 @@ export class IntegrationChecker {
     const full = String(source.full_name), now = new Date().toISOString();
     const unknown = (detail: string) => ({ gate: { state: 'unknown' as GateState, detail }, dashboard: { state: 'unknown' as DashboardState, detail } });
     let result = unknown('账号没有保存可用的 GitHub 凭据');
-    const credentials = accountCredentials(this.store, String(source.account_id));
+    const accountId = String(source.account_id);
+    const credentials = accountCredentials(this.store, accountId);
     if (credentials?.kind === 'bot_account') {
-      const [gate, dashboard] = await Promise.all([this.gate(full, credentials.token), this.dashboard(full, credentials.token)]);
+      const bucket = userBucket(accountId);
+      const [gate, dashboard] = await Promise.all([this.gate(full, credentials.token, bucket), this.dashboard(full, credentials.token)]);
       result = { gate, dashboard };
     } else if (credentials?.kind === 'github_app') {
       // An App token is minted for this repository alone and revoked as soon as the reads are done; a missing
       // installation or a refused token leaves both states unknown instead of failing the whole check.
-      let token: string | null = null;
+      let issued: { token: string; bucket: Bucket } | null = null;
       try {
-        token = await this.appToken(full, repositoryId, credentials);
-        if (!token) result = unknown('GitHub App 没有安装到该仓库');
+        issued = await this.appToken(accountId, full, repositoryId, credentials);
+        if (!issued) result = unknown('GitHub App 没有安装到该仓库');
         else {
-          const [gate, dashboard] = await Promise.all([this.gate(full, token), this.dashboard(full, token)]);
+          const [gate, dashboard] = await Promise.all([this.gate(full, issued.token, issued.bucket), this.dashboard(full, issued.token)]);
           result = { gate, dashboard };
         }
       } catch (error) {
         result = unknown((error as Error).message);
       } finally {
-        if (token) await revokeInstallationToken(this.apiUrl, token).catch(() => false);
+        if (issued) await storeGithubGateway(this.store).revokeToken(this.apiUrl, issued.token, { bucket: issued.bucket }).catch(() => false);
       }
     }
     result.dashboard = await this.dashboard(full, '');

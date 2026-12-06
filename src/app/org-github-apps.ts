@@ -2,6 +2,8 @@ import type { Row, Store } from '../storage/database.js';
 import type { Actor } from './auth.js';
 import { fail, fields, HttpError, randomId, text, type Json } from '../core/security.js';
 import { appJwt } from '../github/client.js';
+import { anonymousBucket, appBucket, type Bucket } from '../github/rate-limits.js';
+import { storeGithubGateway } from '../github/gateway.js';
 import { recordAccountActor } from '../github/mentions.js';
 import { numericId } from '../installations/archive.js';
 import { accountInstallUrl } from '../onboarding/installation-target.js';
@@ -72,11 +74,13 @@ function orgAccountView(store: Store, row: Row, publicOrigin: string | null): Js
 
 /** Verifies an existing GitHub App's credentials against `GET /app` and enforces `app.owner.id === expectedOwnerId`. */
 async function verifyOrgAppOwnership(
+  store: Store,
   appId: string,
   privateKey: string,
   expectedOwnerId: string,
   githubUrl: string,
   fetcher: typeof fetch,
+  bucket: Bucket = anonymousBucket(),
 ): Promise<{ slug: string; name: string; owner_login: string | null }> {
   let jwt: string;
   try {
@@ -86,14 +90,14 @@ async function verifyOrgAppOwnership(
   }
   let app: any;
   try {
-    const response = await fetcher(githubUrl.replace(/\/$/, '') + '/app', {
-      redirect: 'error',
-      signal: AbortSignal.timeout(15_000),
-      headers: {
-        Authorization: 'Bearer ' + jwt,
-        Accept: 'application/vnd.github+json',
-        'X-GitHub-Api-Version': '2022-11-28',
-      },
+    const { response } = await storeGithubGateway(store).request({
+      apiUrl: githubUrl,
+      method: 'GET',
+      path: '/app',
+      token: jwt,
+      bucket,
+      timeoutMs: 15_000,
+      fetcher,
     });
     if (!response.ok) throw new Error('github_http_' + response.status);
     app = await response.json();
@@ -190,7 +194,7 @@ export async function orgGithubAppsApi(
     const privateKey = credential('github_app', input.private_key);
     const webhookSecret = text(input.webhook_secret, 32768);
     const requestedName = input.name === undefined ? '' : text(input.name, 100);
-    const verified = await verifyOrgAppOwnership(appId, privateKey, ownerId, githubUrl, fetcher);
+    const verified = await verifyOrgAppOwnership(store, appId, privateKey, ownerId, githubUrl, fetcher);
     const id = randomId(), endpoint = randomId();
     const account = store.transaction(() => {
       requireTrustedOrgAppAccess(store, user, ownerId, { requireTrusted: true });
@@ -331,7 +335,7 @@ export async function orgGithubAppsApi(
     if (!slug) {
       const secrets = store.secrets.open(row.credentials, `account:${id}`);
       if (!secrets.private_key) return fail(409, 'github_credentials_missing');
-      const verified = await verifyOrgAppOwnership(String(row.app_id), String(secrets.private_key), ownerId, githubUrl, fetcher);
+      const verified = await verifyOrgAppOwnership(store, String(row.app_id), String(secrets.private_key), ownerId, githubUrl, fetcher, appBucket(id));
       recordAccountActor(store, id, `${verified.slug}[bot]`);
       slug = verified.slug;
       view = orgAccountView(store, row, publicOrigin);

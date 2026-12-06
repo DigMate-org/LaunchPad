@@ -17,9 +17,11 @@ import {
   failureCode as errorCode,
   GitHubPermissions,
   isTransientGitHubError,
-  rateLimitedUntil,
   repositoryNeedsBoundUserRole,
 } from './github-permissions.js';
+import { oauthBucket } from '../github/rate-limits.js';
+import { GithubPacerBlockedError, GithubPacerDeferredError } from '../github/pacer.js';
+import { GithubGatewayNetworkError, storeGithubGateway } from '../github/gateway.js';
 
 // What made the latest permission check uncertain, kept on the identity for diagnosis; null once everything was settled.
 const issues = (list: { installation: string | null; code: string }[]): string | null => list.length ? JSON.stringify(list) : null;
@@ -180,12 +182,35 @@ export class GitHubIdentity implements InstallationIdentity {
   }
 
   private async api(token: string, path: string): Promise<Json> {
+    const bucket = oauthBucket(this.config.clientId);
     let response: Response;
-    try { response = await fetch(new URL(path, this.config.apiUrl || 'https://api.github.com'), { redirect: 'error', signal: AbortSignal.timeout(15_000),
-      headers: { Authorization: `Bearer ${token}`, Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28' } }); }
-    catch { return fail(502, 'github_verification_unavailable'); }
-    const limit = rateLimitedUntil(this.store, response);
-    if (limit) { this.limited(limit); return fail(429, 'github_rate_limited'); }
+    let rateLimited: { until: number; reported: boolean } | null = null;
+    try {
+      const result = await storeGithubGateway(this.store).request({
+        apiUrl: this.config.apiUrl || 'https://api.github.com',
+        method: 'GET',
+        path,
+        token,
+        bucket,
+        timeoutMs: 15_000,
+      });
+      response = result.response;
+      rateLimited = result.rateLimited;
+    } catch (error) {
+      if (error instanceof GithubPacerBlockedError) {
+        this.limited(error.until);
+        return fail(429, 'github_rate_limited');
+      }
+      if (error instanceof GithubPacerDeferredError) {
+        this.limited(Date.now() + error.waitMs);
+        return fail(429, 'github_rate_limited');
+      }
+      if (error instanceof GithubGatewayNetworkError) {
+        return fail(502, 'github_verification_unavailable');
+      }
+      return fail(502, 'github_verification_unavailable');
+    }
+    if (rateLimited) { this.limited(rateLimited.until); return fail(429, 'github_rate_limited'); }
     if (!response.ok) return fail(response.status === 401 ? 401 : 403, response.status === 401 ? 'github_reauthorization_required' : 'github_permission_pending');
     try { return await response.json() as Json; } catch { return fail(502, 'github_verification_unavailable'); }
   }

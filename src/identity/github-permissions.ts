@@ -1,9 +1,10 @@
 import type { Store, Row } from '../storage/database.js';
 import { fail, HttpError, type Json } from '../core/security.js';
-import { appJwt, revokeInstallationToken } from '../github/client.js';
+import { appJwt } from '../github/client.js';
 import { acquireReadToken, refuseReadToken, type ReadTokenLease } from './read-tokens.js';
-import { appBucket, blockedUntil, installationBucket, observe, refused, type Bucket } from '../github/rate-limits.js';
-import { classifyGithubRequest, GithubPacerBlockedError, GithubPacerDeferredError, storeGithubPacer } from '../github/pacer.js';
+import { appBucket, installationBucket, observe, refused, type Bucket } from '../github/rate-limits.js';
+import { GithubPacerBlockedError, GithubPacerDeferredError } from '../github/pacer.js';
+import { GithubGatewayNetworkError, storeGithubGateway } from '../github/gateway.js';
 import { installationRef, numericId, type InstallationRef } from '../installations/archive.js';
 
 export type CollaboratorRole = 'admin' | 'maintain' | 'write' | 'triage' | 'read';
@@ -163,32 +164,25 @@ export class GitHubPermissions {
     path: string,
     options: { body?: Json; ifNoneMatch?: string | null; missing?: boolean; noContent?: boolean } = {},
   ): Promise<{ status: number; data: Json | null; etag: string | null }> {
-    let response: Response;
-    const headers: Record<string, string> = {
-      Authorization: `Bearer ${token}`,
-      Accept: 'application/vnd.github+json',
-      'X-GitHub-Api-Version': '2022-11-28',
-      ...(options.body ? { 'Content-Type': 'application/json' } : {}),
-      ...(options.ifNoneMatch ? { 'If-None-Match': options.ifNoneMatch } : {}),
-    };
     const method = options.body ? 'POST' : 'GET';
-    const spec = classifyGithubRequest(method, path, options.body);
+    let response: Response;
+    let rateLimited: { until: number; reported: boolean } | null = null;
     try {
-      response = await storeGithubPacer(this.store).run(bucket, spec, async () => {
-        try {
-          return await fetch(new URL(path, this.apiUrl), {
-            method,
-            redirect: 'error',
-            signal: AbortSignal.timeout(15_000),
-            headers,
-            ...(options.body ? { body: JSON.stringify(options.body) } : {}),
-          });
-        } catch {
-          return fail(502, 'github_verification_unavailable');
-        }
-      }, {
-        checkBlocked: bucket ? () => blockedUntil(this.store, bucket, Date.now(), spec.resource) : undefined,
+      const result = await storeGithubGateway(this.store).request({
+        apiUrl: this.apiUrl,
+        method,
+        path,
+        token,
+        bucket,
+        body: options.body,
+        headers: options.ifNoneMatch ? { 'If-None-Match': options.ifNoneMatch } : undefined,
+        timeoutMs: 15_000,
+        checkBlocked: !!bucket,
+        observeRateLimit: !!bucket,
+        recordRefusal: !!bucket,
       });
+      response = result.response;
+      rateLimited = result.rateLimited;
     } catch (error) {
       if (error instanceof GithubPacerBlockedError) {
         this.limited(error.until);
@@ -198,9 +192,12 @@ export class GitHubPermissions {
         this.limited(Date.now() + error.waitMs);
         return fail(429, 'github_rate_limited');
       }
+      if (error instanceof GithubGatewayNetworkError) {
+        return fail(502, 'github_verification_unavailable');
+      }
       throw error;
     }
-    const limit = rateLimitedUntil(this.store, response, bucket);
+    const limit = rateLimited?.until ?? (!bucket ? rateLimitedUntil(this.store, response) : null);
     if (limit) { this.limited(limit); return fail(429, 'github_rate_limited'); }
     if (options.ifNoneMatch && response.status === 304) {
       return { status: 304, data: null, etag: response.headers.get('etag') || options.ifNoneMatch };
@@ -894,12 +891,12 @@ export class GitHubPermissions {
           if (failureCode(error) === 'github_rate_limited') throw error;
         }
       }
-      await revokeInstallationToken(this.apiUrl, token).catch(() => false);
+      await storeGithubGateway(this.store).revokeToken(this.apiUrl, token, { by: 'github_permissions', bucket: instBucket }).catch(() => false);
       revoked = true;
       if (this.store.get('SELECT credentials FROM accounts WHERE id=?', account.id)?.credentials !== account.credentials) fail(409, 'authorization_changed');
       return { target_id: targetId, owner, repository_ids: repositoryIds, admin_ids: adminIds };
     } finally {
-      if (!revoked) await revokeInstallationToken(this.apiUrl, token).catch(() => false);
+      if (!revoked) await storeGithubGateway(this.store).revokeToken(this.apiUrl, token, { by: 'github_permissions', bucket: instBucket }).catch(() => false);
     }
   }
 }
