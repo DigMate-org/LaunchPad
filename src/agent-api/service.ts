@@ -349,6 +349,79 @@ export class AgentApiService {
         return this.submitCommand(auth, 'board.script.delete', { project_id: projectId }, cmdArgs, { idempotencyKey });
       }
 
+      case 'board_data_list': {
+        const projectId = this.resolveProjectId(auth, args.project);
+        return this.management.query(auth.actor, {
+          operation: 'list_board_data',
+          target: { project_id: projectId },
+          arguments: {
+            ...(args.prefix !== undefined ? { prefix: args.prefix } : {}),
+            ...(args.offset !== undefined ? { offset: args.offset } : {}),
+            ...(args.limit !== undefined ? { limit: args.limit } : {}),
+          },
+        });
+      }
+
+      case 'board_data_read': {
+        const projectId = this.resolveProjectId(auth, args.project);
+        return this.management.query(auth.actor, {
+          operation: 'read_board_data',
+          target: { project_id: projectId },
+          arguments: { path: args.path },
+        });
+      }
+
+      case 'board_data_save': {
+        const projectId = this.resolveProjectId(auth, args.project);
+        const { project: _p, idempotency_key: _k, ...cmdArgs } = args;
+        return this.submitCommand(auth, 'board.data.save', { project_id: projectId }, cmdArgs, { idempotencyKey });
+      }
+
+      case 'board_data_delete': {
+        const projectId = this.resolveProjectId(auth, args.project);
+        const { project: _p, idempotency_key: _k, ...cmdArgs } = args;
+        return this.submitCommand(auth, 'board.data.delete', { project_id: projectId }, cmdArgs, { idempotencyKey });
+      }
+
+      case 'board_oidc_rules_list': {
+        const projectId = this.resolveProjectId(auth, args.project);
+        return this.management.query(auth.actor, {
+          operation: 'list_board_oidc_rules',
+          target: { project_id: projectId },
+          arguments: {},
+        });
+      }
+
+      case 'board_oidc_rule_save': {
+        const projectId = this.resolveProjectId(auth, args.project);
+        const { project: _p, expected_revision: rev, idempotency_key: _k, ...cmdArgs } = args;
+        return this.submitCommand(
+          auth,
+          'board.oidc_rule.save',
+          { project_id: projectId },
+          cmdArgs,
+          { expectedRevision: typeof rev === 'string' ? rev : undefined, idempotencyKey },
+        );
+      }
+
+      case 'board_oidc_rule_delete': {
+        const projectId = this.resolveProjectId(auth, args.project);
+        const { project: _p, idempotency_key: _k, ...cmdArgs } = args;
+        return this.submitCommand(auth, 'board.oidc_rule.delete', { project_id: projectId }, cmdArgs, { idempotencyKey });
+      }
+
+      case 'board_oidc_uploads_list': {
+        const projectId = this.resolveProjectId(auth, args.project);
+        return this.management.query(auth.actor, {
+          operation: 'list_board_oidc_uploads',
+          target: { project_id: projectId },
+          arguments: {
+            ...(args.offset !== undefined ? { offset: args.offset } : {}),
+            ...(args.limit !== undefined ? { limit: args.limit } : {}),
+          },
+        });
+      }
+
       case 'board_extensions_list': {
         const projectId = this.resolveProjectId(auth, args.project);
         return this.management.query(auth.actor, {

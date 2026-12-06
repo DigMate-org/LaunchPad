@@ -37,6 +37,20 @@ import {
   readBoardScript,
   saveBoardScript,
 } from './scripts.js';
+import {
+  BOARD_DATA_LIMITS,
+  deleteBoardData,
+  listBoardData,
+  readBoardData,
+  saveBoardData,
+} from './data.js';
+import {
+  buildBoardOidcConfigView,
+  createBoardOidcRule,
+  deleteBoardOidcRule,
+  listBoardOidcUploads,
+  updateBoardOidcRule,
+} from './oidc.js';
 import { assertHumanBoardAdminActor } from './management.js';
 import type { PublicBoards } from './service.js';
 
@@ -176,6 +190,7 @@ export async function publicBoardApi(
   url: URL,
   input: Json,
   boards?: PublicBoards,
+  fallbackPublicOrigin?: string,
 ): Promise<Json | undefined> {
   // 1. Project board settings & built-in collect trigger.
   const baseMatch = /^\/api\/repositories\/([^/]+)\/board(?:\/(collect))?$/.exec(url.pathname);
@@ -256,6 +271,90 @@ export async function publicBoardApi(
       return deleted as unknown as Json;
     }
     return fail(405, 'method_not_allowed');
+  }
+
+  // 2b. Project board data storage ($BOARD_DATA_DIR): /api/repositories/:id/board/data
+  const dataMatch = /^\/api\/repositories\/([^/]+)\/board\/data$/.exec(url.pathname);
+  if (dataMatch) {
+    const repoId = dataMatch[1]!;
+    repository(store, user, repoId);
+    assertBoardScriptsAccess(store, user, repoId);
+    if (!boards) return fail(503, 'board_service_unavailable');
+
+    if (method === 'GET') {
+      const targetPath = url.searchParams.get('path');
+      if (targetPath !== null) {
+        const file = await readBoardData(boards.directory, repoId, targetPath);
+        return {
+          file: file as unknown as Json,
+          limits: BOARD_DATA_LIMITS as unknown as Json,
+        };
+      }
+      const prefix = url.searchParams.get('prefix') || undefined;
+      const rawOffset = url.searchParams.get('offset');
+      const rawLimit = url.searchParams.get('limit');
+      const offset = rawOffset !== null && /^\d+$/.test(rawOffset) ? Number(rawOffset) : undefined;
+      const limit = rawLimit !== null && /^\d+$/.test(rawLimit) ? Number(rawLimit) : undefined;
+      const listed = await listBoardData(boards.directory, repoId, { prefix, offset, limit });
+      return listed as unknown as Json;
+    }
+    if (method === 'PUT') {
+      const saved = await saveBoardData(store, boards.directory, repoId, input, user.id);
+      return saved as unknown as Json;
+    }
+    if (method === 'DELETE') {
+      fields(input, ['path']);
+      const targetPath = input.path !== undefined ? input.path : url.searchParams.get('path');
+      const deleted = await deleteBoardData(store, boards.directory, repoId, targetPath, user.id);
+      return deleted as unknown as Json;
+    }
+    return fail(405, 'method_not_allowed');
+  }
+
+  // 2c. Project GitHub Actions OIDC upload rules: /api/repositories/:id/board/oidc-rules[/:ruleId]
+  const oidcRulesMatch = /^\/api\/repositories\/([^/]+)\/board\/oidc-rules(?:\/([^/]+))?$/.exec(url.pathname);
+  if (oidcRulesMatch) {
+    const repoId = oidcRulesMatch[1]!;
+    const ruleId = oidcRulesMatch[2] ? decodeURIComponent(oidcRulesMatch[2]!).trim() : undefined;
+    repository(store, user, repoId);
+    assertBoardScriptsAccess(store, user, repoId);
+
+    if (!ruleId) {
+      if (method === 'GET') {
+        return buildBoardOidcConfigView(store, repoId, fallbackPublicOrigin);
+      }
+      if (method === 'POST') {
+        const rule = createBoardOidcRule(store, repoId, input, user.id);
+        return { rule: rule as unknown as Json };
+      }
+      return fail(405, 'method_not_allowed');
+    }
+
+    if (method === 'PUT') {
+      const rule = updateBoardOidcRule(store, repoId, ruleId, input, user.id);
+      return { rule: rule as unknown as Json };
+    }
+    if (method === 'DELETE') {
+      fields(input, []);
+      return deleteBoardOidcRule(store, repoId, ruleId, user.id) as unknown as Json;
+    }
+    return fail(405, 'method_not_allowed');
+  }
+
+  // 2d. Project GitHub Actions OIDC upload receipts: /api/repositories/:id/board/oidc-uploads
+  const oidcUploadsMatch = /^\/api\/repositories\/([^/]+)\/board\/oidc-uploads$/.exec(url.pathname);
+  if (oidcUploadsMatch) {
+    const repoId = oidcUploadsMatch[1]!;
+    repository(store, user, repoId);
+    assertBoardScriptsAccess(store, user, repoId);
+    if (method !== 'GET') return fail(405, 'method_not_allowed');
+    const rawLimit = url.searchParams.get('limit');
+    const rawOffset = url.searchParams.get('offset');
+    const limit = rawLimit !== null && /^\d+$/.test(rawLimit) ? Number(rawLimit) : 30;
+    const offset = rawOffset !== null && /^\d+$/.test(rawOffset) ? Number(rawOffset) : 0;
+    return {
+      uploads: listBoardOidcUploads(store, repoId, limit, offset) as unknown as Json,
+    };
   }
 
   // 3. Project custom static-site tabs: /api/repositories/:id/board/extensions[/...]

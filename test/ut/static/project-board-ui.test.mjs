@@ -336,3 +336,81 @@ test('project board UI renders project board scripts card and custom static-site
   assert.match(editorText, /立即发布/);
   assert.doesNotMatch(editorText, /内置模板一键填充|不可变版本历史与回滚|回滚至此版本/);
 });
+
+test('project board UI renders board data storage ($BOARD_DATA_DIR), GitHub Actions OIDC rules, YAML snippet, and upload receipts', async () => {
+  const page = loadConsole(scripts, (method, path) => {
+    if (method === 'GET' && path === '/api/repositories/101/board') return [200, sampleBoardPayload()];
+    if (method === 'GET' && path === '/api/repositories/101/board/scripts') return [200, { files: [], total_bytes: 0 }];
+    if (method === 'GET' && path === '/api/repositories/101/board/extensions') return [200, { extensions: [] }];
+    if (method === 'GET' && path === '/api/repositories/101/board/oidc-rules') {
+      return [200, {
+        audience: 'https://bot.example.com/api/board-ingest/v1',
+        single_file_endpoint: 'https://bot.example.com/api/board-ingest/v1/files/<path>',
+        batch_upload_endpoint: 'https://bot.example.com/api/board-ingest/v1/uploads',
+        allowed_events: ['push', 'schedule', 'workflow_dispatch', 'release'],
+        default_events: ['push', 'schedule', 'workflow_dispatch', 'release'],
+        limits: { max_rules_per_repo: 20 },
+        rules: [{
+          id: 'boidc_1',
+          name: 'Nightly Bench Upload',
+          enabled: true,
+          workflow: '.github/workflows/bench.yml',
+          refs: ['refs/heads/main'],
+          events: ['schedule', 'workflow_dispatch'],
+          environment: null,
+          path_prefix: 'bench',
+          allow_overwrite: true,
+          trigger_extensions: ['bench'],
+          last_used_at: Date.parse('2026-12-05T08:00:00Z'),
+        }],
+      }];
+    }
+    if (method === 'GET' && path.startsWith('/api/repositories/101/board/data')) {
+      return [200, {
+        files: [{ path: 'bench/run-42.json', bytes: 2048, sha256: 'abc', updated_at: '2026-12-05T08:00:00Z' }],
+        total_files: 1,
+        total_bytes: 2048,
+        limits: { max_files: 2000, max_file_bytes: 10 * 1024 * 1024, max_total_bytes: 100 * 1024 * 1024 },
+      }];
+    }
+    if (method === 'GET' && path.startsWith('/api/repositories/101/board/oidc-uploads')) {
+      return [200, {
+        uploads: [{
+          id: 'bup_1',
+          rule_id: 'boidc_1',
+          rule_name: 'Nightly Bench Upload',
+          paths: ['bench/run-42.json'],
+          file_count: 1,
+          total_bytes: 2048,
+          git_ref: 'refs/heads/main',
+          event_name: 'schedule',
+          run_id: '888123',
+          triggered_extensions: ['bench'],
+          created_at: '2026-12-05T08:00:00Z',
+        }],
+      }];
+    }
+    return [200, {}];
+  });
+
+  assert.match(page.run(`boardOidcErrorMessage({ code: 'board_data_secret_blocked' })`), /疑似密钥/);
+  assert.match(page.run(`boardOidcErrorMessage({ code: 'invalid_board_oidc_events' })`), /非 PR 事件/);
+  assert.match(page.run(`boardOidcErrorMessage({ code: 'board_data_already_exists' })`), /禁止覆写/);
+
+  page.run(`
+    me = { id: 'u-1', role: 'project_admin', csrf_token: 'csrf' };
+    current = { id: '101', canConfigure: true, repository: { id: '101', full_name: 'acme/alpha' }, section: 'board' };
+  `);
+  const nodes = page.run(`(() => { const out = projectBoardSection(); $('project-page').replaceChildren(...out); return out; })()`);
+  await settle();
+  await settle();
+
+  const text = textOf(nodes[0]);
+  assert.match(text, /看板数据存储与 GitHub Actions OIDC 上传/);
+  assert.match(text, /https:\/\/bot\.example\.com\/api\/board-ingest\/v1/);
+  assert.match(text, /id-token: write/);
+  assert.match(text, /Nightly Bench Upload/);
+  assert.match(text, /\.github\/workflows\/bench\.yml/);
+  assert.match(text, /bench\/run-42\.json/);
+  assert.match(text, /Run #888123/);
+});

@@ -9,7 +9,7 @@
   - 控制台会话专用自助管理接口 `agentTokensConsoleApi`（`GET/POST /api/identity/tokens`、`DELETE /api/identity/tokens/:id`），强制走浏览器会话、Origin 与 CSRF 校验，仅允许人类用户管理自己的令牌。
   - `authenticateAgentToken`：校验 `Authorization: Bearer bpat_<12hex>.<48hex>`，通过 `resolvePrincipalActor(..., 'api')` 实时重建持有者权限，再经 `narrowActor` 严格收敛到令牌作用域映射的能力集合（显式排除 `platform.manage` 与 `grants.manage`），并经 `restrictActor` 挂载实时撤销/过期守卫。
 - `src/agent-api/catalog.ts`：
-  - 单一声明源 `AGENT_TOOL_CATALOG`：定义约 36 个语义化、闭集 JSON Schema 校验的精选工具（覆盖身份自省、项目、任务、公开看板、知识库、仓库概览与看护目标、项目配置/Skill/凭据占位/项目电脑、定时与用量审计），并附带 `scope`、`read_only`、`destructive`、`idempotent` 元数据与 `toMcpToolDescriptor` 转换器。
+  - 单一声明源 `AGENT_TOOL_CATALOG`：定义 51 个语义化、闭集 JSON Schema 校验的精选工具（覆盖身份自省、项目、任务、公开看板脚本/数据/OIDC 规则/静态站标签、知识库、仓库概览与看护目标、项目配置/Skill/凭据占位/项目电脑、定时与用量审计），并附带 `scope`、`read_only`、`destructive`、`idempotent` 元数据与 `toMcpToolDescriptor` 转换器。
 - `src/agent-api/service.ts`：
   - `AgentApiService`：统一工具调度器，先校验令牌 `scopes` 与 `project_ids` 限制，再支持按数字仓库 ID 或 `owner/repo` 解析目标项目，最终全部委托 `ManagementService.query` / `ManagementService.submit` 执行，复用统一的审计回执、乐观锁（`expected_revision`）、幂等键（`idempotency_key`）与凭据脱敏链路（命令来源统一标记为 `agent-token:<token_id>`）。
 - `src/agent-api/http.ts`：

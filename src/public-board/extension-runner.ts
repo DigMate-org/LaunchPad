@@ -28,6 +28,7 @@ import {
   type BoardExtensionView,
 } from './extensions.js';
 import { loadBoardScriptsForRun } from './scripts.js';
+import { loadBoardDataForRun } from './data.js';
 import {
   ALLOWED_APP_OUTPUT_EXTENSIONS,
   validateBoardRelativePath,
@@ -260,6 +261,7 @@ const workspaceDir = resolve(contextDir, '..');
 const tasksDir = resolve(workspaceDir, '..');
 const volumeRoot = resolve(tasksDir, '..');
 const scriptsDir = join(contextDir, 'scripts');
+const dataDir = join(contextDir, 'data');
 const prevDir = join(contextDir, 'prev');
 const stateDir = join(contextDir, 'state');
 const outDir = join(contextDir, 'out');
@@ -485,6 +487,7 @@ async function scanTree(rootDir, limits, forbidHidden, checkAllowedExt) {
 }
 
 await mkdir(scriptsDir, { recursive: true });
+await mkdir(dataDir, { recursive: true });
 await mkdir(prevDir, { recursive: true });
 await mkdir(stateDir, { recursive: true });
 await mkdir(outDir, { recursive: true });
@@ -492,10 +495,12 @@ await mkdir(repoDir, { recursive: true });
 await mkdir(cacheDir, { recursive: true, mode: 0o700 });
 
 const scriptExecutables = await unpackSeedParts(config.script_parts, scriptsDir, true);
+await unpackSeedParts(config.data_parts, dataDir, false);
 await unpackSeedParts(config.prev_parts, prevDir, false);
 await unpackSeedParts(config.state_parts, stateDir, false);
 
 await setReadOnly(scriptsDir, new Set(scriptExecutables));
+await setReadOnly(dataDir);
 await setReadOnly(prevDir);
 
 const triggerJson = await readFile(triggerFile, 'utf8');
@@ -508,6 +513,7 @@ const childEnv = {
   BOARD_TRIGGER_FILE: triggerFile,
   BOARD_REPO_DIR: repoDir,
   BOARD_SCRIPTS_DIR: scriptsDir,
+  BOARD_DATA_DIR: dataDir,
   BOARD_PREV_DIR: prevDir,
   BOARD_STATE_DIR: stateDir,
   BOARD_OUT_DIR: outDir,
@@ -534,6 +540,7 @@ const exitResult = await new Promise(resolvePromise => {
 });
 
 await restoreWritable(prevDir);
+await restoreWritable(dataDir);
 await restoreWritable(scriptsDir);
 
 if (exitResult.code !== 0) {
@@ -1186,10 +1193,13 @@ export async function runBoardExtension(
       githubToken = null;
     }
 
-    // 2. Pack & upload project independent board scripts ($BOARD_SCRIPTS_DIR), previous published site ($BOARD_PREV_DIR),
-    //    and persisted private state ($BOARD_STATE_DIR) as compressed bundle parts.
+    // 2. Pack & upload project independent board scripts ($BOARD_SCRIPTS_DIR), read-only project board data
+    //    ($BOARD_DATA_DIR), previous published site ($BOARD_PREV_DIR), and persisted private state ($BOARD_STATE_DIR).
     const scriptFiles = await loadBoardScriptsForRun(deps.boardDirectory, req.repositoryId);
     const scriptParts = await uploadSeedBundle(deps.manager, req.repositoryId, generation, workspaceId, 'seed-scripts', scriptFiles);
+
+    const dataFiles = await loadBoardDataForRun(deps.boardDirectory, req.repositoryId);
+    const dataParts = await uploadSeedBundle(deps.manager, req.repositoryId, generation, workspaceId, 'seed-data', dataFiles);
 
     const boardRoot = resolve(deps.boardDirectory, accountId, req.repositoryId);
     const jobRow = store.get(
@@ -1247,6 +1257,7 @@ export async function runBoardExtension(
         mode: req.mode,
         base_path: basePath,
         script_parts: scriptParts,
+        data_parts: dataParts,
         prev_parts: prevParts,
         state_parts: stateParts,
         allowed_extensions: [...ALLOWED_APP_OUTPUT_EXTENSIONS],

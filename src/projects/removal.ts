@@ -82,10 +82,12 @@ export function deleteProjectRecords(store: Store, id: string, options: { files?
     ['DELETE FROM project_memories WHERE repository_id=?', 1],
     ['DELETE FROM project_admin_assignments WHERE repository_id=?', 1], ['DELETE FROM repo_integrations WHERE repository_id=?', 1],
     ['DELETE FROM github_repository_collaborators WHERE repository_id=?', 1], ['DELETE FROM github_repository_assignees WHERE repository_id=?', 1], ['DELETE FROM github_repository_member_cache WHERE repository_id=?', 1],
+    ['DELETE FROM public_board_oidc_uploads WHERE repository_id=?', 1],
+    ['DELETE FROM public_board_oidc_rules WHERE repository_id=?', 1],
     ['DELETE FROM public_board_extension_runs WHERE repository_id=?', 1],
     ['DELETE FROM public_board_extensions WHERE repository_id=?', 1],
     ['DELETE FROM public_board_settings WHERE repository_id=?', 1], ['DELETE FROM public_board_consents WHERE repository_id=?', 1], ['DELETE FROM public_board_jobs WHERE repository_id=?', 1],
-    ["DELETE FROM settings WHERE key = 'board_scripts_rev:'||?", 1],
+    ["DELETE FROM settings WHERE key IN ('board_scripts_rev:'||?,'board_data_rev:'||?)", 2],
     ...['project_caretaking_goal_snapshots', 'project_caretaking_goal_links', 'project_caretaking_findings', 'project_caretaking_goals', 'project_caretaking_runs', 'project_caretaking_settings'].map((table): [string, number] => [`DELETE FROM ${table} WHERE repository_id=?`, 1]),
     ['DELETE FROM installed_repositories WHERE repository_id=?', 1], ['DELETE FROM repositories WHERE id=?', 1]];
   // Clear group bindings pointing at this project's own models before deleting models, bumping revision and auditing just like releaseModel().

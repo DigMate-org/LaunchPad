@@ -109,6 +109,47 @@ python3 scripts/launchpad.py call task_get '{"project":"owner/repo","task_id":"<
    python3 scripts/launchpad.py call board_extension_run '{"project":"owner/repo","slug":"metrics","mode":"publish"}'
    ```
 
+## 3b. Push CI Data from GitHub Actions via OIDC (Zero Long-Lived Secrets)
+
+Allow a GitHub Actions workflow to upload benchmark / E2E / report files directly into `$BOARD_DATA_DIR` (mounted read-only into custom static-site tab builds) and optionally trigger a tab rebuild automatically:
+
+1. Create a scoped OIDC rule (`board` scope) and read the canonical `audience`:
+   ```sh
+   python3 scripts/launchpad.py call board_oidc_rule_save '{
+     "project": "owner/repo",
+     "name": "Nightly Bench Upload",
+     "workflow": ".github/workflows/bench.yml",
+     "refs": ["refs/heads/main", "refs/heads/release/*"],
+     "events": ["push", "schedule", "workflow_dispatch"],
+     "path_prefix": "bench",
+     "allow_overwrite": true,
+     "trigger_extensions": ["metrics"]
+   }'
+   python3 scripts/launchpad.py call board_oidc_rules_list '{"project":"owner/repo"}'
+   ```
+2. In `.github/workflows/bench.yml`, request a short-lived GitHub Actions OIDC token (`id-token: write`) with that `audience` and upload via `PUT` (single raw file) or `POST` (batch JSON):
+   ```yaml
+   permissions:
+     contents: read
+     id-token: write
+
+   steps:
+     - name: Upload bench result to Launchpad Board Storage
+       run: |
+         AUDIENCE="https://<your-launchpad-host>/api/board-ingest/v1"
+         OIDC_TOKEN=$(curl -fsSL \
+           -H "Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" \
+           "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=${AUDIENCE}" \
+           | jq -r '.value')
+
+         curl -fsSL -X PUT \
+           -H "Authorization: Bearer ${OIDC_TOKEN}" \
+           -H "Content-Type: application/json" \
+           --data-binary @results/bench.json \
+           "https://<your-launchpad-host>/api/board-ingest/v1/files/bench/run-${GITHUB_RUN_ID}.json"
+   ```
+3. Inside your custom board build script, read the uploaded files from `$BOARD_DATA_DIR/bench/...` (non-executable, read-only).
+
 ## 4. Register Secret Placeholders for Human Admins (`config` scope)
 
 When a board script or workflow needs a secret that a human must provide in the console:

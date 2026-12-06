@@ -240,9 +240,17 @@ test('board scripts + custom static-site tabs full lifecycle: default-branch cwd
   assert.equal(leakScript.status, 400);
   assert.equal(leakScript.value.error, 'board_script_secret_blocked');
 
+  // 2b. Upload a project board data file ($BOARD_DATA_DIR) and verify read-only & non-executable injection.
+  const dataSave = await admin('/api/repositories/101/board/data', 'PUT', {
+    path: 'e2e/seeded.json',
+    content: JSON.stringify({ seeded: 'board-data-ok' }),
+  });
+  assert.equal(dataSave.status, 200);
+
   // Script verifies:
   // - cwd === $BOARD_REPO_DIR containing README.md from trusted default branch
   // - $BOARD_SCRIPTS_DIR is read-only & executable bit preserved on helper.sh
+  // - $BOARD_DATA_DIR is read-only & non-executable containing e2e/seeded.json
   // - $BOARD_BASE_PATH === '/boards/octo/hello/apps/e2e/'
   // - $BOARD_CACHE_DIR persists across runs
   // - narrow bot-secret sees only 'board-obs' (rejects 'prod-deploy' & writes)
@@ -250,7 +258,7 @@ test('board scripts + custom static-site tabs full lifecycle: default-branch cwd
   // - $BOARD_PREV_DIR is read-only; $BOARD_STATE_DIR persists incrementing counter on publish only
   const buildScript = `
 import { execFileSync } from 'node:child_process';
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 const readme = readFileSync(join(process.cwd(), 'README.md'), 'utf8').trim();
@@ -265,6 +273,15 @@ try { writeFileSync(join(process.env.BOARD_SCRIPTS_DIR, 'mutate.txt'), 'nope'); 
 if (wroteScripts) throw new Error('BOARD_SCRIPTS_DIR was writable!');
 const helperOut = execFileSync(join(process.env.BOARD_SCRIPTS_DIR, 'helper.sh'), [], { encoding: 'utf8' }).trim();
 if (helperOut !== 'helper-exec-ok') throw new Error('helper.sh failed: ' + helperOut);
+
+// Verify $BOARD_DATA_DIR is read-only, non-executable, and contains uploaded board data.
+const dataPath = join(process.env.BOARD_DATA_DIR, 'e2e', 'seeded.json');
+const seededData = JSON.parse(readFileSync(dataPath, 'utf8'));
+if (seededData.seeded !== 'board-data-ok') throw new Error('unexpected BOARD_DATA_DIR payload');
+if ((statSync(dataPath).mode & 0o111) !== 0) throw new Error('BOARD_DATA_DIR file must not be executable!');
+let wroteData = false;
+try { writeFileSync(join(process.env.BOARD_DATA_DIR, 'mutate.txt'), 'nope'); wroteData = true; } catch {}
+if (wroteData) throw new Error('BOARD_DATA_DIR was writable!');
 
 // Verify persistent $BOARD_CACHE_DIR across runs.
 const cacheMarker = join(process.env.BOARD_CACHE_DIR, 'hits.txt');

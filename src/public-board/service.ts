@@ -48,6 +48,7 @@ import {
 } from './extension-runner.js';
 import { claimDueExtensionTriggers } from './extension-triggers.js';
 import { removeProjectBoardScripts } from './scripts.js';
+import { removeProjectBoardData } from './data.js';
 import { servePublishedBoard, type ServeBoardOptions } from './serve.js';
 
 export type { ServeBoardOptions } from './serve.js';
@@ -260,14 +261,15 @@ export class PublicBoards {
   workingForProject(repositoryId: string): Promise<unknown>[] {
     return [...(this.workingByRepo.get(repositoryId) ?? [])];
   }
-  /** Removes all on-disk board snapshots, extension state directories, and independent board scripts for a deleted repository. */
+  /** Removes all on-disk board snapshots, extension state directories, board scripts, and board data for a deleted repository. */
   async removeProject(repositoryId: string): Promise<void> {
     await removeProjectBoardScripts(this.directory, repositoryId);
+    await removeProjectBoardData(this.directory, repositoryId);
     let entries;
     try { entries = await readdir(this.directory, { withFileTypes: true }); }
     catch (err) { if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') return; throw err; }
     for (const entry of entries) {
-      if (!entry.isDirectory() || entry.name === 'scripts') continue;
+      if (!entry.isDirectory() || entry.name === 'scripts' || entry.name === 'data') continue;
       await rm(join(this.directory, entry.name, repositoryId), { recursive: true, force: true }).catch(() => {});
     }
   }
@@ -293,7 +295,7 @@ export class PublicBoards {
         const accountIds = new Set(jobs.map(j => String(j.account_id)));
         try {
           for (const entry of await readdir(this.directory, { withFileTypes: true })) {
-            if (entry.isDirectory() && entry.name !== 'scripts') accountIds.add(entry.name);
+            if (entry.isDirectory() && entry.name !== 'scripts' && entry.name !== 'data') accountIds.add(entry.name);
           }
         } catch { /* directory may not exist yet */ }
         for (const accountId of accountIds) {

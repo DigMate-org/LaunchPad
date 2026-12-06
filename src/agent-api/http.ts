@@ -17,7 +17,7 @@ import {
 import type { AgentApiService } from './service.js';
 
 const DEFAULT_MAX_BODY = 1024 * 1024;
-const LARGE_MAX_BODY = 12 * 1024 * 1024;
+const LARGE_MAX_BODY = 16 * 1024 * 1024;
 const MCP_PROTOCOL_VERSIONS = new Set(['2025-03-26', '2024-11-05']);
 const DEFAULT_MCP_PROTOCOL_VERSION = '2025-03-26';
 
@@ -99,9 +99,11 @@ function needsLargeBody(pathname: string): boolean {
   return (
     pathname === '/api/agent/v1/mcp'
     || pathname === '/api/agent/v1/tools/board_script_save'
+    || pathname === '/api/agent/v1/tools/board_data_save'
     || pathname === '/api/agent/v1/tools/skill_save'
     || pathname === '/api/agent/v1/tools/knowledge_revise'
     || /\/board\/scripts$/.test(pathname)
+    || /\/board\/data$/.test(pathname)
     || /\/knowledge$/.test(pathname)
   );
 }
@@ -355,6 +357,68 @@ async function matchRestAlias(
       return { tool: 'board_script_delete', args: { project, path: scriptPath } };
     }
     fail(405, 'method_not_allowed');
+  }
+
+  if (tail === '/board/data') {
+    if (method === 'GET') {
+      const dataPath = url.searchParams.get('path');
+      if (dataPath !== null) {
+        return { tool: 'board_data_read', args: { project, path: dataPath } };
+      }
+      const prefix = url.searchParams.get('prefix') || undefined;
+      return {
+        tool: 'board_data_list',
+        args: {
+          project,
+          ...(prefix ? { prefix } : {}),
+          ...(parseIntParam(url, 'offset') !== undefined ? { offset: parseIntParam(url, 'offset') } : {}),
+          ...(parseIntParam(url, 'limit') !== undefined ? { limit: parseIntParam(url, 'limit') } : {}),
+        },
+      };
+    }
+    if (method === 'PUT') {
+      const body = await readJsonBody(req, maxBody, false);
+      return { tool: 'board_data_save', args: { ...body, project } };
+    }
+    if (method === 'DELETE') {
+      const body = await readJsonBody(req, DEFAULT_MAX_BODY, true);
+      const dataPath = typeof body.path === 'string' ? body.path : (url.searchParams.get('path') ?? '');
+      return { tool: 'board_data_delete', args: { project, path: dataPath } };
+    }
+    fail(405, 'method_not_allowed');
+  }
+
+  const oidcRuleMatch = /^\/board\/oidc-rules(?:\/([^/]+))?$/.exec(tail);
+  if (oidcRuleMatch) {
+    const ruleId = oidcRuleMatch[1] ? decodeSegment(oidcRuleMatch[1]!, 'rule_id') : undefined;
+    if (!ruleId) {
+      if (method === 'GET') return { tool: 'board_oidc_rules_list', args: { project } };
+      if (method === 'POST' || method === 'PUT') {
+        const body = await readJsonBody(req, maxBody, false);
+        return { tool: 'board_oidc_rule_save', args: { ...body, project }, ...(method === 'POST' ? { createdStatus: 201 } : {}) };
+      }
+      fail(405, 'method_not_allowed');
+    }
+    if (method === 'PUT') {
+      const body = await readJsonBody(req, maxBody, false);
+      return { tool: 'board_oidc_rule_save', args: { ...body, project, id: ruleId } };
+    }
+    if (method === 'DELETE') {
+      return { tool: 'board_oidc_rule_delete', args: { project, id: ruleId } };
+    }
+    fail(405, 'method_not_allowed');
+  }
+
+  if (tail === '/board/oidc-uploads') {
+    if (method !== 'GET') fail(405, 'method_not_allowed');
+    return {
+      tool: 'board_oidc_uploads_list',
+      args: {
+        project,
+        ...(parseIntParam(url, 'offset') !== undefined ? { offset: parseIntParam(url, 'offset') } : {}),
+        ...(parseIntParam(url, 'limit') !== undefined ? { limit: parseIntParam(url, 'limit') } : {}),
+      },
+    };
   }
 
   if (tail === '/board/extensions') {

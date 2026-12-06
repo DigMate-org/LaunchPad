@@ -34,12 +34,30 @@ import {
   readBoardScript,
   saveBoardScript,
 } from './scripts.js';
+import {
+  BOARD_DATA_LIMITS,
+  deleteBoardData,
+  listBoardData,
+  readBoardData,
+  saveBoardData,
+} from './data.js';
+import {
+  buildBoardOidcConfigView,
+  createBoardOidcRule,
+  deleteBoardOidcRule,
+  listBoardOidcUploads,
+  updateBoardOidcRule,
+} from './oidc.js';
 import type { PublicBoards } from './service.js';
 
 export const BOARD_MANAGEMENT_QUERIES = [
   'get_board_config',
   'list_board_scripts',
   'read_board_script',
+  'list_board_data',
+  'read_board_data',
+  'list_board_oidc_rules',
+  'list_board_oidc_uploads',
   'list_board_extensions',
   'get_board_extension',
   'list_board_extension_runs',
@@ -49,6 +67,10 @@ export const BOARD_MANAGEMENT_COMMANDS = [
   'board.settings.update',
   'board.script.save',
   'board.script.delete',
+  'board.data.save',
+  'board.data.delete',
+  'board.oidc_rule.save',
+  'board.oidc_rule.delete',
   'board.extension.save',
   'board.extension.run',
   'board.extension.delete',
@@ -100,7 +122,7 @@ export function sanitizeBoardExtensionCommandArgs(
   rawArgs: Json = cleanedArgs,
 ): Json {
   let compact: Json = cleanedArgs;
-  if (operation === 'board.script.save') {
+  if (operation === 'board.script.save' || operation === 'board.data.save') {
     const encoding = rawArgs.encoding === 'base64' ? 'base64' : 'utf8';
     const content = typeof rawArgs.content === 'string' ? rawArgs.content : '';
     const bytes = encoding === 'base64'
@@ -203,6 +225,63 @@ export async function runBoardManagementQuery(
     } as unknown as Json;
   }
 
+  if (operation === 'list_board_data') {
+    if (!boards) return fail(503, 'board_service_unavailable');
+    const prefix = typeof args.prefix === 'string' && args.prefix.trim() ? args.prefix.trim() : undefined;
+    const offset = Number.isSafeInteger(args.offset) && args.offset >= 0 ? args.offset : 0;
+    const limit = Number.isSafeInteger(args.limit) && args.limit >= 1 ? Math.min(100, args.limit) : 100;
+    const listed = await listBoardData(boards.directory, projectId, { prefix, offset, limit });
+    return {
+      project_id: projectId,
+      project_name: fullName,
+      revision: projectRevision,
+      ...listed,
+      console_path: consolePath,
+    } as unknown as Json;
+  }
+
+  if (operation === 'read_board_data') {
+    if (!boards) return fail(503, 'board_service_unavailable');
+    const targetPath = typeof args.path === 'string' ? args.path.trim() : '';
+    if (!targetPath) return fail(400, 'invalid_management_arguments', 'path');
+    const file = await readBoardData(boards.directory, projectId, targetPath);
+    return {
+      project_id: projectId,
+      project_name: fullName,
+      revision: projectRevision,
+      file,
+      limits: BOARD_DATA_LIMITS,
+      console_path: consolePath,
+    } as unknown as Json;
+  }
+
+  if (operation === 'list_board_oidc_rules') {
+    const view = buildBoardOidcConfigView(store, projectId);
+    return {
+      project_id: projectId,
+      project_name: fullName,
+      revision: projectRevision,
+      ...view,
+      console_path: consolePath,
+    } as unknown as Json;
+  }
+
+  if (operation === 'list_board_oidc_uploads') {
+    const offset = Number.isSafeInteger(args.offset) && args.offset >= 0 ? args.offset : 0;
+    const limit = Number.isSafeInteger(args.limit) && args.limit >= 1 ? Math.min(100, args.limit) : 30;
+    const rows = listBoardOidcUploads(store, projectId, limit + 1, offset);
+    const hasMore = rows.length > limit;
+    const slice = hasMore ? rows.slice(0, limit) : rows;
+    return {
+      project_id: projectId,
+      project_name: fullName,
+      revision: projectRevision,
+      uploads: slice,
+      next_offset: hasMore ? offset + limit : null,
+      console_path: consolePath,
+    } as unknown as Json;
+  }
+
   if (operation === 'list_board_extensions') {
     return {
       project_id: projectId,
@@ -292,6 +371,53 @@ export async function executeBoardManagementCommand(
   if (operation === 'board.script.delete') {
     if (!boards) return fail(503, 'board_service_unavailable');
     const deleted = await deleteBoardScript(store, boards.directory, projectId, args.path, user.id);
+    return {
+      ...deleted,
+      configuration_url: configUrl,
+    } as unknown as Json;
+  }
+
+  if (operation === 'board.data.save') {
+    if (!boards) return fail(503, 'board_service_unavailable');
+    const saved = await saveBoardData(store, boards.directory, projectId, args, user.id);
+    return {
+      ...saved,
+      configuration_url: configUrl,
+    } as unknown as Json;
+  }
+
+  if (operation === 'board.data.delete') {
+    if (!boards) return fail(503, 'board_service_unavailable');
+    const deleted = await deleteBoardData(store, boards.directory, projectId, args.path, user.id);
+    return {
+      ...deleted,
+      configuration_url: configUrl,
+    } as unknown as Json;
+  }
+
+  if (operation === 'board.oidc_rule.save') {
+    const ruleId = typeof args.id === 'string' ? args.id.trim() : '';
+    if (!ruleId) {
+      const created = createBoardOidcRule(store, projectId, args, user.id);
+      return {
+        created: true,
+        rule: created as unknown as Json,
+        configuration_url: configUrl,
+      };
+    }
+    const { id: _ignoredId, ...rest } = args;
+    const updated = updateBoardOidcRule(store, projectId, ruleId, rest, user.id);
+    return {
+      created: false,
+      rule: updated as unknown as Json,
+      configuration_url: configUrl,
+    };
+  }
+
+  if (operation === 'board.oidc_rule.delete') {
+    const ruleId = typeof args.id === 'string' ? args.id.trim() : '';
+    if (!ruleId) return fail(400, 'invalid_management_arguments', 'id');
+    const deleted = deleteBoardOidcRule(store, projectId, ruleId, user.id);
     return {
       ...deleted,
       configuration_url: configUrl,

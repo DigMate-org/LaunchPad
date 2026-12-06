@@ -9,7 +9,7 @@ import { scanPublicBoardText, validateBoardRelativePath } from './security-scan.
 
 export type BoardExtensionRoutingMode = 'static' | 'spa';
 export type BoardExtensionRunMode = 'publish' | 'dry_run';
-export type BoardExtensionTriggerKind = 'webhook' | 'schedule' | 'manual' | 'assistant';
+export type BoardExtensionTriggerKind = 'webhook' | 'schedule' | 'manual' | 'assistant' | 'oidc_ingest';
 export type BoardExtensionRunStatus = 'queued' | 'running' | 'succeeded' | 'failed' | 'rejected';
 
 export interface BoardExtensionWebhookRule {

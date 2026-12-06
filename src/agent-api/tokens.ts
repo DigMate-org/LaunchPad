@@ -45,7 +45,7 @@ export const AGENT_API_SCOPE_CATALOG: readonly AgentApiScopeInfo[] = [
   {
     id: 'board',
     capabilities: ['config.write'],
-    summary: 'Inspect and update public board settings, upload/read/delete board scripts, and configure/dry-run/publish/delete custom static-site tabs.',
+    summary: 'Inspect and update public board settings, manage board scripts/data ($BOARD_SCRIPTS_DIR / $BOARD_DATA_DIR), configure GitHub Actions OIDC upload rules, and configure/dry-run/publish/delete custom static-site tabs.',
   },
   {
     id: 'config',

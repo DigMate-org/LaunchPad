@@ -126,6 +126,13 @@ python3 ~/.agents/skills/launchpad/scripts/launchpad.py tools
 | `GET /api/agent/v1/projects/:project/board/scripts` | `board_scripts_list` / `board_script_read`（带 `?path=`） | `board` |
 | `PUT /api/agent/v1/projects/:project/board/scripts` | `board_script_save` | `board` |
 | `DELETE /api/agent/v1/projects/:project/board/scripts` | `board_script_delete` | `board` |
+| `GET /api/agent/v1/projects/:project/board/data` | `board_data_list` / `board_data_read`（带 `?path=`） | `board` |
+| `PUT /api/agent/v1/projects/:project/board/data` | `board_data_save` | `board` |
+| `DELETE /api/agent/v1/projects/:project/board/data` | `board_data_delete` | `board` |
+| `GET /api/agent/v1/projects/:project/board/oidc-rules` | `board_oidc_rules_list` | `board` |
+| `PUT /api/agent/v1/projects/:project/board/oidc-rules` | `board_oidc_rule_save` | `board` |
+| `DELETE /api/agent/v1/projects/:project/board/oidc-rules/:ruleId` | `board_oidc_rule_delete` | `board` |
+| `GET /api/agent/v1/projects/:project/board/oidc-uploads` | `board_oidc_uploads_list` | `board` |
 | `GET /api/agent/v1/projects/:project/board/extensions` | `board_extensions_list` | `board` |
 | `GET /api/agent/v1/projects/:project/board/extensions/:slug` | `board_extension_get` | `board` |
 | `PUT /api/agent/v1/projects/:project/board/extensions/:slug` | `board_extension_save` | `board` |
@@ -210,4 +217,17 @@ curl -fsS -X POST "$LAUNCHPAD_URL/api/agent/v1/projects/owner%2Frepo/board/exten
   - `403 token_project_forbidden`：令牌已限定项目范围，不包含目标项目。
   - `403 capability_forbidden`：令牌持有者当前在该项目上不具备对应底层权限。
   - `409 management_revision_conflict`：提交的 `expected_revision` 已过期（`detail.current_revision` 给出最新修订号），需重读后重试。
-  - `413 payload_too_large`：超出请求体上限（普通调用 1 MiB，`board_script_save` / `skill_save` / `knowledge_revise` / `mcp` 为 12 MiB）。
+  - `413 payload_too_large`：超出请求体上限（普通调用 1 MiB，`board_script_save` / `board_data_save` / `skill_save` / `knowledge_revise` / `mcp` 为 16 MiB）。
+
+---
+
+## 7. GitHub Actions OIDC 免密上传看板数据（`/api/board-ingest/v1`）
+
+除人工或外部 Agent 通过 `bpat_...` 操作看板外，GitHub Actions 工作流还可通过 **OIDC 短期身份令牌**直接向项目看板数据目录（`$BOARD_DATA_DIR`）写入测试/基准数据，无需在 GitHub Secrets 中存放长期令牌：
+
+1. 管理员先在控制台「项目设置 → 成员与集成 → 公开看板」或调用 `board_oidc_rule_save` 新增规则（精确限定 `.github/workflows/<file>.yml`、受信任分支/标签 `refs`、非 PR 事件、目录前缀 `path_prefix` 及可选自动触发重建的 `trigger_extensions`）。
+2. 通过 `GET /api/board-ingest/v1` 或 `board_oidc_rules_list` 获取当前部署的固定 `audience`（默认 `${LAUNCHPAD_URL}/api/board-ingest/v1`）。
+3. 在 GitHub Actions 中开启 `permissions: { contents: read, id-token: write }`，以 `Authorization: Bearer <oidc_jwt>` 调用：
+   - **单文件原始上传**：`PUT /api/board-ingest/v1/files/<path>`（或显式指定仓库 `PUT /api/board-ingest/v1/repos/<owner>/<repo>/files/<path>`；可选 `?rule=<id>&trigger=true|false`）
+   - **多文件批量 JSON 上传**：`POST /api/board-ingest/v1/uploads`（或 `/repos/<owner>/<repo>/uploads`），请求体为 `{ "files": [{ "path": "...", "content": "...", "encoding": "utf8"|"base64" }], "rule_id"?: "...", "trigger"?: true }`
+4. 上传内容经 fail-closed 凭据/私钥/预签名 URL（含 Gzip 解压）扫描后写入 `$BOARD_DATA_DIR`（构建自定义静态标签时以只读、非可执行方式挂载），并按规则自动触发对应静态标签重建。

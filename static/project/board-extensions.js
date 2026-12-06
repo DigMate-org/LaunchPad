@@ -812,11 +812,11 @@ function projectBoardStaticTabsSection(ctx) {
 
     const envHelp = advancedHelp(
       '查看构建环境变量契约（$BOARD_*）',
-      '每次构建自动检出仓库可信默认分支到 $BOARD_REPO_DIR 并设为工作目录（cwd），同时只读注入上方项目看板脚本目录 $BOARD_SCRIPTS_DIR。',
+      '每次构建自动检出仓库可信默认分支到 $BOARD_REPO_DIR 并设为工作目录（cwd），同时只读注入上方项目看板脚本目录 $BOARD_SCRIPTS_DIR 与只读非可执行看板数据目录 $BOARD_DATA_DIR（GitHub Actions OIDC 或管理员上传的数据）。',
       '$BOARD_OUT_DIR：默认产物输出目录（当产物目录留空时收集此处，根目录须包含 index.html）。',
       '$BOARD_BASE_PATH：线上托管基础路径（/boards/<owner>/<repo>/apps/<slug>/），适用于 Vite/Docs 的 base 配置。',
       '$BOARD_CACHE_DIR：项目级持久化构建缓存目录（/workspace/.board-build-cache/<repo_id>），跨构建复用。',
-      '$BOARD_STATE_DIR（私有持久化状态，不公开）、$BOARD_PREV_DIR（上次线上产物只读快照）、$BOARD_TRIGGER_JSON / $BOARD_TRIGGER_FILE（本次触发上下文）。',
+      '$BOARD_STATE_DIR（私有持久化状态，不公开）、$BOARD_PREV_DIR（上次线上产物只读快照）、$BOARD_TRIGGER_JSON / $BOARD_TRIGGER_FILE（本次触发上下文，含 webhook / schedule / oidc_ingest 元数据）。',
     );
 
     // 2. Triggers subsection.
@@ -1253,6 +1253,9 @@ function projectBoardExtensionsSection(ctx) {
   const stack = element('div', '', 'board-ext-stack');
   if (ctx.canConfigure) {
     stack.append(projectBoardScriptsSection(ctx));
+    if (typeof projectBoardDataOidcSection === 'function') {
+      stack.append(projectBoardDataOidcSection(ctx));
+    }
   }
   stack.append(projectBoardStaticTabsSection(ctx));
   return stack;

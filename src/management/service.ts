@@ -195,6 +195,7 @@ export class ManagementService {
       secrets:this.store.hasTable('project_secret_environments')?this.store.all('SELECT id,version FROM project_secret_environments WHERE repository_id=? ORDER BY id',target.project_id):[],
       board_settings:this.store.hasTable('public_board_settings')?this.store.get('SELECT revision FROM public_board_settings WHERE repository_id=?',target.project_id):null,
       board_scripts:boardScriptsRevision(this.store,target.project_id),
+      board_oidc_rules:this.store.hasTable('public_board_oidc_rules')?this.store.all('SELECT id,updated_at FROM public_board_oidc_rules WHERE repository_id=? ORDER BY id',target.project_id):[],
       board_extensions:this.store.hasTable('public_board_extensions')?this.store.all('SELECT slug,revision FROM public_board_extensions WHERE repository_id=? ORDER BY slug',target.project_id):[],
       caretaking_settings:this.store.hasTable('project_caretaking_settings')?this.store.get('SELECT revision,goals_revision FROM project_caretaking_settings WHERE repository_id=?',target.project_id):null,
       sources:this.store.get('SELECT sha,files FROM repository_rule_sources WHERE repository_id=?',target.project_id),
@@ -243,7 +244,7 @@ export class ManagementService {
     if(operation==='task.create'&&target.task_id!)fail(400,'invalid_management_target');
     if(operation==='project_secrets.add')return;
     if(BOARD_MANAGEMENT_COMMAND_SET.has(operation)){
-      if(['board.extension.run','board.script.save','board.script.delete'].includes(operation)&&!this.boards)fail(503,'board_service_unavailable');
+      if(['board.extension.run','board.script.save','board.script.delete','board.data.save','board.data.delete'].includes(operation)&&!this.boards)fail(503,'board_service_unavailable');
       return;
     }
     if(CARETAKING_METADATA_COMMAND_SET.has(operation))return;
@@ -439,7 +440,7 @@ export class ManagementService {
     if(submitted.operation==='project_secrets.add')this.assertHumanProjectSecretsActor(actor);
     if(BOARD_MANAGEMENT_COMMAND_SET.has(submitted.operation))assertHumanBoardAdminActor(this.store,actor);
     if(!platformComputerOperations.has(submitted.operation))this.scope(actor,submitted.target.project_id,entry.capability);
-    const usesRawBoardFiles=submitted.operation==='board.script.save'||submitted.operation==='board.extension.save'||(submitted.operation==='board.extension.run'&&submitted.arguments.draft!==undefined);
+    const usesRawBoardFiles=submitted.operation==='board.script.save'||submitted.operation==='board.data.save'||submitted.operation==='board.extension.save'||(submitted.operation==='board.extension.run'&&submitted.arguments.draft!==undefined);
     const cleanedArgs=configuredRedactor(this.store).clean(submitted.arguments);
     const persistedArgs=submitted.operation==='project_secrets.add'
       ? sanitizeProjectSecretsAddArguments(cleanedArgs)
@@ -490,7 +491,7 @@ export class ManagementService {
           const result=await extension.execute(actor,command,id);this.sourceGuard?.(row);this.check(actor,command);this.finish(id,'succeeded',result);
         }
       }else if(BOARD_MANAGEMENT_COMMAND_SET.has(command.operation)){
-        const needsRaw=(command.operation==='board.script.save'||command.operation==='board.extension.save'||(command.operation==='board.extension.run'&&command.arguments.draft!==undefined));
+        const needsRaw=(command.operation==='board.script.save'||command.operation==='board.data.save'||command.operation==='board.extension.save'||(command.operation==='board.extension.run'&&command.arguments.draft!==undefined));
         if(needsRaw&&!rawCommand)fail(409,'board_extension_command_not_resumable');
         this.expectRevision(command.target,command.expected_revision);
         this.store.run("UPDATE management_commands SET state='executing',updated_at=? WHERE id=?",now(),id);

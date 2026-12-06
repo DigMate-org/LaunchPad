@@ -14,7 +14,7 @@ All tools below are available through:
 | `read` | `tasks.read`, `knowledge.read`, `audit.read` | Read projects, config, tasks/logs, knowledge, skills, overview/goals, computer status, schedules, usage, audit. |
 | `tasks` | `tasks.write`, `tasks.manage_own` | Create/control governed tasks and manage overview goals, findings, and caretaking evaluations. |
 | `knowledge` | `knowledge.write` | Create/update/delete/restore versioned project knowledge files. |
-| `board` | `config.write` (human admin only) | Read/update public board settings, upload/read/delete board scripts, configure/dry-run/publish/delete custom static-site tabs. |
+| `board` | `config.write` (human admin only) | Read/update public board settings, manage board scripts & data (`$BOARD_SCRIPTS_DIR` / `$BOARD_DATA_DIR`), configure GitHub Actions OIDC upload rules, and configure/dry-run/publish/delete custom static-site tabs. |
 | `config` | `config.write`, `roles.edit`, `schedules.manage` | Update project policy/Manager/skills/computer overlay, control schedules, list/add-only project secret placeholders. |
 
 Explicitly **excluded** from Agent API (even for `super_admin` tokens):
@@ -51,6 +51,14 @@ Explicitly **excluded** from Agent API (even for `super_admin` tokens):
 | `board_script_read` | `board` | Read | `GET /api/agent/v1/projects/:project/board/scripts?path=...` | Read one script/asset from `$BOARD_SCRIPTS_DIR`. |
 | `board_script_save` | `board` | Write | `PUT /api/agent/v1/projects/:project/board/scripts` | Save/overwrite a file in `$BOARD_SCRIPTS_DIR` (`encoding`: `utf8` or `base64`; scanned fail-closed). |
 | `board_script_delete` | `board` | Delete | `DELETE /api/agent/v1/projects/:project/board/scripts` | Delete a file from `$BOARD_SCRIPTS_DIR`. |
+| `board_data_list` | `board` | Read | `GET /api/agent/v1/projects/:project/board/data` | List files in `$BOARD_DATA_DIR` (supports `prefix`, `offset`, `limit`) with quota usage. |
+| `board_data_read` | `board` | Read | `GET /api/agent/v1/projects/:project/board/data?path=...` | Read one data file from `$BOARD_DATA_DIR`. |
+| `board_data_save` | `board` | Write | `PUT /api/agent/v1/projects/:project/board/data` | Save/overwrite a file in `$BOARD_DATA_DIR` (`encoding`: `utf8` or `base64`; scanned fail-closed including gzip). |
+| `board_data_delete` | `board` | Delete | `DELETE /api/agent/v1/projects/:project/board/data` | Delete a file from `$BOARD_DATA_DIR`. |
+| `board_oidc_rules_list` | `board` | Read | `GET /api/agent/v1/projects/:project/board/oidc-rules` | List GitHub Actions OIDC upload rules, canonical `audience`, ingest endpoints, allowed events, and limits. |
+| `board_oidc_rule_save` | `board` | Write | `PUT /api/agent/v1/projects/:project/board/oidc-rules` | Create (omit `id`) or update (pass `id`) a GitHub Actions OIDC upload rule (workflow, refs, non-PR events, prefix, `trigger_extensions`). |
+| `board_oidc_rule_delete` | `board` | Delete | `DELETE /api/agent/v1/projects/:project/board/oidc-rules/:ruleId` | Delete a GitHub Actions OIDC board upload rule. |
+| `board_oidc_uploads_list` | `board` | Read | `GET /api/agent/v1/projects/:project/board/oidc-uploads` | List recent GitHub Actions OIDC upload receipts (workflow, ref, `run_id`, paths, bytes, triggered tabs). |
 | `board_extensions_list` | `board` | Read | `GET /api/agent/v1/projects/:project/board/extensions` | List custom static-site tabs configured for a project. |
 | `board_extension_get` | `board` | Read | `GET /api/agent/v1/projects/:project/board/extensions/:slug` | Get tab config + recent runs (`limit` default 10). |
 | `board_extension_save` | `board` | Write | `PUT /api/agent/v1/projects/:project/board/extensions/:slug` | Create/update custom static-site tab (`command`, `runtime`, `triggers`, `routing_mode`, `sort_order`). |

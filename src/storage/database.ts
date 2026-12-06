@@ -363,7 +363,7 @@ export class Store implements ReadStore {
         extension_id TEXT NOT NULL REFERENCES public_board_extensions(id) ON DELETE CASCADE,
         repository_id TEXT NOT NULL,
         mode TEXT NOT NULL CHECK(mode IN ('publish','dry_run')),
-        trigger_kind TEXT NOT NULL CHECK(trigger_kind IN ('webhook','schedule','manual','assistant')),
+        trigger_kind TEXT NOT NULL CHECK(trigger_kind IN ('webhook','schedule','manual','assistant','oidc_ingest')),
         trigger_ref TEXT,
         status TEXT NOT NULL CHECK(status IN ('queued','running','succeeded','failed','rejected')),
         started_at INTEGER,
@@ -380,13 +380,58 @@ export class Store implements ReadStore {
       CREATE INDEX IF NOT EXISTS idx_public_board_ext_runs_ext
         ON public_board_extension_runs(extension_id, started_at DESC, id DESC);
       CREATE INDEX IF NOT EXISTS idx_public_board_ext_runs_repo
-        ON public_board_extension_runs(repository_id, status, started_at DESC);`);
-    // Smooth migration for databases created with legacy declarative/versioned board extension tables.
+        ON public_board_extension_runs(repository_id, status, started_at DESC);
+      CREATE TABLE IF NOT EXISTS public_board_oidc_rules(
+        id TEXT PRIMARY KEY,
+        repository_id TEXT NOT NULL,
+        name TEXT NOT NULL,
+        enabled INTEGER NOT NULL DEFAULT 1 CHECK(enabled IN (0,1)),
+        workflow TEXT NOT NULL,
+        refs_json TEXT NOT NULL,
+        events_json TEXT NOT NULL,
+        environment TEXT,
+        path_prefix TEXT NOT NULL DEFAULT '',
+        allow_overwrite INTEGER NOT NULL DEFAULT 1 CHECK(allow_overwrite IN (0,1)),
+        trigger_extensions_json TEXT NOT NULL DEFAULT '[]',
+        max_file_bytes INTEGER NOT NULL DEFAULT 10485760,
+        last_used_at INTEGER,
+        created_by TEXT NOT NULL,
+        updated_by TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_public_board_oidc_rules_repo
+        ON public_board_oidc_rules(repository_id, enabled, created_at);
+      CREATE TABLE IF NOT EXISTS public_board_oidc_uploads(
+        id TEXT PRIMARY KEY,
+        repository_id TEXT NOT NULL,
+        rule_id TEXT NOT NULL,
+        rule_name TEXT NOT NULL,
+        paths_json TEXT NOT NULL,
+        file_count INTEGER NOT NULL,
+        total_bytes INTEGER NOT NULL,
+        sha256 TEXT NOT NULL,
+        workflow_ref TEXT NOT NULL,
+        git_ref TEXT NOT NULL,
+        commit_sha TEXT,
+        event_name TEXT NOT NULL,
+        run_id TEXT,
+        run_attempt TEXT,
+        actor TEXT,
+        triggered_extensions_json TEXT NOT NULL DEFAULT '[]',
+        created_at_ms INTEGER NOT NULL,
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_public_board_oidc_uploads_repo
+        ON public_board_oidc_uploads(repository_id, created_at_ms DESC);`);
+    // Smooth migration for databases created with legacy declarative/versioned board extension tables
+    // or earlier public_board_extension_runs schemas without the `oidc_ingest` trigger_kind value.
     const extCols = new Set(this.all('PRAGMA table_info(public_board_extensions)').map(c => String(c.name)));
     const runCols = new Set(this.all('PRAGMA table_info(public_board_extension_runs)').map(c => String(c.name)));
+    const runsTableSql = String(this.get("SELECT sql FROM sqlite_master WHERE type='table' AND name='public_board_extension_runs'")?.sql || '');
     const hasLegacyVersions = this.hasTable('public_board_extension_versions');
     const hasLegacyExt = extCols.has('render_mode') || extCols.has('active_version') || !extCols.has('command') || !extCols.has('routing_mode');
-    const hasLegacyRuns = runCols.has('version');
+    const hasLegacyRuns = runCols.has('version') || !runsTableSql.includes("'oidc_ingest'");
     if (hasLegacyExt || hasLegacyVersions || hasLegacyRuns) {
       this.db.exec('PRAGMA foreign_keys = OFF;');
       try {
@@ -450,7 +495,7 @@ export class Store implements ReadStore {
                 extension_id TEXT NOT NULL REFERENCES public_board_extensions(id) ON DELETE CASCADE,
                 repository_id TEXT NOT NULL,
                 mode TEXT NOT NULL CHECK(mode IN ('publish','dry_run')),
-                trigger_kind TEXT NOT NULL CHECK(trigger_kind IN ('webhook','schedule','manual','assistant')),
+                trigger_kind TEXT NOT NULL CHECK(trigger_kind IN ('webhook','schedule','manual','assistant','oidc_ingest')),
                 trigger_ref TEXT,
                 status TEXT NOT NULL CHECK(status IN ('queued','running','succeeded','failed','rejected')),
                 started_at INTEGER,

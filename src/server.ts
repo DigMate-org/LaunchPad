@@ -47,8 +47,10 @@ import { listNotesOrphans, NotesReclaimer, notesOrphanIntents, orphanTrajectoryD
 import { ReleaseService } from './releases/service.js';
 import { HttpError, digest, fail, fields, hashPassword, object, password, randomId, text, verifyPassword, type Json } from './core/security.js';
 
+import type { JWTVerifyGetKey } from 'jose';
 import { PublicBoards } from './public-board/service.js';
 import { publicBoardApi } from './public-board/api.js';
+import { createBoardOidcHttpHandler } from './public-board/oidc-http.js';
 import { configurePublicBoard, independentBoardOrigin } from './public-board/state.js';
 import { hostMatchesOrigin, sameOriginHostname } from './onboarding/public-url.js';
 import { InstallationSetup, githubSetupReturnPath } from './installations/setup.js';
@@ -97,6 +99,8 @@ interface Options { store: Store; staticDirectory: string; secureCookies?: boole
   integrations?: IntegrationChecker; githubUrl?: string; releases?: ReleaseService;
   // BOT_IMAGE_TAG of the running deployment; unset when the control plane runs from a source checkout.
   imageTag?: string; boards?: PublicBoards;
+  /** Optional JWKS override for GitHub Actions OIDC board data ingest (used in offline tests). */
+  boardOidcKeys?: JWTVerifyGetKey;
   /** Where the assistant computers' HOME volume is mounted (#457); without it they are not offered. */
   assistantHomes?: string;
   /** Read-only CLI tool volume manager (#705), mounted at /opt/agent-tools. */
@@ -278,6 +282,12 @@ export function createControlPlane(options: Options, security: { trustedProxies?
     service: agentApiService,
     resolveOrigin: agentApiOrigin,
     version: options.imageTag || 'dev',
+  });
+  const handleBoardOidc = createBoardOidcHttpHandler({
+    store,
+    boards: options.boards,
+    fallbackOrigin: options.publicOrigin,
+    oidcKeys: options.boardOidcKeys,
   });
   const loopback = (req: IncomingMessage) => { try { return ['127.0.0.1', 'localhost', '[::1]'].includes(new URL('http://' + req.headers.host).hostname); } catch { return false; } };
   // Writes come from the deployment origin, the single public entry, or a console address saved before the single entry.
@@ -471,6 +481,13 @@ export function createControlPlane(options: Options, security: { trustedProxies?
       }
       if (await handleAgentApi(req, res, url)) return;
     }
+    if (path === '/api/board-ingest/v1' || path.startsWith('/api/board-ingest/v1/')) {
+      if (method === 'PUT' || method === 'POST') {
+        req.setTimeout(120_000);
+        res.setTimeout(120_000);
+      }
+      if (await handleBoardOidc(req, res, url)) return;
+    }
     if (path === '/api/setup' && method === 'GET') { respond(res, 200, { initialized: initialized() }); return; }
     const mutation = !['GET', 'HEAD'].includes(method);
     if (mutation && req.headers.origin) {
@@ -508,13 +525,14 @@ export function createControlPlane(options: Options, security: { trustedProxies?
       const noteWrite = (['PUT','POST'].includes(method) && /^\/api\/repositories\/[^/]+\/knowledge-files(?:\/[^/]+)?$/.test(path)) || method === 'PUT' && (/^\/api\/repositories\/[^/]+\/notes\/[^/]+$/.test(path) || /^\/api\/repositories\/[^/]+\/manager$/.test(path));
       const skillWrite = (method === 'POST' && /^\/api\/repositories\/[^/]+\/skills$/.test(path))
         || (method === 'PUT' && /^\/api\/repositories\/[^/]+\/skills\/[^/]+$/.test(path));
+      const boardDataWrite = method === 'PUT' && /^\/api\/repositories\/[^/]+\/board\/data$/.test(path);
       const boardExtensionWrite = (method === 'PUT' && /^\/api\/repositories\/[^/]+\/board\/scripts$/.test(path))
         || (method === 'POST' && /^\/api\/repositories\/[^/]+\/board\/extensions$/.test(path))
         || (method === 'PUT' && /^\/api\/repositories\/[^/]+\/board\/extensions\/[^/]+$/.test(path))
         || (method === 'POST' && /^\/api\/repositories\/[^/]+\/board\/extensions\/[^/]+\/runs$/.test(path))
         || (method === 'POST' && path === '/api/management/commands');
       const secretWrite = /^\/api\/repositories\/[^/]+\/secrets(?:\/.*)?$/.test(path);
-      const raw = await body(req, noteWrite ? Infinity : (skillWrite || boardExtensionWrite) ? 12 * 1024 * 1024 : secretWrite ? 8 * 1024 * 1024 : 1024 * 1024);
+      const raw = await body(req, noteWrite ? Infinity : boardDataWrite ? 16 * 1024 * 1024 : (skillWrite || boardExtensionWrite) ? 12 * 1024 * 1024 : secretWrite ? 8 * 1024 * 1024 : 1024 * 1024);
       if (!raw.complete) fail(413, 'payload_too_large');
       try { input = object(JSON.parse(raw.bytes.toString('utf8'))); }
       catch (error) { if (error instanceof HttpError) throw error; fail(400, 'invalid_json'); }
@@ -720,7 +738,7 @@ export function createControlPlane(options: Options, security: { trustedProxies?
       respond(res, agentTokensRes.status, agentTokensRes.body);
       return;
     }
-    const result = await store.withAuthorizationGuard(guard, async () => syncTokensApi(sync.tokens, user, method, url, input) ?? await clusterApi(cluster, user, method, url, input, { origin: mutation && req.headers.origin || deploymentOrigin(req), imageTag: options.imageTag, relayBinaries, onRebound: () => { void options.projects?.reconcile().catch(() => {}); } }) ?? feedbackApi(store, current, method, url, input) ?? evalApi(store, current, method, url, input) ?? await consolidationApi.api(current, method, url, input) ?? identityApi(store, current, sessionToken(req), method, url, input) ?? await releases.api(user,method,url,input) ?? await settingsApi(store,user,method,path,input,options.imageTag,options.projects?.manager,assistants) ?? await agentToolsApi(store,agentTools,user,method,path,input) ?? await assistantComputersApi(assistants,user,method,path) ?? await storage.api(user,method,path,input) ?? serviceRolesApi(store,user,method,path,input) ?? trustedOrganizationsApi(store,user,method,path,input) ?? await boardApi(store,user,method,url,input) ?? overviewApi(store,user,method,url,input) ?? await publicBoardApi(store,user,method,url,input,options.boards) ?? await onboarding.api(user,method,url,input, mutation && req.headers.origin || deploymentOrigin(req), writableOrigins(req)) ?? await orgGithubAppsApi(store, user, method, url, input, mutation && req.headers.origin || deploymentOrigin(req), { onboarding, sync: options.installations, installationSetup, githubUrl: options.githubUrl, runtime: switchRuntime, identitySessionRef: () => githubIdentity ? githubIdentity.sessionReference(sessionToken(req)) : null, onSynced: () => githubLogin.identity?.scheduleMemberSync() }) ?? await managementApi.manager(context,method,url,input) ?? await managementApi.task(context,method,url,input) ?? await managerApi(store,rules,user,method,url,input) ?? await rules.api(user,method,url,input) ?? await skillLibraryApi(store,current,method,url,input,{githubUrl:options.githubUrl}) ?? external.api(user,method,url,input) ?? await sshTargetsApi(store,user,method,url,input) ?? projectSecretsApi(store,user,method,url,input,()=>secretAccess.reconcile()) ?? await knowledgeFilesApi(store,options.projects?.manager,user,method,url,input) ?? await projectTools.api(user,method,url,input) ?? await options.engine?.api(user,method,url,input) ?? taskCommands.api(user,method,url,input) ?? await removal.api(user,method,url,input) ?? await installationApi(store, options.installations, user, method, url, input, githubIdentity ? { verifyInstallation: (_ref, installation) => githubIdentity.verifyInstallation(sessionToken(req), installation) } : undefined) ?? await options.projects?.api(user, method, url, input) ?? (options.integrations ? await integrationsApi(store, options.integrations, user, method, url, input) : undefined) ?? retiredApi(url) ?? accountSwitchApi(store, user, method, url, input, switchRuntime) ?? await management(store, user, method, url, input) ?? await models(store, user, method, url, input)
+    const result = await store.withAuthorizationGuard(guard, async () => syncTokensApi(sync.tokens, user, method, url, input) ?? await clusterApi(cluster, user, method, url, input, { origin: mutation && req.headers.origin || deploymentOrigin(req), imageTag: options.imageTag, relayBinaries, onRebound: () => { void options.projects?.reconcile().catch(() => {}); } }) ?? feedbackApi(store, current, method, url, input) ?? evalApi(store, current, method, url, input) ?? await consolidationApi.api(current, method, url, input) ?? identityApi(store, current, sessionToken(req), method, url, input) ?? await releases.api(user,method,url,input) ?? await settingsApi(store,user,method,path,input,options.imageTag,options.projects?.manager,assistants) ?? await agentToolsApi(store,agentTools,user,method,path,input) ?? await assistantComputersApi(assistants,user,method,path) ?? await storage.api(user,method,path,input) ?? serviceRolesApi(store,user,method,path,input) ?? trustedOrganizationsApi(store,user,method,path,input) ?? await boardApi(store,user,method,url,input) ?? overviewApi(store,user,method,url,input) ?? await publicBoardApi(store,user,method,url,input,options.boards,options.publicOrigin) ?? await onboarding.api(user,method,url,input, mutation && req.headers.origin || deploymentOrigin(req), writableOrigins(req)) ?? await orgGithubAppsApi(store, user, method, url, input, mutation && req.headers.origin || deploymentOrigin(req), { onboarding, sync: options.installations, installationSetup, githubUrl: options.githubUrl, runtime: switchRuntime, identitySessionRef: () => githubIdentity ? githubIdentity.sessionReference(sessionToken(req)) : null, onSynced: () => githubLogin.identity?.scheduleMemberSync() }) ?? await managementApi.manager(context,method,url,input) ?? await managementApi.task(context,method,url,input) ?? await managerApi(store,rules,user,method,url,input) ?? await rules.api(user,method,url,input) ?? await skillLibraryApi(store,current,method,url,input,{githubUrl:options.githubUrl}) ?? external.api(user,method,url,input) ?? await sshTargetsApi(store,user,method,url,input) ?? projectSecretsApi(store,user,method,url,input,()=>secretAccess.reconcile()) ?? await knowledgeFilesApi(store,options.projects?.manager,user,method,url,input) ?? await projectTools.api(user,method,url,input) ?? await options.engine?.api(user,method,url,input) ?? taskCommands.api(user,method,url,input) ?? await removal.api(user,method,url,input) ?? await installationApi(store, options.installations, user, method, url, input, githubIdentity ? { verifyInstallation: (_ref, installation) => githubIdentity.verifyInstallation(sessionToken(req), installation) } : undefined) ?? await options.projects?.api(user, method, url, input) ?? (options.integrations ? await integrationsApi(store, options.integrations, user, method, url, input) : undefined) ?? retiredApi(url) ?? accountSwitchApi(store, user, method, url, input, switchRuntime) ?? await management(store, user, method, url, input) ?? await models(store, user, method, url, input)
       ?? await taskChecksApi(store, user, method, url, options.githubUrl) ?? (method === 'GET' ? await costsApi(store,user,url) ?? await queriesAsync(store, user, url) : undefined));
     if (!result) return fail(404, 'not_found');
     // List visibility, board publication/configuration, account switching, skill library metadata and notes never change the desired state of a project computer.

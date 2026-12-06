@@ -16,7 +16,7 @@ export interface ExtensionWebhookMatch {
 
 export interface ClaimedExtensionTrigger {
   extension: BoardExtensionView;
-  triggerKind: 'webhook' | 'schedule';
+  triggerKind: 'webhook' | 'schedule' | 'oidc_ingest';
   triggerRef: string | null;
   triggerContext: Record<string, unknown>;
 }
@@ -375,13 +375,15 @@ export function claimDueExtensionTriggers(
       const repoCount = activeCounts.get(ext.repository_id) ?? 0;
       if (repoCount >= maxPerRepo) continue;
 
-      let triggerKind: 'webhook' | 'schedule' = 'schedule';
+      let triggerKind: 'webhook' | 'schedule' | 'oidc_ingest' = 'schedule';
       let triggerRef: string | null = null;
       let triggerContext: Record<string, unknown> = { kind: 'schedule' };
       try {
         const parsed = JSON.parse(String(row.pending_trigger_json || '{}'));
         if (parsed && typeof parsed === 'object') {
-          if (parsed.triggerKind === 'webhook' || parsed.triggerKind === 'schedule') triggerKind = parsed.triggerKind;
+          if (parsed.triggerKind === 'webhook' || parsed.triggerKind === 'schedule' || parsed.triggerKind === 'oidc_ingest') {
+            triggerKind = parsed.triggerKind;
+          }
           if (typeof parsed.triggerRef === 'string') triggerRef = parsed.triggerRef;
           if (parsed.triggerContext && typeof parsed.triggerContext === 'object' && !Array.isArray(parsed.triggerContext)) {
             triggerContext = parsed.triggerContext as Record<string, unknown>;

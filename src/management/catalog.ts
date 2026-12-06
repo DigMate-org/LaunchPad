@@ -6,6 +6,8 @@ import { taskEndpoints, taskEndpointDescription } from '../tasks/endpoints.js';
 import { BOARD_CONFIG_LIMITS, BUILTIN_BOARD_TABS } from '../public-board/config.js';
 import { BOARD_EXTENSION_LIMITS } from '../public-board/extensions.js';
 import { BOARD_SCRIPTS_LIMITS } from '../public-board/scripts.js';
+import { BOARD_DATA_LIMITS } from '../public-board/data.js';
+import { BOARD_OIDC_ALLOWED_EVENTS, BOARD_OIDC_LIMITS } from '../public-board/oidc.js';
 import { BOARD_MANAGEMENT_QUERIES } from '../public-board/management.js';
 import {
   CARETAKING_DIMENSION_KEYS,
@@ -167,6 +169,46 @@ export const commands: Record<string, { capability: string; arguments: Json; des
     }, ['path']),
     description: '删除项目级独立看板脚本目录中的指定脚本文件（仅个人管理助手可用）。',
   },
+  'board.data.save': {
+    capability: 'config.write',
+    arguments: obj({
+      path: { type: 'string', minLength: 1, maxLength: BOARD_DATA_LIMITS.max_path_length },
+      content: { type: 'string' },
+      encoding: { type: 'string', enum: ['utf8', 'base64'] },
+    }, ['path', 'content']),
+    description: '向项目看板数据存储目录（$BOARD_DATA_DIR，在构建自定义静态标签时以只读非可执行方式注入）写入或覆盖数据文件；写入前强制执行凭据防泄漏校验（仅个人管理助手可用）。',
+  },
+  'board.data.delete': {
+    capability: 'config.write',
+    arguments: obj({
+      path: { type: 'string', minLength: 1, maxLength: BOARD_DATA_LIMITS.max_path_length },
+    }, ['path']),
+    description: '删除项目看板数据存储目录（$BOARD_DATA_DIR）中的指定数据文件（仅个人管理助手可用）。',
+  },
+  'board.oidc_rule.save': {
+    capability: 'config.write',
+    arguments: obj({
+      id: { ...str, maxLength: 80 },
+      name: { ...str, maxLength: BOARD_OIDC_LIMITS.max_name_length },
+      enabled: bool,
+      workflow: { ...str, maxLength: BOARD_OIDC_LIMITS.max_workflow_length },
+      refs: { type: 'array', minItems: 1, maxItems: BOARD_OIDC_LIMITS.max_refs_per_rule, items: { ...str, maxLength: BOARD_OIDC_LIMITS.max_ref_length } },
+      events: { type: 'array', minItems: 1, maxItems: BOARD_OIDC_ALLOWED_EVENTS.length, items: { type: 'string', enum: [...BOARD_OIDC_ALLOWED_EVENTS] } },
+      environment: { anyOf: [{ type: 'string', maxLength: BOARD_OIDC_LIMITS.max_environment_length }, { type: 'null' }] },
+      path_prefix: { type: 'string', maxLength: BOARD_DATA_LIMITS.max_path_length },
+      allow_overwrite: bool,
+      trigger_extensions: { type: 'array', maxItems: BOARD_OIDC_LIMITS.max_trigger_extensions, items: { ...str, maxLength: BOARD_EXTENSION_LIMITS.slug_max_length } },
+      max_file_bytes: { type: 'integer', minimum: BOARD_OIDC_LIMITS.min_file_bytes, maximum: BOARD_OIDC_LIMITS.max_file_bytes },
+    }),
+    description: '创建（省略 id）或更新（传 id）GitHub Actions OIDC 看板数据上传规则，限定允许写入 $BOARD_DATA_DIR 的 workflow、分支/标签 ref、非 PR 事件、可选 environment、目录前缀与自动触发重建的自定义静态标签（仅个人管理助手可用）。',
+  },
+  'board.oidc_rule.delete': {
+    capability: 'config.write',
+    arguments: obj({
+      id: { ...str, maxLength: 80 },
+    }, ['id']),
+    description: '删除指定的 GitHub Actions OIDC 看板数据上传规则（仅个人管理助手可用）。',
+  },
   'board.extension.save': {
     capability: 'config.write',
     arguments: obj({
@@ -268,7 +310,7 @@ export const commands: Record<string, { capability: string; arguments: Json; des
 };
 export const schedulingQueries = ['list_schedules','list_subscriptions','list_occurrences','list_notification_deliveries','list_schedule_audit','list_schedule_destinations','preview_schedule','preview_subscription','list_schedule_migrations'];
 export const queries = ['list_projects','list_tasks','get_task','get_effective_config','list_skills','get_skill','list_skill_versions','get_usage','list_audit','get_capabilities','search_knowledge','read_knowledge','knowledge_versions','get_computer_defaults','get_environment','list_precompiled_images','list_project_secrets',...BOARD_MANAGEMENT_QUERIES, ...CARETAKING_MANAGEMENT_QUERIES, ...schedulingQueries] as const;
-export const querySchema = obj({ operation: { type:'string', enum: queries }, target: obj({ project_id: str, task_id: str }), arguments: obj({ offset: integer, limit: { type:'integer',minimum:1,maximum:100 }, section: { type:'string',enum:['detail','logs','runs','events','roles','source'] }, source: str, query: str, id:str, path: { type:'string', minLength:1, maxLength: BOARD_SCRIPTS_LIMITS.max_path_length }, goal_id: { ...str, maxLength: 120 }, run_id: { ...str, maxLength: 120 }, status: { type:'string', enum: [...CARETAKING_GOAL_STATUSES] }, kind: { type:'string', enum: [...CARETAKING_GOAL_KINDS] }, slug: { ...str, maxLength: BOARD_EXTENSION_LIMITS.slug_max_length }, environment: { ...str, maxLength: 64 }, revision:{type:'integer',minimum:1}, version:{type:'integer',minimum:1}, origin:{type:'string',enum:['builtin','repository','console']}, include_builtin:bool, include_content:bool, include_files:bool, baseline:str, plan: planSchema, subscription: subscriptionSchema, schedule_id: str }) }, ['operation','target','arguments']);
+export const querySchema = obj({ operation: { type:'string', enum: queries }, target: obj({ project_id: str, task_id: str }), arguments: obj({ offset: integer, limit: { type:'integer',minimum:1,maximum:100 }, section: { type:'string',enum:['detail','logs','runs','events','roles','source'] }, source: str, query: str, id:str, path: { type:'string', minLength:1, maxLength: BOARD_SCRIPTS_LIMITS.max_path_length }, prefix: { type:'string', maxLength: BOARD_DATA_LIMITS.max_path_length }, goal_id: { ...str, maxLength: 120 }, run_id: { ...str, maxLength: 120 }, status: { type:'string', enum: [...CARETAKING_GOAL_STATUSES] }, kind: { type:'string', enum: [...CARETAKING_GOAL_KINDS] }, slug: { ...str, maxLength: BOARD_EXTENSION_LIMITS.slug_max_length }, environment: { ...str, maxLength: 64 }, revision:{type:'integer',minimum:1}, version:{type:'integer',minimum:1}, origin:{type:'string',enum:['builtin','repository','console']}, include_builtin:bool, include_content:bool, include_files:bool, baseline:str, plan: planSchema, subscription: subscriptionSchema, schedule_id: str }) }, ['operation','target','arguments']);
 export const commandSchema = obj({ operation: { type:'string',enum:Object.keys(commands) }, target: targetSchema, arguments: { type:'object' }, expected_revision: str,
   idempotency_key: { ...str,maxLength:240 }, source_conversation: { ...str,maxLength:240 }, source_message: { ...str,maxLength:240 } }, ['operation','target','arguments','expected_revision','idempotency_key','source_conversation','source_message']);
 
