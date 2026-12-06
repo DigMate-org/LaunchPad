@@ -6,10 +6,10 @@ import { expect } from '@playwright/test';
 
 const addresses = {
   '全局设置': '#/settings/access', '外部执行端': '#/external', '存储': '#/storage',
-  '身份与权限': '#/identity', '个人助手记忆': '#/identity/memory', '飞书绑定': '#/identity/feishu', '设置': '#/preferences', '个人设置': '#/identity',
+  '身份与权限': '#/identity', 'Agent API 与 Skill': '#/identity/agent-tokens', '个人助手记忆': '#/identity/memory', '飞书绑定': '#/identity/feishu', '设置': '#/preferences', '个人设置': '#/identity',
   '飞书会话': '#/conversations', '用量与成本': '#/costs', '管理助手': '#/management', '项目': '#/projects'
 };
-const personal = ['身份与权限', '个人助手记忆', '飞书绑定', '外部执行端', '飞书会话', '存储'];
+const personal = ['身份与权限', 'Agent API 与 Skill', '个人助手记忆', '飞书绑定', '外部执行端', '飞书会话', '存储'];
 const accountMenu = page => page.locator('#console-account-menu');
 const accountLinks = page => page.locator('#console-account-menu .console-link:visible');
 

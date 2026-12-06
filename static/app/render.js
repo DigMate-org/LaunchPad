@@ -15,7 +15,8 @@ async function render(quiet = false) {
   // the list it started for, or step aside, and never re-point its own address at whatever `tab` became (#365).
   const pageTab = tab;
   const request=++renderVersion, taskTab = !!taskKinds[tab], isIdentity = tab === 'identity' || tab === 'preferences';
-  const identityTitle = /^#\/identity\/memory(?:$|\?|\/)/.test(location.hash) ? t('nav.personal_memory')
+  const identityTitle = /^#\/identity\/agent-tokens(?:$|\?|\/)/.test(location.hash) ? t('nav.agent_tokens')
+    : /^#\/identity\/memory(?:$|\?|\/)/.test(location.hash) ? t('nav.personal_memory')
     : /^#\/identity\/github-apps(?:\/|$|\?)/.test(location.hash) ? t('nav.org_github_apps')
     : /^#\/identity\/feishu-apps(?:\/|$)/.test(location.hash) ? t('nav.feishu_apps')
     : /^#\/identity\/feishu(?:$|\?|\/)/.test(location.hash) ? t('nav.feishu') : t('identity.title');

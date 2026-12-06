@@ -3,7 +3,7 @@ const AGENT_SCOPE_COPY = {
   read: ['只读查询（read）', '查看项目、配置、任务与日志、知识库、Skill、概览目标、定时、用量和审计记录'],
   tasks: ['任务与目标（tasks）', '创建与控制任务（暂停/取消/重试/优先级/指令），管理仓库概览目标与看护评估'],
   knowledge: ['项目知识（knowledge）', '按版本创建、更新、删除或恢复项目知识文档（自动脱敏已登记凭据）'],
-  board: ['公开看板（board）', '配置公开看板、读写看板脚本目录，试跑（dry_run）与发布自定义静态站标签页'],
+  board: ['公开看板（board）', '配置公开看板、读写看板脚本（$BOARD_SCRIPTS_DIR）与数据目录（$BOARD_DATA_DIR）、管理 GitHub Actions OIDC 上传规则，以及试跑/发布自定义静态站标签页'],
   config: ['项目配置与凭据占位（config）', '更新项目策略、Manager、Skill、项目电脑与定时，查看或仅新增项目凭据占位（永不读出或覆盖已有密钥）'],
 };
 
@@ -123,7 +123,7 @@ async function renderAgentTokensPage(panel, current) {
     // Header + Intro
     const intro = element('section', '', 'card agent-tokens-intro');
     intro.append(
-      element('h1', 'Agent API 与 Skill'),
+      element('h2', 'Agent API 与 Skill 使用说明'),
       element('p', '生成你自己的个人 Agent API 令牌，让 Claude Code、Codex、Cursor、Antigravity 或自研脚本通过受控工具集操作 Launchpad。支持 MCP Streamable HTTP 与标准 Web API 双协议，权限实时受控于你的有效授权，且随时可撤销。', 'muted'),
     );
     const docActions = element('div', '', 'actions');
@@ -139,7 +139,11 @@ async function renderAgentTokensPage(panel, current) {
     manifestLink.href = endpoints.skill_manifest_url || '/docs/agent-skill/manifest.json';
     manifestLink.target = '_blank';
     manifestLink.rel = 'noopener';
-    docActions.append(apiDocLink, skillLink, manifestLink);
+    const boardIngestLink = element('a', '看板 OIDC 上传发现 JSON', 'button-link btn-text');
+    boardIngestLink.href = '/api/board-ingest/v1';
+    boardIngestLink.target = '_blank';
+    boardIngestLink.rel = 'noopener';
+    docActions.append(apiDocLink, skillLink, manifestLink, boardIngestLink);
     intro.append(docActions);
 
     // One-time revealed token callout right after creation

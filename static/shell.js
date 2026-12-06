@@ -117,11 +117,16 @@ const personalPage = () => personalTabs.includes(tab);
 function syncConsoleNavigation(repo) {
   const project = projectRoute(), id = repo ? String(repo.id) : null, isSuper = me.role === 'super_admin';
   const entries = id ? projectWorkSections() : [['projects', t('nav.projects')], ['inbox', t('nav.inbox')], ['management', t('nav.management')], ['costs', t('nav.costs')]];
-  const active = tab === 'task' ? null : project ? (isProjectSettingsSection(project.section, isSuper) ? 'basic' : project.section) : personalPage() ? 'preferences' : tab;
+  const isAgentTokensPage = !project && tab === 'identity' && /^#\/identity\/agent-tokens(?:$|\?|\/)/.test(location.hash);
+  const active = tab === 'task' ? null : project ? (isProjectSettingsSection(project.section, isSuper) ? 'basic' : project.section) : isAgentTokensPage ? 'agent-tokens' : personalPage() ? 'preferences' : tab;
   const primary = document.querySelector('.console-primary-nav'), settings = document.querySelector('.console-settings-nav');
   const rows = [...entries.map(([key, caption]) => ({ key, caption, href: consolePageAddress(key, id) })),
     ...(id ? [{ key: 'basic', caption: t('nav.project_settings'), href: `#/projects/${id}/basic`, group: t('nav.project_settings_group') }] : [])];
-  const pinned = [{ key: 'preferences', caption: t('nav.preferences'), href: '#/identity' }, ...(isSuper ? [{ key: 'settings', caption: t('nav.settings'), href: '#/settings/access' }] : [])];
+  const pinned = [
+    { key: 'agent-tokens', caption: t('nav.agent_tokens'), href: '#/identity/agent-tokens' },
+    { key: 'preferences', caption: t('nav.preferences'), href: '#/identity' },
+    ...(isSuper ? [{ key: 'settings', caption: t('nav.settings'), href: '#/settings/access' }] : []),
+  ];
   const reconcile = (container, items) => {
     const signature = JSON.stringify(items);
     if (container.dataset.entries !== signature) {
@@ -168,6 +173,15 @@ function syncConsoleShell() {
   $('console-mobile-nav').hidden = !signedIn;
   $('console-location').hidden = !signedIn;
   $('console-mobile-scope').hidden = !signedIn;
+  const headerAgentApi = $('header-agent-api');
+  if (headerAgentApi) {
+    headerAgentApi.hidden = !signedIn;
+    if (signedIn && tab === 'identity' && /^#\/identity\/agent-tokens(?:$|\?|\/)/.test(location.hash)) {
+      headerAgentApi.setAttribute('aria-current', 'page');
+    } else {
+      headerAgentApi.removeAttribute('aria-current');
+    }
+  }
   if (!signedIn || consoleOwner !== me.id) {
     if (typeof resetTaskCreation === 'function') resetTaskCreation();
     if (typeof resetKnowledgeFiles === 'function') resetKnowledgeFiles();
@@ -454,6 +468,7 @@ function consoleIconName(href) {
   if (/\/costs(?:\/|$)/.test(path)) return 'chart';
   if (/feishu/.test(path)) return 'message';
   if (/github-apps/.test(path)) return 'bot';
+  if (/\/agent-tokens(?:\/|$)/.test(path)) return 'bot';
   if (/^\/identity/.test(path)) return 'badge';
   if (/\/external(\/|$)/.test(path)) return 'plug';
   if (/storage/.test(path)) return 'drive';
@@ -487,6 +502,12 @@ function initConsoleShell() {
     document.body.style.setProperty('--console-header', height);
   }).observe(header);
   initScopePicker();
+  const headerAgentApi = $('header-agent-api');
+  if (headerAgentApi && !headerAgentApi.querySelector('.console-icon')) {
+    const agentIcon = consoleIcon('bot');
+    agentIcon.classList.add('console-nav-icon');
+    headerAgentApi.prepend(agentIcon);
+  }
   const sidebarBrand = header.querySelector('.brand').cloneNode(true); sidebarBrand.classList.add('console-sidebar-brand');
   const scopeCaption = element('span', t('nav.switch_project')); scopeCaption.setAttribute('data-i18n', 'nav.switch_project');
   const scope = element('div', '', 'console-project-picker'); scope.append(scopeCaption, scopePickerButton('console-project'));
@@ -549,9 +570,10 @@ function initConsoleShell() {
     const link = consoleLink(href, t(key)), label = link.querySelector('span'); if (label) label.setAttribute('data-i18n', key);
     return link;
   };
+  const accountAgent = accountLink('#/identity/agent-tokens', 'nav.agent_tokens');
   const accountPrefs = accountLink('#/identity', 'nav.preferences'), accountSettings = accountLink('#/settings/access', 'nav.settings');
   accountSettings.id = 'console-account-settings'; accountSettings.hidden = true;
-  accountMenu.append(accountLogin, accountRole, accountPrefs, accountSettings, button(t('chrome.logout'), () => $('logout').click(), 'quiet console-account-signout'));
+  accountMenu.append(accountLogin, accountRole, accountAgent, accountPrefs, accountSettings, button(t('chrome.logout'), () => $('logout').click(), 'quiet console-account-signout'));
   identity.append(account, accountMenu);
   document.addEventListener('keydown', event => {
     if (event.key !== 'Escape' || $('console-account-menu').hidden) return;

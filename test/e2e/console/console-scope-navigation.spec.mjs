@@ -22,7 +22,7 @@ for(const role of ['super','member']) test(`${role}: sidebar, phone destinations
         await page.setViewportSize({width,height:1000});
         await expect(page.locator('.console-primary-nav a')).toHaveText(entries.map(([,name])=>name));
         expect(await page.locator('.console-primary-nav a').evaluateAll(nodes=>nodes.map(n=>n.getAttribute('href')))).toEqual(entries.map(([key])=>scope==='all'?'#/'+key:'#/projects/101/'+key));
-        await expect(page.locator('.console-settings-nav a')).toHaveText(role==='super'?['个人设置','全局设置']:['个人设置']);
+        await expect(page.locator('.console-settings-nav a')).toHaveText(role==='super'?['Agent API 与 Skill','个人设置','全局设置']:['Agent API 与 Skill','个人设置']);
         await expect(page.locator('#tabs [aria-current=page]')).toHaveText(scope==='all'?'项目':'项目总览');
         expect(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1)).toBe(true);
       }
@@ -65,10 +65,10 @@ for(const role of ['super','member']) test(`${role}: sidebar, phone destinations
     await page.setViewportSize({width:1440,height:1000});
     await page.getByRole('button',{name:'English',exact:true}).click();
     await expect(page.locator('.console-primary-nav a')).toHaveText(['Project overview','Needs attention','Management assistant','Releases','Project knowledge','Activity','Usage & costs','Project settings']);
-    await expect(page.locator('.console-settings-nav')).toHaveAccessibleName('Settings and administration');await expect(page.locator('.console-settings-nav a')).toHaveText(['Personal settings',...(role==='super'?['Global settings']:[])]);
+    await expect(page.locator('.console-settings-nav')).toHaveAccessibleName('Settings and administration');await expect(page.locator('.console-settings-nav a')).toHaveText(['Agent API & Skill','Personal settings',...(role==='super'?['Global settings']:[])]);
     await page.getByRole('button',{name:'中文',exact:true}).click();
     await expect(page.locator('.console-primary-nav a').first()).toHaveText('项目总览');
-    await expect(page.locator('.console-settings-nav')).toHaveAccessibleName('设置与管理');await expect(page.locator('.console-settings-nav a')).toHaveText(['个人设置',...(role==='super'?['全局设置']:[])]);
+    await expect(page.locator('.console-settings-nav')).toHaveAccessibleName('设置与管理');await expect(page.locator('.console-settings-nav a')).toHaveText(['Agent API 与 Skill','个人设置',...(role==='super'?['全局设置']:[])]);
     expect(errors).toEqual([]);
   }finally{await h.stop();}
 });

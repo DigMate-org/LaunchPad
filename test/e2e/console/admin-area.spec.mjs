@@ -35,7 +35,7 @@ test('#550 #1369 全局设置是超管唯一多出的入口：桌面侧栏与手
     // 个人设置 for a super administrator omits duplicate 存储 (which lives in 全局设置 → 系统运维); visiting #/storage redirects there.
     await page.locator('.console-settings-nav').getByRole('link', { name: '个人设置', exact: true }).click();
     const superPersonalNav = page.getByRole('navigation', { name: '个人设置类别' });
-    await expect(superPersonalNav.getByRole('link')).toHaveText(['身份与权限', '个人助手记忆', '飞书绑定', '飞书会话', '外部执行端']);
+    await expect(superPersonalNav.getByRole('link')).toHaveText(['身份与权限', 'Agent API 与 Skill', '个人助手记忆', '飞书绑定', '飞书会话', '外部执行端']);
     await page.goto(h.admin + '/#/storage');
     await expect(page).toHaveURL(/#\/settings\/operations$/);
     await expect(page.locator('.console-settings-nav').getByRole('link', { name: '全局设置', exact: true })).toHaveAttribute('aria-current', 'page');
@@ -43,7 +43,7 @@ test('#550 #1369 全局设置是超管唯一多出的入口：桌面侧栏与手
     // On the phone the account menu carries both settings entries.
     await page.setViewportSize({ width: 390, height: 844 });
     await page.goto(h.admin + '/#/projects');
-    await clickAccountMenuEntry(page, '全局设置', ['个人设置', '全局设置']);
+    await clickAccountMenuEntry(page, '全局设置', ['Agent API 与 Skill', '个人设置', '全局设置']);
     await expect(page).toHaveURL(/#\/settings\/access$/);
     const picker = page.getByLabel('当前页面', { exact: true });
     await expect(picker).toBeVisible();
@@ -59,7 +59,7 @@ test('#550 #1369 全局设置是超管唯一多出的入口：桌面侧栏与手
     try {
       await member.setViewportSize({ width: 1440, height: 900 });
       await login(member, h, 'admin-area-member', memberPassword);
-      await expect(member.locator('.console-settings-nav a')).toHaveText(['个人设置']);
+      await expect(member.locator('.console-settings-nav a')).toHaveText(['Agent API 与 Skill', '个人设置']);
       await expect(member.locator('#console-sidebar').getByRole('link', { name: '全局设置', exact: true })).toHaveCount(0);
       await expect(member.locator('#console-sidebar').getByRole('button', { name: '仓库事件', exact: true })).toHaveCount(0);
       // A typed platform address falls back to the project list (the server refuses its reads anyway).
@@ -70,7 +70,7 @@ test('#550 #1369 全局设置是超管唯一多出的入口：桌面侧栏与手
 
       await member.setViewportSize({ width: 390, height: 844 });
       await member.goto(h.admin + '/#/projects');
-      await openAccountMenu(member, ['个人设置']);
+      await openAccountMenu(member, ['Agent API 与 Skill', '个人设置']);
       await expect(member.locator('#console-account-settings')).toBeHidden();
       await expect(member.evaluate(() => document.documentElement.scrollWidth)).resolves.toBeLessThanOrEqual(390);
 

@@ -87,6 +87,7 @@ test('#/identity/agent-tokens renders create form, reveals one-time token on cre
   assert.match(panelText, /bpat_111122223333/);
   assert.match(panelText, /https:\/\/bot\.example\.test\/api\/agent\/v1\/mcp/);
   assert.match(panelText, /docs\/agent-skill\/SKILL\.md/);
+  assert.match(panelText, /看板 OIDC 上传发现 JSON/);
 
   // Create a new token through the form
   await page.run(`(async () => {

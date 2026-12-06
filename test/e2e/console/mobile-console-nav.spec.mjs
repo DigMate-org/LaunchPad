@@ -178,8 +178,8 @@ test('#1369 手机底栏两种角色相同，账号菜单只有超管多一个�
     expect(seen.administrator.bar).toEqual([['projects', '项目', '#/projects/101/overview'], ['inbox', '待处理', '#/projects/101/inbox'],
       ['assistant', '助手', '#/management'], ['costs', '用量与成本', '#/projects/101/costs']]);
     expect(seen['mobile-member'].bar).toEqual(seen.administrator.bar);
-    expect(seen.administrator.menu).toEqual(['个人设置', '全局设置']);
-    expect(seen['mobile-member'].menu).toEqual(['个人设置']);
+    expect(seen.administrator.menu).toEqual(['Agent API 与 Skill', '个人设置', '全局设置']);
+    expect(seen['mobile-member'].menu).toEqual(['Agent API 与 Skill', '个人设置']);
   } finally { await h.stop(); }
 });
 

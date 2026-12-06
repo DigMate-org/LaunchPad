@@ -33,11 +33,11 @@ test('#549 #1369 项目管理员侧栏没有更多功能，用量与成本和存
     const created = await admin('/api/users', 'POST', { username: 'nav-member', password, repository_ids: ['101'] });
     expect(created.status).toBe(201);
     // 组织飞书应用 depends on a capability, not the role, so it is left out of the comparison.
-    const personal = ['身份与权限', '个人助手记忆', '飞书绑定', '飞书会话', '外部执行端', '存储'], withoutApps = names => names.filter(name => name !== '组织飞书应用');
+    const personal = ['身份与权限', 'Agent API 与 Skill', '个人助手记忆', '飞书绑定', '飞书会话', '外部执行端', '存储'], withoutApps = names => names.filter(name => name !== '组织飞书应用');
 
     await page.setViewportSize({ width: 1440, height: 900 });
     await login(page, h, 'nav-member', password);
-    expect(await visiblePrimaryCaptions(page)).toEqual(['项目', '待处理', '管理助手', '用量与成本', '个人设置']);
+    expect(await visiblePrimaryCaptions(page)).toEqual(['项目', '待处理', '管理助手', '用量与成本', 'Agent API 与 Skill', '个人设置']);
     for (const name of ['更多功能', '存储', '全局设置']) await expect(page.locator('#console-sidebar').getByRole('link', { name, exact: true })).toHaveCount(0);
     await expect(page.locator('#console-sidebar').getByRole('button', { name: '仓库事件', exact: true })).toHaveCount(0);
     await expect(page.evaluate(() => document.documentElement.scrollWidth)).resolves.toBeLessThanOrEqual(1440);
@@ -65,7 +65,7 @@ test('#549 #1369 项目管理员侧栏没有更多功能，用量与成本和存
 
     await page.setViewportSize({ width: 768, height: 900 });
     await expect(page.locator('#console-sidebar')).toBeVisible();
-    expect(await visiblePrimaryCaptions(page)).toEqual(['项目', '待处理', '管理助手', '用量与成本', '个人设置']);
+    expect(await visiblePrimaryCaptions(page)).toEqual(['项目', '待处理', '管理助手', '用量与成本', 'Agent API 与 Skill', '个人设置']);
     await expect(page.evaluate(() => document.documentElement.scrollWidth)).resolves.toBeLessThanOrEqual(768);
 
     await page.setViewportSize({ width: 390, height: 844 });

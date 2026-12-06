@@ -4,14 +4,14 @@ Launchpad 提供面向外部 AI Agent（Claude Code、Codex、Cursor、Antigravi
 
 - **不是全量裸露内部控制台 API**：只开放整理后的语义化工具集，围绕项目日常协作（查询项目/任务/知识/概览、创建与控制任务、定制并发布公开看板、维护知识与 Skill、登记密钥占位、管理定时计划），并显式排除账号/会话/自签 Token、读取或覆写密钥明文、删除仓库及平台级敏感运维接口。
 - **双协议同源**：同一套工具目录、JSON Schema 与权限边界，同时支持 **MCP Streamable HTTP（`/api/agent/v1/mcp`）** 和 **标准 Web API（`/api/agent/v1/*`）**。
-- **用户自助令牌（Personal Agent API Token）**：任意已登录用户在控制台「个人设置 → Agent API 与 Skill」（`#/identity/agent-tokens`）自助生成，按作用域与项目范围做最小授权，实时受控于用户当前有效权限，支持随时一键撤销。
+- **用户自助令牌（Personal Agent API Token）**：任意已登录用户点击控制台顶部右侧「**Agent API**」或左侧导航栏底部「**Agent API 与 Skill**」（`#/identity/agent-tokens`）自助生成，按作用域与项目范围做最小授权，实时受控于用户当前有效权限，支持随时一键撤销。
 - **配套可安装 Agent Skill**：可直接从当前实例下载安装标准 Skill 包（`/docs/agent-skill/SKILL.md` 及配套参考文档、零依赖 Python CLI）。
 
 ---
 
 ## 1. 创建个人 Agent API 令牌
 
-1. 登录 Launchpad 控制台，进入 **个人设置 → Agent API 与 Skill**（`#/identity/agent-tokens`）。
+1. 登录 Launchpad 控制台，点击顶部右侧 **Agent API** 快捷入口或左侧导航栏底部 **Agent API 与 Skill**（`#/identity/agent-tokens`，移动端位于右上角 `⋯` 账号菜单内）。
 2. 点击创建令牌，填写：
    - **名称**：便于区分用途（如 `Claude Code 本机`、`CI 看板更新脚本`）。
    - **权限范围（Scopes）**：按需勾选最小集合（见下表）。
@@ -26,7 +26,7 @@ Launchpad 提供面向外部 AI Agent（Claude Code、Codex、Cursor、Antigravi
 | `read` | 只读查询：项目列表与生效配置、任务/运行/日志、知识搜索与读取、Skill 列表、仓库概览/目标、项目电脑状态、定时列表、用量与审计 | `tasks.read`、`knowledge.read`、`audit.read` |
 | `tasks` | 创建与控制任务（暂停/取消/重试/改优先级/补充指令/改合同/关联），管理仓库概览目标、不足项状态与触发只读看护评估 | `tasks.write`、`tasks.manage_own` |
 | `knowledge` | 按精确版本创建、更新、删除或恢复项目知识文件（自动脱敏已登记凭据） | `knowledge.write` |
-| `board` | 查看与修改公开看板配置、读写/删除 `$BOARD_SCRIPTS_DIR` 脚本、配置与试跑（`dry_run`）/发布（`publish`）/删除自定义静态站标签页 | `config.write`（仅限人类管理员本人） |
+| `board` | 查看与修改公开看板配置、读写/删除 `$BOARD_SCRIPTS_DIR` 脚本与 `$BOARD_DATA_DIR` 数据、管理 GitHub Actions OIDC 上传规则、配置与试跑（`dry_run`）/发布（`publish`）/删除自定义静态站标签页 | `config.write`（仅限人类管理员本人） |
 | `config` | 更新项目策略、Manager 规则、项目 Skill 库、项目电脑叠加环境、控制定时计划与通知订阅，查看或仅新增项目凭据占位（永不读出或覆写已有密钥） | `config.write`、`roles.edit`、`schedules.manage` |
 
 **强制安全红线（控制面执行）**：

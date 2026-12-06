@@ -1,6 +1,6 @@
 /* Personal Agent API Tokens & Skill page styles — references shared shell.css tokens only. */
 .agent-tokens-layout { display: grid; gap: var(--space-5); max-width: var(--content-max); }
-.agent-tokens-intro h1 { margin: 0 0 var(--space-2); font-size: var(--font-size-title); }
+.agent-tokens-intro h2 { margin: 0 0 var(--space-2); font-size: var(--font-size-4); }
 .agent-tokens-intro p { margin: 0 0 var(--space-4); }
 
 .agent-token-reveal { border-color: var(--color-warning-border); background: var(--color-warning-bg); }
@@ -16,11 +16,12 @@
 .agent-token-field input, .agent-token-field select { width: 100%; padding: var(--space-2) var(--space-3); border: 1px solid var(--color-border); border-radius: var(--radius-control); background: var(--color-surface); color: var(--color-text); }
 .agent-token-fieldset { margin: 0; padding: var(--space-4); border: 1px solid var(--color-border); border-radius: var(--radius-3); display: grid; gap: var(--space-3); }
 .agent-token-fieldset legend { padding: 0 var(--space-2); font-size: var(--font-size-label); font-weight: 600; color: var(--color-text); }
-.agent-token-check { display: flex; align-items: flex-start; gap: var(--space-3); cursor: pointer; }
-.agent-token-check input { margin-top: 3px; flex: none; }
-.agent-token-check-copy { display: grid; gap: 2px; font-size: var(--font-size-label); }
+.agent-token-check { display: flex; flex-direction: row; align-items: flex-start; gap: var(--space-3); cursor: pointer; color: var(--color-text); }
+.agent-token-check input[type=checkbox] { width: auto; min-width: 0; margin: 3px 0 0; padding: 0; flex: none; }
+.agent-token-check-copy { display: grid; gap: 2px; font-size: var(--font-size-label); color: var(--color-text); }
 .agent-token-projects { display: flex; flex-wrap: wrap; gap: var(--space-2); }
-.agent-token-project-chip { display: inline-flex; align-items: center; gap: var(--space-2); padding: var(--space-2) var(--space-3); border: 1px solid var(--color-border); border-radius: var(--radius-control); background: var(--color-surface-alt); font-size: var(--font-size-1); cursor: pointer; }
+.agent-token-project-chip { display: inline-flex; flex-direction: row; align-items: center; gap: var(--space-2); padding: var(--space-2) var(--space-3); border: 1px solid var(--color-border); border-radius: var(--radius-control); background: var(--color-surface-alt); font-size: var(--font-size-1); color: var(--color-text); cursor: pointer; }
+.agent-token-project-chip input[type=checkbox] { width: auto; min-width: 0; margin: 0; padding: 0; flex: none; }
 
 .agent-token-list { display: grid; gap: var(--space-3); }
 .agent-token-row { display: flex; align-items: flex-start; justify-content: space-between; gap: var(--space-4); border: 1px solid var(--color-border); border-radius: var(--radius-3); padding: var(--space-4); }
