@@ -71,6 +71,8 @@ const writeLevels: Record<string, Ceiling> = {
   labels: 'issue',
   issue: 'issue',
   actions_rerun: 'issue',
+  workflow_dispatch: 'issue',
+  board_data: 'read',
   code: 'develop',
   pull_request: 'develop',
   release_notes: 'read',

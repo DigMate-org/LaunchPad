@@ -1,6 +1,7 @@
 import type { Store } from '../storage/database.js';
 import { fail, HttpError, object, randomId, type Json } from '../core/security.js';
 import { effectiveRepositories } from '../identity/authorization.js';
+import { defaultLimits } from '../schedules/types.js';
 import type { ManagementService } from '../management/service.js';
 import { validate } from '../management/catalog.js';
 import { sameRepositoryName } from '../management/repository-name.js';
@@ -422,6 +423,45 @@ export class AgentApiService {
         });
       }
 
+      case 'board_task_data_rules_list': {
+        const projectId = this.resolveProjectId(auth, args.project);
+        return this.management.query(auth.actor, {
+          operation: 'list_board_task_data_rules',
+          target: { project_id: projectId },
+          arguments: {},
+        });
+      }
+
+      case 'board_task_data_rule_save': {
+        const projectId = this.resolveProjectId(auth, args.project);
+        const { project: _p, expected_revision: rev, idempotency_key: _k, ...cmdArgs } = args;
+        return this.submitCommand(
+          auth,
+          'board.task_data_rule.save',
+          { project_id: projectId },
+          cmdArgs,
+          { expectedRevision: typeof rev === 'string' ? rev : undefined, idempotencyKey },
+        );
+      }
+
+      case 'board_task_data_rule_delete': {
+        const projectId = this.resolveProjectId(auth, args.project);
+        const { project: _p, idempotency_key: _k, ...cmdArgs } = args;
+        return this.submitCommand(auth, 'board.task_data_rule.delete', { project_id: projectId }, cmdArgs, { idempotencyKey });
+      }
+
+      case 'board_task_data_writes_list': {
+        const projectId = this.resolveProjectId(auth, args.project);
+        return this.management.query(auth.actor, {
+          operation: 'list_board_task_data_writes',
+          target: { project_id: projectId },
+          arguments: {
+            ...(args.offset !== undefined ? { offset: args.offset } : {}),
+            ...(args.limit !== undefined ? { limit: args.limit } : {}),
+          },
+        });
+      }
+
       case 'board_extensions_list': {
         const projectId = this.resolveProjectId(auth, args.project);
         return this.management.query(auth.actor, {
@@ -704,6 +744,85 @@ export class AgentApiService {
           { project_id: projectId },
           { id: args.id, revision: args.revision },
           { idempotencyKey },
+        );
+      }
+
+      case 'schedule_save': {
+        const projectId = this.resolveProjectId(auth, args.project);
+        const isUpdate = typeof args.id === 'string' && args.id.trim().length > 0;
+        const operation = isUpdate ? 'schedule.update' : 'schedule.register';
+        const rawPlan = args.plan && typeof args.plan === 'object' && !Array.isArray(args.plan)
+          ? (args.plan as Record<string, any>)
+          : {};
+        const kind = rawPlan.kind === 'personal' ? 'personal' : 'project';
+        const plan = {
+          actor_id: kind === 'personal' ? 'self' : 'auto',
+          owner_id: 'self',
+          maintainer_id: 'self',
+          parameters: {},
+          start_at: Date.now(),
+          enabled: true,
+          misfire: 'skip',
+          grace_ms: 60_000,
+          ...rawPlan,
+          limits: {
+            ...defaultLimits,
+            ...(rawPlan.limits && typeof rawPlan.limits === 'object' ? rawPlan.limits : {}),
+          },
+        };
+        const cmdArgs = isUpdate
+          ? { id: args.id, revision: args.revision, plan }
+          : { plan };
+        return this.submitCommand(
+          auth,
+          operation,
+          { project_id: projectId },
+          cmdArgs,
+          { expectedRevision: typeof args.expected_revision === 'string' ? args.expected_revision : undefined, idempotencyKey },
+        );
+      }
+
+      case 'event_trigger_list': {
+        const projectId = this.resolveProjectId(auth, args.project);
+        const view = typeof args.view === 'string' ? args.view : 'triggers';
+        return this.management.query(auth.actor, {
+          operation: view === 'runs' ? 'list_event_trigger_runs' : 'list_event_triggers',
+          target: { project_id: projectId },
+          arguments: {
+            ...(args.trigger_id !== undefined ? { trigger_id: args.trigger_id } : {}),
+            ...(args.offset !== undefined ? { offset: args.offset } : {}),
+            ...(args.limit !== undefined ? { limit: args.limit } : {}),
+          },
+        });
+      }
+
+      case 'event_trigger_save': {
+        const projectId = this.resolveProjectId(auth, args.project);
+        const { project: _p, expected_revision: rev, idempotency_key: _k, ...cmdArgs } = args;
+        return this.submitCommand(
+          auth,
+          'event_trigger.save',
+          { project_id: projectId },
+          cmdArgs,
+          { expectedRevision: typeof rev === 'string' ? rev : undefined, idempotencyKey },
+        );
+      }
+
+      case 'event_trigger_control': {
+        const projectId = this.resolveProjectId(auth, args.project);
+        const action = String(args.action);
+        if (!['pause', 'resume', 'delete'].includes(action)) {
+          fail(400, 'invalid_management_arguments', 'action');
+        }
+        return this.submitCommand(
+          auth,
+          `event_trigger.${action}`,
+          { project_id: projectId },
+          {
+            id: args.id,
+            ...(args.revision !== undefined ? { revision: args.revision } : {}),
+          },
+          { expectedRevision: typeof args.expected_revision === 'string' ? args.expected_revision : undefined, idempotencyKey },
         );
       }
 

@@ -421,6 +421,39 @@ async function matchRestAlias(
     };
   }
 
+  const taskDataRuleMatch = /^\/board\/task-data-rules(?:\/([^/]+))?$/.exec(tail);
+  if (taskDataRuleMatch) {
+    const ruleId = taskDataRuleMatch[1] ? decodeSegment(taskDataRuleMatch[1]!, 'rule_id') : undefined;
+    if (!ruleId) {
+      if (method === 'GET') return { tool: 'board_task_data_rules_list', args: { project } };
+      if (method === 'POST' || method === 'PUT') {
+        const body = await readJsonBody(req, maxBody, false);
+        return { tool: 'board_task_data_rule_save', args: { ...body, project }, ...(method === 'POST' ? { createdStatus: 201 } : {}) };
+      }
+      fail(405, 'method_not_allowed');
+    }
+    if (method === 'PUT') {
+      const body = await readJsonBody(req, maxBody, false);
+      return { tool: 'board_task_data_rule_save', args: { ...body, project, id: ruleId } };
+    }
+    if (method === 'DELETE') {
+      return { tool: 'board_task_data_rule_delete', args: { project, id: ruleId } };
+    }
+    fail(405, 'method_not_allowed');
+  }
+
+  if (tail === '/board/task-data-writes') {
+    if (method !== 'GET') fail(405, 'method_not_allowed');
+    return {
+      tool: 'board_task_data_writes_list',
+      args: {
+        project,
+        ...(parseIntParam(url, 'offset') !== undefined ? { offset: parseIntParam(url, 'offset') } : {}),
+        ...(parseIntParam(url, 'limit') !== undefined ? { limit: parseIntParam(url, 'limit') } : {}),
+      },
+    };
+  }
+
   if (tail === '/board/extensions') {
     if (method !== 'GET') fail(405, 'method_not_allowed');
     return { tool: 'board_extensions_list', args: { project } };
@@ -535,20 +568,91 @@ async function matchRestAlias(
     };
   }
 
-  if (tail === '/schedules') {
-    if (method !== 'GET') fail(405, 'method_not_allowed');
-    const view = url.searchParams.get('view') || undefined;
-    const schedule_id = url.searchParams.get('schedule_id') || undefined;
+  const scheduleMatch = /^\/schedules(?:\/([^/]+)(?:\/(pause|resume|delete|run-now))?)?$/.exec(tail);
+  if (scheduleMatch) {
+    const scheduleId = scheduleMatch[1] ? decodeSegment(scheduleMatch[1]!, 'schedule_id') : undefined;
+    const action = scheduleMatch[2];
+    if (!scheduleId) {
+      if (method === 'GET') {
+        const view = url.searchParams.get('view') || undefined;
+        const schedule_id = url.searchParams.get('schedule_id') || undefined;
+        return {
+          tool: 'schedules_list',
+          args: {
+            project,
+            ...(view ? { view } : {}),
+            ...(schedule_id ? { schedule_id } : {}),
+            ...(parseIntParam(url, 'offset') !== undefined ? { offset: parseIntParam(url, 'offset') } : {}),
+            ...(parseIntParam(url, 'limit') !== undefined ? { limit: parseIntParam(url, 'limit') } : {}),
+          },
+        };
+      }
+      if (method === 'POST' || method === 'PUT') {
+        const body = await readJsonBody(req, maxBody, false);
+        return { tool: 'schedule_save', args: { ...body, project }, ...(method === 'POST' ? { createdStatus: 201 } : {}) };
+      }
+      fail(405, 'method_not_allowed');
+    }
+    if (!action) {
+      if (method === 'PUT') {
+        const body = await readJsonBody(req, maxBody, false);
+        return { tool: 'schedule_save', args: { ...body, project, id: scheduleId } };
+      }
+      fail(405, 'method_not_allowed');
+    }
+    if (method !== 'POST') fail(405, 'method_not_allowed');
+    const body = await readJsonBody(req, maxBody, false);
     return {
-      tool: 'schedules_list',
+      tool: 'schedule_control',
       args: {
+        ...body,
         project,
-        ...(view ? { view } : {}),
-        ...(schedule_id ? { schedule_id } : {}),
-        ...(parseIntParam(url, 'offset') !== undefined ? { offset: parseIntParam(url, 'offset') } : {}),
-        ...(parseIntParam(url, 'limit') !== undefined ? { limit: parseIntParam(url, 'limit') } : {}),
+        target_kind: typeof body.target_kind === 'string' ? body.target_kind : 'schedule',
+        action,
+        id: scheduleId,
       },
     };
+  }
+
+  const eventTriggerMatch = /^\/event-triggers(?:\/([^/]+)(?:\/(pause|resume|delete))?)?$/.exec(tail);
+  if (eventTriggerMatch) {
+    const triggerId = eventTriggerMatch[1] ? decodeSegment(eventTriggerMatch[1]!, 'trigger_id') : undefined;
+    const action = eventTriggerMatch[2];
+    if (!triggerId) {
+      if (method === 'GET') {
+        const view = url.searchParams.get('view') || undefined;
+        const trigger_id = url.searchParams.get('trigger_id') || undefined;
+        return {
+          tool: 'event_trigger_list',
+          args: {
+            project,
+            ...(view ? { view } : {}),
+            ...(trigger_id ? { trigger_id } : {}),
+            ...(parseIntParam(url, 'offset') !== undefined ? { offset: parseIntParam(url, 'offset') } : {}),
+            ...(parseIntParam(url, 'limit') !== undefined ? { limit: parseIntParam(url, 'limit') } : {}),
+          },
+        };
+      }
+      if (method === 'POST' || method === 'PUT') {
+        const body = await readJsonBody(req, maxBody, false);
+        return { tool: 'event_trigger_save', args: { ...body, project }, ...(method === 'POST' ? { createdStatus: 201 } : {}) };
+      }
+      fail(405, 'method_not_allowed');
+    }
+    if (!action) {
+      if (method === 'PUT') {
+        const body = await readJsonBody(req, maxBody, false);
+        return { tool: 'event_trigger_save', args: { ...body, project, id: triggerId } };
+      }
+      if (method === 'DELETE') {
+        const body = await readJsonBody(req, DEFAULT_MAX_BODY, true);
+        return { tool: 'event_trigger_control', args: { ...body, project, action: 'delete', id: triggerId } };
+      }
+      fail(405, 'method_not_allowed');
+    }
+    if (method !== 'POST') fail(405, 'method_not_allowed');
+    const body = await readJsonBody(req, DEFAULT_MAX_BODY, true);
+    return { tool: 'event_trigger_control', args: { ...body, project, action, id: triggerId } };
   }
 
   if (tail === '/usage') {

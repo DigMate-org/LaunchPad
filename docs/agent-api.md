@@ -25,8 +25,8 @@ Launchpad 提供面向外部 AI Agent（Claude Code、Codex、Cursor、Antigravi
 | `read` | 只读查询：项目列表与生效配置、任务/运行/日志、知识搜索与读取、Skill 列表、仓库概览/目标、项目电脑状态、定时列表、用量与审计 | `tasks.read`、`knowledge.read`、`audit.read` |
 | `tasks` | 创建与控制任务（暂停/取消/重试/改优先级/补充指令/改合同/关联），管理仓库概览目标、不足项状态与触发只读看护评估 | `tasks.write`、`tasks.manage_own` |
 | `knowledge` | 按精确版本创建、更新、删除或恢复项目知识文件（自动脱敏已登记凭据） | `knowledge.write` |
-| `board` | 查看与修改公开看板配置、读写/删除 `$BOARD_SCRIPTS_DIR` 脚本与 `$BOARD_DATA_DIR` 数据、管理 GitHub Actions OIDC 上传规则、配置与试跑（`dry_run`）/发布（`publish`）/删除自定义静态站标签页 | `config.write`（仅限人类管理员本人） |
-| `config` | 更新项目策略、Manager 规则、项目 Skill 库、项目电脑叠加环境、控制定时计划与通知订阅，查看或仅新增项目凭据占位（永不读出或覆写已有密钥） | `config.write`、`roles.edit`、`schedules.manage` |
+| `board` | 查看与修改公开看板配置、读写/删除 `$BOARD_SCRIPTS_DIR` 脚本与 `$BOARD_DATA_DIR` 数据、管理 GitHub Actions OIDC 上传规则与 AI 任务看板数据写入规则、配置与试跑（`dry_run`）/发布（`publish`）/删除自定义静态站标签页 | `config.write`（仅限人类管理员本人） |
+| `config` | 更新项目策略、Manager 规则、项目 Skill 库、项目电脑叠加环境、创建/更新/控制定时计划、项目事件触发 AI 任务规则与通知订阅，查看或仅新增项目凭据占位（永不读出或覆写已有密钥） | `config.write`、`roles.edit`、`schedules.manage` |
 
 **强制安全红线（控制面执行）**：
 - 令牌权限永不大于持有者**当前实时有效权限**；一旦持有者账号被停用、GitHub 仓库权限失效或令牌被撤销/过期，接口立即返回 `401` 或 `403`。
@@ -142,6 +142,10 @@ python3 ~/.agents/skills/launchpad/scripts/launchpad.py tools
 | `PUT /api/agent/v1/projects/:project/board/oidc-rules` | `board_oidc_rule_save` | `board` |
 | `DELETE /api/agent/v1/projects/:project/board/oidc-rules/:ruleId` | `board_oidc_rule_delete` | `board` |
 | `GET /api/agent/v1/projects/:project/board/oidc-uploads` | `board_oidc_uploads_list` | `board` |
+| `GET /api/agent/v1/projects/:project/board/task-data-rules` | `board_task_data_rules_list` | `board` |
+| `PUT /api/agent/v1/projects/:project/board/task-data-rules` | `board_task_data_rule_save` | `board` |
+| `DELETE /api/agent/v1/projects/:project/board/task-data-rules/:ruleId` | `board_task_data_rule_delete` | `board` |
+| `GET /api/agent/v1/projects/:project/board/task-data-writes` | `board_task_data_writes_list` | `board` |
 | `GET /api/agent/v1/projects/:project/board/extensions` | `board_extensions_list` | `board` |
 | `GET /api/agent/v1/projects/:project/board/extensions/:slug` | `board_extension_get` | `board` |
 | `PUT /api/agent/v1/projects/:project/board/extensions/:slug` | `board_extension_save` | `board` |
@@ -154,6 +158,11 @@ python3 ~/.agents/skills/launchpad/scripts/launchpad.py tools
 | `POST /api/agent/v1/projects/:project/secrets` | `secrets_add` | `config` |
 | `GET /api/agent/v1/projects/:project/skills` | `skills_list` | `read` |
 | `GET /api/agent/v1/projects/:project/schedules` | `schedules_list` | `read` |
+| `PUT /api/agent/v1/projects/:project/schedules` | `schedule_save` | `config` |
+| `POST /api/agent/v1/projects/:project/schedules/:id/:action` | `schedule_control` | `config` |
+| `GET /api/agent/v1/projects/:project/event-triggers` | `event_trigger_list` | `read` |
+| `PUT /api/agent/v1/projects/:project/event-triggers` | `event_trigger_save` | `config` |
+| `POST /api/agent/v1/projects/:project/event-triggers/:id/:action` | `event_trigger_control` | `config` |
 | `GET /api/agent/v1/projects/:project/usage` | `usage_get` | `read` |
 | `GET /api/agent/v1/projects/:project/audit` | `audit_list` | `read` |
 

@@ -390,6 +390,40 @@ test('project board UI renders board data storage ($BOARD_DATA_DIR), GitHub Acti
         }],
       }];
     }
+    if (method === 'GET' && path === '/api/repositories/101/board/task-data-rules') {
+      return [200, {
+        allowed_extensions: ['.json', '.md', '.txt'],
+        default_extensions: ['.json', '.md'],
+        limits: { max_rules_per_repo: 20, default_max_file_bytes: 2 * 1024 * 1024 },
+        rules: [{
+          id: 'btdr_1',
+          name: 'GAIA AI Diagnosis',
+          enabled: true,
+          path_prefix: 'gaia-analysis',
+          allowed_extensions: ['.json', '.md'],
+          allow_overwrite: true,
+          max_file_bytes: 1024 * 1024,
+          trigger_extensions: ['bench'],
+          last_used_at: Date.parse('2026-12-06T08:00:00Z'),
+        }],
+      }];
+    }
+    if (method === 'GET' && path.startsWith('/api/repositories/101/board/task-data-writes')) {
+      return [200, {
+        writes: [{
+          id: 'btw_1',
+          rule_id: 'btdr_1',
+          rule_name: 'GAIA AI Diagnosis',
+          task_id: 'task-gaia-001',
+          path: 'gaia-analysis/latest.json',
+          bytes: 512,
+          status: 'written',
+          error_code: null,
+          triggered_extensions: ['bench'],
+          created_at: '2026-12-06T08:00:00Z',
+        }],
+      }];
+    }
     return [200, {}];
   });
 
@@ -413,4 +447,63 @@ test('project board UI renders board data storage ($BOARD_DATA_DIR), GitHub Acti
   assert.match(text, /\.github\/workflows\/bench\.yml/);
   assert.match(text, /bench\/run-42\.json/);
   assert.match(text, /Run #888123/);
+  assert.match(text, /AI 任务看板数据写入规则/);
+  assert.match(text, /GAIA AI Diagnosis/);
+  assert.match(text, /gaia-analysis\/latest\.json/);
+});
+
+test('event triggers UI renders triggers, guardrails, and run ledger with #/tasks/:id links', async () => {
+  const page = loadConsole(['static/app.js', 'static/views.js', 'static/project.js', 'static/event-triggers.js'], (method, path) => {
+    if (method === 'GET' && path === '/api/repositories/101/board/task-data-rules') {
+      return [200, { rules: [{ id: 'btdr_1', name: 'GAIA AI', path_prefix: 'gaia-analysis' }] }];
+    }
+    return [200, {}];
+  });
+  const host = page.run(`(() => {
+    const panel = element('div', '');
+    $('project-page').replaceChildren(panel);
+    renderEventTriggerEditor(panel, {
+      project: '101',
+      read: async (op) => {
+        if (op === 'list_event_triggers') {
+          return {
+            revision: 'rev-1',
+            triggers: [{
+              id: 'et_1',
+              name: 'GAIA-165 Daily Diagnosis',
+              state: 'active',
+              revision: 1,
+              spec: {
+                name: 'GAIA-165 Daily Diagnosis',
+                event: 'workflow_run',
+                filters: { workflow: 'bench.yml', branch: 'bench-nullius', conclusions: ['success', 'failure'] },
+                guardrails: { exclude_bot_dispatched: true, cooldown_ms: 60000, max_runs_per_day: 10 },
+                task: { instruction: 'Analyze GAIA', writes: ['workflow_dispatch', 'board_data'] },
+              },
+              latest_run: { status: 'created', reason: null, created_at: '2026-12-06T08:00:00Z' },
+            }],
+          };
+        }
+        return {
+          revision: 'rev-1',
+          runs: [
+            { id: 'etr_1', event_type: 'workflow_run', status: 'created', task_id: 'task-12345678', reason: null, created_at: '2026-12-06T08:00:00Z' },
+            { id: 'etr_2', event_type: 'workflow_run', status: 'skipped_bot_dispatched', task_id: null, reason: 'bot_dispatched', created_at: '2026-12-06T08:05:00Z' },
+          ],
+        };
+      },
+      command: async () => {},
+      busy: () => false,
+      invalidate: () => false,
+      active: () => true,
+    });
+    return panel;
+  })()`);
+  await settle();
+  await settle();
+  const txt = textOf(host);
+  assert.match(txt, /事件触发 AI 任务/);
+  assert.match(txt, /GAIA-165 Daily Diagnosis/);
+  assert.match(txt, /已防递归跳过/);
+  assert.match(txt, /查看任务 task-123/);
 });

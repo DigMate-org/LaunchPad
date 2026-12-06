@@ -17,6 +17,10 @@ import { behaviorPath, projectLabels } from '../rules/service.js';
 import { reviewLanguage } from '../github/text.js';
 import { covers, projectCeiling, ceilingMessage } from '../projects/ceiling.js';
 import type { ReviewOverlapReport } from '../review/pr-overlap.js';
+import type { PublicBoards } from '../public-board/service.js';
+import { executeTaskBoardDataWrite } from '../public-board/task-data.js';
+import { executeTaskWorkflowDispatch } from './workflow-dispatch.js';
+import { evaluateBoardDataUploadedTriggers } from '../triggers/engine.js';
 
 /** A task's github_write route (#1540): the task's live tier covers it, unless a scheduled check's Issue flag decides it. */
 export function taskWriteAllowed(store: Store, task: Row, check: WriteCheck): boolean {
@@ -674,12 +678,23 @@ export function grantedTaskWrite(
   guard: () => Promise<void>,
   apiUrl?: string,
   getWorkspace?: () => Workspace | undefined,
-  options?: { onPullRequestWritten?: (event: { method: string; path: string; result: any }) => void },
+  options?: {
+    boards?: PublicBoards;
+    onPullRequestWritten?: (event: { method: string; path: string; result: any }) => void;
+  },
 ) {
   const scope = 'task:' + publicationScope(task);
   return async (name: string, args: any) => {
     const effective = effectiveWrites(store, task);
-    const write = name === 'post_review' ? 'review' : name === 'rerun_failed_run' ? 'actions_rerun' : 'github';
+    const write = name === 'post_review'
+      ? 'review'
+      : name === 'rerun_failed_run'
+        ? 'actions_rerun'
+        : name === 'dispatch_workflow'
+          ? 'workflow_dispatch'
+          : name === 'write_board_data'
+            ? 'board_data'
+            : 'github';
     // Why the write is not held: not granted, above the ceiling or above a source's tier, one rule for every tool (#1540).
     // A delivery the task was granted (a rerun, a bot PR) waits for its permission instead of ending as a report.
     const refused = (missingWrite = write) => {
@@ -700,12 +715,50 @@ export function grantedTaskWrite(
       return refused();
     }
 
+    // write_board_data writes strictly to Launchpad's own $BOARD_DATA_DIR under admin-configured Task Board Data Rules
+    // and never touches GitHub, so it is governed by its own grant/rule boundary rather than the GitHub comment ceiling.
+    if (name === 'write_board_data') {
+      return executeTaskBoardDataWrite({
+        store,
+        task,
+        boardDirectory: options?.boards?.directory,
+        args,
+        pokeExtensions: () => options?.boards?.pokeExtensions(),
+        onUploaded: notice => {
+          evaluateBoardDataUploadedTriggers(store, {
+            repository_id: notice.repository_id,
+            upload_id: notice.upload_id,
+            source: 'task',
+            rule_id: notice.rule_id,
+            rule_name: notice.rule_name,
+            paths: notice.paths,
+            total_bytes: notice.bytes,
+            sha256: notice.sha256,
+            task_id: notice.task_id,
+            source_trigger_id: notice.source_trigger_id,
+            created_at_ms: notice.created_at_ms,
+          });
+        },
+      });
+    }
+
     const ceiling = projectCeiling(store, String(task.repository_id));
     if (!covers(ceiling, 'comment')) {
       return { error: 'capability_ceiling', needed: 'comment', ceiling, detail: ceilingMessage('comment', ceiling) };
     }
 
     const repository = store.get('SELECT * FROM repositories WHERE id=?', task.repository_id)!;
+    if (name === 'dispatch_workflow') {
+      return executeTaskWorkflowDispatch({
+        store,
+        task,
+        repository,
+        redactor,
+        guard,
+        apiUrl,
+        args,
+      });
+    }
     const workspace = getWorkspace?.();
     if (name === 'github_write') {
       // Without full github write, an assignee change on the task's own object is checked first: it needs no pull request

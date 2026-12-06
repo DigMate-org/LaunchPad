@@ -18,6 +18,77 @@ export const BOARD_DATA_LIMITS = {
   max_gzip_scan_bytes: 32 * 1024 * 1024,
 } as const;
 
+export const BOARD_OIDC_ALLOWED_EVENTS = [
+  'push',
+  'schedule',
+  'workflow_dispatch',
+  'repository_dispatch',
+  'release',
+  'workflow_run',
+  'merge_group',
+] as const;
+
+export type BoardOidcAllowedEvent = (typeof BOARD_OIDC_ALLOWED_EVENTS)[number];
+
+export const BOARD_OIDC_DEFAULT_EVENTS: readonly BoardOidcAllowedEvent[] = [
+  'push',
+  'schedule',
+  'workflow_dispatch',
+  'release',
+];
+
+export const BOARD_OIDC_LIMITS = {
+  max_rules_per_repo: 20,
+  max_name_length: 80,
+  max_workflow_length: 180,
+  max_refs_per_rule: 16,
+  max_ref_length: 160,
+  max_environment_length: 120,
+  max_trigger_extensions: 12,
+  min_file_bytes: 1024,
+  max_file_bytes: BOARD_DATA_LIMITS.max_file_bytes,
+  max_uploads_per_repo_hour: 120,
+  max_uploads_per_rule_hour: 60,
+  max_uploads_retained_per_repo: 200,
+  max_token_lifetime_seconds: 600,
+  clock_tolerance_seconds: 60,
+} as const;
+
+/**
+ * Strictly non-executable data extensions permitted for AI task writes into `$BOARD_DATA_DIR`.
+ * Never allow HTML/JS/CSS/SVG/WASM/shell/script/archive assets from automated task writes.
+ */
+export const BOARD_TASK_DATA_ALLOWED_EXTENSIONS = [
+  '.json',
+  '.md',
+  '.txt',
+  '.csv',
+  '.tsv',
+  '.yaml',
+  '.yml',
+  '.jsonl',
+  '.ndjson',
+] as const;
+
+export type BoardTaskDataAllowedExtension = (typeof BOARD_TASK_DATA_ALLOWED_EXTENSIONS)[number];
+
+export const BOARD_TASK_DATA_DEFAULT_EXTENSIONS: readonly BoardTaskDataAllowedExtension[] = [
+  '.json',
+  '.md',
+];
+
+export const BOARD_TASK_DATA_LIMITS = {
+  max_rules_per_repo: 20,
+  max_name_length: 80,
+  max_trigger_extensions: 12,
+  min_file_bytes: 1024,
+  max_file_bytes: BOARD_DATA_LIMITS.max_file_bytes,
+  default_max_file_bytes: 2 * 1024 * 1024,
+  max_writes_per_task: 60,
+  max_writes_per_repo_hour: 120,
+  max_writes_retained_per_repo: 200,
+} as const;
+
 export interface BoardDataEntry {
   path: string;
   bytes: number;

@@ -2,6 +2,8 @@ import { assertRequestPullRequest, isRequestedTask } from '../tasks/pull-request
 import { checkpoint } from '../tasks/checkpoint.js';
 import { resumeParentTasks } from '../tasks/children.js';
 import { hasActiveEventSubscriptions, nextEventSubscriptionTimeout, onSubscriptionWake, resumeExpiredEventSubscriptions } from '../tasks/event-subscriptions.js';
+import { onEventTriggerTaskCreated } from '../triggers/engine.js';
+import type { PublicBoards } from '../public-board/service.js';
 import { taskReadScopes } from '../tasks/management.js';
 import { claimQueuedTask, preemptedCode } from '../tasks/priority.js';
 import { resumeCoordinatedTasks, coordinationApi } from '../tasks/coordination.js';
@@ -133,6 +135,7 @@ export class TaskEngine {
   readonly botPrWake: BotPrWakeScanner;
   // Decides the Manager events in the background; a decided event's new tasks start on the next tick.
   readonly dispatcher: Dispatcher;
+  boards?: PublicBoards;
   constructor(readonly store: Store, readonly manager: Manager, readonly githubUrl?: string, readonly gitCache?: GitCache, readonly evaluate = evaluateDelivery) {
     this.rules = new RuleService(store, manager, githubUrl);
     this.obsolete = new ObsoleteSweep(store);
@@ -155,6 +158,7 @@ export class TaskEngine {
     const paused = Number(this.store.get(`SELECT count(*) n FROM tasks WHERE ${engineKinds} AND status='queued' AND error_code=?`, maintenancePaused)?.n ?? 0);
     if (paused) console.log(`[engine] ${paused} task(s) paused for maintenance continue now (#1463)`);
     onSubscriptionWake(() => this.tick());
+    onEventTriggerTaskCreated(() => this.tick());
     this.timer = setInterval(() => this.tick(), 1000);
     this.tick();
     this.dispatcher.start();
@@ -491,6 +495,7 @@ export class TaskEngine {
       if (requestMode) {
         await runRequest(this.store, this.manager, task, redactor, guard, log, this.githubUrl, this.gitCache, {
           rules: this.rules,
+          boards: this.boards,
           evaluate: this.evaluate,
           releaseWorkspace: ws => this.release(ws, task),
           onReviewPublished: async (gh, publishedTask, publishedInput, publishedResult) => {

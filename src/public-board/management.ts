@@ -6,8 +6,18 @@ import { configuredRedactor } from '../core/redaction.js';
 import { fail, type Json } from '../core/security.js';
 import {
   BOARD_CONFIG_LIMITS,
+  BOARD_MANAGEMENT_COMMANDS,
+  BOARD_MANAGEMENT_COMMAND_SET,
+  BOARD_MANAGEMENT_QUERIES,
+  BOARD_MANAGEMENT_QUERY_SET,
   readProjectBoardSettings,
 } from './config.js';
+export {
+  BOARD_MANAGEMENT_COMMANDS,
+  BOARD_MANAGEMENT_COMMAND_SET,
+  BOARD_MANAGEMENT_QUERIES,
+  BOARD_MANAGEMENT_QUERY_SET,
+};
 import {
   boardOriginView,
   boardStatus,
@@ -48,36 +58,14 @@ import {
   listBoardOidcUploads,
   updateBoardOidcRule,
 } from './oidc.js';
+import {
+  buildBoardTaskDataConfigView,
+  createBoardTaskDataRule,
+  deleteBoardTaskDataRule,
+  listBoardTaskDataWrites,
+  updateBoardTaskDataRule,
+} from './task-data.js';
 import type { PublicBoards } from './service.js';
-
-export const BOARD_MANAGEMENT_QUERIES = [
-  'get_board_config',
-  'list_board_scripts',
-  'read_board_script',
-  'list_board_data',
-  'read_board_data',
-  'list_board_oidc_rules',
-  'list_board_oidc_uploads',
-  'list_board_extensions',
-  'get_board_extension',
-  'list_board_extension_runs',
-] as const;
-
-export const BOARD_MANAGEMENT_COMMANDS = [
-  'board.settings.update',
-  'board.script.save',
-  'board.script.delete',
-  'board.data.save',
-  'board.data.delete',
-  'board.oidc_rule.save',
-  'board.oidc_rule.delete',
-  'board.extension.save',
-  'board.extension.run',
-  'board.extension.delete',
-] as const;
-
-export const BOARD_MANAGEMENT_QUERY_SET = new Set<string>(BOARD_MANAGEMENT_QUERIES);
-export const BOARD_MANAGEMENT_COMMAND_SET = new Set<string>(BOARD_MANAGEMENT_COMMANDS);
 
 export function boardConsolePath(projectId: string): string {
   return `#/projects/${projectId}/board`;
@@ -282,6 +270,30 @@ export async function runBoardManagementQuery(
     } as unknown as Json;
   }
 
+  if (operation === 'list_board_task_data_rules') {
+    const view = buildBoardTaskDataConfigView(store, projectId);
+    return {
+      project_id: projectId,
+      project_name: fullName,
+      revision: projectRevision,
+      ...view,
+      console_path: consolePath,
+    } as unknown as Json;
+  }
+
+  if (operation === 'list_board_task_data_writes') {
+    const offset = Number.isSafeInteger(args.offset) && args.offset >= 0 ? args.offset : 0;
+    const limit = Number.isSafeInteger(args.limit) && args.limit >= 1 ? Math.min(100, args.limit) : 30;
+    const listed = listBoardTaskDataWrites(store, projectId, { offset, limit });
+    return {
+      project_id: projectId,
+      project_name: fullName,
+      revision: projectRevision,
+      ...listed,
+      console_path: consolePath,
+    } as unknown as Json;
+  }
+
   if (operation === 'list_board_extensions') {
     return {
       project_id: projectId,
@@ -418,6 +430,35 @@ export async function executeBoardManagementCommand(
     const ruleId = typeof args.id === 'string' ? args.id.trim() : '';
     if (!ruleId) return fail(400, 'invalid_management_arguments', 'id');
     const deleted = deleteBoardOidcRule(store, projectId, ruleId, user.id);
+    return {
+      ...deleted,
+      configuration_url: configUrl,
+    } as unknown as Json;
+  }
+
+  if (operation === 'board.task_data_rule.save') {
+    const ruleId = typeof args.id === 'string' ? args.id.trim() : '';
+    if (!ruleId) {
+      const created = createBoardTaskDataRule(store, projectId, args, user.id);
+      return {
+        created: true,
+        rule: created as unknown as Json,
+        configuration_url: configUrl,
+      };
+    }
+    const { id: _ignoredId, ...rest } = args;
+    const updated = updateBoardTaskDataRule(store, projectId, ruleId, rest, user.id);
+    return {
+      created: false,
+      rule: updated as unknown as Json,
+      configuration_url: configUrl,
+    };
+  }
+
+  if (operation === 'board.task_data_rule.delete') {
+    const ruleId = typeof args.id === 'string' ? args.id.trim() : '';
+    if (!ruleId) return fail(400, 'invalid_management_arguments', 'id');
+    const deleted = deleteBoardTaskDataRule(store, projectId, ruleId, user.id);
     return {
       ...deleted,
       configuration_url: configUrl,

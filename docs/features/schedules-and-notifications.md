@@ -42,3 +42,16 @@ launchpad 区分 **项目定时任务**、**飞书会话定时任务** 与 **事
 - **飞书目的地**：直接在编辑器中选择本人已绑定且可读本项目的私聊，或本人有权管理且范围覆盖本项目的飞书群；保存时自动登记，每次发送前都会重新核验绑定与项目权限。`list_schedule_destinations` 为每个目的地返回 `chat_id` 和 `name`（群名，或私聊对象的飞书名字；还没读到时为 `null`），管理助手按名称称呼会话，原样展示 `chat_id`，不当作密钥遮盖。
 - **聚合、静默时段与预览**：支持配置聚合窗口（合并短时间内的同类事件）、IANA 时区与静默时段（静默期告警顺延发送），并提供「假设此刻收到事件」的预计发送时间预览。
 - **发送记录与人工补发**：页面独立展示触发记录、通知发送明细与审计；网络波动会自动退避重试，结果不确定的项标记为 `unknown` 供人工核对后再决定是否显式补发。
+
+## 5. 项目事件触发 AI 任务（CI/Workflow 与看板数据事件）
+
+在项目的「定时与通知」（`#/projects/<id>/schedules`）页面下方「事件触发 AI 任务」区域（或经管理助手与 Agent API v1 `event_trigger_*` 工具），项目管理员可配置事件驱动的自动化诊断、复现与看板回写规则：
+
+- **支持事件源**：
+  - `workflow_run`（`completed`）：按 workflow 文件名/名称、分支通配符（如 `bench-*`）、结论集合（如 `["success", "failure"]`）与触发事件过滤。
+  - `workflow_job`（`completed`）：按 workflow、job 名称、分支通配符与结论过滤。
+  - `board_data.uploaded`：在 GitHub Actions OIDC 或 AI 任务向 `$BOARD_DATA_DIR` 成功写入文件后按路径前缀、规则 ID 与来源（`oidc` / `task`）触发（自动拦截同规则自递归）。
+- **防自递归、幂等去重与预算护栏**：每条规则按 `(trigger_id, dedup_key)` 持久化去重；默认开启 `exclude_bot_dispatched: true`，自动跳过由本仓 AI 任务或 bot `workflow_dispatch` 触发的运行（不影响人类手动触发的 `workflow_dispatch`）；同时提供冷却窗口 `cooldown_ms`、每日上限 `max_runs_per_day` 与并发重叠策略（`skip` / `queue`），所有跳过与触发回执均可在页面「最近触发记录」中追踪。
+- **最小权限窄授权与多轮受控重跑**：事件触发任务以项目服务身份运行，禁止自动授予代码写权限（`pull_request`），按需显式绑定两项窄写入权限：
+  - `workflow_dispatch`（需 `issue` 级能力上限，无需 `develop`）：通过 `dispatch_workflow` 工具仅允许触发规则白名单中的非通配符 workflow 与允许分支，并受不可变单任务次数预算（`max_dispatches`，1–20，默认 3）和幂等 `key` 约束；配合 `subscribe_event`（支持 `job_name`、`trigger_event`、`created_after` 过滤）释放执行槽位等待重跑完成，支持多轮诊断—重跑—收敛闭环。
+  - `board_data`（需人类项目管理员预先在「成员与集成 → 公开看板」配置 AI 任务看板数据写入规则）：通过 `write_board_data` 工具向限定 `path_prefix` 与非可执行数据扩展名写入分析产物，经 fail-closed 密钥/私钥/预签名 URL 扫描后落盘并立即触发关联自定义静态标签重建。

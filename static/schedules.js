@@ -297,6 +297,9 @@ async function renderSchedules(panel, project) {
   }
   syncPreset(true); syncFields(); updateMeta(); showReceipt();
   renderSubscriptionEditor(panel, {project,destinations,read,command,model:state.subscription,busy:()=>state.sending || !!state.envelope,invalidate:revoked,active:live});
+  if (typeof renderEventTriggerEditor === 'function') {
+    renderEventTriggerEditor(panel, { project, read, command, busy: () => state.sending || !!state.envelope, invalidate: revoked, active: live });
+  }
   const applyFailureNotice=()=>{ void state.subscription.applyFailureTemplate?.(); };
   const applyCustomCheck=()=>{
     name.value='项目定时任务'; kind.value='personal'; checkMode.value='default';

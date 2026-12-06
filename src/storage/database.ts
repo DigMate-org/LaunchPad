@@ -4,6 +4,9 @@ import { sharedModelStorage } from '../models/sharing.js';
 import { providerStorage } from '../models/providers.js';
 import { childTaskStorage } from '../tasks/children.js';
 import { eventSubscriptionStorage } from '../tasks/event-subscriptions.js';
+import { workflowDispatchStorage } from '../tasks/workflow-dispatch.js';
+import { boardTaskDataStorage } from '../public-board/task-data.js';
+import { eventTriggerStorage } from '../triggers/storage.js';
 import {longExecutionStorage} from '../roles/long-execution.js';
 import {priorityStorage} from '../tasks/priority.js';
 import {coordinationStorage} from '../tasks/coordination.js';
@@ -363,7 +366,7 @@ export class Store implements ReadStore {
         extension_id TEXT NOT NULL REFERENCES public_board_extensions(id) ON DELETE CASCADE,
         repository_id TEXT NOT NULL,
         mode TEXT NOT NULL CHECK(mode IN ('publish','dry_run')),
-        trigger_kind TEXT NOT NULL CHECK(trigger_kind IN ('webhook','schedule','manual','assistant','oidc_ingest')),
+        trigger_kind TEXT NOT NULL CHECK(trigger_kind IN ('webhook','schedule','manual','assistant','oidc_ingest','task_board_data')),
         trigger_ref TEXT,
         status TEXT NOT NULL CHECK(status IN ('queued','running','succeeded','failed','rejected')),
         started_at INTEGER,
@@ -431,7 +434,7 @@ export class Store implements ReadStore {
     const runsTableSql = String(this.get("SELECT sql FROM sqlite_master WHERE type='table' AND name='public_board_extension_runs'")?.sql || '');
     const hasLegacyVersions = this.hasTable('public_board_extension_versions');
     const hasLegacyExt = extCols.has('render_mode') || extCols.has('active_version') || !extCols.has('command') || !extCols.has('routing_mode');
-    const hasLegacyRuns = runCols.has('version') || !runsTableSql.includes("'oidc_ingest'");
+    const hasLegacyRuns = runCols.has('version') || !runsTableSql.includes("'task_board_data'");
     if (hasLegacyExt || hasLegacyVersions || hasLegacyRuns) {
       this.db.exec('PRAGMA foreign_keys = OFF;');
       try {
@@ -495,7 +498,7 @@ export class Store implements ReadStore {
                 extension_id TEXT NOT NULL REFERENCES public_board_extensions(id) ON DELETE CASCADE,
                 repository_id TEXT NOT NULL,
                 mode TEXT NOT NULL CHECK(mode IN ('publish','dry_run')),
-                trigger_kind TEXT NOT NULL CHECK(trigger_kind IN ('webhook','schedule','manual','assistant','oidc_ingest')),
+                trigger_kind TEXT NOT NULL CHECK(trigger_kind IN ('webhook','schedule','manual','assistant','oidc_ingest','task_board_data')),
                 trigger_ref TEXT,
                 status TEXT NOT NULL CHECK(status IN ('queued','running','succeeded','failed','rejected')),
                 started_at INTEGER,
@@ -579,6 +582,9 @@ export class Store implements ReadStore {
     coordinationStorage(this);
     childTaskStorage(this);
     eventSubscriptionStorage(this);
+    workflowDispatchStorage(this);
+    boardTaskDataStorage(this);
+    eventTriggerStorage(this);
     longExecutionStorage(this);
     roleStorage(this);
     // Task origin inheritance must remain available while another worker reopens this database.

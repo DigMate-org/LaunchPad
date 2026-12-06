@@ -3,13 +3,14 @@ import { fail, fields, object, randomId, type Json } from '../core/security.js';
 import { configuredRedactor } from '../core/redaction.js';
 import { validateSecretEnvironmentName } from '../projects/secrets.js';
 import { localParts, nextTime, parseCron } from '../schedules/time.js';
-import { BUILTIN_BOARD_TABS } from './config.js';
+import { BOARD_EXTENSION_LIMITS, BUILTIN_BOARD_TABS } from './config.js';
+export { BOARD_EXTENSION_LIMITS };
 import { independentBoardOrigin, resolveBoardNow } from './state.js';
 import { scanPublicBoardText, validateBoardRelativePath } from './security-scan.js';
 
 export type BoardExtensionRoutingMode = 'static' | 'spa';
 export type BoardExtensionRunMode = 'publish' | 'dry_run';
-export type BoardExtensionTriggerKind = 'webhook' | 'schedule' | 'manual' | 'assistant' | 'oidc_ingest';
+export type BoardExtensionTriggerKind = 'webhook' | 'schedule' | 'manual' | 'assistant' | 'oidc_ingest' | 'task_board_data';
 export type BoardExtensionRunStatus = 'queued' | 'running' | 'succeeded' | 'failed' | 'rejected';
 
 export interface BoardExtensionWebhookRule {
@@ -106,32 +107,6 @@ export interface BoardManifestExtensionEntry {
   last_error: string | null;
   app_path: string;
 }
-
-export const BOARD_EXTENSION_LIMITS = {
-  max_extensions_per_repo: 24,
-  slug_max_length: 32,
-  title_max_length: 64,
-  command_max_length: 500,
-  output_dir_max_length: 240,
-  default_timeout_seconds: 180,
-  min_timeout_seconds: 10,
-  max_timeout_seconds: 900,
-  default_cooldown_ms: 300_000,
-  min_cooldown_ms: 0,
-  max_cooldown_ms: 86_400_000,
-  default_max_output_bytes: 50 * 1024 * 1024,
-  min_max_output_bytes: 64 * 1024,
-  max_output_bytes_project_admin: 50 * 1024 * 1024,
-  max_output_bytes_super_admin: 200 * 1024 * 1024,
-  max_output_files: 5000,
-  max_single_output_file_bytes: 24 * 1024 * 1024,
-  max_state_bytes: 20 * 1024 * 1024,
-  max_state_files: 500,
-  max_webhooks_per_extension: 10,
-  max_paths_per_webhook: 32,
-  max_ssh_targets_per_extension: 16,
-  max_runs_retained_per_extension: 100,
-} as const;
 
 export const BOARD_EXTENSION_SLUG_RE = /^[a-z0-9][a-z0-9-]{0,31}$/;
 const RESERVED_SLUGS = new Set<string>(BUILTIN_BOARD_TABS);

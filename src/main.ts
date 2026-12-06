@@ -149,6 +149,7 @@ const boards = new PublicBoards(store, resolve(dirname(databasePath), 'public-bo
   manager,
   gitCache,
 }); boards.start();
+engine.boards = boards;
 const integrations = new IntegrationChecker(store, process.env.BOT_GITHUB_API_URL || undefined);
 const releases = new ReleaseService(store, process.env.BOT_GITHUB_API_URL); releases.start();
 const actionsFailures = new ActionsFailures(store, process.env.BOT_GITHUB_API_URL); actionsFailures.start();

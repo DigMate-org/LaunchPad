@@ -24,6 +24,9 @@ import { cancelTaskEventSubscription } from './event-subscriptions.js';
 import { resolvedTaskCandidate, storedInput, taskInput } from '../storage/payloads.js';
 import { summarizeTaskTitle } from './summary.js';
 import { developmentTaskEndpoint, taskEndpointDescription, taskEndpoints } from './endpoints.js';
+import { validateWorkflowDispatchPolicy, type TaskWorkflowDispatchPolicy } from './workflow-dispatch.js';
+import { getBoardTaskDataRule } from '../public-board/task-data.js';
+import { assertHumanBoardAdminActor } from '../public-board/management.js';
 
 export interface NormalizedTaskTarget {
   type: 'issue' | 'pr' | 'branch' | 'commit';
@@ -108,6 +111,20 @@ export class TaskCommands {
       if(caller&&caller.role!==config!.controller.role)fail(403,'grant_writes_manager_only');
       // A Manager never lends a write it does not hold itself: its permissions as issued to this run and as configured now.
       const live=config?.roles.find(r=>r.role_id===caller!.role)?.permissions,granter=[...(caller?.permissions?[caller.permissions]:[]),...(live?[live]:[])];
+      const requestedList = Array.isArray(input.writes) ? input.writes : [];
+      const currentGranted = grantedWrites(this.store, String(task!.id)) ?? [];
+      if (!caller) {
+        if (requestedList.includes('board_data') && !currentGranted.includes('board_data') && user.context) {
+          assertHumanBoardAdminActor(this.store, user.context);
+        }
+        if (requestedList.includes('workflow_dispatch') && !currentGranted.includes('workflow_dispatch')) {
+          const parsedInput = taskInput(this.store, task!.input);
+          if (!parsedInput?.workflow_dispatch_policy) {
+            fail(400, 'workflow_dispatch_policy_required', 'workflow_dispatch_policy');
+          }
+          validateWorkflowDispatchPolicy(parsedInput.workflow_dispatch_policy, 'workflow_dispatch_policy');
+        }
+      }
       const result=grantTaskWrites(this.store,task!,input,caller?'role:'+caller.role:'user:'+user.id,granter);this.hooks.tick?.();return result as unknown as Json;
     }
     const cancelSubscription = /^\/api\/tasks\/([^/]+)\/subscriptions\/([^/]+)\/cancel$/.exec(url.pathname);
@@ -196,7 +213,7 @@ export class TaskCommands {
       this.store.audit(user.id,'project.context',contextMatch[1]!,contextMatch[1]!);return {context:records.project(contextMatch[1]!)};
     }
     if(url.pathname==='/api/tasks'&&method==='POST') {
-      fields(input,['repository_id','request','contract','intent','writes','target','executor_role',...(caller?['execute','as_child']:['workflow_changes'])]);
+      fields(input,['repository_id','request','contract','intent','writes','target','executor_role','workflow_dispatch_policy','board_data_rule_ids',...(caller?['execute','as_child']:['workflow_changes'])]);
       if(typeof input.repository_id!=='string'||typeof input.request!=='string'||!input.request.trim()||input.request.length>60000)fail(400,'invalid_task_request');
       repository(this.store,user,input.repository_id as string);
       const taskTarget = normalizeTaskTarget(input.target);
@@ -242,6 +259,33 @@ export class TaskCommands {
       }
       // The other writes need the project's ceiling now; the source's ceiling is checked once the task's origin exists.
       for(const write of writes.filter((write:string)=>write!=='pull_request')){const project=projectRefusal(this.store,String(input.repository_id),write);if(project)fail(403,project.code,'writes',{write,...project});}
+      let workflowDispatchPolicy: TaskWorkflowDispatchPolicy | undefined;
+      if (writes.includes('workflow_dispatch') || input.workflow_dispatch_policy !== undefined) {
+        if (caller?.kind === 'role') fail(403, 'task_external_write_forbidden', 'writes');
+        if (input.workflow_dispatch_policy === undefined || input.workflow_dispatch_policy === null) {
+          fail(400, 'workflow_dispatch_policy_required', 'workflow_dispatch_policy');
+        }
+        workflowDispatchPolicy = validateWorkflowDispatchPolicy(input.workflow_dispatch_policy, 'workflow_dispatch_policy');
+      }
+      let boardDataRuleIds: string[] | undefined;
+      if (writes.includes('board_data') || input.board_data_rule_ids !== undefined) {
+        if (caller?.kind === 'role') fail(403, 'task_external_write_forbidden', 'writes');
+        if (user.context) assertHumanBoardAdminActor(this.store, user.context);
+        const rawRuleIds = input.board_data_rule_ids;
+        if (rawRuleIds !== undefined && rawRuleIds !== null) {
+          if (!Array.isArray(rawRuleIds) || rawRuleIds.length === 0 || rawRuleIds.length > 20) {
+            return fail(400, 'invalid_board_data_rule_ids', 'board_data_rule_ids');
+          }
+          const seen = new Set<string>();
+          boardDataRuleIds = [];
+          for (const rawRuleId of rawRuleIds) {
+            const rid = typeof rawRuleId === 'string' ? rawRuleId.trim() : '';
+            if (!rid) fail(400, 'invalid_board_data_rule_ids', 'board_data_rule_ids');
+            if (!getBoardTaskDataRule(this.store, String(input.repository_id), rid)) fail(404, 'board_task_data_rule_not_found', 'board_data_rule_ids');
+            if (!seen.has(rid)) { seen.add(rid); boardDataRuleIds.push(rid); }
+          }
+        }
+      }
       // Validate before insertion; rollback also removes trigger-created records on failure.
       if(input.as_child!==undefined&&typeof input.as_child!=='boolean')fail(400,'invalid_child_task');
       if(input.as_child&&(!caller?.source_task_id||caller.role!==roleConfiguration(this.store,caller.project_id).controller.role))fail(403,'child_task_manager_required');
@@ -262,7 +306,7 @@ export class TaskCommands {
       const objectNumber = taskTarget && (taskTarget.type === 'issue' || taskTarget.type === 'pr') ? taskTarget.number ?? null : null;
       this.store.transaction(()=>{createManagedTask(this.store,caller??operatorTaskCaller(this.store,user,String(input.repository_id)),requestedExecutor,executor=>{
         // A unified team task stores no executor_role (optional suggested_role is advisory only).
-        const saved={generic:true,delivery:null,...(input.intent?{intent:input.intent}:{}),...(taskTarget?{target:taskTarget}:{}),...(suggestedRole&&team?{suggested_role:suggestedRole}:{}),...(executor&&!team?{executor_role:executor}:{})};
+        const saved={generic:true,delivery:null,...(input.intent?{intent:input.intent}:{}),...(taskTarget?{target:taskTarget}:{}),...(workflowDispatchPolicy?{workflow_dispatch_policy:workflowDispatchPolicy}:{}),...(boardDataRuleIds?{board_data_rule_ids:boardDataRuleIds}:{}),...(suggestedRole&&team?{suggested_role:suggestedRole}:{}),...(executor&&!team?{executor_role:executor}:{})};
         this.store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,input,unique_key,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)",id,input.repository_id as string,kind,input.execute===false?'paused':'queued',summarizeTaskTitle(input.request,160),objectNumber,storedInput(this.store,{request:input.request,contract,...saved},input.repository_id as string),key,now,now);
         try {new TaskRecords(this.store).contract(id,{...contract,source:{type:'request',actor:user.id},completeness:'explicit'});}catch{fail(400,'invalid_task_contract');}
         // Persist the authoritative validated contract for executor recovery.

@@ -51,6 +51,13 @@ import {
   listBoardOidcUploads,
   updateBoardOidcRule,
 } from './oidc.js';
+import {
+  buildBoardTaskDataConfigView,
+  createBoardTaskDataRule,
+  deleteBoardTaskDataRule,
+  listBoardTaskDataWrites,
+  updateBoardTaskDataRule,
+} from './task-data.js';
 import { assertHumanBoardAdminActor } from './management.js';
 import type { PublicBoards } from './service.js';
 
@@ -355,6 +362,51 @@ export async function publicBoardApi(
     return {
       uploads: listBoardOidcUploads(store, repoId, limit, offset) as unknown as Json,
     };
+  }
+
+  // 2e. Project AI Task Board Data Rules: /api/repositories/:id/board/task-data-rules[/:ruleId]
+  const taskDataRulesMatch = /^\/api\/repositories\/([^/]+)\/board\/task-data-rules(?:\/([^/]+))?$/.exec(url.pathname);
+  if (taskDataRulesMatch) {
+    const repoId = taskDataRulesMatch[1]!;
+    const ruleId = taskDataRulesMatch[2] ? decodeURIComponent(taskDataRulesMatch[2]!).trim() : undefined;
+    repository(store, user, repoId);
+    assertBoardScriptsAccess(store, user, repoId);
+
+    if (!ruleId) {
+      if (method === 'GET') {
+        return buildBoardTaskDataConfigView(store, repoId);
+      }
+      if (method === 'POST') {
+        const rule = createBoardTaskDataRule(store, repoId, input, user.id);
+        return { rule: rule as unknown as Json };
+      }
+      return fail(405, 'method_not_allowed');
+    }
+
+    if (method === 'PUT') {
+      const rule = updateBoardTaskDataRule(store, repoId, ruleId, input, user.id);
+      return { rule: rule as unknown as Json };
+    }
+    if (method === 'DELETE') {
+      fields(input, []);
+      return deleteBoardTaskDataRule(store, repoId, ruleId, user.id) as unknown as Json;
+    }
+    return fail(405, 'method_not_allowed');
+  }
+
+  // 2f. Project AI Task Board Data Write Receipts: /api/repositories/:id/board/task-data-writes
+  const taskDataWritesMatch = /^\/api\/repositories\/([^/]+)\/board\/task-data-writes$/.exec(url.pathname);
+  if (taskDataWritesMatch) {
+    const repoId = taskDataWritesMatch[1]!;
+    repository(store, user, repoId);
+    assertBoardScriptsAccess(store, user, repoId);
+    if (method !== 'GET') return fail(405, 'method_not_allowed');
+    const rawLimit = url.searchParams.get('limit');
+    const rawOffset = url.searchParams.get('offset');
+    const limit = rawLimit !== null && /^\d+$/.test(rawLimit) ? Number(rawLimit) : 30;
+    const offset = rawOffset !== null && /^\d+$/.test(rawOffset) ? Number(rawOffset) : 0;
+    const taskId = url.searchParams.get('task_id') || undefined;
+    return listBoardTaskDataWrites(store, repoId, { offset, limit, taskId }) as unknown as Json;
   }
 
   // 3. Project custom static-site tabs: /api/repositories/:id/board/extensions[/...]

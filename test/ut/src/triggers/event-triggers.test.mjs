@@ -1,0 +1,669 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createServer } from 'node:http';
+import { once } from 'node:events';
+import { mkdtempSync, readFileSync, rmSync, existsSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { Store } from '../../../../dist/storage/database.js';
+import { Redactor } from '../../../../dist/agent/common.js';
+import { identityProjection } from '../../../../dist/identity/storage.js';
+import { resolvePrincipalActor } from '../../../../dist/identity/authorization.js';
+import {
+  createBoardTaskDataRule,
+  executeTaskBoardDataWrite,
+  listBoardTaskDataWrites,
+} from '../../../../dist/public-board/task-data.js';
+import { createBoardExtension } from '../../../../dist/public-board/extensions.js';
+import { saveEventTrigger, controlEventTrigger, listEventTriggers, listEventTriggerRuns } from '../../../../dist/triggers/service.js';
+import { evaluateWebhookEventTriggers, evaluateBoardDataUploadedTriggers } from '../../../../dist/triggers/engine.js';
+import {
+  executeTaskWorkflowDispatch,
+  matchBotDispatchedWebhook,
+  recordBotWorkflowDispatch,
+  validateWorkflowDispatchPolicy,
+} from '../../../../dist/tasks/workflow-dispatch.js';
+import {
+  executeTaskSubscriptionTool,
+  matchWebhookSubscriptions,
+} from '../../../../dist/tasks/event-subscriptions.js';
+import { grantedWrites, grantView, grantTaskWrites, setGrant } from '../../../../dist/tasks/grants.js';
+import { roleConfiguration } from '../../../../dist/roles/definition.js';
+import { storedInput } from '../../../../dist/storage/payloads.js';
+
+function createFixture(t, ceiling = 'issue') {
+  const boardDir = mkdtempSync(join(tmpdir(), 'ut-ev-trig-'));
+  t.after(() => rmSync(boardDir, { recursive: true, force: true }));
+  const store = new Store(':memory:', Buffer.alloc(32, 7));
+  t.after(() => store.close());
+
+  store.run(
+    "INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('acc-1','fixture','bot_account',NULL,?,'2026-12-01T00:00:00Z')",
+    store.secrets.seal({ token: 'ghp_fixturetoken1234567890abcdef' }, 'account:acc-1'),
+  );
+  store.run("INSERT INTO repositories(id,full_name,owner_id,account_id) VALUES('repo-1','openJiuwen-ai/DigitalMate','9001','acc-1')");
+  store.run("INSERT INTO installed_repositories(account_id,repository_id,installation_id,full_name,owner_id,owner_login,private,installed,synced_at) VALUES('acc-1','repo-1',NULL,'openJiuwen-ai/DigitalMate','9001','openJiuwen-ai',0,1,'2026-12-01T00:00:00Z')");
+  store.run(
+    "INSERT INTO policies(repository_id,enabled,development_enabled,capability_ceiling) VALUES('repo-1',1,0,?)",
+    ceiling,
+  );
+  store.run("INSERT INTO github_actors(account_id,actor_id,login,updated_at) VALUES('acc-1','77777','launchpad[bot]','2026-12-01T00:00:00Z')");
+  store.run("INSERT INTO settings(key,value) VALUES('public_board.origin',?)", JSON.stringify({ origin: 'https://boards.example.test', checked_at: '2026-12-01T00:00:00Z' }));
+  store.run("INSERT INTO public_board_settings(repository_id,enabled,enabled_explicit,config_json,revision,updated_at,updated_by) VALUES('repo-1',1,1,'{}',1,'2026-12-01T00:00:00Z','u-admin')");
+  store.run("INSERT INTO users(id,username,password_hash,role,active) VALUES('u-admin','admin','hash','super_admin',1)");
+  store.run("INSERT INTO project_admin_assignments(user_id,repository_id) VALUES('u-admin','repo-1')");
+  identityProjection(store);
+  const adminActor = resolvePrincipalActor(store, 'u-admin', 'github.com:9001');
+  const repo = store.get('SELECT * FROM repositories WHERE id=?', 'repo-1');
+  return { store, boardDir, adminActor, repo };
+}
+
+function makeWorkflowRunPayload(overrides = {}) {
+  return {
+    action: 'completed',
+    workflow: { id: 10, name: 'GAIA Bench', path: '.github/workflows/bench.yml' },
+    workflow_run: {
+      id: 50001,
+      name: 'GAIA Bench',
+      path: '.github/workflows/bench.yml',
+      workflow_id: 10,
+      run_number: 42,
+      run_attempt: 1,
+      head_branch: 'bench-nullius',
+      head_sha: 'a'.repeat(40),
+      event: 'schedule',
+      status: 'completed',
+      conclusion: 'success',
+      html_url: 'https://github.com/openJiuwen-ai/DigitalMate/actions/runs/50001',
+      created_at: '2026-12-06T01:00:00Z',
+      updated_at: '2026-12-06T02:00:00Z',
+      actor: { id: 1234, login: 'human-dev', type: 'User' },
+      ...overrides,
+    },
+    sender: { id: 1234, login: 'human-dev', type: 'User' },
+  };
+}
+
+function makeWorkflowJobPayload(overrides = {}) {
+  return {
+    action: 'completed',
+    workflow: { id: 10, name: 'GAIA Bench', path: '.github/workflows/bench.yml' },
+    workflow_job: {
+      id: 88001,
+      run_id: 50001,
+      workflow_name: 'GAIA Bench',
+      name: 'bench-gaia-release',
+      head_branch: 'bench-nullius',
+      head_sha: 'b'.repeat(40),
+      status: 'completed',
+      conclusion: 'failure',
+      html_url: 'https://github.com/openJiuwen-ai/DigitalMate/actions/runs/50001/job/88001',
+      started_at: '2026-12-06T01:05:00Z',
+      completed_at: '2026-12-06T01:55:00Z',
+      runner_name: 'self-hosted-gaia-1',
+      ...overrides,
+    },
+    sender: { id: 1234, login: 'human-dev', type: 'User' },
+  };
+}
+
+test('event triggers match workflow_run/workflow_job/board_data.uploaded and enforce dedup, anti-self-recursion, cooldown, daily cap, and concurrency', t => {
+  const { store, adminActor } = createFixture(t, 'issue');
+  const rule = createBoardTaskDataRule(store, 'repo-1', {
+    name: 'GAIA Analysis',
+    path_prefix: 'gaia-analysis',
+    allowed_extensions: ['.json', '.md'],
+    allow_overwrite: true,
+    trigger_extensions: [],
+  }, 'u-admin');
+
+  // Cannot grant pull_request in an event trigger rule.
+  assert.throws(() => saveEventTrigger(store, adminActor, 'repo-1', {
+    name: 'Bad Trigger',
+    event: 'workflow_run',
+    actor_id: 'auto',
+    task: { instruction: 'Nope', writes: ['pull_request'] },
+  }), err => err.code === 'invalid_event_trigger_writes');
+
+  const saved = saveEventTrigger(store, adminActor, 'repo-1', {
+    name: 'GAIA-165 Daily Diagnosis',
+    event: 'workflow_run',
+    actor_id: 'auto',
+    owner_id: 'self',
+    maintainer_id: 'self',
+    filters: {
+      workflow: 'bench.yml',
+      branch: 'bench-*',
+      conclusions: ['success', 'failure'],
+      trigger_events: ['schedule', 'workflow_dispatch'],
+    },
+    guardrails: {
+      exclude_bot_dispatched: true,
+      cooldown_ms: 60_000,
+      max_runs_per_day: 2,
+      concurrency: 1,
+      overlap_policy: 'skip',
+    },
+    task: {
+      instruction: 'Analyze GAIA-165 failures, rerun failed cases, and write board diagnosis JSON.',
+      target_branch: 'trigger',
+      writes: ['workflow_dispatch', 'board_data'],
+      workflow_dispatch_policy: {
+        allowed_workflows: ['bench.yml'],
+        allowed_refs: ['bench-*'],
+        max_dispatches: 2,
+      },
+      board_data_rule_ids: [rule.id],
+    },
+  });
+  const triggerId = saved.trigger.id;
+  assert.equal(saved.trigger.state, 'active');
+
+  const baseNow = Date.parse('2026-12-06T03:00:00Z');
+
+  // Non-matching branch / event / conclusion are ignored.
+  assert.equal(
+    evaluateWebhookEventTriggers(store, 'repo-1', 'workflow_run', makeWorkflowRunPayload({ head_branch: 'main' }), 'del-1', { now: baseNow }).matched,
+    0,
+  );
+  assert.equal(
+    evaluateWebhookEventTriggers(store, 'repo-1', 'workflow_run', makeWorkflowRunPayload({ conclusion: 'cancelled' }), 'del-2', { now: baseNow }).matched,
+    0,
+  );
+  assert.equal(
+    evaluateWebhookEventTriggers(store, 'repo-1', 'workflow_run', makeWorkflowRunPayload({ event: 'push' }), 'del-3', { now: baseNow }).matched,
+    0,
+  );
+
+  // Matching run creates a generic task with narrow grants (NO pull_request) and structured trigger facts.
+  const hit1 = evaluateWebhookEventTriggers(store, 'repo-1', 'workflow_run', makeWorkflowRunPayload({ id: 50001 }), 'del-hit-1', { now: baseNow });
+  assert.equal(hit1.matched, 1);
+  assert.equal(hit1.createdTaskIds.length, 1);
+  const task1 = store.get('SELECT * FROM tasks WHERE id=?', hit1.createdTaskIds[0]);
+  assert.equal(task1.kind, 'task.request');
+  assert.deepEqual(grantedWrites(store, task1.id), ['workflow_dispatch', 'board_data']);
+  const parsed1 = JSON.parse(task1.input);
+  assert.equal(parsed1.trigger.run_id, 50001);
+  assert.equal(parsed1.trigger.branch, 'bench-nullius');
+  assert.equal(parsed1.trigger.conclusion, 'success');
+  assert.deepEqual(parsed1.target, { type: 'branch', ref: 'bench-nullius' });
+
+  // Duplicate webhook for same (run_id, run_attempt) is idempotent (no second task).
+  const dup = evaluateWebhookEventTriggers(store, 'repo-1', 'workflow_run', makeWorkflowRunPayload({ id: 50001 }), 'del-hit-1-dup', { now: baseNow + 1000 });
+  assert.equal(dup.createdTaskIds.length, 0);
+
+  // Cooldown blocks a second distinct run within 60s.
+  const cool = evaluateWebhookEventTriggers(store, 'repo-1', 'workflow_run', makeWorkflowRunPayload({ id: 50002 }), 'del-cool', { now: baseNow + 10_000 });
+  assert.equal(cool.createdTaskIds.length, 0);
+  assert.equal(cool.skipped[0].status, 'skipped_cooldown');
+
+  // Concurrency overlap blocks after cooldown while task1 is still queued.
+  const overlap = evaluateWebhookEventTriggers(store, 'repo-1', 'workflow_run', makeWorkflowRunPayload({ id: 50003 }), 'del-overlap', { now: baseNow + 120_000 });
+  assert.equal(overlap.createdTaskIds.length, 0);
+  assert.equal(overlap.skipped[0].status, 'skipped_overlap');
+
+  // Mark task1 completed -> now test anti-self-recursion!
+  store.run("UPDATE tasks SET status='completed' WHERE id=?", task1.id);
+
+  // Case A: Exact run_id recorded in bot_workflow_dispatches -> skipped_bot_dispatched!
+  recordBotWorkflowDispatch(store, {
+    repositoryId: 'repo-1',
+    taskId: task1.id,
+    triggerId,
+    dispatchKey: 'rerun-exact',
+    workflow: '.github/workflows/bench.yml',
+    ref: 'bench-nullius',
+    state: 'sent',
+    runId: 50010,
+    dispatchedAtMs: baseNow + 130_000,
+  });
+  const selfExact = evaluateWebhookEventTriggers(
+    store,
+    'repo-1',
+    'workflow_run',
+    makeWorkflowRunPayload({ id: 50010, event: 'workflow_dispatch' }),
+    'del-self-exact',
+    { now: baseNow + 190_000 },
+  );
+  assert.equal(selfExact.createdTaskIds.length, 0);
+  assert.equal(selfExact.skipped[0].status, 'skipped_bot_dispatched');
+
+  // Case B: 204 fallback (run_id was NULL at dispatch time) + bot actor -> matched by correlation & backfills run_id!
+  const dispatch204 = recordBotWorkflowDispatch(store, {
+    repositoryId: 'repo-1',
+    taskId: task1.id,
+    triggerId,
+    dispatchKey: 'rerun-204',
+    workflow: '.github/workflows/bench.yml',
+    ref: 'bench-nullius',
+    state: 'sent',
+    runId: null,
+    dispatchedAtMs: baseNow + 200_000,
+  });
+  const self204 = evaluateWebhookEventTriggers(
+    store,
+    'repo-1',
+    'workflow_run',
+    makeWorkflowRunPayload({
+      id: 50011,
+      event: 'workflow_dispatch',
+      created_at: new Date(baseNow + 205_000).toISOString(),
+      actor: { id: 77777, login: 'launchpad[bot]', type: 'Bot' },
+    }),
+    'del-self-204',
+    { now: baseNow + 260_000 },
+  );
+  assert.equal(self204.createdTaskIds.length, 0);
+  assert.equal(self204.skipped[0].status, 'skipped_bot_dispatched');
+  assert.equal(store.get('SELECT run_id FROM bot_workflow_dispatches WHERE id=?', dispatch204).run_id, 50011);
+
+  // Case C: Human manual workflow_dispatch MUST NOT be excluded by anti-self-recursion!
+  const humanDispatch = evaluateWebhookEventTriggers(
+    store,
+    'repo-1',
+    'workflow_run',
+    makeWorkflowRunPayload({
+      id: 50012,
+      event: 'workflow_dispatch',
+      created_at: new Date(baseNow + 300_000).toISOString(),
+      actor: { id: 9999, login: 'alice', type: 'User' },
+    }),
+    'del-human-dispatch',
+    { now: baseNow + 360_000 },
+  );
+  assert.equal(humanDispatch.createdTaskIds.length, 1);
+  store.run("UPDATE tasks SET status='completed' WHERE id=?", humanDispatch.createdTaskIds[0]);
+
+  // Daily budget cap (2/day reached: task1 + humanDispatch) -> 3rd eligible run skipped_budget!
+  const overBudget = evaluateWebhookEventTriggers(
+    store,
+    'repo-1',
+    'workflow_run',
+    makeWorkflowRunPayload({ id: 50013 }),
+    'del-budget',
+    { now: baseNow + 500_000 },
+  );
+  assert.equal(overBudget.createdTaskIds.length, 0);
+  assert.equal(overBudget.skipped[0].status, 'skipped_budget');
+
+  // workflow_job trigger matching.
+  const jobTrig = saveEventTrigger(store, adminActor, 'repo-1', {
+    name: 'GAIA Job Failure',
+    event: 'workflow_job',
+    actor_id: 'auto',
+    owner_id: 'self',
+    maintainer_id: 'self',
+    filters: { workflow: 'bench.yml', job_name: 'bench-gaia-*', branch: 'bench-*', conclusions: ['failure'] },
+    guardrails: { cooldown_ms: 0 },
+    task: { instruction: 'Diagnose job failure' },
+  });
+  const jobHit = evaluateWebhookEventTriggers(store, 'repo-1', 'workflow_job', makeWorkflowJobPayload(), 'del-job-1', { now: baseNow + 600_000 });
+  assert.equal(jobHit.createdTaskIds.length, 1);
+  const jobTask = JSON.parse(store.get('SELECT input FROM tasks WHERE id=?', jobHit.createdTaskIds[0]).input);
+  assert.equal(jobTask.trigger.job_name, 'bench-gaia-release');
+
+  // board_data.uploaded trigger matching + unconditional self-trigger block!
+  const boardTrig = saveEventTrigger(store, adminActor, 'repo-1', {
+    name: 'On Board Upload',
+    event: 'board_data.uploaded',
+    actor_id: 'auto',
+    owner_id: 'self',
+    maintainer_id: 'self',
+    filters: { path_prefix: 'gaia-results', sources: ['oidc', 'task'] },
+    guardrails: { exclude_bot_dispatched: false, cooldown_ms: 0 },
+    task: { instruction: 'React to new board data' },
+  });
+  // Self-triggered write from the same trigger MUST be blocked even when exclude_bot_dispatched is false.
+  const selfBoard = evaluateBoardDataUploadedTriggers(store, {
+    repository_id: 'repo-1',
+    upload_id: 'btw_self_1',
+    source: 'task',
+    rule_id: rule.id,
+    rule_name: rule.name,
+    task_id: 't-self',
+    source_trigger_id: boardTrig.trigger.id,
+    paths: ['gaia-results/out.json'],
+    total_bytes: 64,
+    sha256: 'abc',
+    created_at_ms: baseNow + 700_000,
+  });
+  assert.equal(selfBoard.createdTaskIds.length, 0);
+  assert.equal(selfBoard.skipped[0].status, 'skipped_bot_dispatched');
+
+  // External OIDC upload fires cleanly!
+  const oidcBoard = evaluateBoardDataUploadedTriggers(store, {
+    repository_id: 'repo-1',
+    upload_id: 'bup_oidc_1',
+    source: 'oidc',
+    rule_id: 'boidc_1',
+    rule_name: 'OIDC Bench',
+    paths: ['gaia-results/day1.json'],
+    total_bytes: 128,
+    sha256: 'def',
+    run_id: '90123',
+    created_at_ms: baseNow + 710_000,
+  });
+  assert.equal(oidcBoard.createdTaskIds.length, 1);
+
+  // Pause & list checks.
+  controlEventTrigger(store, adminActor, 'repo-1', 'pause', jobTrig.trigger.id);
+  const listed = listEventTriggers(store, 'repo-1');
+  assert.equal(listed.triggers.length, 3);
+  assert.equal(listed.triggers.find(x => x.id === jobTrig.trigger.id).state, 'paused');
+  assert.ok(listEventTriggerRuns(store, 'repo-1', { triggerId }).runs.length >= 5);
+});
+
+test('controlled dispatch_workflow works at issue ceiling without develop, enforces allowlist/budget/idempotency/secret-refusal, and blocks AI role self-grant', async t => {
+  const { store, repo } = createFixture(t, 'issue');
+
+  // Verify AI roles cannot grant workflow_dispatch or board_data via grant_writes or see them in grantView.
+  const managerPerms = roleConfiguration(store, 'repo-1').roles.find(r => r.role_id === 'manager').permissions;
+  store.run(
+    "INSERT INTO tasks(id,repository_id,kind,status,summary,input) VALUES('t-plain','repo-1','task.request','running','Plain','{}')",
+  );
+  setGrant(store, { id: 't-plain', repository_id: 'repo-1' }, [], 'user:u-admin', 'init');
+  const view = grantView(store, store.get('SELECT * FROM tasks WHERE id=?', 't-plain'), [managerPerms]);
+  assert.ok(!view.grantable.includes('workflow_dispatch'));
+  assert.ok(!view.grantable.includes('board_data'));
+  assert.throws(
+    () => grantTaskWrites(store, store.get('SELECT * FROM tasks WHERE id=?', 't-plain'), { writes: ['board_data'], reason: 'escalate' }, 'role:manager', [managerPerms]),
+    err => err.code === 'task_external_write_forbidden',
+  );
+  assert.throws(
+    () => grantTaskWrites(store, store.get('SELECT * FROM tasks WHERE id=?', 't-plain'), { writes: ['workflow_dispatch'], reason: 'escalate' }, 'role:manager', [managerPerms]),
+    err => err.code === 'task_external_write_forbidden',
+  );
+
+  // Mock GitHub API supporting both return_run_details (200) and legacy 204 + reverse run lookup.
+  const dispatchedCalls = [];
+  let mode = 'details';
+  const server = createServer(async (req, res) => {
+    let raw = '';
+    for await (const c of req) raw += c;
+    const url = new URL(req.url, 'http://gh.local');
+    if (req.method === 'GET' && url.pathname === '/repositories/repo-1') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ id: 'repo-1', full_name: 'openJiuwen-ai/DigitalMate', default_branch: 'main', owner: { id: '9001' } }));
+      return;
+    }
+    if (req.method === 'GET' && url.pathname === '/user') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ id: 77777, login: 'launchpad[bot]' }));
+      return;
+    }
+    if (req.method === 'POST' && url.pathname.endsWith('/actions/workflows/bench.yml/dispatches')) {
+      const body = JSON.parse(raw);
+      dispatchedCalls.push(body);
+      if (mode === 'details') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          workflow_run_id: 77001,
+          html_url: 'https://github.com/openJiuwen-ai/DigitalMate/actions/runs/77001',
+        }));
+      } else {
+        res.writeHead(204);
+        res.end();
+      }
+      return;
+    }
+    if (req.method === 'GET' && url.pathname.endsWith('/actions/workflows/bench.yml/runs')) {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        workflow_runs: [
+          {
+            id: 77002,
+            head_branch: 'bench-nullius',
+            event: 'workflow_dispatch',
+            created_at: new Date(Date.parse('2026-12-06T05:00:00Z') + 1000).toISOString(),
+            html_url: 'https://github.com/openJiuwen-ai/DigitalMate/actions/runs/77002',
+            actor: { id: 77777, login: 'launchpad[bot]', type: 'Bot' },
+          },
+        ],
+      }));
+      return;
+    }
+    res.writeHead(404);
+    res.end('{}');
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => server.close());
+  const apiUrl = `http://127.0.0.1:${server.address().port}`;
+
+  // Policy validation rejects wildcards in allowed_workflows.
+  assert.throws(
+    () => validateWorkflowDispatchPolicy({ allowed_workflows: ['*.yml'], max_dispatches: 2 }),
+    err => err.code === 'invalid_workflow_dispatch_policy',
+  );
+
+  // Create task with narrow workflow_dispatch grant (at 'issue' ceiling — NO develop / NO pull_request!).
+  const taskId = 't-dispatch-1';
+  store.run(
+    "INSERT INTO tasks(id,repository_id,kind,status,summary,input) VALUES(?,'repo-1','task.request','running','Bench rerun',?)",
+    taskId,
+    storedInput(store, {
+      generic: true,
+      workflow_dispatch_policy: {
+        allowed_workflows: ['.github/workflows/bench.yml'],
+        allowed_refs: ['bench-*'],
+        max_dispatches: 2,
+      },
+    }, 'repo-1'),
+  );
+  setGrant(store, { id: taskId, repository_id: 'repo-1' }, ['workflow_dispatch'], 'service:svc-1', 'event_trigger');
+  const task = store.get('SELECT * FROM tasks WHERE id=?', taskId);
+  const redactor = new Redactor();
+  redactor.add('ghp_supersecret_value_12345');
+
+  const runDispatch = (args, nowMs) => executeTaskWorkflowDispatch({
+    store,
+    task,
+    repository: repo,
+    redactor,
+    guard: async () => {},
+    apiUrl,
+    args,
+    now: () => nowMs,
+    lookupDelayMs: 0,
+  });
+
+  // 1. Refuses unapproved workflow & ref & secret inputs.
+  assert.equal((await runDispatch({ workflow: 'deploy.yml', ref: 'bench-nullius', key: 'k0', reason: 'test' }, 1000)).error, 'workflow_dispatch_workflow_forbidden');
+  assert.equal((await runDispatch({ workflow: 'bench.yml', ref: 'main', key: 'k0', reason: 'test' }, 1000)).error, 'workflow_dispatch_ref_forbidden');
+  assert.equal(
+    (await runDispatch({ workflow: 'bench.yml', ref: 'bench-nullius', inputs: { token: 'ghp_supersecret_value_12345' }, key: 'k0', reason: 'test' }, 1000)).error,
+    'workflow_dispatch_secret_in_inputs',
+  );
+  assert.equal(dispatchedCalls.length, 0);
+
+  // 2. First dispatch (return_run_details=true returns run_id 77001).
+  const t1 = Date.parse('2026-12-06T04:00:00Z');
+  const d1 = await runDispatch({ workflow: 'bench.yml', ref: 'bench-nullius', inputs: { cases: '12,34' }, key: 'rerun-1', reason: 'Re-run 2 failed GAIA cases' }, t1);
+  assert.equal(d1.ok, true, JSON.stringify(d1));
+  assert.equal(d1.run_id, 77001);
+  assert.equal(d1.remaining_dispatches, 1);
+  assert.equal(d1.subscribe_hint.run_id, 77001);
+  assert.equal(dispatchedCalls.length, 1);
+  assert.equal(dispatchedCalls[0].return_run_details, true);
+
+  // 3. Reusing key 'rerun-1' replays idempotently without calling GitHub again or consuming budget!
+  const d1Replay = await runDispatch({ workflow: 'bench.yml', ref: 'bench-nullius', key: 'rerun-1', reason: 'retry' }, t1 + 5000);
+  assert.equal(d1Replay.ok, true);
+  assert.equal(d1Replay.replayed, true);
+  assert.equal(d1Replay.run_id, 77001);
+  assert.equal(dispatchedCalls.length, 1);
+
+  // 4. Second dispatch (GitHub returns 204 -> reverse lookup discovers run_id 77002!).
+  mode = '204';
+  const t2 = Date.parse('2026-12-06T05:00:00Z');
+  const d2 = await runDispatch({ workflow: 'bench.yml', ref: 'bench-nullius', key: 'rerun-2', reason: 'Second round verification' }, t2);
+  assert.equal(d2.ok, true);
+  assert.equal(d2.run_id, 77002);
+  assert.equal(d2.remaining_dispatches, 0);
+  assert.equal(dispatchedCalls.length, 2);
+
+  // 5. Third dispatch blocked by persistent max_dispatches=2 budget!
+  const d3 = await runDispatch({ workflow: 'bench.yml', ref: 'bench-nullius', key: 'rerun-3', reason: 'Over budget' }, t2 + 1000);
+  assert.equal(d3.error, 'workflow_dispatch_budget_exhausted');
+  assert.equal(dispatchedCalls.length, 2);
+
+  // 6. Verify matchBotDispatchedWebhook recognizes both 77001 and 77002.
+  assert.ok(matchBotDispatchedWebhook(store, 'repo-1', 'workflow_run', makeWorkflowRunPayload({ id: 77001, event: 'workflow_dispatch' }), t2));
+  assert.ok(matchBotDispatchedWebhook(store, 'repo-1', 'workflow_run', makeWorkflowRunPayload({ id: 77002, event: 'workflow_dispatch' }), t2));
+});
+
+test('subscribe_event filters by job_name, trigger_event, created_after (with clock skew tolerance), and supports multi-round waiting_event wakeups', t => {
+  const { store } = createFixture(t, 'issue');
+  const taskId = 't-sub-multi';
+  store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,input) VALUES(?,'repo-1','task.request','running','Multi-round','{}')", taskId);
+
+  const dispatchedAt = '2026-12-06T06:00:00.000Z';
+  assert.throws(
+    () => executeTaskSubscriptionTool(store, store.get('SELECT * FROM tasks WHERE id=?', taskId), 'subscribe_event', {
+      events: ['workflow_run'],
+      workflow: 'bench.yml',
+      branch: 'bench-nullius',
+      trigger_event: 'workflow_dispatch',
+      created_after: dispatchedAt,
+      note: 'Wait for rerun 1',
+    }, { actor: 'role:manager' }),
+    err => err.code === 'event_subscription_pending' && err.state === 'waiting_event',
+  );
+  // TaskEngine transitions the task to waiting_event upon catching TaskError('event_subscription_pending', 'waiting_event').
+  store.run("UPDATE tasks SET status='waiting_event' WHERE id=?", taskId);
+
+  // An older run (created 10 minutes before dispatchedAt) must NOT match!
+  const oldWake = matchWebhookSubscriptions(store, 'repo-1', 'workflow_run', makeWorkflowRunPayload({
+    id: 80001,
+    event: 'workflow_dispatch',
+    created_at: '2026-12-06T05:50:00.000Z',
+  }), 'del-old');
+  assert.equal(oldWake.tasksWoken.length, 0);
+
+  // A schedule run (wrong trigger_event) must NOT match!
+  const wrongEvWake = matchWebhookSubscriptions(store, 'repo-1', 'workflow_run', makeWorkflowRunPayload({
+    id: 80002,
+    event: 'schedule',
+    created_at: '2026-12-06T06:01:00.000Z',
+  }), 'del-wrong-ev');
+  assert.equal(wrongEvWake.tasksWoken.length, 0);
+
+  // Matching workflow_dispatch run created after dispatchedAt wakes the task!
+  const hit1 = matchWebhookSubscriptions(store, 'repo-1', 'workflow_run', makeWorkflowRunPayload({
+    id: 80003,
+    event: 'workflow_dispatch',
+    created_at: '2026-12-06T06:00:05.000Z',
+  }), 'del-hit-1');
+  assert.deepEqual(hit1.tasksWoken, [taskId]);
+  assert.equal(store.get('SELECT status FROM tasks WHERE id=?', taskId).status, 'queued');
+
+  // Round 2: task subscribes to workflow_job with job_name wildcard and wakes again!
+  store.run("UPDATE tasks SET status='running' WHERE id=?", taskId);
+  assert.throws(
+    () => executeTaskSubscriptionTool(store, store.get('SELECT * FROM tasks WHERE id=?', taskId), 'subscribe_event', {
+      events: ['workflow_job'],
+      workflow: 'bench.yml',
+      job_name: 'bench-gaia-*',
+      branch: 'bench-nullius',
+      note: 'Wait for rerun 2 job',
+    }, { actor: 'role:manager' }),
+    err => err.code === 'event_subscription_pending' && err.state === 'waiting_event',
+  );
+  store.run("UPDATE tasks SET status='waiting_event' WHERE id=?", taskId);
+
+  assert.equal(
+    matchWebhookSubscriptions(store, 'repo-1', 'workflow_job', makeWorkflowJobPayload({ id: 99001, name: 'lint-only' }), 'del-job-miss').tasksWoken.length,
+    0,
+  );
+  const hit2 = matchWebhookSubscriptions(store, 'repo-1', 'workflow_job', makeWorkflowJobPayload({ id: 99002, name: 'bench-gaia-release' }), 'del-job-hit');
+  assert.deepEqual(hit2.tasksWoken, [taskId]);
+  assert.equal(store.get('SELECT status FROM tasks WHERE id=?', taskId).status, 'queued');
+});
+
+test('write_board_data works at read ceiling, enforces prefix/ext/overwrite/size/fail-closed secrets, audits writes, and triggers extension rebuild', async t => {
+  const { store, boardDir } = createFixture(t, 'read');
+
+  // Create custom board extension 'bench' so trigger_extensions can enqueue it.
+  createBoardExtension(store, 'repo-1', {
+    slug: 'bench',
+    title: 'GAIA Benchmark',
+    command: 'python3 build.py',
+    enabled: true,
+    routing_mode: 'static',
+    triggers: { cooldown_ms: 0 },
+  }, 'u-admin');
+
+  // Rule validation rejects empty path_prefix and executable extensions like .html/.js/.sh.
+  assert.throws(
+    () => createBoardTaskDataRule(store, 'repo-1', { name: 'Bad Prefix', path_prefix: '' }, 'u-admin'),
+    err => err.code === 'invalid_board_task_data_prefix',
+  );
+  assert.throws(
+    () => createBoardTaskDataRule(store, 'repo-1', { name: 'Bad Ext', path_prefix: 'gaia', allowed_extensions: ['.html'] }, 'u-admin'),
+    err => err.code === 'invalid_board_task_data_extensions',
+  );
+
+  const rule = createBoardTaskDataRule(store, 'repo-1', {
+    name: 'GAIA Analysis',
+    path_prefix: 'gaia-analysis',
+    allowed_extensions: ['.json', '.md'],
+    allow_overwrite: false,
+    max_file_bytes: 4096,
+    trigger_extensions: ['bench'],
+  }, 'u-admin');
+
+  const taskId = 't-board-write';
+  store.run(
+    "INSERT INTO tasks(id,repository_id,kind,status,summary,input) VALUES(?,'repo-1','task.request','running','Board write',?)",
+    taskId,
+    storedInput(store, { generic: true, board_data_rule_ids: [rule.id] }, 'repo-1'),
+  );
+  setGrant(store, { id: taskId, repository_id: 'repo-1' }, ['board_data'], 'user:u-admin', 'init');
+  const task = store.get('SELECT * FROM tasks WHERE id=?', taskId);
+
+  let poked = 0;
+  let uploadedNotice = null;
+  const runWrite = args => executeTaskBoardDataWrite({
+    store,
+    task,
+    boardDirectory: boardDir,
+    args,
+    pokeExtensions: () => { poked++; },
+    onUploaded: notice => { uploadedNotice = notice; },
+  });
+
+  // 1. Out-of-prefix, forbidden extension, oversized payload rejected before disk touch.
+  assert.equal((await runWrite({ path: 'other/a.json', content: '{}' })).error, 'board_task_data_path_forbidden');
+  assert.equal((await runWrite({ path: 'gaia-analysis/evil.html', content: '<script>1</script>' })).error, 'board_task_data_extension_forbidden');
+  assert.equal((await runWrite({ path: 'gaia-analysis/big.json', content: 'x'.repeat(5000) })).error, 'board_data_file_too_large');
+
+  // 2. Secret / private key / bpat_ token rejected fail-closed AND recorded as 'rejected' audit row with nothing on disk.
+  const secretAttempt = await runWrite({
+    path: 'gaia-analysis/leaked.json',
+    content: JSON.stringify({ token: 'bpat_0123456789ab.0123456789abcdef0123456789abcdef0123456789abcdef' }),
+  });
+  assert.equal(secretAttempt.error, 'board_data_secret_blocked');
+  assert.equal(existsSync(join(boardDir, 'data', 'repo-1', 'gaia-analysis', 'leaked.json')), false);
+
+  // 3. Clean JSON succeeds, persists under $BOARD_DATA_DIR, queues 'bench' with triggerKind='task_board_data', and pokes scheduler!
+  const payload = JSON.stringify({ date: '2026-12-06', pass_rate: 0.782, flaky_cases: ['gaia-42'] }, null, 2);
+  const ok = await runWrite({ path: 'gaia-analysis/2026-12-06.json', content: payload });
+  assert.equal(ok.ok, true);
+  assert.deepEqual(ok.triggered_extensions, ['bench']);
+  assert.equal(poked, 1);
+  assert.equal(uploadedNotice?.source, 'task');
+  assert.deepEqual(uploadedNotice?.paths, ['gaia-analysis/2026-12-06.json']);
+  assert.equal(readFileSync(join(boardDir, 'data', 'repo-1', 'gaia-analysis', '2026-12-06.json'), 'utf8'), payload);
+
+  const extRow = store.get("SELECT pending_trigger_json FROM public_board_extensions WHERE repository_id='repo-1' AND slug='bench'");
+  const pending = JSON.parse(extRow.pending_trigger_json);
+  assert.equal(pending.triggerKind, 'task_board_data');
+
+  // 4. allow_overwrite: false rejects overwriting the same file and records 'rejected' audit row.
+  const overwrite = await runWrite({ path: 'gaia-analysis/2026-12-06.json', content: '{"v":2}' });
+  assert.equal(overwrite.error, 'board_data_already_exists');
+
+  const writes = listBoardTaskDataWrites(store, 'repo-1').writes;
+  assert.equal(writes.length, 3);
+  assert.deepEqual(writes.map(w => w.status), ['rejected', 'written', 'rejected']);
+});

@@ -6,13 +6,20 @@ import { BOARD_EXTENSION_SLUG_RE, listBoardExtensions } from './extensions.js';
 import { matchesBranchPattern } from './extension-triggers.js';
 import {
   BOARD_DATA_LIMITS,
+  BOARD_OIDC_ALLOWED_EVENTS,
+  BOARD_OIDC_DEFAULT_EVENTS,
+  BOARD_OIDC_LIMITS,
   saveBoardDataBatch,
   validateBoardDataPath,
   validateBoardDataPrefix,
   type BoardDataEntry,
   type BoardDataWriteItem,
+  type BoardOidcAllowedEvent,
 } from './data.js';
 import { consoleOriginCandidates, independentBoardOrigin, publicOrigin, publishedRepositories, resolveBoardNow } from './state.js';
+import { evaluateBoardDataUploadedTriggers } from '../triggers/engine.js';
+
+export { BOARD_OIDC_ALLOWED_EVENTS, BOARD_OIDC_DEFAULT_EVENTS, BOARD_OIDC_LIMITS, type BoardOidcAllowedEvent };
 
 export const GITHUB_ACTIONS_OIDC_ISSUER = 'https://token.actions.githubusercontent.com';
 
@@ -21,40 +28,7 @@ const defaultActionsJwks = createRemoteJWKSet(new URL(`${GITHUB_ACTIONS_OIDC_ISS
   [customFetch]: (url, options) => fetch(url, { ...options, redirect: 'error' }),
 });
 
-export const BOARD_OIDC_ALLOWED_EVENTS = [
-  'push',
-  'schedule',
-  'workflow_dispatch',
-  'repository_dispatch',
-  'release',
-  'workflow_run',
-  'merge_group',
-] as const;
-
-export type BoardOidcAllowedEvent = (typeof BOARD_OIDC_ALLOWED_EVENTS)[number];
 const ALLOWED_EVENT_SET = new Set<string>(BOARD_OIDC_ALLOWED_EVENTS);
-
-export const BOARD_OIDC_DEFAULT_EVENTS: readonly BoardOidcAllowedEvent[] = [
-  'push',
-  'schedule',
-  'workflow_dispatch',
-  'release',
-];
-
-export const BOARD_OIDC_LIMITS = {
-  max_rules_per_repo: 20,
-  max_name_length: 80,
-  max_workflow_length: 180,
-  max_refs_per_rule: 16,
-  max_ref_length: 160,
-  max_environment_length: 120,
-  max_trigger_extensions: 12,
-  min_file_bytes: 1024,
-  max_file_bytes: BOARD_DATA_LIMITS.max_file_bytes,
-  max_uploads_per_repo_hour: 120,
-  max_uploads_per_rule_hour: 60,
-  max_uploads_retained_per_repo: 200,
-} as const;
 
 const WORKFLOW_FILE_RE = /^\.github\/workflows\/[A-Za-z0-9._-]+\.ya?ml$/;
 
@@ -940,6 +914,24 @@ export async function ingestBoardDataViaOidc(opts: IngestBoardOidcOptions): Prom
       `${repoId}/${uploadedPaths.length === 1 ? uploadedPaths[0] : `(${uploadedPaths.length} files)`}`,
       repoId,
     );
+    evaluateBoardDataUploadedTriggers(store, {
+      repository_id: repoId,
+      upload_id: uploadId,
+      source: 'oidc',
+      rule_id: matchedRule.id,
+      rule_name: matchedRule.name,
+      paths: uploadedPaths,
+      total_bytes: uploadedBytes,
+      sha256: batchHash,
+      workflow_ref: claims.workflow_ref,
+      git_ref: claims.ref,
+      commit_sha: claims.sha,
+      event_name: claims.event_name,
+      run_id: claims.run_id,
+      run_attempt: claims.run_attempt,
+      actor: claims.actor,
+      created_at_ms: nowMs,
+    });
     return queued;
   });
 

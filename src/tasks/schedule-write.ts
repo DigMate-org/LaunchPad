@@ -15,7 +15,7 @@ export function taskInputOf(task: Row): any {
 export function scheduledIssueWrite(task: Row): 'allow' | 'deny' | 'unset' {
   const input = taskInputOf(task);
   const source = input.contract?.source;
-  if (source?.type !== 'schedule') return 'unset';
+  if (source?.type !== 'schedule' && source?.type !== 'event_trigger') return 'unset';
   const flag = input.file_issues ?? source.file_issues;
   if (flag === true) return 'allow';
   if (flag === false) return 'deny';

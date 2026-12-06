@@ -3,6 +3,7 @@ import { randomId, type Json } from '../core/security.js';
 import { clip, stop } from '../agent/common.js';
 import { traceEvent } from './trace.js';
 import { insertTaskLog, storedInput, taskInput } from '../storage/payloads.js';
+import { matchesBranchPattern } from '../public-board/extension-triggers.js';
 
 export type EventSubscriptionState = 'active' | 'matched' | 'timed_out' | 'cancelled';
 export type EventWakeReason = 'webhook_matched' | 'manager_assigned' | 'timeout' | 'operator_cancelled';
@@ -10,6 +11,9 @@ export type EventWakeReason = 'webhook_matched' | 'manager_assigned' | 'timeout'
 export interface EventSubscriptionHints {
   run_id?: number;
   workflow?: string;
+  job_name?: string;
+  trigger_event?: string;
+  created_after?: number;
   head_sha?: string;
   branch?: string;
   object_number?: number;
@@ -65,12 +69,15 @@ const fn = (name: string, description: string, properties: Record<string, unknow
 });
 
 const hintProperties: Record<string, unknown> = {
-  run_id: { type: 'integer', minimum: 1, description: 'Optional Actions workflow_run or check_run id (for example workflow_run_id from github_write dispatch).' },
-  workflow: { type: 'string', maxLength: 240, description: 'Optional workflow file name (e.g. ci.yml), path, name, or id.' },
+  run_id: { type: 'integer', minimum: 1, description: 'Optional Actions workflow_run or check_run id (for example run_id from dispatch_workflow or workflow_run_id from github_write dispatch).' },
+  workflow: { type: 'string', maxLength: 240, description: 'Optional workflow file name (e.g. bench.yml), path, name, or id.' },
+  job_name: { type: 'string', maxLength: 240, description: 'Optional workflow_job name when subscribing to workflow_job completions.' },
+  trigger_event: { type: 'string', maxLength: 80, description: 'Optional GitHub triggering event of workflow_run (e.g. "workflow_dispatch", "schedule", "push").' },
+  created_after: { anyOf: [{ type: 'string', maxLength: 64 }, { type: 'integer', minimum: 1 }], description: 'Optional ISO-8601 timestamp or epoch ms (such as dispatched_at from dispatch_workflow) so only runs created on or after this timestamp match.' },
   head_sha: { type: 'string', maxLength: 64, description: 'Optional commit SHA or prefix.' },
   branch: { type: 'string', maxLength: 240, description: 'Optional branch name (without refs/heads/).' },
   object_number: { type: 'integer', minimum: 1, description: 'Optional Issue or PR number.' },
-  action: { type: 'string', maxLength: 80, description: 'Optional webhook action (defaults to "completed" for workflow_run/check_suite/check_run when omitted).' },
+  action: { type: 'string', maxLength: 80, description: 'Optional webhook action (defaults to "completed" for workflow_run/workflow_job/check_suite/check_run when omitted).' },
   conclusion: { type: 'string', maxLength: 80, description: 'Optional expected conclusion (e.g. success, failure).' },
 };
 
@@ -245,7 +252,7 @@ function sanitizeHints(rawArgs: Record<string, unknown>): { hints: EventSubscrip
       if (v !== undefined && v !== null && v !== '') merged[k] = v;
     }
   }
-  for (const key of ['run_id', 'workflow', 'head_sha', 'branch', 'object_number', 'action', 'conclusion']) {
+  for (const key of ['run_id', 'workflow', 'job_name', 'trigger_event', 'created_after', 'head_sha', 'branch', 'object_number', 'action', 'conclusion']) {
     if (rawArgs[key] !== undefined && rawArgs[key] !== null && rawArgs[key] !== '') merged[key] = rawArgs[key];
   }
 
@@ -264,6 +271,28 @@ function sanitizeHints(rawArgs: Record<string, unknown>): { hints: EventSubscrip
     const s = String(merged.workflow).trim();
     if (s.length > 240) return { error: 'invalid_arguments', detail: 'workflow hint exceeds 240 characters.' };
     if (s) out.workflow = s;
+  }
+  if (merged.job_name !== undefined) {
+    const s = String(merged.job_name).trim();
+    if (s.length > 240) return { error: 'invalid_arguments', detail: 'job_name hint exceeds 240 characters.' };
+    if (s) out.job_name = s;
+  }
+  if (merged.trigger_event !== undefined) {
+    const s = String(merged.trigger_event).trim().toLowerCase();
+    if (s.length > 80) return { error: 'invalid_arguments', detail: 'trigger_event hint exceeds 80 characters.' };
+    if (s) out.trigger_event = s;
+  }
+  if (merged.created_after !== undefined) {
+    const raw = merged.created_after;
+    const ms = typeof raw === 'number'
+      ? (Number.isFinite(raw) && raw > 0 ? Math.floor(raw) : NaN)
+      : typeof raw === 'string' && /^\d{10,16}$/.test(raw.trim())
+        ? Number(raw.trim())
+        : Date.parse(String(raw));
+    if (!Number.isSafeInteger(ms) || ms <= 0) {
+      return { error: 'invalid_arguments', detail: 'created_after must be a valid ISO-8601 timestamp or positive epoch milliseconds.' };
+    }
+    out.created_after = ms;
   }
   if (merged.head_sha !== undefined) {
     const s = String(merged.head_sha).trim().toLowerCase();
@@ -286,7 +315,7 @@ function sanitizeHints(rawArgs: Record<string, unknown>): { hints: EventSubscrip
     if (s) out.conclusion = s;
   }
   for (const [key, value] of Object.entries(merged)) {
-    if (Object.hasOwn(out, key) || ['run_id', 'workflow', 'head_sha', 'branch', 'object_number', 'action', 'conclusion'].includes(key)) continue;
+    if (Object.hasOwn(out, key) || ['run_id', 'workflow', 'job_name', 'trigger_event', 'created_after', 'head_sha', 'branch', 'object_number', 'action', 'conclusion'].includes(key)) continue;
     if (['string', 'number', 'boolean'].includes(typeof value)) {
       out[key.slice(0, 64)] = typeof value === 'string' ? value.slice(0, 240) : value;
     }
@@ -379,7 +408,7 @@ export function executeTaskSubscriptionTool(
 
   if (name !== 'subscribe_event') return { error: 'tool_not_allowed' };
 
-  const allowedKeys = new Set(['events', 'hints', 'note', 'timeout_seconds', 'release_slot', 'run_id', 'workflow', 'head_sha', 'branch', 'object_number', 'action', 'conclusion']);
+  const allowedKeys = new Set(['events', 'hints', 'note', 'timeout_seconds', 'release_slot', 'run_id', 'workflow', 'job_name', 'trigger_event', 'created_after', 'head_sha', 'branch', 'object_number', 'action', 'conclusion']);
   if (Object.keys(args).some(k => !allowedKeys.has(k))) {
     return { error: 'invalid_arguments', detail: 'Unsupported field in subscribe_event.' };
   }
@@ -541,6 +570,9 @@ function formatSubscriptionWaitSummary(sub: EventSubscriptionView): string {
   const hintParts: string[] = [];
   if (sub.hints.run_id) hintParts.push(`run_id=${sub.hints.run_id}`);
   if (sub.hints.workflow) hintParts.push(`workflow=${sub.hints.workflow}`);
+  if (sub.hints.job_name) hintParts.push(`job=${sub.hints.job_name}`);
+  if (sub.hints.trigger_event) hintParts.push(`trigger_event=${sub.hints.trigger_event}`);
+  if (sub.hints.created_after) hintParts.push(`created_after=${new Date(sub.hints.created_after).toISOString().replace('.000Z', 'Z')}`);
   if (sub.hints.head_sha) hintParts.push(`head_sha=${String(sub.hints.head_sha).slice(0, 12)}`);
   if (sub.hints.branch) hintParts.push(`branch=${sub.hints.branch}`);
   if (sub.hints.object_number) hintParts.push(`#${sub.hints.object_number}`);
@@ -611,6 +643,9 @@ interface ExtractedWebhookFacts {
   route: string;
   run_id: number | null;
   workflow_candidates: string[];
+  job_name: string | null;
+  trigger_event: string | null;
+  created_at_ms: number | null;
   head_sha: string | null;
   branch: string | null;
   object_numbers: number[];
@@ -692,9 +727,21 @@ export function extractWebhookSubscriptionFacts(event: string, payload: Json): E
     null;
   const conclusion = typeof conclusionRaw === 'string' && conclusionRaw.trim() ? conclusionRaw.trim().toLowerCase() : null;
 
+  const job_name = typeof p?.workflow_job?.name === 'string' && p.workflow_job.name.trim()
+    ? p.workflow_job.name.trim().toLowerCase()
+    : null;
+  const trigger_event = typeof p?.workflow_run?.event === 'string' && p.workflow_run.event.trim()
+    ? p.workflow_run.event.trim().toLowerCase()
+    : null;
+  const createdRaw = p?.workflow_run?.created_at ?? p?.workflow_job?.created_at ?? p?.workflow_job?.started_at ?? null;
+  const parsedCreatedMs = typeof createdRaw === 'string' ? Date.parse(createdRaw) : NaN;
+  const created_at_ms = Number.isFinite(parsedCreatedMs) ? parsedCreatedMs : null;
+
   let summary = route;
   if (normalizedEvent === 'workflow_run' && p?.workflow_run) {
     summary = `workflow_run.${action ?? 'event'} ${p.workflow_run.name || p.workflow_run.path || '#' + p.workflow_run.id} (${p.workflow_run.conclusion || p.workflow_run.status || 'unknown'})`;
+  } else if (normalizedEvent === 'workflow_job' && p?.workflow_job) {
+    summary = `workflow_job.${action ?? 'event'} ${p.workflow_job.name || '#' + p.workflow_job.id} (${p.workflow_job.conclusion || p.workflow_job.status || 'unknown'})`;
   } else if (normalizedEvent === 'check_suite' && p?.check_suite) {
     summary = `check_suite.${action ?? 'event'} (${p.check_suite.conclusion || p.check_suite.status || 'unknown'}) on ${(head_sha || '').slice(0, 12)}`;
   } else if (normalizedEvent === 'check_run' && p?.check_run) {
@@ -728,7 +775,23 @@ export function extractWebhookSubscriptionFacts(event: string, payload: Json): E
       conclusion: p.workflow_run.conclusion ?? null,
       head_branch: p.workflow_run.head_branch ?? null,
       head_sha: p.workflow_run.head_sha ?? null,
+      created_at: p.workflow_run.created_at ?? null,
       html_url: p.workflow_run.html_url ?? null,
+    };
+  }
+  if (p?.workflow_job) {
+    excerpt.workflow_job = {
+      id: p.workflow_job.id,
+      run_id: p.workflow_job.run_id ?? null,
+      name: p.workflow_job.name ?? null,
+      workflow_name: p.workflow_job.workflow_name ?? null,
+      status: p.workflow_job.status ?? null,
+      conclusion: p.workflow_job.conclusion ?? null,
+      head_branch: p.workflow_job.head_branch ?? null,
+      head_sha: p.workflow_job.head_sha ?? null,
+      started_at: p.workflow_job.started_at ?? null,
+      completed_at: p.workflow_job.completed_at ?? null,
+      html_url: p.workflow_job.html_url ?? null,
     };
   }
   if (p?.check_suite) {
@@ -795,6 +858,9 @@ export function extractWebhookSubscriptionFacts(event: string, payload: Json): E
     route,
     run_id,
     workflow_candidates,
+    job_name,
+    trigger_event,
+    created_at_ms,
     head_sha,
     branch,
     object_numbers,
@@ -858,6 +924,23 @@ function subscriptionDirectlyMatches(sub: EventSubscriptionView, facts: Extracte
     const wantedBase = basenameOf(wanted) ?? wanted;
     const matchedWorkflow = facts.workflow_candidates.some(candidate => candidate === wanted || candidate === wantedBase || basenameOf(candidate) === wantedBase);
     if (!matchedWorkflow) return false;
+  }
+
+  if (sub.hints.job_name !== undefined) {
+    const wantedJob = String(sub.hints.job_name).trim().toLowerCase();
+    if (!facts.job_name || !matchesBranchPattern(facts.job_name, wantedJob)) return false;
+  }
+
+  if (sub.hints.trigger_event !== undefined) {
+    const wantedTrigger = String(sub.hints.trigger_event).trim().toLowerCase();
+    if (!facts.trigger_event || facts.trigger_event !== wantedTrigger) return false;
+  }
+
+  if (sub.hints.created_after !== undefined) {
+    const minMs = Number(sub.hints.created_after);
+    // Allow 15s clock skew between control plane dispatch timestamp and GitHub's run.created_at.
+    const observedMs = facts.created_at_ms ?? Date.now();
+    if (Number.isFinite(minMs) && observedMs < minMs - 15_000) return false;
   }
 
   if (sub.hints.head_sha !== undefined) {

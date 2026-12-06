@@ -54,6 +54,12 @@ import {
   executeCaretakingManagementCommand,
   runCaretakingManagementQuery,
 } from '../caretaking/management.js';
+import {
+  EVENT_TRIGGER_MANAGEMENT_COMMAND_SET,
+  EVENT_TRIGGER_MANAGEMENT_QUERY_SET,
+  executeEventTriggerManagementCommand,
+  runEventTriggerManagementQuery,
+} from '../triggers/service.js';
 import { boardScriptsRevision } from '../public-board/scripts.js';
 import {
   assertHumanBoardAdminActor,
@@ -188,6 +194,7 @@ export class ManagementService {
       environment:this.store.hasTable('project_environments')?this.store.get('SELECT generation,desired FROM project_environments WHERE repository_id=?',target.project_id):null,
       console_spec:this.store.hasTable('computer_console_specs')?this.store.get('SELECT spec FROM computer_console_specs WHERE repository_id=?',target.project_id):null,
       schedules:this.store.all('SELECT id,revision FROM schedules WHERE project_id=? ORDER BY id',target.project_id),
+      event_triggers:this.store.hasTable('project_event_triggers')?this.store.all('SELECT id,revision FROM project_event_triggers WHERE project_id=? ORDER BY id',target.project_id):[],
       subscriptions:this.store.all('SELECT id,revision FROM notification_subscriptions WHERE project_id=? ORDER BY id',target.project_id),
       manager:managerPrompt(this.store,target.project_id).revision,labels:projectLabels(this.store,target.project_id),
       roles:this.store.get('SELECT value FROM settings WHERE key=?','roles:'+target.project_id),
@@ -196,6 +203,7 @@ export class ManagementService {
       board_settings:this.store.hasTable('public_board_settings')?this.store.get('SELECT revision FROM public_board_settings WHERE repository_id=?',target.project_id):null,
       board_scripts:boardScriptsRevision(this.store,target.project_id),
       board_oidc_rules:this.store.hasTable('public_board_oidc_rules')?this.store.all('SELECT id,updated_at FROM public_board_oidc_rules WHERE repository_id=? ORDER BY id',target.project_id):[],
+      board_task_data_rules:this.store.hasTable('public_board_task_data_rules')?this.store.all('SELECT id,updated_at FROM public_board_task_data_rules WHERE repository_id=? ORDER BY id',target.project_id):[],
       board_extensions:this.store.hasTable('public_board_extensions')?this.store.all('SELECT slug,revision FROM public_board_extensions WHERE repository_id=? ORDER BY slug',target.project_id):[],
       caretaking_settings:this.store.hasTable('project_caretaking_settings')?this.store.get('SELECT revision,goals_revision FROM project_caretaking_settings WHERE repository_id=?',target.project_id):null,
       sources:this.store.get('SELECT sha,files FROM repository_rule_sources WHERE repository_id=?',target.project_id),
@@ -353,6 +361,11 @@ export class ManagementService {
       if(!target.project_id||target.project_id==='platform')fail(400,'project_target_required');
       this.scope(actor,target.project_id,'tasks.read');
       return traceClean(runCaretakingManagementQuery(this.store,actor,operation,target.project_id,args,this.revision({project_id:target.project_id})));
+    }
+    if(EVENT_TRIGGER_MANAGEMENT_QUERY_SET.has(operation)){
+      if(!target.project_id||target.project_id==='platform')fail(400,'project_target_required');
+      this.scope(actor,target.project_id,'tasks.read');
+      return traceClean(runEventTriggerManagementQuery(this.store,actor,operation,target.project_id,args,this.revision({project_id:target.project_id})));
     }
     if(operation==='search_knowledge'){if(!target.project_id)fail(400,'project_target_required');if(!this.knowledgeSearch)fail(409,'knowledge_not_registered');return this.knowledgeSearch!(actor,target.project_id,args.query??'',offset,limit);}
     if(['read_knowledge','knowledge_versions'].includes(operation)){if(!target.project_id||typeof args.id!=='string')fail(400,'knowledge_target_required');if(!this.knowledgeRead)fail(409,'knowledge_not_registered');return this.knowledgeRead!(actor,target.project_id,args.id,args.revision,operation==='knowledge_versions',args.baseline);}
@@ -516,6 +529,22 @@ export class ManagementService {
         const repoRedactor=configuredRedactor(this.store,command.target.project_id);
         try{
           const result=executeCaretakingManagementCommand(
+            this.store,
+            actor,
+            command.operation,
+            command.target.project_id,
+            command.arguments,
+          );
+          this.finish(id,'succeeded',repoRedactor.clean(result) as Json);
+        }catch(error){
+          this.finish(id,'failed',repoRedactor.clean({error:error instanceof HttpError||error instanceof TaskError?error.code:'management_tool_failed',http_status:error instanceof HttpError?error.status:503,...(error instanceof HttpError&&error.field?{field:error.field}:{}),...(error instanceof HttpError&&error.detail?{detail:error.detail}:{})}) as Json);
+        }
+      }else if(EVENT_TRIGGER_MANAGEMENT_COMMAND_SET.has(command.operation)){
+        this.expectRevision(command.target,command.expected_revision);
+        this.store.run("UPDATE management_commands SET state='executing',updated_at=? WHERE id=?",now(),id);
+        const repoRedactor=configuredRedactor(this.store,command.target.project_id);
+        try{
+          const result=executeEventTriggerManagementCommand(
             this.store,
             actor,
             command.operation,

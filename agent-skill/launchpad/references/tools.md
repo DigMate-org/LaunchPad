@@ -14,8 +14,8 @@ All tools below are available through:
 | `read` | `tasks.read`, `knowledge.read`, `audit.read` | Read projects, config, tasks/logs, knowledge, skills, overview/goals, computer status, schedules, usage, audit. |
 | `tasks` | `tasks.write`, `tasks.manage_own` | Create/control governed tasks and manage overview goals, findings, and caretaking evaluations. |
 | `knowledge` | `knowledge.write` | Create/update/delete/restore versioned project knowledge files. |
-| `board` | `config.write` (human admin only) | Read/update public board settings, manage board scripts & data (`$BOARD_SCRIPTS_DIR` / `$BOARD_DATA_DIR`), configure GitHub Actions OIDC upload rules, and configure/dry-run/publish/delete custom static-site tabs. |
-| `config` | `config.write`, `roles.edit`, `schedules.manage` | Update project policy/Manager/skills/computer overlay, control schedules, list/add-only project secret placeholders. |
+| `board` | `config.write` (human admin only) | Read/update public board settings, manage board scripts & data (`$BOARD_SCRIPTS_DIR` / `$BOARD_DATA_DIR`), configure GitHub Actions OIDC upload rules and AI task board-data write rules, and configure/dry-run/publish/delete custom static-site tabs. |
+| `config` | `config.write`, `roles.edit`, `schedules.manage` | Update project policy/Manager/skills/computer overlay, create/update/control schedules and project event-triggered AI task rules, list/add-only project secret placeholders. |
 
 Explicitly **excluded** from Agent API (even for `super_admin` tokens):
 - Token minting/revocation, login/OAuth/session management, role delegation (`platform.manage`, `grants.manage`).
@@ -38,7 +38,7 @@ Explicitly **excluded** from Agent API (even for `super_admin` tokens):
 | --- | --- | --- | --- | --- |
 | `tasks_list` | `read` | Read | `GET /api/agent/v1/projects/:project/tasks` | List recent tasks for a project (or all accessible projects). |
 | `task_get` | `read` | Read | `GET /api/agent/v1/projects/:project/tasks/:taskId` | Read task `detail`, `logs`, `runs`, `events`, or `roles` (`section` param). |
-| `task_create` | `tasks` | Write | `POST /api/agent/v1/projects/:project/tasks` | Create a governed task with `request` + `contract` (`goal`, `scope`, `criteria`, `endpoint`). |
+| `task_create` | `tasks` | Write | `POST /api/agent/v1/projects/:project/tasks` | Create a governed task with `request` + `contract` (`goal`, `scope`, `criteria`, `endpoint`), optional `writes` (including narrow `workflow_dispatch` / `board_data`), `workflow_dispatch_policy`, and `board_data_rule_ids`. |
 | `task_control` | `tasks` | Write | `POST /api/agent/v1/projects/:project/tasks/:taskId/control` | Control a task: `action` in `pause`, `cancel`, `retry`, `adopt-config`, `priority`, `instructions`, `contract`, `relate`. |
 
 ### 3. Public Board & Custom Static-Site Tabs
@@ -59,6 +59,10 @@ Explicitly **excluded** from Agent API (even for `super_admin` tokens):
 | `board_oidc_rule_save` | `board` | Write | `PUT /api/agent/v1/projects/:project/board/oidc-rules` | Create (omit `id`) or update (pass `id`) a GitHub Actions OIDC upload rule (workflow, refs, non-PR events, prefix, `trigger_extensions`). |
 | `board_oidc_rule_delete` | `board` | Delete | `DELETE /api/agent/v1/projects/:project/board/oidc-rules/:ruleId` | Delete a GitHub Actions OIDC board upload rule. |
 | `board_oidc_uploads_list` | `board` | Read | `GET /api/agent/v1/projects/:project/board/oidc-uploads` | List recent GitHub Actions OIDC upload receipts (workflow, ref, `run_id`, paths, bytes, triggered tabs). |
+| `board_task_data_rules_list` | `board` | Read | `GET /api/agent/v1/projects/:project/board/task-data-rules` | List AI task `$BOARD_DATA_DIR` write rules, allowed data extensions, and quota limits. |
+| `board_task_data_rule_save` | `board` | Write | `PUT /api/agent/v1/projects/:project/board/task-data-rules` | Create (omit `id`) or update (pass `id`) an AI task `$BOARD_DATA_DIR` write rule (non-empty `path_prefix`, data extensions, `allow_overwrite`, `trigger_extensions`). |
+| `board_task_data_rule_delete` | `board` | Delete | `DELETE /api/agent/v1/projects/:project/board/task-data-rules/:ruleId` | Delete an AI task board data write rule. |
+| `board_task_data_writes_list` | `board` | Read | `GET /api/agent/v1/projects/:project/board/task-data-writes` | List recent AI task `write_board_data` audit receipts (both `written` and `rejected`). |
 | `board_extensions_list` | `board` | Read | `GET /api/agent/v1/projects/:project/board/extensions` | List custom static-site tabs configured for a project. |
 | `board_extension_get` | `board` | Read | `GET /api/agent/v1/projects/:project/board/extensions/:slug` | Get tab config + recent runs (`limit` default 10). |
 | `board_extension_save` | `board` | Write | `PUT /api/agent/v1/projects/:project/board/extensions/:slug` | Create/update custom static-site tab (`command`, `runtime`, `triggers`, `routing_mode`, `sort_order`). |
@@ -101,12 +105,16 @@ Explicitly **excluded** from Agent API (even for `super_admin` tokens):
 | `environment_configure` | `config` | Write | — | Update project computer overlay (`packages`, `setup_script`, non-sensitive `env`, `rebuild`). |
 | `environment_lifecycle` | `config` | Write | — | `start`, `stop`, or `reset` the project Docker computer. |
 
-### 7. Schedules, Usage & Audit
+### 7. Schedules, Event Triggers, Usage & Audit
 
 | Tool | Scope | Mode | REST Alias | Purpose |
 | --- | --- | --- | --- | --- |
 | `schedules_list` | `read` | Read | `GET /api/agent/v1/projects/:project/schedules` | List schedules, subscriptions, occurrences, deliveries, destinations, or schedule audit (`view`). |
-| `schedule_control` | `config` | Write | — | `pause`, `resume`, `delete`, or `run-now` a schedule, or `pause`/`resume`/`delete` a subscription. |
+| `schedule_save` | `config` | Write | `PUT /api/agent/v1/projects/:project/schedules` | Create (omit `id`) or update (pass `id` + `expected_revision`) a project schedule (supports `actor_id: "auto"`). |
+| `schedule_control` | `config` | Write | `POST /api/agent/v1/projects/:project/schedules/:id/:action` | `pause`, `resume`, `delete`, or `run-now` a schedule, or `pause`/`resume`/`delete` a subscription. |
+| `event_trigger_list` | `read` | Read | `GET /api/agent/v1/projects/:project/event-triggers` | List project event-triggered AI task rules (`view: "triggers"`) or recent dedup/skip/create receipts (`view: "runs"`). |
+| `event_trigger_save` | `config` | Write | `PUT /api/agent/v1/projects/:project/event-triggers` | Create (omit `id`) or update (pass `id` + `expected_revision`) a project event trigger (`workflow_run`, `workflow_job`, `board_data.uploaded`). |
+| `event_trigger_control` | `config` | Write | `POST /api/agent/v1/projects/:project/event-triggers/:id/:action` | `pause`, `resume`, or `delete` a project event trigger rule. |
 | `usage_get` | `read` | Read | `GET /api/agent/v1/projects/:project/usage` | Read aggregated model requests, tokens, and costs. |
 | `audit_list` | `read` | Read | `GET /api/agent/v1/projects/:project/audit` | Read recent management command audit receipts. |
 

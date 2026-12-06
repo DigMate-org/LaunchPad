@@ -32,6 +32,13 @@ const boardOidcErrorHints = {
   invalid_board_oidc_trigger_extensions: '触发的静态标签 Slug 无效。',
   invalid_board_oidc_max_file_bytes: '单文件大小上限须在 1 KiB 至 10 MiB 之间。',
   board_ingest_audience_not_configured: '尚未配置控制台公网地址，暂无法计算 OIDC Audience；请先由超级管理员配置公网地址。',
+  board_task_data_rule_not_found: '该 AI 任务看板数据写入规则不存在或已被删除，请刷新列表。',
+  board_task_data_rule_limit_reached: '本项目的 AI 任务看板数据写入规则数量已达上限（最多 20 条）。',
+  invalid_board_task_data_name: '规则名称无效：须为 1–80 个字符且不能包含控制字符。',
+  invalid_board_task_data_prefix: '目录前缀必填：须为非空相对 POSIX 目录前缀（例如 gaia-analysis），禁止写入根目录。',
+  invalid_board_task_data_extensions: '允许的扩展名无效：仅支持安全纯数据扩展名（.json/.md/.txt/.csv/.tsv/.yaml/.yml/.jsonl/.ndjson）。',
+  invalid_board_task_data_trigger_extensions: '触发的静态标签 Slug 无效。',
+  invalid_board_task_data_max_file_bytes: '单文件大小上限须在 1 KiB 至 10 MiB 之间。',
 };
 
 function boardOidcErrorMessage(err) {
@@ -73,9 +80,12 @@ function projectBoardDataOidcSection(ctx) {
   root.setAttribute('data-testid', 'board-data-oidc-card');
 
   let oidcView = null;
+  let taskDataView = null;
+  let taskDataWrites = [];
   let dataView = null;
   let uploads = [];
   let editingRule = null; // null | draft object
+  let editingTaskRule = null; // null | draft object
   let viewingFile = null; // null | { path, content, encoding, bytes }
   let flashText = '';
   let loadError = '';
@@ -86,13 +96,17 @@ function projectBoardDataOidcSection(ctx) {
     flashText = flash;
     loadError = '';
     try {
-      const [rulesRes, dataRes, uploadsRes] = await Promise.all([
+      const [rulesRes, dataRes, uploadsRes, taskRulesRes, taskWritesRes] = await Promise.all([
         api(`/api/repositories/${encodeURIComponent(repoId)}/board/oidc-rules`),
         api(`/api/repositories/${encodeURIComponent(repoId)}/board/data?limit=100`),
         api(`/api/repositories/${encodeURIComponent(repoId)}/board/oidc-uploads?limit=20`),
+        api(`/api/repositories/${encodeURIComponent(repoId)}/board/task-data-rules`).catch(() => ({ rules: [] })),
+        api(`/api/repositories/${encodeURIComponent(repoId)}/board/task-data-writes?limit=20`).catch(() => ({ writes: [] })),
       ]);
       if (!live() || seq !== loadSeq) return;
       oidcView = rulesRes || {};
+      taskDataView = taskRulesRes || { rules: [] };
+      taskDataWrites = Array.isArray(taskWritesRes?.writes) ? taskWritesRes.writes : [];
       dataView = dataRes || { files: [], total_files: 0, total_bytes: 0 };
       uploads = Array.isArray(uploadsRes?.uploads) ? uploadsRes.uploads : [];
       render();
@@ -515,6 +529,194 @@ function projectBoardDataOidcSection(ctx) {
       logSec.append(list);
       box.append(logSec);
     }
+
+    // 6. AI Task Board Data Write Rules (write_board_data)
+    const taskRules = Array.isArray(taskDataView?.rules) ? taskDataView.rules : [];
+    const taskRuleSec = element('div', '', 'project-board-subsection');
+    taskRuleSec.setAttribute('data-testid', 'board-task-data-rules-section');
+    const trHead = element('div', '', 'board-ext-header');
+    trHead.append(
+      element('h3', `AI 任务看板数据写入规则（${taskRules.length} 条）`),
+      button('新建 AI 写入规则', () => {
+        editingTaskRule = {
+          id: null,
+          name: '',
+          enabled: true,
+          path_prefix: 'analysis',
+          allow_overwrite: true,
+          allowed_extensions: '.json, .md',
+          max_file_bytes: 2 * 1024 * 1024,
+          trigger_extensions: '',
+        };
+        render();
+      }, 'quiet'),
+    );
+    taskRuleSec.append(
+      trHead,
+      note('授权带 board_data 权限的项目 AI 任务经 write_board_data 写入指定非空目录前缀下的纯数据文件（强制执行 fail-closed 凭据/私钥/预签名 URL 扫描），写入后自动触发关联自定义页签重建；严禁触碰看板脚本或前端代码。'),
+    );
+
+    if (editingTaskRule) {
+      const trForm = element('form', '', 'board-ext-form');
+      const trErr = element('p', '', 'error');
+      const trName = document.createElement('input');
+      trName.value = editingTaskRule.name;
+      trName.placeholder = '例如：GAIA 每日诊断摘要';
+      trName.required = true;
+      const trPrefix = document.createElement('input');
+      trPrefix.value = editingTaskRule.path_prefix;
+      trPrefix.placeholder = '例如：gaia-analysis（必填非空目录前缀）';
+      trPrefix.required = true;
+      const trExts = document.createElement('input');
+      trExts.value = editingTaskRule.allowed_extensions;
+      trExts.placeholder = '.json, .md（仅允许纯数据扩展名）';
+      const trTrig = document.createElement('input');
+      trTrig.value = editingTaskRule.trigger_extensions;
+      trTrig.placeholder = '例如：bench（逗号分隔，写入后自动重建）';
+      const trMaxBytes = document.createElement('input');
+      trMaxBytes.type = 'number';
+      trMaxBytes.min = '1024';
+      trMaxBytes.value = String(editingTaskRule.max_file_bytes);
+      const trOverwrite = document.createElement('input');
+      trOverwrite.type = 'checkbox';
+      trOverwrite.checked = editingTaskRule.allow_overwrite;
+      const trEnabled = document.createElement('input');
+      trEnabled.type = 'checkbox';
+      trEnabled.checked = editingTaskRule.enabled;
+
+      const wrapTr = (lbl, ctrl) => { const l = document.createElement('label'); l.append(element('span', lbl), ctrl); return l; };
+      const saveTrBtn = button(editingTaskRule.id ? '保存规则' : '创建规则', null);
+      saveTrBtn.type = 'submit';
+      const cancelTrBtn = button('取消', () => { editingTaskRule = null; render(); }, 'quiet');
+      cancelTrBtn.type = 'button';
+
+      trForm.onsubmit = async e => {
+        e.preventDefault();
+        trErr.textContent = '';
+        saveTrBtn.disabled = true;
+        try {
+          const payload = {
+            name: trName.value.trim(),
+            enabled: trEnabled.checked,
+            path_prefix: trPrefix.value.trim(),
+            allow_overwrite: trOverwrite.checked,
+            allowed_extensions: trExts.value.split(/[\n,]+/).map(s => s.trim()).filter(Boolean),
+            max_file_bytes: Number(trMaxBytes.value) || 2 * 1024 * 1024,
+            trigger_extensions: trTrig.value.split(/[\n,]+/).map(s => s.trim()).filter(Boolean),
+          };
+          if (editingTaskRule.id) {
+            await api(`/api/repositories/${encodeURIComponent(repoId)}/board/task-data-rules/${encodeURIComponent(editingTaskRule.id)}`, 'PUT', payload);
+          } else {
+            await api(`/api/repositories/${encodeURIComponent(repoId)}/board/task-data-rules`, 'POST', payload);
+          }
+          if (!live()) return;
+          editingTaskRule = null;
+          await loadAll('已保存 AI 任务看板数据写入规则。');
+        } catch (err) {
+          if (!live()) return;
+          trErr.textContent = boardOidcErrorMessage(err);
+          saveTrBtn.disabled = false;
+        }
+      };
+
+      trForm.append(
+        wrapTr('规则名称', trName),
+        wrapTr('允许写入目录前缀（必填）', trPrefix),
+        wrapTr('允许的数据扩展名（逗号分隔）', trExts),
+        wrapTr('自动触发重建的页签 Slug（可选）', trTrig),
+        wrapTr('单文件大小上限（字节）', trMaxBytes),
+        wrapTr('允许覆盖已有文件', trOverwrite),
+        wrapTr('启用规则', trEnabled),
+        trErr,
+        (() => { const a = element('div', '', 'actions'); a.append(saveTrBtn, cancelTrBtn); return a; })(),
+      );
+      taskRuleSec.append(trForm);
+    }
+
+    if (!taskRules.length && !editingTaskRule) {
+      taskRuleSec.append(note('尚未配置 AI 任务看板数据写入规则。创建后可在「定时任务与通知 → 事件触发 AI 任务」中按规则 ID 绑定。'));
+    } else if (taskRules.length) {
+      const list = element('div', '', 'board-script-list');
+      for (const rule of taskRules) {
+        const row = element('div', '', 'board-script-row');
+        row.dataset.taskDataRuleId = rule.id;
+        const info = element('div', '', 'board-script-info');
+        const titleRow = element('div', '', 'board-ext-item-title');
+        titleRow.append(
+          element('strong', rule.name),
+          element('code', rule.id, 'board-script-path'),
+          element('span', rule.enabled ? '已启用' : '已停用', 'badge'),
+        );
+        const metaParts = [
+          `前缀: ${rule.path_prefix}/`,
+          `扩展名: ${(rule.allowed_extensions || []).join(', ')}`,
+          `覆写: ${rule.allow_overwrite ? '允许' : '禁止'}`,
+          `上限: ${boardExtensionFormatBytes(rule.max_file_bytes)}`,
+          rule.trigger_extensions?.length ? `联动页签: ${rule.trigger_extensions.join(', ')}` : '',
+        ].filter(Boolean);
+        info.append(titleRow, element('p', metaParts.join(' · '), 'muted'));
+        const actions = element('div', '', 'board-ext-actions');
+        actions.append(
+          button('编辑', () => {
+            editingTaskRule = {
+              id: rule.id,
+              name: rule.name,
+              enabled: rule.enabled,
+              path_prefix: rule.path_prefix,
+              allow_overwrite: rule.allow_overwrite,
+              allowed_extensions: (rule.allowed_extensions || []).join(', '),
+              max_file_bytes: rule.max_file_bytes,
+              trigger_extensions: (rule.trigger_extensions || []).join(', '),
+            };
+            render();
+          }, 'quiet'),
+          button('删除', async () => {
+            if (!await askConfirm({
+              title: `删除 AI 写入规则「${rule.name}」？`,
+              body: ['删除后绑定该规则的任务将立即失去对应目录写入权限，已有数据文件保留。'],
+              action: '确认删除',
+            })) return;
+            try {
+              await api(`/api/repositories/${encodeURIComponent(repoId)}/board/task-data-rules/${encodeURIComponent(rule.id)}`, 'DELETE', {});
+              if (!live()) return;
+              await loadAll(`已删除规则「${rule.name}」。`);
+            } catch (err) {
+              if (!live()) return;
+              actionErr.textContent = boardOidcErrorMessage(err);
+            }
+          }, 'quiet destructive'),
+        );
+        row.append(info, actions);
+        list.append(row);
+      }
+      taskRuleSec.append(list);
+    }
+
+    if (taskDataWrites.length) {
+      const wList = element('div', '', 'board-script-list');
+      taskRuleSec.append(element('h4', `最近 AI 任务写入审计（近 ${taskDataWrites.length} 条）`));
+      for (const rec of taskDataWrites) {
+        const row = element('div', '', 'board-script-row');
+        const info = element('div', '', 'board-script-info');
+        const titleRow = element('div', '', 'board-ext-item-title');
+        titleRow.append(
+          element('strong', rec.rule_name || rec.rule_id),
+          element('code', rec.path, 'board-script-path'),
+          element('span', rec.status === 'written' ? '已写入' : `已拦截 (${rec.error_code || 'rejected'})`, 'badge'),
+          element('span', rec.created_at ? timestamp(rec.created_at) : '', 'muted'),
+        );
+        const parts = [
+          `任务: ${rec.task_id.slice(0, 8)}`,
+          `大小: ${boardExtensionFormatBytes(rec.bytes)}`,
+          rec.triggered_extensions?.length ? `已触发重建: ${rec.triggered_extensions.join(', ')}` : '',
+        ].filter(Boolean);
+        info.append(titleRow, element('p', parts.join(' · '), 'muted'));
+        row.append(info);
+        wList.append(row);
+      }
+      taskRuleSec.append(wList);
+    }
+    box.append(taskRuleSec);
 
     root.replaceChildren(box);
   };

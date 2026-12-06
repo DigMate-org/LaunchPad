@@ -1,0 +1,843 @@
+import { createHash } from 'node:crypto';
+import type { Row, Store } from '../storage/database.js';
+import {
+  authorize,
+  createProjectServicePrincipal,
+  listEffectiveScopes,
+  narrowActor,
+  resolvePrincipalActor,
+  resolveServiceActor,
+  type ActorContext,
+} from '../identity/authorization.js';
+import { fail, HttpError, object, randomId, type Json } from '../core/security.js';
+import { installationExecutionDenied } from '../installations/archive.js';
+import { assertHumanBoardAdminActor } from '../public-board/management.js';
+import { getBoardTaskDataRule } from '../public-board/task-data.js';
+import { validateBoardDataPrefix } from '../public-board/data.js';
+import { projectRefusal } from '../tasks/grants.js';
+import { validateWorkflowDispatchPolicy } from '../tasks/workflow-dispatch.js';
+import { roleConfiguration } from '../roles/definition.js';
+import {
+  EVENT_TRIGGER_ALLOWED_WRITES,
+  EVENT_TRIGGER_BOARD_DATA_SOURCES,
+  EVENT_TRIGGER_CONCLUSIONS,
+  EVENT_TRIGGER_LIMITS,
+  EVENT_TRIGGER_MANAGEMENT_COMMANDS,
+  EVENT_TRIGGER_MANAGEMENT_COMMAND_SET,
+  EVENT_TRIGGER_MANAGEMENT_QUERIES,
+  EVENT_TRIGGER_MANAGEMENT_QUERY_SET,
+  EVENT_TRIGGER_OVERLAP_POLICIES,
+  EVENT_TRIGGER_TYPES,
+  type EventTriggerAllowedWrite,
+  type EventTriggerBoardDataSource,
+  type EventTriggerFilters,
+  type EventTriggerGuardrails,
+  type EventTriggerOverlapPolicy,
+  type EventTriggerRunRecord,
+  type EventTriggerRunStatus,
+  type EventTriggerSpec,
+  type EventTriggerState,
+  type EventTriggerTaskConfig,
+  type EventTriggerType,
+  type EventTriggerView,
+} from './types.js';
+
+export {
+  EVENT_TRIGGER_MANAGEMENT_COMMANDS,
+  EVENT_TRIGGER_MANAGEMENT_COMMAND_SET,
+  EVENT_TRIGGER_MANAGEMENT_QUERIES,
+  EVENT_TRIGGER_MANAGEMENT_QUERY_SET,
+};
+
+const REQUIRED_SERVICE_CAPABILITIES = ['tasks.read', 'schedules.manage', 'tasks.write'] as const;
+const EVENT_TYPE_SET = new Set<string>(EVENT_TRIGGER_TYPES);
+const WRITE_SET = new Set<string>(EVENT_TRIGGER_ALLOWED_WRITES);
+const CONCLUSION_SET = new Set<string>(EVENT_TRIGGER_CONCLUSIONS);
+const BOARD_SOURCE_SET = new Set<string>(EVENT_TRIGGER_BOARD_DATA_SOURCES);
+const OVERLAP_SET = new Set<string>(EVENT_TRIGGER_OVERLAP_POLICIES);
+
+const MISSING_SERVICE_IDENTITY_MSG =
+  'actor_id is not a service identity of this project. For a new event trigger pass actor_id "auto" to reuse or create the project service identity.';
+
+function stableHash(value: unknown): string {
+  const norm = (v: unknown): unknown =>
+    Array.isArray(v)
+      ? v.map(norm)
+      : v && typeof v === 'object'
+        ? Object.fromEntries(Object.entries(v as Record<string, unknown>).sort(([a], [b]) => a.localeCompare(b)).map(([k, val]) => [k, norm(val)]))
+        : v;
+  return createHash('sha256').update(JSON.stringify(norm(value))).digest('hex').slice(0, 32);
+}
+
+function projectServicePrincipal(store: Store, projectId: string): string | undefined {
+  return store.get(
+    "SELECT id FROM principals WHERE kind='service' AND active=1 AND project_id=? AND maintenance<>'' ORDER BY rowid LIMIT 1",
+    projectId,
+  )?.id;
+}
+
+function validateTriggerName(raw: unknown, field = 'name'): string {
+  if (typeof raw !== 'string') return fail(400, 'invalid_event_trigger_name', field);
+  const name = raw.trim();
+  if (!name || name.length > EVENT_TRIGGER_LIMITS.max_name_length || /[\x00-\x1f\x7f]/.test(name)) {
+    return fail(400, 'invalid_event_trigger_name', field);
+  }
+  return name;
+}
+
+function validateOptionalPattern(raw: unknown, maxLen: number, field: string, allowWildcard = true): string | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  if (typeof raw !== 'string') return fail(400, 'invalid_event_trigger_filters', field);
+  let val = raw.trim();
+  if (field === 'filters.branch' && val.startsWith('refs/heads/')) val = val.slice('refs/heads/'.length);
+  if (!val) return undefined;
+  if (val.length > maxLen || /[\x00-\x1f\x7f\\]/.test(val) || (!allowWildcard && val.includes('*'))) {
+    return fail(400, 'invalid_event_trigger_filters', field);
+  }
+  return val;
+}
+
+function validateFilters(event: EventTriggerType, raw: unknown): EventTriggerFilters {
+  const input: Record<string, any> = raw === undefined || raw === null ? {} : object(raw);
+  const allowedKeys = event === 'workflow_run'
+    ? ['action', 'workflow', 'branch', 'conclusions', 'trigger_events']
+    : event === 'workflow_job'
+      ? ['action', 'workflow', 'job_name', 'branch', 'conclusions']
+      : ['path_prefix', 'rule_ids', 'sources'];
+  for (const key of Object.keys(input)) {
+    if (!allowedKeys.includes(key)) {
+      fail(400, 'invalid_event_trigger_filters', `filters.${key}`);
+    }
+  }
+
+  const out: EventTriggerFilters = {};
+  if (event === 'workflow_run' || event === 'workflow_job') {
+    if (input.action !== undefined && input.action !== null && input.action !== '' && input.action !== 'completed') {
+      fail(400, 'invalid_event_trigger_filters', 'filters.action');
+    }
+    out.action = 'completed';
+
+    const workflow = validateOptionalPattern(input.workflow, EVENT_TRIGGER_LIMITS.max_workflow_length, 'filters.workflow', false);
+    if (workflow) out.workflow = workflow;
+
+    const branch = validateOptionalPattern(input.branch, EVENT_TRIGGER_LIMITS.max_branch_length, 'filters.branch', true);
+    if (branch) out.branch = branch;
+
+    if (event === 'workflow_job') {
+      const jobName = validateOptionalPattern(input.job_name, EVENT_TRIGGER_LIMITS.max_job_name_length, 'filters.job_name', true);
+      if (jobName) out.job_name = jobName;
+    }
+
+    if (input.conclusions !== undefined && input.conclusions !== null) {
+      if (!Array.isArray(input.conclusions) || input.conclusions.length > EVENT_TRIGGER_CONCLUSIONS.length) {
+        fail(400, 'invalid_event_trigger_filters', 'filters.conclusions');
+      }
+      if (input.conclusions.length > 0) {
+        const seen = new Set<string>();
+        const list: string[] = [];
+        for (let i = 0; i < input.conclusions.length; i++) {
+          const val = typeof input.conclusions[i] === 'string' ? input.conclusions[i].trim().toLowerCase() : '';
+          if (!CONCLUSION_SET.has(val)) fail(400, 'invalid_event_trigger_filters', `filters.conclusions[${i}]`);
+          if (!seen.has(val)) {
+            seen.add(val);
+            list.push(val);
+          }
+        }
+        out.conclusions = list;
+      }
+    }
+
+    if (event === 'workflow_run' && input.trigger_events !== undefined && input.trigger_events !== null) {
+      if (!Array.isArray(input.trigger_events) || input.trigger_events.length > 16) {
+        fail(400, 'invalid_event_trigger_filters', 'filters.trigger_events');
+      }
+      if (input.trigger_events.length > 0) {
+        const seen = new Set<string>();
+        const list: string[] = [];
+        for (let i = 0; i < input.trigger_events.length; i++) {
+          const val = typeof input.trigger_events[i] === 'string' ? input.trigger_events[i].trim().toLowerCase() : '';
+          if (!val || !/^[a-z][a-z0-9_]{1,63}$/.test(val)) {
+            fail(400, 'invalid_event_trigger_filters', `filters.trigger_events[${i}]`);
+          }
+          if (!seen.has(val)) {
+            seen.add(val);
+            list.push(val);
+          }
+        }
+        out.trigger_events = list;
+      }
+    }
+    return out;
+  }
+
+  // board_data.uploaded
+  if (input.path_prefix !== undefined && input.path_prefix !== null && input.path_prefix !== '') {
+    const prefix = validateBoardDataPrefix(input.path_prefix, 'filters.path_prefix');
+    if (prefix) out.path_prefix = prefix;
+  }
+  if (input.rule_ids !== undefined && input.rule_ids !== null) {
+    if (!Array.isArray(input.rule_ids) || input.rule_ids.length > 20) {
+      fail(400, 'invalid_event_trigger_filters', 'filters.rule_ids');
+    }
+    if (input.rule_ids.length > 0) {
+      const seen = new Set<string>();
+      const list: string[] = [];
+      for (let i = 0; i < input.rule_ids.length; i++) {
+        const val = typeof input.rule_ids[i] === 'string' ? input.rule_ids[i].trim() : '';
+        if (!val || val.length > 120 || /[\x00-\x1f\x7f]/.test(val)) {
+          fail(400, 'invalid_event_trigger_filters', `filters.rule_ids[${i}]`);
+        }
+        if (!seen.has(val)) {
+          seen.add(val);
+          list.push(val);
+        }
+      }
+      out.rule_ids = list;
+    }
+  }
+  if (input.sources !== undefined && input.sources !== null) {
+    if (!Array.isArray(input.sources) || input.sources.length === 0 || input.sources.length > EVENT_TRIGGER_BOARD_DATA_SOURCES.length) {
+      fail(400, 'invalid_event_trigger_filters', 'filters.sources');
+    }
+    const seen = new Set<EventTriggerBoardDataSource>();
+    const list: EventTriggerBoardDataSource[] = [];
+    for (let i = 0; i < input.sources.length; i++) {
+      const val = typeof input.sources[i] === 'string' ? input.sources[i].trim().toLowerCase() : '';
+      if (!BOARD_SOURCE_SET.has(val)) fail(400, 'invalid_event_trigger_filters', `filters.sources[${i}]`);
+      const typed = val as EventTriggerBoardDataSource;
+      if (!seen.has(typed)) {
+        seen.add(typed);
+        list.push(typed);
+      }
+    }
+    out.sources = list;
+  } else {
+    // Default to OIDC uploads only so AI task writes never cause self-recursion unless explicitly opted in.
+    out.sources = ['oidc'];
+  }
+  return out;
+}
+
+function validateGuardrails(raw: unknown): EventTriggerGuardrails {
+  const input: Record<string, any> = raw === undefined || raw === null ? {} : object(raw);
+  for (const key of Object.keys(input)) {
+    if (!['exclude_bot_dispatched', 'cooldown_ms', 'max_runs_per_day', 'concurrency', 'overlap_policy'].includes(key)) {
+      fail(400, 'invalid_event_trigger_guardrails', `guardrails.${key}`);
+    }
+  }
+  const excludeBotDispatched = input.exclude_bot_dispatched === undefined ? true : Boolean(input.exclude_bot_dispatched);
+  const cooldownMs = input.cooldown_ms === undefined
+    ? EVENT_TRIGGER_LIMITS.default_cooldown_ms
+    : Number(input.cooldown_ms);
+  if (!Number.isSafeInteger(cooldownMs) || cooldownMs < 0 || cooldownMs > EVENT_TRIGGER_LIMITS.max_cooldown_ms) {
+    fail(400, 'invalid_event_trigger_guardrails', 'guardrails.cooldown_ms');
+  }
+  const maxRunsPerDay = input.max_runs_per_day === undefined
+    ? EVENT_TRIGGER_LIMITS.default_max_runs_per_day
+    : Number(input.max_runs_per_day);
+  if (!Number.isSafeInteger(maxRunsPerDay) || maxRunsPerDay < 1 || maxRunsPerDay > EVENT_TRIGGER_LIMITS.max_runs_per_day_cap) {
+    fail(400, 'invalid_event_trigger_guardrails', 'guardrails.max_runs_per_day');
+  }
+  const concurrency = input.concurrency === undefined
+    ? EVENT_TRIGGER_LIMITS.default_concurrency
+    : Number(input.concurrency);
+  if (!Number.isSafeInteger(concurrency) || concurrency < 1 || concurrency > EVENT_TRIGGER_LIMITS.max_concurrency) {
+    fail(400, 'invalid_event_trigger_guardrails', 'guardrails.concurrency');
+  }
+  const overlapRaw = input.overlap_policy === undefined ? 'skip' : String(input.overlap_policy).trim().toLowerCase();
+  if (!OVERLAP_SET.has(overlapRaw)) {
+    fail(400, 'invalid_event_trigger_guardrails', 'guardrails.overlap_policy');
+  }
+  return {
+    exclude_bot_dispatched: excludeBotDispatched,
+    cooldown_ms: cooldownMs,
+    max_runs_per_day: maxRunsPerDay,
+    concurrency,
+    overlap_policy: overlapRaw as EventTriggerOverlapPolicy,
+  };
+}
+
+function validateTaskConfig(
+  store: Store,
+  actor: ActorContext,
+  projectId: string,
+  raw: unknown,
+): EventTriggerTaskConfig {
+  const input: Record<string, any> = object(raw);
+  for (const key of Object.keys(input)) {
+    if (!['instruction', 'summary_template', 'target_branch', 'writes', 'workflow_dispatch_policy', 'board_data_rule_ids', 'file_issues', 'executor_role'].includes(key)) {
+      fail(400, 'invalid_event_trigger_task', `task.${key}`);
+    }
+  }
+  if (typeof input.instruction !== 'string' || !input.instruction.trim() || input.instruction.length > EVENT_TRIGGER_LIMITS.max_instruction_length) {
+    fail(400, 'invalid_event_trigger_task', 'task.instruction');
+  }
+  const instruction = input.instruction.trim();
+
+  let summaryTemplate: string | undefined;
+  if (input.summary_template !== undefined && input.summary_template !== null && input.summary_template !== '') {
+    if (typeof input.summary_template !== 'string' || input.summary_template.trim().length > EVENT_TRIGGER_LIMITS.max_summary_length) {
+      fail(400, 'invalid_event_trigger_task', 'task.summary_template');
+    }
+    summaryTemplate = input.summary_template.trim();
+  }
+
+  let targetBranch: string | undefined;
+  if (input.target_branch !== undefined && input.target_branch !== null && input.target_branch !== '') {
+    if (typeof input.target_branch !== 'string') fail(400, 'invalid_event_trigger_task', 'task.target_branch');
+    const clean = input.target_branch.trim().replace(/^refs\/heads\//, '');
+    if (clean.length > EVENT_TRIGGER_LIMITS.max_branch_length || /[\x00-\x1f\x7f\s\\~^:?[\]*]/.test(clean) || clean.includes('..')) {
+      fail(400, 'invalid_event_trigger_task', 'task.target_branch');
+    }
+    if (clean) targetBranch = clean;
+  }
+
+  const writes: EventTriggerAllowedWrite[] = [];
+  if (input.writes !== undefined && input.writes !== null) {
+    if (!Array.isArray(input.writes) || input.writes.length > EVENT_TRIGGER_ALLOWED_WRITES.length) {
+      fail(400, 'invalid_event_trigger_task', 'task.writes');
+    }
+    const seen = new Set<EventTriggerAllowedWrite>();
+    for (let i = 0; i < input.writes.length; i++) {
+      const w = typeof input.writes[i] === 'string' ? input.writes[i].trim() : '';
+      if (!WRITE_SET.has(w)) {
+        fail(400, 'invalid_event_trigger_writes', `task.writes[${i}]`, { allowed: [...EVENT_TRIGGER_ALLOWED_WRITES] });
+      }
+      const typed = w as EventTriggerAllowedWrite;
+      if (!seen.has(typed)) {
+        seen.add(typed);
+        writes.push(typed);
+      }
+    }
+  }
+
+  for (const w of writes) {
+    const refusal = projectRefusal(store, projectId, w);
+    if (refusal) {
+      fail(refusal.code === 'invalid_task_writes' ? 400 : 403, refusal.code, 'task.writes', { write: w, ...refusal });
+    }
+  }
+
+  let workflowDispatchPolicy = undefined;
+  if (writes.includes('workflow_dispatch') || input.workflow_dispatch_policy !== undefined) {
+    if (input.workflow_dispatch_policy === undefined || input.workflow_dispatch_policy === null) {
+      fail(400, 'workflow_dispatch_policy_required', 'task.workflow_dispatch_policy');
+    }
+    workflowDispatchPolicy = validateWorkflowDispatchPolicy(input.workflow_dispatch_policy, 'task.workflow_dispatch_policy');
+  }
+
+  let boardDataRuleIds: string[] | undefined;
+  if (writes.includes('board_data') || (input.board_data_rule_ids !== undefined && input.board_data_rule_ids !== null)) {
+    // Binding board_data write rules to an automated trigger requires human admin authority (same redline as board config).
+    assertHumanBoardAdminActor(store, actor);
+    if (!Array.isArray(input.board_data_rule_ids) || input.board_data_rule_ids.length === 0 || input.board_data_rule_ids.length > 20) {
+      fail(400, 'board_data_rules_required', 'task.board_data_rule_ids');
+    }
+    const seen = new Set<string>();
+    boardDataRuleIds = [];
+    for (let i = 0; i < input.board_data_rule_ids.length; i++) {
+      const id = typeof input.board_data_rule_ids[i] === 'string' ? input.board_data_rule_ids[i].trim() : '';
+      if (!id) fail(400, 'invalid_board_data_rule_ids', `task.board_data_rule_ids[${i}]`);
+      const rule = getBoardTaskDataRule(store, projectId, id);
+      if (!rule) fail(404, 'board_task_data_rule_not_found', `task.board_data_rule_ids[${i}]`);
+      if (!seen.has(id)) {
+        seen.add(id);
+        boardDataRuleIds.push(id);
+      }
+    }
+  }
+
+  let fileIssues: boolean | undefined;
+  if (input.file_issues !== undefined && input.file_issues !== null) {
+    if (typeof input.file_issues !== 'boolean') fail(400, 'invalid_event_trigger_task', 'task.file_issues');
+    fileIssues = input.file_issues;
+  }
+
+  let executorRole: string | null | undefined;
+  if (input.executor_role !== undefined && input.executor_role !== null && input.executor_role !== '') {
+    if (typeof input.executor_role !== 'string') fail(400, 'invalid_event_trigger_task', 'task.executor_role');
+    const cleanRole = input.executor_role.trim();
+    const roleDef = roleConfiguration(store, projectId).roles.find(r => r.role_id === cleanRole && r.enabled && r.kind !== 'evaluator');
+    if (!roleDef) fail(400, 'task_executor_unavailable', 'task.executor_role');
+    executorRole = cleanRole;
+  } else if (input.executor_role === null) {
+    executorRole = null;
+  }
+
+  return {
+    instruction,
+    ...(summaryTemplate ? { summary_template: summaryTemplate } : {}),
+    ...(targetBranch ? { target_branch: targetBranch } : {}),
+    writes,
+    ...(workflowDispatchPolicy ? { workflow_dispatch_policy: workflowDispatchPolicy } : {}),
+    ...(boardDataRuleIds ? { board_data_rule_ids: boardDataRuleIds } : {}),
+    ...(fileIssues !== undefined ? { file_issues: fileIssues } : {}),
+    ...(executorRole !== undefined ? { executor_role: executorRole } : {}),
+  };
+}
+
+export function verifyTriggerExecutionScope(store: Store, projectId: string): void {
+  const p = store.get('SELECT r.*, p.enabled FROM repositories r JOIN policies p ON p.repository_id=r.id WHERE r.id=?', projectId);
+  if (!p?.enabled) return fail(403, 'event_trigger_project_disabled');
+  if (
+    installationExecutionDenied(store, p.account_id, projectId)
+    || !store.get('SELECT 1 FROM installed_repositories WHERE account_id=? AND repository_id=? AND installed=1', p.account_id, projectId)
+  ) {
+    return fail(403, 'event_trigger_installation_unavailable');
+  }
+  const account = store.get('SELECT * FROM accounts WHERE id=?', p.account_id);
+  if (!account) return fail(403, 'event_trigger_account_unavailable');
+  const credential = store.secrets.open(account.credentials, 'account:' + account.id);
+  if (!credential.token && !credential.private_key) return fail(403, 'event_trigger_account_credentials_revoked');
+}
+
+function captureTriggerServiceGrants(
+  store: Store,
+  actor: ActorContext,
+  spec: EventTriggerSpec,
+  projectId: string,
+  existing?: Row,
+): Row {
+  authorize(actor, 'config.write', { project_id: projectId });
+  const principal = store.get("SELECT * FROM principals WHERE id=? AND kind='service' AND project_id=?", spec.actor_id, projectId);
+  if (!principal) {
+    return fail(409, 'project_service_identity_missing', 'actor_id', { message: MISSING_SERVICE_IDENTITY_MSG });
+  }
+  if (!principal.maintenance) fail(403, 'service_paused');
+
+  const people: [string, string][] = existing
+    ? [['maintainer', spec.maintainer_id]]
+    : [['owner', spec.owner_id], ['maintainer', spec.maintainer_id]];
+  for (const [role, id] of people) {
+    const person = store.get(
+      "SELECT 1 FROM principals p JOIN users u ON p.user_id=u.id WHERE p.id=? AND p.kind='human' AND p.active=1 AND u.active=1",
+      id,
+    );
+    if (!person) fail(403, 'event_trigger_' + role + '_required');
+    try {
+      authorize(resolvePrincipalActor(store, id, principal.tenant_id, projectId), 'schedules.manage', { project_id: projectId });
+    } catch {
+      return fail(403, 'event_trigger_' + role + '_required');
+    }
+  }
+  const grants = listEffectiveScopes(store, spec.actor_id).filter(
+    g =>
+      g.state === 'active'
+      && g.scope === 'project'
+      && g.project_id === projectId
+      && g.source === 'explicit_delegation'
+      && !!store.get('SELECT grantor_id FROM scoped_grants WHERE id=? AND grantor_id IS NOT NULL', g.grant_id),
+  );
+  if (REQUIRED_SERVICE_CAPABILITIES.some(c => !grants.some(g => g.capabilities.includes(c)))) {
+    fail(403, 'event_trigger_service_delegation_required');
+  }
+  return {
+    approver_id: actor.principal_id,
+    grants: grants.map(g => ({
+      ...g,
+      grantor_id: store.get('SELECT grantor_id FROM scoped_grants WHERE id=?', g.grant_id)!.grantor_id,
+    })),
+    capabilities: [...REQUIRED_SERVICE_CAPABILITIES],
+  };
+}
+
+/** Re-verifies the trigger's service principal and maintainer authority live before firing. */
+export function verifyTriggerExecutionActor(store: Store, row: Row, spec: EventTriggerSpec): ActorContext {
+  const actor = resolveServiceActor(store, spec.actor_id);
+  const approved = JSON.parse(String(row.grant_snapshot || '{}'));
+  if (REQUIRED_SERVICE_CAPABILITIES.some(c => !Array.isArray(approved.capabilities) || !approved.capabilities.includes(c))) {
+    fail(403, 'event_trigger_capability_changed');
+  }
+  const principal = store.get('SELECT project_id, tenant_id FROM principals WHERE id=?', spec.actor_id);
+  if (!principal || principal.project_id !== row.project_id || principal.tenant_id !== row.tenant_id) {
+    fail(403, 'event_trigger_service_scope_changed');
+  }
+  const current = listEffectiveScopes(store, spec.actor_id);
+  for (const g of approved.grants ?? []) {
+    const actual = current.find(
+      c => c.grant_id === g.grant_id && c.state === 'active' && c.project_id === row.project_id && c.source === 'explicit_delegation',
+    );
+    if (!actual || stableHash(actual.capabilities) !== stableHash(g.capabilities) || actual.verified_at !== g.verified_at || actual.expires_at !== g.expires_at) {
+      fail(403, 'event_trigger_service_delegation_changed');
+    }
+  }
+  const maintainer = resolvePrincipalActor(store, spec.maintainer_id, row.tenant_id, row.project_id, 'service');
+  authorize(maintainer, 'schedules.manage', { project_id: row.project_id });
+  for (const cap of REQUIRED_SERVICE_CAPABILITIES) {
+    authorize(actor, cap, { project_id: row.project_id });
+  }
+  verifyTriggerExecutionScope(store, String(row.project_id));
+  return narrowActor(actor, [...REQUIRED_SERVICE_CAPABILITIES]);
+}
+
+export function projectEventTriggerRunRow(row: Row): EventTriggerRunRecord {
+  let facts: Record<string, unknown> = {};
+  try {
+    const parsed = JSON.parse(String(row.facts_json || '{}'));
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) facts = parsed;
+  } catch { /* ignore */ }
+  return {
+    id: String(row.id),
+    trigger_id: String(row.trigger_id),
+    project_id: String(row.project_id),
+    dedup_key: String(row.dedup_key),
+    event_type: String(row.event_type),
+    delivery_id: row.delivery_id ? String(row.delivery_id) : null,
+    task_id: row.task_id ? String(row.task_id) : null,
+    status: String(row.status) as EventTriggerRunStatus,
+    reason: row.reason ? String(row.reason) : null,
+    facts,
+    day: Number(row.day || 0),
+    created_at_ms: Number(row.created_at_ms || 0),
+    created_at: String(row.created_at || ''),
+  };
+}
+
+export function projectEventTriggerRow(store: Store, row: Row): EventTriggerView {
+  const spec = JSON.parse(String(row.spec)) as EventTriggerSpec;
+  const latest = store.hasTable('project_event_trigger_runs')
+    ? store.get(
+        'SELECT * FROM project_event_trigger_runs WHERE trigger_id=? ORDER BY created_at_ms DESC, id DESC LIMIT 1',
+        row.id,
+      )
+    : undefined;
+  return {
+    id: String(row.id),
+    tenant_id: String(row.tenant_id),
+    project_id: String(row.project_id),
+    name: String(row.name),
+    enabled: String(row.state) === 'active' && spec.enabled !== false,
+    state: String(row.state) as EventTriggerState,
+    reason: row.reason ? String(row.reason) : null,
+    creator_id: String(row.creator_id),
+    owner_id: String(row.owner_id),
+    maintainer_id: String(row.maintainer_id),
+    actor_id: String(row.actor_id),
+    approver_id: row.approver_id ? String(row.approver_id) : null,
+    authorization_revision: Number(row.authorization_revision || 0),
+    revision: Number(row.revision || 1),
+    spec,
+    last_triggered_at: row.last_triggered_at != null ? Number(row.last_triggered_at) : null,
+    latest_run: latest ? projectEventTriggerRunRow(latest) : null,
+    created_at: Number(row.created_at || 0),
+    updated_at: Number(row.updated_at || 0),
+  };
+}
+
+export function listEventTriggers(
+  store: Store,
+  projectId: string,
+  options: { offset?: number; limit?: number; includeDeleted?: boolean } = {},
+): { triggers: EventTriggerView[]; total: number; next_offset: number | null; limits: typeof EVENT_TRIGGER_LIMITS } {
+  if (!store.hasTable('project_event_triggers')) {
+    return { triggers: [], total: 0, next_offset: null, limits: EVENT_TRIGGER_LIMITS };
+  }
+  const offset = typeof options.offset === 'number' && Number.isSafeInteger(options.offset) && options.offset >= 0 ? options.offset : 0;
+  const limit = typeof options.limit === 'number' && Number.isSafeInteger(options.limit) && options.limit >= 1
+    ? Math.min(options.limit, 100)
+    : 50;
+  const stateClause = options.includeDeleted ? '' : "AND state<>'deleted'";
+  const total = Number(
+    store.get(`SELECT COUNT(*) AS count FROM project_event_triggers WHERE project_id=? ${stateClause}`, projectId)?.count ?? 0,
+  );
+  const rows = store.all(
+    `SELECT * FROM project_event_triggers WHERE project_id=? ${stateClause} ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?`,
+    projectId,
+    limit,
+    offset,
+  );
+  const triggers = rows.map(r => projectEventTriggerRow(store, r));
+  const nextOffset = offset + triggers.length < total ? offset + triggers.length : null;
+  return { triggers, total, next_offset: nextOffset, limits: EVENT_TRIGGER_LIMITS };
+}
+
+export function listEventTriggerRuns(
+  store: Store,
+  projectId: string,
+  options: { triggerId?: string; offset?: number; limit?: number } = {},
+): { runs: EventTriggerRunRecord[]; total: number; next_offset: number | null } {
+  if (!store.hasTable('project_event_trigger_runs')) {
+    return { runs: [], total: 0, next_offset: null };
+  }
+  const offset = typeof options.offset === 'number' && Number.isSafeInteger(options.offset) && options.offset >= 0 ? options.offset : 0;
+  const limit = typeof options.limit === 'number' && Number.isSafeInteger(options.limit) && options.limit >= 1
+    ? Math.min(options.limit, 100)
+    : 30;
+  const where = options.triggerId ? 'WHERE project_id=? AND trigger_id=?' : 'WHERE project_id=?';
+  const params = options.triggerId ? [projectId, options.triggerId] : [projectId];
+  const total = Number(
+    store.get(`SELECT COUNT(*) AS count FROM project_event_trigger_runs ${where}`, ...params)?.count ?? 0,
+  );
+  const rows = store.all(
+    `SELECT * FROM project_event_trigger_runs ${where} ORDER BY created_at_ms DESC, id DESC LIMIT ? OFFSET ?`,
+    ...params,
+    limit,
+    offset,
+  );
+  const runs = rows.map(projectEventTriggerRunRow);
+  const nextOffset = offset + runs.length < total ? offset + runs.length : null;
+  return { runs, total, next_offset: nextOffset };
+}
+
+export function saveEventTrigger(
+  store: Store,
+  actor: ActorContext,
+  projectId: string,
+  rawArgs: unknown,
+  clock: () => number = Date.now,
+): { trigger: EventTriggerView } {
+  authorize(actor, 'schedules.manage', { project_id: projectId });
+  authorize(actor, 'config.write', { project_id: projectId });
+
+  const args = object(rawArgs);
+  const rawId = typeof args.id === 'string' && args.id.trim() ? args.id.trim() : undefined;
+  const rawSpec = args.trigger && typeof args.trigger === 'object' && !Array.isArray(args.trigger)
+    ? (args.trigger as Record<string, unknown>)
+    : args;
+
+  return store.transaction(() => {
+    const existing = rawId
+      ? store.get('SELECT * FROM project_event_triggers WHERE id=? AND project_id=?', rawId, projectId)
+      : undefined;
+    if (rawId && !existing) fail(404, 'event_trigger_not_found');
+    if (existing) {
+      if (existing.state === 'deleted') fail(409, 'event_trigger_revision_conflict');
+      const expectedRev = args.revision ?? rawSpec.revision;
+      if (expectedRev !== undefined && Number(expectedRev) !== Number(existing.revision)) {
+        fail(409, 'event_trigger_revision_conflict');
+      }
+    } else {
+      const count = Number(
+        store.get("SELECT COUNT(*) AS count FROM project_event_triggers WHERE project_id=? AND state<>'deleted'", projectId)?.count ?? 0,
+      );
+      if (count >= EVENT_TRIGGER_LIMITS.max_triggers_per_repo) {
+        fail(400, 'event_trigger_limit_reached', undefined, { max: EVENT_TRIGGER_LIMITS.max_triggers_per_repo });
+      }
+    }
+
+    const existingSpec = existing ? (JSON.parse(String(existing.spec)) as EventTriggerSpec) : undefined;
+    const name = rawSpec.name !== undefined ? validateTriggerName(rawSpec.name) : existingSpec?.name ?? fail(400, 'invalid_event_trigger_name', 'name');
+    const eventRaw = rawSpec.event !== undefined ? String(rawSpec.event).trim() : existingSpec?.event ?? '';
+    if (!EVENT_TYPE_SET.has(eventRaw)) {
+      fail(400, 'invalid_event_trigger_event', 'event', { allowed: [...EVENT_TRIGGER_TYPES] });
+    }
+    const event = eventRaw as EventTriggerType;
+    const enabled = rawSpec.enabled !== undefined ? Boolean(rawSpec.enabled) : existingSpec?.enabled ?? true;
+
+    let actorId = existing
+      ? String(existing.actor_id)
+      : typeof rawSpec.actor_id === 'string' && rawSpec.actor_id.trim()
+        ? rawSpec.actor_id.trim()
+        : 'auto';
+    if (!existing && actorId === 'auto') {
+      actorId = projectServicePrincipal(store, projectId)
+        ?? createProjectServicePrincipal(store, actor, projectId, '项目事件触发器');
+    }
+    const ownerId = existing
+      ? String(existing.owner_id)
+      : !rawSpec.owner_id || rawSpec.owner_id === 'self'
+        ? actor.principal_id
+        : String(rawSpec.owner_id);
+    const maintainerId = !rawSpec.maintainer_id || rawSpec.maintainer_id === 'self'
+      ? (existing ? String(existing.maintainer_id) : actor.principal_id)
+      : String(rawSpec.maintainer_id);
+
+    if (existing && (rawSpec.actor_id && rawSpec.actor_id !== existing.actor_id || rawSpec.owner_id && rawSpec.owner_id !== existing.owner_id)) {
+      fail(403, 'event_trigger_identity_immutable');
+    }
+
+    const filters = validateFilters(event, rawSpec.filters !== undefined ? rawSpec.filters : existingSpec?.filters);
+    const guardrails = validateGuardrails(rawSpec.guardrails !== undefined ? rawSpec.guardrails : existingSpec?.guardrails);
+    const taskConfig = validateTaskConfig(
+      store,
+      actor,
+      projectId,
+      rawSpec.task !== undefined ? rawSpec.task : existingSpec?.task,
+    );
+
+    const spec: EventTriggerSpec = {
+      name,
+      enabled,
+      event,
+      actor_id: actorId,
+      owner_id: ownerId,
+      maintainer_id: maintainerId,
+      filters,
+      guardrails,
+      task: taskConfig,
+    };
+
+    const grant = captureTriggerServiceGrants(store, actor, spec, projectId, existing);
+    const tenant = store.get('SELECT tenant_id FROM identity_projects WHERE project_id=?', projectId)!.tenant_id;
+    const execution = verifyTriggerExecutionActor(
+      store,
+      { tenant_id: tenant, project_id: projectId, grant_snapshot: JSON.stringify(grant) },
+      spec,
+    );
+
+    const nowMs = clock();
+    const id = existing ? String(existing.id) : `evt_${randomId().slice(0, 16)}`;
+    const nextState: EventTriggerState = enabled ? 'active' : 'paused';
+    if (existing) {
+      store.run(
+        `UPDATE project_event_triggers
+            SET name=?,
+                event_type=?,
+                maintainer_id=?,
+                grant_snapshot=?,
+                approver_id=?,
+                authorization_revision=?,
+                spec=?,
+                revision=revision+1,
+                state=?,
+                reason=NULL,
+                updated_at=?
+          WHERE id=? AND project_id=?`,
+        name,
+        event,
+        maintainerId,
+        JSON.stringify(grant),
+        grant.approver_id,
+        execution.authorization_revision,
+        JSON.stringify(spec),
+        nextState,
+        nowMs,
+        id,
+        projectId,
+      );
+      store.audit(actor.principal_id, 'event_trigger.updated', `${id}:${event}:${name}`, projectId);
+    } else {
+      store.run(
+        `INSERT INTO project_event_triggers
+          (id, tenant_id, project_id, name, event_type, creator_id, owner_id, maintainer_id, actor_id,
+           approver_id, authorization_revision, grant_snapshot, spec, revision, state, reason, last_triggered_at, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, NULL, NULL, ?, ?)`,
+        id,
+        tenant,
+        projectId,
+        name,
+        event,
+        actor.principal_id,
+        ownerId,
+        maintainerId,
+        actorId,
+        grant.approver_id,
+        execution.authorization_revision,
+        JSON.stringify(grant),
+        JSON.stringify(spec),
+        nextState,
+        nowMs,
+        nowMs,
+      );
+      store.audit(actor.principal_id, 'event_trigger.created', `${id}:${event}:${name}`, projectId);
+    }
+    const row = store.get('SELECT * FROM project_event_triggers WHERE id=? AND project_id=?', id, projectId)!;
+    return { trigger: projectEventTriggerRow(store, row) };
+  });
+}
+
+export function controlEventTrigger(
+  store: Store,
+  actor: ActorContext,
+  projectId: string,
+  action: 'pause' | 'resume' | 'delete',
+  id: string,
+  revision: number | undefined,
+  clock: () => number = Date.now,
+): { trigger: EventTriggerView } {
+  authorize(actor, 'schedules.manage', { project_id: projectId });
+  authorize(actor, 'config.write', { project_id: projectId });
+
+  return store.transaction(() => {
+    const row = store.get('SELECT * FROM project_event_triggers WHERE id=? AND project_id=?', id, projectId);
+    if (!row) return fail(404, 'event_trigger_not_found');
+    if (row.state === 'deleted' || (revision !== undefined && Number(row.revision) !== Number(revision))) {
+      fail(409, 'event_trigger_revision_conflict');
+    }
+    const spec = JSON.parse(String(row.spec)) as EventTriggerSpec;
+    const nextState: EventTriggerState = action === 'delete' ? 'deleted' : action === 'resume' ? 'active' : 'paused';
+    if (nextState === 'active') {
+      verifyTriggerExecutionActor(store, row, spec);
+    }
+    spec.enabled = nextState === 'active';
+    const nowMs = clock();
+    store.run(
+      `UPDATE project_event_triggers
+          SET state=?,
+              reason=?,
+              spec=?,
+              revision=revision+1,
+              updated_at=?
+        WHERE id=? AND project_id=?`,
+      nextState,
+      nextState === 'active' ? null : `user_${nextState}`,
+      JSON.stringify(spec),
+      nowMs,
+      id,
+      projectId,
+    );
+    store.audit(actor.principal_id, `event_trigger.${action}`, `${id}:${spec.event}:${spec.name}`, projectId);
+    const updated = store.get('SELECT * FROM project_event_triggers WHERE id=? AND project_id=?', id, projectId)!;
+    return { trigger: projectEventTriggerRow(store, updated) };
+  });
+}
+
+export function runEventTriggerManagementQuery(
+  store: Store,
+  actor: ActorContext,
+  operation: string,
+  projectId: string,
+  args: Record<string, any>,
+  projectRevision: string,
+): Json {
+  authorize(actor, 'tasks.read', { project_id: projectId });
+  if (operation === 'list_event_triggers') {
+    const listed = listEventTriggers(store, projectId, {
+      offset: typeof args.offset === 'number' ? args.offset : 0,
+      limit: typeof args.limit === 'number' ? args.limit : 50,
+    });
+    return {
+      revision: projectRevision,
+      ...listed,
+      allowed_events: [...EVENT_TRIGGER_TYPES],
+      allowed_writes: [...EVENT_TRIGGER_ALLOWED_WRITES],
+      allowed_conclusions: [...EVENT_TRIGGER_CONCLUSIONS],
+    } as unknown as Json;
+  }
+  if (operation === 'list_event_trigger_runs') {
+    const listed = listEventTriggerRuns(store, projectId, {
+      triggerId: typeof args.trigger_id === 'string' && args.trigger_id.trim() ? args.trigger_id.trim() : undefined,
+      offset: typeof args.offset === 'number' ? args.offset : 0,
+      limit: typeof args.limit === 'number' ? args.limit : 30,
+    });
+    return {
+      revision: projectRevision,
+      ...listed,
+    } as unknown as Json;
+  }
+  return fail(400, 'unsupported_management_query');
+}
+
+export function executeEventTriggerManagementCommand(
+  store: Store,
+  actor: ActorContext,
+  operation: string,
+  projectId: string,
+  args: Record<string, any>,
+): Json {
+  if (operation === 'event_trigger.save') {
+    return saveEventTrigger(store, actor, projectId, args) as unknown as Json;
+  }
+  if (operation === 'event_trigger.pause' || operation === 'event_trigger.resume' || operation === 'event_trigger.delete') {
+    const id = typeof args.id === 'string' ? args.id.trim() : '';
+    if (!id) fail(400, 'invalid_management_arguments', 'id');
+    const action = operation.slice('event_trigger.'.length) as 'pause' | 'resume' | 'delete';
+    const revision = args.revision !== undefined ? Number(args.revision) : undefined;
+    return controlEventTrigger(store, actor, projectId, action, id, revision) as unknown as Json;
+  }
+  return fail(400, 'unsupported_management_operation');
+}
+
+export function reasonCodeOf(err: unknown): string {
+  return err instanceof HttpError ? err.code : 'event_trigger_auth_failed';
+}

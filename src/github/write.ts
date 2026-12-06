@@ -10,6 +10,7 @@ import { hostedMediaUrl } from './hosted-pr-media.js';
 import { assistantCommentMediaSchema, commentMediaSchema, planMarkdownMedia, publishHostedMedia, type MediaPlanMode, type StoredMedia } from './pull-request-media.js';
 import { formatWorkflowPaths, isWorkflowPath } from './workflow-changes.js';
 import { syncBotPullRequestAfterWrite } from './bot-pr-write-sync.js';
+import { recordBotWorkflowDispatch } from '../tasks/workflow-dispatch.js';
 
 /**
  * github_write: one GitHub write tool for every agent, shaped like the GitHub REST API (#381).
@@ -578,6 +579,29 @@ export async function githubWrite(context: WriteContext, args: unknown): Promise
       }
       const status = github.status || 200;
       store.run("UPDATE github_writes SET state='sent',status=?,html_url=?,response=?,updated_at=? WHERE id=?", status, url, JSON.stringify(response), now(), id);
+      if (entry.dispatch) {
+        const wfMatch = /^\/actions\/workflows\/([^/]+)\/dispatches$/.exec(path);
+        const rawRef = typeof (input.body as any)?.ref === 'string' ? String((input.body as any).ref) : '';
+        const runIdVal = Number.isSafeInteger(Number(response?.workflow_run_id)) && Number(response.workflow_run_id) > 0
+          ? Number(response.workflow_run_id)
+          : null;
+        if (wfMatch && rawRef) {
+          let decodedWf = wfMatch[1]!;
+          try { decodedWf = decodeURIComponent(decodedWf); } catch { /* keep raw */ }
+          recordBotWorkflowDispatch(store, {
+            repositoryId,
+            taskId: context.actor.task_id ?? null,
+            dispatchKey: `github_write:${key}`,
+            workflow: decodedWf,
+            ref: rawRef,
+            inputsDigest: requestDigest,
+            state: 'sent',
+            runId: runIdVal,
+            htmlUrl: url,
+            dispatchedAtMs: Date.now(),
+          });
+        }
+      }
       audit('sent', status, url);
       return { ...(response && typeof response === 'object' && !Array.isArray(response) ? response : { result: response }), status };
     } catch (error) {

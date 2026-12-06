@@ -3,12 +3,25 @@ import { str, obj } from './catalog-base.js';
 import { planSchema, subscriptionSchema, schedulingCommands } from '../schedules/schema.js';
 import { MAX_SKILL_BUNDLES, SKILL_MAX_FILES } from '../roles/builtin-skills.js';
 import { taskEndpoints, taskEndpointDescription } from '../tasks/endpoints.js';
-import { BOARD_CONFIG_LIMITS, BUILTIN_BOARD_TABS } from '../public-board/config.js';
-import { BOARD_EXTENSION_LIMITS } from '../public-board/extensions.js';
+import { BOARD_CONFIG_LIMITS, BOARD_EXTENSION_LIMITS, BOARD_MANAGEMENT_QUERIES, BUILTIN_BOARD_TABS } from '../public-board/config.js';
 import { BOARD_SCRIPTS_LIMITS } from '../public-board/scripts.js';
-import { BOARD_DATA_LIMITS } from '../public-board/data.js';
-import { BOARD_OIDC_ALLOWED_EVENTS, BOARD_OIDC_LIMITS } from '../public-board/oidc.js';
-import { BOARD_MANAGEMENT_QUERIES } from '../public-board/management.js';
+import {
+  BOARD_DATA_LIMITS,
+  BOARD_OIDC_ALLOWED_EVENTS,
+  BOARD_OIDC_LIMITS,
+  BOARD_TASK_DATA_ALLOWED_EXTENSIONS,
+  BOARD_TASK_DATA_LIMITS,
+} from '../public-board/data.js';
+import {
+  EVENT_TRIGGER_ALLOWED_WRITES,
+  EVENT_TRIGGER_BOARD_DATA_SOURCES,
+  EVENT_TRIGGER_CONCLUSIONS,
+  EVENT_TRIGGER_LIMITS,
+  EVENT_TRIGGER_MANAGEMENT_QUERIES,
+  EVENT_TRIGGER_OVERLAP_POLICIES,
+  EVENT_TRIGGER_TYPES,
+  WORKFLOW_DISPATCH_LIMITS,
+} from '../triggers/types.js';
 import {
   CARETAKING_DIMENSION_KEYS,
   CARETAKING_EVIDENCE_KINDS,
@@ -108,7 +121,13 @@ export const commands: Record<string, { capability: string; arguments: Json; des
   'skill.import': { capability: 'roles.edit', arguments: obj({ path: str, slug: str, all: bool, commit: str, source: { type: 'string', enum: ['live', 'cache'] } }), description: '从项目受信任基准分支整目录导入 .agents/skills/<name>/** 到项目技能库（保留同目录 references/、scripts/ 与受控资源，内容变化才出新版本）。' },
   'skill.delete': { capability: 'roles.edit', arguments: obj({ id: str, expected_version: { type: 'integer', minimum: 1 } }, ['id', 'expected_version']), description: '删除未被当前活跃角色配置引用的项目级 Skill（内置 Skill 不可删除）。' },
   'task.create': { capability: 'tasks.write', arguments: obj({ request: str, contract: contractSchema, target: taskTargetSchema, executor_role: str, intent:{type:'string',enum:['report','development','review','test']},
-    writes:{type:'array',items:{type:'string',enum:['pull_request','review','github','actions_rerun']},maxItems:4,description:'授予任务的写入：pull_request 开 PR、review 发检视、github 评论标签等、actions_rerun 单次重跑失败运行；不填只能交报告。开发意图或 PR 端点授予 pull_request，检视意图授予 review。'} }, ['request','contract']),
+    writes:{type:'array',items:{type:'string',enum:['pull_request','review','github','actions_rerun','workflow_dispatch','board_data']},maxItems:6,description:'授予任务的写入：pull_request 开 PR、review 发检视、github 评论标签等、actions_rerun 单次重跑失败运行、workflow_dispatch 受控白名单触发 Workflow、board_data 按规则受窄写入公开看板数据；不填只能交报告。开发意图或 PR 端点授予 pull_request，检视意图授予 review。'},
+    workflow_dispatch_policy: obj({
+      allowed_workflows: { type: 'array', minItems: 1, maxItems: WORKFLOW_DISPATCH_LIMITS.max_allowed_workflows, items: { ...str, maxLength: 180 } },
+      allowed_refs: { type: 'array', maxItems: WORKFLOW_DISPATCH_LIMITS.max_allowed_refs, items: { ...str, maxLength: WORKFLOW_DISPATCH_LIMITS.max_ref_length } },
+      max_dispatches: { type: 'integer', minimum: 1, maximum: WORKFLOW_DISPATCH_LIMITS.max_dispatches_cap },
+    }, ['allowed_workflows']),
+    board_data_rule_ids: { type: 'array', minItems: 1, maxItems: 20, items: { ...str, maxLength: 80 } } }, ['request','contract']),
     description: '创建有目标与验收条件的通用任务（可选绑定 PR、Issue、分支或提交检出对象）；执行者按授予的写入调用交付工具（交报告、开 PR、发检视、写 GitHub、单次重跑 Actions），都在项目能力上限和来源权限之内。contract.endpoint 取 report（书面报告）、review（正式检视）或 reviewable_pull_request（改代码并开 PR，开发任务必须用它），intent 与 endpoint 必须一致。' },
   ...Object.fromEntries(['pause','cancel','retry','adopt-config'].map(action => ['task.'+action, { capability: 'tasks.write', arguments: obj({}), description: action==='adopt-config'?'明确采用新配置：先暂停并等待旧 run 结束，创建新配置 revision 并使旧候选和验收失效。':'通过现有 Task 服务执行 '+action+' 并回读。' }])),
   'task.relate': {capability:'tasks.write',arguments:obj({task_id:str,key:str,relationship:{type:'string',enum:['same_problem','related','recurrence']},reason:str,evidence:str},['task_id','key','relationship','reason','evidence']),description:'登记同项目相似/关联/复现任务，保留证据；仅记录关联关系，不挂起任务，不按标题自动合并。'},
@@ -209,6 +228,27 @@ export const commands: Record<string, { capability: string; arguments: Json; des
     }, ['id']),
     description: '删除指定的 GitHub Actions OIDC 看板数据上传规则（仅个人管理助手可用）。',
   },
+  'board.task_data_rule.save': {
+    capability: 'config.write',
+    arguments: obj({
+      id: { ...str, maxLength: 80 },
+      name: { ...str, maxLength: BOARD_TASK_DATA_LIMITS.max_name_length },
+      enabled: bool,
+      path_prefix: { ...str, maxLength: BOARD_DATA_LIMITS.max_path_length },
+      allow_overwrite: bool,
+      allowed_extensions: { type: 'array', minItems: 1, maxItems: BOARD_TASK_DATA_ALLOWED_EXTENSIONS.length, items: { type: 'string', enum: [...BOARD_TASK_DATA_ALLOWED_EXTENSIONS] } },
+      max_file_bytes: { type: 'integer', minimum: BOARD_TASK_DATA_LIMITS.min_file_bytes, maximum: BOARD_TASK_DATA_LIMITS.max_file_bytes },
+      trigger_extensions: { type: 'array', maxItems: BOARD_TASK_DATA_LIMITS.max_trigger_extensions, items: { ...str, maxLength: BOARD_EXTENSION_LIMITS.slug_max_length } },
+    }),
+    description: '创建（省略 id）或更新（传 id）AI 任务受窄写入 $BOARD_DATA_DIR 的授权规则（限定非空 path_prefix、安全数据扩展名、大小与覆写策略、以及写入后自动重建的 trigger_extensions；仅个人管理助手与管理员可用）。',
+  },
+  'board.task_data_rule.delete': {
+    capability: 'config.write',
+    arguments: obj({
+      id: { ...str, maxLength: 80 },
+    }, ['id']),
+    description: '删除指定的 AI 任务看板数据写入规则（仅个人管理助手与管理员可用）。',
+  },
   'board.extension.save': {
     capability: 'config.write',
     arguments: obj({
@@ -306,11 +346,65 @@ export const commands: Record<string, { capability: string; arguments: Json; des
     }),
     description: '经统一分派链路立即触发一次只读仓库概览与日常看护评估（已有排队/运行中评估时自动去重复用）。',
   },
+  'event_trigger.save': {
+    capability: 'schedules.manage',
+    arguments: obj({
+      id: { ...str, maxLength: 80 },
+      revision: { type: 'integer', minimum: 1 },
+      name: { ...str, maxLength: EVENT_TRIGGER_LIMITS.max_name_length },
+      enabled: bool,
+      event: { type: 'string', enum: [...EVENT_TRIGGER_TYPES] },
+      actor_id: { ...str, maxLength: 120 },
+      owner_id: { ...str, maxLength: 120 },
+      maintainer_id: { ...str, maxLength: 120 },
+      filters: obj({
+        action: { type: 'string', enum: ['completed'] },
+        workflow: { type: 'string', maxLength: EVENT_TRIGGER_LIMITS.max_workflow_length },
+        job_name: { type: 'string', maxLength: EVENT_TRIGGER_LIMITS.max_job_name_length },
+        branch: { type: 'string', maxLength: EVENT_TRIGGER_LIMITS.max_branch_length },
+        conclusions: { type: 'array', maxItems: EVENT_TRIGGER_CONCLUSIONS.length, items: { type: 'string', enum: [...EVENT_TRIGGER_CONCLUSIONS] } },
+        trigger_events: { type: 'array', maxItems: 16, items: { ...str, maxLength: 64 } },
+        path_prefix: { type: 'string', maxLength: BOARD_DATA_LIMITS.max_path_length },
+        rule_ids: { type: 'array', maxItems: 20, items: { ...str, maxLength: 120 } },
+        sources: { type: 'array', minItems: 1, maxItems: EVENT_TRIGGER_BOARD_DATA_SOURCES.length, items: { type: 'string', enum: [...EVENT_TRIGGER_BOARD_DATA_SOURCES] } },
+      }),
+      guardrails: obj({
+        exclude_bot_dispatched: bool,
+        cooldown_ms: { type: 'integer', minimum: 0, maximum: EVENT_TRIGGER_LIMITS.max_cooldown_ms },
+        max_runs_per_day: { type: 'integer', minimum: 1, maximum: EVENT_TRIGGER_LIMITS.max_runs_per_day_cap },
+        concurrency: { type: 'integer', minimum: 1, maximum: EVENT_TRIGGER_LIMITS.max_concurrency },
+        overlap_policy: { type: 'string', enum: [...EVENT_TRIGGER_OVERLAP_POLICIES] },
+      }),
+      task: obj({
+        instruction: { ...str, maxLength: EVENT_TRIGGER_LIMITS.max_instruction_length },
+        summary_template: { type: 'string', maxLength: EVENT_TRIGGER_LIMITS.max_summary_length },
+        target_branch: { type: 'string', maxLength: EVENT_TRIGGER_LIMITS.max_branch_length },
+        writes: { type: 'array', maxItems: EVENT_TRIGGER_ALLOWED_WRITES.length, items: { type: 'string', enum: [...EVENT_TRIGGER_ALLOWED_WRITES] } },
+        workflow_dispatch_policy: obj({
+          allowed_workflows: { type: 'array', minItems: 1, maxItems: WORKFLOW_DISPATCH_LIMITS.max_allowed_workflows, items: { ...str, maxLength: 180 } },
+          allowed_refs: { type: 'array', maxItems: WORKFLOW_DISPATCH_LIMITS.max_allowed_refs, items: { ...str, maxLength: WORKFLOW_DISPATCH_LIMITS.max_ref_length } },
+          max_dispatches: { type: 'integer', minimum: 1, maximum: WORKFLOW_DISPATCH_LIMITS.max_dispatches_cap },
+        }, ['allowed_workflows']),
+        board_data_rule_ids: { type: 'array', minItems: 1, maxItems: 20, items: { ...str, maxLength: 80 } },
+        file_issues: bool,
+        executor_role: { anyOf: [{ ...str, maxLength: 64 }, { type: 'null' }] },
+      }, ['instruction']),
+    }),
+    description: '创建（省略 id）或按 revision 更新项目级事件触发 AI 任务规则（支持 workflow_run、workflow_job 完成与 board_data.uploaded；内置防自递归、幂等去重、冷却、每日预算、受控 workflow_dispatch 白名单与受窄 board_data 写入绑定）。',
+  },
+  ...Object.fromEntries(['pause', 'resume', 'delete'].map(action => [
+    'event_trigger.' + action,
+    {
+      capability: 'schedules.manage',
+      arguments: obj({ id: { ...str, maxLength: 80 }, revision: { type: 'integer', minimum: 1 } }, ['id']),
+      description: '显式' + action + '项目事件触发 AI 任务规则。',
+    },
+  ])),
   ...schedulingCommands,
 };
 export const schedulingQueries = ['list_schedules','list_subscriptions','list_occurrences','list_notification_deliveries','list_schedule_audit','list_schedule_destinations','preview_schedule','preview_subscription','list_schedule_migrations'];
-export const queries = ['list_projects','list_tasks','get_task','get_effective_config','list_skills','get_skill','list_skill_versions','get_usage','list_audit','get_capabilities','search_knowledge','read_knowledge','knowledge_versions','get_computer_defaults','get_environment','list_precompiled_images','list_project_secrets',...BOARD_MANAGEMENT_QUERIES, ...CARETAKING_MANAGEMENT_QUERIES, ...schedulingQueries] as const;
-export const querySchema = obj({ operation: { type:'string', enum: queries }, target: obj({ project_id: str, task_id: str }), arguments: obj({ offset: integer, limit: { type:'integer',minimum:1,maximum:100 }, section: { type:'string',enum:['detail','logs','runs','events','roles','source'] }, source: str, query: str, id:str, path: { type:'string', minLength:1, maxLength: BOARD_SCRIPTS_LIMITS.max_path_length }, prefix: { type:'string', maxLength: BOARD_DATA_LIMITS.max_path_length }, goal_id: { ...str, maxLength: 120 }, run_id: { ...str, maxLength: 120 }, status: { type:'string', enum: [...CARETAKING_GOAL_STATUSES] }, kind: { type:'string', enum: [...CARETAKING_GOAL_KINDS] }, slug: { ...str, maxLength: BOARD_EXTENSION_LIMITS.slug_max_length }, environment: { ...str, maxLength: 64 }, revision:{type:'integer',minimum:1}, version:{type:'integer',minimum:1}, origin:{type:'string',enum:['builtin','repository','console']}, include_builtin:bool, include_content:bool, include_files:bool, baseline:str, plan: planSchema, subscription: subscriptionSchema, schedule_id: str }) }, ['operation','target','arguments']);
+export const queries = ['list_projects','list_tasks','get_task','get_effective_config','list_skills','get_skill','list_skill_versions','get_usage','list_audit','get_capabilities','search_knowledge','read_knowledge','knowledge_versions','get_computer_defaults','get_environment','list_precompiled_images','list_project_secrets',...BOARD_MANAGEMENT_QUERIES, ...CARETAKING_MANAGEMENT_QUERIES, ...EVENT_TRIGGER_MANAGEMENT_QUERIES, ...schedulingQueries] as const;
+export const querySchema = obj({ operation: { type:'string', enum: queries }, target: obj({ project_id: str, task_id: str }), arguments: obj({ offset: integer, limit: { type:'integer',minimum:1,maximum:100 }, section: { type:'string',enum:['detail','logs','runs','events','roles','source'] }, source: str, query: str, id:str, path: { type:'string', minLength:1, maxLength: BOARD_SCRIPTS_LIMITS.max_path_length }, prefix: { type:'string', maxLength: BOARD_DATA_LIMITS.max_path_length }, goal_id: { ...str, maxLength: 120 }, run_id: { ...str, maxLength: 120 }, trigger_id: { ...str, maxLength: 120 }, status: { type:'string', enum: [...CARETAKING_GOAL_STATUSES] }, kind: { type:'string', enum: [...CARETAKING_GOAL_KINDS] }, slug: { ...str, maxLength: BOARD_EXTENSION_LIMITS.slug_max_length }, environment: { ...str, maxLength: 64 }, revision:{type:'integer',minimum:1}, version:{type:'integer',minimum:1}, origin:{type:'string',enum:['builtin','repository','console']}, include_builtin:bool, include_content:bool, include_files:bool, baseline:str, plan: planSchema, subscription: subscriptionSchema, schedule_id: str }) }, ['operation','target','arguments']);
 export const commandSchema = obj({ operation: { type:'string',enum:Object.keys(commands) }, target: targetSchema, arguments: { type:'object' }, expected_revision: str,
   idempotency_key: { ...str,maxLength:240 }, source_conversation: { ...str,maxLength:240 }, source_message: { ...str,maxLength:240 } }, ['operation','target','arguments','expected_revision','idempotency_key','source_conversation','source_message']);
 

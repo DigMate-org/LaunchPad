@@ -197,6 +197,10 @@ export class PublicBoards {
   drain(): Promise<void> {
     return this.running ||= this.work().finally(() => { this.running = undefined; });
   }
+  /** Immediately wakes the extension scheduler so newly queued rebuilds start without waiting for the next tick. */
+  pokeExtensions(): void {
+    void this.drainExtensions().catch(() => {});
+  }
   /** Claims due Webhook/Cron extension triggers and starts them concurrently up to per-repo limits. */
   async drainExtensions(): Promise<void> {
     if (this.closed || !this.options.manager || !independentBoardOrigin(this.store)) return;

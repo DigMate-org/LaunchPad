@@ -6,6 +6,65 @@ import { fail, fields, type Json } from '../core/security.js';
 export const BUILTIN_BOARD_TABS = ['overview', 'issues', 'prs', 'ci'] as const;
 export type BuiltinBoardTabId = (typeof BUILTIN_BOARD_TABS)[number];
 
+export const BOARD_MANAGEMENT_QUERIES = [
+  'get_board_config',
+  'list_board_scripts',
+  'read_board_script',
+  'list_board_data',
+  'read_board_data',
+  'list_board_oidc_rules',
+  'list_board_oidc_uploads',
+  'list_board_task_data_rules',
+  'list_board_task_data_writes',
+  'list_board_extensions',
+  'get_board_extension',
+  'list_board_extension_runs',
+] as const;
+
+export const BOARD_MANAGEMENT_COMMANDS = [
+  'board.settings.update',
+  'board.script.save',
+  'board.script.delete',
+  'board.data.save',
+  'board.data.delete',
+  'board.oidc_rule.save',
+  'board.oidc_rule.delete',
+  'board.task_data_rule.save',
+  'board.task_data_rule.delete',
+  'board.extension.save',
+  'board.extension.run',
+  'board.extension.delete',
+] as const;
+
+export const BOARD_MANAGEMENT_QUERY_SET = new Set<string>(BOARD_MANAGEMENT_QUERIES);
+export const BOARD_MANAGEMENT_COMMAND_SET = new Set<string>(BOARD_MANAGEMENT_COMMANDS);
+
+export const BOARD_EXTENSION_LIMITS = {
+  max_extensions_per_repo: 24,
+  slug_max_length: 32,
+  title_max_length: 64,
+  command_max_length: 500,
+  output_dir_max_length: 240,
+  default_timeout_seconds: 180,
+  min_timeout_seconds: 10,
+  max_timeout_seconds: 900,
+  default_cooldown_ms: 300_000,
+  min_cooldown_ms: 0,
+  max_cooldown_ms: 86_400_000,
+  default_max_output_bytes: 50 * 1024 * 1024,
+  min_max_output_bytes: 64 * 1024,
+  max_output_bytes_project_admin: 50 * 1024 * 1024,
+  max_output_bytes_super_admin: 200 * 1024 * 1024,
+  max_output_files: 5000,
+  max_single_output_file_bytes: 24 * 1024 * 1024,
+  max_state_bytes: 20 * 1024 * 1024,
+  max_state_files: 500,
+  max_webhooks_per_extension: 10,
+  max_paths_per_webhook: 32,
+  max_ssh_targets_per_extension: 16,
+  max_runs_retained_per_extension: 100,
+} as const;
+
 export interface BuiltinBoardTabConfig {
   id: BuiltinBoardTabId;
   enabled: boolean;

@@ -1,5 +1,6 @@
 import { boardWebhook } from '../public-board/state.js';
 import { boardExtensionWebhook } from '../public-board/extension-triggers.js';
+import { evaluateWebhookEventTriggers } from '../triggers/engine.js';
 import type { Row, Store } from '../storage/database.js';
 import { HttpError, type Json } from '../core/security.js';
 import { Redactor, TaskError } from '../agent/common.js';
@@ -378,6 +379,16 @@ export async function processWebhookDelivery(
       }
       response.tasks_created = queueWebhook(store, ownerId, item.event, payload, item.delivery_record_id, currentPullRequest,
         { botWakePreflight, archived: delivery.status === 'accepted' && delivery.repository_id === ownerId });
+      const eventTriggerMatch = policy?.enabled
+        ? evaluateWebhookEventTriggers(store, ownerId, item.event, payload, item.delivery_record_id, { now: nowMs })
+        : { matched: 0, createdTaskIds: [], skipped: [] };
+      if (eventTriggerMatch.matched > 0) {
+        response.tasks_created = Number(response.tasks_created || 0) + eventTriggerMatch.createdTaskIds.length;
+        Object.assign(response, {
+          event_triggers_matched: eventTriggerMatch.matched,
+          event_trigger_tasks_created: eventTriggerMatch.createdTaskIds.length,
+        });
+      }
       if (
         policy?.enabled
         && !subscriptionMatch.matched.length

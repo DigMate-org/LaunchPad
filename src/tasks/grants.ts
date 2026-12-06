@@ -12,7 +12,7 @@ import { pullRequestRefusal } from './pull-request.js';
  * and the GitHub write tiers of the task's sources (#1540): each write needs its tier from the project and from every
  * source, the roles that created or delegated the task and the group that created it.
  */
-export interface GrantDefinition { id: string; title: string; tool: string; level: Ceiling; detail: string }
+export interface GrantDefinition { id: string; title: string; tool: string; level: Ceiling; detail: string; roleGrantable?: boolean }
 export const grantCatalog: GrantDefinition[] = [
   { id: 'pull_request', title: '开或更新 bot PR', tool: 'open_pull_request', level: 'develop',
     detail: '把当前候选交给控制面安全预检和 PR 门槛（默认要求独立 QA 通过），通过后由控制面推 bot 分支、开或更新 bot PR。也可以按请求或规则改本任务 Issue/PR 及其 bot PR 的负责人。' },
@@ -22,8 +22,13 @@ export const grantCatalog: GrantDefinition[] = [
     detail: '按 GitHub REST 写评论、标签、Issue 等；每次调用按这条写入所需的档位，核对项目上限和来源的 GitHub 写入档位。' },
   { id: 'actions_rerun', title: '重跑失败的 Actions 运行', tool: 'rerun_failed_run', level: 'issue',
     detail: '当所有失败 job 均由外部/瞬时原因引起时，在单次预算内请求控制面重跑该 Actions 运行。' },
+  { id: 'workflow_dispatch', title: '受控触发指定 Workflow', tool: 'dispatch_workflow', level: 'issue', roleGrantable: false,
+    detail: '在管理员预设的 allowed_workflows 白名单与单任务次数上限内发起 workflow_dispatch，并自动登记防自递归与返回 run_id/dispatched_at 供 subscribe_event 异步等待。' },
+  { id: 'board_data', title: '受窄写入公开看板数据', tool: 'write_board_data', level: 'read', roleGrantable: false,
+    detail: '按项目管理员预设的 Task Board Data Rule（path_prefix、数据扩展名、大小上限与凭据 fail-closed 扫描）写入 $BOARD_DATA_DIR 并自动触发关联自定义看板页签重建。' },
 ];
 export const grantIds = grantCatalog.map(grant => grant.id);
+const isRoleGrantable = (write: string) => grantCatalog.find(grant => grant.id === write)?.roleGrantable !== false;
 /** The write a delivery tool needs, or undefined for tools that grants do not govern. */
 export const toolGrant = (tool: string) =>
   tool === 'push_bot_branch' ? 'pull_request' : grantCatalog.find(grant => grant.tool === tool)?.id;
@@ -71,7 +76,17 @@ export const projectGrantLimit = (store: Store, repositoryId: string, policy = p
 export function sourceRefusal(tiers: WriteTier[], write: string): { code: string; message: string; needed?: Ceiling; tier?: Ceiling } | null {
   const needed = writeLevel(write), short = tiers.find(tier => !covers(tier, needed));
   if (!short) return null;
-  const what = write === 'review' ? '在 PR/Issue 上发检视' : write === 'actions_rerun' ? '重跑 Actions' : write === 'pull_request' ? '改代码并开 PR' : '写 GitHub';
+  const what = write === 'review'
+    ? '在 PR/Issue 上发检视'
+    : write === 'actions_rerun'
+      ? '重跑 Actions'
+      : write === 'workflow_dispatch'
+        ? '受控触发指定 Workflow'
+        : write === 'board_data'
+          ? '写入公开看板数据'
+          : write === 'pull_request'
+            ? '改代码并开 PR'
+            : '写 GitHub';
   return { code: 'task_external_write_forbidden', needed, tier: short,
     message: `创建或委派这个任务的角色（或群）的 GitHub 写入档位是「${ceilingTitles[short]}」(${short})，${what}需要「${ceilingTitles[needed]}」(${needed})，不能把这项写入交给任务。` };
 }
@@ -202,6 +217,15 @@ export function grantTaskWrites(store: Store, task: Row, input: { writes?: unkno
   if (typeof input.reason !== 'string' || !input.reason.trim() || input.reason.length > 2000) fail(400, 'invalid_grant_reason', 'reason');
   const writes = requestedWrites({ writes: input.writes ?? null, intent: null });
   const before = grantedWrites(store, String(task.id))!, added = writes.filter(write => !before.includes(write));
+  if (granter.length > 0) {
+    const blocked = added.find(write => !isRoleGrantable(write));
+    if (blocked) {
+      fail(403, 'task_external_write_forbidden', 'writes', {
+        write: blocked,
+        message: `写入权限「${blocked}」仅允许由人类项目管理员或事件触发规则在创建任务时预先绑定，任务角色不可动态授予。`,
+      });
+    }
+  }
   return store.transaction(() => {
     assertGrantable(store, String(task.repository_id), added, [...sourceTiers(store, task), ...granterTiers]);
     const result = setGrant(store, task, writes, actor, String(input.reason).trim());
@@ -234,7 +258,9 @@ export function grantView(store: Store, task: Row, granter: RolePermissions[] = 
   const granted = grantedWrites(store, String(task.id));
   if (!granted) return null;
   const sources = sourceTiers(store, task), granterTiers = granter.map(permissions => githubWriteTier(permissions));
-  const effective = effectiveWrites(store, task, sources), limit = projectGrantLimit(store, String(task.repository_id)).filter(write => !sourceRefusal([...sources, ...granterTiers], write));
+  const effective = effectiveWrites(store, task, sources);
+  const limit = projectGrantLimit(store, String(task.repository_id)).filter(write =>
+    (granter.length === 0 || isRoleGrantable(write)) && !sourceRefusal([...sources, ...granterTiers], write));
   return {
     granted,
     effective,
