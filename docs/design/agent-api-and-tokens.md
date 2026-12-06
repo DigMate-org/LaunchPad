@@ -5,7 +5,7 @@
 ## 1. 模块划分
 
 - `src/agent-api/tokens.ts`：
-  - `agent_api_tokens` SQLite 表（`token_prefix` + `token_hash` 唯一索引用于鉴权查表；`token_encrypted` 使用控制面主密钥 AES-256-GCM `store.secrets.seal(..., 'agent-token:' + id)` 密封存储，绝不落明文，撤销时同步置空；支持 `scopes`、`project_ids`、`expires_at`、`last_used_at`、`revoked_at`）。
+  - `agent_api_tokens` SQLite 表（`token_prefix` + `token_hash` 唯一索引用于鉴权查表；`token_encrypted` 使用控制面主密钥 AES-256-GCM `store.secrets.seal(..., 'agent-token:' + id)` 密封存储，绝不落明文；支持 `scopes`、`project_ids`、`expires_at`、`last_used_at`、`revoked_at`；撤销/删除时直接硬删记录并记入 `audit` 审计表，启动迁移同步清理历史 `revoked_at IS NOT NULL` 残留行）。
   - 控制台会话专用自助管理接口 `agentTokensConsoleApi`（`GET/POST /api/identity/tokens`、`GET /api/identity/tokens/:id/secret`、`DELETE /api/identity/tokens/:id`），强制走 `channel === 'web'` 浏览器会话、归属用户校验与 `Cache-Control: no-store`，仅允许人类用户管理与反复查看自己的令牌。`POST /api/identity/tokens` 省略 `scopes`/`project_ids` 时默认授予全部 5 组受控作用域并覆盖持有者当前全部已授权项目。
   - `authenticateAgentToken`：校验 `Authorization: Bearer bpat_<12hex>.<48hex>`，通过 `resolvePrincipalActor(..., 'api')` 实时重建持有者权限，再经 `narrowActor` 严格收敛到令牌作用域映射的能力集合（显式排除 `platform.manage` 与 `grants.manage`），并经 `restrictActor` 挂载实时撤销/过期守卫。
 - `src/agent-api/catalog.ts`：

@@ -109,6 +109,7 @@ export function agentTokenStorage(store: Store): void {
   );
   CREATE INDEX IF NOT EXISTS idx_agent_api_tokens_user ON agent_api_tokens(user_id, created_at DESC);`);
   addColumns(store.db, 'agent_api_tokens', { token_encrypted: 'TEXT' });
+  store.db.exec('DELETE FROM agent_api_tokens WHERE revoked_at IS NOT NULL');
 }
 
 function parseScopes(raw: unknown): AgentApiScope[] {
@@ -245,7 +246,7 @@ export function listAgentTokens(store: Store, user: Actor): AgentTokenRecord[] {
   assertCurrent(context);
   const now = Date.now();
   return store
-    .all('SELECT * FROM agent_api_tokens WHERE user_id=? ORDER BY created_at DESC', user.id)
+    .all('SELECT * FROM agent_api_tokens WHERE user_id=? AND revoked_at IS NULL ORDER BY created_at DESC', user.id)
     .map(row => toRecord(row, now));
 }
 
@@ -273,7 +274,11 @@ export function readAgentTokenSecret(
   return { ok: true, token: rawToken, record: toRecord(row) };
 }
 
-export function revokeAgentToken(store: Store, user: Actor, tokenId: string): { ok: true; record: AgentTokenRecord } {
+export function revokeAgentToken(
+  store: Store,
+  user: Actor,
+  tokenId: string,
+): { ok: true; deleted: true; id: string; record: AgentTokenRecord } {
   const context = user.context;
   if (!context) return fail(401, 'login_required');
   assertCurrent(context);
@@ -281,19 +286,17 @@ export function revokeAgentToken(store: Store, user: Actor, tokenId: string): { 
   const row = store.get('SELECT * FROM agent_api_tokens WHERE id=? AND user_id=?', tokenId, user.id);
   if (!row) return fail(404, 'agent_token_not_found');
   const now = Date.now();
-  if (!row.revoked_at) {
-    store.transaction(() => {
-      store.run(
-        'UPDATE agent_api_tokens SET revoked_at=?, token_encrypted=NULL WHERE id=? AND user_id=? AND revoked_at IS NULL',
-        now,
-        tokenId,
-        user.id,
-      );
-      store.audit(user.id, 'agent_token.revoked', tokenId);
-    });
-  }
-  const updated = store.get('SELECT * FROM agent_api_tokens WHERE id=?', tokenId)!;
-  return { ok: true, record: toRecord(updated, now) };
+  const record: AgentTokenRecord = {
+    ...toRecord(row, now),
+    status: 'revoked',
+    revoked_at: new Date(now).toISOString(),
+    viewable: false,
+  };
+  store.transaction(() => {
+    store.run('DELETE FROM agent_api_tokens WHERE id=? AND user_id=?', tokenId, user.id);
+    store.audit(user.id, 'agent_token.revoked', tokenId);
+  });
+  return { ok: true, deleted: true, id: tokenId, record };
 }
 
 /**

@@ -239,7 +239,7 @@ async function renderAgentTokensPage(panel, current) {
   const paint = () => {
     if (!current()) return;
     const data = stateData;
-    const tokens = Array.isArray(data.tokens) ? data.tokens : [];
+    const tokens = (Array.isArray(data.tokens) ? data.tokens : []).filter(t => t.status !== 'revoked');
     const projects = Array.isArray(data.projects) ? data.projects : [];
     const endpoints = data.endpoints || {};
     const projectNames = new Map(projects.map(p => [String(p.id), p.full_name]));
@@ -291,7 +291,7 @@ async function renderAgentTokensPage(panel, current) {
     tokensCard.append(
       element(
         'p',
-        '新建令牌默认拥有当前账号的全部 Agent API 权限并覆盖全部已授权项目（实时受控于你的有效授权，不开放账号/全局运维及密钥明文接口）。已签发令牌可随时查看、复制，点选任意有效令牌即可自动填入下方一键复制提示词。',
+        '新建令牌默认拥有当前账号的全部 Agent API 权限并覆盖全部已授权项目（实时受控于你的有效授权，不开放账号/全局运维及密钥明文接口）。已签发令牌可随时查看、复制、直接删除，点选任意有效令牌即可自动填入下方一键复制提示词。',
         'muted agent-tokens-lead',
       ),
     );
@@ -434,105 +434,104 @@ async function renderAgentTokensPage(panel, current) {
         }
         row.append(body);
 
-        if (isActive) {
-          const actions = element('div', '', 'agent-token-row-actions');
-          if (isViewable) {
-            const pickBtn = element('button', isSelected ? '已填入提示词' : '填入提示词', isSelected ? 'btn-secondary' : 'btn-primary');
-            pickBtn.type = 'button';
-            pickBtn.disabled = isSelected;
-            pickBtn.dataset.tokenAction = 'select';
-            pickBtn.addEventListener('click', event => {
-              event?.stopPropagation?.();
-              void selectTokenForPrompt(tok);
-            });
-
-            const toggleBtn = element('button', isRevealed ? '隐藏' : '查看', 'btn-secondary');
-            toggleBtn.type = 'button';
-            toggleBtn.dataset.tokenAction = 'toggle';
-            toggleBtn.addEventListener('click', async event => {
-              event?.stopPropagation?.();
-              actionError = '';
-              if (revealedTokenIds.has(tok.id)) {
-                revealedTokenIds.delete(tok.id);
-                paint();
-                return;
-              }
-              toggleBtn.disabled = true;
-              try {
-                await ensureTokenSecret(tok.id);
-                if (!current()) return;
-                revealedTokenIds.add(tok.id);
-              } catch (err) {
-                if (!current()) return;
-                actionError = readErrorText(err);
-              }
-              if (current()) paint();
-            });
-
-            const copyBtn = element('button', '复制令牌', 'btn-secondary');
-            copyBtn.type = 'button';
-            copyBtn.dataset.tokenAction = 'copy';
-            copyBtn.addEventListener('click', async event => {
-              event?.stopPropagation?.();
-              actionError = '';
-              if (secretCache.has(tok.id)) {
-                agentTokenCopyText(secretCache.get(tok.id), copyBtn);
-                return;
-              }
-              copyBtn.disabled = true;
-              try {
-                const secret = await ensureTokenSecret(tok.id);
-                if (!current()) return;
-                copyBtn.disabled = false;
-                if (secret) {
-                  agentTokenCopyText(secret, copyBtn, finish => {
-                    revealedTokenIds.add(tok.id);
-                    paint();
-                    finish('已展开，请点复制');
-                  });
-                }
-              } catch (err) {
-                if (!current()) return;
-                actionError = readErrorText(err);
-                paint();
-              }
-            });
-
-            actions.append(pickBtn, toggleBtn, copyBtn);
-          }
-
-          const revokeBtn = element('button', '撤销', 'btn-danger');
-          revokeBtn.type = 'button';
-          revokeBtn.dataset.tokenAction = 'revoke';
-          revokeBtn.addEventListener('click', async event => {
+        const actions = element('div', '', 'agent-token-row-actions');
+        if (isActive && isViewable) {
+          const pickBtn = element('button', isSelected ? '已填入提示词' : '填入提示词', isSelected ? 'btn-secondary' : 'btn-primary');
+          pickBtn.type = 'button';
+          pickBtn.disabled = isSelected;
+          pickBtn.dataset.tokenAction = 'select';
+          pickBtn.addEventListener('click', event => {
             event?.stopPropagation?.();
-            if (!confirm(`确认撤销令牌「${tok.name}」？撤销后使用该令牌的 Agent 将立即失去访问权限。`)) return;
-            revokeBtn.disabled = true;
+            void selectTokenForPrompt(tok);
+          });
+
+          const toggleBtn = element('button', isRevealed ? '隐藏' : '查看', 'btn-secondary');
+          toggleBtn.type = 'button';
+          toggleBtn.dataset.tokenAction = 'toggle';
+          toggleBtn.addEventListener('click', async event => {
+            event?.stopPropagation?.();
             actionError = '';
-            statusNotice = '';
-            try {
-              await api('/api/identity/tokens/' + encodeURIComponent(tok.id), 'DELETE', {});
-              if (!current()) return;
-              secretCache.delete(tok.id);
+            if (revealedTokenIds.has(tok.id)) {
               revealedTokenIds.delete(tok.id);
-              await loadData();
+              paint();
+              return;
+            }
+            toggleBtn.disabled = true;
+            try {
+              await ensureTokenSecret(tok.id);
               if (!current()) return;
-              if (selectedTokenId === tok.id) {
-                selectedTokenId = pickDefaultSelectable(stateData.tokens);
-                if (selectedTokenId) {
-                  try { await ensureTokenSecret(selectedTokenId); } catch { loadingSecretId = null; }
-                }
+              revealedTokenIds.add(tok.id);
+            } catch (err) {
+              if (!current()) return;
+              actionError = readErrorText(err);
+            }
+            if (current()) paint();
+          });
+
+          const copyBtn = element('button', '复制令牌', 'btn-secondary');
+          copyBtn.type = 'button';
+          copyBtn.dataset.tokenAction = 'copy';
+          copyBtn.addEventListener('click', async event => {
+            event?.stopPropagation?.();
+            actionError = '';
+            if (secretCache.has(tok.id)) {
+              agentTokenCopyText(secretCache.get(tok.id), copyBtn);
+              return;
+            }
+            copyBtn.disabled = true;
+            try {
+              const secret = await ensureTokenSecret(tok.id);
+              if (!current()) return;
+              copyBtn.disabled = false;
+              if (secret) {
+                agentTokenCopyText(secret, copyBtn, finish => {
+                  revealedTokenIds.add(tok.id);
+                  paint();
+                  finish('已展开，请点复制');
+                });
               }
-              if (current()) paint();
             } catch (err) {
               if (!current()) return;
               actionError = readErrorText(err);
               paint();
             }
           });
-          actions.append(revokeBtn);
-          row.append(actions);
+
+          actions.append(pickBtn, toggleBtn, copyBtn);
         }
+
+        const deleteBtn = element('button', '删除', 'btn-danger');
+        deleteBtn.type = 'button';
+        deleteBtn.dataset.tokenAction = 'delete';
+        deleteBtn.addEventListener('click', async event => {
+          event?.stopPropagation?.();
+          if (!confirm(`确认删除令牌「${tok.name}」？删除后使用该令牌的 Agent 将立即失去访问权限且无法恢复。`)) return;
+          deleteBtn.disabled = true;
+          actionError = '';
+          statusNotice = '';
+          try {
+            await api('/api/identity/tokens/' + encodeURIComponent(tok.id), 'DELETE', {});
+            if (!current()) return;
+            secretCache.delete(tok.id);
+            revealedTokenIds.delete(tok.id);
+            await loadData();
+            if (!current()) return;
+            if (selectedTokenId === tok.id) {
+              selectedTokenId = pickDefaultSelectable(stateData.tokens);
+              if (selectedTokenId) {
+                try { await ensureTokenSecret(selectedTokenId); } catch { loadingSecretId = null; }
+              }
+            }
+            statusNotice = `已删除令牌「${tok.name}」。`;
+            if (current()) paint();
+          } catch (err) {
+            if (!current()) return;
+            actionError = readErrorText(err);
+            paint();
+          }
+        });
+        actions.append(deleteBtn);
+        row.append(actions);
         list.append(row);
       }
       tokensCard.append(list);

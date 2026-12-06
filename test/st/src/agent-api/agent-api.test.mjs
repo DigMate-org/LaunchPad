@@ -316,15 +316,20 @@ test('Agent API supports Personal Token CRUD, Standard Web API, MCP Streamable H
   assert.equal(cliCall.ok, true);
   assert.ok(cliCall.result.files.some(f => f.path === 'builders/hello.py'));
 
-  // 7. Revocation in console immediately terminates token access & wipes sealed secret
+  // 7. Deletion/revocation in console hard-deletes the token row, removes it from list, and immediately terminates access
   const revokeRes = await admin(`/api/identity/tokens/${createdFull.value.record.id}`, 'DELETE', {});
   assert.equal(revokeRes.status, 200);
+  assert.equal(revokeRes.value.deleted, true);
   assert.equal(revokeRes.value.record.status, 'revoked');
   assert.equal(revokeRes.value.record.viewable, false);
 
+  const listAfterDelete = await admin('/api/identity/tokens');
+  assert.equal(listAfterDelete.status, 200);
+  assert.equal(listAfterDelete.value.tokens.some(t => t.id === createdFull.value.record.id), false);
+
   const secretAfterRevoke = await admin(`/api/identity/tokens/${createdFull.value.record.id}/secret`);
-  assert.equal(secretAfterRevoke.status, 410);
-  assert.equal(secretAfterRevoke.value.error, 'agent_token_revoked');
+  assert.equal(secretAfterRevoke.status, 404);
+  assert.equal(secretAfterRevoke.value.error, 'agent_token_not_found');
 
   // Legacy token without token_encrypted reports viewable=false and 404 on secret read
   h.store.run('UPDATE agent_api_tokens SET token_encrypted=NULL WHERE id=?', createdRead.value.record.id);

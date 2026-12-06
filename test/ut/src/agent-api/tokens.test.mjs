@@ -93,8 +93,11 @@ test('Personal Agent API tokens store only hashes, attenuate capabilities, enfor
   assert.throws(() => authorize(auth.actor, 'tasks.write', { project_id: '101' }), { code: 'capability_forbidden' });
   assert.throws(() => authorize(auth.actor, 'knowledge.write', { project_id: '101' }), { code: 'capability_forbidden' });
 
-  // Revoking immediately fails both mid-flight assertCurrent(actor) and future auth
-  revokeAgentToken(store, user, record.id);
+  // Revoking hard-deletes the row, removes it from listAgentTokens, and fails both mid-flight and future auth
+  const revoked = revokeAgentToken(store, user, record.id);
+  assert.equal(revoked.deleted, true);
+  assert.equal(store.get('SELECT * FROM agent_api_tokens WHERE id=?', record.id), undefined);
+  assert.equal(listAgentTokens(store, user).length, 0);
   assert.throws(() => assertCurrent(auth.actor), { status: 401, code: 'invalid_agent_token' });
   assert.throws(() => authenticateAgentToken(store, `Bearer ${token}`), { status: 401, code: 'invalid_agent_token' });
 

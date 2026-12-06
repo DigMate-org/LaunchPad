@@ -103,12 +103,10 @@ test('#/identity/agent-tokens streamlines token creation without scope pickers, 
     }
     const delMatch = /^\/api\/identity\/tokens\/([^/]+)$/.exec(path);
     if (method === 'DELETE' && delMatch) {
-      const target = tokens.find(t => t.id === delMatch[1]);
-      target.status = 'revoked';
-      target.viewable = false;
-      target.revoked_at = '2026-12-05T02:00:00.000Z';
-      secretsById.delete(target.id);
-      return [200, { ok: true, record: target }];
+      const idx = tokens.findIndex(t => t.id === delMatch[1]);
+      const [removed] = tokens.splice(idx, 1);
+      secretsById.delete(removed.id);
+      return [200, { ok: true, deleted: true, id: removed.id, record: { ...removed, status: 'revoked', viewable: false } }];
     }
     throw new Error(`Unexpected request: ${method} ${path}`);
   });
@@ -191,9 +189,10 @@ test('#/identity/agent-tokens streamlines token creation without scope pickers, 
   assert.match(manualText, /https:\/\/bot\.example\.test\/api\/agent\/v1\/mcp/);
   assert.match(manualText, /docs\/agent-skill\/SKILL\.md/);
 
-  // 8. Revoking tok3 marks it revoked and falls back cleanly
-  page.run(`$('identity-panel').querySelectorAll('.agent-token-row').find(r => r.dataset.tokenId === 'tok3').querySelectorAll('button').find(b => b.dataset.tokenAction === 'revoke').click()`);
+  // 8. Deleting tok3 removes it completely from the list and falls back cleanly to tok1
+  page.run(`$('identity-panel').querySelectorAll('.agent-token-row').find(r => r.dataset.tokenId === 'tok3').querySelectorAll('button').find(b => b.dataset.tokenAction === 'delete').click()`);
   await new Promise(resolve => setTimeout(resolve, 20));
   assert.ok(page.requests.includes('DELETE /api/identity/tokens/tok3'));
-  assert.match(textOf(page.$('identity-panel')), /已撤销/);
+  assert.equal(page.run(`$('identity-panel').querySelectorAll('.agent-token-row').some(r => r.dataset.tokenId === 'tok3')`), false);
+  assert.doesNotMatch(textOf(page.$('identity-panel')), /已撤销/);
 });
