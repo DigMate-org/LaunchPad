@@ -738,8 +738,63 @@ export function createControlPlane(options: Options, security: { trustedProxies?
       respond(res, agentTokensRes.status, agentTokensRes.body);
       return;
     }
-    const result = await store.withAuthorizationGuard(guard, async () => syncTokensApi(sync.tokens, user, method, url, input) ?? await clusterApi(cluster, user, method, url, input, { origin: mutation && req.headers.origin || deploymentOrigin(req), imageTag: options.imageTag, relayBinaries, onRebound: () => { void options.projects?.reconcile().catch(() => {}); } }) ?? feedbackApi(store, current, method, url, input) ?? evalApi(store, current, method, url, input) ?? await consolidationApi.api(current, method, url, input) ?? identityApi(store, current, sessionToken(req), method, url, input) ?? await releases.api(user,method,url,input) ?? await settingsApi(store,user,method,path,input,options.imageTag,options.projects?.manager,assistants) ?? await agentToolsApi(store,agentTools,user,method,path,input) ?? await assistantComputersApi(assistants,user,method,path) ?? await storage.api(user,method,path,input) ?? serviceRolesApi(store,user,method,path,input) ?? trustedOrganizationsApi(store,user,method,path,input) ?? await boardApi(store,user,method,url,input) ?? overviewApi(store,user,method,url,input) ?? await publicBoardApi(store,user,method,url,input,options.boards,options.publicOrigin) ?? await onboarding.api(user,method,url,input, mutation && req.headers.origin || deploymentOrigin(req), writableOrigins(req)) ?? await orgGithubAppsApi(store, user, method, url, input, mutation && req.headers.origin || deploymentOrigin(req), { onboarding, sync: options.installations, installationSetup, githubUrl: options.githubUrl, runtime: switchRuntime, identitySessionRef: () => githubIdentity ? githubIdentity.sessionReference(sessionToken(req)) : null, onSynced: () => githubLogin.identity?.scheduleMemberSync() }) ?? await managementApi.manager(context,method,url,input) ?? await managementApi.task(context,method,url,input) ?? await managerApi(store,rules,user,method,url,input) ?? await rules.api(user,method,url,input) ?? await skillLibraryApi(store,current,method,url,input,{githubUrl:options.githubUrl}) ?? external.api(user,method,url,input) ?? await sshTargetsApi(store,user,method,url,input) ?? projectSecretsApi(store,user,method,url,input,()=>secretAccess.reconcile()) ?? await knowledgeFilesApi(store,options.projects?.manager,user,method,url,input) ?? await projectTools.api(user,method,url,input) ?? await options.engine?.api(user,method,url,input) ?? taskCommands.api(user,method,url,input) ?? await removal.api(user,method,url,input) ?? await installationApi(store, options.installations, user, method, url, input, githubIdentity ? { verifyInstallation: (_ref, installation) => githubIdentity.verifyInstallation(sessionToken(req), installation) } : undefined) ?? await options.projects?.api(user, method, url, input) ?? (options.integrations ? await integrationsApi(store, options.integrations, user, method, url, input) : undefined) ?? retiredApi(url) ?? accountSwitchApi(store, user, method, url, input, switchRuntime) ?? await management(store, user, method, url, input) ?? await models(store, user, method, url, input)
-      ?? await taskChecksApi(store, user, method, url, options.githubUrl) ?? (method === 'GET' ? await costsApi(store,user,url) ?? await queriesAsync(store, user, url) : undefined));
+    const result = await store.withAuthorizationGuard(guard, async () =>
+      syncTokensApi(sync.tokens, user, method, url, input)
+      ?? await clusterApi(cluster, user, method, url, input, {
+        origin: mutation && req.headers.origin || deploymentOrigin(req),
+        imageTag: options.imageTag,
+        relayBinaries,
+        onRebound: () => { void options.projects?.reconcile().catch(() => {}); }
+      })
+      ?? feedbackApi(store, current, method, url, input)
+      ?? evalApi(store, current, method, url, input)
+      ?? await consolidationApi.api(current, method, url, input)
+      ?? identityApi(store, current, sessionToken(req), method, url, input)
+      ?? await releases.api(user, method, url, input)
+      ?? await settingsApi(store, user, method, path, input, options.imageTag, options.projects?.manager, assistants)
+      ?? await agentToolsApi(store, agentTools, user, method, path, input)
+      ?? await assistantComputersApi(assistants, user, method, path)
+      ?? await storage.api(user, method, path, input)
+      ?? serviceRolesApi(store, user, method, path, input)
+      ?? trustedOrganizationsApi(store, user, method, path, input)
+      ?? await boardApi(store, user, method, url, input)
+      ?? overviewApi(store, user, method, url, input)
+      ?? await publicBoardApi(store, user, method, url, input, options.boards, options.publicOrigin)
+      ?? await onboarding.api(user, method, url, input, mutation && req.headers.origin || deploymentOrigin(req), writableOrigins(req))
+      ?? await orgGithubAppsApi(store, user, method, url, input, mutation && req.headers.origin || deploymentOrigin(req), {
+        onboarding,
+        sync: options.installations,
+        installationSetup,
+        githubUrl: options.githubUrl,
+        runtime: switchRuntime,
+        identitySessionRef: () => githubIdentity ? githubIdentity.sessionReference(sessionToken(req)) : null,
+        onSynced: () => githubLogin.identity?.scheduleMemberSync()
+      })
+      ?? await managementApi.manager(context, method, url, input)
+      ?? await managementApi.task(context, method, url, input)
+      ?? await managerApi(store, rules, user, method, url, input)
+      ?? await rules.api(user, method, url, input)
+      ?? await skillLibraryApi(store, current, method, url, input, { githubUrl: options.githubUrl })
+      ?? external.api(user, method, url, input)
+      ?? await sshTargetsApi(store, user, method, url, input)
+      ?? projectSecretsApi(store, user, method, url, input, ()=>secretAccess.reconcile())
+      ?? await knowledgeFilesApi(store, options.projects?.manager, user, method, url, input)
+      ?? await projectTools.api(user, method, url, input)
+      ?? await options.engine?.api(user, method, url, input)
+      ?? taskCommands.api(user, method, url, input)
+      ?? await removal.api(user, method, url, input)
+      ?? await installationApi(store, options.installations, user, method, url, input, githubIdentity ? {
+        verifyInstallation: (_ref, installation) => githubIdentity.verifyInstallation(sessionToken(req), installation)
+      } : undefined)
+      ?? await options.projects?.api(user, method, url, input)
+      ?? (options.integrations ? await integrationsApi(store, options.integrations, user, method, url, input) : undefined)
+      ?? retiredApi(url)
+      ?? accountSwitchApi(store, user, method, url, input, switchRuntime)
+      ?? await management(store, user, method, url, input)
+      ?? await models(store, user, method, url, input)
+      ?? await taskChecksApi(store, user, method, url, options.githubUrl)
+      ?? (method === 'GET' ? await costsApi(store, user, url) ?? await queriesAsync(store, user, url) : undefined)
+    );
     if (!result) return fail(404, 'not_found');
     // List visibility, board publication/configuration, account switching, skill library metadata and notes never change the desired state of a project computer.
     const consoleOnly = /^\/api\/installations\/[1-9]\d*(?:\/(?:restore|board))?$/.test(path) || /^\/api\/repositories\/[^/]+\/(?:account|board|overview|ssh-targets|secrets|notes|knowledge-files|knowledge-directories|memory-consolidation|releases|skills|node|roles\/(?:resolve|probe-model))(?:\/.*)?$/.test(path);
