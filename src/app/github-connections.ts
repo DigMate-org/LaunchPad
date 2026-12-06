@@ -1,7 +1,7 @@
 import { type Store, type Row } from '../storage/database.js';
 import { type Json } from '../core/security.js';
 import { accountView } from './management.js';
-import { PERMISSIONS_FRESH_MS } from './installations.js';
+import { PERMISSIONS_FRESH_MS } from '../installations/sync.js';
 import { accessGaps } from './access.js';
 import { installationContractVersion } from '../installations/archive.js';
 

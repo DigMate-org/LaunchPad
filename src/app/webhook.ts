@@ -1,7 +1,7 @@
 import type { IncomingHttpHeaders } from 'node:http';
 import { type Store } from '../storage/database.js';
 import { randomId, verifySignature, type Json } from '../core/security.js';
-import { recordInstallationEvent } from './installations.js';
+import { recordInstallationEvent } from '../installations/sync.js';
 import { archiveInstallationEvent, isInstallationControlEvent, numericId } from '../installations/archive.js';
 import { dropUninstalledIntegrations } from '../projects/integrations.js';
 import { activeScopes, invalidate, invalidateIfLost } from '../identity/authorization.js';

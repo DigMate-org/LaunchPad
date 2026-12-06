@@ -7,7 +7,7 @@ import { ManagerClient, ProjectService, startProjectRuntime } from './projects/s
 import { DEFAULT_PROJECT_TOOLS_ROOT, ProjectToolsService } from './projects/tools.js';
 import { NotesReclaimer } from './projects/reclaim.js';
 import { TaskEngine } from './agent/engine.js';
-import { InstallationSync } from './app/installations.js';
+import { InstallationSync } from './installations/sync.js';
 import { ExternalService } from './external/service.js';
 import { Onboarding } from './onboarding/service.js';
 import { IntegrationChecker } from './projects/integrations.js';

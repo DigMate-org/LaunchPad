@@ -2,7 +2,7 @@ import { identityProjection } from '../identity/storage.js';
 import { syncEventFilters } from '../dispatch/settings.js';
 import { projectActivityColumns, projectActivityJoin } from './project-activity.js';
 import { projectListPage } from './project-list.js';
-import { PERMISSIONS_FRESH_MS, permissionGap } from './installations.js';
+import { PERMISSIONS_FRESH_MS, permissionGap } from '../installations/sync.js';
 import { missingEvents } from '../github/client.js';
 import { accessGaps } from './access.js';
 import { createPrivateKey } from 'node:crypto';

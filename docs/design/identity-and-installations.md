@@ -13,6 +13,8 @@
 
 安装档案独立于项目启停与控制台角色，用 `(github_host, app_id, installation_id)` 唯一标识，即使零仓库、暂停或已卸载也完整留痕。
 
+`src/installations/sync.ts` 负责后台安装同步和已验签 Webhook 的仓库投影。控制台安装路由在 `src/app/installations.ts`，由路由处理器按请求授权调用同步器或读取本地档案。
+
 - **事务内事件归档**：已验签的 `installation`、`installation_repositories`、`installation_target` 事件在同一事务中落库永久加密事件（`installation_events`）、投影变更与持久化同步任务（`installation_sync_jobs`），Webhook 响应链路绝不同步调用 GitHub API。
 - **租约式全量同步**：后台 Worker 每秒扫描待处理与过期租约（60 秒租约自动续期）任务，并每 10 分钟全量对账；仅当所有分页完整性校验通过后才原子提交快照，任何局部失败（403/429/网络/分页不一致）保留上一份有效快照并标记 `completeness = error`，绝不误判为卸载或零仓库。
 - **即时撤权与自动恢复**：
