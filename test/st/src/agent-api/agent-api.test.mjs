@@ -49,6 +49,20 @@ test('Agent API supports Personal Token CRUD, Standard Web API, MCP Streamable H
   assert.equal(disc.status, 200);
   assert.equal(disc.json.api_version, 'v1');
   assert.equal(disc.json.endpoints.mcp, 'https://bot.example.test/api/agent/v1/mcp');
+  assert.equal(disc.json.endpoints.bootstrap_doc, 'https://bot.example.test/docs/agent-bootstrap.md');
+  assert.equal(disc.json.endpoints.tools_reference, 'https://bot.example.test/docs/agent-skill/references/tools.md');
+  assert.equal(disc.json.endpoints.workflows_reference, 'https://bot.example.test/docs/agent-skill/references/workflows.md');
+  assert.equal(disc.json.endpoints.board_ingest, 'https://bot.example.test/api/board-ingest/v1');
+
+  const bootstrapRes = await agentFetch(h.admin, '/docs/agent-bootstrap.md', null);
+  assert.equal(bootstrapRes.status, 200);
+  assert.match(bootstrapRes.headers.get('content-type') || '', /text\/markdown/);
+  assert.match(bootstrapRes.text, /Launchpad Agent Bootstrap Guide/);
+  assert.match(bootstrapRes.text, /https:\/\/bot\.example\.test\/api\/agent\/v1\/whoami/);
+  assert.match(bootstrapRes.text, /https:\/\/bot\.example\.test\/api\/agent\/v1\/tools/);
+  assert.match(bootstrapRes.text, /https:\/\/bot\.example\.test\/docs\/agent-api\.md/);
+  assert.match(bootstrapRes.text, /https:\/\/bot\.example\.test\/docs\/agent-skill\/references\/tools\.md/);
+  assert.match(bootstrapRes.text, /https:\/\/bot\.example\.test\/api\/board-ingest\/v1/);
 
   const docRes = await agentFetch(h.admin, '/docs/agent-api.md', null);
   assert.equal(docRes.status, 200);
@@ -58,6 +72,7 @@ test('Agent API supports Personal Token CRUD, Standard Web API, MCP Streamable H
   assert.equal(manifestRes.status, 200);
   assert.equal(manifestRes.json.schema, 'launchpad.agent-skill/v1');
   assert.equal(manifestRes.json.mcp_url, 'https://bot.example.test/api/agent/v1/mcp');
+  assert.equal(manifestRes.json.bootstrap_url, 'https://bot.example.test/docs/agent-bootstrap.md');
   assert.ok(manifestRes.json.files.some(f => f.path === 'SKILL.md'));
   assert.ok(manifestRes.json.files.some(f => f.path === 'scripts/launchpad.py' && f.executable === true));
 
@@ -72,6 +87,8 @@ test('Agent API supports Personal Token CRUD, Standard Web API, MCP Streamable H
   assert.equal(listEmpty.status, 200);
   assert.equal(listEmpty.value.tokens.length, 0);
   assert.equal(listEmpty.value.projects.length, 2);
+  assert.equal(listEmpty.value.endpoints.bootstrap_url, 'https://bot.example.test/docs/agent-bootstrap.md');
+  assert.equal(listEmpty.value.endpoints.board_ingest_url, 'https://bot.example.test/api/board-ingest/v1');
 
   const createdRead = await admin('/api/identity/tokens', 'POST', {
     name: 'Read-only Alpha',

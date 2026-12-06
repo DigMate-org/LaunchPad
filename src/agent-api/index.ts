@@ -26,5 +26,6 @@ export {
   AGENT_SKILL_FILES,
   createAgentApiHttpHandler,
   handleAgentSkillDocs,
+  renderAgentBootstrapMarkdown,
   type AgentHttpHandlerOptions,
 } from './http.js';

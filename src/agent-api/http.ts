@@ -616,9 +616,14 @@ export function createAgentApiHttpHandler(options: AgentHttpHandlerOptions) {
           tools: `${origin}/api/agent/v1/tools`,
           tool_call: `${origin}/api/agent/v1/tools/{name}`,
           mcp: `${origin}/api/agent/v1/mcp`,
+          bootstrap_doc: `${origin}/docs/agent-bootstrap.md`,
           docs: `${origin}/docs/agent-api.md`,
           skill_manifest: `${origin}/docs/agent-skill/manifest.json`,
           skill_md: `${origin}/docs/agent-skill/SKILL.md`,
+          tools_reference: `${origin}/docs/agent-skill/references/tools.md`,
+          workflows_reference: `${origin}/docs/agent-skill/references/workflows.md`,
+          cli_script: `${origin}/docs/agent-skill/scripts/launchpad.py`,
+          board_ingest: `${origin}/api/board-ingest/v1`,
         },
         scopes: AGENT_API_SCOPE_CATALOG,
       });
@@ -728,8 +733,84 @@ export const AGENT_SKILL_FILES: readonly { rel: string; urlPath: string; content
 ];
 
 /**
- * Serves public documentation and downloadable Agent Skill assets under `/docs/agent-api.md`
- * and `/docs/agent-skill/*` directly from the control plane image.
+ * Renders a self-contained, instance-scoped bootstrap Markdown document at `/docs/agent-bootstrap.md`
+ * so any external AI agent given a single URL and a Personal Agent API Token can immediately discover
+ * endpoints, fetch detailed reference docs on demand, and invoke Launchpad tools safely.
+ */
+export function renderAgentBootstrapMarkdown(origin: string): string {
+  const base = origin.replace(/\/+$/, '');
+  const prefix = base || '';
+  return [
+    '# Launchpad Agent Bootstrap Guide',
+    '',
+    'This instance exposes a curated, permission-governed Agent API for external AI agents.',
+    'All documentation and discovery URLs below are public unauthenticated `GET` endpoints; all API operations require a Personal Agent API Token (`bpat_...`).',
+    '',
+    `- **Instance Base URL**: \`${base || '<instance-origin>'}\``,
+    `- **Web API Base**: \`${prefix}/api/agent/v1\``,
+    `- **MCP Streamable HTTP**: \`${prefix}/api/agent/v1/mcp\``,
+    `- **Token Management (Human Console)**: \`${prefix}/#/identity/agent-tokens\``,
+    '',
+    '## 1. Authentication & Safety Rules',
+    '',
+    '- Send `Authorization: Bearer <LAUNCHPAD_TOKEN>` on every `/api/agent/v1/*` request.',
+    '- **Never print, log, commit, or embed the token** in shell output, repository files, knowledge notes, board scripts, or replies.',
+    '- Never call internal console `/api/*` routes or attempt to mint/revoke tokens: Personal Agent API Tokens are intentionally restricted to `/api/agent/v1/*`.',
+    '- Scopes are enforced server-side (`read`, `tasks`, `knowledge`, `board`, `config`) together with optional `project_ids` pinning and the token owner\'s live permissions.',
+    '',
+    '## 2. Start Immediately via Standard Web API (Zero Install)',
+    '',
+    '1. **Verify identity, scopes, and accessible projects** (always run first):',
+    '   ```sh',
+    `   curl -fsS "${prefix}/api/agent/v1/whoami" \\`,
+    '     -H "Authorization: Bearer $LAUNCHPAD_TOKEN"',
+    '   ```',
+    '2. **List permitted tools and live JSON Schemas** (supports `?category=read|tasks|knowledge|board|config` or `?all=1`):',
+    '   ```sh',
+    `   curl -fsS "${prefix}/api/agent/v1/tools" \\`,
+    '     -H "Authorization: Bearer $LAUNCHPAD_TOKEN"',
+    '   ```',
+    `   Fetch one tool\'s exact schema at \`GET ${prefix}/api/agent/v1/tools/<tool_name>\`.`,
+    '3. **Invoke any tool** by sending its JSON arguments directly as the POST request body (pass `Idempotency-Key` when retrying writes):',
+    '   ```sh',
+    `   curl -fsS -X POST "${prefix}/api/agent/v1/tools/<tool_name>" \\`,
+    '     -H "Authorization: Bearer $LAUNCHPAD_TOKEN" \\',
+    '     -H "Content-Type: application/json" \\',
+    '     -d \'{"project":"owner/repo"}\'',
+    '   ```',
+    '- Every project-scoped tool accepts `project` as either a numeric repository ID or `"owner/repo"`.',
+    `- Ergonomic REST aliases also exist under \`${prefix}/api/agent/v1/projects/<project>/...\` (URL-encode \`/\` as \`%2F\` in path segments).`,
+    '',
+    '## 3. Alternative Transports (Same Tool Catalog & Permissions)',
+    '',
+    `- **MCP Streamable HTTP**: \`POST ${prefix}/api/agent/v1/mcp\` with \`Authorization: Bearer <token>\` (stateless JSON-RPC 2.0: \`initialize\`, \`notifications/initialized\`, \`ping\`, \`tools/list\`, \`tools/call\`).`,
+    `- **Optional Local Skill & Zero-Dependency CLI**: fetch \`${prefix}/docs/agent-skill/manifest.json\` for exact file URLs and install command, or run \`${prefix}/docs/agent-skill/scripts/launchpad.py\` directly with Python 3.`,
+    '',
+    '## 4. On-Demand Documentation URLs (Unauthenticated `GET`)',
+    '',
+    `- Bootstrap guide (this document): \`${prefix}/docs/agent-bootstrap.md\``,
+    `- Machine-readable API discovery JSON: \`${prefix}/api/agent/v1\``,
+    `- Complete Agent API manual: \`${prefix}/docs/agent-api.md\``,
+    `- Concise Agent Skill instructions: \`${prefix}/docs/agent-skill/SKILL.md\``,
+    `- Curated tool catalog, REST aliases & error codes: \`${prefix}/docs/agent-skill/references/tools.md\``,
+    `- End-to-end workflow examples (tasks, public boards, knowledge, OIDC): \`${prefix}/docs/agent-skill/references/workflows.md\``,
+    `- Zero-dependency Python 3 CLI script: \`${prefix}/docs/agent-skill/scripts/launchpad.py\``,
+    `- Installable Skill manifest JSON: \`${prefix}/docs/agent-skill/manifest.json\``,
+    `- Public board GitHub Actions OIDC upload discovery JSON: \`${prefix}/api/board-ingest/v1\``,
+    '',
+    '## 5. Key Operating Rules',
+    '',
+    '- **Read before mutating**: fetch current `revision` / `expected_revision` / `expected_version` before modifying project config, Manager rules, knowledge files, skills, or schedules. On HTTP `409 management_revision_conflict`, re-read and retry explicitly.',
+    '- **Public board custom static-site tabs**: always run `board_extension_run` with `mode: "dry_run"` and inspect `log_excerpt` before `mode: "publish"`.',
+    '- **Governed tasks (`task_create`)**: provide `request` and `contract` (`goal`, `scope` array, non-empty `criteria` array, and `endpoint`: `"report"`, `"review"`, or `"reviewable_pull_request"`).',
+    '- **Project secrets (`secrets_list` / `secrets_add`)**: metadata-only and add-only; never reads or overwrites existing secret plaintext.',
+    '',
+  ].join('\n');
+}
+
+/**
+ * Serves public documentation and downloadable Agent Skill assets under `/docs/agent-bootstrap.md`,
+ * `/docs/agent-api.md`, and `/docs/agent-skill/*` directly from the control plane image.
  */
 export async function handleAgentSkillDocs(
   req: IncomingMessage,
@@ -741,6 +822,17 @@ export async function handleAgentSkillDocs(
   if ((req.method || 'GET') !== 'GET') return false;
   const path = url.pathname;
   const repoRoot = resolve(staticDirectory, '..');
+
+  if (path === '/docs/agent-bootstrap.md') {
+    const origin = resolveOrigin(req).replace(/\/+$/, '');
+    const markdown = renderAgentBootstrapMarkdown(origin);
+    res.writeHead(200, {
+      'Content-Type': 'text/markdown; charset=utf-8',
+      'Cache-Control': 'no-store',
+    });
+    res.end(markdown);
+    return true;
+  }
 
   if (path === '/docs/agent-api.md') {
     const bytes = await readFile(join(repoRoot, 'docs', 'agent-api.md'));
@@ -766,6 +858,7 @@ export async function handleAgentSkillDocs(
       name: 'launchpad',
       api_base: `${origin}/api/agent/v1`,
       mcp_url: `${origin}/api/agent/v1/mcp`,
+      bootstrap_url: `${origin}/docs/agent-bootstrap.md`,
       docs_url: `${origin}/docs/agent-api.md`,
       files,
       install_command: installScript,

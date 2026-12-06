@@ -5,7 +5,8 @@ Launchpad 提供面向外部 AI Agent（Claude Code、Codex、Cursor、Antigravi
 - **不是全量裸露内部控制台 API**：只开放整理后的语义化工具集，围绕项目日常协作（查询项目/任务/知识/概览、创建与控制任务、定制并发布公开看板、维护知识与 Skill、登记密钥占位、管理定时计划），并显式排除账号/会话/自签 Token、读取或覆写密钥明文、删除仓库及平台级敏感运维接口。
 - **双协议同源**：同一套工具目录、JSON Schema 与权限边界，同时支持 **MCP Streamable HTTP（`/api/agent/v1/mcp`）** 和 **标准 Web API（`/api/agent/v1/*`）**。
 - **用户自助令牌（Personal Agent API Token）**：任意已登录用户点击控制台顶部右侧「**Agent API**」或左侧导航栏底部「**Agent API 与 Skill**」（`#/identity/agent-tokens`）自助生成，按作用域与项目范围做最小授权，实时受控于用户当前有效权限，支持随时一键撤销。
-- **配套可安装 Agent Skill**：可直接从当前实例下载安装标准 Skill 包（`/docs/agent-skill/SKILL.md` 及配套参考文档、零依赖 Python CLI）。
+- **一段话直连任意 Agent（免本地安装）**：页面提供「**一段话接入任意 Agent**」一键复制（支持中文 / English，刚生成令牌时可自动填入并带出权限范围），粘贴给任意具备网页/HTTP 能力的 Agent 后，Agent 会直接通过免鉴权 URL `/docs/agent-bootstrap.md`（以及 `/docs/agent-api.md`、`/docs/agent-skill/references/tools.md`、`/api/agent/v1`）自行获取文档并开始工作。
+- **配套可安装 Agent Skill**：也可从当前实例下载安装标准 Skill 包（`/docs/agent-skill/SKILL.md` 及配套参考文档、零依赖 Python CLI）。
 
 ---
 
@@ -34,9 +35,19 @@ Launchpad 提供面向外部 AI Agent（Claude Code、Codex、Cursor、Antigravi
 - 即便持有者是超级管理员，Agent API 令牌也不会获得 `platform.manage` 或 `grants.manage`，也无法调用内部控制台 `/api/*`（如签发/撤销令牌、管理全局凭据、绑定身份等）。
 - 令牌前缀 `bpat_` 已纳入平台凭据脱敏与公开看板安全扫描规则，禁止落盘到任务日志、轨迹或公开看板产物。
 
+### 零安装：一段话直接发给任意 Agent
+
+创建完令牌后，可以直接在控制台 **Agent API 与 Skill**（`#/identity/agent-tokens`）点击 **「一段话接入任意 Agent」→「一键复制给 Agent」**（或创建成功横幅上的 **「一键复制给 Agent（含此令牌）」**），将整段话直接粘贴给任意具备网页/HTTP 能力的 Agent（支持中文 / English 切换）。
+
+Agent 会直接通过免鉴权 URL 读取按当前实例动态生成的单入口引导文档与配套参考：
+
+- 单入口引导文档：`GET https://<your-launchpad-host>/docs/agent-bootstrap.md`
+- 发现端点 JSON：`GET https://<your-launchpad-host>/api/agent/v1`
+- 完整文档与工具参考：`/docs/agent-api.md`、`/docs/agent-skill/SKILL.md`、`/docs/agent-skill/references/tools.md`、`/docs/agent-skill/references/workflows.md`
+
 ---
 
-## 2. 安装 Agent Skill（推荐）
+## 2. 安装 Agent Skill（可选）
 
 从当前部署实例拉取清单即可一键安装到 `~/.agents/skills/launchpad/`（适用于 Claude Code、Codex、Antigravity、OpenClaw 等支持 Agent Skills 规范的客户端）：
 

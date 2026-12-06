@@ -11,7 +11,8 @@
   - **左侧导航栏底部固定区**：点击 **`Agent API 与 Skill`**（在所有项目与单项目视图中均固定可见）；
   - **移动端账号菜单（`⋯`）** 与 **个人设置 → Agent API 与 Skill**（`#/identity/agent-tokens`）。
 - 支持操作：
-  - 创建令牌：自定义名称、勾选权限范围（`read`、`tasks`、`knowledge`、`board`、`config`）、按需限定到指定项目、设置 1–365 天有效期；完整明文仅在创建时展示一次。
+  - **一段话一键复制给 Agent**：页面顶部提供「一段话接入任意 Agent」卡片（支持中文 / English 切换），包含当前实例的免鉴权快速接入文档 URL（`/docs/agent-bootstrap.md`）与完整文档/工具目录/发现端点链接；复制粘贴给任意支持网页或 HTTP 请求的 Agent 即可立即工作，无需预装 Skill 或 MCP。刚生成新令牌时可一键勾选填入完整令牌（仅当前页面内存保留，刷新或点「我已保存」立即清除）。
+  - 创建令牌：自定义名称、勾选权限范围（`read`、`tasks`、`knowledge`、`board`、`config`）、按需限定到指定项目、设置 1–365 天有效期；完整明文仅在创建时展示一次，并支持一键复制含该令牌的 Agent 接入提示词。
   - 列表与撤销：查看所有令牌的前缀、范围、项目限制、到期时间与最近使用时间，并随时一键撤销。
   - 快速接入：直接复制当前实例的 **Agent Skill 一键安装命令**、**MCP Streamable HTTP 配置片段** 与 **Web API `curl` 示例**。
 
@@ -21,7 +22,8 @@
 
 1. **MCP Streamable HTTP**：`POST /api/agent/v1/mcp`（JSON-RPC 2.0，支持 `initialize`、`ping`、`tools/list`、`tools/call`）。
 2. **标准 Web API**：
-   - `GET /api/agent/v1`（发现文档）、`GET /api/agent/v1/whoami`、`GET /api/agent/v1/tools`、`GET /api/agent/v1/tools/:name`
+   - `GET /docs/agent-bootstrap.md`（按当前实例地址动态生成的单入口 Agent 引导文档，免鉴权）
+   - `GET /api/agent/v1`（免鉴权发现文档）、`GET /api/agent/v1/whoami`、`GET /api/agent/v1/tools`、`GET /api/agent/v1/tools/:name`
    - `POST /api/agent/v1/tools/:name`（统一工具调用，支持 `Idempotency-Key`）
    - 常用资源的标准 REST 别名（`/api/agent/v1/projects/:project/config|tasks|board|knowledge|overview|secrets|skills|schedules|usage|audit`）
 3. **可安装 Agent Skill 包**：部署实例在 `/docs/agent-skill/` 提供 `manifest.json`、`SKILL.md`、`references/tools.md`、`references/workflows.md` 与零依赖 Python CLI `scripts/launchpad.py`。

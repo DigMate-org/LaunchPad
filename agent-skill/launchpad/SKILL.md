@@ -63,7 +63,8 @@ All three transports expose the **exact same curated tools, schemas, and permiss
 
 ## 4. Reference Guides
 
-Read these files in this skill directory when you need exact schemas or end-to-end recipes:
-- `references/tools.md` — Complete curated tool catalog grouped by scope & category, REST aliases, and error codes.
-- `references/workflows.md` — Ready-to-run examples for MCP client setup, curl/Web API calls, task creation, and custom public-board static-site deployment.
-- `scripts/launchpad.py` — Executable zero-dependency Python 3 CLI wrapper.
+Read these files in this skill directory (or fetch them directly via `${LAUNCHPAD_URL}/docs/...` when operating without a local skill installation) when you need exact schemas or end-to-end recipes:
+- `references/tools.md` (`${LAUNCHPAD_URL}/docs/agent-skill/references/tools.md`) — Complete curated tool catalog grouped by scope & category, REST aliases, and error codes.
+- `references/workflows.md` (`${LAUNCHPAD_URL}/docs/agent-skill/references/workflows.md`) — Ready-to-run examples for MCP client setup, curl/Web API calls, task creation, and custom public-board static-site deployment.
+- `scripts/launchpad.py` (`${LAUNCHPAD_URL}/docs/agent-skill/scripts/launchpad.py`) — Executable zero-dependency Python 3 CLI wrapper.
+- `${LAUNCHPAD_URL}/docs/agent-bootstrap.md` & `${LAUNCHPAD_URL}/docs/agent-api.md` — Instance-scoped single-URL bootstrap guide and full manual.

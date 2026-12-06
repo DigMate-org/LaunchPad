@@ -17,7 +17,7 @@
     - `GET /api/agent/v1`：免鉴权发现端点。
     - `GET /api/agent/v1/whoami`、`GET /api/agent/v1/tools`、`GET /api/agent/v1/tools/:name`、`POST /api/agent/v1/tools/:name` 与常用 REST 别名（`/api/agent/v1/projects/:project/...`）。
     - `POST /api/agent/v1/mcp`：无状态 MCP Streamable HTTP JSON-RPC 2.0 端点，直接复用 `AgentApiService` 与 `AGENT_TOOL_CATALOG`。
-  - `handleAgentSkillDocs`：对外提供 `/docs/agent-api.md` 与 `/docs/agent-skill/*`（含动态带入当前部署公开入口的 `manifest.json`）。
+  - `handleAgentSkillDocs`：对外提供动态按当前实例入口渲染的 `/docs/agent-bootstrap.md`（单入口 URL 引导文档，列出全部免鉴权文档与 Web API / MCP 接入步骤）、`/docs/agent-api.md` 与 `/docs/agent-skill/*`（含动态带入当前部署公开入口的 `manifest.json`）。
 
 ## 2. 关键安全不变量
 

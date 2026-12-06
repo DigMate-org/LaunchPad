@@ -96,6 +96,10 @@ test('shared desktop rail and mobile navigation expose real destinations across 
     await expect(page.locator('#header-agent-api')).toHaveAttribute('aria-current','page');
     await expect(settings.getByRole('link',{name:'Agent API 与 Skill',exact:true})).toHaveAttribute('aria-current','page');
     await expect(primary.locator('[aria-current=page]')).toHaveCount(0);
+    await expect(page.getByTestId('agent-paste-prompt-card')).toBeVisible();
+    await expect(page.getByTestId('agent-paste-prompt-text')).toContainText('/docs/agent-bootstrap.md');
+    await page.setViewportSize({width:390,height:844});
+    expect(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth)).toBe(true);
     await page.setViewportSize({width:1440,height:1000});
     expect(errors).toEqual([]);
   } finally {await h.stop();}
