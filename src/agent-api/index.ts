@@ -8,6 +8,7 @@ export {
   createAgentToken,
   extractBearerToken,
   listAgentTokens,
+  readAgentTokenSecret,
   revokeAgentToken,
   type AgentApiScope,
   type AgentApiScopeInfo,

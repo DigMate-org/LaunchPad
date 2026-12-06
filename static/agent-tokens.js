@@ -1,26 +1,29 @@
 // Personal Agent API Tokens & Skill setup page (#/identity/agent-tokens).
-const AGENT_SCOPE_COPY = {
-  read: ['只读查询（read）', '查看项目、配置、任务与日志、知识库、Skill、概览目标、定时、用量和审计记录'],
-  tasks: ['任务与目标（tasks）', '创建与控制任务（暂停/取消/重试/优先级/指令），管理仓库概览目标与看护评估'],
-  knowledge: ['项目知识（knowledge）', '按版本创建、更新、删除或恢复项目知识文档（自动脱敏已登记凭据）'],
-  board: ['公开看板（board）', '配置公开看板、读写看板脚本（$BOARD_SCRIPTS_DIR）与数据目录（$BOARD_DATA_DIR）、管理 GitHub Actions OIDC 上传规则，以及试跑/发布自定义静态站标签页'],
-  config: ['项目配置与凭据占位（config）', '更新项目策略、Manager、Skill、项目电脑与定时，查看或仅新增项目凭据占位（永不读出或覆盖已有密钥）'],
-};
-
 const AGENT_TOKEN_STATUS_COPY = {
   active: ['有效', 'status-success'],
   expired: ['已过期', 'status-warning'],
   revoked: ['已撤销', 'status-neutral'],
 };
 
-function agentTokenCopyText(text, trigger) {
+const ALL_AGENT_SCOPE_IDS = ['read', 'tasks', 'knowledge', 'board', 'config'];
+
+function agentTokenCopyText(text, trigger, onFailure) {
   const original = trigger.textContent;
   const finish = label => {
     trigger.textContent = label;
     setTimeout(() => { trigger.textContent = original; }, 1600);
   };
   if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
-    navigator.clipboard.writeText(text).then(() => finish('已复制'), () => finish('复制失败'));
+    navigator.clipboard.writeText(text).then(
+      () => finish('已复制'),
+      () => {
+        if (typeof onFailure === 'function') {
+          onFailure(finish);
+        } else {
+          finish('复制失败');
+        }
+      },
+    );
     return;
   }
   const area = document.createElement('textarea');
@@ -67,6 +70,11 @@ function agentAbsoluteUrl(raw, fallbackPath, origin) {
   return origin ? `${origin}${path}` : path;
 }
 
+function hasAllDefaultAgentScopes(record) {
+  const scopes = Array.isArray(record?.scopes) ? record.scopes : [];
+  return ALL_AGENT_SCOPE_IDS.every(id => scopes.includes(id));
+}
+
 function buildAgentPastePrompt(endpoints, options = {}) {
   const lang = options.lang === 'en' ? 'en' : 'zh';
   const origin = agentApiOrigin(endpoints);
@@ -78,22 +86,25 @@ function buildAgentPastePrompt(endpoints, options = {}) {
   const discoveryUrl = agentAbsoluteUrl(endpoints?.base_url, '/api/agent/v1', origin);
   const mcpUrl = agentAbsoluteUrl(endpoints?.mcp_url, '/api/agent/v1/mcp', origin);
 
-  const created = options.createdToken && options.createdToken.token ? options.createdToken : null;
+  const selected = options.selectedToken && options.selectedToken.token ? options.selectedToken : null;
   const projectNames = options.projectNames instanceof Map ? options.projectNames : new Map();
-  const scopesText = created && Array.isArray(created.record?.scopes) && created.record.scopes.length
-    ? created.record.scopes.join(', ')
-    : null;
-  const projectIds = created && Array.isArray(created.record?.project_ids) && created.record.project_ids.length
-    ? created.record.project_ids
+  const record = selected?.record || null;
+  const allScopes = record ? hasAllDefaultAgentScopes(record) : true;
+  const scopesText = record && Array.isArray(record.scopes) && record.scopes.length
+    ? record.scopes.join(', ')
+    : ALL_AGENT_SCOPE_IDS.join(', ');
+  const projectIds = record && Array.isArray(record.project_ids) && record.project_ids.length
+    ? record.project_ids
     : null;
 
   if (lang === 'en') {
-    const projectsText = projectIds
-      ? projectIds.map(id => projectNames.get(String(id)) || `#${id}`).join(', ')
-      : 'all authorized projects';
-    const tokenClause = created
-      ? `Use my Personal Agent API Token: ${created.token} (scopes: ${scopesText || 'read'}; projects: ${projectsText}). `
-      : 'Use my Personal Agent API Token: <YOUR_LAUNCHPAD_TOKEN> (or read it from $LAUNCHPAD_TOKEN). ';
+    let tokenClause = 'Use my Personal Agent API Token: <YOUR_LAUNCHPAD_TOKEN> (or read it from $LAUNCHPAD_TOKEN). ';
+    if (selected) {
+      const scopeHint = allScopes && !projectIds
+        ? 'all Agent API permissions across all my authorized projects'
+        : `scopes: ${scopesText}; projects: ${projectIds ? projectIds.map(id => projectNames.get(String(id)) || `#${id}`).join(', ') : 'all authorized projects'}`;
+      tokenClause = `Use my Personal Agent API Token: ${selected.token} (${scopeHint}). `;
+    }
     return `Please connect to and operate my Launchpad instance at ${origin || '<LAUNCHPAD_URL>'}. `
       + `Start by fetching the bootstrap guide at ${bootstrapUrl} `
       + `(additional docs on demand: full manual ${docsUrl} , tool catalog ${toolsRefUrl} , workflow recipes ${workflowsRefUrl} , discovery JSON ${discoveryUrl} ). `
@@ -103,15 +114,16 @@ function buildAgentPastePrompt(endpoints, options = {}) {
       + `\`GET ${discoveryUrl}/tools\` to inspect permitted tools and exact JSON Schemas; `
       + `and \`POST ${discoveryUrl}/tools/<tool_name>\` with the tool's JSON arguments as the request body `
       + `(MCP Streamable HTTP is also available at ${mcpUrl} , and an installable Skill manifest is at ${manifestUrl} ). `
-      + 'Please verify connectivity first, summarize my accessible projects and scopes, and let me know once you are ready for my next instruction.';
+      + 'Please verify connectivity first, summarize my accessible projects and permissions, and let me know once you are ready for my next instruction.';
   }
 
-  const projectsText = projectIds
-    ? projectIds.map(id => projectNames.get(String(id)) || `#${id}`).join('、')
-    : '全部已授权项目';
-  const tokenClause = created
-    ? `我的个人 Agent API 令牌为：${created.token}（授权范围：${scopesText || 'read'}；项目范围：${projectsText}），`
-    : '我的个人 Agent API 令牌为：<请替换为你的 bpat_... 个人令牌>（或直接读取环境变量 $LAUNCHPAD_TOKEN），';
+  let tokenClause = '我的个人 Agent API 令牌为：<请替换为你的 bpat_... 个人令牌>（或直接读取环境变量 $LAUNCHPAD_TOKEN），';
+  if (selected) {
+    const scopeHint = allScopes && !projectIds
+      ? '拥有当前账号的全部 Agent API 权限与全部已授权项目'
+      : `授权范围：${scopesText}；项目范围：${projectIds ? projectIds.map(id => projectNames.get(String(id)) || `#${id}`).join('、') : '全部已授权项目'}`;
+    tokenClause = `我的个人 Agent API 令牌为：${selected.token}（${scopeHint}），`;
+  }
   return `请帮我连接并操作 Launchpad 平台（实例地址：${origin || '<LAUNCHPAD_URL>'}）。`
     + `请先直接通过 URL 读取接入指南 ${bootstrapUrl} `
     + `（按需查阅完整文档 ${docsUrl} 、工具目录 ${toolsRefUrl} 、工作流示例 ${workflowsRefUrl} 与发现接口 ${discoveryUrl} ）。`
@@ -154,19 +166,51 @@ function buildAgentMcpSnippet(endpoints) {
 function buildAgentCurlSnippet(endpoints) {
   const baseUrl = endpoints?.base_url || `${location.origin}/api/agent/v1`;
   return `export LAUNCHPAD_URL="${baseUrl.replace(/\/api\/agent\/v1$/, '')}"\n`
-    + 'export LAUNCHPAD_TOKEN="<替换为你刚生成的 bpat_... 令牌>"\n\n'
+    + 'export LAUNCHPAD_TOKEN="<替换为你的 bpat_... 令牌>"\n\n'
     + `curl -fsS "${baseUrl}/whoami" \\\n  -H "Authorization: Bearer $LAUNCHPAD_TOKEN"`;
+}
+
+function defaultAgentTokenName() {
+  const now = new Date();
+  const y = now.getFullYear();
+  const m = String(now.getMonth() + 1).padStart(2, '0');
+  const d = String(now.getDate()).padStart(2, '0');
+  return `Agent 令牌 ${y}-${m}-${d}`;
 }
 
 async function renderAgentTokensPage(panel, current) {
   let stateData;
-  let lastCreatedToken = null;
+  let selectedTokenId = null;
+  let loadingSecretId = null;
   let promptLang = typeof currentLocale === 'function' && currentLocale() === 'en' ? 'en' : 'zh';
-  let includeCreatedToken = true;
+  let includeTokenInPrompt = true;
+  let statusNotice = '';
+  let actionError = '';
+  const secretCache = new Map();
+  const revealedTokenIds = new Set();
+
   panel.replaceChildren(consoleState('正在载入 Agent API 与 Skill 配置…', '读取个人令牌与接入地址。', { tone: 'loading' }));
 
   const loadData = async () => {
     stateData = await api('/api/identity/tokens');
+  };
+
+  const ensureTokenSecret = async tokenId => {
+    if (!tokenId) return null;
+    if (secretCache.has(tokenId)) return secretCache.get(tokenId);
+    loadingSecretId = tokenId;
+    const res = await api('/api/identity/tokens/' + encodeURIComponent(tokenId) + '/secret');
+    if (loadingSecretId === tokenId) loadingSecretId = null;
+    if (res && typeof res.token === 'string') {
+      secretCache.set(tokenId, res.token);
+      return res.token;
+    }
+    return null;
+  };
+
+  const pickDefaultSelectable = tokens => {
+    const first = (tokens || []).find(t => t.status === 'active' && t.viewable !== false);
+    return first ? first.id : null;
   };
 
   try {
@@ -182,6 +226,16 @@ async function renderAgentTokensPage(panel, current) {
   }
   if (!current()) return;
 
+  selectedTokenId = pickDefaultSelectable(stateData.tokens);
+  if (selectedTokenId) {
+    try {
+      await ensureTokenSecret(selectedTokenId);
+    } catch {
+      loadingSecretId = null;
+    }
+  }
+  if (!current()) return;
+
   const paint = () => {
     if (!current()) return;
     const data = stateData;
@@ -190,78 +244,308 @@ async function renderAgentTokensPage(panel, current) {
     const endpoints = data.endpoints || {};
     const projectNames = new Map(projects.map(p => [String(p.id), p.full_name]));
 
-    const layout = element('div', '', 'agent-tokens-layout');
+    const selectedRecord = tokens.find(t => t.id === selectedTokenId && t.status === 'active' && t.viewable !== false) || null;
+    if (!selectedRecord && selectedTokenId) selectedTokenId = null;
+    const selectedSecret = selectedRecord ? (secretCache.get(selectedRecord.id) || null) : null;
 
-    // Header + Intro
-    const intro = element('section', '', 'card agent-tokens-intro');
-    intro.append(
-      element('h2', 'Agent API 与 Skill 使用说明'),
-      element('p', '生成你自己的个人 Agent API 令牌，让 Claude Code、Codex、Cursor、Antigravity 或自研脚本通过受控工具集操作 Launchpad。支持 MCP Streamable HTTP 与标准 Web API 双协议，权限实时受控于你的有效授权，且随时可撤销。', 'muted'),
-    );
-    const docActions = element('div', '', 'actions');
-    const bootstrapDocLink = element('a', 'Agent 快速接入文档（URL）', 'button-link btn-secondary');
-    bootstrapDocLink.href = endpoints.bootstrap_url || '/docs/agent-bootstrap.md';
-    bootstrapDocLink.target = '_blank';
-    bootstrapDocLink.rel = 'noopener';
-    const apiDocLink = element('a', '阅读完整 Agent API 文档', 'button-link btn-secondary');
-    apiDocLink.href = endpoints.docs_url || '/docs/agent-api.md';
-    apiDocLink.target = '_blank';
-    apiDocLink.rel = 'noopener';
-    const skillLink = element('a', '查看 SKILL.md', 'button-link btn-secondary');
-    skillLink.href = endpoints.skill_url || '/docs/agent-skill/SKILL.md';
-    skillLink.target = '_blank';
-    skillLink.rel = 'noopener';
-    const manifestLink = element('a', 'Skill 清单 JSON', 'button-link btn-text');
-    manifestLink.href = endpoints.skill_manifest_url || '/docs/agent-skill/manifest.json';
-    manifestLink.target = '_blank';
-    manifestLink.rel = 'noopener';
-    const boardIngestLink = element('a', '看板 OIDC 上传发现 JSON', 'button-link btn-text');
-    boardIngestLink.href = endpoints.board_ingest_url || '/api/board-ingest/v1';
-    boardIngestLink.target = '_blank';
-    boardIngestLink.rel = 'noopener';
-    docActions.append(bootstrapDocLink, apiDocLink, skillLink, manifestLink, boardIngestLink);
-    intro.append(docActions);
-
-    const getPastePromptText = (forceIncludeCreated = false) => buildAgentPastePrompt(endpoints, {
+    const getPastePromptText = () => buildAgentPastePrompt(endpoints, {
       lang: promptLang,
-      createdToken: (forceIncludeCreated || includeCreatedToken) ? lastCreatedToken : null,
+      selectedToken: includeTokenInPrompt && selectedRecord && selectedSecret
+        ? { token: selectedSecret, record: selectedRecord }
+        : null,
       projectNames,
     });
 
-    // One-time revealed token callout right after creation
-    if (lastCreatedToken) {
-      const reveal = element('section', '', 'card agent-token-reveal');
-      reveal.setAttribute('role', 'status');
-      reveal.dataset.testid = 'agent-token-created-banner';
-      const head = element('div', '', 'agent-token-reveal-head');
-      const dismiss = element('button', '我已保存', 'btn-secondary');
-      dismiss.type = 'button';
-      dismiss.addEventListener('click', () => { lastCreatedToken = null; paint(); });
-      head.append(element('h2', `令牌「${lastCreatedToken.record.name}」已创建`), dismiss);
-      const tokenRow = element('div', '', 'agent-token-secret-row');
-      const codeEl = element('code', lastCreatedToken.token, 'agent-token-secret');
-      const copyPromptNowBtn = element('button', '一键复制给 Agent（含此令牌）', 'btn-primary');
-      copyPromptNowBtn.type = 'button';
-      copyPromptNowBtn.dataset.testid = 'agent-copy-created-prompt';
-      copyPromptNowBtn.addEventListener('click', () => agentTokenCopyText(getPastePromptText(true), copyPromptNowBtn));
-      const copyBtn = element('button', '仅复制令牌', 'btn-secondary');
-      copyBtn.type = 'button';
-      copyBtn.addEventListener('click', () => agentTokenCopyText(lastCreatedToken.token, copyBtn));
-      tokenRow.append(codeEl, copyPromptNowBtn, copyBtn);
-      reveal.append(
-        head,
-        element('p', '请立即保存此令牌。出于安全原因，服务端仅保存摘要，关闭或刷新页面后无法再次查看完整明文。含明文令牌的提示词请仅粘贴给可信的个人 Agent。', 'agent-token-warning'),
-        tokenRow,
-      );
-      layout.append(reveal);
+    const selectTokenForPrompt = async tok => {
+      if (!tok || tok.status !== 'active' || tok.viewable === false) return;
+      actionError = '';
+      selectedTokenId = tok.id;
+      includeTokenInPrompt = true;
+      if (secretCache.has(tok.id)) {
+        statusNotice = `已选入令牌「${tok.name}」并填入下方「一键复制给 Agent」提示词。`;
+        paint();
+        return;
+      }
+      loadingSecretId = tok.id;
+      paint();
+      try {
+        await ensureTokenSecret(tok.id);
+        if (!current()) return;
+        statusNotice = `已选入令牌「${tok.name}」并填入下方「一键复制给 Agent」提示词。`;
+      } catch (err) {
+        if (!current()) return;
+        loadingSecretId = null;
+        actionError = readErrorText(err);
+      }
+      if (current()) paint();
+    };
+
+    const layout = element('div', '', 'agent-tokens-layout');
+
+    // =========================================================================
+    // Section 1: Existing Tokens List + Streamlined New Token Creation
+    // =========================================================================
+    const activeCount = tokens.filter(t => t.status === 'active').length;
+    const tokensCard = card(`我的 Agent 令牌（${activeCount} 个有效）`);
+    tokensCard.dataset.testid = 'agent-tokens-manage-card';
+    tokensCard.append(
+      element(
+        'p',
+        '新建令牌默认拥有当前账号的全部 Agent API 权限并覆盖全部已授权项目（实时受控于你的有效授权，不开放账号/全局运维及密钥明文接口）。已签发令牌可随时查看、复制，点选任意有效令牌即可自动填入下方一键复制提示词。',
+        'muted agent-tokens-lead',
+      ),
+    );
+
+    if (statusNotice) {
+      const noticeEl = element('p', statusNotice, 'agent-token-feedback');
+      noticeEl.setAttribute('role', 'status');
+      tokensCard.append(noticeEl);
     }
 
-    // Hero Card: Single-paragraph copy-paste prompt for any AI Agent
-    const promptCard = card('一段话接入任意 Agent（复制粘贴即可工作）');
+    const errEl = element('p', actionError || '', 'view-error');
+    errEl.setAttribute('role', 'alert');
+    errEl.hidden = !actionError;
+    tokensCard.append(errEl);
+
+    // Inline 1-row quick creation form (no scope/project checkboxes)
+    const form = document.createElement('form');
+    form.className = 'agent-token-create-bar agent-token-form';
+    form.dataset.testid = 'agent-token-create-form';
+
+    const nameField = element('label', '', 'agent-token-field');
+    nameField.append(element('span', '新建令牌名称（选填）'));
+    const nameInput = document.createElement('input');
+    nameInput.name = 'name';
+    nameInput.maxLength = 80;
+    nameInput.placeholder = '留空自动命名，如：本机 Claude Code';
+    nameField.append(nameInput);
+
+    const ttlField = element('label', '', 'agent-token-field');
+    ttlField.append(element('span', '有效期'));
+    const ttlSelect = document.createElement('select');
+    ttlSelect.name = 'expires_in_days';
+    for (const [days, label] of [[7, '7 天'], [30, '30 天（推荐）'], [90, '90 天'], [365, '365 天']]) {
+      const opt = new Option(label, String(days));
+      if (days === 30) opt.selected = true;
+      ttlSelect.add(opt);
+    }
+    ttlField.append(ttlSelect);
+
+    const submitBtn = element('button', '新建令牌', 'btn-primary agent-token-create-submit');
+    submitBtn.type = 'submit';
+
+    form.append(nameField, ttlField, submitBtn);
+    form.addEventListener('submit', async e => {
+      e.preventDefault();
+      if (submitBtn.disabled) return;
+      submitBtn.disabled = true;
+      actionError = '';
+      statusNotice = '';
+      const tokenName = nameInput.value.trim() || defaultAgentTokenName();
+      try {
+        const created = await api('/api/identity/tokens', 'POST', {
+          name: tokenName,
+          expires_in_days: Number(ttlSelect.value) || 30,
+        });
+        if (!current()) return;
+        if (created?.record?.id && typeof created.token === 'string') {
+          secretCache.set(created.record.id, created.token);
+          selectedTokenId = created.record.id;
+          revealedTokenIds.add(created.record.id);
+          includeTokenInPrompt = true;
+          statusNotice = `已新建令牌「${created.record.name}」并自动填入下方提示词，可直接一键复制给 Agent。`;
+        }
+        await loadData();
+        if (current()) paint();
+      } catch (err) {
+        if (!current()) return;
+        actionError = readErrorText(err);
+        submitBtn.disabled = false;
+        paint();
+      }
+    });
+    tokensCard.append(form);
+
+    // Existing tokens list
+    if (!tokens.length) {
+      tokensCard.append(element('p', '你还没有签发任何个人令牌。点击上方「新建令牌」即可一键生成并自动填入下方提示词。', 'muted'));
+    } else {
+      const list = element('div', '', 'agent-token-list');
+      for (const tok of tokens) {
+        const isActive = tok.status === 'active';
+        const isViewable = isActive && tok.viewable !== false;
+        const isSelected = isViewable && selectedTokenId === tok.id;
+        const isRevealed = isViewable && revealedTokenIds.has(tok.id);
+        const cachedSecret = secretCache.get(tok.id) || null;
+
+        const rowClasses = ['row', 'agent-token-row'];
+        if (isViewable) rowClasses.push('is-selectable');
+        if (isSelected) rowClasses.push('is-selected');
+        if (!isActive) rowClasses.push('is-inactive');
+
+        const row = element('article', '', rowClasses.join(' '));
+        row.dataset.tokenId = tok.id;
+        row.dataset.selected = isSelected ? 'true' : 'false';
+
+        const head = element('div', '', 'agent-token-row-head');
+        const [statusLabel, statusClass] = AGENT_TOKEN_STATUS_COPY[tok.status] || [tok.status, 'status-neutral'];
+        const badge = element('span', statusLabel, `status ${statusClass}`);
+        head.append(element('strong', tok.name), badge);
+        if (isSelected) {
+          const picked = element('span', '已填入下方提示词', 'status status-info');
+          head.append(picked);
+        } else if (isActive && !isViewable) {
+          head.append(element('span', '旧版未存明文', 'status status-warning'));
+        }
+
+        const body = element('div', '', 'agent-token-row-body');
+        body.append(head);
+
+        if (isRevealed && cachedSecret) {
+          const secretEl = element('code', cachedSecret, 'agent-token-secret-inline');
+          body.append(secretEl);
+        } else {
+          const maskedRow = element('div', '', 'agent-token-row-head');
+          maskedRow.append(element('code', `${tok.token_prefix}.••••••••`, 'agent-token-prefix'));
+          if (isActive && !isViewable) {
+            maskedRow.append(element('span', '旧版令牌无法再次查看明文，建议新建一个可重复查看的令牌', 'muted'));
+          }
+          body.append(maskedRow);
+        }
+
+        const metaParts = [
+          `到期：${agentTokenTime(tok.expires_at)}`,
+          `最近使用：${agentTokenTime(tok.last_used_at)}`,
+        ];
+        if (!hasAllDefaultAgentScopes(tok) || (Array.isArray(tok.project_ids) && tok.project_ids.length)) {
+          const projSummary = Array.isArray(tok.project_ids) && tok.project_ids.length
+            ? tok.project_ids.map(id => projectNames.get(String(id)) || `#${id}`).join('、')
+            : '全部已授权项目';
+          metaParts.push(`范围：${(tok.scopes || []).join(', ')} · ${projSummary}`);
+        } else {
+          metaParts.push('权限：全部 Agent API 权限 · 全部已授权项目');
+        }
+        body.append(element('p', metaParts.join(' ｜ '), 'agent-token-row-meta'));
+
+        if (isViewable) {
+          body.addEventListener('click', () => {
+            if (selectedTokenId !== tok.id) void selectTokenForPrompt(tok);
+          });
+        }
+        row.append(body);
+
+        if (isActive) {
+          const actions = element('div', '', 'agent-token-row-actions');
+          if (isViewable) {
+            const pickBtn = element('button', isSelected ? '已填入提示词' : '填入提示词', isSelected ? 'btn-secondary' : 'btn-primary');
+            pickBtn.type = 'button';
+            pickBtn.disabled = isSelected;
+            pickBtn.dataset.tokenAction = 'select';
+            pickBtn.addEventListener('click', event => {
+              event?.stopPropagation?.();
+              void selectTokenForPrompt(tok);
+            });
+
+            const toggleBtn = element('button', isRevealed ? '隐藏' : '查看', 'btn-secondary');
+            toggleBtn.type = 'button';
+            toggleBtn.dataset.tokenAction = 'toggle';
+            toggleBtn.addEventListener('click', async event => {
+              event?.stopPropagation?.();
+              actionError = '';
+              if (revealedTokenIds.has(tok.id)) {
+                revealedTokenIds.delete(tok.id);
+                paint();
+                return;
+              }
+              toggleBtn.disabled = true;
+              try {
+                await ensureTokenSecret(tok.id);
+                if (!current()) return;
+                revealedTokenIds.add(tok.id);
+              } catch (err) {
+                if (!current()) return;
+                actionError = readErrorText(err);
+              }
+              if (current()) paint();
+            });
+
+            const copyBtn = element('button', '复制令牌', 'btn-secondary');
+            copyBtn.type = 'button';
+            copyBtn.dataset.tokenAction = 'copy';
+            copyBtn.addEventListener('click', async event => {
+              event?.stopPropagation?.();
+              actionError = '';
+              if (secretCache.has(tok.id)) {
+                agentTokenCopyText(secretCache.get(tok.id), copyBtn);
+                return;
+              }
+              copyBtn.disabled = true;
+              try {
+                const secret = await ensureTokenSecret(tok.id);
+                if (!current()) return;
+                copyBtn.disabled = false;
+                if (secret) {
+                  agentTokenCopyText(secret, copyBtn, finish => {
+                    revealedTokenIds.add(tok.id);
+                    paint();
+                    finish('已展开，请点复制');
+                  });
+                }
+              } catch (err) {
+                if (!current()) return;
+                actionError = readErrorText(err);
+                paint();
+              }
+            });
+
+            actions.append(pickBtn, toggleBtn, copyBtn);
+          }
+
+          const revokeBtn = element('button', '撤销', 'btn-danger');
+          revokeBtn.type = 'button';
+          revokeBtn.dataset.tokenAction = 'revoke';
+          revokeBtn.addEventListener('click', async event => {
+            event?.stopPropagation?.();
+            if (!confirm(`确认撤销令牌「${tok.name}」？撤销后使用该令牌的 Agent 将立即失去访问权限。`)) return;
+            revokeBtn.disabled = true;
+            actionError = '';
+            statusNotice = '';
+            try {
+              await api('/api/identity/tokens/' + encodeURIComponent(tok.id), 'DELETE', {});
+              if (!current()) return;
+              secretCache.delete(tok.id);
+              revealedTokenIds.delete(tok.id);
+              await loadData();
+              if (!current()) return;
+              if (selectedTokenId === tok.id) {
+                selectedTokenId = pickDefaultSelectable(stateData.tokens);
+                if (selectedTokenId) {
+                  try { await ensureTokenSecret(selectedTokenId); } catch { loadingSecretId = null; }
+                }
+              }
+              if (current()) paint();
+            } catch (err) {
+              if (!current()) return;
+              actionError = readErrorText(err);
+              paint();
+            }
+          });
+          actions.append(revokeBtn);
+          row.append(actions);
+        }
+        list.append(row);
+      }
+      tokensCard.append(list);
+    }
+
+    // =========================================================================
+    // Section 2: One-Click Copy-Paste Prompt for Any AI Agent
+    // =========================================================================
+    const promptCard = card('一键复制给 Agent（粘贴即可工作）');
     promptCard.classList.add('agent-prompt-card');
     promptCard.dataset.testid = 'agent-paste-prompt-card';
     promptCard.append(
-      element('p', '直接复制下面这段话粘贴给 Claude Code、Codex、Cursor、Antigravity 或任意支持网页/HTTP 请求的 Agent，它会自动通过 URL 获取最新文档、校验身份权限并开始帮你操作 Launchpad。', 'muted agent-prompt-lead'),
+      element('p', '直接复制下面这段话粘贴给 Claude Code、Codex、Cursor、Antigravity 或任意支持网页/HTTP 请求的 Agent，它会自动通过 URL 读取最新文档、校验身份权限并开始帮你操作 Launchpad。', 'muted agent-prompt-lead'),
     );
 
     const promptPreview = element('pre', getPastePromptText(), 'agent-token-code agent-prompt-preview');
@@ -295,229 +579,71 @@ async function renderAgentTokensPage(panel, current) {
     promptBar.append(langGroup, copyPromptBtn);
 
     const promptStatus = element('div', '', 'agent-prompt-status');
-    let jumpToCreateBtn = null;
-    if (lastCreatedToken) {
+    if (selectedRecord && selectedSecret) {
+      const selectedInfo = element('div', '', 'agent-prompt-selected');
+      selectedInfo.append(
+        element('span', '当前已填入令牌：'),
+        element('strong', selectedRecord.name),
+        element('code', `${selectedRecord.token_prefix}…`, 'agent-token-prefix'),
+      );
       const toggleLabel = element('label', '', 'agent-prompt-toggle');
       const toggleCb = document.createElement('input');
       toggleCb.type = 'checkbox';
-      toggleCb.checked = includeCreatedToken;
+      toggleCb.checked = includeTokenInPrompt;
       toggleCb.dataset.testid = 'agent-prompt-include-token';
       toggleCb.addEventListener('change', () => {
-        includeCreatedToken = toggleCb.checked;
+        includeTokenInPrompt = toggleCb.checked;
         syncPromptPreview();
       });
-      toggleLabel.append(
-        toggleCb,
-        element('span', `自动填入刚才创建的令牌「${lastCreatedToken.record.name}」（仅本次页面内存保留，粘贴前请确认目标 Agent 可信）`),
-      );
-      promptStatus.append(toggleLabel);
+      toggleLabel.append(toggleCb, element('span', '包含完整令牌（取消勾选可复制通用模板）'));
+      promptStatus.append(selectedInfo, toggleLabel);
+    } else if (selectedRecord && loadingSecretId === selectedRecord.id) {
+      promptStatus.append(element('span', `正在读取已选令牌「${selectedRecord.name}」…`, 'muted'));
     } else {
-      jumpToCreateBtn = element('button', '去下方生成令牌', 'btn-text');
-      jumpToCreateBtn.type = 'button';
-      promptStatus.append(
-        element('span', '当前使用令牌占位符：在下方生成新令牌后会自动填入即用版本，也可复制后手动替换为已有令牌。', 'muted'),
-        jumpToCreateBtn,
-      );
+      promptStatus.append(element('span', '尚未选中可用令牌：在上方新建一个令牌或点选已有有效令牌，即可自动填入此处（当前为占位符模板）。', 'muted'));
     }
     promptCard.append(promptBar, promptStatus, promptPreview);
 
-    // Card 1: Create Token Form
-    const createCard = card('创建个人 Agent 令牌');
-    const form = document.createElement('form');
-    form.className = 'agent-token-form';
-    form.dataset.testid = 'agent-token-create-form';
+    // =========================================================================
+    // Section 3: Manual Integration Guide & Reference Docs (Last)
+    // =========================================================================
+    const manualCard = card('手动接入与文档说明');
+    manualCard.dataset.testid = 'agent-manual-guide-card';
+    manualCard.append(
+      element('p', '如果你希望为支持 HTTP MCP 的客户端手动配置远程 MCP、将 Skill 安装到本地目录，或通过 curl / 脚本直接调用标准 Web API，可参考以下文档链接与配置片段（均共享同一套受控工具集与权限边界）。', 'muted'),
+    );
 
-    const nameField = element('label', '', 'agent-token-field');
-    nameField.append(element('span', '令牌名称'));
-    const nameInput = document.createElement('input');
-    nameInput.name = 'name';
-    nameInput.required = true;
-    nameInput.maxLength = 80;
-    nameInput.placeholder = '如：本机 Claude Code / 看板自动化脚本';
-    nameField.append(nameInput);
+    const docActions = element('div', '', 'actions agent-manual-links');
+    const bootstrapDocLink = element('a', 'Agent 快速接入文档（URL）', 'button-link btn-secondary');
+    bootstrapDocLink.href = endpoints.bootstrap_url || '/docs/agent-bootstrap.md';
+    bootstrapDocLink.target = '_blank';
+    bootstrapDocLink.rel = 'noopener';
+    const apiDocLink = element('a', '阅读完整 Agent API 文档', 'button-link btn-secondary');
+    apiDocLink.href = endpoints.docs_url || '/docs/agent-api.md';
+    apiDocLink.target = '_blank';
+    apiDocLink.rel = 'noopener';
+    const skillLink = element('a', '查看 SKILL.md', 'button-link btn-secondary');
+    skillLink.href = endpoints.skill_url || '/docs/agent-skill/SKILL.md';
+    skillLink.target = '_blank';
+    skillLink.rel = 'noopener';
+    const manifestLink = element('a', 'Skill 清单 JSON', 'button-link btn-text');
+    manifestLink.href = endpoints.skill_manifest_url || '/docs/agent-skill/manifest.json';
+    manifestLink.target = '_blank';
+    manifestLink.rel = 'noopener';
+    const boardIngestLink = element('a', '看板 OIDC 上传发现 JSON', 'button-link btn-text');
+    boardIngestLink.href = endpoints.board_ingest_url || '/api/board-ingest/v1';
+    boardIngestLink.target = '_blank';
+    boardIngestLink.rel = 'noopener';
+    docActions.append(bootstrapDocLink, apiDocLink, skillLink, manifestLink, boardIngestLink);
 
-    const ttlField = element('label', '', 'agent-token-field');
-    ttlField.append(element('span', '有效期'));
-    const ttlSelect = document.createElement('select');
-    ttlSelect.name = 'expires_in_days';
-    for (const [days, label] of [[7, '7 天'], [30, '30 天（推荐）'], [90, '90 天'], [365, '365 天']]) {
-      const opt = new Option(label, String(days));
-      if (days === 30) opt.selected = true;
-      ttlSelect.add(opt);
-    }
-    ttlField.append(ttlSelect);
-
-    const topRow = element('div', '', 'agent-token-form-grid');
-    topRow.append(nameField, ttlField);
-
-    const scopeSet = element('fieldset', '', 'agent-token-fieldset');
-    scopeSet.append(element('legend', '权限范围（按最小权限勾选）'));
-    const scopeInputs = [];
-    for (const scopeItem of (data.scopes || [])) {
-      const id = scopeItem.id;
-      const [labelText, descText] = AGENT_SCOPE_COPY[id] || [id, scopeItem.summary || ''];
-      const row = element('label', '', 'agent-token-check');
-      const cb = document.createElement('input');
-      cb.type = 'checkbox';
-      cb.name = 'scopes';
-      cb.value = id;
-      if (id === 'read') cb.checked = true;
-      const copy = element('span', '', 'agent-token-check-copy');
-      copy.append(element('strong', labelText), element('span', descText, 'muted'));
-      row.append(cb, copy);
-      scopeSet.append(row);
-      scopeInputs.push(cb);
-    }
-
-    const projectSet = element('fieldset', '', 'agent-token-fieldset');
-    projectSet.append(element('legend', '项目范围（不勾选任何项目则默认覆盖你当前全部已授权项目）'));
-    const projectInputs = [];
-    if (!projects.length) {
-      projectSet.append(element('p', '当前账号暂无已启动项目；你仍可创建令牌，项目授权生效后将自动可用。', 'muted'));
-    } else {
-      const projectGrid = element('div', '', 'agent-token-projects');
-      for (const proj of projects) {
-        const row = element('label', '', 'agent-token-project-chip');
-        const cb = document.createElement('input');
-        cb.type = 'checkbox';
-        cb.name = 'project_ids';
-        cb.value = proj.id;
-        row.append(cb, element('span', proj.full_name));
-        projectGrid.append(row);
-        projectInputs.push(cb);
-      }
-      projectSet.append(projectGrid);
-    }
-
-    const formErr = element('p', '', 'view-error');
-    formErr.setAttribute('role', 'alert');
-    formErr.hidden = true;
-
-    const submitRow = element('div', '', 'actions');
-    const submitBtn = element('button', '生成令牌', 'btn-primary');
-    submitBtn.type = 'submit';
-    submitRow.append(submitBtn);
-
-    form.append(topRow, scopeSet, projectSet, formErr, submitRow);
-    form.addEventListener('submit', async e => {
-      e.preventDefault();
-      if (submitBtn.disabled) return;
-      const chosenScopes = scopeInputs.filter(cb => cb.checked).map(cb => cb.value);
-      if (!chosenScopes.length) {
-        formErr.textContent = '请至少勾选一个权限范围。';
-        formErr.hidden = false;
-        return;
-      }
-      const chosenProjects = projectInputs.filter(cb => cb.checked).map(cb => cb.value);
-      submitBtn.disabled = true;
-      formErr.hidden = true;
-      formErr.textContent = '';
-      try {
-        const created = await api('/api/identity/tokens', 'POST', {
-          name: nameInput.value.trim(),
-          scopes: chosenScopes,
-          project_ids: chosenProjects.length ? chosenProjects : null,
-          expires_in_days: Number(ttlSelect.value) || 30,
-        });
-        if (!current()) return;
-        lastCreatedToken = created;
-        includeCreatedToken = true;
-        await loadData();
-        if (current()) {
-          paint();
-          const banner = panel.querySelector('.agent-token-reveal');
-          if (banner && typeof banner.scrollIntoView === 'function') {
-            banner.scrollIntoView({ behavior: 'smooth', block: 'start' });
-          }
-        }
-      } catch (err) {
-        if (!current()) return;
-        formErr.textContent = readErrorText(err);
-        formErr.hidden = false;
-        submitBtn.disabled = false;
-      }
-    });
-    createCard.append(form);
-
-    // Card 2: Existing Tokens List
-    const listCard = card(`已签发令牌（${tokens.filter(t => t.status === 'active').length} 个有效）`);
-    const listErr = element('p', '', 'view-error');
-    listErr.setAttribute('role', 'alert');
-    listErr.hidden = true;
-    listCard.append(listErr);
-    if (!tokens.length) {
-      listCard.append(element('p', '你还没有生成任何 Agent API 令牌。在上方创建一个即可接入外部 Agent。', 'muted'));
-    } else {
-      const list = element('div', '', 'agent-token-list');
-      for (const tok of tokens) {
-        const row = element('article', '', 'row agent-token-row');
-        row.dataset.tokenId = tok.id;
-        const head = element('div', '', 'agent-token-row-head');
-        const [statusLabel, statusClass] = AGENT_TOKEN_STATUS_COPY[tok.status] || [tok.status, 'status-neutral'];
-        const badge = element('span', statusLabel, `status ${statusClass}`);
-        head.append(element('strong', tok.name), element('code', `${tok.token_prefix}…`, 'agent-token-prefix'), badge);
-
-        const scopeSummary = (tok.scopes || []).join(', ');
-        const projSummary = Array.isArray(tok.project_ids) && tok.project_ids.length
-          ? tok.project_ids.map(id => projectNames.get(String(id)) || `#${id}`).join('、')
-          : '全部已授权项目';
-
-        const meta = facts([
-          ['权限范围', scopeSummary],
-          ['项目范围', projSummary],
-          ['到期时间', agentTokenTime(tok.expires_at)],
-          ['最近使用', agentTokenTime(tok.last_used_at)],
-        ]);
-        const body = element('div', '', 'agent-token-row-body');
-        body.append(head, meta);
-        row.append(body);
-
-        if (tok.status === 'active') {
-          const actions = element('div', '', 'actions');
-          const revokeBtn = element('button', '撤销', 'btn-danger');
-          revokeBtn.type = 'button';
-          revokeBtn.addEventListener('click', async () => {
-            if (!confirm(`确认撤销令牌「${tok.name}」？撤销后使用该令牌的 Agent 将立即失去访问权限。`)) return;
-            revokeBtn.disabled = true;
-            listErr.hidden = true;
-            try {
-              await api('/api/identity/tokens/' + encodeURIComponent(tok.id), 'DELETE', {});
-              if (!current()) return;
-              if (lastCreatedToken?.record?.id === tok.id) lastCreatedToken = null;
-              await loadData();
-              if (current()) paint();
-            } catch (err) {
-              if (!current()) return;
-              listErr.textContent = readErrorText(err);
-              listErr.hidden = false;
-              revokeBtn.disabled = false;
-            }
-          });
-          actions.append(revokeBtn);
-          row.append(actions);
-        }
-        list.append(row);
-      }
-      listCard.append(list);
-    }
-
-    // Card 3: Quickstart for Agent Skill, MCP Streamable HTTP & Standard Web API
-    const guideCard = card('快速接入（Agent Skill · MCP · Web API）');
-    guideCard.append(
-      element('p', '三种方式共享同一套受控工具集与权限边界：支持 HTTP MCP 的客户端可直接配置远程 MCP；不依赖 MCP 的 Agent 或脚本可安装 Skill 包或直接调用标准 Web API。', 'muted'),
+    manualCard.append(
+      docActions,
       agentTokenCodeBox('1. 一键安装 Agent Skill（~/.agents/skills/launchpad/）', buildAgentSkillInstallCommand(endpoints), '复制安装命令'),
       agentTokenCodeBox('2. MCP Streamable HTTP 配置（Claude Code / Codex / Cursor / Antigravity）', buildAgentMcpSnippet(endpoints), '复制 MCP 配置'),
       agentTokenCodeBox('3. 标准 Web API 验证（curl）', buildAgentCurlSnippet(endpoints), '复制 curl 示例'),
     );
 
-    if (jumpToCreateBtn) {
-      jumpToCreateBtn.addEventListener('click', () => {
-        if (typeof nameInput.scrollIntoView === 'function') nameInput.scrollIntoView({ behavior: 'smooth', block: 'center' });
-        nameInput.focus();
-      });
-    }
-
-    layout.append(intro, promptCard, createCard, listCard, guideCard);
+    layout.append(tokensCard, promptCard, manualCard);
     panel.replaceChildren(layout);
   };
 

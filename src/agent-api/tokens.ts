@@ -1,5 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import type { Store, Row } from '../storage/database.js';
+import { addColumns } from '../storage/trajectories.js';
 import type { Actor } from '../app/auth.js';
 import { digest, fail, fields, randomId, text, type Json } from '../core/security.js';
 import {
@@ -81,6 +82,7 @@ export interface AgentTokenRecord {
   revoked_at: string | null;
   created_at: string;
   status: 'active' | 'expired' | 'revoked';
+  viewable: boolean;
 }
 
 export interface AuthenticatedAgentToken {
@@ -97,6 +99,7 @@ export function agentTokenStorage(store: Store): void {
     name TEXT NOT NULL,
     token_prefix TEXT NOT NULL,
     token_hash TEXT NOT NULL UNIQUE,
+    token_encrypted TEXT,
     scopes TEXT NOT NULL,
     project_ids TEXT,
     expires_at INTEGER NOT NULL,
@@ -105,9 +108,11 @@ export function agentTokenStorage(store: Store): void {
     created_at INTEGER NOT NULL
   );
   CREATE INDEX IF NOT EXISTS idx_agent_api_tokens_user ON agent_api_tokens(user_id, created_at DESC);`);
+  addColumns(store.db, 'agent_api_tokens', { token_encrypted: 'TEXT' });
 }
 
 function parseScopes(raw: unknown): AgentApiScope[] {
+  if (raw === undefined || raw === null) return [...AGENT_API_SCOPES];
   if (!Array.isArray(raw) || !raw.length) return fail(400, 'invalid_token_scopes', 'scopes');
   const seen = new Set<AgentApiScope>();
   for (const item of raw) {
@@ -164,6 +169,7 @@ function toRecord(row: Row, now = Date.now()): AgentTokenRecord {
     revoked_at: revokedAt ? new Date(revokedAt).toISOString() : null,
     created_at: new Date(Number(row.created_at)).toISOString(),
     status,
+    viewable: Boolean(row.token_encrypted) && !revokedAt,
   };
 }
 
@@ -207,18 +213,20 @@ export function createAgentToken(
   const rawToken = `${tokenPrefix}.${secretHex}`;
   const tokenHash = digest(rawToken);
   const id = randomId();
+  const tokenEncrypted = store.secrets.seal({ token: rawToken }, 'agent-token:' + id);
   const expiresAt = now + expiresDays * 24 * 3600_000;
 
   store.transaction(() => {
     store.run(
-      `INSERT INTO agent_api_tokens(id,principal_id,user_id,name,token_prefix,token_hash,scopes,project_ids,expires_at,created_at)
-       VALUES(?,?,?,?,?,?,?,?,?,?)`,
+      `INSERT INTO agent_api_tokens(id,principal_id,user_id,name,token_prefix,token_hash,token_encrypted,scopes,project_ids,expires_at,created_at)
+       VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
       id,
       context.principal_id,
       user.id,
       name,
       tokenPrefix,
       tokenHash,
+      tokenEncrypted,
       JSON.stringify(scopes),
       projectIds ? JSON.stringify(projectIds) : null,
       expiresAt,
@@ -241,6 +249,30 @@ export function listAgentTokens(store: Store, user: Actor): AgentTokenRecord[] {
     .map(row => toRecord(row, now));
 }
 
+export function readAgentTokenSecret(
+  store: Store,
+  user: Actor,
+  tokenId: string,
+): { ok: true; token: string; record: AgentTokenRecord } {
+  const context = user.context;
+  if (!context) return fail(401, 'login_required');
+  assertCurrent(context);
+  if (context.channel !== 'web') return fail(403, 'web_session_required');
+  const row = store.get('SELECT * FROM agent_api_tokens WHERE id=? AND user_id=?', tokenId, user.id);
+  if (!row) return fail(404, 'agent_token_not_found');
+  if (row.revoked_at) return fail(410, 'agent_token_revoked');
+  if (!row.token_encrypted) return fail(404, 'agent_token_secret_unavailable');
+  let unsealed: Json;
+  try {
+    unsealed = store.secrets.open(String(row.token_encrypted), 'agent-token:' + tokenId);
+  } catch {
+    return fail(404, 'agent_token_secret_unavailable');
+  }
+  const rawToken = typeof unsealed.token === 'string' ? unsealed.token : '';
+  if (!AGENT_TOKEN_RE.test(rawToken)) return fail(404, 'agent_token_secret_unavailable');
+  return { ok: true, token: rawToken, record: toRecord(row) };
+}
+
 export function revokeAgentToken(store: Store, user: Actor, tokenId: string): { ok: true; record: AgentTokenRecord } {
   const context = user.context;
   if (!context) return fail(401, 'login_required');
@@ -251,7 +283,12 @@ export function revokeAgentToken(store: Store, user: Actor, tokenId: string): { 
   const now = Date.now();
   if (!row.revoked_at) {
     store.transaction(() => {
-      store.run('UPDATE agent_api_tokens SET revoked_at=? WHERE id=? AND user_id=? AND revoked_at IS NULL', now, tokenId, user.id);
+      store.run(
+        'UPDATE agent_api_tokens SET revoked_at=?, token_encrypted=NULL WHERE id=? AND user_id=? AND revoked_at IS NULL',
+        now,
+        tokenId,
+        user.id,
+      );
       store.audit(user.id, 'agent_token.revoked', tokenId);
     });
   }
@@ -342,6 +379,7 @@ export function authenticateAgentToken(store: Store, authorization: string | und
  * Console session-only REST API for users to self-manage their own Personal Agent API Tokens:
  * - `GET /api/identity/tokens`
  * - `POST /api/identity/tokens`
+ * - `GET /api/identity/tokens/:id/secret`
  * - `DELETE /api/identity/tokens/:id`
  */
 export function agentTokensConsoleApi(
@@ -396,6 +434,17 @@ export function agentTokensConsoleApi(
           token: created.token,
           record: created.record as unknown as Json,
         },
+        headers: { 'Cache-Control': 'no-store' },
+      };
+    }
+    return fail(405, 'method_not_allowed');
+  }
+  const secretMatch = /^\/api\/identity\/tokens\/([a-f0-9]+)\/secret$/.exec(path);
+  if (secretMatch) {
+    if (method === 'GET') {
+      return {
+        status: 200,
+        body: readAgentTokenSecret(store, user, secretMatch[1]!) as unknown as Json,
         headers: { 'Cache-Control': 'no-store' },
       };
     }

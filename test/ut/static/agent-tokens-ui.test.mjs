@@ -12,21 +12,44 @@ const scripts = [
 
 const textOf = node => [node.textContent, ...node.children.flatMap(textOf)].join(' ');
 
-test('#/identity/agent-tokens renders create form, reveals one-time token on creation, lists/revokes tokens, and shows Skill/MCP/Web API guides', async () => {
+test('#/identity/agent-tokens streamlines token creation without scope pickers, supports repeatable reveal/select into one-click prompt, and places manual docs last', async () => {
+  const token1Secret = 'bpat_111122223333.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+  const token2Secret = 'bpat_444455556666.bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
+  const token3Secret = 'bpat_aaaabbbbcccc.0123456789abcdef0123456789abcdef0123456789abcdef';
+  const secretsById = new Map([
+    ['tok1', token1Secret],
+    ['tok2', token2Secret],
+  ]);
   const tokens = [
     {
       id: 'tok1',
-      name: 'Existing CI Script',
+      name: 'Existing Claude Code',
       token_prefix: 'bpat_111122223333',
-      scopes: ['read', 'board'],
-      project_ids: ['101'],
+      scopes: ['read', 'tasks', 'knowledge', 'board', 'config'],
+      project_ids: null,
       expires_at: '2027-01-01T00:00:00.000Z',
       last_used_at: null,
       revoked_at: null,
       created_at: '2026-12-05T00:00:00.000Z',
       status: 'active',
+      viewable: true,
+    },
+    {
+      id: 'tok2',
+      name: 'Secondary Cursor',
+      token_prefix: 'bpat_444455556666',
+      scopes: ['read', 'tasks', 'knowledge', 'board', 'config'],
+      project_ids: null,
+      expires_at: '2027-01-02T00:00:00.000Z',
+      last_used_at: null,
+      revoked_at: null,
+      created_at: '2026-12-04T00:00:00.000Z',
+      status: 'active',
+      viewable: true,
     },
   ];
+
+  let lastPostBody = null;
   const page = loadConsole(scripts, (method, path, body) => {
     if (method === 'GET' && path === '/api/identity/tokens') {
       return [200, {
@@ -52,26 +75,39 @@ test('#/identity/agent-tokens renders create form, reveals one-time token on cre
         },
       }];
     }
+    const secretMatch = /^\/api\/identity\/tokens\/([^/]+)\/secret$/.exec(path);
+    if (method === 'GET' && secretMatch) {
+      const id = secretMatch[1];
+      const tok = tokens.find(t => t.id === id);
+      if (!tok || tok.status === 'revoked') return [410, { error: 'agent_token_revoked' }];
+      return [200, { ok: true, token: secretsById.get(id), record: tok }];
+    }
     if (method === 'POST' && path === '/api/identity/tokens') {
+      lastPostBody = body;
       const rec = {
-        id: 'tok2',
+        id: 'tok3',
         name: body.name,
         token_prefix: 'bpat_aaaabbbbcccc',
-        scopes: body.scopes,
-        project_ids: body.project_ids,
+        scopes: ['read', 'tasks', 'knowledge', 'board', 'config'],
+        project_ids: null,
         expires_at: '2027-01-05T00:00:00.000Z',
         last_used_at: null,
         revoked_at: null,
         created_at: '2026-12-05T01:00:00.000Z',
         status: 'active',
+        viewable: true,
       };
       tokens.unshift(rec);
-      return [201, { token: 'bpat_aaaabbbbcccc.0123456789abcdef0123456789abcdef0123456789abcdef', record: rec }];
+      secretsById.set('tok3', token3Secret);
+      return [201, { token: token3Secret, record: rec }];
     }
-    if (method === 'DELETE' && path === '/api/identity/tokens/tok1') {
-      const target = tokens.find(t => t.id === 'tok1');
+    const delMatch = /^\/api\/identity\/tokens\/([^/]+)$/.exec(path);
+    if (method === 'DELETE' && delMatch) {
+      const target = tokens.find(t => t.id === delMatch[1]);
       target.status = 'revoked';
+      target.viewable = false;
       target.revoked_at = '2026-12-05T02:00:00.000Z';
+      secretsById.delete(target.id);
       return [200, { ok: true, record: target }];
     }
     throw new Error(`Unexpected request: ${method} ${path}`);
@@ -85,65 +121,79 @@ test('#/identity/agent-tokens renders create form, reveals one-time token on cre
   `);
 
   await page.run('renderIdentity()');
-  const panelText = textOf(page.$('identity-panel'));
-  assert.match(panelText, /Agent API 与 Skill/);
-  assert.match(panelText, /一段话接入任意 Agent/);
-  assert.match(panelText, /Existing CI Script/);
-  assert.match(panelText, /bpat_111122223333/);
-  assert.match(panelText, /https:\/\/bot\.example\.test\/docs\/agent-bootstrap\.md/);
-  assert.match(panelText, /https:\/\/bot\.example\.test\/api\/agent\/v1\/mcp/);
-  assert.match(panelText, /docs\/agent-skill\/SKILL\.md/);
-  assert.match(panelText, /看板 OIDC 上传发现 JSON/);
+  const layout = page.$('identity-panel').querySelector('.agent-tokens-layout');
+  // 1. Order: tokens list + create -> one-click copy prompt -> manual setup docs last
+  assert.equal(layout.children.length, 3);
+  assert.equal(layout.children[0].dataset.testid, 'agent-tokens-manage-card');
+  assert.equal(layout.children[1].dataset.testid, 'agent-paste-prompt-card');
+  assert.equal(layout.children[2].dataset.testid, 'agent-manual-guide-card');
 
-  // Single-paragraph prompt initially uses placeholder and switches cleanly between Chinese and English
+  // 2. No scope or project checkboxes in create form
+  const formCheckboxes = page.run(`$('identity-panel').querySelector('.agent-token-form').querySelectorAll('input').filter(i => i.type === 'checkbox').length`);
+  assert.equal(formCheckboxes, 0);
+
+  // 3. Auto-selects the first active viewable token (tok1) and populates the one-click prompt
+  assert.ok(page.requests.includes('GET /api/identity/tokens/tok1/secret'));
   const initialPrompt = page.run(`$('identity-panel').querySelector('.agent-prompt-preview').textContent`);
+  assert.ok(initialPrompt.includes(token1Secret), 'prompt auto-fills first active viewable token');
   assert.match(initialPrompt, /https:\/\/bot\.example\.test\/docs\/agent-bootstrap\.md/);
-  assert.match(initialPrompt, /https:\/\/bot\.example\.test\/docs\/agent-api\.md/);
   assert.match(initialPrompt, /https:\/\/bot\.example\.test\/api\/agent\/v1\/whoami/);
-  assert.match(initialPrompt, /<请替换为你的 bpat_\.\.\. 个人令牌>/);
 
+  // 4. Repeatable inline view/hide on existing token
+  page.run(`$('identity-panel').querySelectorAll('.agent-token-row').find(r => r.dataset.tokenId === 'tok1').querySelectorAll('button').find(b => b.dataset.tokenAction === 'toggle').click()`);
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.equal(page.run(`$('identity-panel').querySelector('.agent-token-secret-inline').textContent`), token1Secret);
+  page.run(`$('identity-panel').querySelectorAll('.agent-token-row').find(r => r.dataset.tokenId === 'tok1').querySelectorAll('button').find(b => b.dataset.tokenAction === 'toggle').click()`);
+  assert.equal(page.run(`$('identity-panel').querySelector('.agent-token-secret-inline')`), null);
+
+  // 5. Clicking another existing token (tok2) fetches its secret and swaps it into the one-click prompt
+  page.run(`$('identity-panel').querySelectorAll('.agent-token-row').find(r => r.dataset.tokenId === 'tok2').querySelectorAll('button').find(b => b.dataset.tokenAction === 'select').click()`);
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.ok(page.requests.includes('GET /api/identity/tokens/tok2/secret'));
+  const tok2Prompt = page.run(`$('identity-panel').querySelector('.agent-prompt-preview').textContent`);
+  assert.ok(tok2Prompt.includes(token2Secret), 'selecting existing token fills its secret into prompt');
+
+  // Switch Chinese -> English -> Chinese
   page.run(`$('identity-panel').querySelectorAll('.agent-prompt-lang button').find(b => b.dataset.promptLang === 'en').click()`);
   const enPrompt = page.run(`$('identity-panel').querySelector('.agent-prompt-preview').textContent`);
   assert.match(enPrompt, /Please connect to and operate my Launchpad instance at https:\/\/bot\.example\.test/);
-  assert.match(enPrompt, /<YOUR_LAUNCHPAD_TOKEN>/);
+  assert.ok(enPrompt.includes(token2Secret));
   page.run(`$('identity-panel').querySelectorAll('.agent-prompt-lang button').find(b => b.dataset.promptLang === 'zh').click()`);
 
-  // Create a new token through the form — prompt auto-embeds the newly created token & scopes
+  // 6. Creating a new token omits scopes/project_ids, reveals inline, and fills into the prompt
   await page.run(`(async () => {
     const form = $('identity-panel').querySelector('.agent-token-form');
     form.querySelector('input').value = 'My Local Agent';
     await form.listeners.submit[0]({ preventDefault() {} });
   })()`);
-  // Wait for async submit handler microtasks
   await new Promise(resolve => setTimeout(resolve, 20));
-  const afterCreateText = textOf(page.$('identity-panel'));
-  const secretToken = 'bpat_aaaabbbbcccc.0123456789abcdef0123456789abcdef0123456789abcdef';
-  assert.match(afterCreateText, new RegExp(secretToken.replace('.', '\\.')));
-  assert.match(afterCreateText, /My Local Agent/);
-  assert.match(afterCreateText, /一键复制给 Agent（含此令牌）/);
-  assert.ok(page.$('identity-panel').querySelector('.agent-token-reveal'));
+  assert.equal(lastPostBody.name, 'My Local Agent');
+  assert.equal(lastPostBody.scopes, undefined);
+  assert.equal(lastPostBody.project_ids, undefined);
+  const tok3Prompt = page.run(`$('identity-panel').querySelector('.agent-prompt-preview').textContent`);
+  assert.ok(tok3Prompt.includes(token3Secret), 'newly created token fills prompt automatically');
+  assert.equal(page.run(`$('identity-panel').querySelector('.agent-token-secret-inline').textContent`), token3Secret);
 
-  const embeddedPrompt = page.run(`$('identity-panel').querySelector('.agent-prompt-preview').textContent`);
-  assert.ok(embeddedPrompt.includes(secretToken), 'prompt includes newly created token by default');
-  assert.match(embeddedPrompt, /授权范围：read/);
-
-  // Unchecking the include-token box immediately strips plaintext token from the prompt preview
+  // Unchecking include-token strips plaintext token to placeholder
   page.run(`(() => {
     const cb = $('identity-panel').querySelector('.agent-prompt-toggle input');
     cb.checked = false;
     cb.listeners.change[0]();
   })()`);
   const redactedPrompt = page.run(`$('identity-panel').querySelector('.agent-prompt-preview').textContent`);
-  assert.ok(!redactedPrompt.includes(secretToken), 'unchecking removes plaintext token from prompt');
+  assert.ok(!redactedPrompt.includes(token3Secret));
   assert.match(redactedPrompt, /<请替换为你的 bpat_\.\.\. 个人令牌>/);
 
-  // Revoke tok1
-  await page.run(`
-    const rows = $('identity-panel').querySelectorAll('.agent-token-row');
-    const row = rows.find(r => r.dataset.tokenId === 'tok1');
-    row.querySelector('.btn-danger').click();
-  `);
+  // 7. Manual docs section at bottom keeps doc links & snippets
+  const manualText = textOf(layout.children[2]);
+  assert.match(manualText, /手动接入与文档说明/);
+  assert.match(manualText, /看板 OIDC 上传发现 JSON/);
+  assert.match(manualText, /https:\/\/bot\.example\.test\/api\/agent\/v1\/mcp/);
+  assert.match(manualText, /docs\/agent-skill\/SKILL\.md/);
+
+  // 8. Revoking tok3 marks it revoked and falls back cleanly
+  page.run(`$('identity-panel').querySelectorAll('.agent-token-row').find(r => r.dataset.tokenId === 'tok3').querySelectorAll('button').find(b => b.dataset.tokenAction === 'revoke').click()`);
   await new Promise(resolve => setTimeout(resolve, 20));
-  assert.ok(page.requests.includes('DELETE /api/identity/tokens/tok1'));
+  assert.ok(page.requests.includes('DELETE /api/identity/tokens/tok3'));
   assert.match(textOf(page.$('identity-panel')), /已撤销/);
 });

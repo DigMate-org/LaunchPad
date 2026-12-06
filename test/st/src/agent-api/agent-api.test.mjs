@@ -5,7 +5,7 @@ import { promisify } from 'node:util';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { harness, setup, account, repository } from '../../../fixtures/helpers.mjs';
+import { harness, setup, account, repository, testPassword } from '../../../fixtures/helpers.mjs';
 import { PublicBoards } from '../../../../dist/public-board/service.js';
 
 const execFileAsync = promisify(execFile);
@@ -103,14 +103,33 @@ test('Agent API supports Personal Token CRUD, Standard Web API, MCP Streamable H
 
   const createdFull = await admin('/api/identity/tokens', 'POST', {
     name: 'Board & Config Agent',
-    scopes: ['read', 'tasks', 'board', 'config'],
     expires_in_days: 30,
   });
   assert.equal(createdFull.status, 201);
+  assert.deepEqual(createdFull.value.record.scopes, ['read', 'tasks', 'knowledge', 'board', 'config']);
+  assert.equal(createdFull.value.record.project_ids, null);
+  assert.equal(createdFull.value.record.viewable, true);
   const fullToken = createdFull.value.token;
 
+  // Owner web session can repeatedly read sealed token secret via /api/identity/tokens/:id/secret
+  const secretRead1 = await admin(`/api/identity/tokens/${createdFull.value.record.id}/secret`);
+  assert.equal(secretRead1.status, 200);
+  assert.equal(secretRead1.value.token, fullToken);
+  const secretRead2 = await admin(`/api/identity/tokens/${createdFull.value.record.id}/secret`);
+  assert.equal(secretRead2.status, 200);
+  assert.equal(secretRead2.value.token, fullToken);
+
+  // Another signed-in user CANNOT read someone else's token secret
+  const otherPass = testPassword();
+  const createdOther = await admin('/api/users', 'POST', { username: 'token-other', password: otherPass, repository_ids: [repoA.id] });
+  assert.equal(createdOther.status, 201);
+  const other = h.client();
+  assert.equal((await other('/api/auth/login', 'POST', { username: 'token-other', password: otherPass })).status, 200);
+  const crossUserSecret = await other(`/api/identity/tokens/${createdFull.value.record.id}/secret`);
+  assert.equal(crossUserSecret.status, 404);
+
   // 3. Agent tokens CANNOT access internal console /api/* endpoints (strict isolation)
-  for (const internalPath of ['/api/identity/tokens', '/api/auth/me', '/api/repositories']) {
+  for (const internalPath of ['/api/identity/tokens', `/api/identity/tokens/${createdFull.value.record.id}/secret`, '/api/auth/me', '/api/repositories']) {
     const blocked = await agentFetch(h.admin, internalPath, fullToken);
     assert.equal(blocked.status, 401, `${internalPath} must reject Agent API tokens`);
   }
@@ -297,10 +316,21 @@ test('Agent API supports Personal Token CRUD, Standard Web API, MCP Streamable H
   assert.equal(cliCall.ok, true);
   assert.ok(cliCall.result.files.some(f => f.path === 'builders/hello.py'));
 
-  // 7. Revocation in console immediately terminates token access on both Web API & MCP
+  // 7. Revocation in console immediately terminates token access & wipes sealed secret
   const revokeRes = await admin(`/api/identity/tokens/${createdFull.value.record.id}`, 'DELETE', {});
   assert.equal(revokeRes.status, 200);
   assert.equal(revokeRes.value.record.status, 'revoked');
+  assert.equal(revokeRes.value.record.viewable, false);
+
+  const secretAfterRevoke = await admin(`/api/identity/tokens/${createdFull.value.record.id}/secret`);
+  assert.equal(secretAfterRevoke.status, 410);
+  assert.equal(secretAfterRevoke.value.error, 'agent_token_revoked');
+
+  // Legacy token without token_encrypted reports viewable=false and 404 on secret read
+  h.store.run('UPDATE agent_api_tokens SET token_encrypted=NULL WHERE id=?', createdRead.value.record.id);
+  const legacySecret = await admin(`/api/identity/tokens/${createdRead.value.record.id}/secret`);
+  assert.equal(legacySecret.status, 404);
+  assert.equal(legacySecret.value.error, 'agent_token_secret_unavailable');
 
   const afterRevokeWeb = await agentFetch(h.admin, '/api/agent/v1/whoami', fullToken);
   assert.equal(afterRevokeWeb.status, 401);
