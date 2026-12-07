@@ -39,6 +39,12 @@ interface Snapshot { refreshed_at: string; control: Json; manager: Json | null; 
   unfinished: Record<string, Json>; project_tools: Record<string, Json>; manager_error: string | null; manager_read_at: string | null }
 
 const hour = 3600_000;
+export const DEFAULT_STORAGE_FOOTPRINT_INTERVAL_MS = 6 * hour;
+function configuredFootprintIntervalMs(raw = process.env.BOT_STORAGE_FOOTPRINT_INTERVAL_MS): number {
+  if (raw === undefined || raw === null || String(raw).trim() === '') return DEFAULT_STORAGE_FOOTPRINT_INTERVAL_MS;
+  const parsed = Number(raw);
+  return Number.isFinite(parsed) && parsed >= 5 * 60_000 ? Math.floor(parsed) : DEFAULT_STORAGE_FOOTPRINT_INTERVAL_MS;
+}
 const run = (command: string, args: string[], timeout: number) => new Promise<{ error: Error | null; stdout: string }>(resolve =>
   execFile(command, args, { timeout, maxBuffer: 65536 }, (error, stdout) => resolve({ error, stdout: String(stdout) })));
 /** Disk space a directory uses, measured at the lowest CPU priority; 0 when it does not exist, null when du failed. */
@@ -55,8 +61,9 @@ export class StorageReport {
   private snapshot: Snapshot | null = null;
   private refreshing?: Promise<void>;
   private timer?: ReturnType<typeof setInterval>;
-  // The directories measured with du (at most hourly), and each computer's classification by the scan it came from.
+  // The directories measured with du (at most once every 6 hours by default), and each computer's classification by the scan it came from.
   private directories: { at: number; values: Record<string, Measured> } = { at: 0, values: {} };
+  footprintIntervalMs = configuredFootprintIntervalMs();
   private readonly classified = new Map<string, { scanned_at: string; value: Json | null }>();
   private readonly unfinishedCache = new Map<string, { scanKey: string; at: number; value: Json | null }>();
   private readonly machineDirectory?: string;
@@ -106,7 +113,7 @@ export class StorageReport {
           }
         }
         this.machine = await machineSample(this.machineDirectory);
-        if (Date.now() - this.directories.at >= hour) {
+        if (Date.now() - this.directories.at >= this.footprintIntervalMs) {
           const values: Record<string, Measured> = {};
           if (this.store.path !== ':memory:') {
             const locations: [Category, string, boolean?, string?][] = [

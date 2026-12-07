@@ -47,7 +47,7 @@ test('a computer scan splits the work volume into task workspaces, journal, git 
   assert.equal((await directoryBytes(join(root, 'missing'))), 0); assert.ok(await directoryBytes(join(root, 'git')) >= 50_000);
 });
 
-test('the manager scans one running computer at a time every six hours and reads Docker usage in the background', async t => {
+test('the manager scans one running computer at a time every 24 hours (preferring idle over busy) and reads Docker usage every 6 hours', async t => {
   const f = await managerFixture(t);
   for (const repo of ['101', '102']) await f.projects.register(repo);
   const scans = [], pending = [];
@@ -61,9 +61,21 @@ test('the manager scans one running computer at a time every six hours and reads
   assert.equal(scans.length, 1, 'one scan at a time');
   await settle(); f.projects.scanStorage(); await settle();
   assert.equal(scans.length, 2); assert.match(scans[0], /-101-g1$/); assert.match(scans[1], /-102-g1$/);
-  f.projects.scanStorage(); assert.equal(scans.length, 2, 'both were scanned within six hours');
-  // Six hours later both are due again; a reset computer (new generation) is due at once.
-  f.projects.scanStorage(Date.now() + 6 * 3600_000 + 1000); await settle(); assert.equal(scans.length, 3);
+  f.projects.scanStorage(Date.now() + 23 * 3600_000); assert.equal(scans.length, 2, 'both were scanned within 24 hours');
+  // A busy computer defers periodic rescans until idle (up to 2x interval), while an idle computer scans at 24h.
+  f.projects.db.prepare("UPDATE projects SET state='busy' WHERE repository_id='101'").run();
+  const after24h = Date.now() + 24 * 3600_000 + 1000;
+  f.projects.scanStorage(after24h); await settle();
+  assert.equal(scans.length, 3); assert.match(scans.at(-1), /-102-g1$/, 'idle computer scans before busy computer');
+  // Persist 102's recorded timestamp at the simulated clock so the next call checks 101 rather than re-scanning 102.
+  f.projects.db.prepare("UPDATE computer_storage SET scanned_at=? WHERE repository_id='102'").run(new Date(after24h).toISOString());
+  f.projects.scanStorage(after24h + 1000); await settle();
+  assert.equal(scans.length, 3, 'busy computer defers periodic rescan before 2x interval');
+  f.projects.db.prepare("UPDATE computer_storage SET scanned_at=? WHERE repository_id='102'").run(new Date(after24h + 12 * 3600_000).toISOString());
+  f.projects.scanStorage(Date.now() + 48 * 3600_000 + 2000); await settle();
+  assert.equal(scans.length, 4); assert.match(scans.at(-1), /-101-g1$/, 'busy computer scans once overdue by 2x interval');
+  f.projects.db.prepare("UPDATE projects SET state='ready' WHERE repository_id='101'").run();
+  // A reset computer (new generation) is due at once.
   f.projects.db.prepare("UPDATE projects SET generation=2 WHERE repository_id='102'").run();
   const resources = f.projects.db.prepare("INSERT INTO resources VALUES('102',2,'approved')"); resources.run();
   f.docker.containers.set(f.projects.names('102', 2).container, { Config: { Labels: f.projects.labels('102', 2, 'container') }, State: { Running: true } });
@@ -83,7 +95,7 @@ test('the manager scans one running computer at a time every six hours and reads
     Containers: [{ SizeRw: 0.5 * GiB }, { SizeRw: 0.5 * GiB }],
     BuildCache: [{ Size: 2 * GiB, InUse: false, Shared: false }, { Size: GiB, InUse: true, Shared: false }] };
   await f.projects.readDockerUsage(); await f.projects.readDockerUsage();
-  assert.equal(f.docker.calls.filter(call => call.startsWith('GET /system/df')).length, 3, 'read at most every half hour');
+  assert.equal(f.docker.calls.filter(call => call.startsWith('GET /system/df')).length, 3, 'read at most every 6 hours');
   const docker = f.projects.storage().docker;
   assert.deepEqual(docker.images, { count: 3, bytes: 9 * GiB, unused_count: 2, reclaimable_bytes: 3 * GiB });
   assert.deepEqual(docker.containers, { count: 2, bytes: GiB });

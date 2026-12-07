@@ -78,6 +78,8 @@ BOT_BUILD_CONTEXT=. docker compose --project-directory . -f docker/compose.yaml 
 | `BOT_RUNNER_SOCKETS_DIR` | `/run/bot-runner`（`manager` 标准 Compose 配置） | `manager` 挂载 `runner-sockets` 运行时卷的目录，按容器生成独立子路径的私有 Unix Domain Socket 供常驻 `runner/daemon.mjs` 通信；未配置时 `manager` 回退 `docker exec` 通道 |
 | `BOT_AGENT_TOOLS_AUTO_INSTALL` | `1` | 设为 `0` 关闭控制面启动时后台自动安装工具卷默认版本（仅由 `src/main.ts` 触发；设为 `0` 后仍可在控制台按 Agent 手动安装） |
 | `BOT_HOST_STORAGE_DIR` | 空 | 可选宿主机整机磁盘采样目录（配合 `scripts/host-storage.py` 定时写入） |
+| `BOT_SQLITE_SYNCHRONOUS` | `NORMAL` | SQLite WAL 同步级别（默认 `NORMAL` 兼顾崩溃一致性与云盘 IOPS；设为 `FULL` 强制每次提交 `fdatasync`） |
+| `BOT_STORAGE_SCAN_INTERVAL_MS` / `BOT_DOCKER_USAGE_INTERVAL_MS` / `BOT_STORAGE_FOOTPRINT_INTERVAL_MS` | `86400000` / `21600000` / `21600000` | 后台存储统计周期（毫秒）：项目工作卷 `du` 扫描（默认 24 小时，优先空闲容器）、Docker `/system/df` 采集（默认 6 小时）与目录占用 `du` 测量（默认 6 小时） |
 | `BOT_GITHUB_API_URL` | `https://api.github.com` | GitHub API 地址 |
 | `BOT_GITHUB_WRITE_INTERVAL_MS` / `BOT_GITHUB_WRITES_PER_MINUTE` / `BOT_GITHUB_WRITES_PER_HOUR` | `1500` / `30` / `250` | 平台级 GitHub 写请求串行最小间隔（毫秒）及每分钟/每小时写入软上限（遵循 GitHub Secondary Rate Limit 建议；设为 `0` 关闭对应限制） |
 | `BOT_GITHUB_POINTS_PER_MINUTE` / `BOT_GITHUB_READ_CONCURRENCY` / `BOT_GITHUB_PACER_MAX_WAIT_MS` | `450` / `4` / `20000` | 平台级 GitHub 每分钟积分软上限（写 5 分 / 读 1 分）、单桶读请求最大并发与排队内等待上限（超时转任务 `retry_wait` 释放槽位） |

@@ -181,6 +181,7 @@ export class Workspace {
       // No answer came back (ManagerClient's timeout, a dropped connection, a body it could not read): named apart from a
       // runner's refusal, so a caller that only reads can ask again (#1460).
       if (error instanceof HttpError && error.code === 'manager_unavailable') return {error:'manager_unavailable'};
+      if (error instanceof HttpError && error.code) return {error:error.code};
       response=null;
     }
     // Nothing records this answer, so the same call can simply be made again once there is space.

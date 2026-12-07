@@ -508,13 +508,14 @@ function unfinishedWorkspacesState(store: ReadStore, repo: string, unfinishedIds
  * The newest role_candidate of each role of a task: the checkout its role runs were given (src/roles/workspace.ts).
  * No index covers task_id with type, so `task_id=? AND type='role_candidate'` read every history row of the task: up to
  * 8 s for one long task in production, and the storage refresh every five minutes held the thread for over a minute
- * (#1398). A task's candidates are read once through the indexes there are: its runs from task_history_run (index
- * only), each run's candidates from task_history_run_type, and its rows without a run. After that only the rows added
- * since are read, a rowid range at the end of the table: ids only grow (AUTOINCREMENT), and a role_candidate row is
- * never rewritten (the payload migration moves only operation and runtime_log bodies).
+ * (#1398). Scanning the global table tail with `WHERE id>? AND type='role_candidate'` also read tens of seconds of
+ * unrelated history rows in production (13M+ rows). Instead, both initial loads and incremental refreshes stay scoped
+ * to the requested tasks through the existing indexes: `task_history_run(task_id, run_id, id)` (covering index for
+ * finding runs with rows past the task's watermark, plus runless rows) and `task_history_run_type(run_id, type, id)`.
  */
 interface RoleCandidate { id: number; ws: unknown; wt: unknown; created_at: unknown }
-interface CandidateCache { readTo: number; primed: boolean; tasks: Map<string, Map<string, RoleCandidate>> }
+interface TaskCandidateCache { readTo: number; roles: Map<string, RoleCandidate> }
+interface CandidateCache { primed: boolean; tasks: Map<string, TaskCandidateCache> }
 const candidateCaches = new WeakMap<ReadStore, CandidateCache>();
 const candidateColumns = `id,task_id,json_extract(data,'$.role') AS role,json_extract(data,'$.workspace_id') AS ws,json_extract(data,'$.worktree_id') AS wt,created_at`;
 const noteCandidate = (roles: Map<string, RoleCandidate>, row: Row) => {
@@ -522,35 +523,87 @@ const noteCandidate = (roles: Map<string, RoleCandidate>, row: Row) => {
   if ((roles.get(role)?.id ?? -1) < id) roles.set(role, { id, ws: row.ws, wt: row.wt, created_at: row.created_at });
 };
 
+function loadRoleCandidates(store: ReadStore, taskIds: string[], sinceId: number | null): Row[] {
+  if (!taskIds.length) return [];
+  const list = JSON.stringify(taskIds);
+  const runs = sinceId === null
+    ? store.all(
+      'SELECT DISTINCT run_id FROM task_history INDEXED BY task_history_run WHERE task_id IN (SELECT value FROM json_each(?)) AND run_id IS NOT NULL',
+      list,
+    ).map(row => row.run_id)
+    : store.all(
+      'SELECT DISTINCT run_id FROM task_history INDEXED BY task_history_run WHERE task_id IN (SELECT value FROM json_each(?)) AND run_id IS NOT NULL AND id>?',
+      list,
+      sinceId,
+    ).map(row => row.run_id);
+  return [
+    ...(runs.length
+      ? (sinceId === null
+        ? store.all(
+          `SELECT ${candidateColumns} FROM task_history INDEXED BY task_history_run_type
+           WHERE run_id IN (SELECT value FROM json_each(?)) AND type='role_candidate' AND task_id IN (SELECT value FROM json_each(?))`,
+          JSON.stringify(runs),
+          list,
+        )
+        : store.all(
+          `SELECT ${candidateColumns} FROM task_history INDEXED BY task_history_run_type
+           WHERE run_id IN (SELECT value FROM json_each(?)) AND type='role_candidate' AND id>? AND task_id IN (SELECT value FROM json_each(?))`,
+          JSON.stringify(runs),
+          sinceId,
+          list,
+        ))
+      : []),
+    ...(sinceId === null
+      ? store.all(
+        `SELECT ${candidateColumns} FROM task_history INDEXED BY task_history_run
+         WHERE task_id IN (SELECT value FROM json_each(?)) AND run_id IS NULL AND type='role_candidate'`,
+        list,
+      )
+      : store.all(
+        `SELECT ${candidateColumns} FROM task_history INDEXED BY task_history_run
+         WHERE task_id IN (SELECT value FROM json_each(?)) AND run_id IS NULL AND id>? AND type='role_candidate'`,
+        list,
+        sinceId,
+      )),
+  ];
+}
+
 function roleCandidates(store: ReadStore, ids: string[]): Map<string, Map<string, RoleCandidate>> {
-  const top = Number(store.get('SELECT max(id) AS id FROM task_history')?.id ?? 0);
   let cache = candidateCaches.get(store);
-  if (!cache) candidateCaches.set(store, cache = { readTo: top, primed: false, tasks: new Map() });
-  if (top > cache.readTo) {
-    for (const row of store.all(`SELECT ${candidateColumns} FROM task_history WHERE id>? AND type='role_candidate'`, cache.readTo)) {
-      const roles = cache.tasks.get(String(row.task_id));
-      if (roles) noteCandidate(roles, row);
+  if (!cache) candidateCaches.set(store, cache = { primed: false, tasks: new Map() });
+  const unique = [...new Set(ids)];
+  if (!unique.length) return new Map();
+  const top = Number(store.get('SELECT max(id) AS id FROM task_history')?.id ?? 0);
+  const missing: string[] = [];
+  const stale: string[] = [];
+  let staleSince = Infinity;
+  for (const id of unique) {
+    const entry = cache.tasks.get(id);
+    if (!entry) missing.push(id);
+    else if (top > entry.readTo) {
+      stale.push(id);
+      if (entry.readTo < staleSince) staleSince = entry.readTo;
     }
-    cache.readTo = top;
   }
-  const missing = [...new Set(ids)].filter(id => !cache.tasks.has(id));
   if (missing.length) {
-    const list = JSON.stringify(missing);
-    const runs = store.all('SELECT DISTINCT run_id FROM task_history WHERE task_id IN (SELECT value FROM json_each(?)) AND run_id IS NOT NULL', list).map(row => row.run_id);
-    const rows = [
-      ...runs.length ? store.all(`SELECT ${candidateColumns} FROM task_history INDEXED BY task_history_run_type
-        WHERE run_id IN (SELECT value FROM json_each(?)) AND type='role_candidate' AND task_id IN (SELECT value FROM json_each(?))`, JSON.stringify(runs), list) : [],
-      ...store.all(`SELECT ${candidateColumns} FROM task_history INDEXED BY task_history_run
-        WHERE task_id IN (SELECT value FROM json_each(?)) AND run_id IS NULL AND type='role_candidate'`, list),
-    ];
-    for (const id of missing) cache.tasks.set(id, new Map());
-    for (const row of rows) noteCandidate(cache.tasks.get(String(row.task_id))!, row);
+    for (const id of missing) cache.tasks.set(id, { readTo: top, roles: new Map() });
+    for (const row of loadRoleCandidates(store, missing, null)) {
+      const entry = cache.tasks.get(String(row.task_id));
+      if (entry) noteCandidate(entry.roles, row);
+    }
+  }
+  if (stale.length) {
+    for (const row of loadRoleCandidates(store, stale, staleSince)) {
+      const entry = cache.tasks.get(String(row.task_id));
+      if (entry) noteCandidate(entry.roles, row);
+    }
+    for (const id of stale) cache.tasks.get(id)!.readTo = top;
   }
   const result = new Map<string, Map<string, RoleCandidate>>();
   for (const id of ids) {
     // Used last goes last; past the bound, the tasks no one asked about for longest are dropped (read again if asked).
-    const roles = cache.tasks.get(id)!;
-    cache.tasks.delete(id); cache.tasks.set(id, roles); result.set(id, roles);
+    const entry = cache.tasks.get(id)!;
+    cache.tasks.delete(id); cache.tasks.set(id, entry); result.set(id, entry.roles);
   }
   while (cache.tasks.size > 10_000) cache.tasks.delete(cache.tasks.keys().next().value!);
   return result;

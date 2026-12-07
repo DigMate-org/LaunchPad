@@ -68,6 +68,18 @@ export const parallelBounds = [1, 32];
 // WAL files keep the largest size they ever reached; after a checkpoint resets the log, SQLite truncates it to this.
 // The control plane uses the same limit (src/storage/database.ts).
 export const walSizeLimit = 512 * 1024 * 1024;
+export const walAutoCheckpointPages = 4000;
+export const DEFAULT_STORAGE_SCAN_INTERVAL_MS = 24 * 3600_000;
+export const DEFAULT_DOCKER_USAGE_INTERVAL_MS = 6 * 3600_000;
+export const DEFAULT_STORAGE_FOOTPRINT_INTERVAL_MS = 6 * 3600_000;
+function configuredIntervalMs(raw, fallback, minMs) {
+  if (raw === undefined || raw === null || String(raw).trim() === '') return fallback;
+  const parsed = Number(raw);
+  return Number.isFinite(parsed) && parsed >= minMs ? Math.floor(parsed) : fallback;
+}
+function sqliteSynchronousMode(raw = process.env.BOT_SQLITE_SYNCHRONOUS) {
+  return String(raw || '').trim().toUpperCase() === 'FULL' ? 'FULL' : 'NORMAL';
+}
 
 export class Projects {
   constructor({ database, docker, deployment, image, egress = true, tools = '/opt/agent-tools', projectTools = null, skillStore = null, modelGateway = null, runnerSockets = null, results = null }) {
@@ -88,7 +100,8 @@ export class Projects {
     this.images = new PrecompiledImageBuilder({ docker, db: this.db, deployment, logFailure });
     this.databasePath = database;
     this.notesRoot = dirname(database) + '/project-notes';
-    this.db.exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA busy_timeout=5000; PRAGMA journal_size_limit=${walSizeLimit};
+    const synchronous = sqliteSynchronousMode();
+    this.db.exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=${synchronous}; PRAGMA busy_timeout=5000; PRAGMA journal_size_limit=${walSizeLimit}; PRAGMA cache_size=-32768; PRAGMA wal_autocheckpoint=${walAutoCheckpointPages};
       CREATE TABLE IF NOT EXISTS projects(repository_id TEXT PRIMARY KEY,generation INTEGER NOT NULL,state TEXT NOT NULL,desired TEXT NOT NULL,error TEXT,started_at TEXT);
       CREATE TABLE IF NOT EXISTS resources(repository_id TEXT NOT NULL,generation INTEGER NOT NULL,image TEXT NOT NULL,PRIMARY KEY(repository_id,generation));
       CREATE TABLE IF NOT EXISTS operations(id TEXT PRIMARY KEY,repository_id TEXT NOT NULL,action TEXT NOT NULL,generation INTEGER NOT NULL,input TEXT NOT NULL,state TEXT NOT NULL,result TEXT);
@@ -1217,14 +1230,21 @@ export class Projects {
         error => logFailure(`project ${repo} journal prune failed`, error))
       .finally(() => this.pruning.delete(repo));
   }
-  // Measures a running computer's work volume for the storage page (#671): every six hours, one computer at a time so the
-  // scans never compete for the disk, in the background and outside the project lock (it only reads). The runner's answer
-  // is kept per project; a computer reset to a new generation is scanned again at once.
+  // Measures a running computer's work volume for the storage page (#671): every 24 hours by default (configurable via
+  // BOT_STORAGE_SCAN_INTERVAL_MS), one computer at a time so scans never compete for the disk, in the background and
+  // outside the project lock (it only reads). Idle (`ready`) computers take precedence; a busy computer defers periodic
+  // rescans until idle unless overdue by 2x the interval or newly provisioned/reset.
   scanStorage(now = Date.now()) {
     if (this.scanning) return;
+    const intervalMs = this.scanIntervalMs ?? configuredIntervalMs(process.env.BOT_STORAGE_SCAN_INTERVAL_MS, DEFAULT_STORAGE_SCAN_INTERVAL_MS, 3600_000);
     const last = new Map(this.db.prepare('SELECT repository_id,generation,scanned_at FROM computer_storage').all().map(row => [row.repository_id, row]));
-    const due = this.list().filter(p => ['ready', 'busy'].includes(p.state)).find(p => last.get(p.repository_id)?.generation !== p.generation
-      || now - Date.parse(last.get(p.repository_id).scanned_at) >= (this.scanIntervalMs ?? 6 * 3600_000));
+    const candidates = this.list().filter(p => ['ready', 'busy'].includes(p.state));
+    const isDue = (p, thresholdMs) => {
+      const prior = last.get(p.repository_id);
+      return !prior || prior.generation !== p.generation || now - Date.parse(prior.scanned_at) >= thresholdMs;
+    };
+    const due = candidates.find(p => p.state === 'ready' && isDue(p, intervalMs))
+      ?? candidates.find(p => p.state === 'busy' && isDue(p, intervalMs * 2));
     if (!due) return;
     const repo = due.repository_id, generation = due.generation;
     this.scanning = repo; this.scanInvalidated = false;
@@ -1244,9 +1264,10 @@ export class Projects {
       })
       .finally(() => { this.scanning = null; });
   }
-  // What Docker keeps on the host (#671), read every half hour in the background: the storage page shows it with what
-  // can be reclaimed, and this is the only place those numbers come from. The read never runs on the request path, and a
-  // stopped socket or an answer past the 4 MB cap in request() keeps the previous reading.
+  // What Docker keeps on the host (#671), read every six hours by default in the background (configurable via
+  // BOT_DOCKER_USAGE_INTERVAL_MS): the storage page shows it with what can be reclaimed, and this is the only place
+  // those numbers come from. The read never runs on the request path, and a stopped socket or an answer past the 4 MB
+  // cap in request() keeps the previous reading.
   //
   // Images and the build cache come from one quick /system/df (#671); the containers are asked for on their own (#680),
   // because Docker sizes a container's writable layer by walking it, and a host with a slow or stuck container must not
@@ -1254,7 +1275,8 @@ export class Projects {
   // storage table already counts as a database, a trajectory directory or a project computer, and the assistant HOME gets
   // a row of its own instead of sitting in "other".
   async readDockerUsage(now = Date.now()) {
-    if (now - this.dockerUsageAt < 30 * 60_000) return;
+    const intervalMs = this.dockerUsageIntervalMs ?? configuredIntervalMs(process.env.BOT_DOCKER_USAGE_INTERVAL_MS, DEFAULT_DOCKER_USAGE_INTERVAL_MS, 5 * 60_000);
+    if (now - this.dockerUsageAt < intervalMs) return;
     this.dockerUsageAt = now;
     try {
       // Keep the reader entry points overridable; polling state and persisted snapshots stay on Projects.
@@ -1264,7 +1286,8 @@ export class Projects {
     } catch (error) { logFailure('reading Docker disk usage failed', error); }
   }
   refreshFootprint(now = Date.now()) {
-    if (!this.readingFootprint && (!this.footprint || now - Date.parse(this.footprint.measured_at) >= 3600_000)) {
+    const intervalMs = this.footprintIntervalMs ?? configuredIntervalMs(process.env.BOT_STORAGE_FOOTPRINT_INTERVAL_MS, DEFAULT_STORAGE_FOOTPRINT_INTERVAL_MS, 5 * 60_000);
+    if (!this.readingFootprint && (!this.footprint || now - Date.parse(this.footprint.measured_at) >= intervalMs)) {
       this.readingFootprint = storageFootprint(this.databasePath, managerLocations(this.databasePath))
         .then(result => { this.footprint = result; }).finally(() => { this.readingFootprint = null; });
     }

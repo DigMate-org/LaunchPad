@@ -300,9 +300,10 @@ test('dispatch thread lookups read the thread index instead of every earlier eve
 
 // Production (#1398): the storage refresh (every five minutes) and the hourly sweep read each unfinished task's role
 // checkouts with task_id=? AND type='role_candidate', which no index covers, so every history row of the task was read:
-// 0.1-8 s per task, 66 s for one refresh. A task's candidates are now read once through indexes, then only the rows
-// added since, by rowid.
-test('role checkouts of unfinished tasks are read through indexes, never by walking a task history', async t => {
+// 0.1-8 s per task, 66 s for one refresh. Scanning the global table tail with `WHERE id>? AND type='role_candidate'`
+// also took 25-64 s in production across 13M+ rows. Both initial loads and incremental refreshes stay scoped to the
+// requested tasks through the existing indexes (`task_history_run` and `task_history_run_type`).
+test('role checkouts of unfinished tasks are read through indexes, never by walking a task history or global table tail', async t => {
   const { unfinishedTaskWorkspaces } = await import('../../../../dist/projects/workspace-cleanup.js');
   const store = new Store(':memory:', Buffer.alloc(32, 3)); t.after(() => store.close());
   store.db.exec('PRAGMA foreign_keys=OFF');
@@ -324,12 +325,15 @@ test('role checkouts of unfinished tasks are read through indexes, never by walk
     assert.doesNotMatch(plan, /\bSCAN task_history\b(?! USING)/, plan);
     // Seeking by task_id alone reads each of the task's rows to compare its type.
     assert.doesNotMatch(plan, /SEARCH task_history USING INDEX task_history_run \(task_id=\?\)/, plan);
+    // Scanning the global table tail by rowid>? reads tens of thousands of unrelated tasks' rows.
+    assert.doesNotMatch(plan, /USING INTEGER PRIMARY KEY \(rowid>\?\)/, plan);
   }
   for (const expected of [
     /SEARCH task_history USING COVERING INDEX task_history_run \(task_id=\? AND run_id>\?\)/, // the task's runs
-    /SEARCH task_history USING INDEX task_history_run_type \(run_id=\? AND type=\?\)/, // their candidates
-    /SEARCH task_history USING INDEX task_history_run \(task_id=\? AND run_id=\?\)/, // its rows without a run
-    /SEARCH task_history USING INTEGER PRIMARY KEY \(rowid>\?\)/, // the rows added since
+    /SEARCH task_history USING INDEX task_history_run_type \(run_id=\? AND type=\?\)/, // initial candidates
+    /SEARCH task_history USING INDEX task_history_run_type \(run_id=\? AND type=\? AND id>\?\)/, // incremental run candidates
+    /SEARCH task_history USING INDEX task_history_run \(task_id=\? AND run_id=\?\)/, // initial rows without a run
+    /SEARCH task_history USING INDEX task_history_run \(task_id=\? AND run_id=\? AND id>\?\)/, // incremental rows without a run
   ]) assert.ok(plans.some(plan => expected.test(plan)), `${expected}\n${plans.join('\n')}`);
 });
 

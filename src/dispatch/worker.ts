@@ -33,25 +33,37 @@ const backoff = (attempts: number) => Math.min(5000 * 3 ** Math.max(0, attempts 
 export class Dispatcher {
   private readonly running = new Map<string, Promise<void>>();
   private timer: ReturnType<typeof setInterval> | undefined;
+  private scheduled: ReturnType<typeof setImmediate> | undefined;
   private closing = false;
   private unpause: (() => void)[] = [];
   constructor(readonly store: Store, readonly decide: Decider = managerDecision, readonly onApplied: () => void = () => {}, readonly concurrency = 4) {}
+  scheduleTick() {
+    if (this.closing || this.store.isClosed || safeShutdown.pausing || this.scheduled) return;
+    // Yield to timers and I/O between dispatch batches so draining a large synchronous backlog
+    // (such as rule-decided or stale subscription.check events) cannot starve heartbeats or HTTP poll callbacks.
+    this.scheduled = setImmediate(() => {
+      this.scheduled = undefined;
+      this.tick();
+    });
+    this.scheduled.unref?.();
+  }
   start() {
     // A claim counts an attempt before the decision starts (see `tick`), so an event a restart found mid-decision spent one
     // attempt without deciding anything: hand it back, or every restart would bring that event closer to being given up
     // (#476). The refund is limited to `dispatching` rows; an event already back in the queue had its refund where it lost
     // the claim, and refunding it here would subtract a round that really ran.
     this.store.run("UPDATE dispatch_events SET state='pending',lease=NULL,lease_until=NULL,attempts=max(0,attempts-1) WHERE state='dispatching'");
-    onDispatchEvent(() => this.tick());
+    onDispatchEvent(() => this.scheduleTick());
     // Safe shutdown (#1463): events stay pending while paused; a decision already running finishes (it changes nothing
     // until it is applied in one transaction) and is what the pause waits for.
-    this.unpause = [safeShutdown.provide('dispatch', () => [...this.running.keys()].map(id => ({ kind: 'dispatch_event', id }))), safeShutdown.onResume(() => queueMicrotask(() => this.tick()))];
+    this.unpause = [safeShutdown.provide('dispatch', () => [...this.running.keys()].map(id => ({ kind: 'dispatch_event', id }))), safeShutdown.onResume(() => this.scheduleTick())];
     this.timer = setInterval(() => this.tick(), 2000);
     this.tick();
   }
   async close() {
     this.closing = true;
     for (const off of this.unpause.splice(0)) off();
+    if (this.scheduled) { clearImmediate(this.scheduled); this.scheduled = undefined; }
     if (this.timer) clearInterval(this.timer);
     onDispatchEvent(null);
     await Promise.allSettled([...this.running.values()]);
@@ -61,11 +73,12 @@ export class Dispatcher {
   private pruned = 0;
 
   tick() {
-    if (this.closing || safeShutdown.pausing) return;
+    if (this.closing || this.store.isClosed || safeShutdown.pausing) return;
     if (Date.now() - this.pruned > 3600000) {
       this.pruned = Date.now();
       pruneFiltered(this.store);
     }
+    if (this.running.size >= this.concurrency) return;
     const now = Date.now();
     // A thread key already starts with its repository id (`threadKey`), so the thread lookups here filter by thread_key alone:
     // adding repository_id made SQLite read every earlier event of the repository through dispatch_events_repository
@@ -84,10 +97,11 @@ export class Dispatcher {
     );
     const waiting = new Set<string>();
     for (const event of due) {
+      if (this.running.size >= this.concurrency) break;
       const key = threadKey(this.store, event);
       if (waiting.has(key)) continue;
       waiting.add(key);
-      if (this.running.size >= this.concurrency || this.running.has(event.id) || this.busy.has(key)) continue;
+      if (this.running.has(event.id) || this.busy.has(key)) continue;
       if (
         event.thread_key &&
         this.store.get(
@@ -114,7 +128,7 @@ export class Dispatcher {
       const work = this.run(this.store.get('SELECT * FROM dispatch_events WHERE id=?', event.id)!, lease).finally(() => {
         this.running.delete(event.id);
         this.busy.delete(key);
-        queueMicrotask(() => this.tick());
+        this.scheduleTick();
       });
       this.running.set(event.id, work);
     }
@@ -143,8 +157,8 @@ export class Dispatcher {
               ? `没有可以新建的工作，也没有可续接的任务：${[...new Set(context.unavailable.map(work => work.reason))].join(' ')}`.slice(0, 1000)
               : '没有可选的处理方式：相关工作已关闭，或可续接的任务已经结束。',
           });
-      applyDecision(this.store, event, { ...decision, seen: context.continuations.map(option => option.id) }, lease);
-      this.onApplied();
+      const applied = applyDecision(this.store, event, { ...decision, seen: context.continuations.map(option => option.id) }, lease);
+      if (applied.created.length || applied.continued.length) this.onApplied();
     } catch (error) {
       if (error instanceof InvalidDecision && error.code === 'dispatch_lease_lost') return;
       if (error instanceof InvalidDecision && error.code === 'dispatch_context_changed') {

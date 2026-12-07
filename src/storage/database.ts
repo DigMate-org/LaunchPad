@@ -76,6 +76,11 @@ export interface StoreOptions {
 // WAL files keep the largest size they ever reached; after a checkpoint resets the log, SQLite truncates it to this.
 // The manager's ledger uses the same limit (manager/projects.mjs).
 export const walSizeLimit = 512 * 1024 * 1024;
+export const walAutoCheckpointPages = 4000;
+export const defaultCacheSizeKiB = 65536;
+export function sqliteSynchronousMode(raw = process.env.BOT_SQLITE_SYNCHRONOUS): 'NORMAL' | 'FULL' {
+  return String(raw || '').trim().toUpperCase() === 'FULL' ? 'FULL' : 'NORMAL';
+}
 export class Store implements ReadStore {
   readonly db: DatabaseSync;
   readonly secrets: SecretBox;
@@ -137,7 +142,11 @@ export class Store implements ReadStore {
       console.error('[cleanup] files of ' + resource + ' left behind:', error);
     };
     this.disk = path === ':memory:' ? null : new DiskGuard(dirname(path));
-    this.db.exec(`PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA busy_timeout=5000; PRAGMA journal_size_limit=${walSizeLimit};`);
+    const synchronous = sqliteSynchronousMode();
+    const filePragmas = path === ':memory:'
+      ? ''
+      : ` PRAGMA cache_size=-${defaultCacheSizeKiB}; PRAGMA wal_autocheckpoint=${walAutoCheckpointPages};`;
+    this.db.exec(`PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; PRAGMA synchronous=${synchronous}; PRAGMA busy_timeout=5000; PRAGMA journal_size_limit=${walSizeLimit};${filePragmas}`);
     // A new schema needs one durable commit, not a disk sync for each CREATE/ALTER. Existing upgrades can toggle
     // foreign_keys while rebuilding tables, so retain their individual transaction boundaries.
     if (empty) {
@@ -698,6 +707,8 @@ export class Store implements ReadStore {
       if (this.logSlow(this.now() - started, op, () => sqlFingerprint(sql)) && this.transactionDepth) this.transactionSlowReported = true;
     }
   }
+  /** True once `close()` or `closeAsync()` has closed the underlying SQLite connection. */
+  get isClosed(): boolean { return this.closed; }
   /** True when read-only worker offloading is active, safe outside open main-thread transactions, and not test-spied. */
   canUseReadPool(): boolean {
     return Boolean(

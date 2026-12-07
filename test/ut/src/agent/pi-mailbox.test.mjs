@@ -210,10 +210,16 @@ test('through Workspace, only a call the manager did not answer is retried, for 
     assert.deepEqual(await run(t, session(riding, lost), { store: value, managerReadRetry: quick }), { summary: kind });
     assert.equal(retries(riding).length, 2, kind);
 
-    // A refusal the manager did give (here: the runner is not ready) still ends the session at once.
-    const refused = computer({ polls });
-    const refusal = (type, n) => type === 'workspace_agent_poll' && n === 2 ? new HttpError(503, 'runner_not_ready') : null;
-    await assert.rejects(run(t, session(refused, refusal), { store: value, managerReadRetry: quick }), error => error.code === 'execution_interrupted' && /状态=未知/.test(error.detail));
-    assert.equal(retries(refused).length, 0, kind);
+    // A refusal the manager did give (here: the runner is not ready or the assistant lease was released) still ends the
+    // session at once and preserves the manager error code in the interruption detail instead of reporting unknown only.
+    for (const code of ['runner_not_ready', 'assistant_computer_released']) {
+      const refused = computer({ polls });
+      const refusal = (type, n) => type === 'workspace_agent_poll' && n === 2 ? new HttpError(code === 'assistant_computer_released' ? 410 : 503, code) : null;
+      await assert.rejects(
+        run(t, session(refused, refusal), { store: value, managerReadRetry: quick }),
+        error => error.code === 'execution_interrupted' && new RegExp(`状态=未知（${code}）`).test(error.detail),
+      );
+      assert.equal(retries(refused).length, 0, `${kind}:${code}`);
+    }
   }
 });

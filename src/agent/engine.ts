@@ -124,6 +124,7 @@ export class TaskEngine {
   // The parallel runner calls last granted by the manager, per repository.
   private readonly granted = new Map<string, number>();
   private timer: ReturnType<typeof setInterval> | undefined;
+  private scheduledTick: ReturnType<typeof setImmediate> | undefined;
   private closing = false;
   private unpause: (() => void)[] = [];
   private readonly merging = new Map<string, Promise<unknown>>();
@@ -140,9 +141,17 @@ export class TaskEngine {
     this.rules = new RuleService(store, manager, githubUrl);
     this.obsolete = new ObsoleteSweep(store);
     this.botPrWake = new BotPrWakeScanner(store, githubUrl);
-    this.dispatcher = new Dispatcher(store, (s, context) => managerDecision(s, context, githubUrl, manager), () => queueMicrotask(() => this.tick()));
+    this.dispatcher = new Dispatcher(store, (s, context) => managerDecision(s, context, githubUrl, manager), () => this.scheduleTick());
     // Safe shutdown (#1463): while paused nothing new starts here; the work still running is what the pause waits for.
-    this.unpause = [safeShutdown.provide('engine', () => this.pausingWork()), safeShutdown.onResume(() => queueMicrotask(() => this.tick()))];
+    this.unpause = [safeShutdown.provide('engine', () => this.pausingWork()), safeShutdown.onResume(() => this.scheduleTick())];
+  }
+  private scheduleTick() {
+    if (this.closing || this.store.isClosed || safeShutdown.pausing || this.scheduledTick) return;
+    this.scheduledTick = setImmediate(() => {
+      this.scheduledTick = undefined;
+      this.tick();
+    });
+    this.scheduledTick.unref?.();
   }
   // The running tasks of one repository, for callers that must wait until they have stopped.
   working(repositoryId: string): Promise<void>[] {
@@ -157,15 +166,15 @@ export class TaskEngine {
     resumeFinishedReviews(this.store);
     const paused = Number(this.store.get(`SELECT count(*) n FROM tasks WHERE ${engineKinds} AND status='queued' AND error_code=?`, maintenancePaused)?.n ?? 0);
     if (paused) console.log(`[engine] ${paused} task(s) paused for maintenance continue now (#1463)`);
-    onSubscriptionWake(() => this.tick());
-    onEventTriggerTaskCreated(() => this.tick());
+    onSubscriptionWake(() => this.scheduleTick());
+    onEventTriggerTaskCreated(() => this.scheduleTick());
     this.timer = setInterval(() => this.tick(), 1000);
     this.tick();
     this.dispatcher.start();
   }
   tick() {
     // Safe shutdown (#1463): no task, merge continuation or progress sweep starts while the control plane is paused.
-    if (this.closing || safeShutdown.pausing) return;
+    if (this.closing || this.store.isClosed || safeShutdown.pausing) return;
     resumeParentTasks(this.store, id => this.active.has(id));
     resumeCoordinatedTasks(this.store, id => this.active.has(id));
     resumeExpiredEventSubscriptions(this.store, id => this.active.has(id));
@@ -224,7 +233,7 @@ export class TaskEngine {
         if (!running.size && this.running.get(repo) === running) this.running.delete(repo);
         // #770: updates that joined a review while it published (or just after) start its next round once its run has let go.
         if (isRequestedTask(task)) {
-          try { if (continueFinishedReview(this.store, task.id)) queueMicrotask(() => this.tick()); }
+          try { if (continueFinishedReview(this.store, task.id)) this.scheduleTick(); }
           catch (error) { console.error(`[engine] task ${task.id} next round: ${(error as Error)?.message}`); }
         }
       }));
@@ -287,6 +296,7 @@ export class TaskEngine {
     this.closing = true;
     for (const off of this.unpause.splice(0)) off();
     onSubscriptionWake(null);
+    if (this.scheduledTick) { clearImmediate(this.scheduledTick); this.scheduledTick = undefined; }
     if (this.timer) clearInterval(this.timer);
     await this.botPrWake.close();
     await this.dispatcher.close();

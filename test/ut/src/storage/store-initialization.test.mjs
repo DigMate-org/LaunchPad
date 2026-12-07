@@ -13,7 +13,7 @@ function database(t) {
   return { path: join(directory, 'control.sqlite'), key: randomBytes(32) };
 }
 
-test('a fresh schema is durable on reopen with foreign keys, WAL and full synchronous writes', t => {
+test('a fresh schema is durable on reopen with foreign keys, WAL, normal synchronous writes and bounded cache', t => {
   const { path, key } = database(t);
   let store = new Store(path, key);
   t.after(() => store.close());
@@ -27,11 +27,25 @@ test('a fresh schema is durable on reopen with foreign keys, WAL and full synchr
   assert.deepEqual(schema(), before);
   assert.equal(store.get("SELECT value FROM settings WHERE key='initialization-probe'").value, 'retained');
   assert.equal(store.get('PRAGMA journal_mode').journal_mode, 'wal');
-  assert.equal(store.get('PRAGMA synchronous').synchronous, 2);
+  assert.equal(store.get('PRAGMA synchronous').synchronous, 1);
+  assert.equal(store.get('PRAGMA cache_size').cache_size, -65536);
+  assert.equal(store.get('PRAGMA wal_autocheckpoint').wal_autocheckpoint, 4000);
   assert.equal(store.get('PRAGMA foreign_keys').foreign_keys, 1);
   assert.equal(store.get('PRAGMA journal_size_limit').journal_size_limit, walSizeLimit);
   assert.deepEqual(store.all('PRAGMA foreign_key_check'), []);
   assert.equal(store.get('PRAGMA integrity_check').integrity_check, 'ok');
+  // Opt-in FULL synchronous mode via BOT_SQLITE_SYNCHRONOUS=FULL remains supported.
+  const prevSync = process.env.BOT_SQLITE_SYNCHRONOUS;
+  process.env.BOT_SQLITE_SYNCHRONOUS = 'FULL';
+  let fullStore;
+  try {
+    fullStore = new Store(path, key);
+    assert.equal(fullStore.get('PRAGMA synchronous').synchronous, 2);
+  } finally {
+    fullStore?.close();
+    if (prevSync === undefined) delete process.env.BOT_SQLITE_SYNCHRONOUS;
+    else process.env.BOT_SQLITE_SYNCHRONOUS = prevSync;
+  }
 });
 
 test('a late initialization failure rolls back the new schema and the empty file can be initialized again', t => {

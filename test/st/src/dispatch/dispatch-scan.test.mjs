@@ -69,4 +69,49 @@ test('a scan with more runnable objects than slots still claims no more than the
   assert.equal(decider.seen.length, 2, 'two slots, two events');
   assert.equal(h.store.get("SELECT count(*) n FROM dispatch_events WHERE state='dispatching'").n, 2);
   assert.equal(h.store.get("SELECT count(*) n FROM dispatch_events WHERE state='pending'").n, 4);
+  // While all concurrency slots are full, repeated tick() calls skip scanning dispatch_events altogether.
+  let scanQueries = 0;
+  const all = h.store.all.bind(h.store);
+  h.store.all = (sql, ...args) => { if (/FROM dispatch_events/.test(sql)) scanQueries++; return all(sql, ...args); };
+  dispatcher.tick();
+  h.store.all = all;
+  assert.equal(scanQueries, 0, 'tick() exits before querying dispatch_events when concurrency is saturated');
+});
+
+test('draining a synchronous ignore backlog yields to timers between batches and does not wake onApplied', async t => {
+  const { h, admin, a } = await projects(t);
+  await repository(admin, a.id, '701');
+  await admin('/api/repositories/701/policy', 'PATCH', { review_enabled: true });
+  const base = Date.parse('2026-11-11T00:00:00.000Z'), at = i => new Date(base + i * 1000).toISOString();
+  // Insert 24 subscription.check events with empty options/continuations (no active subscriptions): each resolves
+  // synchronously to ignore with zero awaits.
+  for (let i = 0; i < 24; i++) {
+    h.store.run(
+      `INSERT INTO dispatch_events(id,repository_id,event_key,type,source,object_type,object_number,summary,facts,options,thread_key,state,next_run_at,created_at)
+       VALUES(?,'701',?,'subscription.check','github',NULL,NULL,?,'{}','[]',?,'pending',0,?)`,
+      `sub-${i}`, `key-sub-${i}`, `stale check ${i}`, `701:sub:${i}`, at(i),
+    );
+  }
+  let appliedCalls = 0;
+  const dispatcher = new Dispatcher(h.store, async () => assert.fail('stale subscription.check must not call LLM'), () => { appliedCalls++; }, 4);
+  t.after(() => dispatcher.close());
+  let decidedWhenTimerFired = null;
+  const timerRan = new Promise(resolve => {
+    setTimeout(() => {
+      decidedWhenTimerFired = Number(h.store.get("SELECT count(*) n FROM dispatch_events WHERE state='decided'").n);
+      resolve();
+    }, 0);
+  });
+  dispatcher.tick();
+  await timerRan;
+  assert.ok(decidedWhenTimerFired !== null && decidedWhenTimerFired < 24,
+    `timer must run before the entire 24-event synchronous backlog drains (got ${decidedWhenTimerFired}/24)`);
+  // Wait for the remaining scheduled macrotask batches to finish draining.
+  const deadline = Date.now() + 5000;
+  while (Number(h.store.get("SELECT count(*) n FROM dispatch_events WHERE state='pending'").n) > 0) {
+    assert.ok(Date.now() < deadline, 'backlog must finish draining');
+    await new Promise(resolve => setImmediate(resolve));
+  }
+  assert.equal(Number(h.store.get("SELECT count(*) n FROM dispatch_events WHERE state='decided' AND decision='ignore'").n), 24);
+  assert.equal(appliedCalls, 0, 'pure ignore decisions must not trigger redundant engine ticks');
 });

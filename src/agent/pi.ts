@@ -597,7 +597,7 @@ export function piAdapter<T>(session: PiSession<T>) {
         if (state.state === 'failed' && gatewayFailure.current) stop(gatewayFailure.current.code, gatewayFailure.current.state, gatewayFailure.current.detail);
         if (state.error || ['interrupted', 'missing'].includes(state.state)) stop('execution_interrupted', 'waiting_environment', state.state === 'failed'
           ? `任务执行进程失败：${redactor.text(String(state.detail || '没有返回原因')).replace(/\s+/g, ' ').slice(0, 300)}。`
-          : `轮询任务执行进程时中断，状态=${state.state || '未知'}，offset=${offset}。`);
+          : `轮询任务执行进程时中断，状态=${state.state || '未知'}${state.error ? `（${redactor.text(String(state.error)).replace(/\s+/g, ' ').slice(0, 80)}）` : ''}，offset=${offset}。`);
         if (state.state === 'failed') stop('pi_execution_failed', undefined, `任务执行进程返回 failed 状态${state.detail ? '：' + redactor.text(String(state.detail)).replace(/\s+/g, ' ').slice(0, 300) : ''}，请查看此前的执行日志。`);
 
         for (const tokenRequest of state.token_requests ?? []) {

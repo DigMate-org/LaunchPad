@@ -27,6 +27,7 @@ test('the storage page speaks plainly without its old jargon in the headers', as
   // The intro says what is counted and how often, not how the snapshot is implemented.
   assert.match(shown, /这里统计/, 'the opening note says what this page counts');
   assert.match(shown, /每 5 分钟更新一次/, 'and how often it updates');
+  assert.match(shown, /目录每 6 小时测量，工作卷每 24 小时扫描/, 'states reduced directory and work-volume scan cadence');
   assert.doesNotMatch(shown, /轨迹文件按运行保存模型请求/, 'the implementation paragraph is gone');
   // Headers are words a project administrator can read; the old term is still there for anyone who knows it.
   const headers = byTag(panel, 'th');

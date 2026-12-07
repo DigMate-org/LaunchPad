@@ -30,9 +30,11 @@ test("the manager reads Docker's images and build cache in one background pass, 
   // Unlabelled volumes are outside what the table counts, so they are Docker's own footprint; no assistant HOME here.
   assert.deepEqual(f.projects.storage().docker.volumes, { count: 2, bytes: 400 });
   assert.equal(f.projects.storage().docker.assistant_homes, null);
-  // Read at most every half hour, so the page never waits for Docker and a many-image host is read once, not per load.
-  await f.projects.readDockerUsage(Date.parse(dockerUsage.read_at) + 29 * 60_000);
+  // Read at most every six hours by default, so the page never waits for Docker and heavy volume walks stay infrequent.
+  await f.projects.readDockerUsage(Date.parse(dockerUsage.read_at) + 5 * 3600_000 + 59 * 60_000);
   assert.equal(f.docker.calls.length, 3);
+  await f.projects.readDockerUsage(Date.parse(dockerUsage.read_at) + 6 * 3600_000 + 1000);
+  assert.equal(f.docker.calls.length, 6);
 });
 
 test('a volume the deployment already counts is left out, a volume outside it is counted, and assistant-homes is its own row', async t => {

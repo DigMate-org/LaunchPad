@@ -67,7 +67,7 @@ class WorkerReadStore implements ReadStore {
   constructor(dbPath: string, slowSqlMs: number) {
     this.slowSqlMs = slowSqlMs;
     this.db = new DatabaseSync(dbPath, { readOnly: true });
-    this.db.exec('PRAGMA query_only=ON; PRAGMA busy_timeout=5000;');
+    this.db.exec('PRAGMA query_only=ON; PRAGMA busy_timeout=5000; PRAGMA cache_size=-32768;');
   }
 
   drainSlowSql(): SlowSqlSample[] {
