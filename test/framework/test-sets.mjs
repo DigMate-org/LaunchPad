@@ -9,7 +9,11 @@ import { join, resolve } from 'node:path';
 import { discoverSets, planShards } from './test-plan.mjs';
 
 const usage = 'usage: node test/framework/test-sets.mjs [--jobs N] [--shard INDEX/TOTAL] [test/.../<name>.test.mjs ...]';
-let jobs = Number(process.env.BOT_TEST_JOBS) || availableParallelism(), shardArg = process.env.BOT_TEST_SHARD;
+const DEFAULT_MAX_JOBS = 8;
+const hasProc = existsSync('/proc');
+const myUid = typeof process.getuid === 'function' ? process.getuid() : null;
+const defaultJobs = Math.min(availableParallelism(), DEFAULT_MAX_JOBS);
+let jobs = process.env.BOT_TEST_JOBS !== undefined && process.env.BOT_TEST_JOBS !== '' ? Number(process.env.BOT_TEST_JOBS) : defaultJobs, shardArg = process.env.BOT_TEST_SHARD;
 const picked = [];
 for (let i = 2; i < process.argv.length; i++) {
   const arg = process.argv[i];
@@ -43,9 +47,11 @@ const sets = new Map(shard.sets.map(set => [set.name, set]));
 
 mkdirSync('.tmp', { recursive: true });
 // The longest sets of the last run start first, so that no long set is left running alone at the end; sets without a
-// recorded duration (new ones, or every set on a fresh checkout) go first, the bigger files before the smaller.
+// recorded duration (new ones, or every set on a fresh checkout) fall back to their checked-in (or byte-estimated)
+// weight from test-set-weights.json, regardless of whether --shard is set.
 const timings = resolve('.tmp/test-set-durations.json'), previous = (() => { try { return JSON.parse(readFileSync(timings, 'utf8')); } catch { return {}; } })();
-const queue = [...sets.values()].sort((a, b) => (previous[b.name] ?? (shardArg ? b.weight : Infinity)) - (previous[a.name] ?? (shardArg ? a.weight : Infinity)) || b.size - a.size);
+const rank = set => previous[set.name] ?? set.weight;
+const queue = [...sets.values()].sort((a, b) => rank(b) - rank(a) || b.size - a.size || a.name.localeCompare(b.name, 'en'));
 const run = mkdtempSync(resolve('.tmp/tests-')), guard = new URL('./test-network-guard.mjs', import.meta.url).href;
 const began = Date.now(), seconds = at => ((at - began) / 1000).toFixed(1), results = [], children = new Set();
 let active = 0, peak = 0, stopping = false;
@@ -62,7 +68,9 @@ if (!existsSync(join(runnerDir, 'node_modules', '@earendil-works', 'pi-coding-ag
 
 async function runSet(set) {
   const root = join(run, set.name), network = join(root, 'network.log');
-  const env = { ...process.env, BOT_TEST_SET: set.name, TMPDIR: join(root, 'tmp'), HOME: join(root, 'home'), BOT_TEST_NETWORK_LOG: network,
+  const env = { ...process.env, BOT_TEST_SET: set.name, BOT_TEST_SET_ROOT: root,
+    BOT_GITHUB_PACING_DISABLED: process.env.BOT_GITHUB_PACING_DISABLED ?? '1',
+    TMPDIR: join(root, 'tmp'), HOME: join(root, 'home'), BOT_TEST_NETWORK_LOG: network,
     NODE_OPTIONS: `${process.env.NODE_OPTIONS || ''} --import=${guard}`.trim() };
   // Removed so that programs following the XDG layout fall back to the set's HOME, and nothing prefers TMP over TMPDIR.
   for (const name of ['XDG_CONFIG_HOME', 'XDG_CACHE_HOME', 'XDG_DATA_HOME', 'XDG_STATE_HOME', 'TMP', 'TEMP']) delete env[name];
@@ -70,7 +78,8 @@ async function runSet(set) {
   delete env.BOT_TEST_REPORT; delete env.BOT_TEST_SUMMARY; delete env.BOT_TEST_SHARD;
   mkdirSync(env.TMPDIR, { recursive: true }); mkdirSync(env.HOME);
   const start = Date.now(), output = [];
-  const child = spawn(process.execPath, ['--test', '--test-reporter=tap', '--test-concurrency=1', ...set.files], { env, stdio: ['ignore', 'pipe', 'pipe'] });
+  const child = spawn(process.execPath, ['--test', '--test-reporter=tap', '--test-concurrency=1', ...set.files], { env, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
+  child.setRoot = root;
   children.add(child); active++; peak = Math.max(peak, active);
   child.stdout.on('data', chunk => output.push(chunk)); child.stderr.on('data', chunk => output.push(chunk));
   let timedOut = false;
@@ -81,7 +90,8 @@ async function runSet(set) {
     stop(child, 'SIGTERM');
   }, Math.min(limit * 1000, 2 ** 31 - 1));
   const code = await new Promise(done => child.on('close', (code, signal) => done(code ?? signal)));
-  clearTimeout(timer); settle(child);
+  clearTimeout(timer);
+  const reaped = settle(child);
   children.delete(child); active--;
   const text = Buffer.concat(output).toString(), blocked = existsSync(network) ? readFileSync(network, 'utf8') : '', counts = {};
   // node --test ends its TAP output with "# tests N", "# pass N", ... for everything it ran. A stopped one prints the
@@ -93,6 +103,7 @@ async function runSet(set) {
   results.push(result);
   // A set's output is printed in one piece when it finishes, so the output of sets that ran together never interleaves.
   process.stdout.write(`# set ${set.name} (${set.files.join(' ')}) ${result.state}, +${seconds(start)}s to +${seconds(result.end)}s\n${text}`
+    + (reaped && !timedOut && !stopping ? `# set ${set.name}: reaped ${reaped} stray process(es) after exit\n` : '')
     + (blocked ? `# connections outside loopback, blocked by test/framework/test-network-guard.mjs:\n${blocked.trimEnd().replace(/^/gm, '#   ')}\n` : ''));
   if (ok) rmSync(root, { recursive: true, force: true });
 }
@@ -120,40 +131,119 @@ if (process.env.BOT_TEST_REPORT) writeFileSync(process.env.BOT_TEST_REPORT, JSON
 if (failed.length || results.length < sets.size) { console.log(`# failed sets: ${failed.map(r => r.set.name).join(' ') || 'none'}; their files stay in ${run}`); process.exitCode = 1; }
 else rmSync(run, { recursive: true, force: true });
 
-// Stops a set's node --test process and every process under it. node --test ends its own file processes on SIGTERM or
-// SIGINT, but not what those files started: a helper of a test that never finished would be left behind, owned by
-// init. So the signal goes to the whole tree as it is now, and what is still there a grace period later gets SIGKILL.
-// The set's output pipes are closed then too, because a leftover that inherited them would hold back 'close'.
+// Stops a set's node --test process and every process started by it, including detached helpers that were reparented
+// to PID 1 (such as runner/harness-entry.mjs, runner/pi-entry.mjs or background commands whose one-shot launcher already
+// exited). Each set runs in its own detached process group (-child.pid) and owns a unique root directory under .tmp/tests-*,
+// so matching process-tree descendants, process-group members, and processes tagged with that root catches escaped helpers
+// without touching sibling sets or unrelated host processes.
 function stop(child, signal) {
-  const running = child.exitCode === null && child.signalCode === null, tree = running ? [child.pid, ...descendants(child.pid)] : [];
-  child.tree = [...new Set([...(child.tree || []), ...tree])];
-  for (const pid of tree) send(pid, signal);
+  const running = child.exitCode === null && child.signalCode === null;
+  const { pids, groups } = collectSetProcesses(child, running);
+  child.tree = [...new Set([...(child.tree || []), ...pids])];
+  child.groups = [...new Set([...(child.groups || []), ...groups])];
+  if (child.pid) send(-child.pid, signal);
+  for (const pgid of groups) send(-pgid, signal);
+  for (const pid of pids) send(pid, signal);
   child.killer ??= setTimeout(() => {
-    const now = child.exitCode === null && child.signalCode === null ? [child.pid, ...descendants(child.pid)] : [];
-    for (const pid of new Set([...now, ...child.tree])) send(pid, 'SIGKILL');
+    const stillRunning = child.exitCode === null && child.signalCode === null;
+    const now = collectSetProcesses(child, stillRunning);
+    if (child.pid) send(-child.pid, 'SIGKILL');
+    for (const pgid of new Set([...now.groups, ...(child.groups || [])])) send(-pgid, 'SIGKILL');
+    for (const pid of new Set([...now.pids, ...(child.tree || [])])) send(pid, 'SIGKILL');
     child.stdout.destroy(); child.stderr.destroy();
   }, grace);
 }
 
-// After a stopped set has closed: nothing it started may outlive it, even what ignored the first signal.
+// After a set has closed (normally, on failure, on timeout or on interrupt): nothing it started may outlive it.
 function settle(child) {
   clearTimeout(child.killer);
-  for (const pid of child.tree || []) if (pid !== child.pid) send(pid, 'SIGKILL');
+  if (child.pid) send(-child.pid, 'SIGKILL');
+  const { pids, groups } = collectSetProcesses(child, false);
+  for (const pgid of new Set([...groups, ...(child.groups || [])])) send(-pgid, 'SIGKILL');
+  const targets = new Set([...pids, ...(child.tree || [])]);
+  targets.delete(child.pid);
+  for (const pid of targets) send(pid, 'SIGKILL');
+  return pids.filter(pid => pid !== child.pid).length;
 }
 
-// Every process below pid, from one ps listing (POSIX options, so Linux and macOS alike); none without ps.
-function descendants(pid) {
+function matchesSetRoot(pid, root, rootPrefix, envMarker) {
+  try {
+    const rawEnv = readFileSync(`/proc/${pid}/environ`, 'utf8');
+    for (const entry of rawEnv.split('\0')) {
+      if (entry === envMarker) return true;
+      const eq = entry.indexOf('=');
+      if (eq > 0) {
+        const val = entry.slice(eq + 1);
+        if (val === root || val.startsWith(rootPrefix)) return true;
+      }
+    }
+  } catch { /* exited or unreadable */ }
+  try {
+    const rawCmd = readFileSync(`/proc/${pid}/cmdline`, 'utf8');
+    for (const arg of rawCmd.split('\0')) {
+      if (arg === root || arg.startsWith(rootPrefix) || arg.includes(rootPrefix)) return true;
+    }
+  } catch { /* exited or unreadable */ }
+  return false;
+}
+
+// Finds every live process belonging to a test set: its process tree, its process group, and (on Linux) any detached
+// process reparented to init whose environment or command line references the set's unique root directory.
+function collectSetProcesses(child, includeRootPid) {
   let listing;
-  try { listing = execFileSync('ps', ['-A', '-o', 'pid=,ppid='], { encoding: 'utf8' }); } catch { return []; }
-  const below = new Map();
+  try { listing = execFileSync('ps', ['-A', '-o', 'pid=,ppid=,pgid=,uid='], { encoding: 'utf8' }); } catch { return { pids: [], groups: [] }; }
+  const rows = [], byPid = new Map(), below = new Map();
   for (const line of listing.trim().split('\n')) {
-    const [id, parent] = line.trim().split(/\s+/).map(Number);
-    if (!below.has(parent)) below.set(parent, []);
-    below.get(parent).push(id);
+    const [pid, ppid, pgid, uid] = line.trim().split(/\s+/).map(Number);
+    if (!Number.isInteger(pid) || pid <= 1) continue;
+    const row = { pid, ppid, pgid, uid };
+    rows.push(row); byPid.set(pid, row);
+    if (!below.has(ppid)) below.set(ppid, []);
+    below.get(ppid).push(pid);
   }
-  const found = [];
-  for (let i = 0, next = [pid]; i < next.length; i++) for (const kid of below.get(next[i]) || []) { found.push(kid); next.push(kid); }
-  return found;
+  // Never signal this runner or any ancestor process/group.
+  const excluded = new Set([process.pid]), excludedGroups = new Set();
+  for (let cur = process.pid; cur > 1;) {
+    excluded.add(cur);
+    const info = byPid.get(cur);
+    if (!info) break;
+    if (info.pgid > 1) excludedGroups.add(info.pgid);
+    if (excluded.has(info.ppid)) break;
+    cur = info.ppid;
+  }
+  const found = new Set();
+  const addTree = startPid => {
+    for (let i = 0, next = [startPid]; i < next.length; i++) {
+      for (const kid of below.get(next[i]) || []) {
+        if (!excluded.has(kid) && !found.has(kid)) { found.add(kid); next.push(kid); }
+      }
+    }
+  };
+  if (child.pid) {
+    if (includeRootPid && byPid.has(child.pid) && !excluded.has(child.pid)) found.add(child.pid);
+    addTree(child.pid);
+    for (const row of rows) {
+      if (row.pgid === child.pid && !excluded.has(row.pid)) { found.add(row.pid); addTree(row.pid); }
+    }
+  }
+  const root = child.setRoot;
+  if (hasProc && root) {
+    const rootPrefix = `${root}/`, envMarker = `BOT_TEST_SET_ROOT=${root}`;
+    for (const row of rows) {
+      if (excluded.has(row.pid) || found.has(row.pid)) continue;
+      if (myUid !== null && row.uid !== myUid) continue;
+      if (matchesSetRoot(row.pid, root, rootPrefix, envMarker)) {
+        found.add(row.pid);
+        addTree(row.pid);
+      }
+    }
+  }
+  const groups = new Set();
+  for (const pid of found) {
+    const row = byPid.get(pid);
+    if (row && row.pgid === pid && row.pgid > 1 && !excludedGroups.has(row.pgid)) groups.add(row.pgid);
+  }
+  return { pids: [...found], groups: [...groups] };
 }
 
 function send(pid, signal) { try { process.kill(pid, signal); } catch { /* already gone */ } }

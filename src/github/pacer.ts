@@ -43,6 +43,17 @@ export const DEFAULT_GITHUB_PACING: Readonly<Omit<GithubPacingConfig, 'now' | 's
   maxGlobalPointsPerMinute: 1200,
 });
 
+export const DISABLED_GITHUB_PACING: Readonly<Omit<GithubPacingConfig, 'now' | 'sleep'>> = Object.freeze({
+  minWriteIntervalMs: 0,
+  maxWritesPerMinute: 0,
+  maxWritesPerHour: 0,
+  maxPointsPerMinute: 0,
+  maxReadConcurrency: 0,
+  maxInlineWaitMs: DEFAULT_GITHUB_PACING.maxInlineWaitMs,
+  maxGlobalReadConcurrency: 0,
+  maxGlobalPointsPerMinute: 0,
+});
+
 export type GithubRequestLane = 'read' | 'write';
 export type GithubPacingReason =
   | 'write_interval'
@@ -149,7 +160,23 @@ const defaultSleep = (ms: number) => new Promise<void>(resolve => {
   timer.unref?.();
 });
 
-let globalConfig: GithubPacingConfig = { ...DEFAULT_GITHUB_PACING };
+export function initialGithubPacingConfig(env: NodeJS.ProcessEnv = process.env): GithubPacingConfig {
+  const disabled = env.BOT_GITHUB_PACING_DISABLED;
+  if (disabled === '1' || disabled === 'true') {
+    return { ...DISABLED_GITHUB_PACING };
+  }
+  const cfg: GithubPacingConfig = { ...DEFAULT_GITHUB_PACING };
+  const rawInterval = env.BOT_GITHUB_WRITE_INTERVAL_MS;
+  if (rawInterval !== undefined && rawInterval !== '') {
+    const parsed = Number(rawInterval);
+    if (Number.isSafeInteger(parsed) && parsed >= 0) {
+      cfg.minWriteIntervalMs = parsed;
+    }
+  }
+  return cfg;
+}
+
+let globalConfig: GithubPacingConfig = initialGithubPacingConfig();
 
 export function githubPacingConfig(): Readonly<GithubPacingConfig> {
   return globalConfig;
@@ -160,7 +187,7 @@ export function configureGithubPacing(patch: Partial<GithubPacingConfig>): void 
 }
 
 export function resetGithubPacingConfig(): void {
-  globalConfig = { ...DEFAULT_GITHUB_PACING };
+  globalConfig = initialGithubPacingConfig();
 }
 
 function isGraphqlMutation(body: unknown): boolean {

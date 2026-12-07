@@ -177,6 +177,46 @@ let credHelper = null;
 let cliChild = null;
 let pollTimer = null;
 let stagedLocalConfigs = [];
+let signalTerminated = false;
+
+async function ownGroupChildren() {
+  const names = await readdir('/proc').catch(() => []);
+  const pids = [];
+  for (const name of names) {
+    if (!/^\d+$/.test(name)) continue;
+    const pid = Number(name);
+    if (pid <= 1 || pid === process.pid) continue;
+    const line = await readFile(`/proc/${pid}/stat`, 'utf8').catch(() => '');
+    if (!line) continue;
+    const fields = line.slice(line.lastIndexOf(')') + 2).split(' ');
+    if (!fields[0] || fields[0] === 'Z') continue;
+    if (Number(fields[2]) === process.pid) pids.push(pid);
+  }
+  return pids;
+}
+
+async function reapOwnGroup(force = false) {
+  const first = await ownGroupChildren();
+  if (!first.length) return;
+  for (const pid of first) { try { process.kill(pid, force ? 'SIGKILL' : 'SIGTERM'); } catch {} }
+  if (force) return;
+  await new Promise(resolveDelay => setTimeout(resolveDelay, 50));
+  for (const pid of await ownGroupChildren()) { try { process.kill(pid, 'SIGKILL'); } catch {} }
+}
+
+for (const sig of ['SIGTERM', 'SIGINT']) {
+  process.on(sig, () => {
+    if (signalTerminated) return;
+    signalTerminated = true;
+    runAbort.abort();
+    if (cliChild) {
+      try { cliChild.kill('SIGKILL'); } catch {}
+      void reapOwnGroup(true);
+    } else {
+      void reapOwnGroup(true).finally(() => process.exit(1));
+    }
+  });
+}
 
 const shutdown = async (finalPatch = {}) => {
   runAbort.abort();
@@ -479,11 +519,16 @@ try {
     cliChild.once('error', err => resolveExit({ code: null, signal: null, error: String(err?.message || 'spawn_failed') }));
     cliChild.once('close', (code, signal) => resolveExit({ code, signal, error: null }));
   });
-  const exitFallback = acp ? new Promise(resolveExit => {
+  // Guard against a grandchild process inheriting stdout/stderr and keeping 'close' from firing after cliChild exits.
+  const exitFallback = new Promise(resolveExit => {
     cliChild.once('exit', (code, signal) => {
-      setTimeout(() => resolveExit({ code, signal, error: null }), 100).unref();
+      setTimeout(() => {
+        try { cliChild?.stdout?.destroy(); } catch {}
+        try { cliChild?.stderr?.destroy(); } catch {}
+        resolveExit({ code, signal, error: null });
+      }, acp ? 100 : 500).unref();
     });
-  }) : exitResultPromise;
+  });
 
   cliChild.stdout.on('data', chunk => outMask.data(chunk));
   cliChild.stderr.on('data', chunk => errMask.data(chunk));
@@ -579,7 +624,7 @@ try {
   await stdoutWriteChain;
   await stdoutHandle.close().catch(() => {});
 
-  const finalState = interruptHandled
+  const finalState = (interruptHandled || signalTerminated)
     ? 'interrupted'
     : exitResult.error
       ? 'failed'
@@ -600,12 +645,10 @@ try {
 
   if (acp) {
     await unlink(leaseFile).catch(() => {});
-    try { process.kill(-process.pid, 'SIGKILL'); } catch {}
   }
 
   // Reclaim any lingering descendants in our detached process group before exiting (#632).
-  process.on('SIGTERM', () => {});
-  try { process.kill(-process.pid, 'SIGTERM'); } catch {}
+  await reapOwnGroup(acp || killHandled || signalTerminated);
   process.exit(0);
 } catch (err) {
   if (isolatedAcpHome && !local && instanceId) {
@@ -617,5 +660,6 @@ try {
     state: 'failed',
     error: String(err?.message || 'harness_entry_failed').slice(0, 1000),
   });
+  await reapOwnGroup(true);
   process.exit(1);
 }

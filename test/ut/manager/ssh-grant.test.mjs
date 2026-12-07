@@ -136,6 +136,7 @@ test('the manager forwards a run\'s SSH grant only to the daemon, writes address
   mkdirSync(join(work, 'tasks', workspace, 'agent'), { recursive: true });
   writeFileSync(join(work, 'tasks', workspace, 'agent', 'input.json'), '{}');
   assert.equal(daemon.ssh.agents.size, 0);
+  undo.push(() => execute({ operation_id: opId(), generation: 1, request: { type: 'reap', workspace_id: workspace } }).catch(() => {}));
   const started = await execute({ operation_id: opId(), generation: 1, request: { type: 'workspace_agent_start', workspace_id: workspace }, ssh });
   assert.equal(started.result?.started, true, JSON.stringify(started));
   assert.equal(daemon.ssh.agents.size, 1);
@@ -152,7 +153,7 @@ test('the manager forwards a run\'s SSH grant only to the daemon, writes address
     mkdirSync(join(work, 'tasks', task, 'agent'), { recursive: true });
   }
   const agentA = spawn('sleep', ['30'], { detached: true, stdio: 'ignore' });
-  undo.push(() => { try { process.kill(agentA.pid, 'SIGKILL'); } catch {} });
+  undo.push(() => { try { process.kill(-agentA.pid, 'SIGKILL'); } catch {} });
   assert.ok(daemon.ssh.register(agentA.pid, ssh, 'agent', taskA));
   for (const task of [taskA, taskB]) writeFileSync(join(work, 'tasks', task, 'agent', 'state.json'), JSON.stringify({ state: 'running', pid: agentA.pid }));
   const grantB = { ...ssh, grant: 'rsg_' + randomBytes(32).toString('base64url') }, grantA2 = { ...ssh, grant: 'rsg_' + randomBytes(32).toString('base64url') };
@@ -160,6 +161,7 @@ test('the manager forwards a run\'s SSH grant only to the daemon, writes address
   assert.equal(daemon.ssh.agents.get(agentA.pid).grant.secret, ssh.grant);
   assert.equal((await execute({ operation_id: opId(), generation: 1, request: { type: 'workspace_agent_continue', workspace_id: taskA }, ssh: grantA2 })).ok, true);
   assert.equal(daemon.ssh.agents.get(agentA.pid).grant.secret, grantA2.grant);
+  try { process.kill(-agentA.pid, 'SIGKILL'); } catch {}
 
   // Daemon-level regression (#1379/#1434): manager/projects.mjs sends `{ type: 'reap', workspace_id, keep_agent: true }`
   // after every non-background workspace_command. That reap must keep the live agent's broker registration intact so a
@@ -178,7 +180,7 @@ test('the manager forwards a run\'s SSH grant only to the daemon, writes address
   const keepGrant = { ...ssh, grant: 'rsg_' + randomBytes(32).toString('base64url') };
   assert.ok(daemon.ssh.register(agentRunner.pid, keepGrant, 'agent', keepWs));
   const bgCmd = spawn('sleep', ['30'], { detached: true, stdio: 'ignore' });
-  undo.push(() => { try { process.kill(bgCmd.pid, 'SIGKILL'); } catch {} });
+  undo.push(() => { try { process.kill(-bgCmd.pid, 'SIGKILL'); } catch {} });
   assert.ok(daemon.ssh.register(bgCmd.pid, keepGrant, 'command', keepWs));
   const askAgentCheck = () => new Promise(resolve => {
     agentRunner.stdout.once('data', d => resolve(Number(String(d).trim())));
@@ -411,6 +413,11 @@ test('assistant computers seal /run/bot-runner, forward validated SSH grants, cl
   // Keep turn-b's command leader process actively running while turn-a releases so broker sweep sees a live sibling group.
   const bReadyFile = join(dir, 'turn-b-ready');
   const bStopFile = join(dir, 'turn-b-stop');
+  undo.push(async () => {
+    try { writeFileSync(bStopFile, 'go'); } catch {}
+    await client.execute({ operation_id: opId(), type: 'reap', workspace_id: wsA }).catch(() => {});
+    await client.execute({ operation_id: opId(), type: 'reap', workspace_id: wsB }).catch(() => {});
+  });
   const runBPromise = acCall('POST', `/v1/assistant-computers/${owner}/execute`, {
     turn: 'turn-b',
     operation_id: opId(),

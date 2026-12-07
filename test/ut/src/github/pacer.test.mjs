@@ -3,9 +3,15 @@ import assert from 'node:assert/strict';
 import { Store } from '../../../../dist/storage/database.js';
 import {
   classifyGithubRequest,
+  configureGithubPacing,
+  DEFAULT_GITHUB_PACING,
+  DISABLED_GITHUB_PACING,
   GithubPacer,
   GithubPacerBlockedError,
   GithubPacerDeferredError,
+  githubPacingConfig,
+  initialGithubPacingConfig,
+  resetGithubPacingConfig,
 } from '../../../../dist/github/pacer.js';
 import {
   blockedUntil,
@@ -365,4 +371,25 @@ test('GithubPacer enforces platform-wide global read concurrency and global poin
     ptsPacer.run(b2, readSpec, async () => 'p4', { config: ptsCfg }),
     err => err instanceof GithubPacerDeferredError && err.reason === 'global_points_per_minute',
   );
+});
+
+test('initialGithubPacingConfig respects BOT_GITHUB_PACING_DISABLED and BOT_GITHUB_WRITE_INTERVAL_MS while keeping production defaults intact', t => {
+  t.after(() => resetGithubPacingConfig());
+  // Production default keeps 1.5s write spacing and full caps when test disable flag is absent.
+  assert.deepEqual(initialGithubPacingConfig({}), DEFAULT_GITHUB_PACING);
+  assert.equal(DEFAULT_GITHUB_PACING.minWriteIntervalMs, 1500);
+  // Explicit BOT_GITHUB_WRITE_INTERVAL_MS=0 overrides write interval without clearing other caps.
+  assert.equal(initialGithubPacingConfig({ BOT_GITHUB_WRITE_INTERVAL_MS: '0' }).minWriteIntervalMs, 0);
+  assert.equal(initialGithubPacingConfig({ BOT_GITHUB_WRITE_INTERVAL_MS: '0' }).maxWritesPerMinute, DEFAULT_GITHUB_PACING.maxWritesPerMinute);
+  // Invalid values fall back safely so src/main.ts performs strict startup validation.
+  assert.equal(initialGithubPacingConfig({ BOT_GITHUB_WRITE_INTERVAL_MS: '-5' }).minWriteIntervalMs, DEFAULT_GITHUB_PACING.minWriteIntervalMs);
+  // BOT_GITHUB_PACING_DISABLED=1 / true zeroes all pacing caps and delays for loopback tests.
+  assert.deepEqual(initialGithubPacingConfig({ BOT_GITHUB_PACING_DISABLED: '1' }), DISABLED_GITHUB_PACING);
+  assert.deepEqual(initialGithubPacingConfig({ BOT_GITHUB_PACING_DISABLED: 'true' }), DISABLED_GITHUB_PACING);
+  // Explicit configureGithubPacing still overrides even when BOT_GITHUB_PACING_DISABLED=1 is set in the environment.
+  configureGithubPacing({ minWriteIntervalMs: 40, maxWritesPerMinute: 2 });
+  assert.equal(githubPacingConfig().minWriteIntervalMs, 40);
+  assert.equal(githubPacingConfig().maxWritesPerMinute, 2);
+  resetGithubPacingConfig();
+  assert.deepEqual(githubPacingConfig(), initialGithubPacingConfig(process.env));
 });

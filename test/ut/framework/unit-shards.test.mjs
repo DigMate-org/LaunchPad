@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { availableParallelism } from 'node:os';
 import { resolve, join } from 'node:path';
 import { parse } from 'yaml';
 import { defaultTestFiles, discoverSets, planShards, loadWeights } from '../../framework/test-plan.mjs';
@@ -242,4 +243,95 @@ test('recursive discovery scans nested ut and st tiers, skips live/docker/accept
 
   writeFileSync(join(root, 'st/src/tasks/board.test.mjs'), "import { test } from 'node:test'; test('collision', () => {});\n");
   assert.throws(() => discoverSets(defaultTestFiles(root)), /duplicate test-set name "board"/);
+});
+
+test('unsharded fresh runs sort by checked-in weights, cap default jobs at 8, and disable GitHub pacing sleeps by default', async t => {
+  mkdirSync('.tmp', { recursive: true });
+  const dir = mkdtempSync(resolve('.tmp/runner-order-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  // Pick the heaviest and lightest checked-in sets dynamically and pad the light file with comments so checked-in
+  // weight order contradicts byte size even if individual sets are later split or renamed.
+  const sortedWeights = Object.entries(loadWeights()).sort((a, b) => b[1] - a[1]);
+  const [heavyName] = sortedWeights[0];
+  const [lightName] = sortedWeights.at(-1);
+  const orderFile = join(dir, 'order.log');
+  const heavy = join(dir, `${heavyName}.test.mjs`);
+  const paddedLight = join(dir, `${lightName}.test.mjs`);
+  writeFileSync(heavy, `import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { appendFileSync } from 'node:fs';
+test('heavy', () => {
+  assert.equal(process.env.BOT_GITHUB_PACING_DISABLED, '1');
+  appendFileSync(${JSON.stringify(orderFile)}, ${JSON.stringify(heavyName + '\n')});
+});
+`);
+  writeFileSync(paddedLight, `import { test } from 'node:test';
+import { appendFileSync } from 'node:fs';
+// ${'x'.repeat(80_000)}
+test('light', () => { appendFileSync(${JSON.stringify(orderFile)}, ${JSON.stringify(lightName + '\n')}); });
+`);
+  const cleanEnv = { ...process.env };
+  for (const key of ['NODE_TEST_CONTEXT', 'NODE_OPTIONS', 'BOT_TEST_SHARD', 'BOT_TEST_REPORT', 'BOT_TEST_SUMMARY', 'BOT_TEST_JOBS', 'BOT_GITHUB_PACING_DISABLED']) {
+    delete cleanEnv[key];
+  }
+  const runInDir = (args, env) => new Promise((done, reject) => {
+    const child = spawn(process.execPath, [resolve('test/framework/test-sets.mjs'), ...args], { cwd: dir, env, stdio: ['ignore', 'pipe', 'pipe'] });
+    const chunks = [];
+    child.stdout.on('data', d => chunks.push(d));
+    child.stderr.on('data', d => chunks.push(d));
+    child.on('error', reject);
+    child.on('close', code => done({ code, output: Buffer.concat(chunks).toString() }));
+  });
+  // Run with --jobs 1 in a fresh cwd (no .tmp/test-set-durations.json) and no --shard: heavy set MUST run first.
+  const ordered = await runInDir(['--jobs', '1', paddedLight, heavy], cleanEnv);
+  assert.equal(ordered.code, 0, ordered.output);
+  assert.deepEqual(readFileSync(orderFile, 'utf8').trim().split('\n'), [heavyName, lightName]);
+
+  // Default jobs without BOT_TEST_JOBS / --jobs is capped at Math.min(availableParallelism(), 8).
+  const expectedCap = Math.min(availableParallelism(), 8);
+  const capped = await runInDir([heavy], cleanEnv);
+  assert.equal(capped.code, 0, capped.output);
+  assert.match(capped.output, new RegExp(`^# 1 test sets, up to ${expectedCap} at a time, in `, 'm'));
+});
+
+test('Playwright config caps default workers at 4, disables GitHub pacing sleeps, and isolates/cleans E2E TMPDIR under .tmp/e2e-tmp', async t => {
+  mkdirSync('.tmp', { recursive: true });
+  const dir = mkdtempSync(resolve('.tmp/e2e-config-check-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const cleanEnv = { ...process.env };
+  for (const key of ['BOT_E2E_WORKERS', 'BOT_E2E_TMPDIR', 'BOT_E2E_TMPDIR_OWNED', 'BOT_GITHUB_PACING_DISABLED', 'TMPDIR', 'TMP', 'TEMP']) {
+    delete cleanEnv[key];
+  }
+  const script = `
+    import { existsSync } from 'node:fs';
+    import { tmpdir } from 'node:os';
+    import config from ${JSON.stringify(new URL('../../e2e/playwright.config.mjs', import.meta.url).href)};
+    import teardown from ${JSON.stringify(new URL('../../e2e/global-teardown.mjs', import.meta.url).href)};
+    const runTmp = process.env.BOT_E2E_TMPDIR;
+    const before = {
+      workers: config.workers,
+      pacingDisabled: process.env.BOT_GITHUB_PACING_DISABLED,
+      tmpdir: tmpdir(),
+      runTmp,
+      existsBefore: existsSync(runTmp),
+    };
+    await teardown();
+    console.log(JSON.stringify({ ...before, existsAfter: existsSync(runTmp) }));
+  `;
+  const result = await new Promise((done, reject) => {
+    const child = spawn(process.execPath, ['--input-type=module', '-e', script], { cwd: dir, env: cleanEnv, stdio: ['ignore', 'pipe', 'pipe'] });
+    const out = [], err = [];
+    child.stdout.on('data', d => out.push(d));
+    child.stderr.on('data', d => err.push(d));
+    child.on('error', reject);
+    child.on('close', code => done({ code, out: Buffer.concat(out).toString(), err: Buffer.concat(err).toString() }));
+  });
+  assert.equal(result.code, 0, result.err);
+  const info = JSON.parse(result.out.trim());
+  assert.equal(info.workers, Math.min(availableParallelism(), 4));
+  assert.equal(info.pacingDisabled, '1');
+  assert.equal(info.tmpdir, info.runTmp);
+  assert.ok(info.runTmp.startsWith(join(dir, '.tmp', 'e2e-tmp', 'run-')), info.runTmp);
+  assert.equal(info.existsBefore, true);
+  assert.equal(info.existsAfter, false);
 });

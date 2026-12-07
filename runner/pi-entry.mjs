@@ -442,14 +442,14 @@ try{
       input=`Your last reply ended the turn without finishing the task: it did not call ${names}. Continue from where you stopped, using the work already done in this session, and finish by calling ${names}.`;
     }
   }
-  for(;;){
+  reviewLoop: for(;;){
     // A resumed control-plane call that submitted the result finished the session already (#1463).
     const result=finished??await untilFinished(prompt);
     await events;
     if(!config.review_session){await save({state:'completed',result,...sdk});break;}
     // The conversation is in the session file; a later round opens it again.
     await save({state:'review_ready',result,...sdk});
-    for(;;){if(await readFile(dir+'/continue.json','utf8').catch(()=>null))break;await new Promise(resolve=>setTimeout(resolve,50));}
+    for(;;){if(!existsSync(dir))break reviewLoop;if(await readFile(dir+'/continue.json','utf8').catch(()=>null))break;await new Promise(resolve=>setTimeout(resolve,50));}
     await unlink(dir+'/continue.json');finished=undefined;grant.resume();
     await save({state:'review_resuming'});
     const reply=await boundary('resume');

@@ -89,3 +89,40 @@ test('SIGTERM to the runner stops a running set with everything it started, long
   assert.doesNotMatch(output, /^# set hang still running after/m);
   assert.ok(await gone(pid), `the set's helper must not outlive an interrupted run (pid ${pid})`);
 });
+
+test('a detached grandchild reparented to init (PPID=1) is reaped when its set finishes even with stripped env', { timeout: 60_000 }, async t => {
+  mkdirSync(join(root, '.tmp'), { recursive: true });
+  const dir = mkdtempSync(join(root, '.tmp', 'set-orphan-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const pidFile = join(dir, 'orphan.pid'), leak = join(dir, 'leak.test.mjs');
+  // Mimic LocalManager -> runner.mjs -> detached harness-entry.mjs: an intermediate launcher spawns a detached child
+  // with stripped env (only referencing a directory under TMPDIR in argv/env), writes its pid, and exits immediately
+  // so the grandchild is reparented to PID 1 before the test set exits.
+  writeFileSync(leak, `import { test } from 'node:test';
+import { execFileSync } from 'node:child_process';
+import { mkdirSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+test('spawns a detached reparented child', () => {
+  const ws = join(tmpdir(), 'ws-orphan');
+  mkdirSync(ws, { recursive: true });
+  const launcher = \`
+    const { spawn } = require('node:child_process');
+    const { writeFileSync } = require('node:fs');
+    const c = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)', process.argv[1]], {
+      detached: true,
+      env: { PATH: process.env.PATH, BOT_LOCAL_WORKSPACE: process.argv[1] },
+      stdio: 'ignore',
+    });
+    writeFileSync(process.argv[2], String(c.pid));
+    c.unref();
+  \`;
+  execFileSync(process.execPath, ['-e', launcher, ws, ${JSON.stringify(pidFile)}]);
+});
+`);
+  const { code, output } = await start({ dir, files: [leak] }, 30).ended;
+  const pid = await helperPid(pidFile);
+  t.after(() => { if (alive(pid)) process.kill(pid, 'SIGKILL'); });
+  assert.equal(code, 0, output);
+  assert.ok(await gone(pid), `detached PPID=1 orphan must be reaped after set exit (pid ${pid})`);
+});

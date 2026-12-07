@@ -6,7 +6,7 @@ import { harness, setup, account, repository } from '../../../fixtures/helpers.m
 import { GitHub } from '../../../../dist/github/client.js';
 import { Publisher } from '../../../../dist/github/publisher.js';
 import { Redactor } from '../../../../dist/agent/common.js';
-import { configureGithubPacing } from '../../../../dist/github/pacer.js';
+import { configureGithubPacing, DISABLED_GITHUB_PACING } from '../../../../dist/github/pacer.js';
 import { configureReviewPacing, recordReviewPublishState } from '../../../../dist/review/pacing.js';
 import { blockedUntil, rateLimitView } from '../../../../dist/github/rate-limits.js';
 import { publishReviewDelivery } from '../../../../dist/tasks/github-write.js';
@@ -16,7 +16,7 @@ import { setGrant } from '../../../../dist/tasks/grants.js';
 import { scriptedRoles } from '../../../fixtures/scripted-roles.mjs';
 
 const restorePacing = () => {
-  configureGithubPacing({ minWriteIntervalMs: 0, maxWritesPerMinute: 0, maxWritesPerHour: 0, maxPointsPerMinute: 0, maxReadConcurrency: 0, now: undefined, sleep: undefined });
+  configureGithubPacing({ ...DISABLED_GITHUB_PACING, now: undefined, sleep: undefined });
   configureReviewPacing({ pushDebounceMs: 0, maxPushDebounceMs: 0, reviewCooldownMs: 0, maxRoundsPerHour: 0, burstCooldownMs: 0, now: undefined });
 };
 

@@ -72,16 +72,20 @@ function scanSkillsDir(dir, scope) {
 }
 const mcpPending = new Map();
 
-function stopMcpChild() {
+function stopMcpChild(signal = 'SIGTERM') {
   if (!mcpChild) return;
   try { mcpChild.stdin.end(); } catch {}
-  try { mcpChild.kill('SIGTERM'); } catch {}
+  try { mcpChild.kill(signal); } catch {}
   mcpChild = null;
   for (const [, pending] of mcpPending) pending.reject(new Error('mcp_closed'));
   mcpPending.clear();
 }
-process.on('exit', stopMcpChild);
-process.stdin.on('end', stopMcpChild);
+process.on('exit', () => stopMcpChild('SIGKILL'));
+process.stdin.on('end', () => stopMcpChild());
+process.stdin.on('close', () => stopMcpChild());
+for (const sig of ['SIGTERM', 'SIGINT', 'SIGHUP']) {
+  process.on(sig, () => { stopMcpChild('SIGKILL'); process.exit(0); });
+}
 
 // Match Codex 0.166.0 `codex_utils_pty::Command::new` (`env_clear()`) + `create_env_for_mcp_server`:
 // stdio MCP servers inherit ONLY `DEFAULT_ENV_VARS`, explicit `mcp_servers.<name>.env`, and names listed in `env_vars`.

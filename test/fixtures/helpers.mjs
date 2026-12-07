@@ -8,7 +8,7 @@ import { createControlPlane } from '../../dist/server.js';
 import { ProjectService } from '../../dist/projects/service.js';
 import { configureDispatch, ruleDecider } from '../../dist/dispatch/worker.js';
 import { configureModelRetry } from '../../dist/agent/runtime.js';
-import { configureGithubPacing } from '../../dist/github/pacer.js';
+import { configureGithubPacing, DISABLED_GITHUB_PACING } from '../../dist/github/pacer.js';
 import { configureReviewPacing } from '../../dist/review/pacing.js';
 import { captureTaskConfiguration, taskConfiguration } from '../../dist/tasks/configuration.js';
 
@@ -17,7 +17,7 @@ import { captureTaskConfiguration, taskConfiguration } from '../../dist/tasks/co
 configureModelRetry({ baseMs: 1 });
 // Production paces GitHub writes (>=1.5s spacing, sliding-window caps) and review continuations (push debounce &
 // cooldowns); fixture suites disable wall-clock waits by default while pacing tests explicitly configure windows.
-configureGithubPacing({ minWriteIntervalMs: 0, maxWritesPerMinute: 0, maxWritesPerHour: 0, maxPointsPerMinute: 0, maxReadConcurrency: 0 });
+configureGithubPacing(DISABLED_GITHUB_PACING);
 configureReviewPacing({ pushDebounceMs: 0, maxPushDebounceMs: 0, reviewCooldownMs: 0, maxRoundsPerHour: 0, burstCooldownMs: 0 });
 
 // Tests that exercise what happens after dispatch decide events at once, with the control plane's pre-#207 rules; the

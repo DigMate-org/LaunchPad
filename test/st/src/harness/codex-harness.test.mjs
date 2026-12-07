@@ -190,7 +190,7 @@ test('Codex container run routes OpenAI Responses API through loopback model rel
   });
   upstream.listen(0, '127.0.0.1');
   await once(upstream, 'listening');
-  t.after(() => upstream.close());
+  t.after(() => new Promise(resolve => { upstream.closeAllConnections?.(); upstream.close(resolve); }));
 
   const f = fixture(t, { FIXTURE_NATIVE_WORKSPACE: 'true' }, { model: 'gpt-5-codex' });
   const credFile = join(f.root, 'codex-upstream.key');
@@ -321,6 +321,7 @@ test('Codex cancel interrupts the turn, waits for the terminal receipt, then rec
       const run = runRole({ ...f.spec, guard: async () => { if (cancel) throw new TaskError('task_cancelled', 'cancelled'); } }, 'dev', undefined, 'codex');
       // The prompt file is written before the start reply; wait until the client records its turn (or fallback to prompts.jsonl).
       const poll = setInterval(() => { if (!cancel && f.events().some(e => e.type === 'turn' && e.phase === 'started')) cancel = true; }, 20);
+      t.after(() => clearInterval(poll));
       try { await assert.rejects(run, { code: 'task_cancelled' }); } finally { clearInterval(poll); }
       const turnId = f.state().lastTurnId;
       assert.deepEqual(f.lines('interrupts.jsonl').map(i => i.turnId), [turnId]);
@@ -448,8 +449,10 @@ test('Codex turns without any usage report count as unknown requests, never as e
           cancel = true;
         }
       }, 20);
-      await assert.rejects(runRole({ ...f.spec, guard: async () => { if (cancel) throw new TaskError('task_cancelled', 'cancelled'); } }, 'dev', undefined, 'codex'), { code });
-      clearInterval(poll);
+      t.after(() => clearInterval(poll));
+      try {
+        await assert.rejects(runRole({ ...f.spec, guard: async () => { if (cancel) throw new TaskError('task_cancelled', 'cancelled'); } }, 'dev', undefined, 'codex'), { code });
+      } finally { clearInterval(poll); }
       if (env.FIXTURE_WAIT) assert.deepEqual(running, [0, 0]);
       const instance = f.s.get("SELECT id FROM role_instances WHERE role='dev'").id, usage = instanceUsage(f.s, instance);
       assert.deepEqual([usage.model_requests, usage.unknown_requests, usage.total_tokens, usage.semantics], [1, 1, 0, 'lower_bound']);
@@ -518,8 +521,10 @@ test('The last known turn survives a reconciliation that found nothing, and a st
     const f = fixture(t, { FIXTURE_START_HANG: 'true' }, { cancelGraceMs: TERMINAL_GRACE_MS });
     let cancel = false, seen = 0;
     const poll = setInterval(() => { if (existsSync(join(f.home, 'unanswered.jsonl')) && ++seen > 5) cancel = true; }, 20);
-    await assert.rejects(runRole({ ...f.spec, guard: async () => { if (cancel) throw new TaskError('task_cancelled', 'cancelled'); } }, 'dev', undefined, 'codex'), { code: 'task_cancelled' });
-    clearInterval(poll);
+    t.after(() => clearInterval(poll));
+    try {
+      await assert.rejects(runRole({ ...f.spec, guard: async () => { if (cancel) throw new TaskError('task_cancelled', 'cancelled'); } }, 'dev', undefined, 'codex'), { code: 'task_cancelled' });
+    } finally { clearInterval(poll); }
     const [{ turnId }] = f.lines('unanswered.jsonl');
     assert.deepEqual(f.lines('interrupts.jsonl').map(i => i.turnId), [turnId], 'the cancel interrupts the turn named by turn/started');
     assert.deepEqual(f.events().filter(e => e.phase === 'interrupt_receipt').map(e => [e.turnId, e.receipt]), [[turnId, 'terminal']]);
@@ -819,7 +824,7 @@ test('platform Codex uses the unified passthrough gateway with bot_relay provide
   });
   upstream.listen(0, '127.0.0.1');
   await once(upstream, 'listening');
-  t.after(() => upstream.close());
+  t.after(() => new Promise(resolve => { upstream.closeAllConnections?.(); upstream.close(resolve); }));
   const f = fixture(t, { FIXTURE_NATIVE_WORKSPACE: 'true' }, { model: 'gpt-5-codex' });
   const keyFile = join(f.root, 'provider.key');
   writeFileSync(keyFile, 'gateway-only-secret-key', { mode: 0o600 });
@@ -1029,7 +1034,7 @@ test('a Codex run paused at its next model request resumes its thread with the c
   // Model requests reach the gateway only through a configured provider; this one must never be called.
   let upstreamCalls = 0;
   const upstream = createServer((_req, res) => { upstreamCalls++; res.writeHead(500); res.end('{}'); });
-  upstream.listen(0, '127.0.0.1'); await once(upstream, 'listening'); t.after(() => upstream.close());
+  upstream.listen(0, '127.0.0.1'); await once(upstream, 'listening'); t.after(() => new Promise(resolve => { upstream.closeAllConnections?.(); upstream.close(resolve); }));
   const f = fixture(t, { FIXTURE_PAUSE: 'true' }, { model: 'gpt-5-codex' });
   const credFile = join(f.root, 'codex-upstream.key');
   writeFileSync(credFile, 'codex-upstream-secret-1463', { mode: 0o600 });
