@@ -189,6 +189,45 @@ test('repository overview renders 6-dim SVG radar with unknown axis, supports go
     await page.getByTestId('caretaking-clear-dim-filter').click();
     await expect(findingsCard.locator('[data-finding-fingerprint]')).toHaveCount(2);
 
+    // 2b. Finding "与助手聊一聊": opens management assistant with multi-angle discussion prompt,
+    // NEVER triggers POST /overview/goals adoption and NEVER auto-sends a message (#1123).
+    await expect(findingsCard.locator('[data-action="finding-create-issue"]')).toHaveCount(0);
+    await expect(findingsCard.locator('[data-action="finding-chat-assistant"]')).toHaveCount(2);
+    const testingFindingBefore = findingsCard.locator('[data-finding-fingerprint="testing:hotspot-low-coverage:src/tasks/request.ts"]');
+    await expect(testingFindingBefore.locator('[data-action="finding-chat-assistant"]')).toHaveText('与助手聊一聊');
+
+    let autoAdoptGoalCount = 0;
+    let autoSentDiscussionCount = 0;
+    const trackFindingChat = req => {
+      const path = new URL(req.url()).pathname;
+      if (req.method() === 'POST' && path === '/api/repositories/101/overview/goals') {
+        autoAdoptGoalCount++;
+      }
+      if (req.method() === 'POST' && /\/api\/management\/conversations\/[^/]+\/messages/.test(path)) {
+        autoSentDiscussionCount++;
+      }
+    };
+    page.on('request', trackFindingChat);
+    await testingFindingBefore.locator('[data-action="finding-chat-assistant"]').click();
+    await expect(page).toHaveURL(/#\/projects\/101\/management$/);
+    const findingComposer = page.locator('#management-chat textarea');
+    await expect(findingComposer).toBeVisible({ timeout: 15000 });
+    await expect(findingComposer).toHaveValue(/热点调度文件缺少边界单测/);
+    await expect(findingComposer).toHaveValue(/testing:hotspot-low-coverage:src\/tasks\/request\.ts/);
+    await expect(findingComposer).toHaveValue(/src\/tasks\/request\.ts/);
+    await expect(findingComposer).toHaveValue(/测试完备度/);
+    await expect(findingComposer).toHaveValue(/暂未采纳为内部目标/);
+    await expect(findingComposer).toHaveValue(/不要擅自创建 Issue/);
+    expect(autoAdoptGoalCount).toBe(0);
+    expect(autoSentDiscussionCount).toBe(0);
+    page.off('request', trackFindingChat);
+
+    // Return to overview and verify the finding remained unadopted (open) and no goal was created
+    await page.goto(h.admin + '/#/projects/101/overview');
+    await expect(findingsCard).toBeVisible();
+    await expect(findingsCard.locator('[data-finding-fingerprint="testing:hotspot-low-coverage:src/tasks/request.ts"]')).toHaveCount(1);
+    await expect(page.getByTestId('caretaking-goals-card')).not.toContainText('热点调度文件缺少边界单测');
+
     // 3. Finding adopt -> goal appears; finding dismiss -> suppressed; milestone goal detail & link pin/exclude
     const docsFinding = findingsCard.locator('[data-finding-fingerprint="docs:stale-example:docs/README.md"]');
     await docsFinding.locator('[data-action="adopt-finding"]').click();
@@ -264,7 +303,9 @@ test('repository overview renders 6-dim SVG radar with unknown axis, supports go
     page.off('request', onReq);
     await page.clock.resume();
 
-    // 6. Narrow 390px responsive layout check (zero horizontal overflow & zero inline styles)
+    // 6. Narrow 390px responsive layout check (zero horizontal overflow & zero inline styles, with finding cards visible)
+    await findingsCard.locator('[data-finding-filter="all"]').click();
+    await expect(findingsCard.locator('[data-action="finding-chat-assistant"]')).toHaveCount(2);
     await page.setViewportSize({ width: 390, height: 844 });
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
     expect(await page.locator('.workspace-overview').evaluate(el => el.querySelectorAll('[style]').length)).toBe(0);
@@ -284,7 +325,8 @@ test('repository overview renders 6-dim SVG radar with unknown axis, supports go
     await page.getByTestId('caretaking-settings-form').getByRole('button', { name: '保存设置', exact: true }).click();
     await expect(page.locator('.overview-status-banner')).toContainText('已保存仓库概览目标分与看护设置');
 
-    // 8. Read-only viewer boundary: can read overview & radar, cannot see write buttons
+    // 8. Read-only viewer boundary: can read overview/radar and start read-only discussion with assistant,
+    // cannot see any write buttons (evaluate, settings, goals, adopt/snooze/dismiss/reopen, create Issue).
     await page.locator('#logout').click();
     await page.getByLabel('用户名', { exact: true }).fill('ov-ro-viewer');
     await page.getByLabel('密码', { exact: true }).fill(viewerPw);
@@ -295,8 +337,37 @@ test('repository overview renders 6-dim SVG radar with unknown axis, supports go
     await expect(page.getByTestId('caretaking-evaluate-now')).toHaveCount(0);
     await expect(page.getByTestId('caretaking-settings-toggle')).toHaveCount(0);
     await expect(page.getByTestId('caretaking-new-goal-btn')).toHaveCount(0);
-    await expect(page.locator('[data-action="adopt-finding"]')).toHaveCount(0);
     await expect(page.locator('[data-action="goal-create-issue"]')).toHaveCount(0);
+
+    const viewerFindingsCard = page.getByTestId('caretaking-findings-card');
+    await viewerFindingsCard.locator('[data-finding-filter="all"]').click();
+    await expect(viewerFindingsCard.locator('[data-action="adopt-finding"]')).toHaveCount(0);
+    await expect(viewerFindingsCard.locator('[data-action="snooze-finding"]')).toHaveCount(0);
+    await expect(viewerFindingsCard.locator('[data-action="dismiss-finding"]')).toHaveCount(0);
+    await expect(viewerFindingsCard.locator('[data-action="reopen-finding"]')).toHaveCount(0);
+    await expect(viewerFindingsCard.locator('[data-action="finding-create-issue"]')).toHaveCount(0);
+    await expect(viewerFindingsCard.locator('[data-action="finding-chat-assistant"]')).toHaveCount(2);
+
+    // Viewer clicking "与助手聊一聊" on an adopted finding lands on management assistant with goal_id context and zero writes
+    let viewerWriteCount = 0;
+    const trackViewerChat = req => {
+      const path = new URL(req.url()).pathname;
+      if (req.method() === 'POST' && (path === '/api/repositories/101/overview/goals' || /\/api\/management\/conversations\/[^/]+\/messages/.test(path))) {
+        viewerWriteCount++;
+      }
+    };
+    page.on('request', trackViewerChat);
+    await viewerFindingsCard
+      .locator('[data-finding-fingerprint="docs:stale-example:docs/README.md"] [data-action="finding-chat-assistant"]')
+      .click();
+    await expect(page).toHaveURL(/#\/projects\/101\/management$/);
+    const viewerComposer = page.locator('#management-chat textarea');
+    await expect(viewerComposer).toBeVisible({ timeout: 15000 });
+    await expect(viewerComposer).toHaveValue(/文档索引缺少仓库概览入口说明/);
+    await expect(viewerComposer).toHaveValue(new RegExp(adoptedGoalId));
+    await expect(viewerComposer).toHaveValue(/不要擅自创建 Issue/);
+    expect(viewerWriteCount).toBe(0);
+    page.off('request', trackViewerChat);
 
     expect(errors).toEqual([]);
     expect(cspViolations).toEqual([]);

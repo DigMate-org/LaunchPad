@@ -94,6 +94,125 @@ test('buildCaretakingIssuePrompt embeds goal id, deduplication rule, and backlin
   assert.match(prompt, /不要擅自在已有 Issue 下发评论/);
 });
 
+test('buildCaretakingFindingDiscussionPrompt builds multi-angle open discussion context without forcing adoption or Issue creation', () => {
+  const { buildCaretakingFindingDiscussionPrompt } = loadOverviewModule();
+
+  // 1. Unadopted open finding carries complete context, evidence, open discussion angles, and no-write guard
+  const openPrompt = buildCaretakingFindingDiscussionPrompt(
+    {
+      fingerprint: 'testing:hotspot-low-coverage:src/tasks/request.ts',
+      primary_ref: 'src/tasks/request.ts',
+      dimension: 'testing',
+      severity: 'high',
+      state: 'open',
+      title: '热点调度文件缺少边界单测',
+      detail: '近 30 天改动频繁，异常回退分支缺少隔离单元测试。',
+      suggestion: '针对续接轮次补充隔离边界单测。',
+      evidence: [
+        { kind: 'git_metric', ref: 'src/tasks/request.ts', note: '30 天改动 10 次' },
+        { kind: 'file', ref: 'test/st/src/tasks/request.test.mjs', note: '缺少异常恢复断言' },
+      ],
+    },
+    'agent-CI-Infra/bot',
+    { runId: 'run_42' },
+  );
+  assert.match(openPrompt, /agent-CI-Infra\/bot/);
+  assert.match(openPrompt, /热点调度文件缺少边界单测/);
+  assert.match(openPrompt, /测试完备度/);
+  assert.match(openPrompt, /高优先级/);
+  assert.match(openPrompt, /待处理（暂未采纳为内部目标）/);
+  assert.match(openPrompt, /testing:hotspot-low-coverage:src\/tasks\/request\.ts/);
+  assert.match(openPrompt, /primary_ref=`src\/tasks\/request\.ts`/);
+  assert.match(openPrompt, /评估运行：`run_42`/);
+  assert.match(openPrompt, /近 30 天改动频繁/);
+  assert.match(openPrompt, /针对续接轮次补充隔离边界单测/);
+  assert.match(openPrompt, /\[git_metric\] src\/tasks\/request\.ts — 30 天改动 10 次/);
+  assert.match(openPrompt, /不要一上来就创建 Issue 或采纳为内部目标/);
+  assert.match(openPrompt, /不要擅自创建 Issue、修改目标或发现状态/);
+  assert.match(openPrompt, /事实与影响面核实/);
+  assert.match(openPrompt, /根因与架构\/工程权衡/);
+  assert.match(openPrompt, /不同改进方案与优先级对比/);
+  assert.doesNotMatch(openPrompt, /在 GitHub 上直接创建一条清晰、可执行的 Issue/);
+
+  // 2. Adopted finding carries linked goal_id and goal title
+  const adoptedPrompt = buildCaretakingFindingDiscussionPrompt(
+    {
+      fingerprint: 'docs:stale-example:docs/README.md',
+      primary_ref: 'docs/README.md',
+      dimension: 'docs',
+      severity: 'medium',
+      state: 'adopted',
+      goal_id: 'gl_docs_99',
+      title: '文档索引缺少仓库概览入口说明',
+      detail: 'docs/README.md 尚未补充仓库概览入口。',
+      suggestion: '补充功能与设计索引链接。',
+      evidence: [],
+    },
+    'agent-CI-Infra/bot',
+    { dimensionLabel: '文档清晰度', goal: { id: 'gl_docs_99', title: '补齐概览文档索引' } },
+  );
+  assert.match(adoptedPrompt, /已采纳（已关联内部目标：gl_docs_99「补齐概览文档索引」）/);
+  assert.doesNotMatch(adoptedPrompt, /暂未采纳为内部目标/);
+  assert.doesNotMatch(adoptedPrompt, /核心证据：/);
+
+  // 3. Snoozed & dismissed states preserve snoozed_until and dismiss_reason
+  const snoozedPrompt = buildCaretakingFindingDiscussionPrompt(
+    {
+      fingerprint: 'dx:slow-script',
+      dimension: 'dx',
+      severity: 'low',
+      state: 'snoozed',
+      snoozed_until: '2026-12-20T00:00:00.000Z',
+      title: '本地初始化脚本耗时偏高',
+    },
+    '',
+  );
+  assert.match(snoozedPrompt, /本仓库/);
+  assert.match(snoozedPrompt, /已延后至 2026-12-20/);
+
+  const dismissedPrompt = buildCaretakingFindingDiscussionPrompt(
+    {
+      fingerprint: 'architecture:large-file',
+      dimension: 'architecture',
+      severity: 'medium',
+      state: 'dismissed',
+      dismiss_reason: '本季度暂不拆分该模块',
+      title: '单文件偏大',
+    },
+    'org/repo',
+  );
+  assert.match(dismissedPrompt, /已忽略/);
+  assert.match(dismissedPrompt, /忽略原因：本季度暂不拆分该模块/);
+
+  // 4. Long detail & excessive evidence list are bounded cleanly well below composer limit
+  const hugeEvidence = Array.from({ length: 10 }, (_, idx) => ({
+    kind: 'file',
+    ref: `src/mod-${idx}.ts:1-200`,
+    note: '说明'.repeat(200),
+  }));
+  const boundedPrompt = buildCaretakingFindingDiscussionPrompt(
+    {
+      fingerprint: 'security_hygiene:huge',
+      dimension: 'security_hygiene',
+      severity: 'high',
+      title: 'A'.repeat(400),
+      detail: 'B'.repeat(2500),
+      suggestion: 'C'.repeat(1200),
+      evidence: [null, {}, ...hugeEvidence],
+    },
+    'org/repo',
+  );
+  assert.match(boundedPrompt, /其余 4 条证据/);
+  assert.ok(boundedPrompt.length < 6000, `expected bounded prompt < 6000 chars, got ${boundedPrompt.length}`);
+  assert.doesNotMatch(boundedPrompt, /undefined|null/);
+
+  // 5. Missing/empty finding degrades gracefully without throwing
+  const emptyPrompt = buildCaretakingFindingDiscussionPrompt(null, null);
+  assert.match(emptyPrompt, /本仓库/);
+  assert.match(emptyPrompt, /未命名发现/);
+  assert.doesNotMatch(emptyPrompt, /undefined|null/);
+});
+
 test('overview static assets are wired into static/index.html and src/server.ts asset whitelist', () => {
   const html = readFileSync(new URL('../../../static/index.html', import.meta.url), 'utf8');
   const server = readFileSync(new URL('../../../src/server.ts', import.meta.url), 'utf8');

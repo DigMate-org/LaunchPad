@@ -17,7 +17,7 @@
   - 内置超级管理员专属设计样例页 `#/design` 用于令牌与组件视觉回归验证。
 - **仓库概览原生 SVG 视图与轮询隔离（`static/overview.js`、`static/overview/radar.js`、`static/overview/page.js`、`static/overview.css`）**：
   - `static/overview.js` 采用 `@console-modules` 清单组织，`static/overview/radar.js` 以零第三方依赖原生 SVG 绘制 6 维健康雷达与 12 次趋势折线（零内联 `style` 属性，完全使用 `shell.css` 令牌；`score === null` 维度绘为空心「未知」标记且跳过评分多边形顶点防拉零）。
-  - 项目首页 `#/projects/:id/overview` 默认进入「仓库概览」（原「角色视图」移至 `overview/roles`）；在概览页签下，后台 5 秒轮询严格仅调用 `GET /api/repositories/:id/overview/status`（纯 SQLite 索引读取、零磁盘 JSON IO），仅当 `latest_run_id`、`goals_revision` 或 `settings_revision` 变化时才刷新完整 `/overview`。点击「让管理助手创建 Issue」复用 `openManagementRequest(projectId, prompt)` 仅预填不自动发送。
+  - 项目首页 `#/projects/:id/overview` 默认进入「仓库概览」（原「角色视图」移至 `overview/roles`）；在概览页签下，后台 5 秒轮询严格仅调用 `GET /api/repositories/:id/overview/status`（纯 SQLite 索引读取、零磁盘 JSON IO），仅当 `latest_run_id`、`goals_revision` 或 `settings_revision` 变化时才刷新完整 `/overview`。发现卡片的「与助手聊一聊」通过 `buildCaretakingFindingDiscussionPrompt` 组装完整上下文与多层面讨论约束并调用 `openManagementRequest(projectId, prompt)`（不触发 `POST /overview/goals` 采纳写请求、仅预填不自动发送，与管理助手 `tasks.read` 讨论权限对齐，`tasks.write` 写动作独立门控）；目标卡片保留「让管理助手创建 Issue」/「让管理助手另建 Issue」（`buildCaretakingIssuePrompt` + `openManagementRequest` 仅预填不自动发送）。
 - **严格 CSP 下的安全 Markdown 与 Mermaid 渲染**：
   - 管理助手回复、项目知识 `.md`、提示词阅读视图与角色意见箱正文共用 Marked + DOMPurify 安全渲染路径（仅保留文档标签，移除脚本、内联事件、外链图片与危险协议链接；意见箱 `renderFeedbackMarkdown()` 额外将 `h1`–`h3` 降级为 `h4` 以保持详情页标题层级）。
   - Mermaid 图表采用固定版本 `@mermaid-js/tiny`（`securityLevel: 'strict'`，禁止 `foreignObject` 与 `%%{init}%%` 覆写），渲染出的 SVG 再经 DOMPurify 清洗全部 `<style>`、`href` 与可导航链接，样式全部走 `static/diagrams.css` 令牌，严格遵守控制台无内联样式/脚本的 CSP。

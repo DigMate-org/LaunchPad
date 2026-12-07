@@ -218,17 +218,8 @@ function createCaretakingOverviewController({
     }
   }
 
-  async function handleAdoptFinding(finding, { openAssistant = false } = {}) {
+  async function handleAdoptFinding(finding) {
     if (state.submitting) return;
-    const repoName = state.data?.repository_full_name || '';
-    // If finding is already adopted and linked to an existing goal, jump directly when opening assistant.
-    if (openAssistant && finding.goal_id) {
-      const existingGoal = (state.data?.goals || []).find(g => g.id === finding.goal_id) || { id: finding.goal_id, title: finding.title };
-      if (typeof openManagementRequest === 'function') {
-        await openManagementRequest(repositoryId, buildCaretakingIssuePrompt(existingGoal, repoName));
-      }
-      return;
-    }
     state.submitting = true;
     render();
     try {
@@ -243,11 +234,6 @@ function createCaretakingOverviewController({
         source_evidence: Array.isArray(finding.evidence) ? finding.evidence : [],
       });
       if (!alive()) return;
-      if (openAssistant && typeof openManagementRequest === 'function') {
-        // #1123: prefill composer only; never auto-send without human confirmation.
-        await openManagementRequest(repositoryId, buildCaretakingIssuePrompt(res.goal, repoName));
-        return;
-      }
       setFeedback('info', res.created ? `已采纳为内部改进目标「${res.goal.title}」。` : `该发现已关联到目标「${res.goal.title}」。`);
       await loadFull({ preserveFeedback: true });
     } catch (err) {
@@ -257,6 +243,27 @@ function createCaretakingOverviewController({
     } finally {
       state.submitting = false;
       if (alive()) render();
+    }
+  }
+
+  async function handleDiscussFinding(finding, dimNameMap) {
+    if (state.submitting || typeof openManagementRequest !== 'function') return;
+    const repoName = state.data?.repository_full_name || '';
+    const goal = finding.goal_id
+      ? (state.data?.goals || []).find(g => g.id === finding.goal_id) || { id: finding.goal_id }
+      : null;
+    const prompt = buildCaretakingFindingDiscussionPrompt(finding, repoName, {
+      dimensionLabel: dimNameMap?.[finding.dimension] || finding.dimension || '',
+      runId: state.data?.latest_run?.id ?? null,
+      goal,
+    });
+    try {
+      // #1123: prefill composer only; never auto-adopt as a goal or auto-send without human confirmation.
+      await openManagementRequest(repositoryId, prompt);
+    } catch (err) {
+      if (!alive()) return;
+      if (typeof onRevoke === 'function' && onRevoke(err)) return;
+      setFeedback('error', `打开管理助手失败：${readErrorText(err)}`);
     }
   }
 
@@ -753,22 +760,26 @@ function createCaretakingOverviewController({
         item.append(ul);
       }
 
+      const actions = element('div', '', 'overview-item-actions');
+      if (typeof openManagementRequest === 'function') {
+        const chatBtn = button('与助手聊一聊', () => void handleDiscussFinding(finding, dimNameMap), 'quiet');
+        chatBtn.disabled = state.submitting;
+        chatBtn.dataset.action = 'finding-chat-assistant';
+        actions.append(chatBtn);
+      }
+
       if (perms.can_write_tasks) {
-        const actions = element('div', '', 'overview-item-actions');
         if (finding.state !== 'adopted') {
-          const adoptBtn = button('采纳为内部目标', () => void handleAdoptFinding(finding, { openAssistant: false }), 'quiet');
+          const adoptBtn = button('采纳为内部目标', () => void handleAdoptFinding(finding), 'quiet');
           adoptBtn.disabled = state.submitting;
           adoptBtn.dataset.action = 'adopt-finding';
           actions.append(adoptBtn);
         }
-        const issueBtn = button('让管理助手创建 Issue', () => void handleAdoptFinding(finding, { openAssistant: true }), 'quiet');
-        issueBtn.disabled = state.submitting;
-        issueBtn.dataset.action = 'finding-create-issue';
-        actions.append(issueBtn);
 
         if (isSuppressed) {
           const reopenBtn = button('重新打开', () => void handleFindingState(finding, { state: 'open' }, '已将该发现重新标记为待处理。'), 'quiet');
           reopenBtn.disabled = state.submitting;
+          reopenBtn.dataset.action = 'reopen-finding';
           actions.append(reopenBtn);
         } else {
           const snoozeBtn = button('延后 14 天', () => {
@@ -787,32 +798,32 @@ function createCaretakingOverviewController({
           dismissBtn.dataset.action = 'dismiss-finding';
           actions.append(dismissBtn);
         }
-        item.append(actions);
+      }
+      if (actions.childElementCount) item.append(actions);
 
-        if (state.dismissingFingerprint === finding.fingerprint) {
-          const dForm = element('form', '', 'overview-inline-form');
-          const reasonLbl = element('label', '忽略原因（可选）');
-          const reasonInp = document.createElement('input');
-          reasonInp.type = 'text';
-          reasonInp.maxLength = 500;
-          reasonInp.placeholder = '例如：本季度暂不拆分该模块';
-          reasonLbl.append(reasonInp);
-          const dActions = element('div', '', 'overview-item-actions');
-          const confirmBtn = element('button', '确认忽略', 'btn-primary');
-          confirmBtn.type = 'submit';
-          const cancelBtn = button('取消', () => { state.dismissingFingerprint = null; render(); }, 'quiet');
-          dActions.append(confirmBtn, cancelBtn);
-          dForm.append(reasonLbl, dActions);
-          dForm.addEventListener('submit', e => {
-            e.preventDefault();
-            void handleFindingState(
-              finding,
-              { state: 'dismissed', dismiss_reason: reasonInp.value.trim() || null },
-              '已忽略该发现；后续评估将保持静默（若问题显著恶化将自动升级重提）。',
-            );
-          });
-          item.append(dForm);
-        }
+      if (perms.can_write_tasks && state.dismissingFingerprint === finding.fingerprint) {
+        const dForm = element('form', '', 'overview-inline-form');
+        const reasonLbl = element('label', '忽略原因（可选）');
+        const reasonInp = document.createElement('input');
+        reasonInp.type = 'text';
+        reasonInp.maxLength = 500;
+        reasonInp.placeholder = '例如：本季度暂不拆分该模块';
+        reasonLbl.append(reasonInp);
+        const dActions = element('div', '', 'overview-item-actions');
+        const confirmBtn = element('button', '确认忽略', 'btn-primary');
+        confirmBtn.type = 'submit';
+        const cancelBtn = button('取消', () => { state.dismissingFingerprint = null; render(); }, 'quiet');
+        dActions.append(confirmBtn, cancelBtn);
+        dForm.append(reasonLbl, dActions);
+        dForm.addEventListener('submit', e => {
+          e.preventDefault();
+          void handleFindingState(
+            finding,
+            { state: 'dismissed', dismiss_reason: reasonInp.value.trim() || null },
+            '已忽略该发现；后续评估将保持静默（若问题显著恶化将自动升级重提）。',
+          );
+        });
+        item.append(dForm);
       }
 
       list.append(item);

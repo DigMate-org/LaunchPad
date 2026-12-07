@@ -370,6 +370,124 @@ function renderHealthTrendSvg(trend, options = {}) {
   return svg;
 }
 
+const CARETAKING_SEVERITY_LABELS = {
+  high: '高优先级',
+  medium: '中优先级',
+  low: '低优先级',
+};
+
+const CARETAKING_FINDING_STATE_LABELS = {
+  open: '待处理',
+  adopted: '已采纳',
+  snoozed: '已延后',
+  dismissed: '已忽略',
+  resolved: '已解决',
+};
+
+function clipPromptText(value, maxLen) {
+  const text = String(value ?? '').replace(/\r\n/g, '\n').trim();
+  if (!text) return '';
+  if (text.length <= maxLen) return text;
+  return `${text.slice(0, Math.max(1, maxLen - 1)).trimEnd()}…`;
+}
+
+/**
+ * Builds the prefilled management assistant prompt for open multi-angle discussion about a caretaking finding.
+ * Strictly prefill-only (#1123): never auto-adopts as a goal and never auto-sends without human confirmation.
+ */
+function buildCaretakingFindingDiscussionPrompt(finding, repoFullName, options = {}) {
+  const repoLabel = repoFullName ? `仓库 ${repoFullName}` : '本仓库';
+  const title = clipPromptText(finding?.title, 200) || '未命名发现';
+  const dimKey = String(finding?.dimension || '').trim();
+  const dimensionLabel = clipPromptText(
+    options?.dimensionLabel
+      || CARETAKING_RADAR_DIMENSIONS.find(d => d.key === dimKey)?.name
+      || dimKey,
+    60,
+  );
+  const sevKey = String(finding?.severity || '').trim();
+  const severityLabel = CARETAKING_SEVERITY_LABELS[sevKey] || sevKey || '未标注';
+
+  const rawState = String(finding?.state || 'open').trim() || 'open';
+  const snoozedUntil = typeof finding?.snoozed_until === 'string' && finding.snoozed_until.trim()
+    ? finding.snoozed_until.trim().slice(0, 10)
+    : '';
+  const stateBase = rawState === 'snoozed' && snoozedUntil
+    ? `已延后至 ${snoozedUntil}`
+    : (CARETAKING_FINDING_STATE_LABELS[rawState] || rawState);
+
+  const goalId = clipPromptText(finding?.goal_id || options?.goal?.id, 80);
+  const goalTitle = clipPromptText(options?.goal?.title, 120);
+  const stateLabel = goalId
+    ? `${stateBase}（已关联内部目标：${goalId}${goalTitle ? `「${goalTitle}」` : ''}）`
+    : (rawState === 'adopted' ? stateBase : `${stateBase}（暂未采纳为内部目标）`);
+
+  const fingerprint = clipPromptText(finding?.fingerprint, 200);
+  const primaryRef = clipPromptText(finding?.primary_ref, 200);
+  const runId = clipPromptText(options?.runId, 80);
+  const detail = clipPromptText(finding?.detail, 1000);
+  const suggestion = clipPromptText(finding?.suggestion, 600);
+  const dismissReason = clipPromptText(finding?.dismiss_reason, 300);
+
+  const metaParts = [];
+  if (dimensionLabel) metaParts.push(`维度：${dimensionLabel}`);
+  metaParts.push(`严重级别：${severityLabel}`);
+
+  const idParts = [];
+  if (fingerprint) idParts.push(`fingerprint=\`${fingerprint}\``);
+  if (primaryRef) idParts.push(`primary_ref=\`${primaryRef}\``);
+  if (runId) idParts.push(`评估运行：\`${runId}\``);
+
+  const lines = [
+    `我想针对${repoLabel}「仓库概览 → 发现与改进建议」中的这条发现，和你展开多层面开放讨论：`,
+    `- 标题：${title}`,
+    `- ${metaParts.join('｜')}`,
+    `- 当前状态：${stateLabel}`,
+  ];
+  if (idParts.length) lines.push(`- 定位标识：${idParts.join('，')}`);
+  if (detail) lines.push(`- 问题描述：${detail}`);
+  if (suggestion) lines.push(`- 评估建议：${suggestion}`);
+  if (dismissReason) lines.push(`- 忽略原因：${dismissReason}`);
+
+  const rawEvidence = Array.isArray(finding?.evidence) ? finding.evidence : [];
+  const validEvidence = rawEvidence
+    .map(ev => {
+      if (!ev || typeof ev !== 'object') return null;
+      const kind = clipPromptText(ev.kind, 40);
+      const ref = clipPromptText(ev.ref, 180);
+      const note = clipPromptText(ev.note, 240);
+      if (!kind && !ref && !note) return null;
+      const head = kind && ref ? `[${kind}] ${ref}` : (ref || (kind ? `[${kind}]` : ''));
+      return head && note ? `${head} — ${note}` : (head || note);
+    })
+    .filter(Boolean);
+  if (validEvidence.length) {
+    const maxEvidence = 6;
+    lines.push('- 核心证据：');
+    for (const item of validEvidence.slice(0, maxEvidence)) {
+      lines.push(`  - ${item}`);
+    }
+    if (validEvidence.length > maxEvidence) {
+      lines.push(`  - ……其余 ${validEvidence.length - maxEvidence} 条证据可通过 management_query 读取最新评估快照查看。`);
+    }
+  }
+
+  lines.push(
+    '',
+    '请结合本仓库最新代码、历史背景与「仓库概览」评估记录（可按需调用只读查询如 management_query 的 get_repo_overview / get_caretaking_run 或代码检索），不要一上来就创建 Issue 或采纳为内部目标，先和我一起从多个层面讨论这个话题：',
+    '1. 事实与影响面核实：对照最新代码与现状，这条发现是否仍然成立、真实影响范围和触发场景是什么；',
+    '2. 根因与架构/工程权衡：问题背后的设计或工程原因是什么，是否存在刻意取舍、历史约束或连带风险；',
+    '3. 不同改进方案与优先级对比：有哪些不同层面的应对思路（例如局部修复、架构调整、补齐测试/文档、流程或门禁改进，或暂不处理），各自投入产出与优先级如何；',
+    '4. 后续动作判断：讨论清楚后再由我决定是否采纳为内部目标、延后/忽略、拆解落地步骤，或创建 GitHub Issue。',
+    '',
+    '约定：在我明确同意之前，不要擅自创建 Issue、修改目标或发现状态，也不要执行任何写操作。请先给出你的初步核查判断和几个值得深入讨论的切入点。',
+    '',
+    '我想先重点聊的角度（可补充或直接发送）：',
+  );
+
+  return lines.join('\n');
+}
+
 /**
  * Builds the Design Doc §4.2 prefilled management assistant prompt for creating an Issue from a goal.
  * Strictly prefill-only (#1123): never auto-sent without the user pressing Send.
