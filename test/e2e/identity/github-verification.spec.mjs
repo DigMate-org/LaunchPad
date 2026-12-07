@@ -168,7 +168,7 @@ test('核验进度读取连续失败时按指数退避、显示失败提示，�
     // A hidden tab reads nothing at all, and coming back reads at once instead of waiting out a delay.
     await page.evaluate(() => { Object.defineProperty(document, 'hidden', { configurable: true, get: () => true }); document.dispatchEvent(new Event('visibilitychange')); });
     const hidden = await count();
-    await page.clock.runFor(60000); await page.waitForTimeout(200); expect(await count()).toBe(hidden);
+    await page.clock.runFor(60000); await page.evaluate(() => Promise.resolve()); expect(await count()).toBe(hidden);
     await page.evaluate(() => { delete document.hidden; document.dispatchEvent(new Event('visibilitychange')); });
     await expect.poll(count).toBe(hidden + 1);
     expect(errors).toEqual([]);

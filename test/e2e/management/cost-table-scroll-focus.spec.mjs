@@ -3,6 +3,7 @@ import { rmSync } from 'node:fs';
 import { harness, setup, account, repository, testPassword } from '../../fixtures/helpers.mjs';
 import { metricTask, usageRequest } from '../../fixtures/metrics-fixtures.mjs';
 import { identityFixture } from '../../fixtures/identity-fixture.mjs';
+import { nextFrames } from '../helpers/settle.mjs';
 
 // #904: at 390px a cost table is 520px wide inside a ~342px column, so it scrolls sideways. A bare `div` that scrolls
 // is unreachable: axe reports `scrollable-region-focusable`, and a keyboard user never sees the right-hand columns.
@@ -78,8 +79,13 @@ test('the cost tables that scroll at 390 are reachable, named, and measured agai
 
     // 390: the wide tables overflow, so each one is a reachable, named group.
     await page.setViewportSize({ width: 390, height: 844 });
-    await page.waitForTimeout(150);
-    const narrow = assertBoxes(await boxes(page, '#costs-panel'), 'costs at 390');
+    await nextFrames(page, 2);
+    let narrow;
+    await expect.poll(async () => {
+      narrow = await boxes(page, '#costs-panel');
+      return narrow.filter(box => box.overflow && box.visible).every(box => box.tabindex === '0') && narrow.some(box => box.overflow && box.visible);
+    }).toBe(true);
+    assertBoxes(narrow, 'costs at 390');
     expect(narrow.filter(box => box.overflow && box.visible).length).toBeGreaterThan(0);
 
     // Tab reaches the first scroll box, the site focus ring is drawn, and the arrow key really scrolls it.
@@ -93,16 +99,21 @@ test('the cost tables that scroll at 390 are reachable, named, and measured agai
     });
     expect(scrolled.right, 'the focused box can scroll').toBe(true);
     await page.keyboard.press('ArrowRight');
-    await page.waitForTimeout(200);
-    expect(await page.evaluate(() => document.activeElement.scrollLeft), 'the arrow key scrolls the focused table').toBeGreaterThan(scrolled.before);
+    await expect.poll(() => page.evaluate(() => document.activeElement.scrollLeft), { message: 'the arrow key scrolls the focused table' }).toBeGreaterThan(scrolled.before);
 
     // A table inside a closed fold is measured when the fold opens, not once at load.
     const folds = page.locator('#costs-panel details');
     const folded = await folds.count();
     expect(folded, 'the cost page has its daily-detail folds').toBeGreaterThan(0);
     for (let index = 0; index < folded; index++) await folds.nth(index).locator(':scope > summary').click();
-    await page.waitForTimeout(200);
-    const opened = assertBoxes(await boxes(page, '#costs-panel'), 'costs at 390 with the folds open');
+    await nextFrames(page, 2);
+    let opened;
+    await expect.poll(async () => {
+      opened = await boxes(page, '#costs-panel');
+      const inside = await page.locator('#costs-panel details .cost-table-scroll').evaluateAll(nodes => nodes.map(node => node.scrollWidth > node.clientWidth && node.getAttribute('tabindex') === '0'));
+      return inside.some(Boolean) && opened.filter(box => box.visible).every(box => box.overflow ? box.tabindex === '0' : box.tabindex === null);
+    }).toBe(true);
+    assertBoxes(opened, 'costs at 390 with the folds open');
     const insideFold = await page.locator('#costs-panel details .cost-table-scroll').evaluateAll(nodes => nodes.map(node => node.scrollWidth > node.clientWidth && node.getAttribute('tabindex') === '0'));
     expect(insideFold.some(Boolean), 'a table revealed by a fold is reachable').toBe(true);
     expect(opened.filter(box => box.overflow && box.visible).length).toBeGreaterThan(0);
@@ -135,13 +146,23 @@ test('the storage tables that scroll at 390 are reachable and named, and a table
 
     // 1440: a table that fits keeps no Tab stop of its own.
     await page.setViewportSize({ width: 1440, height: 1000 });
-    await page.waitForTimeout(200);
-    assertBoxes(await boxes(page, '#settings-panel'), 'storage at 1440');
+    await nextFrames(page, 2);
+    let wideBoxes;
+    await expect.poll(async () => {
+      wideBoxes = await boxes(page, '#settings-panel');
+      return wideBoxes.filter(box => box.visible).every(box => box.overflow ? box.tabindex === '0' : box.tabindex === null);
+    }).toBe(true);
+    assertBoxes(wideBoxes, 'storage at 1440');
 
     // 390: the storage tables are 520px wide in a ~342px column; the ones that overflow are reachable and named.
     await page.setViewportSize({ width: 390, height: 844 });
-    await page.waitForTimeout(200);
-    const narrow = assertBoxes(await boxes(page, '#settings-panel'), 'storage at 390');
+    await nextFrames(page, 2);
+    let narrow;
+    await expect.poll(async () => {
+      narrow = await boxes(page, '#settings-panel');
+      return narrow.some(box => box.overflow && box.visible) && narrow.filter(box => box.visible).every(box => box.overflow ? box.tabindex === '0' : box.tabindex === null);
+    }).toBe(true);
+    assertBoxes(narrow, 'storage at 390');
     expect(narrow.filter(box => box.overflow && box.visible).length, 'the storage tables overflow at 390').toBeGreaterThan(0);
     const reachable = await page.locator('#settings-panel .storage-projects[tabindex="0"]').count();
     expect(reachable, 'a scrolling storage table is a Tab stop').toBeGreaterThan(0);

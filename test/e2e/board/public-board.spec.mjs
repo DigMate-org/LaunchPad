@@ -1,4 +1,5 @@
 import { test, expect } from '@playwright/test';
+import { nextFrames } from '../helpers/settle.mjs';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { calendarRuns, publicBoardFixture, scheduledNightly } from '../../fixtures/public-board-fixtures.mjs';
@@ -15,10 +16,10 @@ test('public dashboard and repository board show generic data without console lo
   const capture = async (name, focus) => {
     for (const [width, height] of [[1440, 900], [390, 844]]) {
       await page.setViewportSize({ width, height });
-      // Charts are drawn again at the new width shortly after a resize.
-      await page.waitForTimeout(400);
+      // Charts are drawn again at the new width on the animation frame after a resize.
+      await nextFrames(page, 2);
       if (focus) await focus.scrollIntoViewIfNeeded();
-      expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `${name} ${width}`).toBe(true);
+      await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), { message: `${name} ${width}` }).toBe(true);
     }
     await page.setViewportSize({ width: 1440, height: 900 });
   };
@@ -753,8 +754,8 @@ test('custom static-site tabs support zero-intrusive ResizeObserver auto-height,
 
     for (const [width, height] of [[1440, 900], [390, 844]]) {
       await page.setViewportSize({ width, height });
-      await page.waitForTimeout(200);
-      expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `static-tab-${width}`).toBe(true);
+      await nextFrames(page, 2);
+      await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), { message: `static-tab-${width}` }).toBe(true);
     }
     await page.setViewportSize({ width: 1440, height: 900 });
 

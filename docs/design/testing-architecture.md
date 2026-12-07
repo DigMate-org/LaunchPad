@@ -21,9 +21,11 @@
 
 ### 1. UT / ST 测试集并行模型
 
-- **集内串行、集间并行**：默认每个 `test/ut/**/*.test.mjs` 与 `test/st/**/*.test.mjs` 文件自成一个测试集，各自运行在独立的 `node --test --test-concurrency=1` 子进程中；确需共享状态的多文件通过文件头 `// test-set: <name> <reason>` 合并为同一集。
-- **进程级资源隔离**：`test-sets.mjs` 为每个测试集分配独立 `.tmp/tests-*/<set>/` 下的 `TMPDIR` 与 `HOME`，清掉 `XDG_*` 与 `TMP`/`TEMP` 环境变量。用例内部遵循：临时目录用 `mkdtempSync(join(tmpdir(), '<prefix>-'))` 并在 `t.after` 清理、HTTP 监听 `127.0.0.1` 随机端口 `listen(0)`、宿主机 runner 工作区使用 `randomWorkspaceId()`。
-- **集级墙钟上限**：`test-sets.mjs` 给每个集一个墙钟上限（`BOT_TEST_SET_TIMEOUT`，默认 1800 秒，高于 CI 与繁忙本机上最慢的健康集），到点对该集进程树先发 `SIGTERM`、宽限 10 秒后 `SIGKILL`，记为失败并继续其余集；运行器收到 `SIGINT`/`SIGTERM` 时同样结束整棵进程树。CI 的 `npm test` 步骤外层还有 `timeout --signal=KILL 1500`，默认 1800 秒会被它抢先，所以 `checks.yml` 在该步骤把 `BOT_TEST_SET_TIMEOUT` 设为 900 秒（高于 CI 最慢健康集 `codex-harness` 的 342 秒）；本机默认仍是 1800 秒。上限从每个集自己启动时起算，所以开跑后 590 秒内启动的集挂住时，失败行会在整步被杀之前打出来（近期 merge-group 运行里所有集都在 470 秒内启动）；更晚启动的集仍会先撞上外层 `SIGKILL`。上限加在整集进程上而不用 Node 的 `--test-timeout`：后者传给 `node --test` 时按整个文件计时，会截断用例各自写了更长 `timeout`、但合计更久的文件。
+- **集内串行、集间并行与默认并发封顶**：默认每个 `test/ut/**/*.test.mjs` 与 `test/st/**/*.test.mjs` 文件自成一个测试集，各自运行在独立的 `node --test --test-concurrency=1` 子进程中；确需共享状态的多文件通过文件头 `// test-set: <name> <reason>` 合并为同一集。`test-sets.mjs` 默认并行度封顶为 `Math.min(availableParallelism(), 8)`（仍可通过 `--jobs` / `BOT_TEST_JOBS` 显式覆盖），且在无本地 `.tmp/test-set-durations.json`、未传 `--shard` 时依然优先按 `test-set-weights.json` 从重到轻调度，避免多核测试机并发雪崩或重集落到队尾拉长墙钟。
+- **进程级资源隔离与逃逸进程清理**：`test-sets.mjs` 为每个测试集分配独立 `.tmp/tests-*/<set>/` 下的 `TMPDIR` 与 `HOME`，清掉 `XDG_*` 与 `TMP`/`TEMP` 环境变量，并在集结束、超时或收到中止信号时按进程组及环境变量（携带该集 `TMPDIR`/`HOME` 的 `PPID=1` 逃逸子进程）回收整棵进程树。用例内部遵循：临时目录用 `mkdtempSync(join(tmpdir(), '<prefix>-'))` 并在 `t.after` 清理、HTTP 监听 `127.0.0.1` 随机端口 `listen(0)`、宿主机 runner 工作区使用 `randomWorkspaceId()`。
+- **回环测试默认关闭真实限速硬睡**：生产环境由 `src/github/pacer.ts` 强制 GitHub 写操作间隔（默认 1.5s）与滑窗限流；测试集运行器（`test-sets.mjs`）与 Playwright E2E 启动器默认注入 `BOT_GITHUB_PACING_DISABLED=1`，令回环假 GitHub 不再执行真实墙钟睡眠，同时保留 `github-pacer`、`review-pacing-and-throttling` 等专项测试显式注入时钟与窗口配置验证生产限流行为。
+- **常驻本地 Runner 复用与单次协议边界**：`LocalManager` 与 `createDirectLocalRunner` 通过 `LocalRunnerWorker`（`src/projects/local-runner-worker.ts`）按工作区复用剥离了控制面凭据环境的常驻 `runner/runner.mjs --loop` 子进程，消除高频本地命令/工具调用的进程冷启动开销，空闲后自动退出并在 `close()`/`recover()` 清理；单次 `runner/runner.mjs --stdin` 冷启动边界通过 `{ oneshot: true }` / `BOT_LOCAL_RUNNER_ONESHOT=1` 及 `test/ut/runner/local-runner-worker.test.mjs` 持续覆盖。
+- **集级墙钟上限**：`test-sets.mjs` 给每个集一个墙钟上限（`BOT_TEST_SET_TIMEOUT`，默认 1800 秒，高于 CI 与繁忙本机上最慢的健康集），到点对该集进程树先发 `SIGTERM`、宽限 10 秒后 `SIGKILL`，记为失败并继续其余集；运行器收到 `SIGINT`/`SIGTERM` 时同样结束整棵进程树。CI 的 `npm test` 步骤外层还有 `timeout --signal=KILL 1500`，默认 1800 秒会被它抢先，所以 `checks.yml` 在该步骤把 `BOT_TEST_SET_TIMEOUT` 设为 900 秒（原巨型串行 ST 集拆分并接入常驻本地 Runner 后，最慢健康单集已压低至约 130 秒量级）；本机默认仍是 1800 秒。上限从每个集自己启动时起算，所以开跑后 590 秒内启动的集挂住时，失败行会在整步被杀之前打出来；更晚启动的集仍会先撞上外层 `SIGKILL`。上限加在整集进程上而不用 Node 的 `--test-timeout`：后者传给 `node --test` 时按整个文件计时，会截断用例各自写了更长 `timeout`、但合计更久的文件。
 - **回环外网络硬拦截**：`test-network-guard.mjs` 通过 `NODE_OPTIONS=--import=...` 注入每个测试集子进程，拦截任何回环外 TCP 连接并记入集日志，即便被测代码吞掉错误也会判该集失败。
 - **真实 Pi SDK 一致性**：CI 预先安装 `runner/` 依赖并传 `BOT_REQUIRE_PI=1` 强制零 `skip`；本地全量复现 CI 用例集合时须先执行 `npm ci --prefix runner --omit=dev --ignore-scripts` 并携带 `BOT_REQUIRE_PI=1`。
 
@@ -31,7 +33,7 @@
 
 - `.github/workflows/checks.yml` 将 UT/ST 拆为 2 个独立 runner（`BOT_TEST_SHARD=1/2`、`2/2`，每台固定 `BOT_TEST_JOBS=4`），基于仓内签入的 `test/framework/test-set-weights.json` 做确定性贪心负载均衡（本地 `.tmp/test-set-durations.json` 只影响启动顺序，绝不改变分片成员）。
 - 汇总作业 `unit` 运行 `node test/framework/unit-shards.mjs merge .tmp/unit-shards`，强校验两片在同一 `planHash`/`corpusHash`/`revision` 下互斥、全覆盖、零失败、零取消。
-- E2E 由 `test/e2e/playwright.config.mjs` 按 spec 文件级并行（文件内串行、文件间共享本机 worker 池，CI 上为 4 workers）。
+- E2E 由 `test/e2e/playwright.config.mjs` 按 spec 文件级并行（文件内串行、文件间共享本机 worker 池，默认并行度封顶 `Math.min(availableParallelism(), 4)`，支持 `--workers` / `BOT_E2E_WORKERS` 覆盖），并将单次运行的 `TMPDIR`/`TMP`/`TEMP` 隔离在 `.tmp/e2e-tmp/` 下，由 `test/e2e/global-teardown.mjs` 结束时回收，避免向宿主机 `/tmp` 泄漏临时目录。
 
 ## 防止测试架构腐化的五条设计红线
 
@@ -50,7 +52,7 @@
 - 仅在测试确实对视觉输出或下载产物做程序化断言时，才允许写入测试自有临时目录并在结束时清理。
 
 ### 4. 主动规避四类慢测试反模式
-- **多秒真实 `waitForTimeout` 死等**：轮询间隔、退避重试与超时提示在 E2E 中应使用 Playwright `page.clock.install()` + `page.clock.runFor(...)`（配合 `waitForResponse` 等显式事件同步，防止异步竞态），或下沉到 `test/ut/static/` 用受控时钟验证；不得用 5–15 秒真实睡眠硬等定时器触发。
+- **固定时长 `waitForTimeout` 死等**：禁止在 `test/e2e/` 中使用 `page.waitForTimeout(...)`。轮询间隔、退避重试与超时提示应使用 Playwright `page.clock.install()` + `page.clock.runFor(...)`（配合 `waitForResponse` 等显式事件同步，防止异步竞态）或在 `test/ut/static/` 用受控时钟验证；视口缩放、滚动或重绘等待使用 `test/e2e/helpers/settle.mjs` 的 `nextFrames(page)` 配合 `expect.poll(...)` 同步真实渲染帧与目标断言。
 - **大循环串行 HTTP 造数**：需要数十/上百条前置数据时（如跨页分页、超出目录首屏上限），通过单次 `store.transaction(...)` 批量写入 SQLite，而非在 `for` 循环中串行发上百次 HTTP 请求与 fsync。
 - **无收益的后端 × 入口完整笛卡尔积**：多 Harness 后端（`pi`、Codex、Claude Code 等）与多业务入口组合测试时，采用覆盖矩阵——所有业务入口都在轻量的脚本化驱动（`test/fixtures/scripted-driver.mjs`）上验证接线与契约，重型后端（尤其需冷启动真实 SDK 的 `pi`）只覆盖有差异的代表性入口（如单角色与团队委派各一），不盲目铺满全乘积。
 - **与行为测试重复的易碎源码正则**：跨文件架构红线守卫（如禁止直接插值 `err.message`、设计令牌单源声明、工作流超时上限）属于高价值静态检查；但针对单文件局部实现细节（具体变量名、三元表达式写法）的正则断言若已有同文件真实 DOM/行为测试覆盖，应直接移除，避免重构即误报。

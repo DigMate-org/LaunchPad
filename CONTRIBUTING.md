@@ -60,9 +60,10 @@ npm run test:e2e
 常用定向运行方式：
 
 - 运行单个测试文件：`npm test -- test/st/src/channels/channel-setup.test.mjs`
-- 调整并行度：`npm test -- --jobs 4` 或 `BOT_TEST_JOBS=4`
-- 单个测试集默认最多运行 1800 秒，到点先 `SIGTERM`、10 秒后 `SIGKILL`（连同它拉起的进程），该集记为失败，其余集照常运行；机器很忙或调试挂住的集时用 `BOT_TEST_SET_TIMEOUT=<秒>` 调整。本机默认仍是 1800 秒；CI 的 `npm test` 把它设为 900 秒，让开跑后 590 秒内启动的集挂住时，能在外层 1500 秒的 `timeout --signal=KILL` 之前被点名。
-- 仅运行单个 E2E spec：`npm run test:e2e -- test/e2e/console/console-shell.spec.mjs`
+- 调整并行度：`npm test -- --jobs 4` 或 `BOT_TEST_JOBS=4`（默认上限为 `min(CPU 核数, 8)`；E2E 默认上限为 `min(CPU 核数, 4)`，可用 `BOT_E2E_WORKERS` 或 `--workers` 调整）
+- 回环测试默认注入 `BOT_GITHUB_PACING_DISABLED=1` 关闭 GitHub 写限速的 1.5s 真实睡眠；需要验证真实 `runner.mjs --stdin` 单次子进程冷启动路径时可传 `BOT_LOCAL_RUNNER_ONESHOT=1`。
+- 单个测试集默认最多运行 1800 秒，到点先 `SIGTERM`、10 秒后 `SIGKILL`（连同它拉起及逃逸的进程），该集记为失败，其余集照常运行；机器很忙或调试挂住的集时用 `BOT_TEST_SET_TIMEOUT=<秒>` 调整。本机默认仍是 1800 秒；CI 的 `npm test` 把它设为 900 秒，让开跑后 590 秒内启动的集挂住时，能在外层 1500 秒的 `timeout --signal=KILL` 之前被点名。
+- 仅运行单个 E2E spec：`npm run test:e2e -- test/e2e/console/console-shell.spec.mjs`（E2E 临时文件自动隔离在 `.tmp/e2e-tmp/` 并在结束后清理）
 
 ### 测试分层与编写约定
 
@@ -83,7 +84,7 @@ npm run test:e2e
 4. **保持 E2E 精简高效与架构不腐化**（完整设计原则见 [`docs/design/testing-architecture.md`](docs/design/testing-architecture.md)）：
    - 优先按业务主题归并回归用例并复用夹具，避免“一 Issue 一文件”式的单用例微 E2E 碎片化；与 `test/ut/static/` 重复的纯文案/错误码矩阵留在 UT。
    - 不在长期提交的 E2E 用例中保留无断言的 `page.screenshot(...)` 验收截图或 `evidence.json` 写盘（PR 贴图应在独立验证时采集并按规范附在 PR 描述或评论中）。
-   - 轮询与定时等待优先使用 Playwright `page.clock` 推进虚拟时钟或在 `test/ut/static/` 测状态机，避免多秒真实 `page.waitForTimeout(...)` 死等；批量造数优先走 SQLite 事务而非大循环串行 HTTP 请求；多后端组合测试使用覆盖矩阵而非无收益的完整笛卡尔积。
+   - 轮询与定时等待优先使用 Playwright `page.clock` 推进虚拟时钟、接口响应等待（`waitForResponse`）、`expect.poll` 或 `test/e2e/helpers/settle.mjs` 的 `nextFrames(page)`，禁止在 `test/e2e/` 新增 `page.waitForTimeout(...)`；批量造数优先走 SQLite 事务而非大循环串行 HTTP 请求；多后端组合测试使用覆盖矩阵而非无收益的完整笛卡尔积。
    - 新增或大幅改动重型 UT/ST 测试集导致 CI 双分片失衡时，用 `node test/framework/unit-shards.mjs weights` 从近期完整 CI `unit-balance.json` 刷新 `test/framework/test-set-weights.json`。
    - 临时日志、失败 trace 等产物一律写入被 git 忽略的 `.tmp/`，禁止提交进仓库。
 

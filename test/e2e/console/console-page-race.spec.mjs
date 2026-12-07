@@ -1,5 +1,6 @@
 import { test, expect } from '@playwright/test';
 import { harness, setup, account, repository } from '../../fixtures/helpers.mjs';
+import { nextFrames } from '../helpers/settle.mjs';
 
 // #365: a console page must never be loaded as a generic list row source. A console tab used to reach the list renderer,
 // which turns the tab name into an endpoint (`GET /api/more`, no such endpoint): a 404 whose failure hides #workspace,
@@ -69,21 +70,35 @@ test('列表读还在进行时切到控制台页，六轮都不按 tab 名请求
     const { admin, password } = await setup(h), a = await account(admin);
     await repository(admin, a.id, '101');
     await page.setViewportSize({ width: 320, height: 900 });
-    await signIn(page, h, password, '#/projects');
+    await signIn(page, h, password, '#/inbox');
+    await expect(page.getByRole('heading', { name: '待处理', exact: true })).toBeVisible();
     await expect(page.locator('#console-mobile-nav')).toBeVisible();
-    // The projects list reads gate/dashboard status before it builds its row address; holding that read open is what
-    // a slow connection does on its own, and it is the window the old code fell through.
+    // The projects list reads gate/dashboard status before it builds its row address; holding that read open with an
+    // explicit promise gate deterministically reproduces the slow-connection window without fixed sleeps.
     // A held read may be abandoned by the page when the address changes; releasing it twice is not a failure of this test.
-    await page.route('**/api/integrations', async route => { await new Promise(done => setTimeout(done, 400)); await route.continue().catch(() => {}); });
+    let onRequested = null, releaseGate = null;
+    await page.route('**/api/integrations', async route => {
+      onRequested?.();
+      onRequested = null;
+      const gate = new Promise(done => { releaseGate = done; });
+      await gate;
+      await route.continue().catch(() => {});
+    });
     for (let round = 0; round < 6; round++) {
+      const requested = new Promise(done => { onRequested = done; });
       await page.evaluate(() => { location.hash = '#/projects'; });
-      await page.waitForTimeout(60);
+      await requested;
       await page.evaluate(() => { location.hash = '#/inbox'; });
       await expect(page.getByRole('heading', { name: '待处理', exact: true })).toBeVisible();
       await expect(page.locator('#console-mobile-nav')).toBeVisible();
       // Let the held read finish: a request that arrives after the test ends is not evidence either way.
-      await page.waitForTimeout(700);
+      const finished = page.waitForResponse(res => new URL(res.url()).pathname === '/api/integrations', { timeout: 5000 }).catch(() => {});
+      releaseGate?.();
+      releaseGate = null;
+      await finished;
+      await nextFrames(page, 2);
     }
+    releaseGate?.();
     await page.unroute('**/api/integrations');
     expect(tabs.join('\n')).toBe('');
     expect(errors).toEqual([]);

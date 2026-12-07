@@ -1,6 +1,9 @@
 import { test, expect } from '@playwright/test';
 import { harness, setup, account, repository } from '../../fixtures/helpers.mjs';
 import { boardFixtures } from '../../fixtures/board-fixtures.mjs';
+import { rmSync } from 'node:fs';
+import { TaskEngine } from '../../../dist/agent/engine.js';
+import { recordBasis } from '../../../dist/dispatch/basis.js';
 
 // #699: the origin line on a board card (and in the task detail) is one plain sentence: where the work came from and which
 // role took it, with the role page's names. Stored kinds (event / operator / role), role ids and conversation ids stay out.
@@ -57,4 +60,106 @@ test('任务详情和待处理列表的来源用白话写明从哪来、交给�
     await expect(page.locator('.console-attention-row[data-task-id="developing"]')).toContainText('来源：GitHub 事件 · 调度组交给Dev');
     expect(errors).toEqual([]);
   } finally { await h.stop(); }
+});
+
+test.describe('task-development-basis', () => {
+  // #815: a development's task page says why it was allowed to start.
+  test('a development shows its basis: the maintainer\'s comment, who wrote it and their permission', async ({ page }) => {
+    const h = await harness(undefined, undefined, store => ({ engine: new TaskEngine(store, { call: async () => null }) })), errors = [];
+    page.on('pageerror', error => errors.push(error.message));
+    try {
+      const { admin, password } = await setup(h), a = await account(admin); await repository(admin, a.id, '101');
+      const now = new Date().toISOString();
+      h.store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,unique_key,input,object_number,created_at,updated_at) VALUES('dev-basis','101','development.issue','paused','development.issue #5','101:development.issue:5:update:d','{}',5,?,?)", now, now);
+      recordBasis(h.store, 'dev-basis', { kind: 'maintainer_request', comment_id: '77', author: 'maria', permission: 'triage', url: 'https://github.example/fixture/project-101/issues/5#issuecomment-77', excerpt: 'Please implement the CRLF fix now; the last line of a CRLF file is lost.' });
+      await page.setViewportSize({ width: 1440, height: 900 });
+      await page.goto(h.admin + '/#/projects/101/inbox');
+      await page.getByLabel('用户名', { exact: true }).fill('administrator'); await page.getByLabel('密码', { exact: true }).fill(password);
+      await page.getByRole('button', { name: '登录', exact: true }).click();
+      await page.locator('[data-task-id="dev-basis"]').getByRole('button', { name: '查看任务', exact: true }).click();
+      await page.locator('details.task-archive-fold > summary').click();
+      const card = page.locator('#task-side section').filter({ hasText: '开发依据' });
+      await expect(card).toBeVisible();
+      await expect(card).toContainText('维护者在评论里要求'); await expect(card).toContainText('maria（triage）'); await expect(card).toContainText('Please implement the CRLF fix now');
+      await expect(card.getByRole('link', { name: '打开这条评论', exact: true })).toHaveAttribute('href', /issuecomment-77/);
+      for (const width of [1440, 390]) {
+        await page.setViewportSize({ width, height: width === 390 ? 844 : 900 }); await card.scrollIntoViewIfNeeded();
+        expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+        expect(await card.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+      }
+      expect(errors).toEqual([]);
+    } finally { await h.stop(); rmSync(h.directory, { recursive: true, force: true }); }
+  });
+});
+
+test.describe('task-priority', () => {
+  test('任务详情展示持久化优先级，调整后进入新级队尾并保留理由',async({page})=>{
+   const errors=[];page.on('pageerror',e=>errors.push(e.message));
+   const h=await harness(undefined,undefined,store=>({engine:new TaskEngine(store,{call:async()=>null})}));
+   try{
+    const {admin,password}=await setup(h),a=await account(admin);await repository(admin,a.id,'101');
+    h.store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,input) VALUES('priority-ui','101','task.request','queued','检查文档与交付优先级','{}')");
+    const before=h.store.get("SELECT queue_seq FROM tasks WHERE id='priority-ui'").queue_seq;
+    await page.goto(h.admin);await page.getByLabel('用户名',{exact:true}).fill('administrator');await page.getByLabel('密码',{exact:true}).fill(password);await page.getByRole('button',{name:'登录',exact:true}).click();await expect(page.getByRole('button',{name:'退出登录',exact:true})).toBeVisible();await page.goto(h.admin+'/#/projects/101/activity');await expect(page.getByRole('heading',{name:'运行状态',level:1,exact:true})).toBeVisible();
+    await page.evaluate(()=>openTask('priority-ui'));
+    await expect(page).toHaveURL(/#\/tasks\/priority-ui$/);
+    await page.locator('#task-archive-summary').click();
+    await expect(page.getByLabel('任务优先级',{exact:true})).toHaveValue('P2');
+    await page.getByLabel('任务优先级',{exact:true}).selectOption('P3');await page.getByLabel('优先级调整理由',{exact:true}).fill('仅文档措辞；功能和必需测试已经通过，不阻塞交付');await page.getByRole('button',{name:'调整优先级',exact:true}).click();
+    await expect(page.getByLabel('任务优先级',{exact:true})).toHaveValue('P3');
+    await expect(page.locator('#task-badges')).toContainText('P3');
+    const row=h.store.get("SELECT priority,queue_seq FROM tasks WHERE id='priority-ui'");expect(row.priority).toBe('P3');expect(row.queue_seq).toBeGreaterThan(before);
+    expect(h.store.get("SELECT data FROM task_history WHERE task_id='priority-ui' AND type='priority_changed'").data).toContain('不阻塞交付');
+    await page.setViewportSize({width:390,height:844});expect(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth)).toBe(true);expect(errors).toEqual([]);
+   }finally{await h.stop();rmSync(h.directory,{recursive:true,force:true});}
+  });
+});
+
+test.describe('task-source-delivery', () => {
+  // #238: a task created by a webhook delivery keeps that delivery as its source. The task page must name it and open the
+  // delivery detail, so the chain delivery → dispatch → task → run can be walked in both directions without copying an id.
+  test('task detail names the webhook delivery that created it and opens its detail', async ({ page }) => {
+    const h = await harness(), { admin, password } = await setup(h), a = await account(admin);
+    await repository(admin, a.id, '101');
+    await h.hook(a.path, a.secret, 'delivery-source', { repository: { id: 101, full_name: 'fixture/project-101' }, action: 'opened', issue: { number: 1, title: 'Review' } });
+    // Tasks keep the archived delivery row's id, not the GitHub delivery string, so read it back from the store.
+    const event = h.store.get("SELECT id FROM deliveries WHERE delivery_id='delivery-source'");
+    h.store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,phase,source_delivery_id,created_at,updated_at) VALUES('source-task','101','review.issue','failed','Review from webhook',1,'complete',?, '2026-10-01T12:00:00.000Z','2026-10-01T12:00:00.000Z')", event.id);
+    const errors = [];
+    page.on('pageerror', err => errors.push(err.message));
+    try {
+      await page.goto(h.admin + '/#/projects/101/inbox');
+      await page.getByLabel('用户名', { exact: true }).fill('administrator');
+      await page.getByLabel('密码', { exact: true }).fill(password);
+      await page.getByRole('button', { name: '登录', exact: true }).click();
+      await page.locator('[data-task-id="source-task"]').getByRole('button', { name: '查看任务', exact: true }).click();
+      await expect(page).toHaveURL(/#\/tasks\/source-task$/);
+      const extBar = page.locator('#task-external-bar');
+      const source = extBar.locator('[data-source-delivery]');
+      await expect(source).toBeVisible();
+      await expect(source).toContainText('来源投递');
+      await source.getByRole('button', { name: '查看投递', exact: true }).click();
+      const detail = page.locator('#detail');
+      await expect(detail).toBeVisible();
+      await expect(detail.locator('[data-delivery-id]')).toHaveText('delivery-source');
+      await expect(detail.locator('[data-detail-section="reception"]')).toContainText('已接收');
+      // The delivery names the task it created, so both directions agree about the same pair.
+      await expect(detail.locator('.delivery-tasks')).toContainText('检视 Issue #1');
+      await page.locator('#close-detail').click();
+      await expect(detail).toBeHidden();
+      await expect(page.locator('#task-view')).toBeVisible();
+      // #936: if `#detail` is open when route changes, it closes instead of lingering over the next page.
+      await source.getByRole('button', { name: '查看投递', exact: true }).click();
+      await expect(detail).toBeVisible();
+      await page.evaluate(() => { location.hash = '#/projects/101/overview'; });
+      await expect(detail).toBeHidden();
+      await page.goBack();
+      await expect(page.locator('#task-view')).toBeVisible();
+      // The same facts stay readable at 390px without horizontal scrolling.
+      await page.setViewportSize({ width: 390, height: 844 });
+      await expect(extBar.locator('[data-source-delivery]')).toContainText('来源投递');
+      expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+      expect(errors).toEqual([]);
+    } finally { await h.stop(); rmSync(h.directory, { recursive: true, force: true }); }
+  });
 });

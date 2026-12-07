@@ -1,6 +1,7 @@
 import { test, expect } from '@playwright/test';
 import { boundGroup, channelFixture, privateChat } from '../../fixtures/channel-fixture.mjs';
 import { login } from '../helpers/channel-console-login.mjs';
+import { nextFrames } from '../helpers/settle.mjs';
 
 for (const width of [1440, 390]) test(`Feishu names identify private chats and groups with enterprise context at ${width}px`, async ({ page }) => {
   const f = await channelFixture(), errors = []; page.on('pageerror', error => errors.push(error.message));
@@ -59,17 +60,20 @@ test('a refused Feishu name is read once, not on every redraw, and the button st
     await page.setViewportSize({ width: 1440, height: 1000 }); await login(page, f, '#/identity/feishu');
     const binding = page.getByRole('article', { name: '群聊助手绑定' });
     await expect(binding).toContainText('暂时无法读取名称。');
-    await page.waitForTimeout(500);
+    await expect.poll(() => f.wire.state.chatRequests.length).toBeGreaterThan(0);
+    await nextFrames(page, 2);
     const first = f.wire.state.chatRequests.length;
     expect(first).toBeGreaterThan(0);
     // The console is one page: leave and come back by hash, as a reader does, so the page state that remembers the
     // refused lookup survives — a full reload is a new page and may try again.
     await page.evaluate(() => { location.hash = '#/conversations'; });
     await expect(page.getByLabel('可查看的飞书会话')).toBeVisible();
+    const feishuLoaded = page.waitForResponse(res => res.url().includes('/api/channels') && res.status() === 200);
     await page.evaluate(() => { location.hash = '#/identity/feishu'; });
+    await feishuLoaded;
     await binding.getByText('群与应用信息', { exact: true }).click();
     await expect(binding.getByRole('button', { name: '刷新群名称', exact: true })).toBeVisible();
-    await page.waitForTimeout(500);
+    await nextFrames(page, 2);
     expect(f.wire.state.chatRequests.length, 'a redraw does not ask the provider again').toBe(first);
     f.wire.state.chatCode = 0; f.wire.state.chatName = '基础设施讨论群';
     await binding.getByRole('button', { name: '刷新群名称', exact: true }).click();
@@ -93,8 +97,11 @@ test('a refused Feishu personal name is read once, not on every redraw of the bi
     const first = f.wire.state.profileRequests.length;
     expect(first).toBeGreaterThan(0);
     await page.evaluate(() => { location.hash = '#/projects'; });
+    await expect(page).toHaveURL(/#\/projects$/);
+    const bindingsLoaded = page.waitForResponse(res => new URL(res.url()).pathname === '/api/channels/bindings' && res.status() === 200);
     await page.evaluate(() => { location.hash = '#/identity/feishu'; });
-    await page.waitForTimeout(500);
+    await bindingsLoaded;
+    await nextFrames(page, 2);
     expect(f.wire.state.profileRequests.length, 'a redraw does not ask the provider again').toBe(first);
     // The redrawn row starts from its resting copy; the refusal text of the earlier draw is not carried over.
     await expect(row).toContainText('飞书姓名暂不可读取');

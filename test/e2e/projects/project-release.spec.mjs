@@ -1,4 +1,5 @@
 import { test, expect } from '@playwright/test';
+import { nextFrames } from '../helpers/settle.mjs';
 import { releaseFixture, run, target, previous, other, writes } from '../../fixtures/release-fixtures.mjs';
 import { testPassword } from '../../fixtures/helpers.mjs';
 import { runEventTasks, releaseGitHub, observationAgent } from '../../fixtures/event-tasks.mjs';
@@ -133,7 +134,10 @@ test('运行分析从失败探索代码、其他Issue与PR，并展示脱敏日�
     const created = await f.create(); for (let i = 0; i < 2; i++) await f.service.worker.process(created.value.release.id);
     const model = await f.admin('/api/models', 'POST', { repository_id: '101', api_url: f.apiUrl + '/v1', api_key: 'observation-ui-secret', model_name: 'fixture' });
     await f.admin('/api/repositories/101/policy', 'PATCH', { model_id: model.value.model.id });
-    const held = new Promise(resolve => { release = resolve; }); let turn = 0;
+    const held = new Promise(resolve => { release = resolve; });
+    let onAgentStarted;
+    const agentStarted = new Promise(resolve => { onAgentStarted = resolve; });
+    let turn = 0;
     const tool = (id, name, args = {}) => ({ role: 'assistant', content: null, tool_calls: [{ id, type: 'function', function: { name, arguments: JSON.stringify(args) } }] });
     f.state.custom = async ({ path, body, send, res }) => {
       if(path.endsWith('/actions/jobs/2')){send({id:2,run_id:801,run_attempt:2,name:'related build',html_url:'https://github.com/fixture/project-101/actions/runs/801/job/2'});return true;}
@@ -142,7 +146,7 @@ test('运行分析从失败探索代码、其他Issue与PR，并展示脱敏日�
       if (path.endsWith('/issues/42/comments')) { send([{body:'Dependency removed in PR #9.'}]); return true; }
       if (path.endsWith('/pulls/9/files')) { send([{filename:'package.json',patch:'- missing-package'}]); return true; }
       if (path !== '/v1/chat/completions') return false;
-      const index = turn++; if (!index) await held;
+      const index = turn++; if (!index) { onAgentStarted(); await held; }
       const replies = [tool('token', 'github_read_token'), tool('code', 'github_read', {path:'/contents/package.json'}), tool('issue', 'github_read', {path:'/issues/42/comments'}), tool('pr', 'github_read', {path:'/pulls/9/files'}), tool('log', 'read_job_log', {job_id:1}), tool('related', 'read_job_log', {job_id:2}), {content:JSON.stringify({job_ids:[1],advice:'## 结论\n**日志第 1 行显示 package missing**；`package.json`、Issue #42 和 PR #9 表明依赖被移除。\n\n- 重跑不会通过\n- 恢复依赖后再发版：[job 1](https://github.invalid/job/1)\n\n<img src=x onerror="window.adviceInjected=1">'})}];
       if(index===6){const evidence=JSON.stringify(body.messages);expect(evidence).toContain('dependencies');expect(evidence).toContain('Dependency removed');expect(evidence).toContain('missing-package');}
       send({ choices: [{ message: replies[index] }] }); return true;
@@ -153,7 +157,9 @@ test('运行分析从失败探索代码、其他Issue与PR，并展示脱敏日�
     const analyze = page.getByRole('button', { name: /让智能体看这次运行/ }); await analyze.click();
     await expect(page.locator('#project-page')).toContainText('运行分析在项目电脑里排队或执行中');
     const observed = runEventTasks(f.h.store, 'release.observe', observationAgent(f.h.store, f.apiUrl), { github: releaseGitHub(f.h.store, f.apiUrl) });
-    await page.waitForTimeout(1000); await expect(page.locator('#project-page')).toContainText('运行分析在项目电脑里排队或执行中'); release(); await observed;
+    await agentStarted;
+    await nextFrames(page, 2);
+    await expect(page.locator('#project-page')).toContainText('运行分析在项目电脑里排队或执行中'); release(); await observed;
     await expect(page.locator('#project-page')).toContainText('日志第 1 行显示 package missing');
     await page.getByText('release 日志 · 第 1–2 行', { exact: true }).click();
     const primaryLog=page.locator('#project-page details').filter({has:page.getByText('release 日志 · 第 1–2 行',{exact:true})}).locator('pre');

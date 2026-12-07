@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { availableParallelism } from 'node:os';
 import { resolve, join } from 'node:path';
 import { parse } from 'yaml';
@@ -334,4 +334,21 @@ test('Playwright config caps default workers at 4, disables GitHub pacing sleeps
   assert.ok(info.runTmp.startsWith(join(dir, '.tmp', 'e2e-tmp', 'run-')), info.runTmp);
   assert.equal(info.existsBefore, true);
   assert.equal(info.existsAfter, false);
+});
+
+test('E2E specs do not use fixed waitForTimeout sleeps', () => {
+  const e2eRoot = resolve('test/e2e');
+  const violations = [];
+  const walk = dir => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const full = join(dir, entry.name);
+      if (entry.isDirectory()) walk(full);
+      else if (entry.isFile() && entry.name.endsWith('.mjs')) {
+        const text = readFileSync(full, 'utf8');
+        if (/\bwaitForTimeout\s*\(/.test(text)) violations.push(full.slice(e2eRoot.length + 1));
+      }
+    }
+  };
+  walk(e2eRoot);
+  assert.deepEqual(violations, []);
 });

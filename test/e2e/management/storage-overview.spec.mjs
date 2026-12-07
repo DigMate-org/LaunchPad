@@ -6,6 +6,8 @@ import { managerFixture } from '../../fixtures/project-manager-fixture.mjs';
 import { storageScan } from '../../../runner/storage-scan.mjs';
 import { browserEvidenceRoot } from '../../../dist/browser/evidence.js';
 import { consoleNavigate } from '../helpers/console-navigation.mjs';
+import { identityFixture } from '../../fixtures/identity-fixture.mjs';
+import { nextFrames } from '../helpers/settle.mjs';
 
 test('the administrator can inspect shares and reclaim expired files from storage settings', async ({ page }) => {
   const teardown = [], hooks = { after: cb => teardown.unshift(cb) }, manager = await managerFixture(hooks);
@@ -86,4 +88,165 @@ test('the administrator can inspect shares and reclaim expired files from storag
     await expect(parent.getByText(/整机容量未知/)).toBeVisible();
     expect(errors).toEqual([]);
   } finally { for (const finish of teardown) await finish(); }
+});
+
+test.describe('storage layout, Docker breakdown, facts grid and role naming', () => {
+  let shared;
+  test.beforeAll(async () => { shared = await identityFixture(); });
+  test.afterAll(async () => { await shared?.close(); });
+
+  const loginStorage = async (page, f, username = 'administrator', password = f.password) => {
+    await page.goto(f.h.admin + '/#/settings/storage');
+    await page.getByLabel('用户名', { exact: true }).fill(username);
+    await page.getByLabel('密码', { exact: true }).fill(password);
+    await page.getByRole('button', { name: '登录', exact: true }).click();
+  };
+
+  // #671/#680/#968: the super-administrator disk table lists Docker's image layers, container writable layers and build
+  // cache beside everything else that is already known. The volumes /system/df lists are mostly the project computers, the
+  // manager's data and the control plane's data directories, which the table already counts, so the volume row carries only
+  // the remainder; the assistant HOME gets a row of its own instead of hiding in "other". The control-plane harness has no
+  // manager, so the read is injected.
+  test('the data disk lists Docker containers, the volumes outside the deployment and the assistant HOME at 1440, 768 and 390', async ({ page }) => {
+    const docker = { images: 644_245_094, containers: 73_400_320, build_cache: 231_928_258, volumes: 12_582_912, assistant_homes: 8_388_608 };
+    const withDocker = async route => {
+      const response = await route.fetch(), json = await response.json();
+      if (json.host) {
+        json.host.known = { ...json.host.known, docker_images: docker.images, docker_containers: docker.containers,
+          docker_build_cache: docker.build_cache, docker_volumes: docker.volumes, assistant_homes: docker.assistant_homes };
+        json.host.unmeasured = (json.host.unmeasured ?? []).filter(key => !String(key).startsWith('docker_') && key !== 'assistant_homes');
+      }
+      if (json.totals?.manager) json.totals.manager.docker = { images: { count: 12, bytes: docker.images },
+        containers: { count: 3, bytes: docker.containers }, build_cache: { count: 9, bytes: docker.build_cache },
+        volumes: { count: 2, bytes: docker.volumes }, assistant_homes: { bytes: docker.assistant_homes } };
+      await route.fulfill({ response, json });
+    };
+    const errors = [];
+    page.on('pageerror', error => errors.push(error.message));
+    await page.route(/\/api\/storage(\?|$)/, withDocker);
+    await loginStorage(page, shared);
+    await page.getByText('查看采集、回收与项目明细', { exact: true }).click();
+    const table = page.locator('.cost-table-scroll', { hasText: 'Docker 容器可写层' }).first();
+    await expect(table).toContainText('飞书附件存储 channel-resources');
+    await expect(table).toContainText('飞书交互卡片 channel-cards');
+    await expect(table).toContainText('Docker 容器可写层');
+    await expect(table).toContainText('Docker 构建缓存');
+    // Only the volume bytes no other row counts, and the assistant HOME named on its own (#968).
+    await expect(table).toContainText('Docker 卷（未被计入的部分）');
+    await expect(table).toContainText('助手电脑 HOME（assistant-homes 卷）');
+    for (const [width, height] of [[1440, 900], [768, 1024], [390, 844]]) {
+      await page.setViewportSize({ width, height });
+      await nextFrames(page, 2);
+      expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `docker rows ${width}px`).toBe(true);
+    }
+    expect(errors).toEqual([]);
+  });
+
+  // Regression guard for the storage page's label/value lists (`.facts`, `static/views.css`).
+  test('390 下存储页的 facts 值列不被长标签挤掉', async ({ page }) => {
+    const viewports = [[390, 844], [768, 1024], [1440, 900]];
+    const valueColumnFloor = 140;
+    const longestLabel = '最近一次 manager 重复正文清理';
+    const panel = view => view.locator('#settings-panel');
+    const factColumns = view => view.evaluate(() => [...document.querySelectorAll('#settings-panel .facts')].flatMap(facts => {
+      const labels = [...facts.querySelectorAll('dt')], values = [...facts.querySelectorAll('dd')], gaps = getComputedStyle(facts).columnGap;
+      return labels.map((label, index) => ({
+        label: (label.textContent || '').trim(),
+        value: (values[index]?.textContent || '').trim().slice(0, 40),
+        labelWidth: Math.round(label.getBoundingClientRect().width),
+        valueWidth: Math.round(values[index]?.getBoundingClientRect().width ?? 0),
+        gap: Math.round(parseFloat(gaps) || 0)
+      }));
+    }));
+    const overflowingCards = view => view.evaluate(() => [...document.querySelectorAll('#settings-panel .side-card')]
+      .filter(card => card.scrollWidth > card.clientWidth + 1)
+      .map(card => ({ title: (card.querySelector('h2, h3')?.textContent || '').trim(), client: card.clientWidth, scroll: card.scrollWidth })));
+    const errors = [];
+    page.on('pageerror', error => errors.push(error.message));
+    await loginStorage(page, shared);
+    await expect(panel(page)).toContainText(longestLabel);
+    await expect(panel(page)).toContainText('运行阻塞与慢查询');
+    await expect(panel(page).getByText('正在加载…')).toHaveCount(0);
+    for (const [width, height] of viewports) {
+      await page.setViewportSize({ width, height });
+      await expect(panel(page).getByText('正在加载…')).toHaveCount(0);
+      await expect(panel(page)).toContainText(longestLabel);
+      const columns = await factColumns(page);
+      expect(columns.length, `存储页在 ${width}px 下没有画出任何 facts 列表`).toBeGreaterThan(0);
+      for (const column of columns) {
+        expect(column.valueWidth, `「${column.label}」在 ${width}px 下只剩 ${column.valueWidth}px 的值列（标签 ${column.labelWidth}px、间距 ${column.gap}px；值：${column.value}）`)
+          .toBeGreaterThanOrEqual(valueColumnFloor);
+      }
+      expect(await overflowingCards(page), `存储页的卡片在 ${width}px 下横向溢出`).toEqual([]);
+    }
+    expect(errors).toEqual([]);
+  });
+
+  // #799: a project administrator opens #/settings/storage too, but the shell used to call it 平台管理 / 全局设置.
+  test('the storage page names itself for both roles and drops the jargon from its headers', async ({ page, browser }) => {
+    const withComputer = async route => {
+      const response = await route.fetch(), json = await response.json();
+      for (const project of json.projects ?? []) project.computer ??= { total_bytes: 1024, complete: true, scanned_at: '2026-11-15T08:00:00.000Z' };
+      await route.fulfill({ response, json });
+    };
+    const errors = [];
+    page.on('pageerror', error => errors.push(error.message));
+    const password = 'member-password'; await shared.admin('/api/users', 'POST', { username: 'member', password, role: 'project_admin', repository_ids: ['101'] });
+    await page.route(/\/api\/storage(\?|$)/, withComputer);
+    await loginStorage(page, shared);
+    const panel = page.locator('#settings-panel');
+    await expect(page).toHaveURL(/#\/settings\/operations$/);
+    await expect(panel).toContainText('这里统计');
+    // A super administrator keeps the platform path under 全局设置 -> 系统运维.
+    await expect(page.locator('#page-title')).toHaveText('全局设置');
+    await expect(page.locator('#console-area')).toHaveText('平台管理');
+    await expect(page.locator('#console-context')).toHaveText('全局设置');
+    await expect(page).toHaveTitle(/^全局设置 · /);
+    await page.getByText('查看采集、回收与项目明细', { exact: true }).click();
+    const headers = panel.locator('.storage-projects thead');
+    await expect(headers).toHaveCount(2);
+    for (const term of ['blob', 'manager 轨迹', 'runner journal', 'git 存储', 'HOME 缓存'])
+      for (const row of await headers.all()) await expect(row, `no ${term} header`).not.toContainText(term);
+    await expect(panel.locator('th', { hasText: '文件块' })).toHaveAttribute('title', 'blob');
+    await expect(panel.locator('th', { hasText: '管理过程记录' })).toHaveAttribute('title', 'manager 轨迹');
+    await expect(panel.locator('th', { hasText: '运行日志' })).toHaveAttribute('title', 'runner journal');
+    await expect(panel.locator('th', { hasText: 'Git 仓库缓存' })).toHaveAttribute('title', 'git 存储');
+    await expect(panel.locator('th', { hasText: '工作目录缓存' })).toHaveAttribute('title', 'HOME 缓存');
+    for (const width of [1440, 390]) {
+      await page.setViewportSize({ width, height: width === 390 ? 844 : 900 });
+      await nextFrames(page, 2);
+      expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `admin storage ${width}px`).toBe(true);
+    }
+
+    // The project administrator reaches the same address under 个人设置, with that category bar.
+    const context = await browser.newContext(), member = await context.newPage();
+    member.on('pageerror', error => errors.push(error.message));
+    try {
+      await member.route(/\/api\/storage(\?|$)/, withComputer);
+      await loginStorage(member, shared, 'member', password);
+      await expect(member).toHaveURL(/#\/storage$/);
+      const memberPanel = member.locator('#storage-panel');
+      await expect(memberPanel).toContainText('这里统计');
+      await expect(member.locator('#settings-panel')).toBeHidden();
+      await expect(member.locator('#page-title')).toHaveText('存储');
+      await expect(member.locator('#console-area')).toHaveText('个人设置');
+      await expect(member.locator('#console-context')).toHaveText('存储');
+      await expect(member).toHaveTitle(/^存储 · /);
+      await expect(member.getByRole('navigation', { name: '个人设置类别' }).getByRole('link', { name: '存储', exact: true })).toHaveAttribute('aria-current', 'page');
+      await expect(member.getByRole('navigation', { name: '全局设置类别' })).toHaveCount(0);
+      for (const row of await memberPanel.locator('.storage-projects thead').all()) await expect(row).not.toContainText('runner journal');
+      await expect(memberPanel.locator('th', { hasText: '工作目录缓存' })).toHaveAttribute('title', 'HOME 缓存');
+      // The phone control mirrors the same categories with 存储 chosen, and the address does not overflow.
+      await member.setViewportSize({ width: 390, height: 844 });
+      await expect(member.locator('#console-section')).toHaveAccessibleName('当前页面');
+      await expect(member.locator('#console-section')).toHaveValue('#/storage');
+      expect(await member.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+      for (const width of [1440, 390]) {
+        await member.setViewportSize({ width, height: width === 390 ? 844 : 900 });
+        await nextFrames(member, 2);
+        expect(await member.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `member storage ${width}px`).toBe(true);
+      }
+    } finally { await context.close(); }
+    expect(errors).toEqual([]);
+  });
 });

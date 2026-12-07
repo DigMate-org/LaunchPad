@@ -1,7 +1,8 @@
-import test from 'node:test';
+import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { loadConsole } from '../../fixtures/console-page.mjs';
+import { execFileSync } from 'node:child_process';
 
 // The shared clock in static/app/boot.js reads a time in the machine's own zone (getFullYear(), getHours(), …), so
 // this file pins the zone before any test runs: the expected readings stay literals, and computing them with the page
@@ -149,4 +150,93 @@ test('a fixed instant reads the same in each named zone, and midnight is 00', ()
   ]`);
   // The sandbox returns its own Array, so compare the readings as text.
   assert.equal(readings.join('|'), '2026-11-19 09:00:00|2026-11-19 01:00:00|2026-11-18 20:00:00|2025-11-19 00:00:00');
+});
+
+describe('browser-time', () => {
+  // Separate runtimes emulate browser time zones without changing the test runner's own zone.
+  function inZone(zone,code,files=['static/app.js']){
+    const source=`import {loadConsole} from './test/fixtures/console-page.mjs';
+      const page=loadConsole(${JSON.stringify(files)},()=>[404,{}]);
+      process.stdout.write(JSON.stringify(await page.run(${JSON.stringify(code)})));`;
+    return JSON.parse(execFileSync(process.execPath,['--input-type=module','-e',source],{env:{...process.env,TZ:zone},encoding:'utf8'}));
+  }
+
+  test('timestamps follow the browser zone across day/year boundaries and accept explicit offsets',async t=>{
+    for(const [zone,expected,last] of [
+      ['UTC','2026-10-27 20:30:00','2026-12-31 23:59:59'],
+      ['Asia/Shanghai','2026-10-28 04:30:00','2027-01-01 07:59:59'],
+      ['America/Los_Angeles','2026-10-27 13:30:00','2026-12-31 15:59:59'],
+      ['Asia/Kathmandu','2026-10-28 02:15:00','2027-01-01 05:44:59'],
+    ])await t.test(zone,()=>{
+      const actual=inZone(zone,"['2026-10-27T20:30:00.123Z','2026-10-28T04:30:00+08:00','2026-12-31T23:59:59.999Z'].map(timestamp)");
+      assert.deepEqual(actual,[expected,expected,last]);
+    });
+  });
+
+  test('browser daylight-saving rules apply, and missing or invalid timestamps stay empty',()=>{
+    assert.deepEqual(inZone('America/New_York',"['2026-03-08T06:59:59Z','2026-03-08T07:00:00Z','2026-11-01T05:59:59Z','2026-11-01T06:00:00Z'].map(timestamp)"),
+      ['2026-03-08 01:59:59','2026-03-08 03:00:00','2026-11-01 01:59:59','2026-11-01 01:00:00']);
+    assert.deepEqual(inZone('UTC',"[undefined,null,'','not-a-time'].map(timestamp)"),['','','','']);
+    assert.equal(inZone('UTC','timestamp(0)'),'1970-01-01 00:00:00');
+  });
+
+  test('timeline, snapshot stream, project tasks, sampling and sync use the same local clock',async t=>{
+    for(const [zone,full] of [['Asia/Shanghai','2026-10-28 04:30:00'],['America/Los_Angeles','2026-10-27 13:30:00']])await t.test(zone,()=>{
+      const result=inZone(zone,`(() => {
+        const at='2026-10-27T20:30:00.123Z',log={created_at:at,content:JSON.stringify({type:'queued',detail:'排队'})};
+        const visible=node=>[node.textContent,...node.children.map(visible)].filter(Boolean).join(' ');
+        const timeline=step(log).querySelector('time');
+        appendSnapshotProgress($('timeline'),log,{type:'snapshot_progress',sha:'abc',files:100,bytes:1000,detail:'已写入 100 个文件'});
+        current={id:'101',environment:{tasks:[{id:'recent',updated_at:at,kind:'review.issue',object_number:1,status:'succeeded'}]}};
+        usage={id:'101',stats:{running:true,sampled_at:at}};
+        return {full:timestamp(at),clock:timeline.textContent,title:timeline.title,dateTime:timeline.dateTime,
+          snapshotClock:snapshotProgress.time.textContent,snapshotTitle:snapshotProgress.time.title,snapshotDateTime:snapshotProgress.time.dateTime,
+          snapshotOutput:visible(snapshotProgress.output),tasks:visible(activityCards()[2]),sampling:visible(usageCard()),
+          sync:syncSummary([{account_name:'Fixture',synced_at:at}])};
+      })()`,['static/app.js','static/views.js','static/metrics.js','static/project.js']);
+      const clock=full.slice(11,19);
+      assert.equal(result.full,full);assert.equal(result.clock,clock);assert.equal(result.title,full);
+      assert.equal(result.snapshotClock,clock);assert.equal(result.snapshotTitle,full);
+      assert.equal(result.dateTime,'2026-10-27T20:30:00.123Z');assert.equal(result.snapshotDateTime,result.dateTime);
+      assert.ok(result.snapshotOutput.includes('['+clock+'] 已写入 100 个文件'));
+      // Resource samples include the local date so an old sample cannot look like today's reading.
+      assert.ok(result.tasks.includes(full));assert.ok(result.sampling.includes('采样 '+full));
+      assert.ok(result.sync.includes('同步于 '+clock));
+    });
+  });
+});
+
+describe('identity-time', () => {
+  function page() {
+    return loadConsole(['static/app.js', 'static/identity.js'], () => [200, {}]);
+  }
+
+  function zoneLabel() {
+    const offset = -new Date().getTimezoneOffset(), sign = offset >= 0 ? '+' : '-', abs = Math.abs(offset);
+    const hours = Math.floor(abs / 60), minutes = abs % 60;
+    return minutes ? `UTC${sign}${hours}:${String(minutes).padStart(2, '0')}` : `UTC${sign}${hours}`;
+  }
+
+  test('identity times name the browser time zone and do not look like unlabeled UTC', () => {
+    const console = page(), now = Date.now(), zone = zoneLabel();
+    const text = console.run(`identityTime(${now})`);
+    assert.match(text, new RegExp(`（${zone.replace('+', '\\+')}）$`));
+    assert.equal(console.run(`identityTimezoneLabel(new Date(${now}))`), zone);
+    // Local getters, not UTC: in a zone east of UTC the hour must differ from getUTCHours unless it is a whole-day offset of 0.
+    const date = new Date(now);
+    const formattedHour = Number((/ (\d{2}):/.exec(text) || [])[1]);
+    assert.equal(formattedHour, date.getHours());
+  });
+
+  test('grant expiry is written as remaining minutes, then the absolute time with a zone', () => {
+    const console = page(), zone = zoneLabel();
+    const remaining = console.run(`identityExpiry(Date.now() + 4 * 60_000 + 500)`);
+    assert.match(remaining, /^还剩 5 分钟（/);
+    assert.match(remaining, new RegExp(`（.+（${zone.replace('+', '\\+')}））$`));
+    const hour = console.run(`identityExpiry(Date.now() + 2 * 60 * 60_000 + 3 * 60_000)`);
+    assert.match(hour, /^还剩 2 小时 3 分钟（/);
+    const expired = console.run(`identityExpiry(Date.now() - 1)`);
+    assert.match(expired, /^已过期（/);
+    assert.equal(console.run('identityExpiry(null)'), '未知');
+  });
 });

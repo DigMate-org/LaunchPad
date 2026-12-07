@@ -5,6 +5,7 @@ import { channelFixture, boundGroup, privateChat, bindFixture, repositoryAssista
 import { scriptedGroup } from '../../fixtures/scripted-roles.mjs';
 import { TaskEngine } from '../../../dist/agent/engine.js';
 import { harness, setup, account, repository, testPassword } from '../../fixtures/helpers.mjs';
+import { writeFileSync, rmSync } from 'node:fs';
 
 test('an edited supplemental message has a Chinese status in the conversation at desktop and phone widths', async ({page}) => {
   const f=await channelFixture(),errors=[];let release,executing=false,calls=0;
@@ -385,4 +386,105 @@ test('个人设置与全局设置类别只列出真正能打开的页面，目�
     await expect(memberPicker).not.toContainText('模型与算力');
     await context.close();
   } finally { await h.stop(); }
+});
+
+test.describe('channels-console-binding', () => {
+  // #236: the console issues one binding string for the chosen bot, and the page shows 已绑定 only after the private-chat
+  // message carrying it has been accepted and read back from the server. Copying or waiting alone is never a success.
+  test('the console issues a binding string and only the server-confirmed binding is shown', async ({ page }) => {
+    test.setTimeout(90000);
+    const f = await channelFixture(), { h, admin, password, id } = f, errors = [];
+    page.on('pageerror', e => errors.push(e.message));
+    const identities = () => h.store.get("SELECT count(*) n FROM external_identities WHERE external_actor='ou_console'").n;
+    try {
+      await page.setViewportSize({ width: 1440, height: 1000 });
+      await page.goto(h.admin + '/#/channels');
+      await page.getByLabel('用户名', { exact: true }).fill('administrator'); await page.getByLabel('密码', { exact: true }).fill(password);
+      await page.getByRole('button', { name: '登录', exact: true }).click();
+      await expect(page.getByRole('heading', { name: '飞书身份绑定' })).toBeVisible();
+      await page.getByRole('button', { name: '创建个人绑定', exact: true }).click();
+      await page.getByRole('button', { name: /^(生成绑定串|重新绑定)$/ }).first().click();
+      const issued = page.locator('.channel-binding-console code').first();
+      await expect(issued).toContainText('绑定 FSB-');
+      const previous = (await issued.textContent()).trim();
+      await expect(page.getByText('等待飞书中发送这条消息…', { exact: false })).toBeVisible();
+      // The code is issued, not bound: copying it changes only the clipboard.
+      expect(identities()).toBe(0);
+      await page.getByRole('button', { name: '复制绑定串', exact: true }).first().click();
+      // Copying only touches the clipboard; a blocked clipboard is reported as a failed copy, never as a binding.
+      await expect(page.getByText(/已复制。复制只影响剪贴板|复制失败，请选中上面的文字手动复制。/)).toBeVisible();
+      expect(identities()).toBe(0);
+      // Asking for another string replaces the one on screen instead of stacking a second box, and the newer string wins.
+      await page.getByRole('button', { name: /^(生成绑定串|重新绑定)$/ }).first().click();
+      await expect(page.locator('.channel-binding-console')).toHaveCount(1);
+      await expect(page.locator('.channel-binding-console code')).toHaveCount(1);
+      await expect(page.locator('.channel-binding-console code')).not.toHaveText(previous, { timeout: 15000 });
+      const command = (await page.locator('.channel-binding-console code').textContent()).trim();
+      expect(command).not.toBe(previous);
+      // The private-chat message carrying the console's own string is the proof; one message binds.
+      const sent = await post(h, id, envelope(command, { sender: { sender_id: { open_id: 'ou_console' } }, message: { chat_id: 'oc_console' } }));
+      expect((await finished(h, sent.value.operation_id)).state).toBe('completed');
+      expect(identities()).toBe(1);
+      // Only after the server confirms does the page show the new binding, and it names the bound account.
+      await expect(page.locator('.channel-binding').filter({ hasText: '已绑定' })).toHaveCount(2, { timeout: 15000 });
+      await page.setViewportSize({ width: 390, height: 844 });
+      await expect(page.locator('.channel-binding').filter({ hasText: '已绑定' })).toHaveCount(2);
+      expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+      const first = page.locator('.channel-binding').filter({ hasText: '已绑定' }).first();
+      await first.scrollIntoViewIfNeeded();
+      const bound = await first.evaluate(el => {
+        const b = el.getBoundingClientRect(), hit = document.elementFromPoint(b.left + 8, b.top + b.height / 2);
+        return { top: b.top, bottom: b.bottom, hit: !!hit && el.contains(hit), inside: b.top >= 0 && b.top <= innerHeight - 40 };
+      });
+      expect(bound.hit).toBe(true); expect(bound.inside).toBe(true);
+      expect(errors).toEqual([]);
+    } finally { await f.close(); }
+  });
+});
+
+test.describe('channels', () => {
+  test('Feishu user scenarios show the same management operation in Web and refuse unproved binding and private group data', async ({ page }) => {
+    test.setTimeout(90000);
+    const f = await channelFixture(), { h, admin, password, wire, id } = f, errors = [];
+    page.on('pageerror', e => errors.push(e.message));  try {
+      await page.setViewportSize({ width: 1440, height: 1100 }); await page.goto(h.admin + '/#/channels');
+      await page.getByLabel('用户名', { exact: true }).fill('administrator'); await page.getByLabel('密码', { exact: true }).fill(password);
+      await page.getByRole('button', { name: '登录', exact: true }).click();
+      await expect(page.getByRole('heading', { name: '飞书身份绑定' })).toBeVisible();
+      await expect(page).toHaveURL(/#\/identity\/feishu$/);
+      await expect(page.getByRole('button', { name: '消息渠道', exact: true })).toHaveCount(0);
+      await page.goto(h.admin + '/#/settings/feishu/' + id + '/2');
+      await expect(page.getByLabel('HTTP 回调地址', { exact: true })).toBeVisible();
+      const query = await post(h, id, envelope('看看 blocked 任务的进展')); const queried = await finished(h, query.value.operation_id);
+      const changed = await post(h, id, envelope('修改 agent-test-zone/admin-fixture-101 项目的提示词')); const result = await finished(h, changed.value.operation_id);
+      const operation = h.store.get("SELECT * FROM management_commands WHERE channel='im'"); expect(operation.state).toBe('succeeded');
+      await until(() => wire.sent.some(s => JSON.stringify(s.content).includes('已执行')));
+      await page.getByRole('link', { name: '管理助手', exact: true }).click();
+      await switchConsoleProject(page, '');
+      await page.locator(`.management-conversation[data-conversation-id="${result.conversation_id}"]`).click();
+      const feed = page.getByRole('log', { name: '管理会话记录' });
+      await expect(feed).toContainText(operation.id); await expect(feed).toContainText('操作 更新 Manager 配置 · 已执行');
+      const configured = (await admin('/api/management/query', 'POST', { operation: 'get_effective_config', target: { project_id: '101' }, arguments: {} })).value;
+      expect(configured.manager.prompt.effective).toBe('Inspect evidence and cite the original logs.');
+      const grantsBefore = h.store.get('SELECT count(*) n FROM scoped_grants').n;
+      const unproved = await post(h, id, envelope('确认绑定 forwarded-or-unverified-token'));
+      const unprovedResult = await finished(h, unproved.value.operation_id);
+      expect(unprovedResult.error).toBe('binding_confirmation_invalid'); expect(h.store.get('SELECT count(*) n FROM scoped_grants').n).toBe(grantsBefore);
+      h.store.run("UPDATE installed_repositories SET private=1 WHERE repository_id='101'");
+      // A group without a service role binding only learns how to bind one; it runs no management request.
+      const group = await post(h, id, inGroup('/project 101 看看 blocked 任务')); const refused = await finished(h, group.value.operation_id);
+      expect(refused.state).toBe('completed');
+      await until(() => wire.sent.some(s => s.receive_id === 'oc_group' && JSON.stringify(s.content).includes('本群尚未绑定群聊助手')));
+      const groupReplies = wire.sent.filter(s => s.receive_id === 'oc_group');
+      expect(JSON.stringify(groupReplies)).not.toMatch(/Project computer is stopped|environment_not_ready|Inspect task facts/);
+      await page.goto(h.admin + '/#/settings/feishu/' + id + '/4');
+      await expect(page.getByRole('heading', { name: '连接健康与收发记录' })).toBeVisible();
+      await expect(page.getByText('群聊的项目范围、权限、模型与提示词在「个人设置 → 飞书绑定」中为每个群单独设置', { exact: false })).toBeVisible();
+      await page.setViewportSize({ width: 390, height: 844 });
+      expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+      const web = (await admin('/api/management/commands/' + operation.id)).value;
+      expect(web.state).toBe('succeeded');
+      expect(errors).toEqual([]);
+    } finally { await f.close(); rmSync(h.directory, { recursive: true, force: true }); }
+  });
 });

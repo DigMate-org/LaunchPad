@@ -1,6 +1,8 @@
 import { test, expect } from '@playwright/test';
 import { harness, setup, account, repository, testPassword } from '../../fixtures/helpers.mjs';
 import { consoleSave } from '../helpers/console-save.mjs';
+import { rmSync } from 'node:fs';
+import { switchConsoleProject } from '../helpers/console-scope-picker.mjs';
 
 async function prepared(page, width = 390) {
   const h = await harness();
@@ -111,4 +113,128 @@ test('access revoked during an open task clears the returned inbox instead of re
     await expect(page.locator('#console-context')).toHaveText('无法打开项目');
     await expect(page.locator('.console-scope-trigger:visible')).toHaveAttribute('data-project-id', '');
   } finally { await h.stop(); }
+});
+
+test.describe('inbox-priority', () => {
+  // #226 待我处理: every waiting item must say how urgent it is and how long it has waited, oldest first, so a person
+  // can decide what to open next without reading each task.
+  test('待处理列表显示优先级与已等待时长，并按状态变更时间从早到晚排列', async ({ page }) => {
+    const h = await harness(), errors = [];
+    page.on('pageerror', error => errors.push(error.message));
+    try {
+      const { admin, password } = await setup(h), a = await account(admin);
+      await repository(admin, a.id, '101');
+      const ago = ms => new Date(Date.now() - ms).toISOString();
+      const seed = (id, status, priority, time, summary) => h.store.run(`INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,priority,created_at,updated_at)
+        VALUES(?,?,'review.issue',?,'fixture',?,?,?,?)`, id, '101', status, Number(id.replace(/\D/g, '')) || 1, priority, time, time);
+      seed('fail-0', 'failed', 'P0', ago(3 * 24 * 3600e3), '任务 A 执行失败'); h.store.run("UPDATE tasks SET summary='任务 A 执行失败' WHERE id='fail-0'");
+      seed('perm-1', 'waiting_permission', 'P1', ago(5 * 3600e3), '任务 B 等待权限'); h.store.run("UPDATE tasks SET summary='任务 B 等待权限' WHERE id='perm-1'");
+      seed('conf-2', 'waiting_configuration', 'P2', ago(30 * 60e3), '任务 C 等待配置'); h.store.run("UPDATE tasks SET summary='任务 C 等待配置' WHERE id='conf-2'");
+      seed('queue-3', 'queued', 'P0', ago(4 * 24 * 3600e3), '任务 D 排队');
+      seed('done-4', 'succeeded', 'P0', ago(6 * 24 * 3600e3), '任务 E 已完成');
+      await page.goto(h.admin + '/#/inbox');
+      await page.getByLabel('用户名', { exact: true }).fill('administrator');
+      await page.getByLabel('密码', { exact: true }).fill(password);
+      await page.getByRole('button', { name: '登录', exact: true }).click();
+      const rows = page.locator('.console-inbox [data-task-id]');
+      await expect(rows).toHaveCount(3);
+      // Queue order and completed work are not attention items, so the three waiting tasks are the only rows.
+      await expect(rows).toHaveText([/任务 A 执行失败/, /任务 B 等待权限/, /任务 C 等待配置/]);
+      // Each row names its urgency in the wording the task detail uses, and how long it has been waiting.
+      await expect(rows.nth(0)).toContainText('P0 紧急止损');
+      await expect(rows.nth(1)).toContainText('P1 核心阻塞');
+      await expect(rows.nth(2)).toContainText('P2 正常开发');
+      await expect(rows.nth(0)).toContainText('已等待 3 天');
+      await expect(rows.nth(1)).toContainText('已等待 5 小时');
+      await expect(rows.nth(2)).toContainText('已等待 30 分钟');
+      // The waiting line keeps the timestamp it was computed from.
+      await expect(rows.nth(0)).toContainText('最近状态变更');
+      for (const [width, name] of [[390, 'inbox-390'], [768, 'inbox-768'], [1440, 'inbox-1440']]) {
+        await page.setViewportSize({ width, height: width === 390 ? 844 : 900 });
+        expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+        await expect(rows.nth(0).locator('text=/P0 紧急止损/')).toBeVisible();
+        await expect(rows.nth(0).getByRole('button', { name: '查看任务', exact: true })).toBeVisible();
+      }
+      expect(errors).toEqual([]);
+    } finally { await h.stop(); rmSync(h.directory, { recursive: true, force: true }); }
+  });
+});
+
+test.describe('inbox-empty-cta', () => {
+  async function login(page, url, password) {
+    await page.goto(url);
+    await page.getByLabel('用户名', { exact: true }).fill('administrator');
+    await page.getByLabel('密码', { exact: true }).fill(password);
+    await page.getByRole('button', { name: '登录', exact: true }).click();
+  }
+
+  test('待处理为空时给出项目列表/项目总览和新建任务的下一步（#690、#1222）', async ({ page }) => {
+    const h = await harness(), errors = [];
+    page.on('pageerror', error => errors.push(error.message));
+    try {
+      const { admin, password } = await setup(h), a = await account(admin);
+      await repository(admin, a.id, '101');
+      await login(page, h.admin + '/#/inbox', password);
+      const empty = page.locator('.console-inbox [data-testid=console-state-empty]');
+      await expect(empty.getByRole('heading', { name: '当前范围没有待处理任务', exact: true })).toBeVisible();
+      const next = page.locator('.console-inbox-next');
+      await expect(next.getByRole('link', { name: '查看项目列表', exact: true })).toHaveAttribute('href', '#/projects');
+      await expect(next.getByRole('link', { name: '新建任务', exact: true })).toHaveAttribute('href', '#/new-task');
+      for (const [width, height, name] of [[390, 844, 'empty-390'], [1440, 900, 'empty-1440']]) {
+        await page.setViewportSize({ width, height });
+        // Hit-test each link centre on the first screen: toBeInViewport() alone misses a link covered by the fixed mobile bottom bar.
+        const layout = await page.evaluate(() => {
+          const card = document.querySelector('.console-inbox [data-testid=console-state-empty]').getBoundingClientRect();
+          const links = [...document.querySelectorAll('.console-inbox-next a')].map(a => {
+            const box = a.getBoundingClientRect(), hit = document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2);
+            return { text: hit?.closest('a')?.textContent.trim(), top: box.top, left: box.left, right: box.right };
+          });
+          return { links, cardCentre: card.left + card.width / 2 };
+        });
+        expect(layout.links.map(link => link.text)).toEqual(['查看项目列表', '新建任务']);
+        // One centred row, lined up under the centred empty-state heading.
+        expect(Math.abs(layout.links[0].top - layout.links[1].top)).toBeLessThan(1);
+        const rowCentre = (layout.links[0].left + layout.links[1].right) / 2;
+        expect(Math.abs(rowCentre - layout.cardCentre)).toBeLessThan(2);
+      }
+      // Shorter 390 screens (390x667) put the row behind the bottom bar on the first screen; the page still scrolls far enough
+      // that each link clears the bar and takes the click, so it is never a dead end.
+      await page.setViewportSize({ width: 390, height: 667 });
+      for (const name of ['查看项目列表', '新建任务']) {
+        const hit = await next.getByRole('link', { name, exact: true }).evaluate(a => {
+          a.scrollIntoView({ block: 'center' });
+          const box = a.getBoundingClientRect(), bar = document.querySelector('#console-mobile-nav').getBoundingClientRect().top;
+          return { text: document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2)?.closest('a')?.textContent.trim(), aboveBar: box.bottom <= bar + 1 };
+        });
+        expect(hit).toEqual({ text: name, aboveBar: true });
+      }
+      await page.setViewportSize({ width: 1440, height: 900 });
+      await switchConsoleProject(page, '101');
+      await expect(page).toHaveURL(/#\/projects\/101\/inbox$/);
+      await expect(empty.getByRole('heading', { name: '当前范围没有待处理任务', exact: true })).toBeVisible();
+      await expect(page.locator('.console-inbox-next').getByRole('link', { name: '查看项目总览', exact: true })).toHaveAttribute('href', '#/projects/101/overview/tasks');
+      const newTask = page.locator('.console-inbox-next').getByRole('link', { name: '新建任务', exact: true });
+      await expect(newTask).toHaveAttribute('href', '#/projects/101/new-task');
+      await newTask.click();
+      await expect(page).toHaveURL(/#\/projects\/101\/new-task$/);
+      await expect(page.locator('#console-page h1')).toHaveText('新建任务');
+      await expect(page.getByRole('button', { name: '提交任务', exact: true })).toBeEnabled();
+      expect(errors).toEqual([]);
+    } finally { await h.stop(); rmSync(h.directory, { recursive: true, force: true }); }
+  });
+
+  test('待处理有事项时不出现空状态下一步（#690）', async ({ page }) => {
+    const h = await harness();
+    try {
+      const { admin, password } = await setup(h), a = await account(admin);
+      await repository(admin, a.id, '101');
+      const time = new Date().toISOString();
+      h.store.run(`INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,priority,created_at,updated_at)
+        VALUES('fail-0','101','review.issue','failed','任务失败',1,'P0',?,?)`, time, time);
+      await login(page, h.admin + '/#/inbox', password);
+      await expect(page.locator('.console-inbox [data-task-id="fail-0"]')).toBeVisible();
+      await expect(page.locator('.console-inbox-next')).toHaveCount(0);
+      await expect(page.locator('.console-inbox [data-testid=console-state-empty]')).toHaveCount(0);
+    } finally { await h.stop(); rmSync(h.directory, { recursive: true, force: true }); }
+  });
 });

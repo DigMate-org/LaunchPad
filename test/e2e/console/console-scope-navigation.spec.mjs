@@ -1,6 +1,8 @@
 import { test, expect } from '@playwright/test';
 import { harness, setup, account, repository, testPassword } from '../../fixtures/helpers.mjs';
 import { switchConsoleProject } from '../helpers/console-scope-picker.mjs';
+import { consoleNavigate } from '../helpers/console-navigation.mjs';
+import { rmSync } from 'node:fs';
 
 const out='.tmp/project-navigation', work=[['overview','项目总览'],['inbox','待处理'],['management','管理助手'],['release','发版本'],['knowledge','项目知识'],['activity','运行状态']];
 async function login(page,h,user,password,hash='#/projects') {
@@ -78,4 +80,113 @@ test('retired menu replaces its history entry and task detail resolves project l
  await page.evaluate(()=>{location.hash='#/projects/101/menu';});await expect(page).toHaveURL(/#\/projects\/101\/overview$/);await expect(page.locator('.workspace-overview')).toBeVisible();await expect(page.getByText('项目入口',{exact:false})).toHaveCount(0);await page.goBack();await expect(page).toHaveURL(/#\/projects$/);
  h.store.run('INSERT INTO tasks(id,repository_id,kind,status,summary) VALUES(?,?,?,?,?)','nav-task','101','review.issue','queued','Navigation detail');await page.goto(h.admin+'/#/tasks/nav-task');await expect(page.locator('#task-title')).toHaveText('Navigation detail');await expect(page.locator('.console-primary-nav a').first()).toHaveText('项目总览');await expect(page.locator('#tabs [aria-current=page]')).toHaveCount(0);
  }finally{await h.stop();}
+});
+
+test.describe('console-addresses', () => {
+  test('每个页面都有地址，旧看板与任务地址原地重定向；全局设置按类别打开', async ({ page, browser }) => {
+    const h = await harness(), errors = []; page.on('pageerror', e => errors.push(e.message));
+    try {
+      const { admin, password } = await setup(h), a = await account(admin); await repository(admin, a.id, '101');
+      for (let i = 1; i <= 4; i++) h.store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,phase,head_sha,attempt) VALUES(?,?,?,?,?,?,?,?,1)",
+        't' + i, '101', 'review.issue', i === 1 ? 'running' : 'succeeded', 'Task ' + i, i, i === 1 ? 'model' : 'done', 'a'.repeat(40));
+      await page.goto(h.admin); await page.getByLabel('用户名', { exact: true }).fill('administrator'); await page.getByLabel('密码', { exact: true }).fill(password);
+      await page.getByRole('button', { name: '登录', exact: true }).click();
+      // Navigation and reload must wait until the login response has installed the session cookie.
+      await expect(page.getByRole('button', { name: '退出登录', exact: true })).toBeVisible();
+      // Accounts, users, review and development no longer have top-level tabs.
+      for (const gone of ['机器人账号', '用户', '检视', '开发', '接入向导', '消息渠道']) await expect(page.locator('#tabs').getByRole('button', { name: gone, exact: true })).toHaveCount(0);
+      const tab = name => ({ click: () => consoleNavigate(page, name) }), current = () => page.locator('#tabs [aria-current=page]');
+      for (const [name, address] of [['用量与成本', '#/costs'], ['外部执行端', '#/external'], ['管理助手', '#/management'], ['项目', '#/projects']]) {
+        await tab(name).click(); await expect(page).toHaveURL(new RegExp(address.replace(/[#/]/g, '\\$&') + '$'));
+        await page.reload(); await expect(current()).toHaveText(name === '外部执行端' ? '个人设置' : name);
+        if (name === '外部执行端') await expect(page.locator('#console-secondary-nav .project-nav [aria-current=page]')).toHaveText('外部执行端');
+      }
+      // #1222: legacy board/review/development routes redirect cleanly to projects or project overview tasks.
+      for (const address of ['#/board', '#/reviews', '#/developments']) {
+        await page.goto(h.admin + '/' + address);
+        await expect(page).toHaveURL(/#\/projects$/);
+        await expect(current()).toHaveText('项目');
+      }
+      // #1541, #1555: legacy #/projects/<id>/board redirects cleanly to 成员与集成 → 公开看板.
+      await page.goto(h.admin + '/#/projects/101/board');
+      await expect(page).toHaveURL(/#\/projects\/101\/members\?tab=board$/);
+      await expect(current()).toHaveText('项目设置');
+      await expect(page.locator('#console-secondary-nav .project-nav [aria-current=page]')).toHaveText('成员与集成');
+      await expect(page.getByTestId('members-tab-board')).toHaveAttribute('aria-current', 'page');
+      // #966: the old delivery-list address is unknown. It shows the existing not-found page and does not read deliveries.
+      const eventsRequests = [];
+      const noteEvents = request => { if (request.url().includes('/api/events')) eventsRequests.push(request.url()); };
+      page.on('request', noteEvents);
+      await page.goto(h.admin + '/#/events');
+      const missing = page.locator('#console-page [data-page-not-found="console"]');
+      await expect(missing).toBeVisible();
+      await expect(missing.getByRole('heading', { name: '找不到这个页面', exact: true })).toBeVisible();
+      await expect(page.getByRole('button', { name: '查看详情', exact: true })).toHaveCount(0);
+      await expect(page.locator('[data-delivery-record]')).toHaveCount(0);
+      expect(eventsRequests).toEqual([]);
+      page.off('request', noteEvents);
+      // Global settings: 8 consolidated pages across 3 groups, each with its own address + in-page subtabs; a reload keeps it.
+      await tab('全局设置').click(); await expect(page).toHaveURL(/#\/settings\/access$/);
+      const nav = page.locator('#console-secondary-nav .project-nav'), cards = () => page.locator('#settings-panel .side-card > :is(h2,h3):visible').allInnerTexts();
+      await expect(nav.getByRole('link')).toHaveText(['公网与外部接入', 'GitHub 连接', '飞书连接', '模型与管理助手', '虚拟电脑与工具', '计算节点与 SSH 主机', '项目与用户', '系统运维']);
+      for (const [caption, key, tabTestId, expectedHash, shown] of [
+        ['公网与外部接入', 'access', null, '#/settings/access', ['公网 HTTPS 地址', '公开看板独立域名', 'Cloudflare Tunnel', 'GitHub 登录（只读）', '外部执行兑换地址']],
+        ['GitHub 连接', 'github', null, '#/settings/github', ['机器人与组织仓库', '系统初始化使用的 GitHub App', '平台排队限流状态', 'GitHub 请求额度']],
+        ['飞书连接', 'feishu', null, '#/settings/feishu', ['飞书应用连接']],
+        ['模型与管理助手', 'models', null, '#/settings/models', ['默认共享模型', '部署共享模型']],
+        ['模型与管理助手', 'models', 'settings-tab-models-memory', '#/settings/models?tab=memory', ['夜间自动记忆整理', '全平台最近整理记录']],
+        ['虚拟电脑与工具', 'computers', null, '#/settings/computers', ['同时运行的任务', '项目工具卷默认配额', '默认资源', '当前运行版本']],
+        ['计算节点与 SSH 主机', 'nodes', null, '#/settings/nodes', ['计算节点总览', '接入远端 Linux Docker 节点', '已注册计算节点']],
+        ['计算节点与 SSH 主机', 'nodes', 'settings-tab-nodes-ssh', '#/settings/nodes?tab=ssh', ['全局 SSH 远程主机池', '反向中转节点管理']],
+        ['系统运维', 'operations', null, '#/settings/operations', ['整机磁盘', 'Launchpad 用量', '项目空间占比', '空间回收', '预编译镜像缓存', '运行阻塞与慢查询']],
+        ['系统运维', 'operations', 'settings-tab-operations-feedback', '#/settings/operations?tab=feedback', ['角色意见箱']],
+        ['项目与用户', 'projects', 'settings-tab-projects-users', '#/settings/projects?tab=users', ['用户']],
+      ]) {
+        await expect(nav.getByRole('link', { name: caption, exact: true })).toHaveAttribute('href', `#/settings/${key}`);
+        await nav.getByRole('link', { name: caption, exact: true }).click();
+        if (tabTestId) await page.getByTestId(tabTestId).click();
+        await expect(page).toHaveURL(new RegExp(expectedHash.replace(/[?#/]/g, '\\$&') + '$'));
+        await expect(nav.locator('[aria-current=page]')).toHaveText(caption);
+        await expect.poll(cards).toEqual(shown);
+      }
+      // Controls of the projects list stay with it.
+      await expect(page.locator('#hidden-filter-label')).toBeHidden(); await expect(page.locator('#sync')).toBeHidden();
+      await page.reload(); await expect(nav.locator('[aria-current=page]')).toHaveText('项目与用户'); await expect(page.getByTestId('settings-tab-projects-users')).toHaveAttribute('aria-current', 'page'); await expect(page.locator('#settings-panel')).toContainText('administrator');
+      // The old addresses of the removed tabs & legacy settings categories redirect cleanly.
+      await page.goto(h.admin + '/#/accounts'); await expect(page).toHaveURL(/#\/settings\/github$/); await expect(page.locator('#settings-panel')).toContainText('Test account');
+      await page.goto(h.admin + '/#/settings/installations'); await expect(page).toHaveURL(/#\/settings\/github$/); await expect(page.locator('#settings-panel')).toContainText('机器人与组织仓库');
+      await page.goto(h.admin + '/#/settings/external'); await expect(page).toHaveURL(/#\/settings\/access$/); await expect(page.locator('#settings-panel')).toContainText('外部执行兑换地址');
+      await page.goto(h.admin + '/#/settings/work-computers'); await expect(page).toHaveURL(/#\/settings\/computers$/); await expect(page.locator('#settings-panel')).toContainText('同时运行的任务');
+      // #736: a malformed percent-encoding is an unknown address like any other, not a URIError shown to the reader.
+      await page.goto(h.admin + '/#/settings/computers/%E0%A4%A');
+      await expect(page.locator('#console-page [data-page-not-found="console"]')).toBeVisible();
+      await expect(page.locator('#settings-panel .side-card > :is(h2,h3)')).toHaveCount(0);
+      await expect(page.locator('#message')).not.toContainText('URI malformed');
+      // A settings detail id that cannot be decoded reads as "no id": that section still opens as a list.
+      await page.goto(h.admin + '/#/settings/users/%E0%A4%A');
+      await expect(page.locator('#settings-panel')).toContainText('administrator');
+      await expect(page.locator('#console-page [data-page-not-found="console"]')).toHaveCount(0);
+      await expect(page.locator('#message')).not.toContainText('URI malformed');
+      // A project administrator has zero access to Global Settings; #/settings/* falls back to projects except #/settings/storage -> #/storage.
+      const memberPassword = testPassword(); await admin('/api/users', 'POST', { username: 'member', password: memberPassword, role: 'project_admin', repository_ids: ['101'] });
+      const context = await browser.newContext(), member = await context.newPage(); await member.goto(h.admin + '/#/settings/users');
+      await member.getByLabel('用户名', { exact: true }).fill('member'); await member.getByLabel('密码', { exact: true }).fill(memberPassword); await member.getByRole('button', { name: '登录', exact: true }).click();
+      await expect(member.locator('#tabs [aria-current=page]')).toHaveText('项目'); await expect(member.locator('#settings-panel')).toBeHidden();
+      // #549, #1369, #1555: 存储 for a project administrator is decoupled to #/storage inside #storage-panel (#settings-panel stays hidden).
+      await expect(member.locator('#tabs').getByRole('link', { name: '全局设置', exact: true })).toBeHidden();
+      await expect(member.locator('#tabs').getByRole('button', { name: '存储', exact: true })).toBeHidden();
+      await member.goto(h.admin + '/#/settings/storage');
+      await expect(member).toHaveURL(/#\/storage$/);
+      await expect(member.locator('#storage-panel')).toBeVisible();
+      await expect(member.locator('#settings-panel')).toBeHidden();
+      await expect(member.locator('.project-nav').getByRole('link', { name: '存储', exact: true })).toHaveAttribute('aria-current', 'page');
+      await expect(member.locator('.project-nav')).toHaveAccessibleName('个人设置类别');
+      // A project administrator sees its projects' trajectories and computers, nothing of the host (#671).
+      await expect.poll(() => member.locator('#storage-panel .side-card > :is(h2,h3)').allInnerTexts()).toEqual(['存储', '按项目', '项目电脑']);
+      await expect(member.locator('#storage-panel')).toContainText('fixture/project-101'); await context.close();
+      await page.setViewportSize({ width: 390, height: 844 }); await page.goto(h.admin + '/#/settings/projects?tab=users'); await expect(page.locator('#settings-panel')).toContainText('administrator');
+      expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+      expect(errors).toEqual([]);
+    } finally { await h.stop(); rmSync(h.directory, { recursive: true, force: true }); }
+  });
 });

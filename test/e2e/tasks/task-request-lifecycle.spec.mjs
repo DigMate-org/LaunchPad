@@ -9,6 +9,7 @@ import { TaskEngine } from '../../../dist/agent/engine.js';
 import { LocalManager } from '../../../dist/projects/local-manager.js';
 import { server as github } from '../../fixtures/agent-server.mjs';
 import { scriptedHarness } from '../../fixtures/scripted-driver.mjs';
+import { emptyRepositoryFixture } from '../../fixtures/empty-repository-helpers.mjs';
 
 const reportText = 'Observed repository fact: calc.mjs contains the arithmetic implementation.';
 const send = (res, message) => {
@@ -146,4 +147,102 @@ for (const width of [1440, 390]) test(`a new report survives pause/retry and sho
     await expect(row).toHaveCount(1); await row.locator('button').first().click();
     await expect(page.locator('#task-badges')).toContainText('已完成'); expect(errors).toEqual([]);
   } finally { f.releaseQA(); await running; await f.close(); }
+});
+
+test.describe('failure-retry', () => {
+  test('GitHub 写入返回 500 后，过程写明原因和处理办法，点「重试」只发布一次',async({page})=>{
+    let fail=true;const errors=[];page.on('pageerror',error=>errors.push(error.message));
+    const h=await emptyRepositoryFixture(undefined,{github(path,send,res){
+      if(!fail||!path.endsWith('/issues/1/comments')||res.req.method!=='POST')return false;
+      fail=false;res.setHeader('X-GitHub-Request-Id','C5D4:3A2B:1');send({message:'Server Error'},500);return true;
+    }});
+    try{
+      h.setBranch('ready');await h.run();h.due();await h.run();
+      await page.goto(h.adminBase);await page.getByLabel('用户名',{exact:true}).fill('administrator');await page.getByLabel('密码',{exact:true}).fill(h.password);await page.getByRole('button',{name:'登录',exact:true}).click();
+      await page.goto(h.adminBase+'/#/projects/101/overview/tasks');
+      const row=page.locator('.workbench-task-row').first();await expect(row).toContainText('发布待确认');
+      await row.locator('button').first().click();
+      const timeline=page.locator('#role-runs-list');
+      await expect(timeline).toContainText('暂停或失败 · 外部服务或网络波动');
+      await expect(timeline).toContainText('GitHub 请求 POST /repos/fixture/project-101/issues/1/comments 返回 HTTP 500，写入结果尚未确认：Server Error（GitHub 请求 ID：C5D4:3A2B:1）');
+      await expect(timeline).toContainText('暂停或失败 · GitHub 写入结果未知');
+      await expect(page.locator('#task-side')).toContainText('点「重试」会先再查一次，确实没有才重新发送');
+      await page.setViewportSize({width:390,height:844});expect(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth)).toBe(true);
+      await page.setViewportSize({width:1280,height:900});
+      await page.locator('#task-actions').getByRole('button',{name:'重试',exact:true}).click();
+      await expect(page.locator('#task-badges')).toContainText('已完成',{timeout:20000});expect(h.comments).toHaveLength(1);
+      expect(errors).toEqual([]);
+    }finally{await h.close();}
+  });
+});
+
+test.describe('obsolete-attention', () => {
+  // #713: a task the bot moved out of 待处理 says why in its timeline and its next step, and can still be retried by hand.
+  test('自动移出待处理的任务写明原因，详情里仍可点「重试」',async({page})=>{
+    const errors=[];page.on('pageerror',error=>errors.push(error.message));
+    const h=await emptyRepositoryFixture(undefined);
+    try{
+      h.setBranch('ready');
+      h.store.run("INSERT INTO tasks(id,repository_id,object_number,kind,status,error_code,summary,input,created_at,updated_at) VALUES('older-401','101',1,'task.request','waiting_permission','github_permission_401','First issue',?,'2026-11-01T00:00:00.000Z','2026-11-01T00:00:00.000Z')",JSON.stringify({generic:true,intent:'review',target:{type:'issue',number:1},title:'First issue'}));
+      h.store.run("INSERT INTO task_logs(id,task_id,content,created_at) VALUES('older-fault','older-401',?,'2026-11-01T00:00:00.000Z')",JSON.stringify({type:'fault',state:'waiting_permission',code:'github_permission_401',detail:'GitHub 请求 GET /repos/fixture/project-101/issues/1 返回 HTTP 401：Bad credentials'}));
+      // The newer review of the same Issue starts and takes the older wait out of 待处理.
+      await h.run();
+      await page.goto(h.adminBase);await page.getByLabel('用户名',{exact:true}).fill('administrator');await page.getByLabel('密码',{exact:true}).fill(h.password);await page.getByRole('button',{name:'登录',exact:true}).click();
+      await page.goto(h.adminBase+'/#/tasks/older-401');
+      const timeline=page.locator('#timeline'),obsolete=timeline.locator('.step-obsolete');
+      // The original failure stays next to the dismissal, which names the state and code it left.
+      await expect(timeline).toContainText('Bad credentials');
+      await expect(obsolete).toContainText('自动移出待处理');await expect(obsolete).toContainText('原状态 waiting_permission（github_permission_401）');
+      await expect(obsolete).toContainText('原因码 obsolete_superseded');
+      await expect(page.locator('#task-next')).toContainText('已自动移出待处理，无需处理');
+      await page.setViewportSize({width:390,height:844});expect(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth)).toBe(true);
+      await page.setViewportSize({width:1280,height:900});
+      await page.locator('#task-actions').getByRole('button',{name:'重试',exact:true}).click();
+      await expect(page.locator('#task-badges')).not.toContainText('已取消',{timeout:20000});
+      expect(errors).toEqual([]);
+    }finally{await h.close();}
+  });
+});
+
+test.describe('workspace-choice', () => {
+  // #769: the timeline shows which worktree a task worked in and who chose it: its agent, or the system at the first file it
+  // needed.
+  test('任务时间线写明用了哪个工作区、谁选的',async({page})=>{
+    const errors=[];page.on('pageerror',error=>errors.push(error.message));
+    const h=await emptyRepositoryFixture(undefined);
+    try{
+      const log=(task,n,content)=>h.store.run('INSERT INTO task_logs(id,task_id,content,created_at) VALUES(?,?,?,?)',`${task}-${n}`,task,JSON.stringify(content),`2026-11-15T13:0${n}:00.000Z`);
+      const task=(id,number,title)=>h.store.run("INSERT INTO tasks(id,repository_id,object_number,kind,status,summary,input,created_at,updated_at) VALUES(?,'101',?,'review.issue','succeeded',?,'{}','2026-11-15T13:00:00.000Z','2026-11-15T13:09:00.000Z')",id,number,title);
+      task('chose-own',1,'Review with a reused worktree');task('system-choice',3,'Review the system bound');
+      log('chose-own',1,{type:'workspace_chosen',decided_by:'agent',choice:'use',worktree_id:'7'.repeat(48),mode:'write',head:'a'.repeat(40),on_changes:'reset',saved_changes:{path:'../context/saved-changes-777777777777-aaaaaaaaaaaa.patch',count:2},
+        detail:'执行 agent 选用 worktree 777777777777（写，提交 aaaaaaa），先还原，原有改动（2 个文件）已保存到 ../context/saved-changes-777777777777-aaaaaaaaaaaa.patch。'});
+      log('system-choice',1,{type:'workspace_chosen',decided_by:'system',choice:'create',worktree_id:'8'.repeat(48),mode:'read',head:'a'.repeat(40),detail:'系统新建 worktree 888888888888（读，提交 aaaaaaa）。'});
+      await page.goto(h.adminBase);await page.getByLabel('用户名',{exact:true}).fill('administrator');await page.getByLabel('密码',{exact:true}).fill(h.password);await page.getByRole('button',{name:'登录',exact:true}).click();
+      await page.goto(h.adminBase+'/#/tasks/chose-own');
+      const own=page.locator('#timeline li').filter({hasText:'选用 worktree'});
+      await expect(own).toContainText('工作区');await expect(own).toContainText('自选');await expect(own).toContainText('原有改动（2 个文件）已保存到 ../context/saved-changes-');
+      await page.goto(h.adminBase+'/#/tasks/system-choice');
+      const system=page.locator('#timeline li').filter({hasText:'系统新建 worktree'});
+      await expect(system).toContainText('工作区');await expect(system).toContainText('系统选择');
+      await page.setViewportSize({width:390,height:844});expect(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth)).toBe(true);
+      expect(errors).toEqual([]);
+    }finally{await h.close();}
+  });
+});
+
+test.describe('empty-repository', () => {
+  test('空仓库在列表和过程中等待首次提交，之后同一任务自动完成',async({page})=>{
+    const h=await emptyRepositoryFixture(),errors=[];page.on('pageerror',error=>errors.push(error.message));
+    try{
+      await h.run();await page.goto(h.adminBase);await page.getByLabel('用户名',{exact:true}).fill('administrator');await page.getByLabel('密码',{exact:true}).fill(h.password);await page.getByRole('button',{name:'登录',exact:true}).click();await page.goto(h.adminBase+'/#/projects/101/overview/tasks');
+      const row=page.locator('.workbench-task-row').first();await expect(row).toContainText('仓库还没有提交');await expect(row).not.toContainText('github_http_409');
+      await row.locator('button').first().click();await expect(page.locator('#task-badges')).toContainText('仓库还没有提交');await expect(page.locator('#timeline')).toContainText('等待首次提交');await expect(page.locator('#timeline-live')).toHaveText('仓库还没有提交；默认分支出现提交后会自动继续。');await expect(page.locator('#timeline')).not.toContainText('任务暂停或失败');
+      await expect(page.locator('#timeline .step-waiting')).toHaveCount(1);await expect(page.locator('#timeline .step-fault')).toHaveCount(0);await expect(page.locator('#task-side')).toContainText('等待原因');
+      await page.setViewportSize({width:1440,height:1000});
+      await page.setViewportSize({width:390,height:844});expect(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth)).toBe(true);
+      // The detail view of a waiting task refreshes every 5 s, so allow more than one refresh to show the result.
+      h.setBranch('ready');h.due();await h.run();await expect(page.locator('#task-badges')).toContainText('已完成',{timeout:15000});await expect(page.locator('#role-runs-list')).toContainText('发布到 GitHub');expect(h.comments).toHaveLength(1);expect(h.store.get('SELECT count(*) n FROM tasks').n).toBe(1);
+      expect(errors).toEqual([]);
+    }finally{await h.close();}
+  });
 });

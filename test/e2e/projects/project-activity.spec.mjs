@@ -1,6 +1,7 @@
 import { test, expect } from '@playwright/test';
 import { rmSync } from 'node:fs';
 import { harness, setup, account, repository, testPassword } from '../../fixtures/helpers.mjs';
+import { nextFrames } from '../helpers/settle.mjs';
 
 // #1124: the activity panel is rebuilt every five seconds and a rebuild replaces the card nodes, so one read of three
 // boxes can span one and get null instead of a geometry. Read every card, accept a reading only when the next one
@@ -18,7 +19,7 @@ async function stableBoxes(page, panel, titles, timeout = 10000) {
     if (Date.now() >= deadline) throw new Error(missing.length
       ? `等待 ${timeout / 1000} 秒仍未见${missing.map(title => `「${title}」`).join('、')}卡片`
       : `等待 ${timeout / 1000} 秒仍未得到稳定几何（${titles.map(title => `「${title}」`).join('、')}）`);
-    await page.waitForTimeout(100);
+    await nextFrames(page, 2);
   }
 }
 
