@@ -23,7 +23,7 @@ async function sshTargetsSettingsPage(request) {
   computeNodesLink.dataset.testid = 'ssh-to-compute-nodes-link';
   guidance.append(computeNodesLink, '；任务内通过 ssh / scp / rsync 与端口转发访问异构主机、测试机或嵌入式设备，请在此登记全局 SSH 主机。');
 
-  const intro = note('仅支持 SSH 密钥认证：新增主机时自动预生成专用 Ed25519 密钥对（私钥仅留控制面），可现场复制公钥一步测试启用，或先保存稍后测试。');
+  const intro = note('仅支持 SSH 密钥认证：新增主机时默认自动预生成专用 Ed25519 密钥对，也支持上传或粘贴自有私钥（私钥仅经加密保存在控制面，绝不进入容器或浏览器）；可现场一步测试启用，或先保存稍后测试。');
 
   const toolbar = element('div', '', 'actions ssh-targets-toolbar');
   const status = element('p', '', 'ssh-target-status muted');
@@ -141,13 +141,16 @@ async function sshTargetsSettingsPage(request) {
         if (!live()) return;
         const label = body.alias || target?.alias || '';
         const shouldGuide = !saved?.verified || Boolean(meta.rotatedKey);
+        const isCustom = saved?.key_source === 'custom' || Boolean(meta.customKey);
         const msg = meta.rotatedKey
           ? `已为全局主机「${label}」重新生成密钥，请将新公钥配置到目标机器后点击「测试连接」。`
           : (meta.verifiedOnSave
             ? `已验证并启用全局主机「${label}」。`
             : (saved?.verified
               ? `已更新全局主机「${label}」。`
-              : `已保存全局主机「${label}」（待测试），请按下方指引配置公钥后随时测试启用。`));
+              : (isCustom
+                ? `已保存全局主机「${label}」的自有私钥（待测试），请点击下方「测试连接」验证私钥与主机指纹后启用。`
+                : `已保存全局主机「${label}」（待测试），请按下方指引配置公钥后随时测试启用。`)));
         await refresh(msg, shouldGuide ? { targetId: saved.id, justSaved: true, relayContext: meta.relayContext || null } : null);
       },
     });

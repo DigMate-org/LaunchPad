@@ -4,9 +4,12 @@
 const sshErrorHints = {
   ssh_alias_in_use: '别名已被占用（ssh_alias_in_use），请更换其他别名。',
   ssh_target_in_use: '该主机正被其他主机依赖（ssh_target_in_use），请先修改或删除依赖它的主机。',
-  ssh_key_reused: '每台主机须使用专用密钥，该密钥已登记到其他主机（ssh_key_reused）。',
-  ssh_credential_required: '缺少 SSH 密钥凭据（ssh_credential_required）。',
-  invalid_ssh_credential: '密钥配置无效（invalid_ssh_credential）。',
+  ssh_key_reused: '每台主机须使用唯一专用密钥（OpenSSH 代理按公钥区分目标权限与审计），该私钥对应的公钥已登记到其他主机；请为本主机换用其他私钥或改用「系统自动生成专用密钥」（ssh_key_reused）。',
+  ssh_credential_required: '缺少 SSH 私钥凭据：请上传或粘贴有效私钥，或切换为「系统自动生成专用密钥」（ssh_credential_required）。',
+  invalid_ssh_credential: '私钥格式无效或不受支持：请提供有效的 OpenSSH、PKCS#8、RSA、ECDSA（P-256/P-384/P-521）或 Ed25519 私钥（不支持公钥、DSA 或 PuTTY .ppk）（invalid_ssh_credential）。',
+  ssh_private_key_passphrase_required: '该私钥已设置口令保护，请在「私钥口令」栏输入对应口令（passphrase）后重试（ssh_private_key_passphrase_required）。',
+  ssh_private_key_passphrase_invalid: '私钥口令不正确，无法解密私钥，请核对口令后重试（ssh_private_key_passphrase_invalid）。',
+  ssh_credential_invalid: '已保存的 SSH 私钥凭据无效或无法解析，请重新上传私钥或重新生成系统密钥（ssh_credential_invalid）。',
   invalid_ssh_target: '配置格式无效：地址请使用 username@host:port（省略 :port 默认 22，IPv6 请用 [::1] 包裹）（invalid_ssh_target）。',
   ssh_password_not_supported: '为确保安全，仅支持 SSH 密钥认证，不支持密码登录（ssh_password_not_supported）。',
   ssh_probe_required: '请先通过连接测试并确认主机公钥指纹（ssh_probe_required）。',
@@ -16,8 +19,8 @@ const sshErrorHints = {
   ssh_target_not_found: '目标 SSH 主机不存在或已删除（ssh_target_not_found）。',
   ssh_host_key_mismatch: '目标主机公钥指纹与已固化指纹不一致，疑似主机密钥变更或中间人攻击（ssh_host_key_mismatch）。',
   ssh_jump_host_key_mismatch: '跳板主机公钥指纹与已固化指纹不一致，疑似跳板机密钥变更或中间人攻击（ssh_jump_host_key_mismatch）。',
-  ssh_auth_failed: '目标主机公钥认证失败：请确认已将系统生成的公钥写入目标用户的 ~/.ssh/authorized_keys（目录权限 700、文件权限 600；Windows 管理员账号须写入 %ProgramData%\\ssh\\administrators_authorized_keys）并核对 SSH 用户名（ssh_auth_failed）。',
-  ssh_jump_auth_failed: '跳板主机公钥认证失败：请确认已将系统生成的同一公钥添加到跳板机的 ~/.ssh/authorized_keys 并核对跳板用户名（ssh_jump_auth_failed）。',
+  ssh_auth_failed: '目标主机公钥认证失败：请确认提供的私钥与目标用户 ~/.ssh/authorized_keys 中的公钥匹配（系统生成模式请先写入生成的公钥；目录权限 700、文件权限 600；Windows 管理员账号须写入 %ProgramData%\\ssh\\administrators_authorized_keys）并核对 SSH 用户名（ssh_auth_failed）。',
+  ssh_jump_auth_failed: '跳板主机公钥认证失败：请确认跳板机 ~/.ssh/authorized_keys 已授权对应公钥（使用自有私钥且跳板机密钥不同时，请取消「跳板机共用目标机私钥」并单独上传跳板机私钥）并核对跳板用户名（ssh_jump_auth_failed）。',
   ssh_connect_failed: '无法连接到目标主机，请检查目标地址、端口与网络可达性（ssh_connect_failed）。',
   ssh_connect_timeout: '连接目标主机超时（ssh_connect_timeout）。',
   ssh_jump_connect_failed: '无法连接到跳板主机，请检查跳板地址、端口与网络可达性（ssh_jump_connect_failed）。',
@@ -567,6 +570,276 @@ function sshPublicKeyBlock(initialOptions = {}) {
   };
 }
 
+const SSH_MAX_PRIVATE_KEY_BYTES = 65536;
+const sshPemBlockPattern = /^-----BEGIN ((?:OPENSSH |ENCRYPTED |RSA |EC )?PRIVATE KEY)-----\n((?:[A-Za-z0-9-]+:[ \t]*[^\n]+\n)*\n?[A-Za-z0-9+/=\n]+)\n-----END \1-----$/;
+
+function sshDecodeBase64Prefix(b64, maxBytes = 96) {
+  const cleaned = String(b64 || '').replace(/\s+/g, '');
+  if (typeof atob === 'function') {
+    const raw = atob(cleaned.slice(0, Math.ceil(maxBytes / 3) * 4));
+    return raw;
+  }
+  const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+  let out = '';
+  const limit = Math.min(cleaned.length, Math.ceil(maxBytes / 3) * 4);
+  for (let i = 0; i + 3 < limit; i += 4) {
+    const a = alphabet.indexOf(cleaned[i]);
+    const b = alphabet.indexOf(cleaned[i + 1]);
+    const c = cleaned[i + 2] === '=' ? -1 : alphabet.indexOf(cleaned[i + 2]);
+    const d = cleaned[i + 3] === '=' ? -1 : alphabet.indexOf(cleaned[i + 3]);
+    if (a < 0 || b < 0 || (cleaned[i + 2] !== '=' && c < 0) || (cleaned[i + 3] !== '=' && d < 0)) return '';
+    const bits = (a << 18) | (b << 12) | ((c < 0 ? 0 : c) << 6) | (d < 0 ? 0 : d);
+    out += String.fromCharCode((bits >> 16) & 255);
+    if (c >= 0) out += String.fromCharCode((bits >> 8) & 255);
+    if (d >= 0) out += String.fromCharCode(bits & 255);
+  }
+  return out;
+}
+
+function sshDetectOpenSshEncrypted(base64Body) {
+  try {
+    const cleaned = String(base64Body || '').replace(/\s+/g, '');
+    if (cleaned.length < 32) return false;
+    const raw = sshDecodeBase64Prefix(cleaned, 96);
+    if (!raw.startsWith('openssh-key-v1\0') || raw.length < 23) return false;
+    const cipherLen = ((raw.charCodeAt(15) << 24) | (raw.charCodeAt(16) << 16) | (raw.charCodeAt(17) << 8) | raw.charCodeAt(18)) >>> 0;
+    if (!cipherLen || cipherLen > 64 || 19 + cipherLen > raw.length) return false;
+    const cipher = raw.slice(19, 19 + cipherLen);
+    return cipher !== 'none';
+  } catch {
+    return false;
+  }
+}
+
+function sshInspectPrivateKeyText(raw) {
+  const value = typeof raw === 'string' ? raw : '';
+  if (!value.trim()) return { state: 'empty', encrypted: false };
+  if (value.includes('\0')) {
+    return { state: 'error', encrypted: false, message: '检测到二进制内容（空字节），请提供文本格式的 PEM / OpenSSH 私钥文件。' };
+  }
+  if (value.length > SSH_MAX_PRIVATE_KEY_BYTES) {
+    return { state: 'error', encrypted: false, message: '私钥内容超过 64 KiB 上限，请确认选择的是 SSH 私钥文件而非其他文件。' };
+  }
+  const normalized = value.replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n').trim();
+  if (/^(?:ssh-(?:ed25519|rsa|dss)|ecdsa-sha2-nistp(?:256|384|521)|sk-ssh-|-----BEGIN (?:SSH2 |RSA |EC )?PUBLIC KEY-----)/i.test(normalized)) {
+    return { state: 'error', encrypted: false, message: '检测到内容为 SSH 公钥而非私钥，请选择或粘贴对应的私钥文件（如 id_ed25519、id_rsa 或 .pem，不包含 .pub）。' };
+  }
+  if (/^PuTTY-User-Key-File-/i.test(normalized)) {
+    return { state: 'error', encrypted: false, message: '暂不支持 PuTTY (.ppk) 格式，请先通过 puttygen 或 ssh-keygen 转换为 OpenSSH / PEM 私钥后再上传。' };
+  }
+  const match = sshPemBlockPattern.exec(normalized);
+  if (!match) {
+    return { state: 'error', encrypted: false, message: '私钥格式无效：须包含完整的 -----BEGIN ... PRIVATE KEY----- 与 -----END ... PRIVATE KEY----- 块（支持 OpenSSH / PKCS#8 / RSA / ECDSA / Ed25519）。' };
+  }
+  const header = match[1];
+  const body = match[2];
+  const hasRfc1421 = /^[A-Za-z0-9-]+:/m.test(body);
+  if (hasRfc1421 && header !== 'RSA PRIVATE KEY' && header !== 'EC PRIVATE KEY') {
+    return { state: 'error', encrypted: false, message: '私钥格式无效，请检查是否完整粘贴了 PEM / OpenSSH 私钥内容。' };
+  }
+  const encrypted = header === 'ENCRYPTED PRIVATE KEY'
+    || /^Proc-Type:\s*4,\s*ENCRYPTED$/mi.test(body)
+    || /^DEK-Info:/mi.test(body)
+    || (header === 'OPENSSH PRIVATE KEY' && sshDetectOpenSshEncrypted(body));
+  const formatLabel = header === 'OPENSSH PRIVATE KEY'
+    ? 'OpenSSH'
+    : (header === 'RSA PRIVATE KEY' ? 'RSA PEM' : (header === 'EC PRIVATE KEY' ? 'ECDSA PEM' : 'PKCS#8 PEM'));
+  return { state: 'valid', formatLabel, encrypted };
+}
+
+async function sshReadSelectedKeyFile(file) {
+  if (!file) return '';
+  if (typeof file.text === 'function') return file.text();
+  if (typeof FileReader !== 'undefined') {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(typeof reader.result === 'string' ? reader.result : '');
+      reader.onerror = () => reject(new Error('file_read_failed'));
+      reader.readAsText(file);
+    });
+  }
+  throw new Error('file_read_unsupported');
+}
+
+function sshCustomPrivateKeyField({
+  title,
+  fileInputName,
+  fileTestId,
+  clearTestId,
+  statusTestId,
+  textName,
+  textTestId,
+  textPlaceholder,
+  passphraseName,
+  passphraseTestId,
+  passphraseLabel,
+  rows = 5,
+  onChange = null,
+}) {
+  const root = element('div', '', 'ssh-custom-key-field');
+  const head = element('div', '', 'ssh-custom-key-field-head');
+  const titleEl = element('strong', title);
+  const clearBtn = button('清除已选私钥', () => {
+    clear();
+    if (onChange) onChange();
+  }, 'quiet ssh-mini-btn');
+  clearBtn.dataset.testid = clearTestId;
+  clearBtn.disabled = true;
+  head.append(titleEl, clearBtn);
+
+  const fileInput = document.createElement('input');
+  fileInput.type = 'file';
+  fileInput.name = fileInputName;
+  fileInput.dataset.testid = fileTestId;
+  const fileWrap = field('上传本地私钥文件（如 id_ed25519、id_rsa、.pem）', fileInput);
+  const fileRow = element('div', '', 'ssh-key-file-row');
+  fileRow.append(fileWrap);
+
+  const statusEl = element('p', '', 'ssh-target-status muted');
+  statusEl.dataset.testid = statusTestId;
+  statusEl.setAttribute('role', 'status');
+
+  const textEl = textarea(textName, '', {
+    rows,
+    spellcheck: false,
+    autocomplete: 'off',
+    placeholder: textPlaceholder,
+  });
+  textEl.className = 'ssh-key-textarea';
+  textEl.dataset.testid = textTestId;
+  const textWrap = field('或直接粘贴私钥内容', textEl);
+
+  const passEl = input(passphraseName, '', {
+    type: 'password',
+    autocomplete: 'new-password',
+    placeholder: '若私钥未设口令请留空；加密私钥请填写解密口令',
+  });
+  passEl.dataset.testid = passphraseTestId;
+  const passWrap = field(passphraseLabel, passEl);
+  const passNote = note('口令仅在提交时于控制面内存中即时解密私钥，永不保存、落盘或回显。');
+
+  let selectedFileName = '';
+  let selectedFileSize = 0;
+  let fileError = '';
+  let readVersion = 0;
+
+  const updateStatus = () => {
+    const hasAny = Boolean(textEl.value || passEl.value || selectedFileName || fileError);
+    clearBtn.disabled = !hasAny;
+    if (fileError) {
+      sshTargetAnnounce(statusEl, fileError, true);
+      return;
+    }
+    const info = sshInspectPrivateKeyText(textEl.value);
+    if (info.state === 'empty') {
+      sshTargetAnnounce(statusEl, '', false);
+      return;
+    }
+    if (info.state === 'error') {
+      sshTargetAnnounce(statusEl, info.message, true);
+      return;
+    }
+    const filePrefix = selectedFileName ? `已载入文件「${selectedFileName}」（${sshRelayFormatBytes(selectedFileSize)}）· ` : '';
+    const encSuffix = info.encrypted
+      ? (passEl.value ? '已识别加密私钥（已填写解密口令）。' : '检测到加密私钥，请在下方填写私钥口令（passphrase）。')
+      : '格式校验通过（无口令）。';
+    sshTargetAnnounce(statusEl, `${filePrefix}已识别 ${info.formatLabel} 私钥 · ${encSuffix}`, false);
+  };
+
+  fileInput.addEventListener('change', async () => {
+    const picked = fileInput.files?.[0] || null;
+    if (!picked) return;
+    const version = ++readVersion;
+    selectedFileName = picked.name || '私钥文件';
+    selectedFileSize = Number(picked.size) || 0;
+    fileError = '';
+    if (selectedFileSize === 0) {
+      textEl.value = '';
+      fileError = `文件「${selectedFileName}」为空，请选择有效的 SSH 私钥文件。`;
+      updateStatus();
+      if (onChange) onChange();
+      return;
+    }
+    if (selectedFileSize > SSH_MAX_PRIVATE_KEY_BYTES) {
+      textEl.value = '';
+      fileError = `文件「${selectedFileName}」超过 64 KiB（${sshRelayFormatBytes(selectedFileSize)}），请确认选择的是 SSH 私钥文件。`;
+      updateStatus();
+      if (onChange) onChange();
+      return;
+    }
+    try {
+      const content = await sshReadSelectedKeyFile(picked);
+      if (version !== readVersion) return;
+      if (content.includes('\0')) {
+        textEl.value = '';
+        fileError = `文件「${selectedFileName}」包含二进制内容，不是文本格式的 PEM / OpenSSH 私钥。`;
+      } else {
+        textEl.value = content;
+        fileError = '';
+      }
+    } catch {
+      if (version !== readVersion) return;
+      textEl.value = '';
+      fileError = `读取文件「${selectedFileName}」失败，请重试或直接粘贴私钥文本。`;
+    }
+    updateStatus();
+    if (onChange) onChange();
+  });
+
+  textEl.addEventListener('input', () => {
+    selectedFileName = '';
+    selectedFileSize = 0;
+    fileError = '';
+    fileInput.value = '';
+    updateStatus();
+    if (onChange) onChange();
+  });
+  passEl.addEventListener('input', () => {
+    updateStatus();
+    if (onChange) onChange();
+  });
+
+  const clear = () => {
+    readVersion++;
+    selectedFileName = '';
+    selectedFileSize = 0;
+    fileError = '';
+    fileInput.value = '';
+    textEl.value = '';
+    passEl.value = '';
+    updateStatus();
+  };
+
+  const validate = (required, labelName) => {
+    if (fileError) return { ok: false, message: fileError, focusEl: fileInput };
+    const raw = textEl.value;
+    const info = sshInspectPrivateKeyText(raw);
+    if (info.state === 'empty') {
+      if (!required) return { ok: true, privateKey: '', passphrase: '' };
+      return { ok: false, message: `请上传私钥文件或粘贴${labelName}内容。`, focusEl: textEl };
+    }
+    if (info.state === 'error') {
+      return { ok: false, message: `${labelName}：${info.message}`, focusEl: textEl };
+    }
+    if (info.encrypted && !passEl.value) {
+      return { ok: false, message: `检测到${labelName}已加密保护，请填写对应的私钥口令（passphrase）后再试。`, focusEl: passEl };
+    }
+    return { ok: true, privateKey: raw, passphrase: passEl.value };
+  };
+
+  root.append(head, fileRow, statusEl, textWrap, passWrap, passNote);
+  return {
+    root,
+    fileInput,
+    textEl,
+    passEl,
+    clear,
+    validate,
+    focusKey: () => textEl.focus(),
+    focusPassphrase: () => passEl.focus(),
+  };
+}
+
 function sshRelayStatusBadgeInfo(status, connected) {
   if (connected || status === 'online') return ['中转在线', 'success'];
   if (status === 'pending' || status === 'pending_pair') return ['待连接', 'warning'];
@@ -984,6 +1257,24 @@ function sshRelayDownloadSection(initialOptions = {}) {
 
 function sshTargetErrorText(err) {
   const code = String(err?.code || err?.message || '');
+  const field = String(err?.field || '');
+  if (field === 'jump_private_key' || field === 'jump_private_key_passphrase') {
+    if (code === 'ssh_private_key_passphrase_required') {
+      return '跳板机私钥已设置口令保护，请在「跳板机私钥口令」栏输入对应口令（passphrase）后重试（ssh_private_key_passphrase_required）。';
+    }
+    if (code === 'ssh_private_key_passphrase_invalid') {
+      return '跳板机私钥口令不正确，无法解密私钥，请核对口令后重试（ssh_private_key_passphrase_invalid）。';
+    }
+    if (code === 'invalid_ssh_credential') {
+      return '跳板机私钥格式无效或不受支持：请提供有效的 OpenSSH、PKCS#8、RSA、ECDSA（P-256/P-384/P-521）或 Ed25519 私钥（不支持公钥、DSA 或 PuTTY .ppk）（invalid_ssh_credential）。';
+    }
+    if (code === 'invalid_ssh_target' && field === 'jump_private_key_passphrase') {
+      return '跳板机私钥口令格式无效（invalid_ssh_target）。';
+    }
+  }
+  if (code === 'invalid_ssh_target' && field === 'private_key_passphrase') {
+    return '私钥口令格式无效（invalid_ssh_target）。';
+  }
   return sshErrorHints[code] || readErrorText(err);
 }
 
@@ -1018,10 +1309,10 @@ function sshTargetStatusCell(row) {
     }
   } else if (row.legacy_password) {
     wrap.append(badge('已停用（旧密码）', 'danger'));
-    wrap.append(element('p', '请点编辑改用系统生成密钥并测试', 'muted ssh-target-meta'));
+    wrap.append(element('p', '请点编辑改用系统生成密钥或自有私钥并测试', 'muted ssh-target-meta'));
   } else {
     wrap.append(badge('待测试（未启用）', 'warning'));
-    wrap.append(element('p', '请配置公钥后点击「测试连接」启用', 'muted ssh-target-meta'));
+    wrap.append(element('p', row.key_source === 'custom' ? '请点击「测试连接」验证自有私钥并启用' : '请配置公钥后点击「测试连接」启用', 'muted ssh-target-meta'));
   }
   return wrap;
 }
@@ -1046,6 +1337,8 @@ function sshTargetAddressCell(row) {
   } else if (!row.relay_node) {
     parts.push('控制面隧道直连');
   }
+  if (row.key_source === 'custom') parts.push('自有私钥');
+  if (row.has_jump && row.has_jump_private_key) parts.push('跳板独立私钥');
   if (row.verified) parts.push('全角色可用');
   else if (row.legacy_password) parts.push('旧密码认证已停用');
   else parts.push('待测试启用');
@@ -1148,7 +1441,7 @@ function sshTargetTestButton(basePath, row, actions, isLive = () => true, onVeri
   }, row.verified ? 'quiet' : 'btn-secondary');
   if (row.legacy_password) {
     test.disabled = true;
-    test.title = '旧密码配置已停用，请先点击「编辑」保存以切换为系统自动生成密钥';
+    test.title = '旧密码配置已停用，请先点击「编辑」切换为系统生成密钥或自有私钥';
   }
   return test;
 }
@@ -1172,10 +1465,17 @@ function sshTargetSetupGuide({
 
   let currentTarget = { ...target };
   let relayPlatform = relayContext?.platform || 'linux-amd64';
+  const isCustomKey = currentTarget.key_source === 'custom';
 
   const head = element('div', '', 'ssh-setup-guide-head');
   const titleWrap = element('div', '', 'ssh-alias-cell');
-  const heading = element(headingLevel, `配置目标机公钥并测试：${currentTarget.alias}`, headingLevel === 'h3' ? 'card-sub' : '');
+  const heading = element(
+    headingLevel,
+    isCustomKey
+      ? (currentTarget.verified ? `自有私钥主机信息与测试：${currentTarget.alias}` : `测试并启用自有私钥主机：${currentTarget.alias}`)
+      : `配置目标机公钥并测试：${currentTarget.alias}`,
+    headingLevel === 'h3' ? 'card-sub' : '',
+  );
   const stateBadge = badge(currentTarget.verified ? '已验证启用' : '待测试（未启用）', currentTarget.verified ? 'success' : 'warning');
   titleWrap.append(heading, stateBadge);
   head.append(titleWrap);
@@ -1187,30 +1487,58 @@ function sshTargetSetupGuide({
 
   const summaryNote = element(
     'p',
-    justSaved
-      ? `主机「${currentTarget.alias}」已保存！专用 Ed25519 私钥已加密保存在控制面。确认目标机器已写入下方公钥后，点击「测试连接」验证并启用；也可先关闭，稍后随时在列表中测试。`
-      : `该主机的 SSH 私钥由系统自动生成并加密保存在控制面（绝不进入容器或浏览器）。将下方公钥添加到目标机器的 authorized_keys 后即可通过「测试连接」核验启用。`,
+    isCustomKey
+      ? (justSaved
+        ? `主机「${currentTarget.alias}」已保存！您提供的自有私钥已通过 AES-256-GCM 加密保存在控制面（不再回显，绝不进入容器或浏览器）。请确认目标主机${currentTarget.has_jump ? '与跳板机' : ''}已授权对应公钥后，点击下方「测试连接」核验主机指纹并正式启用；也可先关闭，稍后随时在列表中测试。`
+        : `该主机使用您上传的自有私钥并已加密保存在控制面（不再回显，绝不进入容器或浏览器）。点击下方「测试连接」即可核验认证与主机指纹；如需排查授权，可展开下方查看由该私钥派生的公钥。`)
+      : (justSaved
+        ? `主机「${currentTarget.alias}」已保存！专用 Ed25519 私钥已加密保存在控制面。确认目标机器已写入下方公钥后，点击「测试连接」验证并启用；也可先关闭，稍后随时在列表中测试。`
+        : `该主机的 SSH 私钥由系统自动生成并加密保存在控制面（绝不进入容器或浏览器）。将下方公钥添加到目标机器的 authorized_keys 后即可通过「测试连接」核验启用。`),
     'ssh-key-only-notice',
   );
 
-  const stepItems = [
-    `目标连接地址：${sshTargetAddressText(currentTarget)}${currentTarget.relay_node ? `（经反向中转：${currentTarget.relay_node_name || currentTarget.relay_node}）` : ''}。`,
-    '使用上方目标登录用户登录到被连接的机器，执行「一键配置命令」（或手动将上方公钥追加到 ~/.ssh/authorized_keys 新行）。',
-  ];
-  if (currentTarget.has_jump && currentTarget.jump_address) {
-    stepItems.push(`当前配置了跳板机（${currentTarget.jump_address}），请将同一份系统公钥一并添加到跳板机的 ~/.ssh/authorized_keys。`);
-  }
-  stepItems.push('确保目标机 sshd 已启用公钥认证（PubkeyAuthentication yes），完成后点击下方「测试连接」核验主机指纹并启用。');
+  const stepItems = isCustomKey
+    ? [
+      `目标连接地址：${sshTargetAddressText(currentTarget)}${currentTarget.relay_node ? `（经反向中转：${currentTarget.relay_node_name || currentTarget.relay_node}）` : ''}。`,
+      ...(currentTarget.has_jump && currentTarget.jump_address
+        ? [currentTarget.has_jump_private_key
+          ? `跳板机地址：${currentTarget.jump_address}（已配置独立跳板机私钥）。`
+          : `跳板机地址：${currentTarget.jump_address}（与目标主机共用同一自有私钥）。`]
+        : []),
+      '确认目标主机（及跳板机）已授权您上传私钥对应的公钥，且 sshd 开启了 PubkeyAuthentication yes；随后点击下方「测试连接」核验主机指纹并启用。',
+    ]
+    : [
+      `目标连接地址：${sshTargetAddressText(currentTarget)}${currentTarget.relay_node ? `（经反向中转：${currentTarget.relay_node_name || currentTarget.relay_node}）` : ''}。`,
+      '使用上方目标登录用户登录到被连接的机器，执行「一键配置命令」（或手动将上方公钥追加到 ~/.ssh/authorized_keys 新行）。',
+      ...(currentTarget.has_jump && currentTarget.jump_address
+        ? [`当前配置了跳板机（${currentTarget.jump_address}），请将同一份系统公钥一并添加到跳板机的 ~/.ssh/authorized_keys。`]
+        : []),
+      '确保目标机 sshd 已启用公钥认证（PubkeyAuthentication yes），完成后点击下方「测试连接」核验主机指纹并启用。',
+    ];
 
   const pubBlock = sshPublicKeyBlock({
-    title: '系统生成的 SSH 公钥（无需手动提供私钥）',
+    title: isCustomKey ? '当前自有私钥对应的公钥（供核对，私钥永不回显）' : '系统生成的 SSH 公钥（无需手动提供私钥）',
     authorizedKey: currentTarget.authorized_key || '',
     username: currentTarget.username || '',
-    hasJump: Boolean(currentTarget.has_jump),
+    hasJump: Boolean(currentTarget.has_jump && !currentTarget.has_jump_private_key),
     jumpAddress: currentTarget.jump_address || '',
     defaultOs: relayPlatform === 'windows-amd64' ? 'windows' : 'posix',
-    steps: stepItems,
+    steps: isCustomKey ? null : stepItems,
   });
+
+  let customKeyGuideEl = null;
+  if (isCustomKey) {
+    const stepList = element('ol', '', 'ssh-guide-steps');
+    stepList.append(...stepItems.map(item => element('li', item)));
+    const derivedFold = element('details', '', 'fold ssh-custom-derived-fold');
+    derivedFold.dataset.testid = 'ssh-custom-derived-pubkey';
+    derivedFold.append(
+      element('summary', '查看当前自有私钥对应的公钥（供排查核对，私钥永不回显）'),
+      pubBlock.root,
+    );
+    customKeyGuideEl = element('div', '', 'ssh-pubkey-slot');
+    customKeyGuideEl.append(stepList, derivedFold);
+  }
 
   // Optional reverse relay command & management reminder block
   let relayExtra = null;
@@ -1331,10 +1659,10 @@ function sshTargetSetupGuide({
   const footerActions = element('div', '', 'actions form-actions');
   footerActions.append(testBtn, closeBtn);
 
-  box.append(head, summaryNote, pubBlock.root);
+  box.append(head, summaryNote, customKeyGuideEl || pubBlock.root);
   if (relayExtra) box.append(relayExtra);
   box.append(testStatus, footerActions);
-  return { root: box, focusEl: pubBlock.focusEl };
+  return { root: box, focusEl: isCustomKey ? testBtn : pubBlock.focusEl };
 }
 
 function sshTargetEditorForm({
@@ -1387,6 +1715,36 @@ function sshTargetEditorForm({
   let draftError = '';
   let draftRevision = 0;
   let submitBusy = false;
+
+  const isEditVerified = Boolean(target && !target.legacy_password && target.verified);
+  const isLegacyPassword = Boolean(target?.legacy_password);
+  const isNormalEdit = Boolean(target && !isLegacyPassword);
+  let keySource = 'generated';
+  let editKeyAction = 'keep';
+  let editJumpKeyMode = target?.has_jump_private_key ? 'keep' : 'reuse';
+
+  const isUsingCustomKey = () => (isNormalEdit ? editKeyAction === 'replace' : keySource === 'custom');
+  const isExistingCustomKeyKept = () => Boolean(isNormalEdit && editKeyAction === 'keep' && target?.key_source === 'custom');
+  const hasJumpEnabled = () => (mode === 'relay' ? (relayTargetScope === 'lan' && relayUseJump.checked) : directUseJump.checked);
+  const isProvidingSeparateJumpKey = () => {
+    if (!hasJumpEnabled()) return false;
+    if (isUsingCustomKey()) return !customReuseJumpCheckbox.checked;
+    if (isNormalEdit) return editJumpKeyMode === 'custom';
+    return false;
+  };
+  const isExplicitReuseJump = () => {
+    if (!hasJumpEnabled()) return false;
+    if (isUsingCustomKey()) return Boolean(customReuseJumpCheckbox.checked);
+    if (isNormalEdit) return editJumpKeyMode === 'reuse' && Boolean(target?.has_jump_private_key);
+    return false;
+  };
+  const isChangingJumpKeyInEdit = () => Boolean(
+    isNormalEdit && hasJumpEnabled() && (editJumpKeyMode === 'custom' || (editJumpKeyMode === 'reuse' && target?.has_jump_private_key)),
+  );
+  const clearSensitiveKeyInputs = () => {
+    targetKeyField.clear();
+    jumpKeyField.clear();
+  };
 
   const stopRelayPolling = () => {
     if (relayPollTimer !== null) {
@@ -1448,10 +1806,11 @@ function sshTargetEditorForm({
     autocomplete: 'off',
     placeholder: '如 ops@bastion.internal:22',
   });
+  const directJumpNote = note('');
   const directJumpBox = element('div', '', 'ssh-jump-group');
   directJumpBox.append(
     field('跳板主机地址（username@ip:port）', jumpAddress),
-    note('无需先单独登记跳板机；请将下方同一份系统生成的 SSH 公钥同时添加到跳板机与目标机的 authorized_keys。'),
+    directJumpNote,
   );
 
   const directBasicGrid = element('div', '', 'field-grid');
@@ -1613,9 +1972,10 @@ function sshTargetEditorForm({
     field('跳板机端口', relayJumpPort),
     field('跳板机用户名', relayJumpUser),
   );
+  const relayJumpNote = note('');
   relayJumpBox.append(
     relayJumpGrid,
-    note('勾选后，生成的运行命令会自动放行该跳板机地址，请将下方第 2 步系统生成的 SSH 公钥同时添加到跳板机与目标机。'),
+    relayJumpNote,
   );
 
   // Client runtime settings (platform, background daemon vs foreground, log file, extra CIDR/loopback policy)
@@ -1746,39 +2106,47 @@ function sshTargetEditorForm({
 
   const pubKeyStepSection = element('div', '', 'ssh-pubkey-step');
   pubKeyStepSection.dataset.testid = 'ssh-editor-pubkey-step';
-  pubKeyStepSection.hidden = Boolean(target?.legacy_password);
+
+  const step2Head = makeStepHead(2, target ? '目标机 SSH 密钥配置' : '配置目标机 SSH 公钥（已自动生成，无需先保存）');
+  const step2TitleEl = step2Head.lastElementChild;
+
+  const handleRotateSystemKey = async statusTarget => {
+    if (!target) return;
+    const ok = await askConfirm({
+      title: `为主机「${target.alias}」重新生成 SSH 密钥对？`,
+      body: [
+        '控制面将生成一对新的 Ed25519 密钥并立即替换旧私钥，当前活跃 SSH 隧道将断开。',
+        '主机状态将变为「待测试」，您需要将新公钥重新配置到目标机器后再测试启用。',
+      ],
+      action: '重新生成密钥',
+      danger: true,
+    });
+    if (!ok || !isLive()) return;
+    try {
+      stopRelayPolling();
+      clearSensitiveKeyInputs();
+      await onSave({ regenerate_key: true }, { rotatedKey: true });
+    } catch (err) {
+      if (isLive()) sshTargetAnnounce(statusTarget, sshTargetErrorText(err), true);
+    }
+  };
 
   const pubKeyBlock = sshPublicKeyBlock(
     target
       ? {
           cardTestId: 'ssh-edit-pubkey-box',
           pubKeyTestId: 'ssh-public-key-text',
-          title: '系统已生成的 SSH 公钥（无需填写私钥）',
+          title: target.key_source === 'custom'
+            ? '当前自有私钥对应的公钥（供核对，私钥永不回显）'
+            : '系统已生成的 SSH 公钥（无需填写私钥）',
           authorizedKey: currentAuthorizedKey(),
           username: target.username || '',
-          hasJump: Boolean(target.has_jump),
+          hasJump: Boolean(target.has_jump && !target.has_jump_private_key),
           jumpAddress: target.jump_address || '',
-          regenerateLabel: '重新生成密钥对',
+          regenerateLabel: target.key_source === 'custom' ? '' : '重新生成密钥对',
           regenerateDanger: true,
           regenerateTestId: 'ssh-rotate-key-btn',
-          onRegenerate: async () => {
-            const ok = await askConfirm({
-              title: `为主机「${target.alias}」重新生成 SSH 密钥对？`,
-              body: [
-                '控制面将生成一对新的 Ed25519 密钥并立即替换旧私钥，当前活跃 SSH 隧道将断开。',
-                '主机状态将变为「待测试」，您需要将新公钥重新配置到目标机器后再测试启用。',
-              ],
-              action: '重新生成密钥',
-              danger: true,
-            });
-            if (!ok || !isLive()) return;
-            try {
-              stopRelayPolling();
-              await onSave({ regenerate_key: true }, { rotatedKey: true });
-            } catch (err) {
-              if (isLive()) sshTargetAnnounce(pubKeyBlock.statusEl, sshTargetErrorText(err), true);
-            }
-          },
+          onRegenerate: target.key_source === 'custom' ? null : () => handleRotateSystemKey(pubKeyBlock.statusEl),
         }
       : {
           cardTestId: 'ssh-draft-pubkey-box',
@@ -1793,10 +2161,192 @@ function sshTargetEditorForm({
           onRetry: () => { void loadDraftKey(); },
         },
   );
-  pubKeyStepSection.append(
-    makeStepHead(2, target ? '目标机 SSH 公钥配置' : '配置目标机 SSH 公钥（已自动生成，无需先保存）'),
-    pubKeyBlock.root,
+
+  // Key source switch (Create & Legacy Password) or Key action switch (Normal Edit).
+  const keySwitchBlock = element('div', '', 'ssh-mode-block');
+  const keySwitchLabel = element('p', isNormalEdit ? '密钥操作' : 'SSH 密钥来源', 'ssh-mode-label');
+  const keySwitchRow = element('div', '', 'ssh-mode-switch');
+  keySwitchRow.setAttribute('role', 'group');
+  keySwitchRow.setAttribute('aria-label', isNormalEdit ? '密钥操作' : 'SSH 密钥来源');
+  keySwitchRow.dataset.testid = isNormalEdit ? 'ssh-edit-key-action-switch' : 'ssh-key-source-switch';
+
+  let keyGenBtn = null;
+  let keyCustomBtn = null;
+  let editKeepKeyBtn = null;
+  let editReplaceKeyBtn = null;
+  if (isNormalEdit) {
+    editKeepKeyBtn = button('保持当前密钥不变', () => {
+      if (editKeyAction === 'keep') return;
+      editKeyAction = 'keep';
+      sshTargetAnnounce(formStatus, '', false);
+      syncFormState();
+      if (mode === 'relay') renderRelaySelection();
+    }, 'btn-secondary ssh-mode-btn is-active');
+    editKeepKeyBtn.dataset.sshEditKeyAction = 'keep';
+    editReplaceKeyBtn = button('上传/粘贴新私钥替换', () => {
+      if (editKeyAction === 'replace') return;
+      editKeyAction = 'replace';
+      sshTargetAnnounce(formStatus, '', false);
+      syncFormState();
+      if (mode === 'relay') renderRelaySelection();
+    }, 'quiet ssh-mode-btn');
+    editReplaceKeyBtn.dataset.sshEditKeyAction = 'replace';
+    keySwitchRow.append(editKeepKeyBtn, editReplaceKeyBtn);
+  } else {
+    keyGenBtn = button('系统自动生成专用密钥（推荐）', () => {
+      if (keySource === 'generated') return;
+      keySource = 'generated';
+      sshTargetAnnounce(formStatus, '', false);
+      syncFormState();
+      if (mode === 'relay') renderRelaySelection();
+    }, 'btn-secondary ssh-mode-btn is-active');
+    keyGenBtn.dataset.sshKeySource = 'generated';
+    keyCustomBtn = button('上传或粘贴自有私钥', () => {
+      if (keySource === 'custom') return;
+      keySource = 'custom';
+      sshTargetAnnounce(formStatus, '', false);
+      syncFormState();
+      if (mode === 'relay') renderRelaySelection();
+    }, 'quiet ssh-mode-btn');
+    keyCustomBtn.dataset.sshKeySource = 'custom';
+    keySwitchRow.append(keyGenBtn, keyCustomBtn);
+  }
+  keySwitchBlock.append(keySwitchLabel, keySwitchRow);
+
+  // Reusable custom private key inputs (mounted ONLY when custom/replace mode or separate jump key is active).
+  const targetKeyField = sshCustomPrivateKeyField({
+    title: isNormalEdit ? '上传或粘贴新的目标主机私钥' : '目标主机私钥',
+    fileInputName: 'private_key_file',
+    fileTestId: 'ssh-private-key-file',
+    clearTestId: 'ssh-private-key-clear',
+    statusTestId: 'ssh-private-key-file-status',
+    textName: 'private_key',
+    textTestId: 'ssh-private-key-input',
+    textPlaceholder: '或直接粘贴私钥内容（支持 OpenSSH / PKCS#8 / RSA / ECDSA / Ed25519 PEM，以 -----BEGIN ... PRIVATE KEY----- 开头）',
+    passphraseName: 'private_key_passphrase',
+    passphraseTestId: 'ssh-private-key-passphrase',
+    passphraseLabel: '私钥口令（passphrase，仅加密私钥需要）',
+    rows: 5,
+    onChange: () => sshTargetAnnounce(formStatus, '', false),
+  });
+
+  const jumpKeyField = sshCustomPrivateKeyField({
+    title: '跳板机独立私钥',
+    fileInputName: 'jump_private_key_file',
+    fileTestId: 'ssh-jump-private-key-file',
+    clearTestId: 'ssh-jump-private-key-clear',
+    statusTestId: 'ssh-jump-private-key-file-status',
+    textName: 'jump_private_key',
+    textTestId: 'ssh-jump-private-key-input',
+    textPlaceholder: '或直接粘贴跳板机私钥内容（支持 OpenSSH / PKCS#8 / RSA / ECDSA / Ed25519 PEM）',
+    passphraseName: 'jump_private_key_passphrase',
+    passphraseTestId: 'ssh-jump-private-key-passphrase',
+    passphraseLabel: '跳板机私钥口令（passphrase，仅加密私钥需要）',
+    rows: 4,
+    onChange: () => sshTargetAnnounce(formStatus, '', false),
+  });
+
+  const customReuseJumpWrap = checkbox('reuse_target_key_for_jump', true, '跳板机共用目标机私钥（默认）');
+  const customReuseJumpCheckbox = customReuseJumpWrap.querySelector('input');
+  customReuseJumpCheckbox.dataset.testid = 'ssh-reuse-target-key-for-jump';
+  const customJumpKeySlot = element('div', '', 'ssh-jump-key-wrap');
+  const customJumpKeySection = element('div', '', 'ssh-jump-key-section');
+  customJumpKeySection.dataset.testid = 'ssh-jump-key-section';
+  customJumpKeySection.append(customReuseJumpWrap, customJumpKeySlot);
+
+  const customKeyReplaceWarn = element(
+    'p',
+    '更换私钥后原隧道会立即断开：推荐点击「测试连接并保存」现场验证新私钥并保持启用；直接保存将使主机进入「待测试（未启用）」状态。',
+    'ssh-custom-key-warn',
   );
+  customKeyReplaceWarn.hidden = !isNormalEdit;
+
+  const customKeySecurityNote = element(
+    'p',
+    '私钥仅加密保存在控制面（AES-256-GCM），保存后不再回显，绝不进入项目电脑/助手电脑、日志或浏览器。每台已登记主机须使用唯一私钥（不可与其他已登记主机共用）。',
+    'ssh-custom-key-security',
+  );
+  customKeySecurityNote.dataset.testid = 'ssh-custom-key-security';
+
+  const customKeyCard = element('div', '', 'ssh-custom-key-card');
+  customKeyCard.dataset.testid = 'ssh-custom-key-card';
+  customKeyCard.append(customKeySecurityNote, customKeyReplaceWarn, targetKeyField.root, customJumpKeySection);
+
+  // Existing custom-key summary card for edit-keep mode (does NOT mislabel as system-generated).
+  const existingCustomCard = element('div', '', 'ssh-pubkey-card');
+  existingCustomCard.dataset.testid = 'ssh-edit-custom-key-box';
+  const existingCustomStatus = element('p', '', 'ssh-target-status muted');
+  existingCustomStatus.setAttribute('role', 'status');
+  if (isNormalEdit && target?.key_source === 'custom') {
+    const head = element('div', '', 'ssh-pubkey-head');
+    head.append(element('strong', '当前已保存自有私钥（加密留存控制面，不回显）'));
+    const rotateToGenBtn = button('重新生成系统密钥', () => handleRotateSystemKey(existingCustomStatus), 'quiet destructive ssh-mini-btn');
+    rotateToGenBtn.dataset.testid = 'ssh-rotate-key-btn';
+    head.append(rotateToGenBtn);
+    const derivedFold = element('details', '', 'fold ssh-custom-derived-fold');
+    derivedFold.dataset.testid = 'ssh-edit-custom-derived-pubkey';
+    derivedFold.append(
+      element('summary', '查看当前自有私钥对应的公钥（供核对）'),
+      pubKeyBlock.root,
+    );
+    existingCustomCard.append(
+      head,
+      note(target.has_jump && target.has_jump_private_key
+        ? '目标主机与跳板机均已分别保存独立私钥；如需更换，可切换到上方「上传/粘贴新私钥替换」或下方调整跳板机私钥。'
+        : '如需更换私钥，可切换到上方「上传/粘贴新私钥替换」；也可点击右上角切换回系统自动生成的专用 Ed25519 密钥对。'),
+      existingCustomStatus,
+      derivedFold,
+    );
+  }
+
+  // Edit-keep mode optional jump key selector (when editing an existing host with jump enabled without replacing target key).
+  const editKeepJumpSection = element('div', '', 'ssh-jump-key-section');
+  editKeepJumpSection.dataset.testid = 'ssh-edit-jump-key-section';
+  const editKeepJumpSlot = element('div', '', 'ssh-jump-key-wrap');
+  let editJumpKeepBtn = null;
+  let editJumpReuseBtn = null;
+  let editJumpCustomBtn = null;
+  let editJumpSeparateWrap = null;
+  let editJumpSeparateCheckbox = null;
+  if (isNormalEdit) {
+    if (target?.has_jump_private_key) {
+      const bar = element('div', '', 'ssh-mode-switch');
+      bar.setAttribute('role', 'group');
+      bar.setAttribute('aria-label', '跳板机私钥设置');
+      bar.dataset.testid = 'ssh-edit-jump-key-switch';
+      editJumpKeepBtn = button('保持当前跳板机独立私钥', () => { editJumpKeyMode = 'keep'; syncFormState(); }, 'btn-secondary ssh-mode-btn is-active');
+      editJumpKeepBtn.dataset.sshEditJumpKey = 'keep';
+      editJumpReuseBtn = button('改为共用目标机私钥', () => { editJumpKeyMode = 'reuse'; syncFormState(); }, 'quiet ssh-mode-btn');
+      editJumpReuseBtn.dataset.sshEditJumpKey = 'reuse';
+      editJumpCustomBtn = button('上传/粘贴新跳板机私钥', () => { editJumpKeyMode = 'custom'; syncFormState(); }, 'quiet ssh-mode-btn');
+      editJumpCustomBtn.dataset.sshEditJumpKey = 'custom';
+      bar.append(editJumpKeepBtn, editJumpReuseBtn, editJumpCustomBtn);
+      editKeepJumpSection.append(element('p', '跳板机私钥（当前为独立私钥）', 'ssh-mode-label'), bar, editKeepJumpSlot);
+    } else {
+      editJumpSeparateWrap = checkbox('edit_separate_jump_key', false, '为跳板机单独上传/粘贴自有私钥（不勾选则与目标机共用密钥）');
+      editJumpSeparateCheckbox = editJumpSeparateWrap.querySelector('input');
+      editJumpSeparateCheckbox.dataset.testid = 'ssh-edit-separate-jump-key';
+      editJumpSeparateCheckbox.addEventListener('change', () => {
+        editJumpKeyMode = editJumpSeparateCheckbox.checked ? 'custom' : 'reuse';
+        syncFormState();
+      });
+      editKeepJumpSection.append(editJumpSeparateWrap, editKeepJumpSlot);
+    }
+  }
+
+  const legacyGenNote = element(
+    'p',
+    '点击下方「生成密钥并保存」后，系统将自动生成专用 Ed25519 密钥对并展示公钥配置指引；也可切换为「上传或粘贴自有私钥」直接迁入自有密钥。',
+    'ssh-custom-key-security',
+  );
+
+  const keyBodySlot = element('div', '', 'ssh-pubkey-slot');
+  pubKeyStepSection.append(step2Head, keySwitchBlock, keyBodySlot);
+
+  customReuseJumpCheckbox.addEventListener('change', () => {
+    sshTargetAnnounce(formStatus, '', false);
+    syncFormState();
+  });
 
   // Step 3 inside relay mode: Generate complete command CTA + output panel
   const relayPanelStatus = element('p', '', 'ssh-target-status muted');
@@ -1906,7 +2456,7 @@ function sshTargetEditorForm({
 
   relayPanel.append(
     relayStep1Head,
-    note('适用于目标主机位于办公室局域网、家庭宽带或 NAT 后无公网 IP 的场景。填完基本信息后，即可直接看到第 2 步系统公钥并在第 3 步生成完整运行命令（本机场景还可勾选合并成一条命令一次粘贴完成）。'),
+    note('适用于目标主机位于办公室局域网、家庭宽带或 NAT 后无公网 IP 的场景。填完基本信息后，在第 2 步选择系统自动生成密钥或上传自有私钥，再在第 3 步生成完整运行命令（系统生成密钥在本机场景下还可勾选合并成一条命令一次粘贴完成）。'),
     relaySourceWrap,
     relayAliasSlot,
     relayPickerRow,
@@ -1934,38 +2484,77 @@ function sshTargetEditorForm({
   const formStatus = element('p', '', 'ssh-target-status muted');
   formStatus.setAttribute('role', 'status');
 
-  const isEditVerified = Boolean(target && !target.legacy_password && target.verified);
-  const isLegacyPassword = Boolean(target?.legacy_password);
-  let testAndSaveBtn = null;
-  let saveOnlyBtn = null;
   const formActions = element('div', '', 'actions form-actions');
+  const testAndSaveBtn = button('测试连接并保存', event => {
+    if (testAndSaveBtn.type === 'submit' && event && typeof event.preventDefault === 'function') event.preventDefault();
+    void handleTestAndSave();
+  }, 'btn-primary');
+  testAndSaveBtn.dataset.testid = 'ssh-target-test-save-btn';
+  const saveOnlyBtn = button(target ? '保存更改（稍后测试）' : '先保存（稍后测试）', event => {
+    if (saveOnlyBtn.type === 'submit' && event && typeof event.preventDefault === 'function') event.preventDefault();
+    void handleSaveOnly();
+  }, 'btn-secondary');
+  saveOnlyBtn.dataset.testid = 'ssh-target-save-btn';
 
-  if (isLegacyPassword) {
-    saveOnlyBtn = element('button', '生成密钥并保存', 'btn-primary');
-    saveOnlyBtn.type = 'submit';
-    saveOnlyBtn.dataset.testid = 'ssh-target-save-btn';
-    formActions.append(saveOnlyBtn);
-  } else if (isEditVerified) {
-    saveOnlyBtn = element('button', '保存更改', 'btn-primary');
-    saveOnlyBtn.type = 'submit';
-    saveOnlyBtn.dataset.testid = 'ssh-target-save-btn';
-    testAndSaveBtn = button('测试连接并保存', () => { void handleTestAndSave(); }, 'btn-secondary');
-    testAndSaveBtn.dataset.testid = 'ssh-target-test-save-btn';
+  if (isEditVerified) {
     formActions.append(saveOnlyBtn, testAndSaveBtn);
   } else {
-    testAndSaveBtn = element('button', '测试连接并保存', 'btn-primary');
-    testAndSaveBtn.type = 'submit';
-    testAndSaveBtn.dataset.testid = 'ssh-target-test-save-btn';
-    saveOnlyBtn = button(target ? '保存更改（稍后测试）' : '先保存（稍后测试）', () => { void handleSaveOnly(); }, 'btn-secondary');
-    saveOnlyBtn.dataset.testid = 'ssh-target-save-btn';
     formActions.append(testAndSaveBtn, saveOnlyBtn);
   }
 
   const cancel = button('取消', () => {
     stopRelayPolling();
+    clearSensitiveKeyInputs();
     onCancel();
   }, 'quiet');
   formActions.append(cancel);
+
+  const syncActionButtons = () => {
+    const customNow = isUsingCustomKey();
+    const keyOrJumpMutated = customNow || isChangingJumpKeyInEdit();
+    if (isLegacyPassword) {
+      if (customNow) {
+        testAndSaveBtn.hidden = false;
+        testAndSaveBtn.type = 'submit';
+        testAndSaveBtn.className = 'btn-primary';
+        saveOnlyBtn.hidden = false;
+        saveOnlyBtn.type = 'button';
+        saveOnlyBtn.className = 'btn-secondary';
+        saveOnlyBtn.textContent = '保存更改（稍后测试）';
+      } else {
+        testAndSaveBtn.hidden = true;
+        testAndSaveBtn.type = 'button';
+        saveOnlyBtn.hidden = false;
+        saveOnlyBtn.type = 'submit';
+        saveOnlyBtn.className = 'btn-primary';
+        saveOnlyBtn.textContent = '生成密钥并保存';
+      }
+    } else if (isEditVerified) {
+      testAndSaveBtn.hidden = false;
+      saveOnlyBtn.hidden = false;
+      if (keyOrJumpMutated) {
+        testAndSaveBtn.type = 'submit';
+        testAndSaveBtn.className = 'btn-primary';
+        saveOnlyBtn.type = 'button';
+        saveOnlyBtn.className = 'btn-secondary';
+        saveOnlyBtn.textContent = '保存更改（稍后测试）';
+      } else {
+        saveOnlyBtn.type = 'submit';
+        saveOnlyBtn.className = 'btn-primary';
+        saveOnlyBtn.textContent = '保存更改';
+        testAndSaveBtn.type = 'button';
+        testAndSaveBtn.className = 'btn-secondary';
+      }
+    } else {
+      testAndSaveBtn.hidden = false;
+      testAndSaveBtn.type = 'submit';
+      testAndSaveBtn.className = 'btn-primary';
+      saveOnlyBtn.hidden = false;
+      saveOnlyBtn.type = 'button';
+      saveOnlyBtn.className = 'btn-secondary';
+      saveOnlyBtn.textContent = target ? '保存更改（稍后测试）' : '先保存（稍后测试）';
+    }
+  };
 
   const setSubmitBusy = busy => {
     submitBusy = busy;
@@ -2019,13 +2608,111 @@ function sshTargetEditorForm({
     return { ok: true, address: `${u}@${formattedHost}:${portNum}` };
   };
 
+  const syncKeySection = () => {
+    const customNow = isUsingCustomKey();
+    const hasJump = hasJumpEnabled();
+
+    if (isNormalEdit) {
+      editKeepKeyBtn.setAttribute('aria-pressed', editKeyAction === 'keep' ? 'true' : 'false');
+      editReplaceKeyBtn.setAttribute('aria-pressed', editKeyAction === 'replace' ? 'true' : 'false');
+      editKeepKeyBtn.className = editKeyAction === 'keep' ? 'btn-secondary ssh-mode-btn is-active' : 'quiet ssh-mode-btn';
+      editReplaceKeyBtn.className = editKeyAction === 'replace' ? 'btn-secondary ssh-mode-btn is-active' : 'quiet ssh-mode-btn';
+      step2TitleEl.textContent = editKeyAction === 'replace' ? '上传或粘贴新的 SSH 私钥' : '目标机 SSH 密钥配置';
+    } else {
+      keyGenBtn.setAttribute('aria-pressed', keySource === 'generated' ? 'true' : 'false');
+      keyCustomBtn.setAttribute('aria-pressed', keySource === 'custom' ? 'true' : 'false');
+      keyGenBtn.className = keySource === 'generated' ? 'btn-secondary ssh-mode-btn is-active' : 'quiet ssh-mode-btn';
+      keyCustomBtn.className = keySource === 'custom' ? 'btn-secondary ssh-mode-btn is-active' : 'quiet ssh-mode-btn';
+      step2TitleEl.textContent = keySource === 'custom'
+        ? '上传或粘贴自有 SSH 私钥'
+        : (isLegacyPassword ? '切换为系统自动生成 SSH 密钥' : '配置目标机 SSH 公钥（已自动生成，无需先保存）');
+    }
+
+    if (customNow) {
+      customJumpKeySection.hidden = !hasJump;
+      if (hasJump && !customReuseJumpCheckbox.checked) {
+        if (jumpKeyField.root.parentElement !== customJumpKeySlot) {
+          customJumpKeySlot.replaceChildren(jumpKeyField.root);
+        }
+      } else if (customJumpKeySlot.childElementCount) {
+        customJumpKeySlot.replaceChildren();
+      }
+      if (keyBodySlot.children.length !== 1 || keyBodySlot.children[0] !== customKeyCard) {
+        keyBodySlot.replaceChildren(customKeyCard);
+      }
+    } else if (isLegacyPassword) {
+      if (keyBodySlot.children.length !== 1 || keyBodySlot.children[0] !== legacyGenNote) {
+        keyBodySlot.replaceChildren(legacyGenNote);
+      }
+    } else if (isNormalEdit) {
+      const primaryCard = target?.key_source === 'custom' ? existingCustomCard : pubKeyBlock.root;
+      if (hasJump) {
+        if (editJumpKeepBtn) {
+          for (const [btn, val] of [[editJumpKeepBtn, 'keep'], [editJumpReuseBtn, 'reuse'], [editJumpCustomBtn, 'custom']]) {
+            const active = editJumpKeyMode === val;
+            btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+            btn.className = active ? 'btn-secondary ssh-mode-btn is-active' : 'quiet ssh-mode-btn';
+          }
+        } else if (editJumpSeparateCheckbox) {
+          editJumpSeparateCheckbox.checked = editJumpKeyMode === 'custom';
+        }
+        if (editJumpKeyMode === 'custom') {
+          if (jumpKeyField.root.parentElement !== editKeepJumpSlot) {
+            editKeepJumpSlot.replaceChildren(jumpKeyField.root);
+          }
+        } else if (editKeepJumpSlot.childElementCount) {
+          editKeepJumpSlot.replaceChildren();
+        }
+        if (keyBodySlot.children.length !== 2 || keyBodySlot.children[0] !== primaryCard || keyBodySlot.children[1] !== editKeepJumpSection) {
+          keyBodySlot.replaceChildren(primaryCard, editKeepJumpSection);
+        }
+      } else {
+        if (editKeepJumpSlot.childElementCount) editKeepJumpSlot.replaceChildren();
+        if (keyBodySlot.children.length !== 1 || keyBodySlot.children[0] !== primaryCard) {
+          keyBodySlot.replaceChildren(primaryCard);
+        }
+      }
+    } else {
+      if (keyBodySlot.children.length !== 1 || keyBodySlot.children[0] !== pubKeyBlock.root) {
+        keyBodySlot.replaceChildren(pubKeyBlock.root);
+      }
+    }
+
+    const customCopy = customNow || isExistingCustomKeyKept();
+    directJumpNote.textContent = customCopy
+      ? '无需先单独登记跳板机；可在下方第 2 步选择跳板机共用目标机私钥，或为跳板机单独上传/粘贴私钥。'
+      : '无需先单独登记跳板机；请将下方同一份系统生成的 SSH 公钥同时添加到跳板机与目标机的 authorized_keys。';
+    relayJumpNote.textContent = customCopy
+      ? '勾选后，生成的运行命令会自动放行该跳板机地址；可在下方第 2 步配置跳板机共用或独立私钥。'
+      : '勾选后，生成的运行命令会自动放行该跳板机地址，请将下方第 2 步系统生成的 SSH 公钥同时添加到跳板机与目标机。';
+
+    syncActionButtons();
+
+    if (customNow) {
+      securityNotice.textContent = '仅支持 SSH 密钥认证，不支持密码登录。当前为「上传或粘贴自有私钥」模式：您提供的私钥仅加密保存在控制面（AES-256-GCM），保存后不再回显，绝不进入项目电脑/助手电脑、日志或浏览器。';
+      scopeHint.textContent = '上传或粘贴私钥后，推荐点击「测试连接并保存」现场验证连通性与主机指纹并一步启用；也可点击「' + saveOnlyBtn.textContent + '」先加密保存，稍后再测试启用。';
+    } else if (isLegacyPassword) {
+      securityNotice.textContent = '仅支持 SSH 密钥认证，不支持密码登录。当前为已停用的旧密码主机：可直接由系统自动生成专用 Ed25519 密钥对，或切换为「上传或粘贴自有私钥」迁入现有密钥。';
+      scopeHint.textContent = '旧密码认证已停用，保存后将自动切换为系统生成密钥，配置公钥后即可测试启用；也可在上方切换为自有私钥直接测试启用。';
+    } else if (isExistingCustomKeyKept()) {
+      securityNotice.textContent = '仅支持 SSH 密钥认证，不支持密码登录。该主机已加密保存您上传的自有私钥（绝不进入容器或浏览器），可保持当前密钥不变、上传新私钥替换，或重新生成系统专用 Ed25519 密钥。';
+      scopeHint.textContent = '保持当前密钥不变时可直接保存元信息变更；如修改了连接地址、跳板机或密钥，推荐点击「测试连接并保存」立即验证启用。';
+    } else if (target) {
+      securityNotice.textContent = '仅支持 SSH 密钥认证，不支持密码登录。专用 Ed25519 私钥由控制面加密保存（绝不进入容器或浏览器），可随时核对下方公钥、保存更改、上传自有私钥替换或直接测试连接。';
+      scopeHint.textContent = '目标机已写入上方公钥（反向中转已上线）时，点击「测试连接并保存」即可一步验证指纹并启用；若暂未配置目标机，也可先保存、稍后再测试。';
+    } else {
+      securityNotice.textContent = '仅支持 SSH 密钥认证，不支持密码登录。系统已自动为您预生成专用 Ed25519 密钥对（私钥加密留在控制面，绝不进入容器或浏览器），也可在下方第 2 步切换为「上传或粘贴自有私钥」——配置完成后可直接「测试连接并保存」一步启用，也可先保存、稍后再测试。';
+      scopeHint.textContent = '目标机已写入上方公钥（反向中转已上线）时，点击「测试连接并保存」即可一步验证指纹并启用；若暂未配置目标机，也可点击「先保存（稍后测试）」，随时再测试启用。';
+    }
+  };
+
   const syncPublicKeyBlock = () => {
-    if (target?.legacy_password) return;
+    if (isLegacyPassword) return;
     const isRelay = mode === 'relay';
     const username = isRelay
       ? relayUsername.value.trim()
       : (sshRelayParseAddressParts(address.value)?.username || '');
-    const hasJump = isRelay ? (relayTargetScope === 'lan' && relayUseJump.checked) : directUseJump.checked;
+    const hasJump = hasJumpEnabled();
     const jumpAddr = isRelay ? effectiveRelayJumpAddress() : jumpAddress.value.trim();
     if (isRelay && relayTargetScope === 'local') {
       pubKeyBlock.setOsAuto(selectedPlatform === 'windows-amd64' ? 'windows' : 'posix');
@@ -2035,7 +2722,7 @@ function sshTargetEditorForm({
       loading: !target && draftLoading,
       error: !target ? draftError : '',
       username,
-      hasJump,
+      hasJump: hasJump && !isProvidingSeparateJumpKey() && !(isNormalEdit && target?.has_jump_private_key && editJumpKeyMode === 'keep'),
       jumpAddress: jumpAddr,
     });
   };
@@ -2227,6 +2914,7 @@ function sshTargetEditorForm({
         : (online || selected?.status === 'offline' ? '重签令牌并生成完整命令' : '生成完整运行命令'));
     generateRow.hidden = Boolean(selected && online && !tokenForSelected);
 
+    const customKeyModeNow = isUsingCustomKey() || isExistingCustomKeyKept();
     const statusKey = JSON.stringify([
       relaySource,
       selected?.id || null,
@@ -2235,6 +2923,7 @@ function sshTargetEditorForm({
       online,
       Boolean(tokenForSelected),
       policyPatch.applyPolicy,
+      customKeyModeNow,
     ]);
     if (statusKey !== lastRelayStatusKey) {
       lastRelayStatusKey = statusKey;
@@ -2248,9 +2937,13 @@ function sshTargetEditorForm({
             online
               ? (policyPatch.applyPolicy
                 ? '中转已在线，但上方运行策略或目标白名单已变更；请在目标主机执行下方重启命令使新策略生效。'
-                : '中转已在线。确认已在目标机配置上方第 2 步公钥后，可直接点击下方「测试连接并保存」一步启用（或先保存、稍后测试）。')
+                : (customKeyModeNow
+                  ? '中转已在线。上传或粘贴自有私钥后，可直接点击下方「测试连接并保存」一步验证启用（或先保存、稍后测试）。'
+                  : '中转已在线。确认已在目标机配置上方第 2 步公钥后，可直接点击下方「测试连接并保存」一步启用（或先保存、稍后测试）。'))
               : (tokenForSelected
-                ? '等待目标主机执行下方完整命令连回控制面（连上后将自动刷新状态）；上线并配好公钥即可「测试连接并保存」，也可先点击「先保存（稍后测试）」。'
+                ? (customKeyModeNow
+                  ? '等待目标主机执行下方完整命令连回控制面（连上后将自动刷新状态）；上线后即可使用自有私钥「测试连接并保存」，也可先点击「先保存（稍后测试）」。'
+                  : '等待目标主机执行下方完整命令连回控制面（连上后将自动刷新状态）；上线并配好公钥即可「测试连接并保存」，也可先点击「先保存（稍后测试）」。')
                 : '该中转尚未在线；可直接启动已配对的中转，或点击上方按钮生成完整运行命令。'),
             'muted',
           ),
@@ -2260,7 +2953,7 @@ function sshTargetEditorForm({
       }
     }
 
-    const authKey = currentAuthorizedKey();
+    const authKey = customKeyModeNow ? '' : currentAuthorizedKey();
     downloadSection.update({
       catalog: binariesCatalog,
       selectedPlatform,
@@ -2270,8 +2963,8 @@ function sshTargetEditorForm({
       nodeOnline: online,
       nodeStatus: selected?.status || null,
       background: relayRunMode === 'background',
-      canIncludePubkey: relayTargetScope === 'local' && Boolean(authKey),
-      includePubkey: relayIncludePubkey,
+      canIncludePubkey: relayTargetScope === 'local' && !customKeyModeNow && Boolean(authKey),
+      includePubkey: customKeyModeNow ? false : relayIncludePubkey,
       authorizedKey: authKey,
       ...policyPatch,
     });
@@ -2386,6 +3079,7 @@ function sshTargetEditorForm({
     if (pubKeyStepSection.parentElement !== targetPubSlot) {
       targetPubSlot.replaceChildren(pubKeyStepSection);
     }
+    syncKeySection();
     syncPublicKeyBlock();
 
     if (isRelay) {
@@ -2453,12 +3147,13 @@ function sshTargetEditorForm({
       const selected = relaySource === 'existing' ? (relayNodes.find(n => n.id === selectedRelayId) || null) : null;
       const online = Boolean(selected && (selected.connected || selected.ws_connected || selected.status === 'online'));
       const policyPatch = computeRelayCommandPatch(selected);
-      const authKey = currentAuthorizedKey();
+      const customKeyModeNow = isUsingCustomKey() || isExistingCustomKeyKept();
+      const authKey = customKeyModeNow ? '' : currentAuthorizedKey();
       downloadSection.update({
         selectedPlatform,
         background: isBg,
-        canIncludePubkey: !isLan && Boolean(authKey),
-        includePubkey: relayIncludePubkey,
+        canIncludePubkey: !isLan && !customKeyModeNow && Boolean(authKey),
+        includePubkey: customKeyModeNow ? false : relayIncludePubkey,
         authorizedKey: authKey,
         ...policyPatch,
       });
@@ -2618,6 +3313,57 @@ function sshTargetEditorForm({
     };
   };
 
+  const buildKeyPayload = forProbe => {
+    const customTarget = isUsingCustomKey();
+    const hasJump = hasJumpEnabled();
+    const payload = {};
+    if (customTarget) {
+      const tVal = targetKeyField.validate(true, '目标主机私钥');
+      if (!tVal.ok) return { ok: false, message: tVal.message, focusEl: tVal.focusEl };
+      payload.private_key = tVal.privateKey;
+      if (tVal.passphrase) payload.private_key_passphrase = tVal.passphrase;
+      if (target && forProbe) payload.target_id = target.id;
+    } else if (!target) {
+      if (forProbe) {
+        if (draftLoading) return { ok: false, message: '正在生成预置 SSH 公钥，请稍候片刻再测试。' };
+        if (!draftKeyToken) return { ok: false, message: '尚未生成预置 SSH 公钥，请点击第 2 步「重试生成公钥」或先保存配置。' };
+        payload.draft_key_token = draftKeyToken;
+      } else if (draftKeyToken) {
+        payload.draft_key_token = draftKeyToken;
+      }
+    } else if (forProbe) {
+      payload.target_id = target.id;
+    }
+
+    if (hasJump) {
+      if (isProvidingSeparateJumpKey()) {
+        const jVal = jumpKeyField.validate(true, '跳板机私钥');
+        if (!jVal.ok) return { ok: false, message: jVal.message, focusEl: jVal.focusEl };
+        payload.reuse_target_key_for_jump = false;
+        payload.jump_private_key = jVal.privateKey;
+        if (jVal.passphrase) payload.jump_private_key_passphrase = jVal.passphrase;
+      } else if (isExplicitReuseJump()) {
+        payload.reuse_target_key_for_jump = true;
+      }
+    }
+    return { ok: true, payload, customKey: customTarget || isExistingCustomKeyKept() };
+  };
+
+  const focusKeyErrorIfNeeded = err => {
+    const code = String(err?.code || err?.message || '');
+    const fieldName = String(err?.field || '');
+    if (code === 'ssh_private_key_passphrase_required' || code === 'ssh_private_key_passphrase_invalid') {
+      if (fieldName === 'jump_private_key' || fieldName === 'jump_private_key_passphrase') {
+        jumpKeyField.focusPassphrase();
+      } else {
+        targetKeyField.focusPassphrase();
+      }
+    } else if (code === 'invalid_ssh_credential') {
+      if (fieldName === 'jump_private_key') jumpKeyField.focusKey();
+      else if (isUsingCustomKey()) targetKeyField.focusKey();
+    }
+  };
+
   async function handleTestAndSave() {
     if (submitBusy) return;
     sshTargetAnnounce(formStatus, '', false);
@@ -2631,22 +3377,18 @@ function sshTargetEditorForm({
       generateCmdBtn.focus();
       return;
     }
-    if (!target) {
-      if (draftLoading) {
-        sshTargetAnnounce(formStatus, '正在生成预置 SSH 公钥，请稍候片刻再测试。', true);
-        return;
-      }
-      if (!draftKeyToken) {
-        sshTargetAnnounce(formStatus, '尚未生成预置 SSH 公钥，请点击第 2 步「重试生成公钥」或先保存配置。', true);
-        return;
-      }
+    const keyRes = buildKeyPayload(true);
+    if (!keyRes.ok) {
+      sshTargetAnnounce(formStatus, keyRes.message, true);
+      if (keyRes.focusEl && typeof keyRes.focusEl.focus === 'function') keyRes.focusEl.focus();
+      return;
     }
 
     setSubmitBusy(true);
     try {
-      sshTargetAnnounce(formStatus, relayVal ? '正在经反向中转测试 SSH 连接并核验公钥…' : '正在从控制面测试 SSH 连接并核验公钥…', false);
+      sshTargetAnnounce(formStatus, relayVal ? '正在经反向中转测试 SSH 连接并核验密钥…' : '正在从控制面测试 SSH 连接并核验密钥…', false);
       const probeBody = {
-        ...(target ? { target_id: target.id } : { draft_key_token: draftKeyToken }),
+        ...keyRes.payload,
         address: addressVal,
         jump_address: jumpAddressVal || null,
         relay_node: relayVal,
@@ -2694,6 +3436,12 @@ function sshTargetEditorForm({
         return;
       }
 
+      const saveKeyRes = buildKeyPayload(false);
+      if (!saveKeyRes.ok) {
+        sshTargetAnnounce(formStatus, saveKeyRes.message, true);
+        if (saveKeyRes.focusEl && typeof saveKeyRes.focusEl.focus === 'function') saveKeyRes.focusEl.focus();
+        return;
+      }
       const saveBody = {
         alias: aliasVal,
         address: addressVal,
@@ -2701,13 +3449,17 @@ function sshTargetEditorForm({
         relay_node: relayVal,
         allow_untrusted_pr: untrusted.querySelector('input').checked,
         probe_token: probeReply.probe_token,
-        ...(!target && draftKeyToken ? { draft_key_token: draftKeyToken } : {}),
+        ...saveKeyRes.payload,
       };
       const relayContext = buildSaveRelayContext(relayVal);
       stopRelayPolling();
-      await onSave(saveBody, { relayContext, verifiedOnSave: true });
+      await onSave(saveBody, { relayContext, verifiedOnSave: true, customKey: saveKeyRes.customKey });
+      clearSensitiveKeyInputs();
     } catch (err) {
-      if (isLive()) sshTargetAnnounce(formStatus, sshTargetErrorText(err), true);
+      if (isLive()) {
+        sshTargetAnnounce(formStatus, sshTargetErrorText(err), true);
+        focusKeyErrorIfNeeded(err);
+      }
     } finally {
       if (isLive()) setSubmitBusy(false);
     }
@@ -2720,6 +3472,13 @@ function sshTargetEditorForm({
     const validated = validateFormInputs();
     if (!validated.ok) return;
     let { aliasVal, addressVal, jumpAddressVal, relayVal } = validated;
+
+    const keyRes = buildKeyPayload(false);
+    if (!keyRes.ok) {
+      sshTargetAnnounce(formStatus, keyRes.message, true);
+      if (keyRes.focusEl && typeof keyRes.focusEl.focus === 'function') keyRes.focusEl.focus();
+      return;
+    }
 
     setSubmitBusy(true);
     try {
@@ -2746,14 +3505,18 @@ function sshTargetEditorForm({
         jump_address: jumpAddressVal || null,
         relay_node: relayVal,
         allow_untrusted_pr: untrusted.querySelector('input').checked,
-        ...(!target && draftKeyToken ? { draft_key_token: draftKeyToken } : {}),
+        ...keyRes.payload,
       };
       const relayContext = buildSaveRelayContext(relayVal);
 
       stopRelayPolling();
-      await onSave(saveBody, { relayContext });
+      await onSave(saveBody, { relayContext, customKey: keyRes.customKey });
+      clearSensitiveKeyInputs();
     } catch (err) {
-      if (isLive()) sshTargetAnnounce(formStatus, sshTargetErrorText(err), true);
+      if (isLive()) {
+        sshTargetAnnounce(formStatus, sshTargetErrorText(err), true);
+        focusKeyErrorIfNeeded(err);
+      }
     } finally {
       if (isLive()) setSubmitBusy(false);
     }
@@ -2761,7 +3524,7 @@ function sshTargetEditorForm({
 
   form.addEventListener('submit', event => {
     event.preventDefault();
-    if (isLegacyPassword || isEditVerified) {
+    if ((isLegacyPassword && !isUsingCustomKey()) || (isEditVerified && !isUsingCustomKey() && !isChangingJumpKeyInEdit())) {
       void handleSaveOnly();
     } else {
       void handleTestAndSave();
@@ -2785,7 +3548,7 @@ function sshTargetsCard(project, canManage) {
   status.setAttribute('role', 'status');
   listing.append(note('正在读取 SSH 主机…'));
   root.append(
-    note('项目电脑里的所有角色任务（含独立 QA 门禁）均可对已验证生效的别名使用 ssh、scp、sftp、rsync 与 -L/-R/-D 端口转发；不可信 PR 默认关闭。支持直连、跳板机与轻量单二进制反向中转（NAT 穿透），私钥由系统自动生成并加密留在控制面，容器内隐藏真实地址、跳板机与私钥。此处绑定与增删改操作即时生效，无需点击页面保存栏。'),
+    note('项目电脑里的所有角色任务（含独立 QA 门禁）均可对已验证生效的别名使用 ssh、scp、sftp、rsync 与 -L/-R/-D 端口转发；不可信 PR 默认关闭。支持直连、跳板机与轻量单二进制反向中转（NAT 穿透），支持系统自动生成专用密钥或上传自有私钥并加密留在控制面，容器内隐藏真实地址、跳板机与私钥。此处绑定与增删改操作即时生效，无需点击页面保存栏。'),
     status,
     listing,
   );
@@ -2954,13 +3717,18 @@ function sshTargetsCard(project, canManage) {
           await load();
           if (live()) {
             const label = body.alias || target?.alias || '';
+            const isCustom = saved?.key_source === 'custom' || Boolean(meta.customKey);
             sshTargetAnnounce(
               status,
               meta.rotatedKey
                 ? `已为项目专属主机「${label}」重新生成密钥，请将新公钥配置到目标机后测试连接。`
                 : (meta.verifiedOnSave
                   ? `已验证并启用项目专属主机「${label}」。`
-                  : (saved?.verified ? `已更新项目专属主机「${label}」。` : `已保存项目专属主机「${label}」（待测试），请配置公钥后测试启用。`)),
+                  : (saved?.verified
+                    ? `已更新项目专属主机「${label}」。`
+                    : (isCustom
+                      ? `已保存项目专属主机「${label}」的自有私钥（待测试），请点击下方「测试连接」验证私钥与主机指纹后启用。`
+                      : `已保存项目专属主机「${label}」（待测试），请配置公钥后测试启用。`))),
               false,
             );
           }
@@ -2975,7 +3743,7 @@ function sshTargetsCard(project, canManage) {
     if (canManage) ownHead.append(button('新增项目专属主机', () => openOwnEditor(null), 'btn-secondary'));
     ownSection.append(
       ownHead,
-      note('仅归本项目使用的专属 SSH 主机，不会对其他项目可见。' + (canManage ? '系统自动生成专用 Ed25519 密钥对，支持直连、跳板机与轻量单二进制反向中转，可先保存再随时测试启用。' : '仅超级管理员可查看真实地址与维护主机。')),
+      note('仅归本项目使用的专属 SSH 主机，不会对其他项目可见。' + (canManage ? '支持系统自动生成专用 Ed25519 密钥对或上传/粘贴自有私钥，支持直连、跳板机与轻量单二进制反向中转，可先保存再随时测试启用。' : '仅超级管理员可查看真实地址与维护主机。')),
       ownEditor,
     );
 

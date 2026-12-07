@@ -740,3 +740,172 @@ test('relay 4s auto-poll transitions offline relay to online without manual refr
     rmSync(h.directory, { recursive: true, force: true });
   }
 });
+
+test('SSH custom private key upload, passphrase decryption, separate jump key, edit replacement, and responsive light/dark layout', async ({ page }) => {
+  test.setTimeout(120_000);
+  const cleanup = [];
+
+  // Prepare real key files in a temp directory for Playwright setInputFiles().
+  const keyDir = mkdtempSync(join(tmpdir(), 'e2e-ssh-keys-'));
+  cleanup.push(() => rmSync(keyDir, { recursive: true, force: true }));
+
+  const encEdPair = (() => {
+    for (;;) {
+      const p = ssh2.utils.generateKeyPairSync('ed25519', { passphrase: 'e2e-ed-passphrase', cipher: 'aes256-ctr' });
+      if (!(ssh2.utils.parseKey(p.private, 'e2e-ed-passphrase') instanceof Error) && !(ssh2.utils.parseKey(p.public) instanceof Error)) return p;
+    }
+  })();
+  const encEdPath = join(keyDir, 'id_ed25519');
+  writeFileSync(encEdPath, encEdPair.private);
+
+  const pkcs8Rsa = generateKeyPairSync('rsa', { modulusLength: 2048 });
+  const pkcs8RsaPem = pkcs8Rsa.privateKey.export({ format: 'pem', type: 'pkcs8' }).toString();
+  const pkcs1RsaPlain = pkcs8Rsa.privateKey.export({ format: 'pem', type: 'pkcs1' }).toString();
+
+  const jumpEc = generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+  const jumpEcEncPem = jumpEc.privateKey.export({ format: 'pem', type: 'sec1', cipher: 'aes-256-cbc', passphrase: 'e2e-jump-pass' }).toString();
+  const jumpEcPlain = jumpEc.privateKey.export({ format: 'pem', type: 'sec1' }).toString();
+  const jumpEcPath = join(keyDir, 'jump_ecdsa.pem');
+  writeFileSync(jumpEcPath, jumpEcEncPem);
+
+  const replaceEd = genEd25519();
+  const replaceEdPath = join(keyDir, 'id_ed25519_next');
+  writeFileSync(replaceEdPath, replaceEd);
+
+  const targetUsers = {
+    tester: [ssh2.utils.parseKey(encEdPair.public), ssh2.utils.parseKey(replaceEd)],
+    dut: [ssh2.utils.parseKey(pkcs1RsaPlain)],
+  };
+  const jumpUsers = {
+    bastion: [ssh2.utils.parseKey(jumpEcPlain)],
+  };
+
+  const sshServer = await startSshServer({ hostKeyType: 'ed25519', users: targetUsers });
+  cleanup.push(sshServer.close);
+  const jumpServer = await startSshServer({ hostKeyType: 'rsa', users: jumpUsers, allowTcpip: true });
+  cleanup.push(jumpServer.close);
+
+  const manager = await managerFixture({ after: action => cleanup.push(action) });
+  const h = await harness(undefined, manager.manager);
+  const errors = [];
+  page.on('pageerror', err => errors.push(err.message));
+
+  try {
+    const { admin, password } = await setup(h);
+    const acc = await account(admin);
+    await repository(admin, acc.id, '101');
+    await h.projects.reconcile();
+
+    await page.setViewportSize({ width: 1440, height: 960 });
+    await page.goto(h.admin);
+    await page.getByLabel('用户名', { exact: true }).fill('administrator');
+    await page.getByLabel('密码', { exact: true }).fill(password);
+    await page.getByRole('button', { name: '登录', exact: true }).click();
+    await expect(page.getByRole('button', { name: '退出登录', exact: true })).toBeVisible();
+
+    // 1. Global settings: upload encrypted OpenSSH Ed25519 key file, test wrong passphrase -> right passphrase -> verify & enable!
+    await page.goto(h.admin + '/#/settings/nodes?tab=ssh');
+    const globalCard = page.getByTestId('global-ssh-targets');
+    await expect(globalCard).toBeVisible();
+    await globalCard.getByRole('button', { name: '新增全局主机', exact: true }).click();
+
+    const editor = globalCard.getByTestId('ssh-target-editor-form');
+    await editor.locator('[data-ssh-key-source="custom"]').click();
+    await expect(editor.getByTestId('ssh-custom-key-card')).toBeVisible();
+    await expect(editor.getByTestId('ssh-draft-pubkey-box')).toHaveCount(0);
+
+    await editor.getByLabel('主机别名', { exact: true }).fill('custom-ed');
+    await editor.getByLabel('目标地址（username@ip:port）', { exact: true }).fill(`tester@127.0.0.1:${sshServer.port}`);
+    await editor.getByTestId('ssh-private-key-file').setInputFiles(encEdPath);
+    await expect(editor.getByTestId('ssh-private-key-file-status')).toContainText('id_ed25519');
+    await expect(editor.getByTestId('ssh-private-key-file-status')).toContainText('检测到加密私钥');
+
+    // Wrong passphrase triggers backend ssh_private_key_passphrase_invalid cleanly.
+    await editor.getByTestId('ssh-private-key-passphrase').fill('wrong-pass');
+    await editor.getByTestId('ssh-target-test-save-btn').click();
+    await expect(editor).toContainText('ssh_private_key_passphrase_invalid');
+
+    // Right passphrase succeeds live probe -> TOFU confirm -> saved as 已验证启用 + 自有私钥!
+    await editor.getByTestId('ssh-private-key-passphrase').fill('e2e-ed-passphrase');
+    await editor.getByTestId('ssh-target-test-save-btn').click();
+    const confirmDialog = page.getByRole('dialog');
+    await expect(confirmDialog).toBeVisible();
+    await expect(confirmDialog).toContainText(sshServer.fingerprint);
+    await confirmDialog.getByRole('button', { name: '确认指纹并保存启用', exact: true }).click();
+
+    const customRow = globalCard.locator('tr[data-ssh-alias="custom-ed"]');
+    await expect(customRow).toBeVisible();
+    await expect(customRow).toContainText('已验证启用');
+    await expect(customRow).toContainText('自有私钥');
+
+    // 2. Project admin SSH tab: paste PKCS#8 RSA key + upload separate encrypted ECDSA jump key -> check 1440px/390px layout & contrast -> save pending -> test & enable!
+    await page.goto(h.admin + '/#/projects/101/admin?tab=ssh');
+    const ownSection = page.getByTestId('project-ssh-own-targets');
+    await expect(ownSection).toBeVisible();
+    await ownSection.getByRole('button', { name: '新增项目专属主机', exact: true }).click();
+
+    const ownEditor = ownSection.getByTestId('ssh-target-editor-form');
+    await ownEditor.locator('[data-ssh-key-source="custom"]').click();
+    await ownEditor.getByLabel('主机别名', { exact: true }).fill('proj-custom-jump');
+    await ownEditor.getByLabel('目标地址（username@ip:port）', { exact: true }).fill(`dut@127.0.0.1:${sshServer.port}`);
+    await ownEditor.getByLabel('需要经过跳板机连接', { exact: true }).check();
+    await ownEditor.getByLabel('跳板主机地址（username@ip:port）', { exact: true }).fill(`bastion@127.0.0.1:${jumpServer.port}`);
+    await ownEditor.getByTestId('ssh-private-key-input').fill(pkcs8RsaPem);
+    await expect(ownEditor.getByTestId('ssh-private-key-file-status')).toContainText('PKCS#8 PEM');
+    await ownEditor.getByTestId('ssh-reuse-target-key-for-jump').uncheck();
+    await ownEditor.getByTestId('ssh-jump-private-key-file').setInputFiles(jumpEcPath);
+    await expect(ownEditor.getByTestId('ssh-jump-private-key-file-status')).toContainText('jump_ecdsa.pem');
+    await ownEditor.getByTestId('ssh-jump-private-key-passphrase').fill('e2e-jump-pass');
+
+    // Verify light/dark contrast & zero horizontal overflow at 1440px & 390px with custom key + separate jump key editor open!
+    for (const scheme of ['light', 'dark']) {
+      await page.emulateMedia({ colorScheme: scheme });
+      for (const vp of [{ width: 1440, height: 960 }, { width: 390, height: 844 }]) {
+        await page.setViewportSize(vp);
+        expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1),
+          `custom key editor overflow (${scheme} ${vp.width}px)`).toBe(true);
+        expect(await checkContrast(page, '[data-testid="machine-ssh-targets"]'),
+          `custom key editor contrast (${scheme} ${vp.width}px)`).toEqual([]);
+      }
+    }
+    await page.emulateMedia({ colorScheme: 'light' });
+    await page.setViewportSize({ width: 1440, height: 960 });
+
+    // Save pending -> custom-key guide opens with collapsed derived pubkey -> test & enable via live jump + target servers!
+    await ownEditor.getByTestId('ssh-target-save-btn').click();
+    const ownRow = ownSection.locator('tr[data-ssh-alias="proj-custom-jump"]');
+    await expect(ownRow).toContainText('待测试（未启用）');
+    await expect(ownRow).toContainText('请点击「测试连接」验证自有私钥并启用');
+    const ownGuide = ownSection.getByTestId('ssh-setup-guide');
+    await expect(ownGuide).toContainText('测试并启用自有私钥主机');
+    await expect(ownGuide.getByTestId('ssh-custom-derived-pubkey')).toBeVisible();
+
+    await ownGuide.getByTestId('ssh-guide-test-btn').click();
+    await expect(confirmDialog).toBeVisible();
+    await expect(confirmDialog).toContainText(jumpServer.fingerprint);
+    await expect(confirmDialog).toContainText(sshServer.fingerprint);
+    await confirmDialog.getByRole('button', { name: '确认指纹并启用', exact: true }).click();
+    await expect(ownRow).toContainText('已验证启用');
+    await expect(ownRow).toContainText('自有私钥');
+    await expect(ownRow).toContainText('跳板独立私钥');
+
+    // 3. Edit existing global host to replace its private key by uploading a new key file -> live probe & save!
+    await page.goto(h.admin + '/#/settings/nodes?tab=ssh');
+    const editTargetRow = page.getByTestId('global-ssh-targets').locator('tr[data-ssh-alias="custom-ed"]');
+    await editTargetRow.getByRole('button', { name: '编辑', exact: true }).click();
+    const editForm = page.getByTestId('global-ssh-targets').getByTestId('ssh-target-editor-form');
+    await expect(editForm.getByTestId('ssh-edit-custom-key-box')).toBeVisible();
+    await editForm.locator('[data-ssh-edit-key-action="replace"]').click();
+    await editForm.getByTestId('ssh-private-key-file').setInputFiles(replaceEdPath);
+    await editForm.getByTestId('ssh-target-test-save-btn').click();
+    await expect(confirmDialog).toBeVisible();
+    await confirmDialog.getByRole('button', { name: '确认指纹并保存启用', exact: true }).click();
+    await expect(editTargetRow).toContainText('已验证启用');
+
+    expect(errors).toEqual([]);
+  } finally {
+    await h.stop();
+    for (const action of cleanup) await action();
+    rmSync(h.directory, { recursive: true, force: true });
+  }
+});

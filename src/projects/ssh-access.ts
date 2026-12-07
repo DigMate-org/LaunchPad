@@ -1,4 +1,4 @@
-import { createHash, randomBytes, sign as cryptoSign } from 'node:crypto';
+import { createHash, createPrivateKey, randomBytes, sign as cryptoSign, type KeyObject } from 'node:crypto';
 import { connect as tcpConnect, type Socket } from 'node:net';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { Duplex } from 'node:stream';
@@ -97,6 +97,18 @@ const keyHashes: Record<string, string | null> = {
   'ssh-ed25519': null, 'ssh-rsa': 'rsa',
   'ecdsa-sha2-nistp256': 'sha256', 'ecdsa-sha2-nistp384': 'sha384', 'ecdsa-sha2-nistp521': 'sha512',
 };
+const supportedEcCurves = new Set(['prime256v1', 'secp384r1', 'secp521r1']);
+const pemPrivateKeyBlockPattern = /^-----BEGIN ((?:OPENSSH |ENCRYPTED |RSA |EC )?PRIVATE KEY)-----\n((?:[A-Za-z0-9-]+:[ \t]*[^\n]+\n)*\n?[A-Za-z0-9+/=\n]+)\n-----END \1-----$/;
+
+export type ParsedSshPrivateKeyError =
+  | 'invalid_ssh_credential'
+  | 'ssh_private_key_passphrase_required'
+  | 'ssh_private_key_passphrase_invalid';
+
+export type ParsedSshPrivateKeyResult =
+  | { ok: true; privateKey: string; publicKey: string; keyType: string }
+  | { ok: false; error: ParsedSshPrivateKeyError };
+
 const string = (value: Buffer | string) => {
   const data = Buffer.isBuffer(value) ? value : Buffer.from(value), length = Buffer.alloc(4);
   length.writeUInt32BE(data.length);
@@ -108,6 +120,201 @@ const mpint = (value: Buffer) => {
   const digits = value.subarray(start);
   return string(digits[0]! & 0x80 ? Buffer.concat([Buffer.from([0]), digits]) : digits);
 };
+
+/** Encodes a Node.js Ed25519 KeyObject as a canonical unencrypted OpenSSH private key (`openssh-key-v1`). */
+function encodeOpenSshEd25519PrivateKey(keyObject: KeyObject): string | null {
+  if (keyObject.asymmetricKeyType !== 'ed25519') return null;
+  const jwk = keyObject.export({ format: 'jwk' });
+  if (typeof jwk.d !== 'string' || typeof jwk.x !== 'string') return null;
+  const seed = Buffer.from(jwk.d, 'base64url');
+  const pub = Buffer.from(jwk.x, 'base64url');
+  if (seed.length !== 32 || pub.length !== 32) return null;
+
+  const uint32 = (n: number) => {
+    const buf = Buffer.alloc(4);
+    buf.writeUInt32BE(n >>> 0);
+    return buf;
+  };
+  const pubBlob = Buffer.concat([string('ssh-ed25519'), string(pub)]);
+  const checkInt = randomBytes(4);
+  const privRaw = Buffer.concat([
+    checkInt,
+    checkInt,
+    string('ssh-ed25519'),
+    string(pub),
+    string(Buffer.concat([seed, pub])),
+    string(''),
+  ]);
+  const padLen = (8 - (privRaw.length % 8)) % 8;
+  const padding = Buffer.alloc(padLen);
+  for (let i = 0; i < padLen; i++) padding[i] = i + 1;
+  const privBlock = Buffer.concat([privRaw, padding]);
+
+  const payload = Buffer.concat([
+    Buffer.from('openssh-key-v1\0', 'latin1'),
+    string('none'),
+    string('none'),
+    string(''),
+    uint32(1),
+    string(pubBlob),
+    string(privBlock),
+  ]);
+  const lines = payload.toString('base64').match(/.{1,70}/g) ?? [];
+  return `-----BEGIN OPENSSH PRIVATE KEY-----\n${lines.join('\n')}\n-----END OPENSSH PRIVATE KEY-----`;
+}
+
+function exportUnencryptedSshKeyFromKeyObject(keyObject: KeyObject): string | null {
+  if (keyObject.asymmetricKeyType === 'ed25519') {
+    return encodeOpenSshEd25519PrivateKey(keyObject);
+  }
+  if (keyObject.asymmetricKeyType === 'rsa') {
+    const bits = keyObject.asymmetricKeyDetails?.modulusLength;
+    if (typeof bits === 'number' && bits < 1024) return null;
+    return keyObject.export({ format: 'pem', type: 'pkcs1' }).toString().trim();
+  }
+  if (keyObject.asymmetricKeyType === 'ec') {
+    const curve = keyObject.asymmetricKeyDetails?.namedCurve;
+    if (!curve || !supportedEcCurves.has(curve)) return null;
+    return keyObject.export({ format: 'pem', type: 'sec1' }).toString().trim();
+  }
+  return null;
+}
+
+function isOpenSslPassphraseError(err: unknown): boolean {
+  const code = typeof (err as { code?: unknown })?.code === 'string' ? (err as { code: string }).code : '';
+  if ([
+    'ERR_OSSL_BAD_DECRYPT',
+    'ERR_OSSL_EVP_BAD_DECRYPT',
+    'ERR_OSSL_PEM_BAD_DECRYPT',
+    'ERR_OSSL_PEM_BAD_PASSWORD_READ',
+    'ERR_OSSL_PKCS12_MAC_VERIFY_FAILURE',
+    'ERR_OSSL_EVP_WRONG_FINAL_BLOCK_LENGTH',
+  ].includes(code)) {
+    return true;
+  }
+  const msg = err instanceof Error ? err.message : '';
+  return /(?:bad decrypt|bad password|wrong final block length|mac verify failure|unable to authenticate)/i.test(msg);
+}
+
+/**
+ * Validates, optionally decrypts (with an ephemeral passphrase that is never persisted), and normalizes a
+ * user-supplied SSH private key into a canonical unencrypted PEM / OpenSSH key accepted by ssh2 and sshSignature.
+ * Supports OpenSSH v1, PKCS#8 (unencrypted or encrypted), PKCS#1 RSA and SEC1 ECDSA (P-256 / P-384 / P-521) + Ed25519.
+ */
+export function parseSshPrivateKeyInput(rawPrivateKey: string, passphrase?: string): ParsedSshPrivateKeyResult {
+  if (typeof rawPrivateKey !== 'string' || !rawPrivateKey.length || rawPrivateKey.includes('\0') || rawPrivateKey.length > 65536) {
+    return { ok: false, error: 'invalid_ssh_credential' };
+  }
+  const normalized = rawPrivateKey.replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n').trim();
+  const match = pemPrivateKeyBlockPattern.exec(normalized);
+  if (!match) return { ok: false, error: 'invalid_ssh_credential' };
+  const header = match[1]!;
+  const body = match[2]!;
+  const hasRfc1421Headers = /^[A-Za-z0-9-]+:/m.test(body);
+  if (hasRfc1421Headers && header !== 'RSA PRIVATE KEY' && header !== 'EC PRIVATE KEY') {
+    return { ok: false, error: 'invalid_ssh_credential' };
+  }
+  const hasPassphrase = typeof passphrase === 'string' && passphrase.length > 0;
+
+  if (header === 'OPENSSH PRIVATE KEY') {
+    const unencryptedProbe: any = ssh2.utils.parseKey(normalized);
+    if (unencryptedProbe && !(unencryptedProbe instanceof Error) && !Array.isArray(unencryptedProbe)) {
+      if (!unencryptedProbe.isPrivateKey() || !Object.hasOwn(keyHashes, unencryptedProbe.type)) {
+        return { ok: false, error: 'invalid_ssh_credential' };
+      }
+      return {
+        ok: true,
+        privateKey: normalized,
+        publicKey: unencryptedProbe.getPublicSSH().toString('base64'),
+        keyType: String(unencryptedProbe.type),
+      };
+    }
+    if (unencryptedProbe instanceof Error && /no passphrase given/i.test(unencryptedProbe.message)) {
+      if (!hasPassphrase) return { ok: false, error: 'ssh_private_key_passphrase_required' };
+      const decrypted: any = ssh2.utils.parseKey(normalized, passphrase);
+      if (!decrypted || decrypted instanceof Error || Array.isArray(decrypted)) {
+        if (decrypted instanceof Error && /cipher .* not supported|unsupported .* key type/i.test(decrypted.message)) {
+          return { ok: false, error: 'invalid_ssh_credential' };
+        }
+        return { ok: false, error: 'ssh_private_key_passphrase_invalid' };
+      }
+      if (!decrypted.isPrivateKey() || !Object.hasOwn(keyHashes, decrypted.type)) {
+        return { ok: false, error: 'invalid_ssh_credential' };
+      }
+      let exported: string | null = null;
+      try {
+        const pem = decrypted.getPrivatePEM();
+        if (typeof pem === 'string' && pem) {
+          exported = exportUnencryptedSshKeyFromKeyObject(createPrivateKey(pem));
+        }
+      } catch {
+        exported = null;
+      }
+      if (!exported && decrypted.type !== 'ssh-ed25519') {
+        const fallback = decrypted.getPrivatePEM();
+        if (typeof fallback === 'string' && fallback.trim()) exported = fallback.trim();
+      }
+      const reparsed = exported ? parsedPrivateKey(exported) : null;
+      if (!exported || !reparsed || !reparsed.getPublicSSH().equals(decrypted.getPublicSSH())) {
+        return { ok: false, error: 'invalid_ssh_credential' };
+      }
+      return {
+        ok: true,
+        privateKey: exported,
+        publicKey: reparsed.getPublicSSH().toString('base64'),
+        keyType: String(reparsed.type),
+      };
+    }
+    return { ok: false, error: 'invalid_ssh_credential' };
+  }
+
+  const isEncrypted = header === 'ENCRYPTED PRIVATE KEY'
+    || /^Proc-Type:\s*4,\s*ENCRYPTED$/mi.test(body)
+    || /^DEK-Info:/mi.test(body);
+  if (isEncrypted && !hasPassphrase) {
+    return { ok: false, error: 'ssh_private_key_passphrase_required' };
+  }
+
+  let keyObject: KeyObject;
+  try {
+    keyObject = createPrivateKey({ key: normalized, ...(hasPassphrase ? { passphrase } : {}) });
+  } catch (err) {
+    if (isEncrypted) {
+      if (isOpenSslPassphraseError(err)) {
+        return { ok: false, error: 'ssh_private_key_passphrase_invalid' };
+      }
+      if ((err as { code?: string })?.code === 'ERR_OSSL_CRYPTO_INTERRUPTED_OR_CANCELLED') {
+        return { ok: false, error: 'ssh_private_key_passphrase_required' };
+      }
+      // Distinguish valid encrypted envelopes whose bad-passphrase plaintext slipped past PKCS#7 padding from malformed PEMs.
+      if (hasPassphrase) {
+        try {
+          createPrivateKey({ key: normalized });
+        } catch (probeErr) {
+          if ((probeErr as { code?: string })?.code === 'ERR_OSSL_CRYPTO_INTERRUPTED_OR_CANCELLED') {
+            return { ok: false, error: 'ssh_private_key_passphrase_invalid' };
+          }
+        }
+      }
+    }
+    return { ok: false, error: 'invalid_ssh_credential' };
+  }
+
+  const exported = exportUnencryptedSshKeyFromKeyObject(keyObject);
+  if (!exported) return { ok: false, error: 'invalid_ssh_credential' };
+
+  // Preserve original text for unencrypted PKCS#1/SEC1 PEMs that ssh2 already parses cleanly; normalize PKCS#8 and decrypted keys.
+  const direct = !isEncrypted && (header === 'RSA PRIVATE KEY' || header === 'EC PRIVATE KEY') ? parsedPrivateKey(normalized) : null;
+  const finalPrivateKey = direct ? normalized : exported;
+  const parsed = direct ?? parsedPrivateKey(finalPrivateKey);
+  if (!parsed) return { ok: false, error: 'invalid_ssh_credential' };
+  return {
+    ok: true,
+    privateKey: finalPrivateKey,
+    publicKey: parsed.getPublicSSH().toString('base64'),
+    keyType: String(parsed.type),
+  };
+}
 
 /** Parses an unencrypted ed25519, ECDSA or RSA private key for ssh2 / signing, or null. */
 export function parsedPrivateKey(privateKey: string): any {

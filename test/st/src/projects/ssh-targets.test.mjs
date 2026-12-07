@@ -10,7 +10,7 @@ import ssh2 from 'ssh2';
 import assert from 'node:assert/strict';
 import { harness, setup, account, repository } from '../../../fixtures/helpers.mjs';
 import { SecretBox } from '../../../../dist/core/security.js';
-import { configuredRedactor } from '../../../../dist/core/redaction.js';
+import { configuredRedactor, redactEgress } from '../../../../dist/core/redaction.js';
 import { ResultSession, commandResult } from '../../../../dist/agent/tool-results.js';
 import { parseSshAddress, formatSshAddress, sshProbeTokens, sshKeyDrafts } from '../../../../dist/projects/ssh-targets.js';
 import { sshAccess, sshPublicKey } from '../../../../dist/projects/ssh-access.js';
@@ -561,4 +561,249 @@ test('true legacy-schema database migration adds columns, disables all pre-exist
     pwId, 'SHA256:' + 'P'.repeat(43), h.store.secrets.seal({ password: 'secret-pw' }, 'ssh-target:' + pwId));
   assert.equal((await admin(`/api/repositories/101/ssh-targets/${pwId}/binding`, 'PUT', {})).value.error, 'ssh_target_unverified');
   assert.deepEqual((await admin(`/api/ssh-targets/${pwId}/test`, 'POST', {})).value, { ok: false, error: 'ssh_password_not_supported' });
+});
+
+test('custom uploaded private keys support OpenSSH/PKCS#8/encrypted passphrases, jump keys, key replacement, ssh_key_reused invariant, and full redaction', async t => {
+  const h = await harness(t), { admin } = await setup(h), acc = await account(admin);
+  await repository(admin, acc.id, '101');
+
+  const targetHostKey = genKey('ed25519');
+  const jumpHostKey = genKey('rsa');
+
+  // Generate diverse user-supplied private keys:
+  // 1) Passphrase-encrypted OpenSSH Ed25519 key
+  const encEdPair = (() => {
+    for (;;) {
+      const p = ssh2.utils.generateKeyPairSync('ed25519', { passphrase: 'ed-secret-passphrase', cipher: 'aes256-ctr' });
+      if (!(ssh2.utils.parseKey(p.private, 'ed-secret-passphrase') instanceof Error) && !(ssh2.utils.parseKey(p.public) instanceof Error)) return p;
+    }
+  })();
+  // 2) PKCS#8 Ed25519 key (unencrypted)
+  const pkcs8Ed = generateKeyPairSync('ed25519');
+  const pkcs8EdPem = pkcs8Ed.privateKey.export({ format: 'pem', type: 'pkcs8' }).toString();
+  // 3) Passphrase-encrypted PKCS#8 RSA key (for separate jump host key)
+  const pkcs8Rsa = generateKeyPairSync('rsa', { modulusLength: 2048 });
+  const pkcs8RsaEncPem = pkcs8Rsa.privateKey.export({ format: 'pem', type: 'pkcs8', cipher: 'aes-256-cbc', passphrase: 'jump-rsa-passphrase' }).toString();
+  const pkcs1RsaPlain = pkcs8Rsa.privateKey.export({ format: 'pem', type: 'pkcs1' }).toString();
+  // 4) Encrypted SEC1 ECDSA P-256 key (for edit key replacement)
+  const ec256 = generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+  const ec256EncPem = ec256.privateKey.export({ format: 'pem', type: 'sec1', cipher: 'aes-256-cbc', passphrase: 'ec-replace-pass' }).toString();
+  const ec256Plain = ec256.privateKey.export({ format: 'pem', type: 'sec1' }).toString();
+
+  const targetUsers = {
+    tester: [
+      ssh2.utils.parseKey(encEdPair.public),
+      ssh2.utils.parseKey(ec256Plain),
+    ],
+    deploy: [],
+  };
+  const jumpUsers = {
+    bastion: [ssh2.utils.parseKey(pkcs1RsaPlain)],
+  };
+
+  const targetSrv = await startMockSshServer(t, { hostKey: targetHostKey, users: targetUsers });
+  const jumpSrv = await startMockSshServer(t, { hostKey: jumpHostKey, users: jumpUsers, allowTcpip: true });
+  const pool = '/api/ssh-targets';
+  const project = '/api/repositories/101/ssh-targets';
+  const targetAddr = `tester@127.0.0.1:${targetSrv.port}`;
+  const jumpAddr = `bastion@127.0.0.1:${jumpSrv.port}`;
+
+  // 1. Encrypted private key without passphrase -> 400 ssh_private_key_passphrase_required; wrong passphrase -> 400 ssh_private_key_passphrase_invalid.
+  const noPassProbe = await admin(`${pool}/probe`, 'POST', { address: targetAddr, private_key: encEdPair.private });
+  assert.equal(noPassProbe.status, 400);
+  assert.equal(noPassProbe.value.error, 'ssh_private_key_passphrase_required');
+  assert.equal(noPassProbe.value.field, 'private_key');
+  assert.equal(JSON.stringify(noPassProbe.value).includes('PRIVATE KEY'), false);
+
+  const badPassProbe = await admin(`${pool}/probe`, 'POST', {
+    address: targetAddr,
+    private_key: encEdPair.private,
+    private_key_passphrase: 'wrong-passphrase-value',
+  });
+  assert.equal(badPassProbe.status, 400);
+  assert.equal(badPassProbe.value.error, 'ssh_private_key_passphrase_invalid');
+  assert.equal(badPassProbe.value.field, 'private_key');
+  assert.equal(JSON.stringify(badPassProbe.value).includes('wrong-passphrase-value'), false);
+
+  // Orphan passphrase without private_key is rejected.
+  const orphanPass = await admin(`${pool}/probe`, 'POST', { address: targetAddr, private_key_passphrase: 'orphan' });
+  assert.equal(orphanPass.status, 400);
+  assert.equal(orphanPass.value.error, 'invalid_ssh_credential');
+
+  // Encrypted jump key without / with wrong jump passphrase returns field: 'jump_private_key'.
+  const jumpNoPass = await admin(`${pool}/probe`, 'POST', {
+    address: targetAddr,
+    private_key: encEdPair.private,
+    private_key_passphrase: 'ed-secret-passphrase',
+    jump_address: jumpAddr,
+    reuse_target_key_for_jump: false,
+    jump_private_key: pkcs8RsaEncPem,
+  });
+  assert.equal(jumpNoPass.status, 400);
+  assert.equal(jumpNoPass.value.error, 'ssh_private_key_passphrase_required');
+  assert.equal(jumpNoPass.value.field, 'jump_private_key');
+
+  const jumpBadPass = await admin(`${pool}/probe`, 'POST', {
+    address: targetAddr,
+    private_key: encEdPair.private,
+    private_key_passphrase: 'ed-secret-passphrase',
+    jump_address: jumpAddr,
+    reuse_target_key_for_jump: false,
+    jump_private_key: pkcs8RsaEncPem,
+    jump_private_key_passphrase: 'bad-jump-pass',
+  });
+  assert.equal(jumpBadPass.status, 400);
+  assert.equal(jumpBadPass.value.error, 'ssh_private_key_passphrase_invalid');
+  assert.equal(jumpBadPass.value.field, 'jump_private_key');
+
+  // 2. Valid probe with encrypted OpenSSH Ed25519 target key + separate encrypted PKCS#8 RSA jump key!
+  const okProbe = await admin(`${pool}/probe`, 'POST', {
+    address: targetAddr,
+    private_key: encEdPair.private,
+    private_key_passphrase: 'ed-secret-passphrase',
+    jump_address: jumpAddr,
+    reuse_target_key_for_jump: false,
+    jump_private_key: pkcs8RsaEncPem,
+    jump_private_key_passphrase: 'jump-rsa-passphrase',
+  });
+  assert.equal(okProbe.status, 201, JSON.stringify(okProbe.value));
+  assert.equal(okProbe.value.ok, true);
+  assert.equal(okProbe.value.target.host_key_sha256, targetSrv.fingerprint);
+  assert.equal(okProbe.value.jump.host_key_sha256, jumpSrv.fingerprint);
+
+  // One-step verified save using probe_token + encrypted keys: seals unencrypted keys on control plane, NEVER persists passphrases!
+  const saved = await admin(pool, 'POST', {
+    alias: 'custom-jump-host',
+    address: targetAddr,
+    private_key: encEdPair.private,
+    private_key_passphrase: 'ed-secret-passphrase',
+    jump_address: jumpAddr,
+    reuse_target_key_for_jump: false,
+    jump_private_key: pkcs8RsaEncPem,
+    jump_private_key_passphrase: 'jump-rsa-passphrase',
+    probe_token: okProbe.value.probe_token,
+  });
+  assert.equal(saved.status, 201, JSON.stringify(saved.value));
+  assert.equal(saved.value.verified, true);
+  assert.equal(saved.value.key_source, 'custom');
+  assert.equal(JSON.stringify(saved.value).includes('PRIVATE KEY'), false);
+  assert.equal(JSON.stringify(saved.value).includes('ed-secret-passphrase'), false);
+  assert.equal(JSON.stringify(saved.value).includes('jump-rsa-passphrase'), false);
+
+  const savedId = saved.value.id;
+  const sealedRow = h.store.get('SELECT sealed FROM ssh_targets WHERE id=?', savedId);
+  const opened = h.store.secrets.open(sealedRow.sealed, 'ssh-target:' + savedId);
+  assert.equal(opened.key_source, 'custom');
+  assert.equal('private_key_passphrase' in opened, false, 'passphrase must never be stored in sealed payload');
+  assert.equal('jump_private_key_passphrase' in opened, false, 'jump passphrase must never be stored in sealed payload');
+  assert.equal(JSON.stringify(opened).includes('ed-secret-passphrase'), false);
+  assert.equal(JSON.stringify(opened).includes('jump-rsa-passphrase'), false);
+
+  // Subsequent POST /:id/test works with sealed decrypted keys (no passphrase needed again)!
+  const retest = await admin(`${pool}/${savedId}/test`, 'POST', {});
+  assert.equal(retest.value.ok, true);
+  assert.equal(retest.value.verified, true);
+
+  // GET /api/ssh-targets returns key_source='custom' and has_jump_private_key=true for super_admin, NEVER keys/passphrases.
+  const listed = (await admin(pool)).value.targets.find(r => r.id === savedId);
+  assert.equal(listed.key_source, 'custom');
+  assert.equal(listed.has_jump_private_key, true);
+  assert.equal(JSON.stringify(listed).includes('PRIVATE KEY'), false);
+  assert.equal(JSON.stringify(listed).includes('passphrase'), false);
+
+  // 3. ssh_key_reused (409) is strictly enforced on both /probe and POST when reusing the same key for a different target!
+  const reuseProbe = await admin(`${pool}/probe`, 'POST', {
+    address: targetAddr,
+    private_key: encEdPair.private,
+    private_key_passphrase: 'ed-secret-passphrase',
+  });
+  assert.equal(reuseProbe.status, 409);
+  assert.equal(reuseProbe.value.error, 'ssh_key_reused');
+
+  const reusePost = await admin(pool, 'POST', {
+    alias: 'dup-key-host',
+    address: targetAddr,
+    private_key: encEdPair.private,
+    private_key_passphrase: 'ed-secret-passphrase',
+  });
+  assert.equal(reusePost.status, 409);
+  assert.equal(reusePost.value.error, 'ssh_key_reused');
+
+  // 4. Direct save (without probe_token) with unencrypted PKCS#8 Ed25519 key saves as verified=false, key_source='custom',
+  // then POST /:id/test + TOFU confirmation verifies & enables it cleanly!
+  const pkcs8Save = await admin(project, 'POST', {
+    alias: 'proj-pkcs8',
+    address: `deploy@127.0.0.1:${targetSrv.port}`,
+    private_key: pkcs8EdPem,
+  });
+  assert.equal(pkcs8Save.status, 201, JSON.stringify(pkcs8Save.value));
+  assert.equal(pkcs8Save.value.verified, false);
+  assert.equal(pkcs8Save.value.key_source, 'custom');
+  assert.match(pkcs8Save.value.authorized_key, /^ssh-ed25519 /);
+  targetUsers.deploy.push(ssh2.utils.parseKey(pkcs8Save.value.authorized_key));
+
+  const pkcs8Test = await admin(`${project}/${pkcs8Save.value.id}/test`, 'POST', {});
+  assert.equal(pkcs8Test.value.ok, true);
+  assert.equal(pkcs8Test.value.needs_fingerprint_confirmation, true);
+  const pkcs8Confirm = await admin(`${project}/${pkcs8Save.value.id}/test`, 'POST', { probe_token: pkcs8Test.value.probe_token });
+  assert.equal(pkcs8Confirm.value.verified, true);
+
+  // 5. Editing existing verified host to replace private key with encrypted SEC1 ECDSA P-256 (without probe_token)
+  // resets verified=false while preserving pinned host key, and testing with the new key re-enables directly!
+  const replaced = await admin(`${pool}/${savedId}`, 'PUT', {
+    private_key: ec256EncPem,
+    private_key_passphrase: 'ec-replace-pass',
+  });
+  assert.equal(replaced.status, 200, JSON.stringify(replaced.value));
+  assert.equal(replaced.value.verified, false);
+  assert.equal(replaced.value.key_source, 'custom');
+  assert.equal(replaced.value.host_key_sha256, targetSrv.fingerprint);
+  assert.match(replaced.value.authorized_key, /^ecdsa-sha2-nistp256 /);
+
+  const retestAfterReplace = await admin(`${pool}/${savedId}/test`, 'POST', {});
+  assert.equal(retestAfterReplace.value.ok, true);
+  assert.equal(retestAfterReplace.value.verified, true);
+
+  // Rotating a custom-key host via regenerate_key=true switches key_source back to 'generated'!
+  const rotatedBack = await admin(`${pool}/${savedId}`, 'PUT', { regenerate_key: true });
+  assert.equal(rotatedBack.status, 200);
+  assert.equal(rotatedBack.value.key_source, 'generated');
+  assert.equal(rotatedBack.value.verified, false);
+
+  // 6. Redaction & permission boundaries:
+  // - project_admin never sees key_source, authorized_key, real address, or private keys.
+  await admin('/api/users', 'POST', { username: 'pa-custom', password: 'ProjectAdminPassword123!', role: 'project_admin', repository_ids: ['101'] });
+  const pa = h.client();
+  await pa('/api/auth/login', 'POST', { username: 'pa-custom', password: 'ProjectAdminPassword123!' });
+  const paTargets = await pa(project);
+  assert.equal(paTargets.status, 200);
+  assert.equal(paTargets.value.targets.length, 1);
+  assert.equal(Object.hasOwn(paTargets.value.targets[0], 'key_source'), false);
+  assert.equal(Object.hasOwn(paTargets.value.targets[0], 'authorized_key'), false);
+
+  // - configuredRedactor redacts custom uploaded private key on project 101.
+  const projSealed = h.store.get('SELECT sealed FROM ssh_targets WHERE id=?', pkcs8Save.value.id);
+  const projPriv = h.store.secrets.open(projSealed.sealed, 'ssh-target:' + pkcs8Save.value.id).private_key;
+  assert.equal(configuredRedactor(h.store, '101').text(`out ${projPriv} end`), 'out [REDACTED] end');
+
+  // - redactEgress redacts passphrase keys at every depth.
+  assert.deepEqual(redactEgress({
+    private_key: 'k1',
+    private_key_passphrase: 'p1',
+    jump_private_key: 'k2',
+    jump_private_key_passphrase: 'p2',
+    alias: 'ok',
+  }), {
+    private_key: '[redacted]',
+    private_key_passphrase: '[redacted]',
+    jump_private_key: '[redacted]',
+    jump_private_key_passphrase: '[redacted]',
+    alias: 'ok',
+  });
+
+  // - audit records never contain key material or passphrases.
+  const auditDump = JSON.stringify(h.store.all('SELECT * FROM audit'));
+  assert.equal(auditDump.includes('PRIVATE KEY'), false);
+  assert.equal(auditDump.includes('ed-secret-passphrase'), false);
+  assert.equal(auditDump.includes('jump-rsa-passphrase'), false);
 });

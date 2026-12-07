@@ -857,3 +857,264 @@ test('reverse relay form collects relay name, local vs LAN machine, background/l
   assert.equal(relayCard.querySelector('tr[data-relay-node-id=relay-lan-1]'), null);
   assert.match(textOf(card.querySelector('tr[data-ssh-alias=lan-board]')), /已撤销/);
 });
+
+test('custom private key upload/paste flow switches key source, validates files/formats, supports separate jump keys, edit replacement, and detailed error hints', async () => {
+  const sent = [];
+  let pool = [];
+  const probeToken = 'spt_' + 'k'.repeat(43);
+  const draftToken = 'skd_' + 'm'.repeat(43);
+
+  const makeOpenSshSample = cipher => {
+    const str = s => {
+      const b = Buffer.from(s, 'utf8');
+      const len = Buffer.alloc(4);
+      len.writeUInt32BE(b.length);
+      return Buffer.concat([len, b]);
+    };
+    const payload = Buffer.concat([Buffer.from('openssh-key-v1\0', 'latin1'), str(cipher), str(cipher === 'none' ? 'none' : 'bcrypt'), Buffer.alloc(16)]);
+    return `-----BEGIN OPENSSH PRIVATE KEY-----\n${payload.toString('base64')}\n-----END OPENSSH PRIVATE KEY-----`;
+  };
+  const plainOpenSsh = makeOpenSshSample('none');
+  const encOpenSsh = makeOpenSshSample('aes256-ctr');
+  const pkcs8Sample = '-----BEGIN PRIVATE KEY-----\n' + Buffer.from('mock-pkcs8-key-body-1234567890').toString('base64') + '\n-----END PRIVATE KEY-----';
+
+  let probeRejectPassphraseOnce = true;
+
+  const page = loadConsole(scripts, (method, path, body) => {
+    sent.push([method, path, body]);
+    if (method === 'GET' && path === '/api/ssh-targets') return [200, { targets: pool }];
+    if (method === 'GET' && path === '/api/nodes') return [200, { protocol_version: 1, nodes: [] }];
+    if (method === 'GET' && path === '/api/relay-binaries') return [200, { available: false, binaries: [] }];
+    if (method === 'POST' && path === '/api/ssh-targets/key-draft') {
+      return [201, {
+        draft_key_token: draftToken,
+        public_key: 'AAAAC3NzaC1lZDI1NTE5AAAAIDraftKey',
+        authorized_key: 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDraftKey launchpad',
+        expires_in_seconds: 3600,
+      }];
+    }
+    if (method === 'POST' && path === '/api/ssh-targets/probe') {
+      if (probeRejectPassphraseOnce && body.private_key_passphrase === 'wrong-pw') {
+        probeRejectPassphraseOnce = false;
+        return [400, { error: 'ssh_private_key_passphrase_invalid', field: 'private_key' }];
+      }
+      return [201, {
+        ok: true,
+        probe_token: probeToken,
+        expires_in_seconds: 300,
+        target: { address: body.address, host: '10.1.0.2', port: 22, username: 'ops', host_key_sha256: 'SHA256:' + 'C'.repeat(43), host_key_algorithm: 'ssh-ed25519' },
+        jump: body.jump_address
+          ? { address: body.jump_address, host: '10.1.0.1', port: 22, username: 'bastion', host_key_sha256: 'SHA256:' + 'J'.repeat(43), host_key_algorithm: 'ssh-rsa' }
+          : null,
+      }];
+    }
+    if (method === 'POST' && path === '/api/ssh-targets') {
+      const verified = Boolean(body.probe_token);
+      const created = {
+        id: (pool.length ? 'f' : 'e').repeat(48),
+        owner_project: null,
+        alias: body.alias,
+        address: body.address,
+        host: '10.1.0.2',
+        port: 22,
+        username: 'ops',
+        host_key_sha256: verified ? 'SHA256:' + 'C'.repeat(43) : null,
+        authorized_key: `ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAICustomKey launchpad-${body.alias}`,
+        jump_address: body.jump_address || null,
+        has_jump: Boolean(body.jump_address),
+        has_jump_private_key: Boolean(body.jump_private_key),
+        key_source: body.private_key ? 'custom' : 'generated',
+        auth: 'key',
+        verified,
+        verified_at: verified ? '2026-12-07T00:00:00Z' : null,
+        legacy_password: false,
+        allow_untrusted_pr: Boolean(body.allow_untrusted_pr),
+        relay_node: null,
+        bound_projects: [],
+      };
+      pool = [...pool, created];
+      return [201, {
+        id: created.id,
+        alias: created.alias,
+        address: created.address,
+        authorized_key: created.authorized_key,
+        key_source: created.key_source,
+        verified,
+        verified_at: created.verified_at,
+        host_key_sha256: created.host_key_sha256,
+        jump_host_key_sha256: verified && created.has_jump ? 'SHA256:' + 'J'.repeat(43) : null,
+      }];
+    }
+    if (method === 'PUT' && path.startsWith('/api/ssh-targets/')) {
+      const id = path.slice('/api/ssh-targets/'.length);
+      const verified = Boolean(body.probe_token);
+      pool = pool.map(row => row.id === id ? {
+        ...row,
+        verified,
+        key_source: body.regenerate_key ? 'generated' : (body.private_key ? 'custom' : row.key_source),
+        has_jump_private_key: body.reuse_target_key_for_jump ? false : (body.jump_private_key ? true : row.has_jump_private_key),
+      } : row);
+      const updated = pool.find(r => r.id === id);
+      return [200, { id, alias: updated.alias, key_source: updated.key_source, verified: updated.verified }];
+    }
+    return [404, { error: 'not_found' }];
+  });
+
+  page.run("me = { role: 'super_admin', csrf_token: 'csrf' }; location.hash = '#/settings/ssh-targets';");
+  await page.run('renderSettings(renderVersion)');
+
+  // Verify detailed error hint mapping (target vs jump key passphrase & key reuse).
+  assert.match(page.run("sshTargetErrorText({ code: 'ssh_private_key_passphrase_required', field: 'private_key' })"), /私钥口令/);
+  assert.match(page.run("sshTargetErrorText({ code: 'ssh_private_key_passphrase_required', field: 'jump_private_key' })"), /跳板机私钥口令/);
+  assert.match(page.run("sshTargetErrorText({ code: 'ssh_private_key_passphrase_invalid', field: 'private_key' })"), /口令不正确/);
+  assert.match(page.run("sshTargetErrorText({ code: 'ssh_private_key_passphrase_invalid', field: 'jump_private_key' })"), /跳板机私钥口令不正确/);
+  assert.match(page.run("sshTargetErrorText({ code: 'invalid_ssh_credential', field: 'jump_private_key' })"), /跳板机私钥格式无效/);
+  assert.match(page.run("sshTargetErrorText({ code: 'ssh_key_reused' })"), /OpenSSH 代理按公钥区分/);
+
+  const card = page.$('settings-panel').querySelector('[data-testid=global-ssh-targets]');
+  buttonsOf(card, '新增全局主机')[0].click();
+  await settle();
+  const editor = card.querySelector('[data-testid=ssh-target-editor-form]');
+
+  // Default key source is「系统自动生成专用密钥」with zero textareas or password inputs.
+  assert.equal(editor.querySelector('[data-ssh-key-source=generated]').getAttribute('aria-pressed'), 'true');
+  assert.equal(editor.querySelector('[data-testid=ssh-custom-key-card]'), null);
+  assert.equal(editor.querySelectorAll('textarea').length, 0);
+
+  // Switch to「上传或粘贴自有私钥」-> hides system public key card, mounts custom private key card!
+  editor.querySelector('[data-ssh-key-source=custom]').click();
+  assert.equal(editor.querySelector('[data-ssh-key-source=custom]').getAttribute('aria-pressed'), 'true');
+  assert.equal(editor.querySelector('[data-testid=ssh-draft-pubkey-box]'), null);
+  assert.ok(editor.querySelector('[data-testid=ssh-custom-key-card]'));
+  assert.match(editor.querySelector('[data-testid=ssh-custom-key-security]').textContent, /AES-256-GCM/);
+
+  const fieldByName = (tag, name) => editor.querySelectorAll(tag).find(el => el.name === name);
+  const fileInput = editor.querySelector('[data-testid=ssh-private-key-file]');
+  const keyTextarea = editor.querySelector('[data-testid=ssh-private-key-input]');
+  const passInput = editor.querySelector('[data-testid=ssh-private-key-passphrase]');
+  const fileStatus = editor.querySelector('[data-testid=ssh-private-key-file-status]');
+
+  // Client-side pre-checks: oversized file, binary file, public key, PuTTY .ppk.
+  fileInput.files = [{ name: 'huge.bin', size: 70000, text: async () => 'x'.repeat(70000) }];
+  for (const fn of fileInput.listeners.change || []) await fn({});
+  assert.match(fileStatus.textContent, /超过 64 KiB/);
+
+  fileInput.files = [{ name: 'bin.key', size: 12, text: async () => 'abc\0def' }];
+  for (const fn of fileInput.listeners.change || []) await fn({});
+  assert.match(fileStatus.textContent, /二进制内容/);
+
+  keyTextarea.value = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPublicKeyOnly user@host';
+  for (const fn of keyTextarea.listeners.input || []) fn({});
+  assert.match(fileStatus.textContent, /检测到内容为 SSH 公钥而非私钥/);
+
+  keyTextarea.value = 'PuTTY-User-Key-File-2: ssh-rsa\nEncryption: none\n';
+  for (const fn of keyTextarea.listeners.input || []) fn({});
+  assert.match(fileStatus.textContent, /暂不支持 PuTTY/);
+
+  // Upload an encrypted OpenSSH key file -> client detects encryption and prompts for passphrase.
+  fileInput.files = [{ name: 'id_ed25519', size: encOpenSsh.length, text: async () => encOpenSsh }];
+  for (const fn of fileInput.listeners.change || []) await fn({});
+  assert.equal(keyTextarea.value, encOpenSsh);
+  assert.match(fileStatus.textContent, /id_ed25519/);
+  assert.match(fileStatus.textContent, /检测到加密私钥/);
+
+  // Clear button resets key input.
+  editor.querySelector('[data-testid=ssh-private-key-clear]').click();
+  assert.equal(keyTextarea.value, '');
+
+  // Re-upload encrypted key, fill alias + address + jump host with separate jump key!
+  fileInput.files = [{ name: 'id_ed25519', size: encOpenSsh.length, text: async () => encOpenSsh }];
+  for (const fn of fileInput.listeners.change || []) await fn({});
+  fieldByName('input', 'alias').value = 'custom-box';
+  fieldByName('input', 'address').value = 'ops@10.1.0.2:22';
+  const useJump = fieldByName('input', 'direct_use_jump');
+  useJump.checked = true;
+  for (const fn of useJump.listeners.change || []) fn({});
+  fieldByName('input', 'jump_address').value = 'bastion@10.1.0.1:22';
+
+  // Jump key defaults to reuse target key; unchecking reveals separate jump private key inputs!
+  const reuseJump = editor.querySelector('[data-testid=ssh-reuse-target-key-for-jump]');
+  assert.equal(reuseJump.checked, true);
+  assert.equal(editor.querySelector('[data-testid=ssh-jump-private-key-input]'), null);
+  reuseJump.checked = false;
+  for (const fn of reuseJump.listeners.change || []) fn({});
+  const jumpTextarea = editor.querySelector('[data-testid=ssh-jump-private-key-input]');
+  assert.ok(jumpTextarea);
+  jumpTextarea.value = pkcs8Sample;
+  for (const fn of jumpTextarea.listeners.input || []) fn({});
+
+  // Submitting without passphrase stops client-side and focuses passphrase input!
+  editor.querySelector('[data-testid=ssh-target-test-save-btn]').click();
+  await settle();
+  assert.equal(passInput.ownerFocus, true);
+  assert.equal(sent.some(([m, p]) => m === 'POST' && p === '/api/ssh-targets/probe'), false);
+
+  // Wrong passphrase reaches backend /probe -> surfaces ssh_private_key_passphrase_invalid!
+  passInput.value = 'wrong-pw';
+  for (const fn of passInput.listeners.input || []) fn({});
+  editor.querySelector('[data-testid=ssh-target-test-save-btn]').click();
+  await settle();
+  assert.match(textOf(editor), /ssh_private_key_passphrase_invalid/);
+
+  // Correct passphrase -> probes with private_key + jump_private_key (NO draft_key_token!), confirms fingerprint, saves verified=true!
+  passInput.value = 'right-pw';
+  for (const fn of passInput.listeners.input || []) fn({});
+  editor.querySelector('[data-testid=ssh-target-test-save-btn]').click();
+  await settle();
+  const probeCall = sent.filter(([m, p]) => m === 'POST' && p === '/api/ssh-targets/probe').at(-1);
+  assert.equal(probeCall[2].draft_key_token, undefined, 'custom key probe must NOT send draft_key_token');
+  assert.equal(probeCall[2].private_key, encOpenSsh);
+  assert.equal(probeCall[2].private_key_passphrase, 'right-pw');
+  assert.equal(probeCall[2].reuse_target_key_for_jump, false);
+  assert.equal(probeCall[2].jump_private_key, pkcs8Sample);
+
+  const fpDialog = page.run('confirmView');
+  fpDialog.querySelector('form').listeners.submit[0]({ preventDefault() {} });
+  await settle();
+  const saveCall = sent.find(([m, p]) => m === 'POST' && p === '/api/ssh-targets');
+  assert.equal(saveCall[2].draft_key_token, undefined, 'custom key save must NOT send draft_key_token');
+  assert.equal(saveCall[2].private_key, encOpenSsh);
+  assert.equal(saveCall[2].private_key_passphrase, 'right-pw');
+  assert.equal(saveCall[2].jump_private_key, pkcs8Sample);
+
+  const customRow = card.querySelector('tr[data-ssh-alias=custom-box]');
+  assert.ok(customRow);
+  assert.match(textOf(customRow), /自有私钥/);
+  assert.match(textOf(customRow), /跳板独立私钥/);
+
+  // Save pending custom-key host (先保存稍后测试) -> status cell & setup guide show custom-key copy (not forcing system pubkey copy)!
+  buttonsOf(card, '新增全局主机')[0].click();
+  await settle();
+  const editor2 = card.querySelector('[data-testid=ssh-target-editor-form]');
+  editor2.querySelector('[data-ssh-key-source=custom]').click();
+  editor2.querySelectorAll('input').find(el => el.name === 'alias').value = 'pending-custom';
+  editor2.querySelectorAll('input').find(el => el.name === 'address').value = 'ops@10.1.0.9:22';
+  editor2.querySelector('[data-testid=ssh-private-key-input]').value = plainOpenSsh;
+  editor2.querySelector('[data-testid=ssh-target-save-btn]').click();
+  await settle();
+
+  const pendingRow = card.querySelector('tr[data-ssh-alias=pending-custom]');
+  assert.ok(pendingRow);
+  assert.match(textOf(pendingRow), /请点击「测试连接」验证自有私钥并启用/);
+  const guide = card.querySelector('[data-testid=ssh-setup-guide]');
+  assert.ok(guide);
+  assert.match(textOf(guide), /测试并启用自有私钥主机/);
+  assert.ok(guide.querySelector('[data-testid=ssh-custom-derived-pubkey]'));
+
+  // Edit existing custom-key host -> defaults to「保持当前密钥不变」showing custom-key summary, and can switch to「上传/粘贴新私钥替换」!
+  guide.querySelector('[data-testid=ssh-guide-close]').click();
+  buttonsOf(card.querySelector('tr[data-ssh-alias=custom-box]'), '编辑')[0].click();
+  await settle();
+  const editForm = card.querySelector('[data-testid=ssh-target-editor-form]');
+  assert.ok(editForm.querySelector('[data-testid=ssh-edit-custom-key-box]'));
+  assert.ok(editForm.querySelector('[data-testid=ssh-edit-jump-key-switch]'));
+  editForm.querySelector('[data-ssh-edit-key-action=replace]').click();
+  assert.ok(editForm.querySelector('[data-testid=ssh-custom-key-card]'));
+  editForm.querySelector('[data-testid=ssh-private-key-input]').value = plainOpenSsh;
+  editForm.querySelector('[data-testid=ssh-target-save-btn]').click();
+  await settle();
+  const putCall = sent.find(([m, p]) => m === 'PUT' && p === `/api/ssh-targets/${'e'.repeat(48)}`);
+  assert.ok(putCall);
+  assert.equal(putCall[2].private_key, plainOpenSsh);
+  assert.equal(putCall[2].draft_key_token, undefined);
+});

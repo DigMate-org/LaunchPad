@@ -11,19 +11,19 @@ import {
   formatAuthorizedKeyLine,
   generateSshEd25519KeyPair,
   getStoreClusterHub,
+  parseSshPrivateKeyInput,
   sshAccess,
   sshPublicKey,
 } from './ssh-access.js';
 
 const columns = 'id,owner_project,alias,host,port,username,host_key_sha256,auth,route,jump_id,relay_node,allowed_roles,allow_untrusted_pr,public_key,jump_host,jump_port,jump_username,jump_host_key_sha256,verified,verified_at';
-const probeParameters = ['target_id', 'address', 'private_key', 'jump_address', 'jump_private_key', 'reuse_target_key_for_jump', 'relay_node', 'draft_key_token'];
-const saveParameters = ['alias', 'address', 'private_key', 'jump_address', 'jump_private_key', 'reuse_target_key_for_jump', 'allow_untrusted_pr', 'probe_token', 'relay_node', 'regenerate_key', 'draft_key_token'];
+const probeParameters = ['target_id', 'address', 'private_key', 'private_key_passphrase', 'jump_address', 'jump_private_key', 'jump_private_key_passphrase', 'reuse_target_key_for_jump', 'relay_node', 'draft_key_token'];
+const saveParameters = ['alias', 'address', 'private_key', 'private_key_passphrase', 'jump_address', 'jump_private_key', 'jump_private_key_passphrase', 'reuse_target_key_for_jump', 'allow_untrusted_pr', 'probe_token', 'relay_node', 'regenerate_key', 'draft_key_token'];
 
 const aliasPattern = /^[a-z0-9][a-z0-9.-]*$/;
 const hostnamePattern = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)*[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i;
 const usernamePattern = /^[a-z0-9_][a-z0-9_.@\\-]*$/i;
 const portPattern = /^[1-9]\d{0,4}$/;
-const pemPrivateKeyPattern = /^-----BEGIN ((?:OPENSSH |RSA |EC )?PRIVATE KEY)-----\r?\n[A-Za-z0-9+/=\r\n]+\r?\n-----END \1-----\s*$/;
 const idPattern = /^[a-f0-9]{48}$/;
 const probeTokenPattern = /^spt_[A-Za-z0-9_-]{43}$/;
 const draftKeyTokenPattern = /^skd_[A-Za-z0-9_-]{43}$/;
@@ -94,18 +94,24 @@ function checkedAlias(value: unknown): string {
   return value;
 }
 
-function validatePrivateKey(value: unknown, detail?: string): { privateKey: string; publicKey: string } {
-  if (typeof value !== 'string' || !value.length || value.includes('\0') || value.length > 65536) {
-    return fail(400, 'invalid_ssh_credential', detail);
+function validatePassphrase(value: unknown, field: string): string | undefined {
+  if (value === undefined || value === null || value === '') return undefined;
+  if (typeof value !== 'string' || value.length > 4096 || value.includes('\0')) {
+    return fail(400, 'invalid_ssh_target', field);
   }
-  const normalized = value.trim();
-  if (!pemPrivateKeyPattern.test(normalized)) return fail(400, 'invalid_ssh_credential', detail);
-  const publicKey = sshPublicKey(normalized);
-  if (!publicKey) return fail(400, 'invalid_ssh_credential', detail);
-  return { privateKey: normalized, publicKey };
+  return value;
 }
 
-function openSealedSafely(store: Store, row: Row): { private_key?: string; jump_private_key?: string } | null {
+function validatePrivateKey(value: unknown, passphrase?: string, detail = 'private_key'): { privateKey: string; publicKey: string } {
+  if (typeof value !== 'string') {
+    return fail(400, 'invalid_ssh_credential', detail);
+  }
+  const parsed = parseSshPrivateKeyInput(value, passphrase);
+  if (!parsed.ok) return fail(400, parsed.error, detail);
+  return { privateKey: parsed.privateKey, publicKey: parsed.publicKey };
+}
+
+function openSealedSafely(store: Store, row: Row): { private_key?: string; jump_private_key?: string; key_source?: 'generated' | 'custom' } | null {
   try {
     const opened = store.secrets.open(String(row.sealed), 'ssh-target:' + row.id);
     return opened && typeof opened === 'object' ? opened : null;
@@ -359,6 +365,7 @@ function projectTargetRow(store: Store, row: Row, isSuper: boolean): Record<stri
     jump_host_key_sha256: row.jump_host_key_sha256 ?? null,
     has_jump: hasJump,
     has_jump_private_key: Boolean(hasJump && typeof cred?.jump_private_key === 'string' && cred.jump_private_key.length > 0),
+    key_source: row.auth === 'key' ? (cred?.key_source === 'custom' ? 'custom' : 'generated') : null,
     auth: row.auth,
     verified,
     verified_at: verified ? (row.verified_at ?? null) : null,
@@ -419,34 +426,48 @@ function resolveKeys(
 
   const hasNewTargetKey = typeof input.private_key === 'string' && input.private_key.length > 0;
   if ('private_key' in input && input.private_key !== undefined && input.private_key !== '' && typeof input.private_key !== 'string') {
-    return fail(400, 'invalid_ssh_credential');
+    return fail(400, 'invalid_ssh_credential', 'private_key');
   }
+  const targetPassphrase = validatePassphrase(input.private_key_passphrase, 'private_key_passphrase');
   const hasNewJumpKey = typeof input.jump_private_key === 'string' && input.jump_private_key.length > 0;
   if ('jump_private_key' in input && input.jump_private_key !== undefined && input.jump_private_key !== null && input.jump_private_key !== '' && typeof input.jump_private_key !== 'string') {
     return fail(400, 'invalid_ssh_credential', 'jump_private_key');
   }
-  if (regenerateKey && (hasNewTargetKey || hasNewJumpKey || draftKey)) {
-    return fail(400, 'invalid_ssh_credential');
+  const jumpPassphrase = validatePassphrase(input.jump_private_key_passphrase, 'jump_private_key_passphrase');
+  if (targetPassphrase && !hasNewTargetKey) {
+    return fail(400, 'invalid_ssh_credential', 'private_key');
   }
-  if (draftKey && hasNewTargetKey) {
-    return fail(400, 'invalid_ssh_credential');
+  if (jumpPassphrase && !hasNewJumpKey) {
+    return fail(400, 'invalid_ssh_credential', 'jump_private_key');
+  }
+  if (regenerateKey && (hasNewTargetKey || hasNewJumpKey || draftKey || targetPassphrase || jumpPassphrase)) {
+    return fail(400, 'invalid_ssh_credential', 'private_key');
+  }
+  if (draftKey && (hasNewTargetKey || targetPassphrase)) {
+    return fail(400, 'invalid_ssh_credential', 'private_key');
   }
 
   let targetKey: { privateKey: string; publicKey: string };
   let generatedKey = false;
+  let keySource: 'generated' | 'custom';
   if (hasNewTargetKey) {
-    targetKey = validatePrivateKey(input.private_key);
+    targetKey = validatePrivateKey(input.private_key, targetPassphrase, 'private_key');
+    keySource = 'custom';
   } else if (draftKey) {
     targetKey = draftKey;
     generatedKey = true;
+    keySource = 'generated';
   } else if (regenerateKey) {
     targetKey = generateSshEd25519KeyPair();
     generatedKey = true;
+    keySource = 'generated';
   } else if (previous && previous.auth === 'key' && typeof prevCred?.private_key === 'string' && prevCred.private_key.length > 0) {
-    targetKey = validatePrivateKey(prevCred.private_key);
+    targetKey = validatePrivateKey(prevCred.private_key, undefined, 'private_key');
+    keySource = prevCred.key_source === 'custom' ? 'custom' : 'generated';
   } else if (allowAutoGenerate) {
     targetKey = generateSshEd25519KeyPair();
     generatedKey = true;
+    keySource = 'generated';
   } else {
     return fail(400, 'ssh_credential_required');
   }
@@ -458,6 +479,7 @@ function resolveKeys(
       targetKey,
       newTargetKey: targetKeyReplaced,
       generatedKey,
+      keySource,
       jumpKey: null as { privateKey: string; publicKey: string } | null,
       separateJumpKey: null as string | null,
       jumpKeyChanged: prevHadSeparateJumpKey,
@@ -468,11 +490,12 @@ function resolveKeys(
     return fail(400, 'invalid_ssh_credential', 'jump_private_key');
   }
   if (hasNewJumpKey) {
-    const validated = validatePrivateKey(input.jump_private_key, 'jump_private_key');
+    const validated = validatePrivateKey(input.jump_private_key, jumpPassphrase, 'jump_private_key');
     return {
       targetKey,
       newTargetKey: targetKeyReplaced,
       generatedKey,
+      keySource,
       jumpKey: validated,
       separateJumpKey: validated.privateKey,
       jumpKeyChanged: true,
@@ -484,6 +507,7 @@ function resolveKeys(
       targetKey,
       newTargetKey: targetKeyReplaced,
       generatedKey,
+      keySource,
       jumpKey: targetKey,
       separateJumpKey: null,
       jumpKeyChanged: prevHadSeparateJumpKey,
@@ -491,11 +515,12 @@ function resolveKeys(
     };
   }
   if (prevHadSeparateJumpKey) {
-    const validated = validatePrivateKey(prevCred!.jump_private_key, 'jump_private_key');
+    const validated = validatePrivateKey(prevCred!.jump_private_key, undefined, 'jump_private_key');
     return {
       targetKey,
       newTargetKey: targetKeyReplaced,
       generatedKey,
+      keySource,
       jumpKey: validated,
       separateJumpKey: validated.privateKey,
       jumpKeyChanged: false,
@@ -506,6 +531,7 @@ function resolveKeys(
     targetKey,
     newTargetKey: targetKeyReplaced,
     generatedKey,
+    keySource,
     jumpKey: targetKey,
     separateJumpKey: null,
     jumpKeyChanged: false,
@@ -886,6 +912,7 @@ export function sshTargetsApi(store: Store, user: Actor, method: string, url: UR
     ? store.secrets.seal({
       private_key: resolved.targetKey.privateKey,
       ...(resolved.separateJumpKey ? { jump_private_key: resolved.separateJumpKey } : {}),
+      key_source: resolved.keySource,
     }, 'ssh-target:' + targetId)
     : null;
 
@@ -928,6 +955,7 @@ export function sshTargetsApi(store: Store, user: Actor, method: string, url: UR
       alias,
       address: formatSshAddress(targetAddr.username, targetAddr.host, targetAddr.port),
       authorized_key: authorizedKey,
+      key_source: resolved.keySource,
       verified: nextVerified === 1,
       verified_at: nextVerifiedAt,
       host_key_sha256: hostKeySha256 || null,
