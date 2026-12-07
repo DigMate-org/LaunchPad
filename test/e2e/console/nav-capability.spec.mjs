@@ -185,7 +185,7 @@ test.describe('admin-area', () => {
       await expect(page).toHaveURL(/#\/settings\/onboarding/);
       await expect(page.locator('#onboarding-panel')).toBeVisible();
       // 个人设置 for a super administrator omits duplicate 存储 (which lives in 全局设置 → 系统运维); visiting #/storage redirects there.
-      await page.locator('.console-settings-nav').getByRole('link', { name: '个人设置', exact: true }).click();
+      await page.locator('#console-sidebar #identity').getByRole('link', { name: '个人设置', exact: true }).click();
       const superPersonalNav = page.getByRole('navigation', { name: '个人设置类别' });
       await expect(superPersonalNav.getByRole('link')).toHaveText(['身份与权限', 'Agent API 与 Skill', '个人助手记忆', '飞书绑定', '飞书会话', '外部执行端']);
       await page.goto(h.admin + '/#/storage');
@@ -211,7 +211,8 @@ test.describe('admin-area', () => {
       try {
         await member.setViewportSize({ width: 1440, height: 900 });
         await login(member, h, 'admin-area-member', memberPassword);
-        await expect(member.locator('.console-settings-nav a')).toHaveText(['Agent API 与 Skill', '个人设置']);
+        await expect(member.locator('.console-settings-nav a')).toHaveText(['Agent API 与 Skill']);
+        await expect(member.locator('#console-sidebar #identity').getByRole('link', { name: '个人设置', exact: true })).toBeVisible();
         await expect(member.locator('#console-sidebar').getByRole('link', { name: '全局设置', exact: true })).toHaveCount(0);
         await expect(member.locator('#console-sidebar').getByRole('button', { name: '仓库事件', exact: true })).toHaveCount(0);
         // A typed platform address falls back to the project list (the server refuses its reads anyway).
@@ -251,7 +252,7 @@ test.describe('primary-nav', () => {
 
   async function visiblePrimaryCaptions(page) {
     return page.locator('#console-sidebar').evaluate(root => {
-      const nodes = [...root.querySelectorAll('.console-primary-nav [data-tab], .console-primary-nav a, .console-settings-nav a')]
+      const nodes = [...root.querySelectorAll('.console-primary-nav [data-tab], .console-primary-nav a, .console-settings-nav a, #identity [data-console-nav]')]
         .filter(node => {
           const style = getComputedStyle(node);
           return style.display !== 'none' && style.visibility !== 'hidden' && !node.hidden && node.getClientRects().length;

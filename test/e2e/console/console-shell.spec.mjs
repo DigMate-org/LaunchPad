@@ -39,7 +39,7 @@ test('shared desktop rail and mobile navigation expose real destinations across 
       }
     }
     await page.setViewportSize({width:1440,height:1000});await page.goto(h.admin+'/#/projects/101/roles');
-    for(const name of ['项目总览','管理助手','待处理','用量与成本','Agent API 与 Skill','个人设置','全局设置']) await expect(page.locator('#tabs').getByRole('link',{name,exact:true})).toBeVisible();
+    for(const name of ['项目总览','管理助手','待处理','用量与成本','Agent API 与 Skill','个人设置','全局设置']) await expect(page.locator('#console-sidebar').getByRole('link',{name,exact:true})).toBeVisible();
     await expect(page.locator('#tabs').getByRole('button',{name:'仓库事件',exact:true})).toHaveCount(0);
     // Settings categories stay separate from the scope work navigation.
     const projectNav = page.getByRole('navigation', { name: '项目设置类别' });
@@ -84,13 +84,14 @@ test('shared desktop rail and mobile navigation expose real destinations across 
     expect(mainBox.y+mainBox.height).toBeLessThanOrEqual(settingsBox.y);
     expect(settingsBox.y+settingsBox.height).toBeLessThanOrEqual(metaBox.y);
     expect(metaBox.y+metaBox.height).toBeLessThanOrEqual(500);
-    await settings.getByRole('link',{name:'个人设置',exact:true}).click();
+    const accountPrefs=meta.locator('#identity').getByRole('link',{name:'个人设置',exact:true});
+    await accountPrefs.click();
     await expect(page.getByRole('heading',{name:'身份与权限',exact:true})).toBeVisible();
     await expect(redundantBar).toBeVisible();
     await expect(redundantBar.locator('#page-title')).toBeVisible();
     await expect(redundantBar.locator('#refresh')).toBeVisible();
     await expect(page.locator('#console-platform-header')).toBeHidden();
-    await expect(settings.getByRole('link',{name:'个人设置',exact:true})).toHaveAttribute('aria-current','page');
+    await expect(accountPrefs).toHaveAttribute('aria-current','page');
     await settings.getByRole('link',{name:'Agent API 与 Skill',exact:true}).click();
     await expect(page).toHaveURL(/#\/identity\/agent-tokens$/);
     await expect(page.locator('h1:visible')).toHaveCount(1);
@@ -140,8 +141,8 @@ test('permissions, in-flight navigation, keyboard and history keep their boundar
     await expect(page.getByRole('heading',{name:'全局设置',exact:true})).toHaveCount(0);
     await expect(page.getByRole('link',{name:'飞书连接',exact:false})).toHaveCount(0);
     await page.setViewportSize({width:1440,height:900});
-    // #1204, #1369: both roles get the same entries and the fixed 个人设置; only 全局设置 remains super-admin-only.
-    const prefs=page.locator('.console-settings-nav').getByRole('link',{name:'个人设置',exact:true});
+    // #1204, #1369: both roles get the same entries and the fixed 个人设置 under the account card; only 全局设置 remains super-admin-only.
+    const prefs=page.locator('#console-sidebar #identity').getByRole('link',{name:'个人设置',exact:true});
     await expect(prefs).toBeVisible();
     await prefs.click();
     await expect(page.locator('#identity-panel')).toBeVisible();

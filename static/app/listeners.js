@@ -48,7 +48,7 @@ $('logout').addEventListener('click', async () => {
 // The address is written without waiting for hashchange, so the page switches in the same click; back and forward still
 // fire hashchange and draw the page they return to.
 // Leave confirmation applies to the actual link address, including project settings and work pages.
-$('tabs').addEventListener('click', async event => {
+($('console-sidebar') || $('tabs')).addEventListener('click', async event => {
   const item = event.target.closest?.('[data-console-nav], [data-tab]'); if (!item) return;
   if (event.button || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
   event.preventDefault();

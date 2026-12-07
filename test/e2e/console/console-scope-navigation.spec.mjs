@@ -24,7 +24,8 @@ for(const role of ['super','member']) test(`${role}: sidebar, phone destinations
         await page.setViewportSize({width,height:1000});
         await expect(page.locator('.console-primary-nav a')).toHaveText(entries.map(([,name])=>name));
         expect(await page.locator('.console-primary-nav a').evaluateAll(nodes=>nodes.map(n=>n.getAttribute('href')))).toEqual(entries.map(([key])=>scope==='all'?'#/'+key:'#/projects/101/'+key));
-        await expect(page.locator('.console-settings-nav a')).toHaveText(role==='super'?['Agent API 与 Skill','个人设置','全局设置']:['Agent API 与 Skill','个人设置']);
+        await expect(page.locator('.console-settings-nav a')).toHaveText(role==='super'?['Agent API 与 Skill','全局设置']:['Agent API 与 Skill']);
+        await expect(page.locator('#console-sidebar #identity [data-console-nav=preferences]')).toHaveText('个人设置');
         await expect(page.locator('#tabs [aria-current=page]')).toHaveText(scope==='all'?'项目':'项目总览');
         expect(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1)).toBe(true);
       }
@@ -53,8 +54,8 @@ for(const role of ['super','member']) test(`${role}: sidebar, phone destinations
     await page.setViewportSize({width:1440,height:1000});await page.locator('#tabs').getByRole('link',{name:'待处理',exact:true}).click();await expect(page).toHaveURL(/#\/projects\/101\/inbox$/);await expect(page.locator('.console-inbox')).toBeVisible();
     await page.locator('#tabs').getByRole('link',{name:'项目设置',exact:true}).click();await expect(page.getByRole('button',{name:'刷新项目设置',exact:true})).toBeVisible();
     await page.locator('#console-secondary-nav').getByRole('link',{name:'模型',exact:true}).click();await expect(page.locator('#tabs [aria-current=page]')).toHaveText('项目设置');
-    await page.setViewportSize({width:1440,height:600});const primary=page.locator('.console-primary-nav'),pinned=page.locator('.console-settings-nav');
-    if(role==='super') {expect(await primary.evaluate(n=>n.scrollHeight>n.clientHeight)).toBe(true);await primary.evaluate(n=>n.scrollTop=n.scrollHeight);await hit(pinned.getByRole('link',{name:'个人设置',exact:true}));await pinned.getByRole('link',{name:'个人设置',exact:true}).click();await expect(page.getByRole('heading',{name:'身份与权限',exact:true})).toBeVisible();await expect(page.locator('.console-primary-nav a')).toHaveText(project.map(([,name])=>name));}
+    await page.setViewportSize({width:1440,height:600});const primary=page.locator('.console-primary-nav'),pinned=page.locator('.console-settings-nav'),accountPrefs=page.locator('#console-sidebar #identity').getByRole('link',{name:'个人设置',exact:true});
+    if(role==='super') {expect(await primary.evaluate(n=>n.scrollHeight>n.clientHeight)).toBe(true);await primary.evaluate(n=>n.scrollTop=n.scrollHeight);await hit(pinned.getByRole('link',{name:'全局设置',exact:true}));await expect(accountPrefs).toBeInViewport({ratio:1});await accountPrefs.click();await expect(page.getByRole('heading',{name:'身份与权限',exact:true})).toBeVisible();await expect(page.locator('.console-primary-nav a')).toHaveText(project.map(([,name])=>name));}
     for(const width of [1440,390]) {
       await page.setViewportSize({width,height:width===1440?1000:844});
       for(const [key,caption] of [['release','发版本'],['knowledge','项目知识'],['activity','运行状态']]) {
@@ -67,10 +68,12 @@ for(const role of ['super','member']) test(`${role}: sidebar, phone destinations
     await page.setViewportSize({width:1440,height:1000});
     await page.getByRole('button',{name:'English',exact:true}).click();
     await expect(page.locator('.console-primary-nav a')).toHaveText(['Project overview','Needs attention','Management assistant','Releases','Project knowledge','Activity','Usage & costs','Project settings']);
-    await expect(page.locator('.console-settings-nav')).toHaveAccessibleName('Settings and administration');await expect(page.locator('.console-settings-nav a')).toHaveText(['Agent API & Skill','Personal settings',...(role==='super'?['Global settings']:[])]);
+    await expect(page.locator('.console-settings-nav')).toHaveAccessibleName('Settings and administration');await expect(page.locator('.console-settings-nav a')).toHaveText(['Agent API & Skill',...(role==='super'?['Global settings']:[])]);
+    await expect(page.locator('#console-sidebar #identity [data-console-nav=preferences]')).toHaveText('Personal settings');
     await page.getByRole('button',{name:'中文',exact:true}).click();
     await expect(page.locator('.console-primary-nav a').first()).toHaveText('项目总览');
-    await expect(page.locator('.console-settings-nav')).toHaveAccessibleName('设置与管理');await expect(page.locator('.console-settings-nav a')).toHaveText(['Agent API 与 Skill','个人设置',...(role==='super'?['全局设置']:[])]);
+    await expect(page.locator('.console-settings-nav')).toHaveAccessibleName('设置与管理');await expect(page.locator('.console-settings-nav a')).toHaveText(['Agent API 与 Skill',...(role==='super'?['全局设置']:[])]);
+    await expect(page.locator('#console-sidebar #identity [data-console-nav=preferences]')).toHaveText('个人设置');
     expect(errors).toEqual([]);
   }finally{await h.stop();}
 });
@@ -95,7 +98,7 @@ test.describe('console-addresses', () => {
       await expect(page.getByRole('button', { name: '退出登录', exact: true })).toBeVisible();
       // Accounts, users, review and development no longer have top-level tabs.
       for (const gone of ['机器人账号', '用户', '检视', '开发', '接入向导', '消息渠道']) await expect(page.locator('#tabs').getByRole('button', { name: gone, exact: true })).toHaveCount(0);
-      const tab = name => ({ click: () => consoleNavigate(page, name) }), current = () => page.locator('#tabs [aria-current=page]');
+      const tab = name => ({ click: () => consoleNavigate(page, name) }), current = () => page.locator('#console-sidebar [aria-current=page]');
       for (const [name, address] of [['用量与成本', '#/costs'], ['外部执行端', '#/external'], ['管理助手', '#/management'], ['项目', '#/projects']]) {
         await tab(name).click(); await expect(page).toHaveURL(new RegExp(address.replace(/[#/]/g, '\\$&') + '$'));
         await page.reload(); await expect(current()).toHaveText(name === '外部执行端' ? '个人设置' : name);

@@ -124,7 +124,6 @@ function syncConsoleNavigation(repo) {
     ...(id ? [{ key: 'basic', caption: t('nav.project_settings'), href: `#/projects/${id}/basic`, group: t('nav.project_settings_group') }] : [])];
   const pinned = [
     { key: 'agent-tokens', caption: t('nav.agent_tokens'), href: '#/identity/agent-tokens' },
-    { key: 'preferences', caption: t('nav.preferences'), href: '#/identity' },
     ...(isSuper ? [{ key: 'settings', caption: t('nav.settings'), href: '#/settings/access' }] : []),
   ];
   const reconcile = (container, items) => {
@@ -135,7 +134,7 @@ function syncConsoleNavigation(repo) {
         if (item.group) nodes.push(element('p', item.group, 'console-nav-label'));
         const a = consoleLink(item.href, item.caption); a.dataset.consoleNav = item.key;
         if (item.key === 'inbox') a.id = 'console-inbox-link';
-        const icon = consoleIcon(item.key === 'preferences' ? 'user' : item.key === 'settings' ? 'gear' : consoleIconName(item.href)); icon.classList.add('console-nav-icon'); a.prepend(icon); nodes.push(a);
+        const icon = consoleIcon(item.key === 'settings' ? 'gear' : consoleIconName(item.href)); icon.classList.add('console-nav-icon'); a.prepend(icon); nodes.push(a);
       }
       container.replaceChildren(...nodes); container.dataset.entries = signature;
     }
@@ -144,6 +143,11 @@ function syncConsoleNavigation(repo) {
     }
   };
   reconcile(primary, rows); reconcile(settings, pinned); settings.hidden = !pinned.length;
+  const identityPrefs = $('console-identity-prefs');
+  if (identityPrefs) {
+    if (active === 'preferences') identityPrefs.setAttribute('aria-current', 'page');
+    else identityPrefs.removeAttribute('aria-current');
+  }
 }
 function syncConsoleHeaderHeight() {
   const header = document.querySelector('body > header');
@@ -553,6 +557,18 @@ function initConsoleShell() {
   // #481: the phone header cannot carry a login, a role and a separate sign-out button. They move into one account menu
   // that opens from a single control; the working sign-out handler stays the one the header always had.
   const identity = $('identity');
+  const identityActions = element('div', '', 'console-identity-actions');
+  const identityPrefs = element('a', '', 'console-identity-prefs');
+  identityPrefs.id = 'console-identity-prefs';
+  identityPrefs.href = '#/identity';
+  identityPrefs.dataset.consoleNav = 'preferences';
+  const identityPrefsIcon = consoleIcon('user');
+  identityPrefsIcon.classList.add('console-nav-icon');
+  const identityPrefsLabel = element('span', t('nav.preferences'));
+  identityPrefsLabel.setAttribute('data-i18n', 'nav.preferences');
+  identityPrefs.append(identityPrefsIcon, identityPrefsLabel);
+  identityActions.append(identityPrefs, $('logout'));
+  identity.append(identityActions);
   const account = button('', () => setAccountMenu($('console-account-menu').hidden), 'quiet console-account');
   account.id = 'console-account'; account.setAttribute('aria-expanded', 'false');
   account.setAttribute('aria-controls', 'console-account-menu'); account.setAttribute('aria-label', t('chrome.account_menu')); account.setAttribute('data-i18n', 'chrome.account_menu'); account.setAttribute('data-i18n-attr', 'aria-label');

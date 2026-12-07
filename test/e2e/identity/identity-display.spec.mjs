@@ -9,7 +9,7 @@ async function navigateIdentity(page, width) {
   if (width < 768) {
     await page.locator('#console-account').click();
     await page.locator('#console-account-menu a[href="#/identity"]').click();
-  } else await page.locator('#tabs a[href="#/identity"]').click();
+  } else await page.locator('#console-sidebar [data-console-nav=preferences]').click();
   await expect(page.locator('.identity-overview')).toBeVisible();
 }
 async function noOverflow(page) {

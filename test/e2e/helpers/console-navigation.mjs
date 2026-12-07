@@ -58,7 +58,7 @@ export async function consoleNavigate(page, name) {
   };
   if (!await page.evaluate(() => matchMedia('(max-width:767px)').matches)) {
     if (personal.includes(name)) {
-      const prefs = page.locator('#tabs [data-console-nav=preferences]');
+      const prefs = page.locator('#console-sidebar [data-console-nav=preferences]');
       if (await prefs.isVisible()) {
         await prefs.click();
         await page.locator('#console-secondary-nav .project-nav').getByRole('link', { name, exact: true }).click();
@@ -67,7 +67,7 @@ export async function consoleNavigate(page, name) {
       return goHash();
     }
     if (name === '设置' || name === '个人设置') {
-      const prefs = page.locator('#tabs [data-console-nav=preferences]');
+      const prefs = page.locator('#console-sidebar [data-console-nav=preferences]');
       if (await prefs.isVisible()) { await prefs.click(); return; }
       return goHash();
     }

@@ -19,6 +19,7 @@ async function desktopFrame(page, height = 900) {
   await expect(page.locator('#console-sidebar > .console-sidebar-brand')).toBeVisible();
   await expect(page.locator('#console-sidebar #locale-switch')).toBeVisible();
   await expect(page.locator('#console-sidebar #identity')).toBeVisible();
+  await expect(page.locator('#console-sidebar #identity #console-identity-prefs')).toBeVisible();
   await expect(page.locator('#console-sidebar #logout')).toBeVisible();
   const mainBox = await page.locator('#main-content').boundingBox();
   expect(Math.abs(mainBox.x - rail)).toBeLessThanOrEqual(1);
