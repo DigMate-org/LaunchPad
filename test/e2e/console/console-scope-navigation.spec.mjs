@@ -1,7 +1,7 @@
 import { test, expect } from '@playwright/test';
 import { harness, setup, account, repository, testPassword } from '../../fixtures/helpers.mjs';
 import { switchConsoleProject } from '../helpers/console-scope-picker.mjs';
-import { consoleNavigate } from '../helpers/console-navigation.mjs';
+import { consoleNavigate, selectLocale } from '../helpers/console-navigation.mjs';
 import { rmSync } from 'node:fs';
 
 const out='.tmp/project-navigation', work=[['overview','项目总览'],['inbox','待处理'],['management','管理助手'],['release','发版本'],['knowledge','项目知识'],['activity','运行状态']];
@@ -66,11 +66,11 @@ for(const role of ['super','member']) test(`${role}: sidebar, phone destinations
       }
     }
     await page.setViewportSize({width:1440,height:1000});
-    await page.getByRole('button',{name:'English',exact:true}).click();
+    await selectLocale(page, 'English');
     await expect(page.locator('.console-primary-nav a')).toHaveText(['Project overview','Needs attention','Management assistant','Releases','Project knowledge','Activity','Usage & costs','Project settings']);
     await expect(page.locator('.console-settings-nav')).toHaveAccessibleName('Settings and administration');await expect(page.locator('.console-settings-nav a')).toHaveText(['Agent API & Skill',...(role==='super'?['Global settings']:[])]);
     await expect(page.locator('#console-sidebar #identity [data-console-nav=preferences]')).toHaveText('Personal settings');
-    await page.getByRole('button',{name:'中文',exact:true}).click();
+    await selectLocale(page, '中文');
     await expect(page.locator('.console-primary-nav a').first()).toHaveText('项目总览');
     await expect(page.locator('.console-settings-nav')).toHaveAccessibleName('设置与管理');await expect(page.locator('.console-settings-nav a')).toHaveText(['Agent API 与 Skill',...(role==='super'?['全局设置']:[])]);
     await expect(page.locator('#console-sidebar #identity [data-console-nav=preferences]')).toHaveText('个人设置');

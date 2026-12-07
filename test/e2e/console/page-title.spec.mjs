@@ -1,6 +1,7 @@
 import { test, expect } from '@playwright/test';
 import { rmSync } from 'node:fs';
 import { harness, setup, account, repository } from '../../fixtures/helpers.mjs';
+import { selectLocale } from '../helpers/console-navigation.mjs';
 
 // #737: the document title names the page a tab and a history entry belong to, instead of the generic chrome title that
 // every route reset it to. The 404 prefix is translated with the rest of the chrome, and a real address change announces
@@ -72,11 +73,11 @@ test('#737 英文界面下页面名与 404 前缀都是英文', async ({ page })
     await page.evaluate(() => { location.hash = '#/nonexistent'; });
     await expect(page).toHaveTitle('Page not found' + en);
     // Switching the interface language recomputes the title the route already set instead of leaving the old one.
-    await page.locator('#locale-switch').getByRole('button', { name: '中文', exact: true }).click();
+    await selectLocale(page, '中文');
     await expect(page.locator('html')).toHaveAttribute('lang', 'zh-CN');
     await expect(page).toHaveTitle('找不到页面' + zh);
     // The language already in effect is a no-op for the interface, and it must stay a no-op for the page name too.
-    await page.locator('#locale-switch').getByRole('button', { name: '中文', exact: true }).click();
+    await selectLocale(page, '中文');
     await expect(page.locator('html')).toHaveAttribute('lang', 'zh-CN');
     await expect(page).toHaveTitle('找不到页面' + zh);
     expect(errors).toEqual([]);
@@ -93,7 +94,7 @@ test('#737 登录页的标题是界面名，切换语言也不冒充任何控制
     // Before a console page exists the title is the translated chrome name - never the default tab's name.
     await expect(page.locator('#access')).toBeVisible();
     await expect(page).toHaveTitle('launchpad Admin');
-    await page.locator('#locale-switch').getByRole('button', { name: '中文', exact: true }).click();
+    await selectLocale(page, '中文');
     await expect(page.locator('html')).toHaveAttribute('lang', 'zh-CN');
     await expect(page).toHaveTitle('launchpad 管理');
     // Signing out ends the page the reader was on; the sign-in screen is back to the chrome name.

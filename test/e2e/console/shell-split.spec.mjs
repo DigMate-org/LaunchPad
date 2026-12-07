@@ -17,7 +17,8 @@ async function desktopFrame(page, height = 900) {
   expect(Math.round(sidebar.height)).toBe(height);
   await expect(page.locator('body > header')).toBeHidden();
   await expect(page.locator('#console-sidebar > .console-sidebar-brand')).toBeVisible();
-  await expect(page.locator('#console-sidebar #locale-switch')).toBeVisible();
+  await expect(page.locator('#console-sidebar > .console-sidebar-brand #locale-switch #locale-trigger')).toBeVisible();
+  await expect(page.locator('#console-sidebar-meta #locale-switch')).toHaveCount(0);
   await expect(page.locator('#console-sidebar #identity')).toBeVisible();
   await expect(page.locator('#console-sidebar #identity #console-identity-prefs')).toBeVisible();
   await expect(page.locator('#console-sidebar #logout')).toBeVisible();
@@ -34,8 +35,12 @@ async function desktopFrame(page, height = 900) {
 async function mobileHeader(page) {
   await expect(page.locator('body > header')).toBeVisible();
   await expect(page.locator('body > header > .brand')).toBeVisible();
-  await expect(page.locator('body > header #locale-switch')).toBeVisible();
+  await expect(page.locator('body > header #locale-switch #locale-trigger')).toBeVisible();
   await expect(page.locator('body > header #console-account')).toBeVisible();
+  const localeBox = await page.locator('body > header #locale-trigger').boundingBox();
+  const accountBox = await page.locator('body > header #console-account').boundingBox();
+  expect(Math.abs(localeBox.width - accountBox.width)).toBeLessThanOrEqual(1);
+  expect(Math.abs(localeBox.height - accountBox.height)).toBeLessThanOrEqual(1);
   await expect(page.locator('#console-sidebar')).toBeHidden();
   await expect(page.locator('#console-mobile-nav')).toBeVisible();
   const box = await page.locator('body > header').boundingBox();

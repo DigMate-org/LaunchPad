@@ -2034,10 +2034,30 @@ function applyStaticTranslations() {
   if (typeof me === 'undefined' || !me) document.title = t('meta.title');
   const group = document.getElementById('locale-switch');
   if (group) {
-    group.setAttribute('aria-label', t('chrome.language'));
+    const label = t('chrome.language');
+    group.setAttribute('aria-label', label);
+    const trigger = document.getElementById('locale-trigger');
+    if (trigger) {
+      trigger.setAttribute('aria-label', label);
+      trigger.setAttribute('title', label);
+    }
+    const menu = document.getElementById('locale-menu');
+    if (menu) menu.setAttribute('aria-label', label);
     group.querySelectorAll('[data-locale]').forEach(button => {
       button.setAttribute('aria-pressed', String(button.getAttribute('data-locale') === i18nLocale));
     });
+  }
+}
+
+function setLocaleMenu(open, { focus = false } = {}) {
+  if (typeof document === 'undefined') return;
+  const trigger = document.getElementById('locale-trigger');
+  const menu = document.getElementById('locale-menu');
+  if (!trigger || !menu) return;
+  menu.hidden = !open;
+  trigger.setAttribute('aria-expanded', open ? 'true' : 'false');
+  if (open && focus) {
+    (menu.querySelector('[data-locale][aria-pressed="true"]') || menu.querySelector('[data-locale]'))?.focus();
   }
 }
 
@@ -2063,9 +2083,29 @@ function bindLocaleSwitch() {
   if (!group || group.dataset.bound) return;
   group.dataset.bound = '1';
   group.addEventListener('click', event => {
+    const trigger = event.target.closest('#locale-trigger');
+    if (trigger) {
+      const menu = document.getElementById('locale-menu');
+      const open = !!menu?.hidden;
+      if (open && typeof setAccountMenu === 'function') setAccountMenu(false);
+      setLocaleMenu(open, { focus: open });
+      return;
+    }
     const button = event.target.closest('[data-locale]');
     if (!button) return;
     setLocale(button.getAttribute('data-locale'));
+    setLocaleMenu(false);
+  });
+  document.addEventListener('click', event => {
+    const menu = document.getElementById('locale-menu');
+    if (menu && !menu.hidden && !event.target.closest('#locale-switch')) setLocaleMenu(false);
+  });
+  document.addEventListener('keydown', event => {
+    const menu = document.getElementById('locale-menu');
+    if (event.key !== 'Escape' || !menu || menu.hidden) return;
+    event.preventDefault();
+    setLocaleMenu(false);
+    document.getElementById('locale-trigger')?.focus();
   });
 }
 

@@ -3,6 +3,7 @@ import { createServer } from 'node:http';
 import { once } from 'node:events';
 import { generateKeyPairSync } from 'node:crypto';
 import { harness, setup, account, repository } from '../../fixtures/helpers.mjs';
+import { selectLocale } from '../helpers/console-navigation.mjs';
 import { InstallationSync } from '../../../dist/app/installations.js';
 
 // #527: an English console must leave no Chinese word in the permission report, so the case counts the CJK words that
@@ -174,7 +175,7 @@ test('App 定义只在机器人账号检查，各功能的安装权限和事件�
     app.permissions = { ...full, statuses: 'read', actions: undefined }; app.events = ['issues', 'pull_request'];
     await page.setViewportSize({ width: 1440, height: 900 });
     await page.goto(h.admin + '/#/settings/accounts');
-    await page.getByRole('button', { name: 'English' }).click();
+    await selectLocale(page, 'English');
     await expect(page.locator('html')).toHaveAttribute('lang', 'en');
     const englishRow = page.locator('tr.gh-account-row', { hasText: 'Department App' });
     if (await englishRow.locator('.gh-tree-toggle').getAttribute('aria-expanded') !== 'true') {

@@ -1,5 +1,6 @@
 import { test, expect } from '@playwright/test';
 import { harness, setup, testPassword } from '../../fixtures/helpers.mjs';
+import { selectLocale } from '../helpers/console-navigation.mjs';
 
 // #554: workspace navigation uses one linear SVG set; glyphs ⌂▤◷⋯ are gone,
 // and every entry keeps its visible text as the accessible name.
@@ -36,11 +37,11 @@ test('#554 侧栏与移动端底栏使用线性图标，1440 与 390 可识别�
     const sidebarEntries = sidebar.locator('[data-console-nav]');
     const entryCount = await sidebarEntries.count();
     expect(entryCount).toBe(7);
-    await page.getByRole('button', { name: 'English', exact: true }).click();
+    await selectLocale(page, 'English');
     await expect(sidebar.getByRole('link', { name: 'Projects', exact: true })).toBeVisible();
     await expect(sidebar.getByRole('button', { name: 'Repository events', exact: true })).toHaveCount(0);
     for (let i = 0; i < entryCount; i++) await expect(sidebarEntries.nth(i).locator('svg.console-icon')).toHaveCount(1);
-    await page.getByRole('button', { name: '中文', exact: true }).click();
+    await selectLocale(page, '中文');
     await expect(sidebar.getByRole('link', { name: '项目', exact: true })).toBeVisible();
     for (let i = 0; i < entryCount; i++) await expect(sidebarEntries.nth(i).locator('svg.console-icon')).toHaveCount(1);
 

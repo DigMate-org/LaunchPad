@@ -2,6 +2,7 @@ import { test, expect } from '@playwright/test';
 import { rmSync } from 'node:fs';
 import { harness, setup } from '../../fixtures/helpers.mjs';
 import { identityFixture, openIdentityAdvanced } from '../../fixtures/identity-fixture.mjs';
+import { openLocaleMenu, selectLocale } from '../helpers/console-navigation.mjs';
 
 test('switching language updates login copy and html lang without a reload', async ({ page }) => {
   const h = await harness();
@@ -15,32 +16,51 @@ test('switching language updates login copy and html lang without a reload', asy
     await expect(page.locator('html')).toHaveAttribute('lang', 'zh-CN');
     await expect(page.getByRole('heading', { name: '登录', exact: true })).toBeVisible();
     await expect(page.getByLabel('用户名', { exact: true })).toBeVisible();
-    await expect(page.getByRole('button', { name: '中文' })).toHaveAttribute('aria-pressed', 'true');
-    await expect(page.getByRole('button', { name: 'English' })).toHaveAttribute('aria-pressed', 'false');
+    const trigger = page.locator('#locale-trigger'), menu = page.locator('#locale-menu');
+    await expect(trigger).toBeVisible();
+    await expect(trigger.locator('svg.console-icon-globe')).toBeVisible();
+    await expect(trigger).toHaveAttribute('aria-label', '界面语言');
+    await expect(trigger).toHaveAttribute('aria-expanded', 'false');
+    await expect(menu).toBeHidden();
+
+    await trigger.click();
+    await expect(trigger).toHaveAttribute('aria-expanded', 'true');
+    await expect(menu).toBeVisible();
+    await expect(menu.getByRole('button', { name: '中文', exact: true })).toHaveAttribute('aria-pressed', 'true');
+    await expect(menu.getByRole('button', { name: 'English', exact: true })).toHaveAttribute('aria-pressed', 'false');
 
     await page.evaluate(() => { window.__i18nStay = 1; });
-    await page.getByRole('button', { name: 'English' }).click();
+    await menu.getByRole('button', { name: 'English', exact: true }).click();
+    await expect(menu).toBeHidden();
+    await expect(trigger).toHaveAttribute('aria-expanded', 'false');
     await expect(page.locator('html')).toHaveAttribute('lang', 'en');
     expect(await page.evaluate(() => window.__i18nStay)).toBe(1);
     await expect(page.getByRole('heading', { name: 'Sign in', exact: true })).toBeVisible();
     await expect(page.getByRole('button', { name: 'Sign in', exact: true })).toBeVisible();
     await expect(page.getByLabel('Username', { exact: true })).toBeVisible();
     await expect(page.getByRole('heading', { name: 'See progress, and take the next step.' })).toBeVisible();
-    await expect(page.getByRole('button', { name: 'English' })).toHaveAttribute('aria-pressed', 'true');
-    await expect(page.getByRole('button', { name: '中文' })).toHaveAttribute('aria-pressed', 'false');
     await expect(page.locator('#locale-switch')).toHaveAttribute('aria-label', 'Language');
+    await expect(trigger).toHaveAttribute('aria-label', 'Language');
 
-    await page.getByRole('button', { name: '中文' }).click();
+    await openLocaleMenu(page);
+    await expect(menu.getByRole('button', { name: 'English', exact: true })).toHaveAttribute('aria-pressed', 'true');
+    await expect(menu.getByRole('button', { name: '中文', exact: true })).toHaveAttribute('aria-pressed', 'false');
+    await page.keyboard.press('Escape');
+    await expect(menu).toBeHidden();
+    await expect(trigger).toBeFocused();
+
+    await selectLocale(page, '中文');
     await expect(page.locator('html')).toHaveAttribute('lang', 'zh-CN');
     expect(await page.evaluate(() => window.__i18nStay)).toBe(1);
     await expect(page.getByRole('heading', { name: '登录', exact: true })).toBeVisible();
 
-    await page.getByRole('button', { name: 'English' }).click();
+    await selectLocale(page, 'English');
     await expect(page.locator('html')).toHaveAttribute('lang', 'en');
     await page.reload();
     await expect(page.locator('html')).toHaveAttribute('lang', 'en');
     await expect(page.getByRole('heading', { name: 'Sign in', exact: true })).toBeVisible();
-    await expect(page.getByRole('button', { name: 'English' })).toHaveAttribute('aria-pressed', 'true');
+    await openLocaleMenu(page);
+    await expect(menu.getByRole('button', { name: 'English', exact: true })).toHaveAttribute('aria-pressed', 'true');
   } finally { await h.stop(); rmSync(h.directory, { recursive: true, force: true }); }
 });
 
@@ -54,7 +74,8 @@ test('the browser language is used when there is no stored preference, with zh-C
       await page.goto(h.admin + '/');
       await expect(page.locator('html')).toHaveAttribute('lang', 'en');
       await expect(page.getByRole('heading', { name: 'Sign in', exact: true })).toBeVisible();
-      await expect(page.getByRole('button', { name: 'English' })).toHaveAttribute('aria-pressed', 'true');
+      const menu = await openLocaleMenu(page);
+      await expect(menu.getByRole('button', { name: 'English', exact: true })).toHaveAttribute('aria-pressed', 'true');
     } finally { await en.close(); }
 
     const de = await browser.newContext({ locale: 'de-DE' });
@@ -63,7 +84,8 @@ test('the browser language is used when there is no stored preference, with zh-C
       await page.goto(h.admin + '/');
       await expect(page.locator('html')).toHaveAttribute('lang', 'zh-CN');
       await expect(page.getByRole('heading', { name: '登录', exact: true })).toBeVisible();
-      await expect(page.getByRole('button', { name: '中文' })).toHaveAttribute('aria-pressed', 'true');
+      const menu = await openLocaleMenu(page);
+      await expect(menu.getByRole('button', { name: '中文', exact: true })).toHaveAttribute('aria-pressed', 'true');
     } finally { await de.close(); }
   } finally { await h.stop(); rmSync(h.directory, { recursive: true, force: true }); }
 });
@@ -84,7 +106,7 @@ test('the identity page follows the language switch, including github_connection
     expect(chineseStatus).toBeTruthy();
 
     await page.evaluate(() => { window.__i18nStay = 1; });
-    await page.getByRole('button', { name: 'English' }).click();
+    await selectLocale(page, 'English');
     await expect(page.locator('html')).toHaveAttribute('lang', 'en');
     expect(await page.evaluate(() => window.__i18nStay)).toBe(1);
     await expect(page.locator('#page-title')).toHaveText('Identity and access');

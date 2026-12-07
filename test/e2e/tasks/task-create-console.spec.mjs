@@ -1,4 +1,5 @@
 import { switchConsoleProject } from '../helpers/console-scope-picker.mjs';
+import { selectLocale } from '../helpers/console-navigation.mjs';
 import { test, expect } from '@playwright/test';
 import { rmSync } from 'node:fs';
 import { managementFixture } from '../../fixtures/management-fixture.mjs';
@@ -254,7 +255,7 @@ test('English 界面：新建任务页整页不再出现中文，三个视口都
   page.on('pageerror', err => errors.push(err.message));
   try {
     await login(page, f);
-    await page.getByRole('button', { name: 'English' }).click();
+    await selectLocale(page, 'English');
     await expect(page.locator('html')).toHaveAttribute('lang', 'en');
     const body = page.locator('#console-page');
     await expect(body.getByRole('heading', { name: 'Create a task', exact: true })).toBeVisible();

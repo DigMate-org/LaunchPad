@@ -50,6 +50,29 @@ export async function clickAccountMenuEntry(page, name, expectedLinks, attempts 
   throw lastError;
 }
 
+export async function openLocaleMenu(page) {
+  const menu = page.locator('#locale-menu');
+  if (!await menu.isVisible()) await page.locator('#locale-trigger').click();
+  await expect(menu).toBeVisible();
+  return menu;
+}
+
+export async function selectLocale(page, name, attempts = 3) {
+  let lastError;
+  for (let attempt = 0; attempt < attempts; attempt++) {
+    const menu = await openLocaleMenu(page);
+    try {
+      await menu.getByRole('button', { name, exact: true }).click({ timeout: 2000 });
+      await expect(menu).toBeHidden();
+      return;
+    } catch (err) {
+      lastError = err;
+      await page.keyboard.press('Escape').catch(() => {});
+    }
+  }
+  throw lastError;
+}
+
 export async function consoleNavigate(page, name) {
   const address = addresses[name];
   const goHash = async () => {

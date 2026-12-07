@@ -1,5 +1,6 @@
 import { test, expect } from '@playwright/test';
 import { identityFixture } from '../../fixtures/identity-fixture.mjs';
+import { selectLocale } from '../helpers/console-navigation.mjs';
 
 // #527 slice: global settings → installation archive (list and detail), together with the App permission check those
 // pages draw once the App that owns an installation is registered with credentials. The archive and the widget both read
@@ -171,7 +172,7 @@ const cjkWords = text => text.match(/[^\s]*[\u4e00-\u9fff][^\s]*/g) || [];
 // The switch redraws the whole card from the archive read, so wait for the English card rather than the pointer: the
 // marker word only exists once the redraw has landed, and the shell's own loading placeholder is gone by then.
 async function switchToEnglish(page, marker) {
-  await page.getByRole('button', { name: 'English' }).click();
+  await selectLocale(page, 'English');
   await expect(page.locator('html')).toHaveAttribute('lang', 'en');
   await expect(panel(page)).toContainText(marker);
   await expect(panel(page).getByText('正在加载…')).toHaveCount(0);
@@ -284,7 +285,7 @@ test('English 界面：账号展开区的权限检查报告不再出现中文', 
     await row.locator('.gh-tree-toggle').click();
     const drawer = page.locator('#settings-panel .gh-account-drawer').first();
     await expect(drawer.locator('.permission-check')).toBeVisible();
-    await page.getByRole('button', { name: 'English' }).click();
+    await selectLocale(page, 'English');
     await expect(page.locator('html')).toHaveAttribute('lang', 'en');
     await expect(drawer.locator('.permission-check').getByRole('button', { name: 'Check permissions and events', exact: true })).toBeVisible();
     await drawer.locator('.permission-check button').first().click();

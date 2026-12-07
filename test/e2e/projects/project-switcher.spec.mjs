@@ -1,6 +1,7 @@
 import { test, expect } from '@playwright/test';
 import { harness, setup, account, repository, testPassword } from '../../fixtures/helpers.mjs';
 import { switchConsoleProject } from '../helpers/console-scope-picker.mjs';
+import { selectLocale } from '../helpers/console-navigation.mjs';
 
 const trigger = page => page.locator('.console-scope-trigger:visible');
 const options = page => page.locator('#console-scope-projects [role=option]');
@@ -76,7 +77,7 @@ test('searchable scope list, long names, disabled state, keyboard and focus acro
     await expect(page.locator('#console-scope-picker')).not.toBeVisible();
     await expect(trigger(page)).toHaveAttribute('aria-expanded', 'false');
     await page.setViewportSize({ width: 1440, height: 1000 });
-    await page.getByRole('button', { name: 'English', exact: true }).click();
+    await selectLocale(page, 'English');
     // #1060: the name is now computed from the trigger's content (org then repository, as drawn), not from an aria-label.
     await expect(trigger(page)).toHaveAccessibleName('Switch project: bravo beta');
     await trigger(page).click();

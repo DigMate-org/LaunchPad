@@ -192,13 +192,21 @@ function syncConsoleShell() {
   $('console-sidebar').hidden = !signedIn;
   $('console-mobile-nav').hidden = !signedIn;
   $('console-mobile-scope').hidden = !signedIn;
-  // Move shared language switch and account controls into the desktop sidebar footer, and back to the compact header
-  // on phones or signed-out screens without recreating DOM nodes or dropping listeners/focus.
-  const toolsTarget = desktopShell ? $('console-sidebar-meta') : $('header-tools');
+  // Move shared language icon button into the desktop sidebar brand header and account controls into the sidebar footer,
+  // returning both to the compact header on phones or signed-out screens without recreating DOM nodes or dropping listeners.
+  const localeTarget = desktopShell ? document.querySelector('#console-sidebar > .console-sidebar-brand') : $('header-tools');
+  const identityTarget = desktopShell ? $('console-sidebar-meta') : $('header-tools');
   const localeSwitch = $('locale-switch'), identityBox = $('identity');
-  if (toolsTarget) {
-    if (localeSwitch && localeSwitch.parentElement !== toolsTarget) toolsTarget.append(localeSwitch);
-    if (identityBox && identityBox.parentElement !== toolsTarget) toolsTarget.append(identityBox);
+  if (localeSwitch && localeTarget && localeSwitch.parentElement !== localeTarget) {
+    if (typeof setLocaleMenu === 'function') setLocaleMenu(false);
+    if (localeTarget === $('header-tools') && identityBox && identityBox.parentElement === localeTarget) {
+      localeTarget.insertBefore(localeSwitch, identityBox);
+    } else {
+      localeTarget.append(localeSwitch);
+    }
+  }
+  if (identityBox && identityTarget && identityBox.parentElement !== identityTarget) {
+    identityTarget.append(identityBox);
   }
   const permission = $('console-permission');
   const permissionTarget = desktopShell
@@ -217,6 +225,7 @@ function syncConsoleShell() {
     closeScopePicker(false);
     $('console-secondary-nav').replaceChildren(); $('console-page').replaceChildren();
     setAccountMenu(false);
+    if (typeof setLocaleMenu === 'function') setLocaleMenu(false);
     // #481: the bar's assistant state belongs to one session. A different owner starts idle and read, so a turn left
     // running or a reply left unread by the previous user never survives the sign-out.
     updateConsoleAssistant();
@@ -318,6 +327,7 @@ function syncConsoleMobileCurrent() {
 function setAccountMenu(open) {
   const account = $('console-account'), menu = $('console-account-menu');
   if (!account || !menu) return;
+  if (open && typeof setLocaleMenu === 'function') setLocaleMenu(false);
   menu.hidden = !open; account.setAttribute('aria-expanded', open ? 'true' : 'false');
   accountMenuRoute = open ? (location.hash || '#/') : '';
   if (open) menu.querySelector('a, button')?.focus();
@@ -465,7 +475,8 @@ consoleIcon.shapes = {
   // consoleState() marks: an empty tray, and an alert for a failed read.
   tray: [['path', { d: 'M4 13h4l1.2 2.4a1 1 0 0 0 .9.6h3.8a1 1 0 0 0 .9-.6L16 13h4' }], ['path', { d: 'M5.5 13 7 20h10l1.5-7' }], ['path', { d: 'M12 4v8' }], ['path', { d: 'M8.5 8.5 12 12l3.5-3.5' }]],
   alert: [['circle', { cx: '12', cy: '12', r: '9' }], ['path', { d: 'M12 8v5M12 16.5h.01' }]],
-  logout: [['path', { d: 'M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4' }], ['path', { d: 'M16 17l5-5-5-5' }], ['path', { d: 'M21 12H9' }]]
+  logout: [['path', { d: 'M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4' }], ['path', { d: 'M16 17l5-5-5-5' }], ['path', { d: 'M21 12H9' }]],
+  globe: [['circle', { cx: '12', cy: '12', r: '9' }], ['path', { d: 'M3.6 9h16.8M3.6 15h16.8' }], ['path', { d: 'M12 3a13.5 13.5 0 0 0 0 18' }], ['path', { d: 'M12 3a13.5 13.5 0 0 1 0 18' }]]
 };
 function consoleIconName(href) {
   const path = String(href || '').replace(/^#/, '');
@@ -508,7 +519,10 @@ function initConsoleShell() {
   const sidebar = $('console-sidebar'), header = document.querySelector('body > header');
   new ResizeObserver(() => syncConsoleHeaderHeight()).observe(header);
   initScopePicker();
-  const sidebarBrand = header.querySelector('.brand').cloneNode(true); sidebarBrand.classList.add('console-sidebar-brand');
+  const sidebarBrand = element('div', '', 'console-sidebar-brand');
+  const sidebarBrandCopy = header.querySelector('.brand').cloneNode(true);
+  sidebarBrandCopy.classList.add('console-sidebar-brand-copy');
+  sidebarBrand.append(sidebarBrandCopy);
   const scopeCaption = element('span', t('nav.switch_project')); scopeCaption.setAttribute('data-i18n', 'nav.switch_project');
   const scope = element('div', '', 'console-project-picker');
   const permission = element('div', '', 'console-permission'); permission.id = 'console-permission';

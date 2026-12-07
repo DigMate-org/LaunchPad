@@ -1,6 +1,7 @@
 import { test, expect } from '@playwright/test';
 import { rmSync } from 'node:fs';
 import { harness, setup, account, repository, testPassword } from '../../fixtures/helpers.mjs';
+import { selectLocale } from '../helpers/console-navigation.mjs';
 
 // #527 slice: the project list itself. Its columns already come from the dictionary (project-columns-i18n.spec.mjs),
 // but the page around them — the title, the count, the filter fold, the row's state badge, the 检视/开发 switches, the
@@ -39,7 +40,7 @@ test('English 界面：项目列表整页不再出现中文，三个视口都不
   page.on('pageerror', error => errors.push(error.message));
   try {
     await openProjects(page, h);
-    await page.getByRole('button', { name: 'English' }).click();
+    await selectLocale(page, 'English');
     await expect(page.locator('html')).toHaveAttribute('lang', 'en');
     await expect(page.locator('#rows .row')).toHaveCount(3);
     // The locale change starts the console again; the pager is the last text that redraw replaces, so wait for it
@@ -84,7 +85,7 @@ test('English 界面：项目列表整页不再出现中文，三个视口都不
     await expect(panel(page)).toContainText('Owner 30');
     await expect(panel(page)).toContainText('Projects on this page: 1');
     // Switching back restores the Chinese words rather than showing a raw key on either language.
-    await page.getByRole('button', { name: '中文' }).click();
+    await selectLocale(page, '中文');
     await expect(page.locator('html')).toHaveAttribute('lang', 'zh-CN');
     await expect(page.getByRole('heading', { name: '项目', exact: true })).toBeVisible();
     await expect(page.locator('#rows .row[data-key="101"]')).toContainText('已启用');
@@ -137,7 +138,7 @@ test('English 界面：项目管理员看到待接入分组、权限占位和没
       body.github_connection = { ...(body.github_connection || {}), pending_repositories: pendingRepositories };
       await route.fulfill({ response, json: body });
     });
-    await page.getByRole('button', { name: 'English' }).click();
+    await selectLocale(page, 'English');
     await expect(page.locator('html')).toHaveAttribute('lang', 'en');
     await expect(page.locator('#rows .project-list-row')).toHaveCount(2);
 
@@ -209,7 +210,7 @@ test('English 界面：已隐藏仓库视图的计数、徽章和恢复按钮', 
     const a = (await admin('/api/accounts')).value.accounts[0];
     h.store.run("INSERT INTO installed_repositories(account_id,repository_id,full_name,owner_id,owner_login,installed,hidden,synced_at) VALUES(?,'401','fixture/hidden','10','fixture',1,1,?)", a.id, new Date().toISOString());
     await signIn(page, h, 'administrator', password);
-    await page.getByRole('button', { name: 'English' }).click();
+    await selectLocale(page, 'English');
     await expect(page.locator('html')).toHaveAttribute('lang', 'en');
     // The hidden view is reached through the same checkbox the old project list used. Setting it here exercises the
     // render branch without adding a second visible control that the current shell deliberately hides.
@@ -252,7 +253,8 @@ test('English 界面：全局项目表的开关、预览、功能区与权限占
     await page.getByLabel('用户名', { exact: true }).fill('administrator');
     await page.getByLabel('密码', { exact: true }).fill(password);
     await page.getByRole('button', { name: '登录', exact: true }).click();
-    await page.getByRole('button', { name: 'English' }).click();
+    await expect(page.locator('#workspace')).toBeVisible();
+    await selectLocale(page, 'English');
     await expect(page.locator('html')).toHaveAttribute('lang', 'en');
 
     const table = page.locator('.global-project-table').first();

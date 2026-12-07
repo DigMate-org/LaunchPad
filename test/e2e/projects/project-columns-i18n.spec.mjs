@@ -1,6 +1,7 @@
 import { test, expect } from '@playwright/test';
 import { rmSync } from 'node:fs';
 import { harness, setup, account, repository } from '../../fixtures/helpers.mjs';
+import { selectLocale } from '../helpers/console-navigation.mjs';
 
 // #527 slice: the project-list column labels come from the dictionary, so an English console names its columns in
 // English. The list prints those labels two different ways: at 1440 it draws the real header; below 1280 the header is
@@ -42,7 +43,7 @@ test('English 界面：三个视口都显示英文列头，不横向溢出，ari
   try {
     await openProjects(page, h);
     const head = page.locator('#rows .project-table-head'), row = page.locator('#rows .project-list-row[data-key="101"]');
-    await page.getByRole('button', { name: 'English' }).click();
+    await selectLocale(page, 'English');
     await expect(page.locator('html')).toHaveAttribute('lang', 'en');
     await expect(page.locator('#rows .project-list-row')).toHaveCount(2);
 
@@ -97,10 +98,10 @@ test('zh-CN 界面：九个列头与稳定单元格 token 不变，切换回来�
     expect(await page.locator('#rows').innerText()).not.toContain('projects.columns.');
 
     await page.setViewportSize({ width: 1440, height: 900 });
-    await page.getByRole('button', { name: 'English' }).click();
+    await selectLocale(page, 'English');
     await expect(page.locator('html')).toHaveAttribute('lang', 'en');
     await expect(head.locator('.project-cell')).toHaveText(english);
-    await page.getByRole('button', { name: '中文' }).click();
+    await selectLocale(page, '中文');
     await expect(page.locator('html')).toHaveAttribute('lang', 'zh-CN');
     await expect(head.locator('.project-cell')).toHaveText(chinese);
     expect(await page.locator('#rows').innerText()).not.toContain('projects.columns.');
@@ -139,7 +140,7 @@ test('English 界面：全局设置的项目表（普通与已隐藏）列头也
     await expect(table.locator('.project-table-head .project-cell')).toHaveText(chinese);
     await expect(row.locator(':scope > .project-cell').first()).toHaveAttribute('data-col-label', '项目');
 
-    await page.getByRole('button', { name: 'English' }).click();
+    await selectLocale(page, 'English');
     await expect(page.locator('html')).toHaveAttribute('lang', 'en');
     await expect(table.locator('.global-project-row')).toHaveCount(2);
     const head = table.locator('.project-table-head');
@@ -176,7 +177,7 @@ test('English 界面：全局设置的项目表（普通与已隐藏）列头也
 
     // Switching back restores the Chinese words on both tables and never shows a raw key.
     await page.setViewportSize({ width: 1440, height: 900 });
-    await page.getByRole('button', { name: '中文' }).click();
+    await selectLocale(page, '中文');
     await expect(page.locator('html')).toHaveAttribute('lang', 'zh-CN');
     await expect(hiddenHead.locator('.project-cell')).toHaveText(['项目', '操作']);
     await page.getByRole('link', { name: '返回项目管理', exact: false }).click();
