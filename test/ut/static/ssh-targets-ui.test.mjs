@@ -1118,3 +1118,169 @@ test('custom private key upload/paste flow switches key source, validates files/
   assert.equal(putCall[2].private_key, plainOpenSsh);
   assert.equal(putCall[2].draft_key_token, undefined);
 });
+
+test('ssh target editor validates alias, address, jump and relay fields immediately on input/blur, blocks probe before invalid save, and maps invalid_ssh_target by field', async () => {
+  const sent = [];
+  let rejectAliasOnSave = false;
+  const draftToken = 'skd_' + 'v'.repeat(43);
+
+  const page = loadConsole(scripts, (method, path, body) => {
+    sent.push([method, path, body]);
+    if (method === 'GET' && path === '/api/ssh-targets') return [200, { targets: [] }];
+    if (method === 'GET' && path === '/api/nodes') return [200, { protocol_version: 1, nodes: [] }];
+    if (method === 'GET' && path === '/api/relay-binaries') return [200, { available: false, binaries: [] }];
+    if (method === 'POST' && path === '/api/ssh-targets/key-draft') {
+      return [201, {
+        draft_key_token: draftToken,
+        public_key: 'AAAAC3NzaC1lZDI1NTE5AAAAIValidateKey',
+        authorized_key: 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIValidateKey launchpad',
+        expires_in_seconds: 3600,
+      }];
+    }
+    if (method === 'POST' && path === '/api/ssh-targets') {
+      if (rejectAliasOnSave) {
+        rejectAliasOnSave = false;
+        return [400, { error: 'invalid_ssh_target', field: 'alias' }];
+      }
+      return [409, { error: 'ssh_alias_in_use' }];
+    }
+    return [404, { error: 'not_found' }];
+  });
+
+  page.run("me = { role: 'super_admin', csrf_token: 'csrf' }; location.hash = '#/settings/ssh-targets';");
+  await page.run('renderSettings(renderVersion)');
+
+  // Field-aware invalid_ssh_target mapping never blames address format when field is alias or another field.
+  assert.match(page.run("sshTargetErrorText({ code: 'invalid_ssh_target', field: 'alias' })"), /主机别名格式无效/);
+  assert.doesNotMatch(page.run("sshTargetErrorText({ code: 'invalid_ssh_target', field: 'alias' })"), /username@host:port/);
+  assert.match(page.run("sshTargetErrorText({ code: 'invalid_ssh_target', field: 'address' })"), /目标地址格式无效/);
+  assert.match(page.run("sshTargetErrorText({ code: 'invalid_ssh_target', field: 'jump_address' })"), /跳板主机地址格式无效/);
+  assert.match(page.run("sshTargetErrorText({ code: 'invalid_ssh_target', field: 'relay_node' })"), /反向中转节点/);
+  assert.match(page.run("sshTargetErrorText({ code: 'invalid_ssh_target', field: 'draft_key_token' })"), /草稿令牌/);
+  assert.match(page.run("sshTargetErrorText({ code: 'invalid_ssh_target' })"), /主机别名.*连接地址/);
+
+  // Address validator parity with backend parseSshAddress.
+  for (const good of [
+    'tester@10.0.1.25', 'tester@10.0.1.25:2222', 'deploy@lab.internal', 'root@[::1]',
+    'root@[2001:db8::1]:2222', 'alice@corp.com@10.0.0.5:2201', 'CORP\\ops@10.0.0.5',
+  ]) {
+    assert.equal(page.run(`sshValidateAddress(${JSON.stringify(good)}).ok`), true, `should accept ${good}`);
+  }
+  for (const bad of [
+    '10.0.0.1', '@10.0.0.1', 'user@', 'user@::1', 'user@[::1]:', 'user@[not-ipv6]:22',
+    'user@10.0.0.1:0', 'user@10.0.0.1:65536', 'user@10.0.0.1:022', 'user@10.0.0.1:abc',
+    'user@host name:22', 'user@[::1]extra', 'user@10.0.0.1:22:33',
+  ]) {
+    assert.equal(page.run(`sshValidateAddress(${JSON.stringify(bad)}).ok`), false, `should reject ${bad}`);
+  }
+
+  const card = page.$('settings-panel').querySelector('[data-testid=global-ssh-targets]');
+  buttonsOf(card, '新增全局主机')[0].click();
+  await settle();
+  const editor = card.querySelector('[data-testid=ssh-target-editor-form]');
+  const fieldByName = (tag, name) => editor.querySelectorAll(tag).find(el => el.name === name);
+  const fire = (el, type) => { for (const fn of el.listeners[type] || []) fn({}); };
+
+  const aliasInput = fieldByName('input', 'alias');
+  const aliasFb = editor.querySelector('[data-testid=ssh-alias-feedback]');
+  const addrInput = fieldByName('input', 'address');
+  const addrFb = editor.querySelector('[data-testid=ssh-address-feedback]');
+
+  // Initial state shows quiet format hint; blurring untouched empty alias does NOT flash a red error.
+  assert.match(aliasFb.textContent, /小写字母/);
+  assert.equal(aliasInput.getAttribute('aria-invalid'), null);
+  fire(aliasInput, 'blur');
+  assert.equal(aliasInput.getAttribute('aria-invalid'), null);
+
+  // Typing uppercase + underscore immediately flags inline error with actionable lowercase-hyphen suggestion.
+  aliasInput.value = 'My_Server';
+  fire(aliasInput, 'input');
+  assert.equal(aliasInput.getAttribute('aria-invalid'), 'true');
+  assert.match(aliasFb.textContent, /大写字母和下划线/);
+  assert.match(aliasFb.textContent, /my-server/);
+
+  // Clicking「测试连接并保存」with invalid alias stops client-side BEFORE calling /probe!
+  addrInput.value = 'ops@10.0.1.25:22';
+  fire(addrInput, 'input');
+  editor.querySelector('[data-testid=ssh-target-test-save-btn]').click();
+  await settle();
+  assert.equal(sent.some(([m, p]) => m === 'POST' && p === '/api/ssh-targets/probe'), false);
+  assert.equal(aliasInput.ownerFocus, true);
+
+  // Trailing dot waits until blur ("输入完之后"), then immediately surfaces inline error; fixing clears it immediately.
+  aliasInput.value = 'lab-01.';
+  fire(aliasInput, 'input');
+  fire(aliasInput, 'blur');
+  assert.equal(aliasInput.getAttribute('aria-invalid'), 'true');
+  assert.match(aliasFb.textContent, /点号（\.）结尾/);
+
+  aliasInput.value = 'lab-01';
+  fire(aliasInput, 'input');
+  assert.equal(aliasInput.getAttribute('aria-invalid'), null);
+  assert.match(aliasFb.textContent, /仅支持小写字母/);
+
+  // Invalid address (missing username) triggers immediately on blur with example, blocks probe, and clears on fix.
+  addrInput.value = '10.0.1.25:2222';
+  fire(addrInput, 'input');
+  assert.equal(addrInput.getAttribute('aria-invalid'), null, 'mid-typing address does not flash error before blur');
+  fire(addrInput, 'blur');
+  assert.equal(addrInput.getAttribute('aria-invalid'), 'true');
+  assert.match(addrFb.textContent, /缺少用户名/);
+  assert.match(addrFb.textContent, /ubuntu@10\.0\.1\.25:2222/);
+  editor.querySelector('[data-testid=ssh-target-test-save-btn]').click();
+  await settle();
+  assert.equal(sent.some(([m, p]) => m === 'POST' && p === '/api/ssh-targets/probe'), false);
+
+  addrInput.value = 'ops@10.0.1.25:2222';
+  fire(addrInput, 'input');
+  assert.equal(addrInput.getAttribute('aria-invalid'), null);
+
+  // Jump address validates on blur and clears cleanly when jump checkbox is unchecked.
+  const useJump = fieldByName('input', 'direct_use_jump');
+  useJump.checked = true;
+  fire(useJump, 'change');
+  const jumpInput = fieldByName('input', 'jump_address');
+  const jumpFb = editor.querySelector('[data-testid=ssh-jump-address-feedback]');
+  jumpInput.value = 'ops@::1';
+  fire(jumpInput, 'blur');
+  assert.equal(jumpInput.getAttribute('aria-invalid'), 'true');
+  assert.match(jumpFb.textContent, /方括号包裹/);
+  useJump.checked = false;
+  fire(useJump, 'change');
+  assert.equal(jumpInput.getAttribute('aria-invalid'), null);
+  assert.equal(jumpFb.hidden, true);
+
+  // Relay mode validates host/port/username on blur and clears hidden fields on mode switch.
+  editor.querySelector('[data-ssh-mode=relay]').click();
+  await settle();
+  const relayPanel = editor.querySelector('[data-testid=ssh-relay-panel]');
+  relayPanel.querySelector('[data-relay-scope=lan]').click();
+  const relayHostInput = fieldByName('input', 'relay_host');
+  const relayPortInput = fieldByName('input', 'relay_port');
+  relayHostInput.value = '192.168.1.50:22';
+  fire(relayHostInput, 'blur');
+  assert.equal(relayHostInput.getAttribute('aria-invalid'), 'true');
+  assert.match(editor.querySelector('[data-testid=ssh-relay-host-feedback]').textContent, /端口请填在「端口」栏/);
+  relayPortInput.value = '70000';
+  fire(relayPortInput, 'input');
+  assert.equal(relayPortInput.getAttribute('aria-invalid'), 'true');
+  assert.match(editor.querySelector('[data-testid=ssh-relay-port-feedback]').textContent, /1–65535/);
+  editor.querySelector('[data-ssh-mode=direct]').click();
+  assert.equal(relayHostInput.getAttribute('aria-invalid'), null);
+  assert.equal(relayPortInput.getAttribute('aria-invalid'), null);
+
+  // Backend fallback: server-returned invalid_ssh_target(field='alias') and ssh_alias_in_use both highlight alias with accurate hint.
+  rejectAliasOnSave = true;
+  editor.querySelector('[data-testid=ssh-target-save-btn]').click();
+  await settle();
+  assert.equal(aliasInput.getAttribute('aria-invalid'), 'true');
+  assert.match(aliasFb.textContent, /主机别名格式无效/);
+  assert.match(textOf(editor), /主机别名格式无效/);
+
+  aliasInput.value = 'dup-box';
+  fire(aliasInput, 'input');
+  editor.querySelector('[data-testid=ssh-target-save-btn]').click();
+  await settle();
+  assert.equal(aliasInput.getAttribute('aria-invalid'), 'true');
+  assert.match(aliasFb.textContent, /ssh_alias_in_use/);
+});

@@ -125,6 +125,11 @@ label.check{flex-direction:row;align-items:flex-start;gap:8px;font-size:var(--fo
 .ssh-inline-link{color:var(--color-brand);font-weight:600;text-underline-offset:3px}
 .ssh-targets-toolbar{margin:var(--space-3) 0}
 .ssh-target-status:empty{display:none}
+.ssh-field-group{display:flex;flex-direction:column;gap:var(--space-1);min-width:0}
+.ssh-field-feedback{margin:0;font-size:var(--font-size-1);line-height:var(--line-height-body);overflow-wrap:anywhere}
+.ssh-field-feedback[hidden]{display:none}
+.ssh-field-feedback.ssh-field-error{color:var(--color-danger)}
+.ssh-target-editor input[aria-invalid="true"]{border-color:var(--color-danger)}
 .ssh-targets-section{margin-top:var(--space-4);padding-top:var(--space-4);border-top:1px solid var(--color-border);min-width:0}
 .ssh-targets-section:first-child{margin-top:var(--space-3);padding-top:0;border-top:0}
 .ssh-targets-subhead{margin-bottom:var(--space-2)}

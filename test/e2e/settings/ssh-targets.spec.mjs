@@ -814,8 +814,30 @@ test('SSH custom private key upload, passphrase decryption, separate jump key, e
     await expect(editor.getByTestId('ssh-custom-key-card')).toBeVisible();
     await expect(editor.getByTestId('ssh-draft-pubkey-box')).toHaveCount(0);
 
-    await editor.getByLabel('主机别名', { exact: true }).fill('custom-ed');
-    await editor.getByLabel('目标地址（username@ip:port）', { exact: true }).fill(`tester@127.0.0.1:${sshServer.port}`);
+    // Instant inline validation on alias & address: invalid alias shows actionable hint right away and blocks probe;
+    // invalid address shows inline error immediately on blur; fixing both clears errors cleanly.
+    const aliasInput = editor.getByLabel('主机别名', { exact: true });
+    const addrInput = editor.getByLabel('目标地址（username@ip:port）', { exact: true });
+    await aliasInput.fill('Custom_ED');
+    await expect(aliasInput).toHaveAttribute('aria-invalid', 'true');
+    await expect(editor.getByTestId('ssh-alias-feedback')).toContainText('custom-ed');
+    await addrInput.fill(`127.0.0.1:${sshServer.port}`);
+    await addrInput.blur();
+    await expect(addrInput).toHaveAttribute('aria-invalid', 'true');
+    await expect(editor.getByTestId('ssh-address-feedback')).toContainText('缺少用户名');
+    for (const vp of [{ width: 1440, height: 960 }, { width: 390, height: 844 }]) {
+      await page.setViewportSize(vp);
+      expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1),
+        `inline validation error overflow (${vp.width}px)`).toBe(true);
+      expect(await checkContrast(page, '[data-testid="global-ssh-targets"]'),
+        `inline validation error contrast (${vp.width}px)`).toEqual([]);
+    }
+    await page.setViewportSize({ width: 1440, height: 960 });
+
+    await aliasInput.fill('custom-ed');
+    await expect(aliasInput).not.toHaveAttribute('aria-invalid', 'true');
+    await addrInput.fill(`tester@127.0.0.1:${sshServer.port}`);
+    await expect(addrInput).not.toHaveAttribute('aria-invalid', 'true');
     await editor.getByTestId('ssh-private-key-file').setInputFiles(encEdPath);
     await expect(editor.getByTestId('ssh-private-key-file-status')).toContainText('id_ed25519');
     await expect(editor.getByTestId('ssh-private-key-file-status')).toContainText('检测到加密私钥');

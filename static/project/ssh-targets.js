@@ -10,7 +10,7 @@ const sshErrorHints = {
   ssh_private_key_passphrase_required: '该私钥已设置口令保护，请在「私钥口令」栏输入对应口令（passphrase）后重试（ssh_private_key_passphrase_required）。',
   ssh_private_key_passphrase_invalid: '私钥口令不正确，无法解密私钥，请核对口令后重试（ssh_private_key_passphrase_invalid）。',
   ssh_credential_invalid: '已保存的 SSH 私钥凭据无效或无法解析，请重新上传私钥或重新生成系统密钥（ssh_credential_invalid）。',
-  invalid_ssh_target: '配置格式无效：地址请使用 username@host:port（省略 :port 默认 22，IPv6 请用 [::1] 包裹）（invalid_ssh_target）。',
+  invalid_ssh_target: '主机配置格式无效：请检查主机别名（小写字母/数字/连字符/点）与连接地址（username@host:port，省略 :port 默认 22，IPv6 请用 [::1] 包裹）（invalid_ssh_target）。',
   ssh_password_not_supported: '为确保安全，仅支持 SSH 密钥认证，不支持密码登录（ssh_password_not_supported）。',
   ssh_probe_required: '请先通过连接测试并确认主机公钥指纹（ssh_probe_required）。',
   ssh_probe_invalid: '连接测试确认票据已过期或已使用，请重新点击「测试连接」并确认指纹（ssh_probe_invalid）。',
@@ -1255,10 +1255,273 @@ function sshRelayDownloadSection(initialOptions = {}) {
   };
 }
 
+const sshInvalidTargetFieldHints = {
+  alias: '主机别名格式无效：须以小写字母（a-z）或数字（0-9）开头，仅支持小写字母、数字、连字符（-）和点（.），长度 1–120，不能包含连续点号（..）或以点号结尾（如 board-01）（invalid_ssh_target）。',
+  address: '目标地址格式无效：请使用 username@host:port（省略 :port 默认 22，IPv6 请用 [::1] 包裹，端口 1–65535）（invalid_ssh_target）。',
+  jump_address: '跳板主机地址格式无效：请使用 username@host:port（省略 :port 默认 22，IPv6 请用 [::1] 包裹，端口 1–65535）（invalid_ssh_target）。',
+  relay_node: '反向中转节点 ID 格式无效，请重新选择有效的反向中转节点（invalid_ssh_target）。',
+  private_key_passphrase: '私钥口令格式无效（invalid_ssh_target）。',
+  jump_private_key_passphrase: '跳板机私钥口令格式无效（invalid_ssh_target）。',
+  jump_private_key: '未启用跳板机时不能提供跳板机私钥（invalid_ssh_target）。',
+  reuse_target_key_for_jump: '跳板机共用私钥选项格式无效（invalid_ssh_target）。',
+  regenerate_key: '重新生成密钥参数格式无效（invalid_ssh_target）。',
+  allow_untrusted_pr: '不可信 PR 权限选项格式无效（invalid_ssh_target）。',
+  target_id: '目标主机 ID 格式无效（invalid_ssh_target）。',
+  draft_key_token: '预生成密钥草稿令牌格式无效，请刷新页面或重新生成公钥后重试（invalid_ssh_target）。',
+};
+
+const sshAliasPattern = /^[a-z0-9][a-z0-9.-]*$/;
+const sshHostnamePattern = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)*[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i;
+const sshUsernamePattern = /^[a-z0-9_][a-z0-9_.@\\-]*$/i;
+const sshPortPattern = /^[1-9]\d{0,4}$/;
+const sshIpv4Pattern = /^(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}$/;
+
+function sshIsValidIpv4(host) {
+  return sshIpv4Pattern.test(host);
+}
+
+function sshIsValidIpv6(host) {
+  if (!host || !host.includes(':')) return false;
+  const pct = host.indexOf('%');
+  const addr = pct >= 0 ? host.slice(0, pct) : host;
+  const zone = pct >= 0 ? host.slice(pct + 1) : '';
+  if (pct >= 0 && (!zone || /[\s\0[\]]/.test(zone))) return false;
+  if (!/^[0-9a-fA-F:.]+$/.test(addr)) return false;
+  try {
+    const u = new URL(`http://[${addr}]`);
+    return u.hostname.startsWith('[') && u.hostname.endsWith(']');
+  } catch {
+    return false;
+  }
+}
+
+function sshValidateAlias(raw) {
+  const value = String(raw ?? '').trim();
+  if (!value) return { ok: false, empty: true, message: '请填写主机别名。' };
+  if (value.length > 120) return { ok: false, immediate: true, message: '主机别名不能超过 120 个字符。' };
+  if (/[\s\0]/.test(value)) {
+    return { ok: false, immediate: true, message: '主机别名不能包含空格，仅支持小写字母（a-z）、数字（0-9）、连字符（-）和点（.），如 board-01。' };
+  }
+  if (value.includes('..')) {
+    return { ok: false, immediate: true, message: '主机别名不能包含连续点号（..）。' };
+  }
+  if (/^[.-]/.test(value)) {
+    return { ok: false, immediate: true, message: '主机别名须以小写字母（a-z）或数字（0-9）开头（不能以 - 或 . 开头）。' };
+  }
+  if (/[A-Z]/.test(value) && /_/.test(value) && /^[A-Za-z0-9._-]+$/.test(value)) {
+    const candidate = value.toLowerCase().replace(/_/g, '-');
+    const hint = sshAliasPattern.test(candidate) && !candidate.endsWith('.') && !candidate.includes('..') ? `（可改为 ${candidate}）` : '';
+    return { ok: false, immediate: true, message: `主机别名不支持大写字母和下划线（_），仅支持小写字母（a-z）、数字（0-9）、连字符（-）和点（.）${hint}。` };
+  }
+  if (/[A-Z]/.test(value) && /^[A-Za-z0-9.-]+$/.test(value)) {
+    const lower = value.toLowerCase();
+    const hint = sshAliasPattern.test(lower) && !lower.endsWith('.') && !lower.includes('..') ? `（可改为 ${lower}）` : '';
+    return { ok: false, immediate: true, message: `主机别名不能包含大写字母，仅支持小写字母（a-z）、数字（0-9）、连字符（-）和点（.）${hint}。` };
+  }
+  if (/_/.test(value) && /^[a-z0-9._-]+$/.test(value)) {
+    const dashed = value.replace(/_/g, '-');
+    const hint = sshAliasPattern.test(dashed) && !dashed.endsWith('.') && !dashed.includes('..') ? `（可改为 ${dashed}）` : '';
+    return { ok: false, immediate: true, message: `主机别名不支持下划线（_），仅支持小写字母（a-z）、数字（0-9）、连字符（-）和点（.）${hint}。` };
+  }
+  if (!sshAliasPattern.test(value)) {
+    return { ok: false, immediate: true, message: '主机别名格式无效：须以小写字母或数字开头，仅支持小写字母（a-z）、数字（0-9）、连字符（-）和点（.），不支持大写字母、下划线、空格或中文（如 board-01）。' };
+  }
+  if (value.endsWith('.')) {
+    return { ok: false, immediate: false, message: '主机别名不能以点号（.）结尾。' };
+  }
+  return { ok: true, value };
+}
+
+function sshValidateUsername(raw, label = 'SSH 登录用户名') {
+  const value = String(raw ?? '').trim();
+  if (!value) return { ok: false, empty: true, message: `请填写${label}。` };
+  if (value.length > 128) return { ok: false, immediate: true, message: `${label}不能超过 128 个字符。` };
+  if (/[\s\0]/.test(value)) return { ok: false, immediate: true, message: `${label}不能包含空格或控制字符。` };
+  if (!sshUsernamePattern.test(value)) {
+    return { ok: false, immediate: true, message: `${label}格式无效：须以字母、数字或下划线开头，仅支持字母、数字及 _ . @ \\ -。` };
+  }
+  return { ok: true, value };
+}
+
+function sshValidateHost(raw, label = '目标机器地址') {
+  const trimmed = String(raw ?? '').trim();
+  if (!trimmed) return { ok: false, empty: true, message: `请填写${label}（IP 或主机名）。` };
+  if (/[\s\0]/.test(trimmed)) return { ok: false, immediate: true, message: `${label}不能包含空格。` };
+  const bare = trimmed.startsWith('[') && trimmed.endsWith(']') ? trimmed.slice(1, -1) : trimmed;
+  if (!bare) return { ok: false, message: `${label}格式无效，请填写有效的 IPv4、域名或 IPv6 地址。` };
+  if (bare.includes(':')) {
+    if (!sshIsValidIpv6(bare)) {
+      return { ok: false, message: `${label}格式无效：若含端口请填在「端口」栏；若为 IPv6 请填写有效的 IPv6 地址。` };
+    }
+    return { ok: true, host: bare };
+  }
+  if (bare.includes('[') || bare.includes(']')) {
+    return { ok: false, immediate: true, message: `${label}格式无效，方括号 [ ] 仅用于包裹 IPv6 地址。` };
+  }
+  if (sshIsValidIpv4(bare) || (bare.length <= 253 && sshHostnamePattern.test(bare))) {
+    return { ok: true, host: bare };
+  }
+  return { ok: false, message: `${label}格式无效：请填写有效的 IPv4（如 192.168.1.50）、域名（如 board-01.local）或 IPv6 地址。` };
+}
+
+function sshValidatePort(raw, label = 'SSH 端口') {
+  const text = String(raw ?? '').trim() || '22';
+  if (!sshPortPattern.test(text)) {
+    return { ok: false, immediate: true, message: `${label}须为 1–65535 之间的正整数（不能含前导 0，默认 22）。` };
+  }
+  const port = Number(text);
+  if (!Number.isSafeInteger(port) || port < 1 || port > 65535) {
+    return { ok: false, immediate: true, message: `${label}须在 1–65535 之间（默认 22）。` };
+  }
+  return { ok: true, port };
+}
+
+function sshValidateAddress(raw, label = '目标地址') {
+  const trimmed = String(raw ?? '').trim();
+  if (!trimmed) return { ok: false, empty: true, message: `请填写${label}（username@host:port）。` };
+  if (trimmed.length > 400) return { ok: false, immediate: true, message: `${label}不能超过 400 个字符。` };
+  if (/[\s\0]/.test(trimmed)) {
+    return { ok: false, immediate: true, message: `${label}不能包含空格，请使用 username@host:port 格式（如 ops@10.0.1.25:22）。` };
+  }
+  const at = trimmed.lastIndexOf('@');
+  if (at < 0) {
+    const candidate = trimmed.length <= 48 && /^[\w.:\[\]-]+$/.test(trimmed) && sshValidateAddress(`ubuntu@${trimmed}`, label).ok
+      ? `ubuntu@${trimmed}`
+      : 'ubuntu@10.0.1.25';
+    return { ok: false, message: `${label}缺少用户名：请使用 username@host:port 格式（省略 :port 默认 22，如 ${candidate}）。` };
+  }
+  if (at === 0) {
+    return { ok: false, message: `${label}缺少「@」前的登录用户名，请使用 username@host:port 格式。` };
+  }
+  if (at >= trimmed.length - 1) {
+    return { ok: false, message: `${label}缺少「@」后的主机地址，请使用 username@host:port 格式。` };
+  }
+  const username = trimmed.slice(0, at);
+  if (username.length > 128 || !sshUsernamePattern.test(username)) {
+    return { ok: false, message: `${label}中的用户名「${username.slice(0, 32)}」格式无效：须以字母、数字或下划线开头。` };
+  }
+  const hostPort = trimmed.slice(at + 1);
+  let host = '';
+  let port = 22;
+  if (hostPort.startsWith('[')) {
+    const close = hostPort.indexOf(']');
+    if (close < 2) {
+      return { ok: false, message: `${label}中的 IPv6 地址缺少闭合括号 ]，请使用 username@[::1]:22 格式。` };
+    }
+    host = hostPort.slice(1, close);
+    if (!sshIsValidIpv6(host)) {
+      return { ok: false, message: `${label}中的 IPv6 地址格式无效，请检查 [ ] 内地址。` };
+    }
+    const rest = hostPort.slice(close + 1);
+    if (rest.length > 0) {
+      if (!rest.startsWith(':')) {
+        return { ok: false, message: `${label}在 ] 后仅支持 :port 端口，如 ${username}@[${host}]:22。` };
+      }
+      const portText = rest.slice(1);
+      if (!sshPortPattern.test(portText) || Number(portText) < 1 || Number(portText) > 65535) {
+        return { ok: false, message: `${label}中的端口无效：须为 1–65535 之间的正整数（不能含前导 0，省略默认 22）。` };
+      }
+      port = Number(portText);
+    }
+  } else {
+    if (hostPort.includes('[') || hostPort.includes(']')) {
+      return { ok: false, message: `${label}中的方括号仅用于包裹 IPv6 地址，如 username@[::1]:22。` };
+    }
+    const parts = hostPort.split(':');
+    if (parts.length > 2) {
+      return { ok: false, message: `${label}包含多个冒号：若为 IPv6 请用方括号包裹，如 ${username}@[::1]:22。` };
+    }
+    host = parts[0];
+    if (parts.length === 2) {
+      const portText = parts[1];
+      if (!sshPortPattern.test(portText) || Number(portText) < 1 || Number(portText) > 65535) {
+        return { ok: false, message: `${label}中的端口无效：须为 1–65535 之间的正整数（不能含前导 0，省略默认 22）。` };
+      }
+      port = Number(portText);
+    }
+    if (!sshIsValidIpv4(host) && (host.length > 253 || !sshHostnamePattern.test(host))) {
+      return { ok: false, message: `${label}中的主机名或 IP 格式无效：请填写有效的 IPv4、域名或 [IPv6]（如 ${username}@10.0.1.25:22）。` };
+    }
+  }
+  return { ok: true, username, host, port };
+}
+
+function sshFieldWrap(labelText, control, { hintText = '', feedbackTestId = '' } = {}) {
+  const wrap = element('div', '', 'ssh-field-group');
+  const labelEl = field(labelText, control);
+  const feedback = element('p', hintText, 'ssh-field-feedback muted');
+  if (feedbackTestId) {
+    feedback.dataset.testid = feedbackTestId;
+    feedback.id = `${feedbackTestId}-msg`;
+    control.setAttribute('aria-describedby', feedback.id);
+  }
+  feedback.hidden = !hintText;
+  wrap.append(labelEl, feedback);
+  return {
+    wrap,
+    labelEl,
+    feedback,
+    setError(msg) {
+      if (msg) {
+        control.setAttribute('aria-invalid', 'true');
+        feedback.className = 'ssh-field-feedback ssh-field-error';
+        feedback.setAttribute('role', 'alert');
+        feedback.textContent = msg;
+        feedback.hidden = false;
+      } else {
+        control.removeAttribute('aria-invalid');
+        feedback.className = 'ssh-field-feedback muted';
+        feedback.removeAttribute('role');
+        feedback.textContent = hintText;
+        feedback.hidden = !hintText;
+      }
+    },
+  };
+}
+
+function sshBindLiveValidation(control, fieldWrap, validateFn) {
+  let showingError = false;
+  const apply = (requireNonEmpty, onlyImmediate) => {
+    const res = validateFn(control.value);
+    if (res.ok) {
+      showingError = false;
+      fieldWrap.setError('');
+      return res;
+    }
+    if (res.empty) {
+      if (requireNonEmpty) {
+        showingError = true;
+        fieldWrap.setError(res.message);
+        return res;
+      }
+      showingError = false;
+      fieldWrap.setError('');
+      return res;
+    }
+    if (onlyImmediate && !res.immediate && !showingError) {
+      return res;
+    }
+    showingError = true;
+    fieldWrap.setError(res.message);
+    return res;
+  };
+  control.addEventListener('input', () => { apply(false, true); });
+  control.addEventListener('change', () => { apply(false, false); });
+  control.addEventListener('blur', () => { apply(false, false); });
+  return {
+    validate: (requireNonEmpty = true) => apply(requireNonEmpty, false),
+    clear: () => { showingError = false; fieldWrap.setError(''); },
+    setExternalError: msg => { showingError = Boolean(msg); fieldWrap.setError(msg || ''); },
+  };
+}
+
 function sshTargetErrorText(err) {
   const code = String(err?.code || err?.message || '');
-  const field = String(err?.field || '');
-  if (field === 'jump_private_key' || field === 'jump_private_key_passphrase') {
+  const fieldName = String(err?.field || '');
+  if (code === 'invalid_ssh_target' && fieldName && sshInvalidTargetFieldHints[fieldName]) {
+    return sshInvalidTargetFieldHints[fieldName];
+  }
+  if (fieldName === 'jump_private_key' || fieldName === 'jump_private_key_passphrase') {
     if (code === 'ssh_private_key_passphrase_required') {
       return '跳板机私钥已设置口令保护，请在「跳板机私钥口令」栏输入对应口令（passphrase）后重试（ssh_private_key_passphrase_required）。';
     }
@@ -1268,12 +1531,6 @@ function sshTargetErrorText(err) {
     if (code === 'invalid_ssh_credential') {
       return '跳板机私钥格式无效或不受支持：请提供有效的 OpenSSH、PKCS#8、RSA、ECDSA（P-256/P-384/P-521）或 Ed25519 私钥（不支持公钥、DSA 或 PuTTY .ppk）（invalid_ssh_credential）。';
     }
-    if (code === 'invalid_ssh_target' && field === 'jump_private_key_passphrase') {
-      return '跳板机私钥口令格式无效（invalid_ssh_target）。';
-    }
-  }
-  if (code === 'invalid_ssh_target' && field === 'private_key_passphrase') {
-    return '私钥口令格式无效（invalid_ssh_target）。';
   }
   return sshErrorHints[code] || readErrorText(err);
 }
@@ -1677,6 +1934,7 @@ function sshTargetEditorForm({
 }) {
   const form = element('form', '', 'project-form ssh-target-editor');
   form.dataset.testid = 'ssh-target-editor-form';
+  form.noValidate = true;
 
   const initialAddress = sshTargetAddressText(target);
   const initialParsed = sshRelayParseAddressParts(initialAddress);
@@ -1786,8 +2044,13 @@ function sshTargetEditorForm({
   modeWrap.append(modeLabel, modeSwitch);
 
   // Shared host alias
-  const alias = input('alias', target?.alias ?? '', { required: true, placeholder: '如 board-01 或 office-mac' });
-  const aliasField = field('主机别名', alias);
+  const alias = input('alias', target?.alias ?? '', { required: true, spellcheck: false, autocomplete: 'off', placeholder: '如 board-01 或 office-mac' });
+  const aliasGroup = sshFieldWrap('主机别名', alias, {
+    hintText: '仅支持小写字母、数字、连字符（-）和点（.），须以字母或数字开头。',
+    feedbackTestId: 'ssh-alias-feedback',
+  });
+  const aliasField = aliasGroup.wrap;
+  const aliasCheck = sshBindLiveValidation(alias, aliasGroup, sshValidateAlias);
 
   // Direct mode controls
   const address = input('address', initialAddress, {
@@ -1796,8 +2059,13 @@ function sshTargetEditorForm({
     autocomplete: 'off',
     placeholder: '如 tester@10.0.1.25:22 或 deploy@[::1]:2222',
   });
-  const addressField = field('目标地址（username@ip:port）', address);
-  const directAddressHint = note('省略 :port 时默认端口 22，兼容 IPv4、域名与 [IPv6]。容器内仅暴露别名，统一经控制面隧道连接，不暴露真实地址。');
+  const addressGroup = sshFieldWrap('目标地址（username@ip:port）', address, {
+    hintText: '省略 :port 默认 22，兼容 IPv4、域名与 [IPv6]。',
+    feedbackTestId: 'ssh-address-feedback',
+  });
+  const addressField = addressGroup.wrap;
+  const addressCheck = sshBindLiveValidation(address, addressGroup, raw => sshValidateAddress(raw, '目标地址'));
+  const directAddressHint = note('容器内仅暴露别名，统一经控制面隧道连接，不暴露真实地址。');
 
   const directUseJumpWrap = checkbox('direct_use_jump', Boolean(initialJumpAddress && !initialRelayNode), '需要经过跳板机连接');
   const directUseJump = directUseJumpWrap.querySelector('input');
@@ -1806,10 +2074,14 @@ function sshTargetEditorForm({
     autocomplete: 'off',
     placeholder: '如 ops@bastion.internal:22',
   });
+  const jumpAddressGroup = sshFieldWrap('跳板主机地址（username@ip:port）', jumpAddress, {
+    feedbackTestId: 'ssh-jump-address-feedback',
+  });
+  const jumpAddressCheck = sshBindLiveValidation(jumpAddress, jumpAddressGroup, raw => sshValidateAddress(raw, '跳板主机地址'));
   const directJumpNote = note('');
   const directJumpBox = element('div', '', 'ssh-jump-group');
   directJumpBox.append(
-    field('跳板主机地址（username@ip:port）', jumpAddress),
+    jumpAddressGroup.wrap,
     directJumpNote,
   );
 
@@ -1923,7 +2195,11 @@ function sshTargetEditorForm({
     autocomplete: 'off',
     placeholder: '如 192.168.1.50 或 board-01.local',
   });
-  const relayHostField = field('目标机器地址（局域网 IP / 主机名）', relayHost);
+  const relayHostGroup = sshFieldWrap('目标机器地址（局域网 IP / 主机名）', relayHost, {
+    feedbackTestId: 'ssh-relay-host-feedback',
+  });
+  const relayHostField = relayHostGroup.wrap;
+  const relayHostCheck = sshBindLiveValidation(relayHost, relayHostGroup, raw => sshValidateHost(raw, '目标机器地址'));
 
   const relayPort = input('relay_port', initialRelayPort, {
     type: 'number',
@@ -1932,7 +2208,11 @@ function sshTargetEditorForm({
     step: 1,
     placeholder: '22',
   });
-  const relayPortField = field('SSH 端口', relayPort);
+  const relayPortGroup = sshFieldWrap('SSH 端口', relayPort, {
+    feedbackTestId: 'ssh-relay-port-feedback',
+  });
+  const relayPortField = relayPortGroup.wrap;
+  const relayPortCheck = sshBindLiveValidation(relayPort, relayPortGroup, raw => sshValidatePort(raw, 'SSH 端口'));
 
   const relayUsername = input('relay_username', initialRelayUsername, {
     required: mode === 'relay',
@@ -1940,7 +2220,11 @@ function sshTargetEditorForm({
     autocomplete: 'off',
     placeholder: '如 ubuntu、root 或 macOS 用户名',
   });
-  const relayUsernameField = field('SSH 登录用户名', relayUsername);
+  const relayUsernameGroup = sshFieldWrap('SSH 登录用户名', relayUsername, {
+    feedbackTestId: 'ssh-relay-username-feedback',
+  });
+  const relayUsernameField = relayUsernameGroup.wrap;
+  const relayUsernameCheck = sshBindLiveValidation(relayUsername, relayUsernameGroup, raw => sshValidateUsername(raw, 'SSH 登录用户名'));
 
   const relayTargetGrid = element('div', '', 'field-grid');
   const relayScopeHint = note('');
@@ -1953,6 +2237,10 @@ function sshTargetEditorForm({
     autocomplete: 'off',
     placeholder: '如 192.168.1.10',
   });
+  const relayJumpHostGroup = sshFieldWrap('跳板机地址（IP / 主机名）', relayJumpHost, {
+    feedbackTestId: 'ssh-relay-jump-host-feedback',
+  });
+  const relayJumpHostCheck = sshBindLiveValidation(relayJumpHost, relayJumpHostGroup, raw => sshValidateHost(raw, '跳板机地址'));
   const relayJumpPort = input('relay_jump_port', String(initialJumpParsed?.port ?? 22), {
     type: 'number',
     min: 1,
@@ -1960,17 +2248,25 @@ function sshTargetEditorForm({
     step: 1,
     placeholder: '22',
   });
+  const relayJumpPortGroup = sshFieldWrap('跳板机端口', relayJumpPort, {
+    feedbackTestId: 'ssh-relay-jump-port-feedback',
+  });
+  const relayJumpPortCheck = sshBindLiveValidation(relayJumpPort, relayJumpPortGroup, raw => sshValidatePort(raw, '跳板机端口'));
   const relayJumpUser = input('relay_jump_username', initialJumpParsed?.username || '', {
     spellcheck: false,
     autocomplete: 'off',
     placeholder: '如 ops',
   });
+  const relayJumpUserGroup = sshFieldWrap('跳板机用户名', relayJumpUser, {
+    feedbackTestId: 'ssh-relay-jump-username-feedback',
+  });
+  const relayJumpUserCheck = sshBindLiveValidation(relayJumpUser, relayJumpUserGroup, raw => sshValidateUsername(raw, '跳板机用户名'));
   const relayJumpBox = element('div', '', 'ssh-jump-group');
   const relayJumpGrid = element('div', '', 'field-grid');
   relayJumpGrid.append(
-    field('跳板机地址（IP / 主机名）', relayJumpHost),
-    field('跳板机端口', relayJumpPort),
-    field('跳板机用户名', relayJumpUser),
+    relayJumpHostGroup.wrap,
+    relayJumpPortGroup.wrap,
+    relayJumpUserGroup.wrap,
   );
   const relayJumpNote = note('');
   relayJumpBox.append(
@@ -2360,26 +2656,36 @@ function sshTargetEditorForm({
 
     // Validate LAN target / jump inputs before generating command so the command is immediately complete & accurate.
     if (relayTargetScope === 'lan') {
-      const hVal = relayHost.value.trim();
-      if (!hVal || /[\s\0]/.test(hVal)) {
-        sshTargetAnnounce(relayPanelStatus, '请先填写要连接的局域网目标机器 IP 或主机名，再生成完整命令。', true);
+      const hostRes = relayHostCheck.validate(true);
+      if (!hostRes.ok) {
+        sshTargetAnnounce(relayPanelStatus, hostRes.message, true);
         relayHost.focus();
         return;
       }
       if (relayUseJump.checked) {
-        const jh = relayJumpHost.value.trim();
-        const ju = relayJumpUser.value.trim();
-        const jp = Number(relayJumpPort.value.trim() || '22');
-        if (!jh || !ju || !Number.isSafeInteger(jp) || jp < 1 || jp > 65535) {
-          sshTargetAnnounce(relayPanelStatus, '请完整填写局域网跳板机的地址、端口与用户名，再生成完整命令。', true);
-          (!jh ? relayJumpHost : !ju ? relayJumpUser : relayJumpPort).focus();
+        const jhRes = relayJumpHostCheck.validate(true);
+        if (!jhRes.ok) {
+          sshTargetAnnounce(relayPanelStatus, jhRes.message, true);
+          relayJumpHost.focus();
+          return;
+        }
+        const jpRes = relayJumpPortCheck.validate(true);
+        if (!jpRes.ok) {
+          sshTargetAnnounce(relayPanelStatus, jpRes.message, true);
+          relayJumpPort.focus();
+          return;
+        }
+        const juRes = relayJumpUserCheck.validate(true);
+        if (!juRes.ok) {
+          sshTargetAnnounce(relayPanelStatus, juRes.message, true);
+          relayJumpUser.focus();
           return;
         }
       }
     }
-    const pNum = Number(relayPort.value.trim() || '22');
-    if (!Number.isSafeInteger(pNum) || pNum < 1 || pNum > 65535) {
-      sshTargetAnnounce(relayPanelStatus, 'SSH 端口须为 1–65535 之间的整数。', true);
+    const portRes = relayPortCheck.validate(true);
+    if (!portRes.ok) {
+      sshTargetAnnounce(relayPanelStatus, portRes.message, true);
       relayPort.focus();
       return;
     }
@@ -2592,20 +2898,16 @@ function sshTargetEditorForm({
     : null);
 
   const composeRelayAddress = () => {
-    const u = relayUsername.value.trim();
-    const rawHost = effectiveRelayHost();
-    const bareHost = rawHost.startsWith('[') && rawHost.endsWith(']') ? rawHost.slice(1, -1) : rawHost;
-    const rawPort = relayPort.value.trim() || '22';
-    const portNum = Number(rawPort);
-    if (!u) return { ok: false, field: 'username', message: '请填写 SSH 登录用户名。' };
-    if (!bareHost || /[\s\0]/.test(bareHost)) {
-      return { ok: false, field: 'host', message: '请填写有效的局域网目标机器 IP 或主机名。' };
-    }
-    if (!Number.isSafeInteger(portNum) || portNum < 1 || portNum > 65535) {
-      return { ok: false, field: 'port', message: 'SSH 端口须为 1–65535 之间的整数（默认 22）。' };
-    }
-    const formattedHost = bareHost.includes(':') ? `[${bareHost}]` : bareHost;
-    return { ok: true, address: `${u}@${formattedHost}:${portNum}` };
+    const userRes = relayUsernameCheck.validate(true);
+    if (!userRes.ok) return { ok: false, field: 'username', message: userRes.message };
+    const hostRes = relayTargetScope === 'local'
+      ? { ok: true, host: '127.0.0.1' }
+      : relayHostCheck.validate(true);
+    if (!hostRes.ok) return { ok: false, field: 'host', message: hostRes.message };
+    const portRes = relayPortCheck.validate(true);
+    if (!portRes.ok) return { ok: false, field: 'port', message: portRes.message };
+    const formattedHost = hostRes.host.includes(':') ? `[${hostRes.host}]` : hostRes.host;
+    return { ok: true, address: `${userRes.value}@${formattedHost}:${portRes.port}` };
   };
 
   const syncKeySection = () => {
@@ -3054,6 +3356,12 @@ function sshTargetEditorForm({
   function setRelayScope(nextScope) {
     if (relayTargetScope === nextScope) return;
     relayTargetScope = nextScope;
+    if (nextScope === 'local') {
+      relayHostCheck.clear();
+      relayJumpHostCheck.clear();
+      relayJumpPortCheck.clear();
+      relayJumpUserCheck.clear();
+    }
     syncFormState();
   }
 
@@ -3187,6 +3495,17 @@ function sshTargetEditorForm({
       const parsed = sshRelayParseAddressParts(address.value);
       if (parsed?.username) relayUsername.value = parsed.username;
     }
+    if (nextMode === 'relay') {
+      addressCheck.clear();
+      jumpAddressCheck.clear();
+    } else {
+      relayHostCheck.clear();
+      relayPortCheck.clear();
+      relayUsernameCheck.clear();
+      relayJumpHostCheck.clear();
+      relayJumpPortCheck.clear();
+      relayJumpUserCheck.clear();
+    }
     mode = nextMode;
     sshTargetAnnounce(formStatus, '', false);
     syncFormState();
@@ -3201,12 +3520,16 @@ function sshTargetEditorForm({
     }
   }
 
+  const onCoreFieldEdit = () => {
+    sshTargetAnnounce(formStatus, '', false);
+    syncFormState();
+  };
   for (const ctrl of [
     alias, address, jumpAddress, relayUsername, relayHost, relayPort,
     relayJumpHost, relayJumpPort, relayJumpUser,
   ]) {
-    ctrl.addEventListener('input', syncFormState);
-    ctrl.addEventListener('change', syncFormState);
+    ctrl.addEventListener('input', onCoreFieldEdit);
+    ctrl.addEventListener('change', onCoreFieldEdit);
   }
   const onPolicyControlEdit = () => {
     const selected = relaySource === 'existing' ? (relayNodes.find(n => n.id === selectedRelayId) || null) : null;
@@ -3220,8 +3543,18 @@ function sshTargetEditorForm({
     ctrl.addEventListener('input', onPolicyControlEdit);
     ctrl.addEventListener('change', onPolicyControlEdit);
   }
-  directUseJump.addEventListener('change', syncFormState);
-  relayUseJump.addEventListener('change', syncFormState);
+  directUseJump.addEventListener('change', () => {
+    if (!directUseJump.checked) jumpAddressCheck.clear();
+    syncFormState();
+  });
+  relayUseJump.addEventListener('change', () => {
+    if (!relayUseJump.checked) {
+      relayJumpHostCheck.clear();
+      relayJumpPortCheck.clear();
+      relayJumpUserCheck.clear();
+    }
+    syncFormState();
+  });
   noDefaultLoopbackCheckbox.addEventListener('change', onPolicyControlEdit);
   clearAllowTargetsCheckbox.addEventListener('change', onPolicyControlEdit);
 
@@ -3244,12 +3577,13 @@ function sshTargetEditorForm({
   }
 
   const validateFormInputs = () => {
-    const aliasVal = alias.value.trim();
-    if (!aliasVal) {
-      sshTargetAnnounce(formStatus, '请填写主机别名。', true);
+    const aliasRes = aliasCheck.validate(true);
+    if (!aliasRes.ok) {
+      sshTargetAnnounce(formStatus, aliasRes.message, true);
       alias.focus();
       return { ok: false };
     }
+    const aliasVal = aliasRes.value;
 
     let addressVal = '';
     let jumpAddressVal = '';
@@ -3264,12 +3598,26 @@ function sshTargetEditorForm({
       }
       addressVal = composed.address;
       if (relayTargetScope === 'lan' && relayUseJump.checked) {
-        jumpAddressVal = effectiveRelayJumpAddress();
-        if (!jumpAddressVal) {
-          sshTargetAnnounce(formStatus, '已勾选局域网跳板机，请完整填写跳板机地址、端口与用户名。', true);
-          (!relayJumpHost.value.trim() ? relayJumpHost : !relayJumpUser.value.trim() ? relayJumpUser : relayJumpPort).focus();
+        const jhRes = relayJumpHostCheck.validate(true);
+        if (!jhRes.ok) {
+          sshTargetAnnounce(formStatus, jhRes.message, true);
+          relayJumpHost.focus();
           return { ok: false };
         }
+        const jpRes = relayJumpPortCheck.validate(true);
+        if (!jpRes.ok) {
+          sshTargetAnnounce(formStatus, jpRes.message, true);
+          relayJumpPort.focus();
+          return { ok: false };
+        }
+        const juRes = relayJumpUserCheck.validate(true);
+        if (!juRes.ok) {
+          sshTargetAnnounce(formStatus, juRes.message, true);
+          relayJumpUser.focus();
+          return { ok: false };
+        }
+        const formattedJumpHost = jhRes.host.includes(':') ? `[${jhRes.host}]` : jhRes.host;
+        jumpAddressVal = `${juRes.value}@${formattedJumpHost}:${jpRes.port}`;
       }
       if (relaySource === 'existing' && !relayVal) {
         sshTargetAnnounce(formStatus, '请选择一个反向中转节点，或切换为「新建反向中转」。', true);
@@ -3277,19 +3625,21 @@ function sshTargetEditorForm({
         return { ok: false };
       }
     } else {
-      addressVal = address.value.trim();
-      if (!addressVal) {
-        sshTargetAnnounce(formStatus, '请填写目标地址（username@ip:port）。', true);
+      const addrRes = addressCheck.validate(true);
+      if (!addrRes.ok) {
+        sshTargetAnnounce(formStatus, addrRes.message, true);
         address.focus();
         return { ok: false };
       }
+      addressVal = address.value.trim();
       if (directUseJump.checked) {
-        jumpAddressVal = jumpAddress.value.trim();
-        if (!jumpAddressVal) {
-          sshTargetAnnounce(formStatus, '已勾选跳板机，请填写跳板主机地址（username@ip:port）。', true);
+        const jumpRes = jumpAddressCheck.validate(true);
+        if (!jumpRes.ok) {
+          sshTargetAnnounce(formStatus, jumpRes.message, true);
           jumpAddress.focus();
           return { ok: false };
         }
+        jumpAddressVal = jumpAddress.value.trim();
       }
     }
     return { ok: true, aliasVal, addressVal, jumpAddressVal, relayVal };
@@ -3352,6 +3702,44 @@ function sshTargetEditorForm({
   const focusKeyErrorIfNeeded = err => {
     const code = String(err?.code || err?.message || '');
     const fieldName = String(err?.field || '');
+    const text = sshTargetErrorText(err);
+    if (code === 'ssh_alias_in_use' || (code === 'invalid_ssh_target' && fieldName === 'alias')) {
+      aliasCheck.setExternalError(text);
+      alias.focus();
+      return;
+    }
+    if (code === 'invalid_ssh_target') {
+      if (fieldName === 'address') {
+        if (mode === 'relay') {
+          relayUsername.focus();
+        } else {
+          addressCheck.setExternalError(text);
+          address.focus();
+        }
+        return;
+      }
+      if (fieldName === 'jump_address') {
+        if (mode === 'relay') {
+          relayJumpHost.focus();
+        } else {
+          jumpAddressCheck.setExternalError(text);
+          jumpAddress.focus();
+        }
+        return;
+      }
+      if (fieldName === 'relay_node') {
+        relaySelect.focus();
+        return;
+      }
+      if (fieldName === 'private_key_passphrase') {
+        targetKeyField.focusPassphrase();
+        return;
+      }
+      if (fieldName === 'jump_private_key_passphrase') {
+        jumpKeyField.focusPassphrase();
+        return;
+      }
+    }
     if (code === 'ssh_private_key_passphrase_required' || code === 'ssh_private_key_passphrase_invalid') {
       if (fieldName === 'jump_private_key' || fieldName === 'jump_private_key_passphrase') {
         jumpKeyField.focusPassphrase();
