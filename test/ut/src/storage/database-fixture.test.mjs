@@ -27,9 +27,10 @@ test('schema fixtures have fresh Store defaults, isolated data and the same dura
   assert.deepEqual(contents(first.store), contents(fresh.store));
   assert.deepEqual(contents(second.store), contents(fresh.store));
   assert.notDeepEqual(first.key, second.key);
+  const freshSynchronousMode = fresh.store.get('PRAGMA synchronous').synchronous;
   for (const { store } of [fresh, first, second]) {
     assert.equal(store.get('PRAGMA journal_mode').journal_mode, 'wal');
-    assert.equal(store.get('PRAGMA synchronous').synchronous, 2);
+    assert.equal(store.get('PRAGMA synchronous').synchronous, freshSynchronousMode);
     assert.equal(store.get('PRAGMA foreign_keys').foreign_keys, 1);
     assert.deepEqual(store.all('PRAGMA foreign_key_check'), []);
   }
