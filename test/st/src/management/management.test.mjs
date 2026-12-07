@@ -687,3 +687,116 @@ test('management conversation history supports reverse turn pagination past 100 
   assert.equal(followUp.status, 200);
   assert.ok(followUp.value.events.some(e => e.type === 'reply' && e.data.text === '并发写入的回复'), 'follow-up ?after= receives the interleaved reply');
 });
+
+test('topic_key conversations are idempotently created or resumed per principal and scope with revision-fenced message_count and title', async t => {
+  const { h, admin, member } = await managementFixture(t);
+  const alice = await member('topic-alice', { repository_ids: ['101', '102'] });
+  const bob = await member('topic-bob', { repository_ids: ['101'] });
+  const topicKey = 'caretaking_finding:testing:hotspot-low-coverage:src/tasks/request.ts';
+
+  // 1. Pre-existing normal conversation is untouched; topic_key creates a dedicated new session with initial title and message_count=0.
+  const general = await alice.client('/api/management/conversations', 'POST', { scope: 'project:101' });
+  assert.equal(general.status, 201);
+  assert.equal(general.value.created, true);
+  assert.equal(general.value.conversation.topic_key, null);
+  assert.equal(general.value.conversation.message_count, 0);
+
+  const first = await alice.client('/api/management/conversations', 'POST', {
+    scope: 'project:101',
+    topic_key: topicKey,
+    title: '热点调度文件缺少边界单测',
+  });
+  assert.equal(first.status, 201);
+  assert.equal(first.value.created, true);
+  assert.notEqual(first.value.conversation.id, general.value.conversation.id);
+  assert.equal(first.value.conversation.topic_key, topicKey);
+  assert.equal(first.value.conversation.title, '热点调度文件缺少边界单测');
+  assert.equal(first.value.conversation.message_count, 0);
+
+  // 2. Repeated call with the same (principal, scope, topic_key) resumes the exact same conversation without duplicates.
+  const resumedEmpty = await alice.client('/api/management/conversations', 'POST', {
+    scope: 'project:101',
+    topic_key: topicKey,
+    title: '不会覆盖已有标题',
+  });
+  assert.equal(resumedEmpty.status, 201);
+  assert.equal(resumedEmpty.value.created, false);
+  assert.equal(resumedEmpty.value.conversation.id, first.value.conversation.id);
+  assert.equal(resumedEmpty.value.conversation.title, '热点调度文件缺少边界单测');
+  assert.equal(resumedEmpty.value.conversation.message_count, 0);
+
+  // 3. Different topic_key, different scope, or different principal each gets its own isolated conversation.
+  const otherTopic = await alice.client('/api/management/conversations', 'POST', {
+    scope: 'project:101',
+    topic_key: 'caretaking_finding:docs:stale-example:docs/README.md',
+    title: '文档索引缺少仓库概览入口说明',
+  });
+  assert.equal(otherTopic.status, 201);
+  assert.equal(otherTopic.value.created, true);
+  assert.notEqual(otherTopic.value.conversation.id, first.value.conversation.id);
+
+  const otherRepo = await alice.client('/api/management/conversations', 'POST', {
+    scope: 'project:102',
+    topic_key: topicKey,
+    title: '另一仓库同名发现',
+  });
+  assert.equal(otherRepo.status, 201);
+  assert.equal(otherRepo.value.created, true);
+  assert.notEqual(otherRepo.value.conversation.id, first.value.conversation.id);
+
+  const bobConv = await bob.client('/api/management/conversations', 'POST', {
+    scope: 'project:101',
+    topic_key: topicKey,
+    title: 'Bob 的独立会话',
+  });
+  assert.equal(bobConv.status, 201);
+  assert.equal(bobConv.value.created, true);
+  assert.notEqual(bobConv.value.conversation.id, first.value.conversation.id);
+
+  // 4. After chatting in the topic conversation, message_count reflects visible messages and survives across list/POST resume.
+  const sent = await alice.client(`/api/management/conversations/${first.value.conversation.id}/messages`, 'POST', {
+    source_message: 'topic-msg-1',
+    content: '先讨论下热点调度文件的测试覆盖。',
+  });
+  assert.equal(sent.status, 201);
+  await settled(alice.client, first.value.conversation.id, sent.value.id);
+
+  const resumedChatted = await alice.client('/api/management/conversations', 'POST', {
+    scope: 'project:101',
+    topic_key: topicKey,
+    title: '热点调度文件缺少边界单测',
+  });
+  assert.equal(resumedChatted.status, 201);
+  assert.equal(resumedChatted.value.created, false);
+  assert.equal(resumedChatted.value.conversation.id, first.value.conversation.id);
+  assert.equal(resumedChatted.value.conversation.message_count, 1);
+
+  // 5. Authorization revision bump fences prior messages and title; reopening under new revision resets visible message_count to 0 and refreshes title cleanly.
+  h.store.run('UPDATE principals SET authorization_revision=authorization_revision+1 WHERE id=?', alice.id);
+  const listedAfterFence = (await alice.client('/api/management/conversations')).value.conversations.find(c => c.id === first.value.conversation.id);
+  assert.equal(listedAfterFence.title, null);
+  assert.equal(listedAfterFence.message_count, 0);
+
+  const resumedAfterFence = await alice.client('/api/management/conversations', 'POST', {
+    scope: 'project:101',
+    topic_key: topicKey,
+    title: '新权限代次标题',
+  });
+  assert.equal(resumedAfterFence.status, 201);
+  assert.equal(resumedAfterFence.value.created, false);
+  assert.equal(resumedAfterFence.value.conversation.id, first.value.conversation.id);
+  assert.equal(resumedAfterFence.value.conversation.message_count, 0);
+  assert.equal(resumedAfterFence.value.conversation.title, '新权限代次标题');
+
+  // 6. Strict closed schema & control-char rejection + secret redaction on title.
+  assert.equal((await admin('/api/management/conversations', 'POST', { scope: 'project:101', topic_key: 'bad\nkey' })).status, 400);
+  assert.equal((await admin('/api/management/conversations', 'POST', { scope: 'project:101', topic_key: '   ' })).status, 400);
+  assert.equal((await admin('/api/management/conversations', 'POST', { scope: 'project:101', unknown_field: 'x' })).status, 400);
+  const redacted = await admin('/api/management/conversations', 'POST', {
+    scope: 'project:101',
+    topic_key: 'caretaking_finding:secret-check',
+    title: '泄漏检查 ghp_1234567890abcdefghijklmnopqrstuvwx1234',
+  });
+  assert.equal(redacted.status, 201);
+  assert.doesNotMatch(redacted.value.conversation.title, /ghp_1234567890/);
+});

@@ -391,6 +391,29 @@ function clipPromptText(value, maxLen) {
   return `${text.slice(0, Math.max(1, maxLen - 1)).trimEnd()}…`;
 }
 
+const CARETAKING_FINDING_TOPIC_PREFIX = 'caretaking_finding:';
+
+/**
+ * Builds the stable per-finding management conversation topic key within a repository scope.
+ * Ensures clicking "与助手聊一聊" creates a dedicated new conversation by default and resumes it if discussed before.
+ */
+function buildCaretakingFindingTopicKey(finding) {
+  const fingerprint = String(finding?.fingerprint ?? '')
+    .replace(/[\u0000-\u001F\u007F]/g, '')
+    .trim();
+  if (!fingerprint) return null;
+  const maxFingerprintLen = 240 - CARETAKING_FINDING_TOPIC_PREFIX.length;
+  return `${CARETAKING_FINDING_TOPIC_PREFIX}${fingerprint.slice(0, maxFingerprintLen)}`;
+}
+
+/**
+ * Builds a concise initial sidebar title for a dedicated caretaking finding discussion session.
+ */
+function buildCaretakingFindingConversationTitle(finding) {
+  const title = clipPromptText(finding?.title, 96);
+  return title || null;
+}
+
 /**
  * Builds the prefilled management assistant prompt for open multi-angle discussion about a caretaking finding.
  * Strictly prefill-only (#1123): never auto-adopts as a goal and never auto-sends without human confirmation.

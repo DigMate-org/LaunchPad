@@ -80,7 +80,7 @@ async function renderManagement(panel, projectId = null, onActivity = () => {}, 
   let lastScrollTop = 0, expectedScrollTop = null, historyBarKey = '';
   let dynamicRecommendations = null, sessionItems = [];
   const pendingMarkdown = new Set(), recommendationButtons = new Set();
-  const drafts = new Map(), turns = new Map(), messages = new Map();
+  const drafts = new Map(), prefilledDrafts = new Map(), turns = new Map(), messages = new Map();
   const conversationIdle = () => !!conversation && historyReady && !opening && !submitting && !active;
   function pickRecommendation(item) {
     if (!conversationIdle()) return;
@@ -682,8 +682,10 @@ async function renderManagement(panel, projectId = null, onActivity = () => {}, 
     if (!item) return;
     const at = sessionItems.findIndex(existing => existing.id === item.id);
     const previous = sessionItems[at];
-    if (!previous || (previous.title === item.title && previous.last_activity_at === item.last_activity_at)) return;
+    if (!previous) return;
+    const changed = previous.title !== item.title || previous.last_activity_at !== item.last_activity_at;
     sessionItems[at] = item;
+    if (!changed) return;
     sessionItems.sort((a, b) => b.last_activity_at.localeCompare(a.last_activity_at) || b.created_at.localeCompare(a.created_at));
     renderConversations(sessionItems);
   }
@@ -706,20 +708,65 @@ async function renderManagement(panel, projectId = null, onActivity = () => {}, 
     }));
     restoreFocus?.focus({ preventScroll: true });
   }
-  function applyQueuedOnboarding() {
+  function inspectQueuedOnboarding() {
     const queued = typeof peekRepositoryOnboarding === 'function' ? peekRepositoryOnboarding() : null;
-    if (!queued || !conversation) return false;
+    if (!queued) return null;
     const startedMatch = projects.find(p => String(p.id) === queued.id) || repositories.find(p => String(p.id) === queued.id);
     const pendingMatch = pendingRepositories.find(p => String(p.id) === queued.id);
     const started = !!(queued.started || startedMatch);
     const fullName = queued.full_name || startedMatch?.full_name || pendingMatch?.full_name || null;
     const expectedScope = started ? 'project:' + queued.id : 'platform';
+    return { queued, started, fullName, expectedScope };
+  }
+  function applyDraftToCurrentConversation(prompt, { hasMessages = false } = {}) {
+    if (!conversation) return;
+    if (hasMessages) {
+      const existingDraft = drafts.get(conversation) ?? '';
+      if (prefilledDrafts.get(conversation) === existingDraft) {
+        drafts.delete(conversation);
+        prefilledDrafts.delete(conversation);
+        message.value = '';
+      } else {
+        message.value = existingDraft;
+      }
+      message.focus();
+      return;
+    }
+    const existingDraft = drafts.get(conversation) ?? '';
+    const canReplace = !existingDraft.trim() || prefilledDrafts.get(conversation) === existingDraft;
+    if (canReplace) {
+      message.value = prompt;
+      drafts.set(conversation, prompt);
+      prefilledDrafts.set(conversation, prompt);
+    } else {
+      message.value = existingDraft;
+    }
+    message.focus();
+  }
+  async function applyQueuedOnboarding() {
+    const pending = inspectQueuedOnboarding();
+    if (!pending) return false;
+    const { queued, started, fullName, expectedScope } = pending;
     if (scope !== expectedScope && available(expectedScope)) {
       if (started && location.hash === '#/management') history.replaceState(null, '', `#/projects/${encodeURIComponent(queued.id)}/management`);
-      if (applyScope(expectedScope)) { void openConversation().catch(showAccessError); return true; }
+      if (applyScope(expectedScope)) { await openConversation().catch(showAccessError); return true; }
     }
-    clearRepositoryOnboarding();
     const prompt = queued.prompt || repositoryOnboardingPrompt({ id: queued.id, full_name: fullName, started });
+    if (queued.topicKey || queued.newConversation) {
+      if (queued.topicKey && conversation) {
+        const currentItem = sessionItems.find(item => item.id === conversation);
+        if (currentItem?.topic_key === queued.topicKey && loadedInitial && (turns.size > 0 || active)) {
+          clearRepositoryOnboarding();
+          drafts.set(conversation, message.value);
+          applyDraftToCurrentConversation(prompt, { hasMessages: true });
+          return true;
+        }
+      }
+      await openConversation().catch(showAccessError);
+      return true;
+    }
+    if (!conversation) return false;
+    clearRepositoryOnboarding();
     message.value = prompt; drafts.set(conversation, prompt);
     message.focus();
     return true;
@@ -738,20 +785,45 @@ async function renderManagement(panel, projectId = null, onActivity = () => {}, 
     for (const choose of conversations.querySelectorAll('[aria-current]')) choose.removeAttribute('aria-current');
     showStatus('正在读取会话…');
     try {
+      const pending = !create && !selected ? inspectQueuedOnboarding() : null;
+      const topicRequest = pending && pending.expectedScope === scope && (pending.queued.topicKey || pending.queued.newConversation) ? pending : null;
       const all = (await api(endpoint + '/conversations')).conversations.filter(item => item.scope === scope);
       if (!alive(generation)) return;
-      if (create || !all.length) {
+      if (topicRequest) {
         const canOpen = scope === 'platform' ? (projects.length || pendingRepositories.length || me?.role === 'super_admin') : !!scopeProject(scope);
         if (!canOpen) {
+          clearRepositoryOnboarding();
           showAccessError(Object.assign(new Error(managementAccessHints.scope_forbidden), { code: 'scope_forbidden' }));
           return;
         }
-        const result = await api(endpoint + '/conversations', 'POST', { scope: scope }); if (!alive(generation)) return;
-        conversation = result.conversation.id; all.unshift(result.conversation);
-      } else conversation = all.find(item => item.id === (selected || stored(conversationKey())))?.id ?? all[0].id;
-      renderConversations(all); remember(conversationKey(), conversation); message.value = drafts.get(conversation) ?? '';
-      applyQueuedOnboarding();
-      void read();
+        clearRepositoryOnboarding();
+        const body = { scope };
+        if (topicRequest.queued.topicKey) body.topic_key = topicRequest.queued.topicKey;
+        if (topicRequest.queued.title) body.title = topicRequest.queued.title;
+        const result = await api(endpoint + '/conversations', 'POST', body); if (!alive(generation)) return;
+        const resolved = result.conversation;
+        conversation = resolved.id;
+        const merged = [resolved, ...all.filter(item => item.id !== resolved.id)]
+          .sort((a, b) => b.last_activity_at.localeCompare(a.last_activity_at) || b.created_at.localeCompare(a.created_at));
+        renderConversations(merged); remember(conversationKey(), conversation);
+        const prompt = topicRequest.queued.prompt || repositoryOnboardingPrompt({ id: topicRequest.queued.id, full_name: topicRequest.fullName, started: topicRequest.started });
+        applyDraftToCurrentConversation(prompt, { hasMessages: Number(resolved.message_count ?? 0) > 0 });
+        void read();
+      } else {
+        if (create || !all.length) {
+          const canOpen = scope === 'platform' ? (projects.length || pendingRepositories.length || me?.role === 'super_admin') : !!scopeProject(scope);
+          if (!canOpen) {
+            showAccessError(Object.assign(new Error(managementAccessHints.scope_forbidden), { code: 'scope_forbidden' }));
+            return;
+          }
+          const result = await api(endpoint + '/conversations', 'POST', { scope: scope }); if (!alive(generation)) return;
+          conversation = result.conversation.id; all.unshift(result.conversation);
+        } else conversation = all.find(item => item.id === (selected || stored(conversationKey())))?.id ?? all[0].id;
+        renderConversations(all); remember(conversationKey(), conversation); message.value = drafts.get(conversation) ?? '';
+        await applyQueuedOnboarding();
+        if (!alive(generation)) return;
+        void read();
+      }
     } catch (err) {
       if (alive(generation)) showAccessError(err);
     } finally { if (alive(generation)) { opening = false; updateBusy(); } }
@@ -762,6 +834,9 @@ async function renderManagement(panel, projectId = null, onActivity = () => {}, 
     try {
       const result = await api(endpoint + '/conversations/' + id + '/messages', 'POST', { source_message: sourceMessage, ...body });
       if (!alive(generation) || conversation !== id) return true;
+      prefilledDrafts.delete(id);
+      const currentItem = sessionItems.find(item => item.id === id);
+      if (currentItem) currentItem.message_count = Math.max(1, Number(currentItem.message_count ?? 0) + 1);
       messages.set(result.id, { source_message: sourceMessage, input: body, state: result.state, created_at: new Date().toISOString() }); turn(result.id); active = result.id;
       followOutput = true; setSessionsOpen(false); scrollOutput(true); showStatus('请求已发送 · 正在连接助手'); void read(); return true;
     } catch (err) { if (alive(generation)) showError(err); return false; }
@@ -773,6 +848,7 @@ async function renderManagement(panel, projectId = null, onActivity = () => {}, 
     // The receipt belongs to the sending conversation even if another one is now visible. Drop the sent draft,
     // but keep any newer text the person composed while waiting for it.
     if (drafts.get(id) === value) drafts.delete(id);
+    if (prefilledDrafts.get(id) === value) prefilledDrafts.delete(id);
     if (conversation === id && message.value === value) message.value = '';
   };
   message.addEventListener('keydown', event => {
@@ -803,6 +879,6 @@ async function renderManagement(panel, projectId = null, onActivity = () => {}, 
     draft(text) { message.value = text; if (conversation) drafts.set(conversation, text); message.focus(); },
     setRecommendations(items) { syncRecommendations(items); },
     applyOnboarding() { return applyQueuedOnboarding(); },
-    dispose() { disposed = true; scopeGeneration++; streamController?.abort(); olderController?.abort(); olderController = null; clearInterval(elapsedTimer); cancelAnimationFrame(renderFrame); document.removeEventListener('selectionchange', selectionChanged); pendingMarkdown.clear(); recommendationButtons.clear(); drafts.clear(); }
+    dispose() { disposed = true; scopeGeneration++; streamController?.abort(); olderController?.abort(); olderController = null; clearInterval(elapsedTimer); cancelAnimationFrame(renderFrame); document.removeEventListener('selectionchange', selectionChanged); pendingMarkdown.clear(); recommendationButtons.clear(); drafts.clear(); prefilledDrafts.clear(); }
   };
 }

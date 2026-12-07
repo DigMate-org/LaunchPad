@@ -18,7 +18,7 @@ export function managementStorage(store: Store): void {
       approval_operations TEXT NOT NULL DEFAULT '[]',role_fields TEXT NOT NULL DEFAULT '["enabled","controller","roles","skills"]');
     DROP TABLE IF EXISTS management_budgets;
     CREATE TABLE IF NOT EXISTS management_conversations(id TEXT PRIMARY KEY,principal_id TEXT NOT NULL,tenant_id TEXT NOT NULL,
-      scope TEXT NOT NULL,created_at TEXT NOT NULL,title TEXT,title_revision INTEGER);
+      scope TEXT NOT NULL,topic_key TEXT,created_at TEXT NOT NULL,title TEXT,title_revision INTEGER);
     CREATE TABLE IF NOT EXISTS management_messages(id TEXT PRIMARY KEY,conversation_id TEXT NOT NULL REFERENCES management_conversations(id),
       source_message TEXT NOT NULL,input TEXT NOT NULL,state TEXT NOT NULL,authorization_revision INTEGER NOT NULL,
       created_at TEXT NOT NULL,updated_at TEXT NOT NULL,UNIQUE(conversation_id,source_message));
@@ -39,6 +39,9 @@ export function managementStorage(store: Store): void {
     store.db.exec('ALTER TABLE management_conversations ADD COLUMN title TEXT');
   if (!conversationColumns.some(column => column.name === 'title_revision'))
     store.db.exec('ALTER TABLE management_conversations ADD COLUMN title_revision INTEGER');
+  if (!conversationColumns.some(column => column.name === 'topic_key'))
+    store.db.exec('ALTER TABLE management_conversations ADD COLUMN topic_key TEXT');
+  store.db.exec('CREATE UNIQUE INDEX IF NOT EXISTS management_conversations_topic ON management_conversations(principal_id,scope,topic_key) WHERE topic_key IS NOT NULL');
   retireAcpTaskExecutionConfigs(store);
   retireIsolatedEnvironmentProfiles(store);
   onboardingStorage(store);

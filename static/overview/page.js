@@ -257,9 +257,20 @@ function createCaretakingOverviewController({
       runId: state.data?.latest_run?.id ?? null,
       goal,
     });
+    const topicKey = typeof buildCaretakingFindingTopicKey === 'function'
+      ? buildCaretakingFindingTopicKey(finding)
+      : null;
+    const conversationTitle = typeof buildCaretakingFindingConversationTitle === 'function'
+      ? buildCaretakingFindingConversationTitle(finding)
+      : null;
     try {
       // #1123: prefill composer only; never auto-adopt as a goal or auto-send without human confirmation.
-      await openManagementRequest(repositoryId, prompt);
+      // Default to a dedicated new conversation per finding; resume it if already discussed before.
+      await openManagementRequest(repositoryId, prompt, {
+        newConversation: true,
+        topicKey,
+        title: conversationTitle,
+      });
     } catch (err) {
       if (!alive()) return;
       if (typeof onRevoke === 'function' && onRevoke(err)) return;

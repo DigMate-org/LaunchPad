@@ -213,6 +213,29 @@ test('buildCaretakingFindingDiscussionPrompt builds multi-angle open discussion 
   assert.doesNotMatch(emptyPrompt, /undefined|null/);
 });
 
+test('buildCaretakingFindingTopicKey and buildCaretakingFindingConversationTitle produce bounded deterministic identifiers', () => {
+  const { buildCaretakingFindingTopicKey, buildCaretakingFindingConversationTitle } = loadOverviewModule();
+
+  assert.equal(
+    buildCaretakingFindingTopicKey({ fingerprint: 'testing:hotspot-low-coverage:src/tasks/request.ts' }),
+    'caretaking_finding:testing:hotspot-low-coverage:src/tasks/request.ts',
+  );
+  // Control chars are stripped and total length stays within the 240-char API bound
+  const longKey = buildCaretakingFindingTopicKey({ fingerprint: `  docs:\u0000\n${'a'.repeat(300)}  ` });
+  assert.ok(longKey.startsWith('caretaking_finding:docs:'));
+  assert.equal(longKey.length, 240);
+  assert.equal(/[\u0000-\u001F\u007F]/.test(longKey), false);
+  // Missing or blank fingerprint returns null so callers can fall back to newConversation without a topic key
+  assert.equal(buildCaretakingFindingTopicKey(null), null);
+  assert.equal(buildCaretakingFindingTopicKey({ fingerprint: '   \n\t  ' }), null);
+
+  assert.equal(buildCaretakingFindingConversationTitle({ title: '热点调度文件缺少边界单测' }), '热点调度文件缺少边界单测');
+  const longTitle = buildCaretakingFindingConversationTitle({ title: '标'.repeat(140) });
+  assert.ok(longTitle.length <= 96);
+  assert.equal(buildCaretakingFindingConversationTitle({ title: '   ' }), null);
+  assert.equal(buildCaretakingFindingConversationTitle(null), null);
+});
+
 test('overview static assets are wired into static/index.html and src/server.ts asset whitelist', () => {
   const html = readFileSync(new URL('../../../static/index.html', import.meta.url), 'utf8');
   const server = readFileSync(new URL('../../../src/server.ts', import.meta.url), 'utf8');

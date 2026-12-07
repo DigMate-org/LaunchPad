@@ -42,11 +42,31 @@ function managementRecommendations({ scope = 'platform', project = null, project
 }
 function queueRepositoryOnboarding(repo) {
   if (!me || !repo?.id) return;
-  pendingRepositoryOnboarding = { user: me.id, id: String(repo.id), full_name: repo.full_name || null, started: !!repo.started, prompt: typeof repo.prompt === 'string' ? repo.prompt : null };
+  pendingRepositoryOnboarding = {
+    user: me.id,
+    id: String(repo.id),
+    full_name: repo.full_name || null,
+    started: !!repo.started,
+    prompt: typeof repo.prompt === 'string' ? repo.prompt : null,
+    newConversation: !!repo.newConversation,
+    topicKey: typeof repo.topicKey === 'string' && repo.topicKey.trim() ? repo.topicKey.trim() : null,
+    title: typeof repo.title === 'string' && repo.title.trim() ? repo.title.trim() : null,
+  };
 }
 // #1123: a project page opens the project's assistant with its own request in the composer; nothing is sent until the
 // person finishes the sentence and sends it.
-function openManagementRequest(projectId, prompt) { return openRepositoryOnboarding({ id: projectId, started: true, prompt }); }
+function openManagementRequest(projectId, prompt, options = {}) {
+  return openRepositoryOnboarding({
+    id: projectId,
+    started: true,
+    prompt,
+    ...(options && typeof options === 'object' ? {
+      newConversation: !!options.newConversation,
+      topicKey: options.topicKey || null,
+      title: options.title || null,
+    } : {}),
+  });
+}
 function peekRepositoryOnboarding() {
   if (!pendingRepositoryOnboarding || pendingRepositoryOnboarding.user !== me?.id) { pendingRepositoryOnboarding = null; return null; }
   return pendingRepositoryOnboarding;

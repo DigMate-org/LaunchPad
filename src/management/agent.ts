@@ -57,9 +57,10 @@ import { projectSecretsConsolePath } from '../projects/secrets.js';
 const now=()=>new Date().toISOString();
 // Recent rounds continue the conversation; each earlier answer and the history as a whole stay bounded (#333).
 const historyReplyChars=4000,historyBytes=96*1024;
-// Title and activity are visible only within the same authorization revision as the source messages.
-const conversationFields=`c.id,c.principal_id,c.tenant_id,c.scope,c.created_at,CASE WHEN c.title_revision=? THEN c.title END AS title,
-  coalesce((SELECT max(m.updated_at) FROM management_messages m WHERE m.conversation_id=c.id AND m.authorization_revision=?),c.created_at) AS last_activity_at`;
+// Title, activity and message_count are visible only within the same authorization revision as the source messages.
+const conversationFields=`c.id,c.principal_id,c.tenant_id,c.scope,c.topic_key,c.created_at,CASE WHEN c.title_revision=? THEN c.title END AS title,
+  coalesce((SELECT max(m.updated_at) FROM management_messages m WHERE m.conversation_id=c.id AND m.authorization_revision=?),c.created_at) AS last_activity_at,
+  (SELECT count(*) FROM management_messages m WHERE m.conversation_id=c.id AND m.authorization_revision=?) AS message_count`;
 /** Conversation transport state is separate from business tasks. Submitted commands outlive the browser connection. */
 export class ManagementAgent {
   readonly active=new Map<string,{controller:AbortController;work:Promise<void>}>();
@@ -128,18 +129,51 @@ export class ManagementAgent {
     return {row,actor:this.scoped(actor,row.scope)};
   }
   create(actor:ActorContext,input:Json):Json{
-    validate(obj({scope:str},['scope']),input);
-    if(onboardingRepositoryOf(input.scope))fail(400,'onboarding_scope_reserved');
-    const scoped=this.scoped(actor,String(input.scope)),id=randomId(),createdAt=now();
-    this.store.run('INSERT INTO management_conversations(id,principal_id,tenant_id,scope,created_at) VALUES(?,?,?,?,?)',id,actor.principal_id,scoped.tenant_id??'',String(input.scope),createdAt);
-    return {conversation:{id,scope:input.scope,tenant_id:scoped.tenant_id,created_at:createdAt,last_activity_at:createdAt,title:null}};
+    validate(obj({
+      scope:str,
+      topic_key:{...str,maxLength:240},
+      title:{...str,maxLength:200},
+    },['scope']),input);
+    const scope=String(input.scope);
+    if(onboardingRepositoryOf(scope))fail(400,'onboarding_scope_reserved');
+    const topicKey=input.topic_key===undefined?null:String(input.topic_key).trim();
+    if(input.topic_key!==undefined&&(!topicKey||/[\p{Cc}\p{Cf}]/u.test(topicKey)))fail(400,'invalid_management_arguments','topic_key');
+    const scoped=this.scoped(actor,scope),rev=scoped.authorization_revision;
+    const projectId=scope.startsWith('project:')?scope.slice(8):null;
+    const cleanTitle=input.title===undefined?null:(()=>{
+      const redactor=configuredRedactor(this.store,projectId);
+      const cleaned=publicText(String(input.title),redactor).replace(/[\p{Cc}\p{Cf}\s]+/gu,' ').trim();
+      const chars=Array.from(cleaned);
+      return chars.length?chars.slice(0,96).join(''):null;
+    })();
+    return this.store.transaction(()=>{
+      if(topicKey){
+        const existing=this.store.get(`SELECT ${conversationFields} FROM management_conversations c
+          WHERE c.principal_id=? AND c.scope=? AND c.topic_key=?`,rev,rev,rev,actor.principal_id,scope,topicKey);
+        if(existing){
+          this.sourceGuard?.(actor,String(existing.id));
+          if(!existing.title&&cleanTitle&&Number(existing.message_count??0)===0){
+            this.store.run('UPDATE management_conversations SET title=?,title_revision=? WHERE id=? AND title_revision IS NOT ?',cleanTitle,rev,existing.id,rev);
+            existing.title=cleanTitle;
+          }
+          return {conversation:existing,created:false};
+        }
+      }
+      const id=randomId(),createdAt=now();
+      this.store.run(
+        'INSERT INTO management_conversations(id,principal_id,tenant_id,scope,topic_key,created_at,title,title_revision) VALUES(?,?,?,?,?,?,?,?)',
+        id,actor.principal_id,scoped.tenant_id??'',scope,topicKey,createdAt,cleanTitle,cleanTitle?rev:null,
+      );
+      const created=this.store.get(`SELECT ${conversationFields} FROM management_conversations c WHERE c.id=?`,rev,rev,rev,id)!;
+      return {conversation:created,created:true};
+    });
   }
   list(actor:ActorContext):Json{
     assertCurrent(actor);
     const revision=actor.authorization_revision;
     return {conversations:this.store.all(`SELECT ${conversationFields} FROM management_conversations c
       WHERE c.principal_id=? AND c.scope NOT LIKE 'onboarding:%' ORDER BY last_activity_at DESC,c.created_at DESC,c.rowid DESC LIMIT 100`,
-    revision,revision,actor.principal_id).filter(row=>{try{this.scoped(actor,row.scope);this.sourceGuard?.(actor,row.id);return true;}catch{return false;}})};
+    revision,revision,revision,actor.principal_id).filter(row=>{try{this.scoped(actor,row.scope);this.sourceGuard?.(actor,row.id);return true;}catch{return false;}})};
   }
   history(actor:ActorContext,id:string,after=0):Json{
     const {actor:scoped,row}=this.conversation(actor,id);
@@ -149,7 +183,7 @@ export class ManagementAgent {
     const messages=this.store.all(`SELECT * FROM management_messages m WHERE conversation_id=?${fence} ORDER BY rowid DESC LIMIT 100`,id,...revision).reverse();
     const events=this.store.all(`SELECT e.* FROM management_events e JOIN management_messages m ON m.id=e.message_id
       WHERE m.conversation_id=?${fence} AND e.sequence>? ORDER BY e.sequence LIMIT 100`,id,...revision,after);
-    const conversation=this.store.get(`SELECT ${conversationFields} FROM management_conversations c WHERE c.id=?`,...revision,...revision,id);
+    const conversation=this.store.get(`SELECT ${conversationFields} FROM management_conversations c WHERE c.id=?`,...revision,...revision,...revision,id);
     return {conversation_id:id,scope:row.scope,conversation,title_pending:this.titling.get(id)===scoped.authorization_revision,
       messages:messages.map(m=>({...m,input:JSON.parse(m.input)})),events:events.map(e=>({...e,data:JSON.parse(e.data)})),next_after:events.at(-1)?.sequence??after,has_more:events.length===100};
   }
@@ -188,7 +222,7 @@ export class ManagementAgent {
       const returnedLatest=rawEvents.length?Number(rawEvents.at(-1)!.sequence):0;
       const latestSequence=Math.max(snapshotLatest,returnedLatest);
       const events=pruneHistoryEvents(rawEvents);
-      const conversation=this.store.get(`SELECT ${conversationFields} FROM management_conversations c WHERE c.id=?`,...revision,...revision,id);
+      const conversation=this.store.get(`SELECT ${conversationFields} FROM management_conversations c WHERE c.id=?`,...revision,...revision,...revision,id);
       return {
         conversation_id:id,
         scope:row.scope,

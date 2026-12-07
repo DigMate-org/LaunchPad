@@ -157,6 +157,10 @@ test('repository overview renders 6-dim SVG radar with unknown axis, supports go
     await repository(admin, acc.id, '102');
     const { milestone } = seedOverviewFixture(h.store, '101');
 
+    // Seed one pre-existing general management conversation in project:101 to verify that
+    // clicking "与助手聊一聊" defaults to a dedicated new conversation rather than reusing an unrelated one.
+    const existingGeneralConvId = (await admin('/api/management/conversations', 'POST', { scope: 'project:101' })).value.conversation.id;
+
     // Read-only viewer (`tasks.read` only)
     const viewerPw = testPassword();
     const viewerUser = (await admin('/api/users', 'POST', { username: 'ov-ro-viewer', password: viewerPw, repository_ids: ['101'] })).value.user;
@@ -189,8 +193,9 @@ test('repository overview renders 6-dim SVG radar with unknown axis, supports go
     await page.getByTestId('caretaking-clear-dim-filter').click();
     await expect(findingsCard.locator('[data-finding-fingerprint]')).toHaveCount(2);
 
-    // 2b. Finding "与助手聊一聊": opens management assistant with multi-angle discussion prompt,
-    // NEVER triggers POST /overview/goals adoption and NEVER auto-sends a message (#1123).
+    // 2b. Finding "与助手聊一聊": defaults to creating a dedicated NEW conversation per finding (never clobbering
+    // the pre-existing general conversation), prefills multi-angle discussion prompt, NEVER triggers POST /overview/goals
+    // or auto-sends a message (#1123), and resumes the same conversation when previously discussed.
     await expect(findingsCard.locator('[data-action="finding-create-issue"]')).toHaveCount(0);
     await expect(findingsCard.locator('[data-action="finding-chat-assistant"]')).toHaveCount(2);
     const testingFindingBefore = findingsCard.locator('[data-finding-fingerprint="testing:hotspot-low-coverage:src/tasks/request.ts"]');
@@ -212,6 +217,13 @@ test('repository overview renders 6-dim SVG radar with unknown axis, supports go
     await expect(page).toHaveURL(/#\/projects\/101\/management$/);
     const findingComposer = page.locator('#management-chat textarea');
     await expect(findingComposer).toBeVisible({ timeout: 15000 });
+    const activeConvBtn = page.locator('.management-conversation[aria-current="true"]');
+    await expect(activeConvBtn).toBeVisible();
+    const testingConvId = await activeConvBtn.getAttribute('data-conversation-id');
+    expect(testingConvId).toBeTruthy();
+    expect(testingConvId).not.toBe(existingGeneralConvId);
+    await expect(activeConvBtn).toContainText('热点调度文件缺少边界单测');
+    await expect(page.locator('.management-conversation')).toHaveCount(2);
     await expect(findingComposer).toHaveValue(/热点调度文件缺少边界单测/);
     await expect(findingComposer).toHaveValue(/testing:hotspot-low-coverage:src\/tasks\/request\.ts/);
     await expect(findingComposer).toHaveValue(/src\/tasks\/request\.ts/);
@@ -220,13 +232,84 @@ test('repository overview renders 6-dim SVG radar with unknown axis, supports go
     await expect(findingComposer).toHaveValue(/不要擅自创建 Issue/);
     expect(autoAdoptGoalCount).toBe(0);
     expect(autoSentDiscussionCount).toBe(0);
-    page.off('request', trackFindingChat);
 
     // Return to overview and verify the finding remained unadopted (open) and no goal was created
     await page.goto(h.admin + '/#/projects/101/overview');
     await expect(findingsCard).toBeVisible();
     await expect(findingsCard.locator('[data-finding-fingerprint="testing:hotspot-low-coverage:src/tasks/request.ts"]')).toHaveCount(1);
     await expect(page.getByTestId('caretaking-goals-card')).not.toContainText('热点调度文件缺少边界单测');
+
+    // Clicking "与助手聊一聊" on a DIFFERENT finding opens another brand-new dedicated conversation
+    const docsFindingBefore = findingsCard.locator('[data-finding-fingerprint="docs:stale-example:docs/README.md"]');
+    await docsFindingBefore.locator('[data-action="finding-chat-assistant"]').click();
+    await expect(page).toHaveURL(/#\/projects\/101\/management$/);
+    await expect(activeConvBtn).toContainText('文档索引缺少仓库概览入口说明');
+    const docsConvId = await activeConvBtn.getAttribute('data-conversation-id');
+    expect(docsConvId).toBeTruthy();
+    expect(docsConvId).not.toBe(testingConvId);
+    expect(docsConvId).not.toBe(existingGeneralConvId);
+    await expect(page.locator('.management-conversation')).toHaveCount(3);
+    await expect(findingComposer).toHaveValue(/文档索引缺少仓库概览入口说明/);
+    await expect(findingComposer).toHaveValue(/docs:stale-example:docs\/README\.md/);
+
+    // Seed a completed previous discussion turn in testingConvId (single transaction) to verify resume behavior
+    const adminPrincipal = h.store.get("SELECT p.id,p.authorization_revision FROM principals p JOIN users u ON u.id=p.user_id WHERE u.username='administrator'");
+    const chattedAt = '2026-12-06T08:00:00.000Z';
+    h.store.transaction(() => {
+      h.store.run(
+        'INSERT INTO management_messages(id,conversation_id,source_message,input,state,authorization_revision,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)',
+        'msg-finding-chat-1',
+        testingConvId,
+        'src-finding-chat-1',
+        JSON.stringify({ content: '之前针对热点调度文件单测发起的讨论' }),
+        'completed',
+        adminPrincipal.authorization_revision,
+        chattedAt,
+        chattedAt,
+      );
+      h.store.run(
+        'INSERT INTO management_events(message_id,type,data,created_at) VALUES(?,?,?,?)',
+        'msg-finding-chat-1',
+        'reply',
+        JSON.stringify({ text: '已核对 src/tasks/request.ts，建议先补续接回退分支单测再决定是否建 Issue。' }),
+        chattedAt,
+      );
+      h.store.run(
+        'INSERT INTO management_events(message_id,type,data,created_at) VALUES(?,?,?,?)',
+        'msg-finding-chat-1',
+        'done',
+        JSON.stringify({ state: 'completed' }),
+        chattedAt,
+      );
+    });
+
+    // Clicking "与助手聊一聊" on the previously discussed finding resumes THAT session without duplicating or overwriting composer
+    await page.goto(h.admin + '/#/projects/101/overview');
+    await expect(findingsCard).toBeVisible();
+    await findingsCard.locator('[data-finding-fingerprint="testing:hotspot-low-coverage:src/tasks/request.ts"] [data-action="finding-chat-assistant"]').click();
+    await expect(page).toHaveURL(/#\/projects\/101\/management$/);
+    await expect(activeConvBtn).toHaveAttribute('data-conversation-id', testingConvId);
+    await expect(page.locator('.management-conversation')).toHaveCount(3);
+    const chatFeed = page.getByRole('log', { name: '管理会话记录' });
+    await expect(chatFeed).toContainText('之前针对热点调度文件单测发起的讨论');
+    await expect(chatFeed).toContainText('已核对 src/tasks/request.ts，建议先补续接回退分支单测再决定是否建 Issue。');
+    await expect(findingComposer).toHaveValue('');
+
+    // Clicking an un-messaged finding again reuses its empty session without creating duplicates and keeps the prefilled prompt
+    await page.goto(h.admin + '/#/projects/101/overview');
+    await expect(findingsCard).toBeVisible();
+    await findingsCard.locator('[data-finding-fingerprint="docs:stale-example:docs/README.md"] [data-action="finding-chat-assistant"]').click();
+    await expect(page).toHaveURL(/#\/projects\/101\/management$/);
+    await expect(activeConvBtn).toHaveAttribute('data-conversation-id', docsConvId);
+    await expect(page.locator('.management-conversation')).toHaveCount(3);
+    await expect(findingComposer).toHaveValue(/文档索引缺少仓库概览入口说明/);
+    expect(autoAdoptGoalCount).toBe(0);
+    expect(autoSentDiscussionCount).toBe(0);
+    page.off('request', trackFindingChat);
+
+    // Return to overview for subsequent adopt/dismiss/goal checks
+    await page.goto(h.admin + '/#/projects/101/overview');
+    await expect(findingsCard).toBeVisible();
 
     // 3. Finding adopt -> goal appears; finding dismiss -> suppressed; milestone goal detail & link pin/exclude
     const docsFinding = findingsCard.locator('[data-finding-fingerprint="docs:stale-example:docs/README.md"]');
@@ -363,6 +446,9 @@ test('repository overview renders 6-dim SVG radar with unknown axis, supports go
     await expect(page).toHaveURL(/#\/projects\/101\/management$/);
     const viewerComposer = page.locator('#management-chat textarea');
     await expect(viewerComposer).toBeVisible({ timeout: 15000 });
+    const viewerConvId = await page.locator('.management-conversation[aria-current="true"]').getAttribute('data-conversation-id');
+    expect(viewerConvId).toBeTruthy();
+    expect(viewerConvId).not.toBe(docsConvId);
     await expect(viewerComposer).toHaveValue(/文档索引缺少仓库概览入口说明/);
     await expect(viewerComposer).toHaveValue(new RegExp(adoptedGoalId));
     await expect(viewerComposer).toHaveValue(/不要擅自创建 Issue/);
