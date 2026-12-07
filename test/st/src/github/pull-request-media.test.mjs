@@ -417,4 +417,41 @@ test('F1 caller isolation keeps task workspaces strictly repo-relative while ass
   assert.match(scopedGithubWriteTool.function.description, /resource:<resource_id>/);
   assert.match(scopedGithubWriteTool.function.description, /workspace:<path>/);
   assert.doesNotMatch(githubWriteTool.function.description, /resource:/);
+
+  // 6. Actionable error hints for omitted/incomplete top-level media and unreferenced media entries, plus session baseDir normalization.
+  assert.throws(
+    () => planMarkdownMedia(['![Bug](resource:res_img_1)'], undefined, { mode: 'assistant' }),
+    err => err?.code === 'pull_request_media_invalid'
+      && err.detail.includes('must name a selected media file')
+      && err.detail.includes('top-level media array parameter')
+      && err.detail.includes('media: ["resource:res_img_1"]'),
+  );
+  assert.throws(
+    () => planMarkdownMedia(['![A](resource:res_img_1)\n![B](resource:res_img_2)'], ['resource:res_img_1'], { mode: 'assistant' }),
+    err => err?.code === 'pull_request_media_invalid'
+      && err.detail.includes('Add "resource:res_img_2" to the top-level media array parameter'),
+  );
+  assert.throws(
+    () => planMarkdownMedia(['No image link here.'], ['resource:res_img_1'], { mode: 'assistant' }),
+    err => err?.code === 'pull_request_media_invalid'
+      && err.detail.includes('Add a Markdown reference in body/summary for "resource:res_img_1"')
+      && err.detail.includes('![Description](resource:res_img_1)'),
+  );
+  assert.throws(
+    () => planMarkdownMedia(['![Shot](workspace:.tmp/shot.png)'], undefined),
+    err => err?.code === 'pull_request_media_invalid'
+      && err.detail.includes('must name a selected media file')
+      && err.detail.includes('media: [".tmp/shot.png"]'),
+  );
+  assert.throws(
+    () => planMarkdownMedia(['No link here.'], ['.tmp/shot.png']),
+    err => err?.code === 'pull_request_media_invalid'
+      && err.detail.includes('![Description](workspace:.tmp/shot.png)'),
+  );
+  const scopedPlan = planMarkdownMedia(
+    ['![Crop](workspace:frames/crop.png)'],
+    ['workspace:frames/crop.png'],
+    { mode: 'assistant', baseDir: '/workspace/sessions/sess-1' },
+  );
+  assert.deepEqual(scopedPlan.paths, ['workspace:/workspace/sessions/sess-1/frames/crop.png']);
 });

@@ -211,7 +211,13 @@ export function planMarkdownMedia(texts: string[], value: unknown, options: { mo
         }
         if (!paths.includes(path)) {
           if (!explicit) return;
-          throw new MediaInputError(`The ${explicitResource ? 'resource' : 'workspace'} link for ${JSON.stringify(path)} must name a selected media file.`);
+          const hint = paths.length
+            ? `Add ${JSON.stringify(path)} to the top-level media array parameter`
+            : `Pass it in the top-level media array parameter (for example media: [${JSON.stringify(path)}])`;
+          throw new MediaInputError(
+            `The ${explicitResource ? 'resource' : 'workspace'} link for ${JSON.stringify(path)} must name a selected media file. `
+            + `${hint}, or remove the link if you do not intend to publish it.`,
+          );
         }
         const known = knownSourceFormat(path, mode);
         if (known && (token.type === 'image') === isVideoFormat(known))
@@ -242,8 +248,14 @@ export function planMarkdownMedia(texts: string[], value: unknown, options: { mo
     }
     return edits;
   });
-  for (const path of paths) if (!linked.has(path))
-    throw new MediaInputError(`Add a Markdown reference in summary for ${JSON.stringify(path)}.`);
+  for (const path of paths) if (!linked.has(path)) {
+    const linkTarget = mode === 'assistant' ? path : mediaPrefix + path;
+    throw new MediaInputError(
+      `Add a Markdown reference in body/summary for ${JSON.stringify(path)} `
+      + `(for example ![Description](${linkTarget}) for images or [Description](${linkTarget}) for videos), `
+      + `or remove it from the top-level media array.`,
+    );
+  }
   return {
     paths,
     assertFormats(formats: Map<string, string>) {

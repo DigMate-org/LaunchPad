@@ -235,6 +235,7 @@ export class ChannelServiceSessions {
         // Who sent the message this turn answers: their own linked account, never the binding's grantor (#1170).
         speaker: () => turn.event ? feishuPrincipal(this.store, turn.event) : null,
         mediaMode: 'assistant',
+        mediaBaseDir: computers?.defaultCwd,
         collectMedia: sources => collectAssistantMedia({
           store: this.store,
           repositoryId: String(repository.id),

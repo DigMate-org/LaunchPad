@@ -715,7 +715,7 @@ test('detectedMime identifies MP4/WebM (excluding AVIF/HEIC/MOV/M4A/3GP) and Fei
   f.wire.state.resources.set('file_bug_video', { data: mp4, mime: 'application/octet-stream' });
   f.wire.state.resources.set('img_secret_shot', { data: secretPng, mime: 'image/png' });
 
-  let groupWriteResult, wrongSyntaxResult, foreignResourceResult, secretResult;
+  let groupWriteResult, missingMediaResult, wrongSyntaxResult, foreignResourceResult, secretResult;
   f.modelState.respond = async (body, res) => {
     const obs = results(body);
     if (!obs.length) return call(res, 'list_message_resources', {});
@@ -724,6 +724,14 @@ test('detectedMime identifies MP4/WebM (excluding AVIF/HEIC/MOV/M4A/3GP) and Fei
     const vidId = resources.find(r => r.name.endsWith('.mp4')).resource_id;
     const secretId = resources.find(r => r.name.includes('secret')).resource_id;
     if (obs.length === 1) {
+      // Invalid: omitting top-level media while referencing resource:<id> must return actionable self-correction detail.
+      return call(res, 'github_write', {
+        repository: 'agent-test-zone/admin-fixture-101', method: 'POST', path: '/issues', key: 'file-bug-with-media',
+        body: { title: 'UI Bug', body: `Screenshot:\n![Bug](resource:${shotId})` },
+      });
+    }
+    if (obs.length === 2) {
+      missingMediaResult = obs[1];
       // Valid: PNG via ![...](resource:...) and MP4 via [...](resource:...) without assistant computer.
       return call(res, 'github_write', {
         repository: 'agent-test-zone/admin-fixture-101', method: 'POST', path: '/issues', key: 'file-bug-with-media',
@@ -731,8 +739,8 @@ test('detectedMime identifies MP4/WebM (excluding AVIF/HEIC/MOV/M4A/3GP) and Fei
         media: [`resource:${shotId}`, `resource:${vidId}`],
       });
     }
-    if (obs.length === 2) {
-      groupWriteResult = obs[1];
+    if (obs.length === 3) {
+      groupWriteResult = obs[2];
       // Invalid: using image syntax ![...]() for an MP4 attachment must be refused before publishing.
       return call(res, 'github_write', {
         repository: 'agent-test-zone/admin-fixture-101', method: 'POST', path: '/issues/88/comments', key: 'wrong-syntax',
@@ -740,8 +748,8 @@ test('detectedMime identifies MP4/WebM (excluding AVIF/HEIC/MOV/M4A/3GP) and Fei
         media: [`resource:${vidId}`],
       });
     }
-    if (obs.length === 3) {
-      wrongSyntaxResult = obs[2];
+    if (obs.length === 4) {
+      wrongSyntaxResult = obs[3];
       // Invalid: unknown/unauthorized resource_id.
       return call(res, 'github_write', {
         repository: 'agent-test-zone/admin-fixture-101', method: 'POST', path: '/issues/88/comments', key: 'foreign-res',
@@ -749,8 +757,8 @@ test('detectedMime identifies MP4/WebM (excluding AVIF/HEIC/MOV/M4A/3GP) and Fei
         media: ['resource:nonexistent_res_99'],
       });
     }
-    if (obs.length === 4) {
-      foreignResourceResult = obs[3];
+    if (obs.length === 5) {
+      foreignResourceResult = obs[4];
       // Invalid: image containing a secret is blocked by assertMediaRedacted.
       return call(res, 'github_write', {
         repository: 'agent-test-zone/admin-fixture-101', method: 'POST', path: '/issues/88/comments', key: 'secret-img',
@@ -758,7 +766,7 @@ test('detectedMime identifies MP4/WebM (excluding AVIF/HEIC/MOV/M4A/3GP) and Fei
         media: [`resource:${secretId}`],
       });
     }
-    secretResult = obs[4];
+    secretResult = obs[5];
     return say(res, '已创建带截图和视频的 Issue #88。');
   };
 
@@ -778,6 +786,9 @@ test('detectedMime identifies MP4/WebM (excluding AVIF/HEIC/MOV/M4A/3GP) and Fei
   });
   const groupReceipt = await post(f.h, f.id, groupPost);
   assert.equal((await finished(f.h, groupReceipt.value.operation_id)).state, 'completed');
+  assert.equal(missingMediaResult?.result?.error, 'pull_request_media_invalid');
+  assert.match(String(missingMediaResult?.result?.detail), /top-level media array parameter/);
+  assert.match(String(missingMediaResult?.result?.detail), /media: \["resource:/);
   assert.equal(groupWriteResult?.result?.status, 201);
   assert.equal(wrongSyntaxResult?.result?.error, 'pull_request_media_invalid');
   assert.equal(foreignResourceResult?.result?.error, 'pull_request_media_invalid');
@@ -863,4 +874,31 @@ test('detectedMime identifies MP4/WebM (excluding AVIF/HEIC/MOV/M4A/3GP) and Fei
   const servedDmVid = await fetch(f.h.admin + dmLinks[3]);
   assert.equal(servedDmVid.status, 200);
   assert.deepEqual(Buffer.from(await servedDmVid.arrayBuffer()), mp4);
+
+  // Part 3: Group Assistant with a non-root session defaultCwd resolves relative workspace:<path> via mediaBaseDir.
+  const baseTurn = assistants.turn.bind(assistants);
+  assistants.turn = options => baseTurn({ ...options, session: options.session ?? 'grp-media-sess' });
+  f.h.store.run('UPDATE channel_service_bindings SET permissions=?,revision=revision+1 WHERE id=?',
+    JSON.stringify({ ...JSON.parse(binding.permissions), github_write: 'issue', read_file: 'on', run_command: 'on' }), binding.id);
+  let groupRelWriteResult;
+  f.modelState.respond = async (body, res) => {
+    const obs = results(body);
+    if (!obs.length) {
+      return call(res, 'run_command', {
+        command: `node -e "const fs=require('fs'); fs.mkdirSync('frames',{recursive:true}); fs.writeFileSync('frames/group-crop.png', Buffer.from('${png.toString('base64')}','base64'))"`,
+      });
+    }
+    if (obs.length === 1) {
+      return call(res, 'github_write', {
+        repository: 'agent-test-zone/admin-fixture-101', method: 'POST', path: '/issues/88/comments', key: 'group-rel-media',
+        body: { body: 'Group crop:\n![GroupCrop](workspace:frames/group-crop.png)' },
+        media: ['workspace:frames/group-crop.png'],
+      });
+    }
+    groupRelWriteResult = obs[1];
+    return say(res, '群助手已通过相对路径附带工作区截图。');
+  };
+  const groupRelReceipt = await post(f.h, f.id, inGroup('把裁剪后的截图发到 Issue #88'));
+  assert.equal((await finished(f.h, groupRelReceipt.value.operation_id)).state, 'completed');
+  assert.equal(groupRelWriteResult?.result?.status, 201, JSON.stringify(groupRelWriteResult));
 });
