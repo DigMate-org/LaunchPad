@@ -8,6 +8,7 @@ import {Workspace} from '../agent/workspace.js';
 import {roleHarness} from '../roles/harness.js';
 import {harnessAccess} from '../harness/access.js';
 import {traceEvent} from '../tasks/trace.js';
+import {webReadName} from '../service-roles/web-read.js';
 
 /** Event routing is a Manager turn too. Its native session belongs to the dispatch event, never a fabricated Task.
  * A driver that runs in the project computer (Pi, Codex, Claude Code, ACP) waits for it; one that runs in the control
@@ -30,7 +31,10 @@ export async function runDispatchHarness<T>(spec:AgentSpec<T>,role:Row,event:Row
  if(workspace&&(await workspace.call('dispatch-init',{type:'workspace_init'})).error)return stop('controller_workspace_unavailable','waiting_environment');
  const token=randomId();spec.redactor.add(token);
  const access=harnessAccess(role.permissions,environment?.computer?.egress===true||environment?.computer?.network_policy==='internet egress',store.get('SELECT full_name FROM repositories WHERE id=?',event.repository_id)?.full_name??null);
- const current:AgentSpec<T>={...spec,task,...(workspace?{roleWorkspace:workspace}:{}),harnessAccess:access,harnessSessionKey:binding,
+ // web_read needs internet egress on the Manager's computer, like the native WebFetch of external CLIs.
+ const tools=access.network?spec.tools:spec.tools?.filter(tool=>tool.function.name!==webReadName);
+ const execute=spec.execute&&!access.network?(name:string,args:any)=>name===webReadName?Promise.resolve({error:'tool_not_allowed'}):spec.execute!(name,args):spec.execute;
+ const current:AgentSpec<T>={...spec,task,tools,execute,...(workspace?{roleWorkspace:workspace}:{}),harnessAccess:access,harnessSessionKey:binding,
   harnessTurnLimit:['bounded','metered'].includes(role.budget_policy_ref?.id)?role.budget_policy_ref.max_turns:undefined,
   ...(manager?{containerOptions:{manager,egress:access.network}}:{}),
   harnessState:{value:previous?JSON.parse(previous.state):{},save:state=>store.run('UPDATE dispatch_harness_sessions SET state=? WHERE event_id=? AND attempt=?',JSON.stringify(spec.redactor.clean(state)),event.id,attempt)},

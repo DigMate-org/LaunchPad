@@ -289,17 +289,24 @@ function buildGroupBindingEditor(data, { targetChatId = null, onClose = () => { 
     presetButtons.push([preset, presetButton]); presetBar.append(presetButton);
   }
 
-  // Web search (#1533): on by default, a group can turn it off; without a search service in this deployment it does nothing.
+  // Web search (#1533) and web page reading share one switch: on by default, a group can turn it off; each tool also needs
+  // its service in this deployment.
   const webSearchFieldset = element('fieldset', '', 'role-choices');
   webSearchFieldset.dataset.testid = 'group-web-search-section';
-  webSearchFieldset.append(element('legend', '联网搜索'));
-  const webSearchWrap = checkbox('binding_web_search', true, '允许本群聊助手联网搜索');
+  webSearchFieldset.append(element('legend', '联网搜索与网页读取'));
+  const webSearchWrap = checkbox('binding_web_search', true, '允许本群聊助手联网搜索和读取网页');
   const webSearchToggle = webSearchWrap.querySelector('input');
   webSearchToggle.dataset.testid = 'group-web-search-toggle';
   webSearchFieldset.append(webSearchWrap,
-    note('默认开启。助手通过平台自带的搜索服务查公开网页，得到标题、链接和摘要，并在回答里注明来源。搜索词会发给外部搜索引擎；助手会用通用说法搜索，不写进群消息、私有仓库内容或内部名称。关闭后本群助手不再提供联网搜索。'));
-  if (data.web_search_available === false) {
-    const unavailableWarn = element('p', '当前部署没有配置搜索服务（BOT_SEARXNG_URL 为空），这个开关暂时不生效。', 'endpoint-warning');
+    note('默认开启。助手通过平台自带的搜索服务查公开网页（得到标题、链接和摘要），通过平台自带的网页读取服务打开公开网页读正文，并在回答里注明来源。搜索词和网址会发到外部；助手不把群消息、私有仓库内容或内部名称写进去。内网和本机地址一律不读。关闭后本群助手不再提供这两个工具；助手电脑里的浏览器不受这个开关影响。'));
+  const missingServices = [
+    data.web_search_available === false ? '搜索服务（BOT_SEARXNG_URL）' : '',
+    data.web_read_available === false ? '网页读取服务（BOT_CRAWL4AI_URL）' : '',
+  ].filter(Boolean);
+  if (missingServices.length) {
+    const unavailableWarn = element('p', missingServices.length === 2
+      ? '当前部署没有配置搜索服务和网页读取服务（BOT_SEARXNG_URL、BOT_CRAWL4AI_URL 为空），这个开关暂时不生效。'
+      : `当前部署没有配置${missingServices[0]}，开启后只提供${data.web_search_available === false ? '网页读取' : '联网搜索'}。`, 'endpoint-warning');
     unavailableWarn.dataset.testid = 'group-web-search-unavailable';
     webSearchFieldset.append(unavailableWarn);
   }
@@ -735,8 +742,8 @@ function buildGroupBindingsList(data) {
     }
 
     const participationLabel = participationOptions.find(([id]) => id === b.participation)?.[1] || b.participation;
-    const webSearchText = data.web_search_available === false ? '未部署' : b.web_search === false ? '关闭' : '开启';
-    const permSummary = `GitHub ${bindingGithubSummary(b, data.permission_items)} · 项目任务 ${groupTaskShort(b)} · 平台 ${bindingPlatformSummary(b, data.permission_items)} · 联网搜索 ${webSearchText}`;
+    const webSearchText = data.web_search_available === false && data.web_read_available === false ? '未部署' : b.web_search === false ? '关闭' : '开启';
+    const permSummary = `GitHub ${bindingGithubSummary(b, data.permission_items)} · 项目任务 ${groupTaskShort(b)} · 平台 ${bindingPlatformSummary(b, data.permission_items)} · 联网搜索与网页读取 ${webSearchText}`;
     const sshSummary = b.ssh_enabled
       ? (b.ssh_targets?.length
         ? `已开启（${b.ssh_targets.slice(0, 4).map(t => t.effective_alias).join('、')}${b.ssh_targets.length > 4 ? ` 等 ${b.ssh_targets.length} 台` : ''}）${b.ssh_unavailable_count ? ` · ${b.ssh_unavailable_count} 台已失效` : ''}`

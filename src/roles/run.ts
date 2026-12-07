@@ -33,6 +33,8 @@ import { TaskCommands } from '../tasks/commands.js';
 import { resolvePrincipalActor } from '../identity/authorization.js';
 import { externalModelRecorder } from '../metrics/accounting.js';
 import { executeSubmitFeedback, isFeedbackEnabled, SUBMIT_FEEDBACK_TOOL_NAME, submitFeedbackTool } from '../feedback/tool.js';
+import { egressWebRead, webReadName, webReadTool } from '../service-roles/web-read.js';
+import { configuredRedactor, publicContent } from '../core/redaction.js';
 import { executeProjectSecretTool, isProjectSecretToolName, projectSecretTools } from '../projects/secret-tools.js';
 import { collectRunRecentTools, collectTaskRunMeta, collectTaskSkillsRead } from '../feedback/snapshot.js';
 import type { Json } from '../core/security.js';
@@ -236,6 +238,8 @@ async function prepareRun<T>(spec:AgentSpec<T>,role:string,assignment:string|und
   // grant_writes (#814) is a task-management tool of the project's controller only.
   const managedTools=snapshot.kind==='evaluator'?[]:taskManagementTools.filter(t=>(t.function.name==='read_managed_task'||snapshot.capability.permissions?.delegation==='allow')&&(t.function.name!=='grant_writes'||role===roleConfiguration(s,task.repository_id).controller.role));
   const feedbackTools=isFeedbackEnabled(s)?[submitFeedbackTool]:[];
+  // Web page reading only where this run's computer has internet egress, like the native WebFetch of external CLIs.
+  const webRead=egressWebRead(Boolean(env.containerOptions?.egress),{owner:'project:'+task.repository_id,signal:spec.executionSignal,redact:value=>publicContent(spec.redactor.clean(value),configuredRedactor(s))});
   const checkout=taskCheckoutContext(s,task);
   const canAddProjectSecrets=checkout.trustedCheckout&&snapshot.kind!=='evaluator';
   const secretTools=task.repository_id?projectSecretTools(canAddProjectSecrets):[];
@@ -245,7 +249,7 @@ async function prepareRun<T>(spec:AgentSpec<T>,role:string,assignment:string|und
   const skillSet:MaterializedSkillSet|null=roleSkillFiles.length&&skillStoreRoot?materializeSkillSet({root:skillStoreRoot,scope:projectSkillScope(String(task.repository_id)),files:roleSkillFiles}):null;
   const hasMountedRuntime=harness==='pi'?Boolean(env.pi??spec.pi):Boolean(env.containerOptions?.manager||spec.containerOptions?.manager||env.roleWorkspace||spec.roleWorkspace);
   const nativeSkillLoading=Boolean(skillSet&&NATIVE_SKILL_HARNESSES.has(harness)&&hasMountedRuntime&&roleHarnessAccess.fileTools!=='none'&&projectSkillMountReady(s,String(task.repository_id)));
-  const rawTools=[...(spec.tools??[]).filter(t=>!taskManagementTools.some(m=>m.function.name===t.function.name)&&t.function.name!==SUBMIT_FEEDBACK_TOOL_NAME&&!isProjectSecretToolName(t.function.name)),...managedTools,...(snapshot.skills&&!nativeSkillLoading?[skillTool]:[]),...feedbackTools,...secretTools].filter(t=>governed(t.function.name)?spec.grants!(t.function.name)===true:(!allowedTools||allowedTools.includes(t.function.name))&&taskToolAllowed(s,task,role,t.function.name));
+  const rawTools=[...(spec.tools??[]).filter(t=>!taskManagementTools.some(m=>m.function.name===t.function.name)&&t.function.name!==SUBMIT_FEEDBACK_TOOL_NAME&&t.function.name!==webReadName&&!isProjectSecretToolName(t.function.name)),...managedTools,...(snapshot.skills&&!nativeSkillLoading?[skillTool]:[]),...feedbackTools,...(webRead?[webReadTool]:[]),...secretTools].filter(t=>governed(t.function.name)?spec.grants!(t.function.name)===true:(!allowedTools||allowedTools.includes(t.function.name))&&taskToolAllowed(s,task,role,t.function.name));
   const cmdConfigured=configuredCommandTimeout(s,task,role),cmdBudget=cmdConfigured!==null?resolveCommandTimeout(s,task,role,cmdConfigured):null;
   const tools=cmdBudget?rawTools.map(t=>t.function.name==='run_command'?retimeCommandTool(t,cmdBudget.defaultSeconds,cmdBudget.maxSeconds):t):rawTools;
   if(spec.finish&&!tools.some(tool=>tool.function.name===spec.finish!.name))stop('role_submission_forbidden','waiting_configuration',`${role}：当前权限禁止提交本次任务要求的结果，请在角色权限中调整。`);
@@ -322,6 +326,7 @@ async function prepareRun<T>(spec:AgentSpec<T>,role:string,assignment:string|und
      if(task.repository_id&&isProjectSecretToolName(name)){
       return executeProjectSecretTool(s,String(task.repository_id),String(task.id),checkout.trustedCheckout,name,args,{allowAdd:canAddProjectSecrets});
      }
+     if(name===webReadName)return webRead?await webRead.execute(args):{error:'tool_not_allowed'};
      if(name===SUBMIT_FEEDBACK_TOOL_NAME){
       const runId=b?.run_id??executionRun??null;
       const checkout=taskCheckoutContext(s,task);

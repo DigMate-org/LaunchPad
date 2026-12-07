@@ -59,6 +59,8 @@ export const basicTools = ['read_file','read_version_file','compare_versions','w
   'subscribe_event','list_event_subscriptions','cancel_event_subscription',
   // Write-only platform feedback box: available to every role without expanding business or GitHub permissions.
   'submit_feedback',
+  // Public web page reading through the deployment's reader, offered only where the run's computer has internet egress.
+  'web_read',
   // Safe project secret metadata listing and additive creation (#1464); secret values are never returned to model tools.
   'list_project_secrets','add_project_secrets'];
 const githubReads = ['github_read_token','github_read','github_search'];

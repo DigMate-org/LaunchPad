@@ -14,6 +14,7 @@ flowchart LR
   Bot --> SQLite["bot-data: SQLite + trajectories + blobs + git-cache"]
   Bot --> Manager["local manager (local node, control net + Docker socket)"]
   Bot --> Searx["searxng (search net, outbound to search engines)"]
+  Bot --> Crawl["crawl4ai (webread net, outbound to public pages)"]
   NodeAgent["remote node-agent (Linux Docker hosts, outbound WS / <=25s HTTPS long-poll)"] --> Bot
   Relay["bot-ssh-relay (single Go binary, outbound WS /cluster/nodes/ws)"] --> Webhook
   Manager --> ProjComp["Local Project / Assistant Computers (UID 10001)"]
@@ -27,6 +28,7 @@ flowchart LR
 | `runner` | `runner/` | 预装在项目/助手电脑镜像内的常驻守护进程（`runner/daemon.mjs`），经每容器隔离挂载的 UDS（`/run/bot-runner/runner.sock`，带一次性 Bearer 令牌鉴权，容器间及非 `manager` 服务均不可见）提供统一 HTTP/1.1 + WebSocket 线协议，进程内直接执行命令（异步流式 + 心跳 + HTTP 长轮询降级）、文件/二进制流、Git、Harness 与 inotify 邮箱唤醒，并维护本地 journal；`runner/runner.mjs --stdin` 保留供本地开发与 `docker exec` 大载荷兼容回退使用。 |
 | `webhook`、`tunnel` | `webhook/`、`tunnel/` | 边界转发网关与可选 Cloudflare Tunnel；`tunnel` 仅位于 `edge` 网络，只能经 `webhook` 到达 `bot:8791`，无法触及 `manager`。`webhook` 除转发普通 HTTP 请求外，还按严格路径白名单转发 `Upgrade` 连接（`/cluster/nodes/ws` 对应 `Upgrade: websocket`、`/cluster/nodes/ssh-tunnel` 对应 `Upgrade: bot-ssh-tunnel`）到固定上游 `bot:8791`，拒绝任意其他升级路径。 |
 | `searxng` | 第三方镜像 `ghcr.io/searxng/searxng`（固定版本） | 助手 `web_search` 工具背后的元搜索服务（#1533）：只在 `search` 网络上，这个网络里只有 `bot`；不发布端口，也到不了 `manager`、`webhook`、`tunnel`。它自己出网请求各搜索引擎，以非 root 用户、只读根文件系统运行并有资源上限。`bot` 不依赖它启动，它不可用时工具只返回错误。 |
+| `crawl4ai` | 第三方镜像 `unclecode/crawl4ai`（固定版本） | `web_read` 工具背后的网页读取服务：用无头 Chromium 打开公开网页并转成 Markdown。只在 `webread` 网络上，这个网络里只有 `bot`；不发布端口，也到不了 `manager`、`webhook`、`tunnel`。以非 root 用户、只读根文件系统运行并有资源上限，凭 `key-init` 生成的 API 令牌接受请求。`bot` 不依赖它启动，它不可用时工具只返回错误。 |
 
 > 四个核心常驻服务（`bot`、`manager`、`webhook`、`tunnel`）在 `docker/compose.yaml` 中统一启用 `init: true`，且各进程在收到 `SIGTERM`/`SIGINT` 后立即关闭空闲 HTTP keep-alive 连接、经有限排空后主动收口并在 `stop_grace_period` 之前自主退出，避免升级重建时因连接滞留触发 Docker `SIGKILL`。`bot` 在关闭前先做最多 40 秒的安全停机（运行停在模型请求之前并保存，见 [部署与运维](../features/deployment-and-operations.md#安全停机更新前暂停在途工作)）；版本更新则在重建之前显式执行安全停机，因为重建会先停 `manager` 及其项目电脑。
 
@@ -57,6 +59,7 @@ flowchart LR
   - 按飞书群或个人归属隔离，仅经 Docker volume subpath 挂载自身当前代次的持久 HOME 目录（`assistant-homes`）、自身私有 Runner 套接字子路径（`/run/bot-runner`）以及公共服务 Skill 只读子路径（`/opt/bot-skills`，`skill-store` 子路径 `service`），并只读挂载模型网关套接字卷（`/run/model-gateway`）；`/workspace` 与 `/tmp` 为随容器生命周期自动创建与回收的临时磁盘卷（默认各 20 GB，不计入 16 GB 内存上限）。
   - 默认连接关闭容器间通信（`enable_icc=false`）的独立外网 bridge 网络，与 `control` 及其他助手容器隔离；全局关闭外网时切换为 `NetworkMode: none`。
 - **搜索服务（`searxng`）**：Compose 网络 `search` 只连 `bot` 和 `searxng`。SearXNG 解析外部网页内容，所以不放进 `control`：它到不了 `manager:8793` 和入口网关。控制面只向固定的 `BOT_SEARXNG_URL` 发查询，地址不由模型提供，因此搜索工具不会变成任意 URL 抓取（SSRF）入口。
+- **网页读取服务（`crawl4ai`）**：Compose 网络 `webread` 只连 `bot` 和 `crawl4ai`，理由同 `search`：它的浏览器加载任意外部页面，不能放进 `control`。和搜索不同，`web_read` 的网址由模型提供，所以控制面在请求前解析域名、拒绝非公网地址，读完再检查跳转后的最终网址；crawl4ai 自身再把浏览器的每个连接固定到公网地址（防 DNS 重绑定与子资源访问内网）。两道检查都不依赖 `webread` 网络本身的隔离。
 - **可信与不可信代码检出区分**：
   - PR 检视、续修未合入 bot PR 属于非受信任检出：控制面禁止任何后端从该检出自动加载 `.agents/skills/`、`.pi/skills/`、`.codex/skills/`、根目录 `AGENTS.md`/`CLAUDE.md` 或任何本地 hooks/MCP，仅从受控基准分支注入可信配置并将可信 Skill 物化至只读 `/opt/bot-skills` 卷。
 

@@ -20,6 +20,7 @@ import { autoMergePolicy, mergeBoundary } from '../github/merge-policy.js';
 import { effectiveManagerPrompt, managerPrompt, saveManager } from './settings.js';
 import { normalizeSavedRule, ruleActions, standingRules } from './rules.js';
 import { HttpError, randomId } from '../core/security.js';
+import { configuredRedactor, publicContent } from '../core/redaction.js';
 import { SubmissionError } from '../roles/submission-error.js';
 import { legacyKindName } from '../projects/legacy-kinds.js';
 import { readProjectTask } from '../tasks/coordination.js';
@@ -44,6 +45,7 @@ import { resolveBotIdentity } from '../github/identity.js';
 import { scheduledCheckDecision } from './schedule.js';
 import { listRepositorySubscriptionsForManager, managerEventSubscriptionTool } from '../tasks/event-subscriptions.js';
 import { executeSubmitFeedback, feedbackGuidance, isFeedbackEnabled, SUBMIT_FEEDBACK_TOOL_NAME, submitFeedbackTool } from '../feedback/tool.js';
+import { webReadName, webReadRunLimit, webReadService, webReadTool, WebReadTurn } from '../service-roles/web-read.js';
 import { RecentToolTracker } from '../feedback/snapshot.js';
 
 const fn = (name: string, description: string, properties: Record<string, unknown>, required: string[]) =>
@@ -338,6 +340,9 @@ export async function managerDecision(store: Store, context: DispatchContext, gi
     && projectSkillMountReady(store, repositoryId),
   );
 
+  const readService = webReadService();
+  const webRead = readService ? new WebReadTurn({ service: readService, owner: 'project:' + repositoryId, perTurn: webReadRunLimit,
+    redact: value => publicContent(redactor.clean(value), configuredRedactor(store)) }) : null;
   const offered = () => {
     const p = live(), read = githubReadScopes(p);
     const hasSkillsToRead = managerBoundBundles.length > 0 || canReadRepositorySkills();
@@ -354,6 +359,8 @@ export async function managerDecision(store: Store, context: DispatchContext, gi
       ...(permitsTool(p, 'github_write') && covers(projectCeiling(store, repositoryId), 'comment') ? [githubWriteTool] : []),
       registerRule,
       ...(isFeedbackEnabled(store) ? [submitFeedbackTool] : []),
+      // Offered only when the Manager's computer has internet egress: runDispatchHarness drops it otherwise.
+      ...(webRead ? [webReadTool] : []),
       ...decisionTools,
     ];
   };
@@ -575,6 +582,7 @@ export async function managerDecision(store: Store, context: DispatchContext, gi
 
   const executeRaw = async (name: string, args: unknown): Promise<unknown> => {
     if (!offered().some(t => t.function.name === name)) return { error: 'tool_not_allowed' };
+    if (name === webReadName) return webRead ? await webRead.execute(args) : { error: 'tool_not_allowed' };
     if (name === SUBMIT_FEEDBACK_TOOL_NAME) {
       const cfg = roleConfiguration(store, repositoryId);
       const result = executeSubmitFeedback({

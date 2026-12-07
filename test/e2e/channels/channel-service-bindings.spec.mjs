@@ -11,8 +11,9 @@ for (const width of [1440, 390]) test(`maintainer binds a group to the repositor
     engine: new TaskEngine(store, { call: async () => null }), channels: { origin: 'https://console.example.test', fetch: wire.fetch, longConnections: false }
   }));
   page.on('pageerror', error => errors.push(error.message));
-  // This deployment has a search service (#1533); nothing is searched in this test.
+  // This deployment has a search service (#1533) and a page reader; nothing is searched or read in this test.
   const searchUrl = process.env.BOT_SEARXNG_URL; process.env.BOT_SEARXNG_URL = 'http://127.0.0.1:9';
+  const readerUrl = process.env.BOT_CRAWL4AI_URL; process.env.BOT_CRAWL4AI_URL = 'http://127.0.0.1:9';
   try {
     const { admin, password } = await setup(h), a = await account(admin); await repository(admin, a.id, '101'); await repository(admin, a.id, '102');
     for (const project of ['101', '102']) expect((await admin(`/api/repositories/${project}/policy`, 'PATCH', { capability_ceiling: 'issue' })).status).toBe(200);
@@ -49,10 +50,10 @@ for (const width of [1440, 390]) test(`maintainer binds a group to the repositor
     await expect(groupSkills.locator('input[data-skill-id="feishu-cards"]')).toBeChecked();
     await expect(groupSkills.locator('input[data-skill-id="layered-ci-gates"]')).not.toBeChecked();
     await expect(page.getByRole('group', { name: '群聊助手技能包', exact: true })).toHaveCount(0);
-    // Web search (#1533) starts on for a new group and says where its queries go.
-    const webSearch = page.getByRole('group', { name: '联网搜索', exact: true });
-    await expect(webSearch.getByLabel('允许本群聊助手联网搜索', { exact: true })).toBeChecked();
-    await expect(webSearch).toContainText('搜索词会发给外部搜索引擎');
+    // Web search (#1533) and page reading share one switch: on for a new group, saying where queries and addresses go.
+    const webSearch = page.getByRole('group', { name: '联网搜索与网页读取', exact: true });
+    await expect(webSearch.getByLabel('允许本群聊助手联网搜索和读取网页', { exact: true })).toBeChecked();
+    await expect(webSearch).toContainText('搜索词和网址会发到外部');
     await expect(webSearch.getByTestId('group-web-search-unavailable')).toHaveCount(0);
     await expect(page.locator('#feishu-group-editor')).toContainText('包括没有平台账号的人和其他企业的外部成员');
     await expect(github.getByLabel('Contents', { exact: true })).toBeHidden();
@@ -70,7 +71,7 @@ for (const width of [1440, 390]) test(`maintainer binds a group to the repositor
     await expect(binding.getByText('项目范围：fixture/project-101、fixture/project-102', { exact: true })).toBeVisible();
     await expect(binding).toContainText('GitHub 写入「可评论」');
     await expect(binding).toContainText('平台 项目共享知识 只读');
-    await expect(binding).toContainText('联网搜索 开启');
+    await expect(binding).toContainText('联网搜索与网页读取 开启');
     await expect(binding).toContainText('负责人：administrator');
     // Repositories and the decoupled permissions remain one click away via the dedicated configuration route.
     await binding.getByRole('link', { name: '配置群聊助手', exact: true }).click();
@@ -112,11 +113,11 @@ for (const width of [1440, 390]) test(`maintainer binds a group to the repositor
     await github.getByText('逐项设置 GitHub 读取', { exact: true }).click();
     await github.getByLabel('Contents', { exact: true }).selectOption('none');
     await platform.getByLabel('项目共享知识', { exact: true }).selectOption('write');
-    await webSearch.getByLabel('允许本群聊助手联网搜索', { exact: true }).uncheck();
+    await webSearch.getByLabel('允许本群聊助手联网搜索和读取网页', { exact: true }).uncheck();
     await groupSkills.locator('input[data-skill-id="layered-ci-gates"]').check();
     await github.evaluate(node => { node.scrollIntoView({ block: 'start' }); scrollBy(0, -100); });
     await page.getByRole('button', { name: '保存群聊助手', exact: true }).click();
-    await expect(binding).toContainText('联网搜索 关闭');
+    await expect(binding).toContainText('联网搜索与网页读取 关闭');
     expect(h.store.get('SELECT web_search FROM channel_service_bindings').web_search).toBe(0);
     expect(JSON.parse(h.store.get('SELECT skill_ids FROM channel_service_bindings').skill_ids)).toEqual(['layered-ci-gates', 'feishu-cards']);
     await expect(binding).toContainText('GitHub 写入「可合并」（fixture/project-101 按上限「可提 Issue」）；不读 Contents');
@@ -127,7 +128,7 @@ for (const width of [1440, 390]) test(`maintainer binds a group to the repositor
     await expect(tasks.getByLabel('完全可读写', { exact: true })).toBeChecked();
     await expect(github.getByLabel('可合并', { exact: true })).toBeChecked(); await expect(github.getByLabel('Contents', { exact: true })).toHaveValue('none');
     await expect(platform.getByLabel('项目共享知识', { exact: true })).toHaveValue('write');
-    await expect(webSearch.getByLabel('允许本群聊助手联网搜索', { exact: true })).not.toBeChecked();
+    await expect(webSearch.getByLabel('允许本群聊助手联网搜索和读取网页', { exact: true })).not.toBeChecked();
     await page.locator('#feishu-group-editor').getByRole('link', { name: '← 返回飞书绑定', exact: true }).click();
     await expect(page).toHaveURL(/#\/identity\/feishu$/);
     // A group saved before the ladder with read-only GitHub items and task creation writes nothing itself; its tier only caps
@@ -182,6 +183,7 @@ for (const width of [1440, 390]) test(`maintainer binds a group to the repositor
     expect(h.store.get('SELECT active FROM principals WHERE id=?', row.principal_id).active).toBe(0); expect(errors).toEqual([]);
   } finally {
     if (searchUrl === undefined) delete process.env.BOT_SEARXNG_URL; else process.env.BOT_SEARXNG_URL = searchUrl;
+    if (readerUrl === undefined) delete process.env.BOT_CRAWL4AI_URL; else process.env.BOT_CRAWL4AI_URL = readerUrl;
     await h.stop();
   }
 });

@@ -199,3 +199,14 @@ test('running container CLI conversation turns protect their activeCliVersions a
   f.releaseStall();
   await running.catch(()=>{});
 });
+
+// web_read follows the project computer's internet egress (LocalManager computers have it); a conversation without a
+// computer has none, so it never gets the tool, whatever the deployment's reader.
+for(const [harness,offered] of [['scripted',false],['pi',true]])test(`a ${harness} conversation ${offered?'offers':'does not offer'} web_read by its computer's egress`,async t=>{
+  const prior=process.env.BOT_CRAWL4AI_URL;process.env.BOT_CRAWL4AI_URL='http://127.0.0.1:9';
+  t.after(()=>{if(prior===undefined)delete process.env.BOT_CRAWL4AI_URL;else process.env.BOT_CRAWL4AI_URL=prior;});
+  const f=await fixture(t,harness);await f.conversations.run(f.source);
+  const names=f.requests.at(-1).tools.map(tool=>tool.function.name);
+  assert.equal(names.includes('web_read'),offered,names.join(','));
+  assert.ok(names.includes('finish'));
+});

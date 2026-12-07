@@ -10,6 +10,7 @@ import { checkoutRepositoryName, checkoutRepositoryTool } from '../service-roles
 import { managementTools, contractSchema, taskCreationContractSchema } from '../management/catalog.js';
 import { ownTaskNames, ownTaskTools } from '../service-roles/own-tasks.js';
 import { webSearchName, webSearchTool } from '../service-roles/web-search.js';
+import { webReadName, webReadTool } from '../service-roles/web-read.js';
 import { computerMediaTools, mediaTools, mediaPermission } from './media.js';
 import { sendMessageName, sendMessageTool } from '../service-roles/stage-messages.js';
 import { conversationScheduleName, conversationScheduleTool } from './schedules.js';
@@ -48,7 +49,7 @@ export const serviceTools = [readToolResult,
       intent: { type: 'string', enum: ['report', 'development', 'review', 'test'] },
       writes: { type: 'array', items: { type: 'string', enum: ['pull_request', 'review', 'github', 'actions_rerun'] }, maxItems: 4 } }, ['repository', 'request', 'contract']),
   ...ownTaskTools, ...assistantComputerTools, checkoutRepositoryTool, ...managementTools, ...mediaTools, sendMessageTool, conversationScheduleTool,
-  makeReadSkillTool(resolveServiceRoleSkills(undefined, null, groupAssistant, 'feishu')), feishuCardTool, replyTargetTool, submitFeedbackTool, webSearchTool,
+  makeReadSkillTool(resolveServiceRoleSkills(undefined, null, groupAssistant, 'feishu')), feishuCardTool, replyTargetTool, submitFeedbackTool, webSearchTool, webReadTool,
 ];
 // Delegation reaches a project only through its Manager: create a task, find it again, change or cancel it as a whole.
 // Every other tool is governed by a permission item of the binding's level (#849); the scope listing, progress messages
@@ -57,5 +58,6 @@ export const serviceTools = [readToolResult,
 export const computerTool = (name: string) => assistantComputerNames.includes(name) || computerMediaTools.has(name) || name === checkoutRepositoryName;
 // Conversation timers (#851, #1206) are available to every bound group: any member may manage this group's timers,
 // separate from project-level schedules and independent of GitHub write permissions.
-// Web search (#1533) is governed by the binding's own switch and the deployment's search service, checked per turn.
-export const offered = (permissions: RolePermissions, name: string) => name === webSearchName || name === conversationScheduleName || name === 'list_projects' || name === listChatMembers || name === sendMessageName || name === readSkillName || name === feishuCardToolName || name === replyTargetToolName || name === SUBMIT_FEEDBACK_TOOL_NAME || ownTaskNames.includes(name) || (name === checkoutRepositoryName ? githubReadScopes(permissions).includes('contents') : mediaTools.some(t=>t.function.name===name) ? !mediaPermission(name)||permitsTool(permissions,mediaPermission(name)!) : permitsTool(permissions, computerPermission(name)));
+// Web search (#1533) and web page reading share the binding's own switch; each also needs its deployment service, checked
+// per turn.
+export const offered = (permissions: RolePermissions, name: string) => name === webSearchName || name === webReadName || name === conversationScheduleName || name === 'list_projects' || name === listChatMembers || name === sendMessageName || name === readSkillName || name === feishuCardToolName || name === replyTargetToolName || name === SUBMIT_FEEDBACK_TOOL_NAME || ownTaskNames.includes(name) || (name === checkoutRepositoryName ? githubReadScopes(permissions).includes('contents') : mediaTools.some(t=>t.function.name===name) ? !mediaPermission(name)||permitsTool(permissions,mediaPermission(name)!) : permitsTool(permissions, computerPermission(name)));

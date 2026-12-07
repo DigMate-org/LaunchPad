@@ -20,6 +20,18 @@ for (const [index, path] of paths.entries()) {
 }
 console.log('Encryption key is ready');
 
+// The page reader's API token (BOT_CRAWL4AI_TOKEN_FILE): text, drawn once, readable by the crawl4ai container's own user,
+// which mounts only this volume. An operator may replace it with a token of their own; it only has to be non-empty.
+const readerToken = process.env.BOT_CRAWL4AI_TOKEN_FILE;
+if (readerToken) {
+  mkdirSync(dirname(readerToken), { recursive: true }); chmodSync(dirname(readerToken), 0o755);
+  try { writeFileSync(readerToken, randomBytes(32).toString('hex') + '\n', { flag: 'wx' }); }
+  catch (error) { if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error; }
+  chmodSync(readerToken, 0o644);
+  if (!readFileSync(readerToken, 'utf8').trim()) throw new Error('empty reader token file');
+  console.log('Page reader token is ready');
+}
+
 // Prepare persisted projects before manager recovery: Docker's volume subpath must exist even on the first upgrade.
 if (process.env.BOT_TOOL_RESULTS_DIR) {
   const root = process.env.BOT_TOOL_RESULTS_DIR;

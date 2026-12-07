@@ -19,7 +19,8 @@ const MEDIA_STREAM_CHUNK_TIMEOUT_MS = 30_000;
 const MAGIC_PROBE_BYTES = 256;
 
 const s3AssetHostPattern = /^github-production-(?:user|release)-asset-[a-z0-9-]+\.s3(?:[.-][a-z0-9-]+)?\.amazonaws\.com$/;
-const localHostPattern = /(?:^|\.)(?:localhost|local|internal|home\.arpa)$/i;
+/** Host names that only resolve inside a private network; refused before any DNS lookup (also by web_read). */
+export const localHostPattern = /(?:^|\.)(?:localhost|local|internal|home\.arpa)$/i;
 const SIGNED_MEDIA_HOSTS = new Set([
   'objects.githubusercontent.com',
   'private-user-images.githubusercontent.com',

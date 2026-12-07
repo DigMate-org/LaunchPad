@@ -11,6 +11,8 @@ services:
     environment:
       BOT_TOOL_RESULTS_DIR: /tool-results
       BOT_DATABASE_PATH: /data/control.sqlite
+      # The API token bot and crawl4ai share, drawn once at the first start and kept in web-read-keys.
+      BOT_CRAWL4AI_TOKEN_FILE: /web-read/api_token
     network_mode: none
     read_only: true
     cap_drop: [ALL]
@@ -20,6 +22,7 @@ services:
       - bot-data:/data
       - tool-results:/tool-results
       - internal-keys:/internal
+      - web-read-keys:/web-read
     healthcheck:
       disable: true
     restart: "no"
@@ -96,6 +99,10 @@ services:
       # The assistants' web_search tool queries the bundled searxng service below. Set BOT_SEARXNG_URL= (empty) to turn
       # web search off for the whole deployment; each Feishu group can also turn it off in its binding.
       BOT_SEARXNG_URL: "${BOT_SEARXNG_URL-http://searxng:8080}"
+      # The web_read tool reads public pages through the bundled crawl4ai service below. Set BOT_CRAWL4AI_URL= (empty) to
+      # turn web page reading off for the whole deployment; a Feishu group's web search switch covers it too.
+      BOT_CRAWL4AI_URL: "${BOT_CRAWL4AI_URL-http://crawl4ai:11235}"
+      BOT_CRAWL4AI_TOKEN_FILE: /web-read/api_token
     stop_grace_period: 100s
     # The single business port: console, login, App callbacks and webhooks. It binds loopback by default, because it now
     # also serves the console and first-time setup; set BOT_BIND_ADDRESS=0.0.0.0 only for a reverse proxy on another host.
@@ -123,8 +130,11 @@ services:
       - skill-store:/skill-store
       # Dedicated UDS passthrough model gateway socket; project and assistant computers mount it read-only.
       - model-gateway:/run/model-gateway
-    # search: only bot and searxng, so the search service never reaches the manager or the public entry.
-    networks: [control, search]
+      # The page reader's API token, written by key-init.
+      - web-read-keys:/web-read:ro
+    # search and webread: each shared with one helper only (searxng, crawl4ai), so neither reaches the manager or the
+    # public entry.
+    networks: [control, search, webread]
     read_only: true
     tmpfs:
       - /tmp:size=512m,mode=1777
@@ -190,6 +200,49 @@ services:
       interval: 30s
       timeout: 5s
       start_period: 30s
+      retries: 3
+    init: true
+    restart: unless-stopped
+  # The web page reader (web_read): a pinned crawl4ai that only bot reaches, with no published port. Its headless
+  # Chromium loads the pages itself, so its network has outbound access; crawl4ai pins every browser connection to a
+  # public address and refuses private, local and metadata ones, and bot checks each address before and after a read.
+  # bot starts without it: while it is down, web_read answers with a tool error. It needs the API token key-init draws
+  # (entrypoint.sh reads /run/secrets/api_token; without a token it listens on its own loopback only). Its settings stay
+  # the image's config.yml. uid 999 is the image's appuser in this version; check it when changing the tag.
+  crawl4ai:
+    image: unclecode/crawl4ai:0.9.6
+    user: "999:999"
+    depends_on:
+      key-init:
+        condition: service_completed_successfully
+    environment:
+      CRAWL4AI_NO_CLOUD_NOTICE: "1"
+    volumes:
+      - web-read-keys:/run/secrets:ro
+    # Everything it writes: redis, artifacts, crawl4ai's and gunicorn's state, and Chromium's profile directories (the
+    # browsers themselves stay read-only in ~/.cache/ms-playwright).
+    tmpfs:
+      - /tmp:size=512m,mode=1777
+      - /var/lib/redis:size=64m,uid=999,gid=999,mode=0750
+      - /var/lib/crawl4ai:size=64m,uid=999,gid=999,mode=0700
+      - /home/appuser/.crawl4ai:size=64m,uid=999,gid=999,mode=0700
+      - /home/appuser/.gunicorn:size=1m,uid=999,gid=999,mode=0700
+      - /home/appuser/.config:size=64m,uid=999,gid=999,mode=0700
+      - /home/appuser/.local:size=64m,uid=999,gid=999,mode=0700
+      - /home/appuser/.pki:size=8m,uid=999,gid=999,mode=0700
+    shm_size: 512m
+    networks: [webread]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    mem_limit: 2g
+    cpus: 2.0
+    pids_limit: 512
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "-o", "/dev/null", "http://localhost:11235/health"]
+      interval: 30s
+      timeout: 5s
+      start_period: 60s
       retries: 3
     init: true
     restart: unless-stopped
@@ -308,6 +361,7 @@ volumes:
   internal-keys:
   manager-data:
   tunnel-keys:
+  web-read-keys:
 networks:
   control:
     driver: bridge
@@ -315,4 +369,7 @@ networks:
     driver: bridge
   # bot ↔ searxng, with outbound access for searxng's engine queries.
   search:
+    driver: bridge
+  # bot ↔ crawl4ai, with outbound access for the reader's browser.
+  webread:
     driver: bridge

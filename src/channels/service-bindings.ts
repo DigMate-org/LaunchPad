@@ -17,6 +17,7 @@ import { clearChatTopicSummaries } from './ledger.js';
 import { deleteConsolidationScope } from '../memory/consolidation-storage.js';
 import { isVerifiedKeyTarget, resolveAssistantSshTargets, sshAccess, toAssistantSshTarget, type ResolvedAssistantSshTarget } from '../projects/ssh-access.js';
 import { searchServiceUrl } from '../service-roles/web-search.js';
+import { webReadService } from '../service-roles/web-read.js';
 
 // A group binding owns one project scope (a whole organization or chosen repositories), the group's own permission level,
 // and its assistant configuration: model, prompt and Agent harness (#849, #1206, #1249). The scope is held as scoped_grants
@@ -309,7 +310,10 @@ function grant(store: Store, principal: string, chat: string, tenant: string, pr
 export function bindingPermissions(binding: Row): RolePermissions {
   return normalizePermissions(JSON.parse(binding.permissions ?? '{}'), true);
 }
-/** Whether the group allows web search (#1533); the deployment must also have a search service (searchServiceUrl). */
+/**
+ * Whether the group allows web search (#1533) and web page reading, one switch for both; each tool also needs its
+ * deployment service (searchServiceUrl, webReadService).
+ */
 export const bindingWebSearch = (binding: Row): boolean => Number(binding.web_search ?? 1) !== 0;
 interface Reachable { id: string; full_name: string; private: boolean; enabled: boolean }
 
@@ -884,6 +888,8 @@ export class ChannelServiceBindings {
       ssh_targets: sshTargets as unknown as Json,
       // Whether this deployment has a search service at all (#1533); without it no group searches, whatever its switch says.
       web_search_available: !!searchServiceUrl(),
+      // The same for the page reader: the switch offers web_read only where the deployment has one.
+      web_read_available: !!webReadService(),
       // The old presets in the shape a save takes now (#1540): what the level input maps to, and a GitHub preset's tier.
       levels: bindingLevels.map(level => ({ id: level, permissions: tierPermissions(...levelTiers[level]) })),
       github_levels: bindingGithubLevels.map(level => ({ id: level, permissions: Object.fromEntries(Object.entries(tierPermissions(level === 'comment' ? 'issue' : 'read')).filter(([key]) => key.startsWith('github_'))) })),

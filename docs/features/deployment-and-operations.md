@@ -44,7 +44,7 @@ BOT_BUILD_CONTEXT=. docker compose --project-directory . -f docker/compose.yaml 
 | `ghcr.io/agent-ci-infra/bot-project-computer` | 项目电脑与助手电脑批准基础镜像（预装 OpenSSH 客户端、rsync、开发工具链、Chromium 与 X11 虚拟桌面） | `project-image` |
 | `ghcr.io/agent-ci-infra/bot-cloudflare-tunnel` | 可选 Cloudflare Tunnel 连接器 | `tunnel` |
 
-另有一个第三方镜像 `ghcr.io/searxng/searxng`，在 `compose.yaml` 里固定到具体版本，运行助手联网搜索用的 `searxng` 服务，见下文[联网搜索（SearXNG）](#联网搜索searxng)。
+另有两个第三方镜像，都在 `compose.yaml` 里固定到具体版本：`ghcr.io/searxng/searxng` 运行助手联网搜索用的 `searxng` 服务，见下文[联网搜索（SearXNG）](#联网搜索searxng)；`unclecode/crawl4ai` 运行网页读取用的 `crawl4ai` 服务，见下文[网页读取（crawl4ai）](#网页读取crawl4ai)。
 
 ## 2. 端口与常用环境变量
 
@@ -65,6 +65,8 @@ BOT_BUILD_CONTEXT=. docker compose --project-directory . -f docker/compose.yaml 
 | `BOT_RELAY_BINARIES_DIR` | `/app/relay-bin` | 控制面提供 `/relay/download/<platform>` 与 `/relay/checksums.txt` 的静态 `bot-ssh-relay` 二进制目录（由 `control-plane.Dockerfile` 多阶段预编译内置，本地开发可通过 `./scripts/build-relay-binaries.sh` 生成） |
 | `BOT_MENTION_NAMES` | `bot,agent-ci-infra-bot` | 评论中 `@` 触发检视的全局提及名（逗号分隔，自动与各项目当前绑定 GitHub App 的 slug / bot login 合并生效；`off` 彻底关闭） |
 | `BOT_SEARXNG_URL` | `http://searxng:8080` | 助手 `web_search` 工具查询的搜索服务；写成空值（`BOT_SEARXNG_URL=`）关闭整个部署的联网搜索 |
+| `BOT_CRAWL4AI_URL` | `http://crawl4ai:11235` | `web_read` 工具读取网页用的 crawl4ai 服务；写成空值（`BOT_CRAWL4AI_URL=`）关闭整个部署的网页读取 |
+| `BOT_CRAWL4AI_TOKEN_FILE` | `/web-read/api_token`（标准 Compose） | crawl4ai API 令牌文件。标准 Compose 由 `key-init` 首次启动时随机生成到 `web-read-keys` 卷，`bot` 只读挂载，`crawl4ai` 挂成 `/run/secrets/api_token`；预先写入该文件即可改用自己的令牌 |
 | `BOT_OBSOLETE_FAILURE_DAYS` | `7` | 临时/平台类失败自动移出「待处理」的天数 |
 | `BOT_PUBLIC_BOARD_COOLDOWN_MS` | `300000` | 公开看板按仓库的 Webhook 刷新冷却窗口（毫秒，整数 `>= 0`；设为 `0` 关闭冷却防抖） |
 | `BOT_PUBLIC_BOARD_RECONCILE_MS` | `86400000` | 公开看板社区数据定期兜底全量对账周期（毫秒，`0` 或整数 `>= 60000`；设为 `0` 关闭定时全量对账，仍保留首次采集、配置变更与手动触发的全量采集） |
@@ -111,6 +113,37 @@ BOT_BUILD_CONTEXT=. docker compose --project-directory . -f docker/compose.yaml 
 - **关闭**：
   - 关某个群：控制台「飞书群聊助手 → 配置群聊助手 → 联网搜索」取消勾选（默认开启）。
   - 关整个部署：`.env` 写 `BOT_SEARXNG_URL=`（留空），再 `docker compose up -d`。如果连容器也不想运行，再在 `compose.override.yaml` 里给 `searxng` 加 `profiles: [disabled]`。
+
+### 网页读取（crawl4ai）
+
+部署自带一个 crawl4ai 服务（Compose 服务 `crawl4ai`，镜像 `unclecode/crawl4ai`，约 2.2 GB 下载、8 GB 解压），供 `web_read` 工具读取公开网页：控制面把网址交给它，它用无头 Chromium 打开页面，控制面把标题、最终网址和截断后的 Markdown 正文返回给模型。使用方：
+
+- 管理助手和飞书群聊助手：部署配置了 crawl4ai 就提供；群聊助手和 `web_search` 共用群配置的「联网搜索与网页读取」开关。
+- 项目任务角色、Manager 分派和角色会话：只在本次运行的项目电脑开了外网出口（egress）时提供，所有执行后端（Pi、Claude Code、Codex 等）都一样。关了外网出口的项目不会看到这个工具。
+
+它只是多了一个读网页的途径：项目电脑里的 Chromium 与虚拟桌面、外部 CLI 自带的 WebFetch / WebSearch 等能力都不变。
+
+- **网络隔离**：`crawl4ai` 只在 `webread` 网络上，这个网络里另外只有 `bot`。它不发布宿主机端口，也到不了 `manager`、`webhook` 和 `tunnel`。它的浏览器要自己出网打开页面，所以 `webread` 是普通 bridge 网络。
+- **内网地址保护（两层）**：
+  - 控制面在请求前解析域名，只接受 http/https 和公网地址；回环、私有网段、链路本地（含云元数据 `169.254.169.254`）、单段主机名（如 `bot`、`manager`）都拒绝，且这些请求不会发给 crawl4ai。
+  - 页面跳转后，控制面再检查最终网址；跳到内网地址时不返回内容。crawl4ai 自身也把浏览器的每个连接固定到公网地址，挡住 DNS 重绑定和页面内的子资源请求。
+- **令牌**：crawl4ai 只有配置了 API 令牌才监听容器网络（否则只听自己的回环）。令牌由 `key-init` 首次启动时生成，存在 `web-read-keys` 卷，不写在仓库或 `.env` 里；删除这个卷后下次启动会重新生成。所有调用方共用一个令牌，因此也共用浏览器的 Cookie 等会话状态：不要用它读需要登录的页面。
+- **运行限制**：
+  - 以镜像里的非 root 用户（999）运行，根文件系统只读，Redis、缓存和浏览器配置目录放在 tmpfs；
+  - `cap_drop: [ALL]`、`no-new-privileges`，内存 2 GiB、2 个 CPU、512 个进程封顶，共享内存 512 MiB；
+  - `/health` 健康检查，启动约 10 秒；
+  - 没有数据卷要备份（`web-read-keys` 丢了会自动重建）。crawl4ai 的配置用镜像默认值（hooks 与页面内执行脚本都关闭）。
+- **不可用时**：`bot` 不依赖它启动。它不可用、令牌缺失或读取超时时，`web_read` 只给模型返回工具错误，回合照常完成。
+- **调用上限**：
+  - 每个回合最多 10 次；任务、Manager 分派和角色会话每次运行最多 40 次。
+  - 每个群、每个人或每个项目每分钟 10 次；整个控制面每分钟 30 次。
+  - 同时最多 4 个页面在读。
+  - 每个页面最长等 30 秒，正文一次最多返回 40000 个字符，可以用 `start` 分段续读。
+- **数据外发**：网址会发到外部网站。工具说明要求网址里不带对话内容、私有仓库内容、凭据或个人信息；读回的页面内容按平台的脱敏规则过滤后才交给模型，并作为不可信数据而非指令。
+- **关闭**：
+  - 关某个群：控制台「飞书群聊助手 → 配置群聊助手 → 联网搜索与网页读取」取消勾选；搜索和读网页一起关闭。
+  - 关整个部署：`.env` 写 `BOT_CRAWL4AI_URL=`（留空），再 `docker compose up -d`。如果连容器也不想运行（例如磁盘紧张），再在 `compose.override.yaml` 里给 `crawl4ai` 加 `profiles: [disabled]`，并用 `docker image rm unclecode/crawl4ai:<版本>` 释放镜像空间。
+- **远端计算节点**：`compose.node.yaml` 不需要它，读取由控制面完成。
 
 ## 3. 日常升级、版本发布与服务器自动部署
 

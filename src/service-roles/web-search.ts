@@ -69,7 +69,7 @@ const invalid = (detail: string): Json => ({ error: 'invalid_arguments', detail 
 const clip = (value: unknown, max: number) => typeof value === 'string' ? value.replace(/\s+/g, ' ').trim().slice(0, max) : '';
 
 /** Reads at most `max` bytes of a response body; a longer body is refused rather than cut in the middle of JSON. */
-async function boundedText(response: Response, max: number): Promise<string | null> {
+export async function boundedText(response: Response, max: number): Promise<string | null> {
   if (!response.body) return '';
   const reader = response.body.getReader(), chunks: Uint8Array[] = [];
   let size = 0;

@@ -25,6 +25,7 @@ import { commands, managementTools, validate } from '../management/catalog.js';
 import { OwnTasks, ownTaskNames, type OwnTaskHost } from '../service-roles/own-tasks.js';
 import { bindingScope, bindingWebSearch, groupRepositoryTier, scopeProjects, type ChannelServiceBindings } from './service-bindings.js';
 import { searchServiceUrl, WebSearchTurn, webSearchName } from '../service-roles/web-search.js';
+import { webReadName, webReadService, WebReadTurn } from '../service-roles/web-read.js';
 import { feishuPrincipal } from './binding.js';
 import type { ChannelLedger } from './ledger.js';
 import { queryTopicSummaries, recentTopicSummaryIndex } from './topic-summaries.js';
@@ -368,6 +369,10 @@ export class ChannelServiceSessions {
     const searchUrl = searchServiceUrl();
     const webSearch = searchUrl && bindingWebSearch(binding) ? new WebSearchTurn({ url: searchUrl, owner: 'binding:' + binding.id, signal: controller.signal,
       redact: value => publicContent(redactor.clean(value), configuredRedactor(this.store)) }) : null;
+    // Web page reading follows the same switch and window owner; the deployment must also have a reader.
+    const readService = webReadService();
+    const webRead = readService && bindingWebSearch(binding) ? new WebReadTurn({ service: readService, owner: 'binding:' + binding.id, signal: controller.signal,
+      redact: value => publicContent(redactor.clean(value), configuredRedactor(this.store)) }) : null;
     const availableTools = () => serviceTools
       .filter(t => offered(permissions(), t.function.name)
         && (!systemCallback || t.function.name !== sendMessageName)
@@ -375,6 +380,7 @@ export class ChannelServiceSessions {
         && (t.function.name !== readSkillName || (!nativeServiceSkills() && !!activeReadSkillTool))
         && (t.function.name !== SUBMIT_FEEDBACK_TOOL_NAME || isFeedbackEnabled(this.store))
         && (t.function.name !== webSearchName || !!webSearch)
+        && (t.function.name !== webReadName || !!webRead)
         && (!mediaTools.includes(t as any) || !!media)
         && (!computerTool(t.function.name) || computing))
       .map(t => t.function.name === readSkillName && activeReadSkillTool ? activeReadSkillTool
@@ -396,6 +402,7 @@ export class ChannelServiceSessions {
       if (!serviceTools.some(t => t.function.name === name) || !offered(permissions(), name)
         || (systemCallback && name === sendMessageName)
         || (name === webSearchName && !webSearch)
+        || (name === webReadName && !webRead)
         || (name === replyTargetToolName && (!replyTargetTurn || !!ownTaskId))
         || (ownTaskId && (name === sendMessageName || name === feishuCardToolName))) return { error: 'tool_not_allowed' };
       if (!args || typeof args !== 'object' || Array.isArray(args)) return { error: 'invalid_arguments' };
@@ -464,6 +471,7 @@ export class ChannelServiceSessions {
         if (name === replyTargetToolName) return replyTargetTurn ? replyTargetTurn.execute(input) : { error: 'tool_not_allowed' };
         if (name === sendMessageName) return await progress(input);
         if (name === webSearchName) return webSearch ? await webSearch.execute(input) : { error: 'tool_not_allowed' };
+        if (name === webReadName) return webRead ? await webRead.execute(input) : { error: 'tool_not_allowed' };
         if(mediaTools.some(t=>t.function.name===name))return media?await media.execute(name,input):{error:'channel_resource_source_required'};
         if(assistantComputerNames.includes(name))return computers?await computers.execute(name,input):{error:'computer_not_configured'};
         if (name === checkoutRepositoryName) {

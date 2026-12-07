@@ -21,6 +21,7 @@ import { ServiceRepositories, serviceRepositoryTools } from '../service-roles/re
 import { assistantComputerNames, assistantComputerTools, computerInstructions, ownerId } from '../service-roles/assistant-computers.js';
 import { checkoutRepositoryName, checkoutRepositoryTool, executeCheckoutRepository } from '../service-roles/checkout.js';
 import { searchServiceUrl, WebSearchTurn, webSearchName, webSearchTool } from '../service-roles/web-search.js';
+import { webReadName, webReadService, WebReadTurn, webReadTool } from '../service-roles/web-read.js';
 import { revision } from '../identity/authorization.js';
 import { permitsManagement, githubReadScopes, githubWriteTier, permitsTool, type RolePermissions } from '../roles/permissions.js';
 import { githubWrite, scopedGithubWriteTool } from '../github/write.js';
@@ -575,7 +576,10 @@ export class ManagementAgent {
     // lose credential shapes and the platform's own secrets, as in a group turn.
     const searchUrl=searchServiceUrl();
     const webSearch=searchUrl?new WebSearchTurn({url:searchUrl,owner:'person:'+actor.principal_id,signal,redact:value=>publicContent(value,configuredRedactor(this.store))}):null;
-    const tools=[readToolResult,...managementTools,...offeredProjectToolTools,...(permitsManagement(permissions(),'project.update',true)?[startRepositoryTool]:[]),...(deciding?[startRequestsTool]:[]),...(schedules?[conversationScheduleTool]:[]),...(groupTimers?[groupScheduleTool]:[]),...ownTaskTools,...serviceRepositoryTools,...(canCheckout()?[checkoutRepositoryTool]:[]),...(nativeServiceSkills||!activeReadSkillTool?[]:[activeReadSkillTool]),...(cardTurn?[makeFeishuCardTool(!!replyTarget)]:[]),...(replyTarget?[replyTargetTool]:[]),...(permitsTool(permissions(),'github_write')?[scopedGithubWriteTool]:[]),...(computerOffered?assistantComputerTools:[]),...(media?mediaTools.filter(t=>computerOffered||!computerMediaTools.has(t.function.name)):[]),...(feedbackEnabled?[submitFeedbackTool]:[]),...(webSearch?[webSearchTool]:[]),...(timer?[]:[replyTarget?feishuSendMessageTool:sendMessageTool])];
+    // Web page reading whenever the deployment has a reader, on the same terms as search.
+    const readService=webReadService();
+    const webRead=readService?new WebReadTurn({service:readService,owner:'person:'+actor.principal_id,signal,redact:value=>publicContent(value,configuredRedactor(this.store))}):null;
+    const tools=[readToolResult,...managementTools,...offeredProjectToolTools,...(permitsManagement(permissions(),'project.update',true)?[startRepositoryTool]:[]),...(deciding?[startRequestsTool]:[]),...(schedules?[conversationScheduleTool]:[]),...(groupTimers?[groupScheduleTool]:[]),...ownTaskTools,...serviceRepositoryTools,...(canCheckout()?[checkoutRepositoryTool]:[]),...(nativeServiceSkills||!activeReadSkillTool?[]:[activeReadSkillTool]),...(cardTurn?[makeFeishuCardTool(!!replyTarget)]:[]),...(replyTarget?[replyTargetTool]:[]),...(permitsTool(permissions(),'github_write')?[scopedGithubWriteTool]:[]),...(computerOffered?assistantComputerTools:[]),...(media?mediaTools.filter(t=>computerOffered||!computerMediaTools.has(t.function.name)):[]),...(feedbackEnabled?[submitFeedbackTool]:[]),...(webSearch?[webSearchTool]:[]),...(webRead?[webReadTool]:[]),...(timer?[]:[replyTarget?feishuSendMessageTool:sendMessageTool])];
     // Only a timer's turn may end silently, and only through stay_silent (#489); own tasks never get the tool.
     const turnTools=timer?[...tools,staySilentTool]:tools;let silence:string|undefined;
     // Set once a merged message is certainly for the assistant: then the turn must answer and cannot end silently.
@@ -670,6 +674,7 @@ export class ManagementAgent {
         else if(name==='github_write'){if(!permitsTool(permissions(),'github_write'))fail(403,'tool_not_allowed');result=await write(args);}
         // The turn's redactor and the result bound below apply to it like to every other tool result.
         else if(name===webSearchName){if(!webSearch)fail(403,'tool_not_allowed');result=await webSearch!.execute(args);}
+        else if(name===webReadName){if(!webRead)fail(403,'tool_not_allowed');result=await webRead!.execute(args);}
         else if(name===readSkillName){if(!hasSkills)fail(403,'tool_not_allowed');result=readSkill(args,resolvedSkills);if(typeof result?.path==='string')skillsRead.add(result.path);}
         else if(name===feishuCardToolName){if(!cardTurn||ownTaskId)return fail(403,'tool_not_allowed');result=cardTurn.execute(args);}
         else if(name===replyTargetToolName){if(!replyTarget||ownTaskId)return fail(403,'tool_not_allowed');result=replyTarget.execute(args);}
