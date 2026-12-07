@@ -422,6 +422,14 @@ test('repository overview renders 6-dim SVG radar with unknown axis, supports go
     await expect(page.getByTestId('caretaking-new-goal-btn')).toHaveCount(0);
     await expect(page.locator('[data-action="goal-create-issue"]')).toHaveCount(0);
 
+    await page.getByRole('region', { name: '公开看板', exact: true })
+      .getByRole('link', { name: '查看看板设置', exact: true }).click();
+    await expect(page).toHaveURL(/#\/projects\/101\/members\?tab=board$/);
+    await expect(page.getByRole('heading', { name: '基础看板配置', exact: true })).toBeVisible();
+    await expect(page.getByLabel('看板副标题 / 部署标签', { exact: true })).toBeDisabled();
+    await expect(page.getByRole('button', { name: /^(开启|关闭)公开看板$/ })).toHaveCount(0);
+    await page.goBack();
+
     const viewerFindingsCard = page.getByTestId('caretaking-findings-card');
     await viewerFindingsCard.locator('[data-finding-filter="all"]').click();
     await expect(viewerFindingsCard.locator('[data-action="adopt-finding"]')).toHaveCount(0);

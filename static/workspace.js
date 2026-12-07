@@ -1250,6 +1250,11 @@ function workspaceOverview() {
     statSlots.textContent = `项目并发槽位：${running} / ${slots}`;
   };
 
+  const publicBoard = viewMode === 'summary'
+    ? createOverviewPublicBoard({ repositoryId: id, alive, onRevoke: revoke })
+    : null;
+  if (publicBoard) root.insertBefore(publicBoard.section, summarySection);
+
   const summaryCtrl = viewMode === 'summary' && typeof createCaretakingOverviewController === 'function'
     ? createCaretakingOverviewController({
         repositoryId: id,
@@ -1278,7 +1283,7 @@ function workspaceOverview() {
       if (viewMode === 'summary' && summaryCtrl) {
         if (!initialLoaded || manual) {
           initialLoaded = true;
-          await Promise.all([summaryCtrl.loadFull(), loadRoleBoard(), tasks(), loadIssues(), loadPrs(), environment()]);
+          await Promise.all([summaryCtrl.loadFull(), publicBoard.load(), loadRoleBoard(), tasks(), loadIssues(), loadPrs(), environment()]);
         } else {
           // 5s background poll in summary mode strictly hits ONLY GET /api/repositories/:id/overview/status (zero disk JSON IO).
           await summaryCtrl.pollStatus();

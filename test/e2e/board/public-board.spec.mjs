@@ -247,6 +247,8 @@ test('project board settings customize title, branch lines, thresholds and tab v
   await page.route('**/*', route => ['127.0.0.1', 'localhost'].includes(new URL(route.request().url()).hostname) ? route.continue() : route.abort());
   try {
     // Activate octo/hello as a managed project and seed a project_admin scoped to repo 101.
+    const overviewUrl = f.h.admin + '/#/projects/101/overview';
+    const overviewBoard = page.getByRole('region', { name: '公开看板', exact: true });
     const activated = await f.admin('/api/installations/101/activate', 'POST', { account_id: f.owner.id });
     expect(activated.status).toBe(201);
     const editorPassword = testPassword();
@@ -297,6 +299,11 @@ test('project board settings customize title, branch lines, thresholds and tab v
     await page.getByRole('dialog').getByRole('button', { name: '清除', exact: true }).click();
     await expect(boardOriginCard).toContainText('未配置（公开看板未启用）');
     expect((await fetch(f.h.webhook + '/boards/octo/hello/')).status).toBe(404);
+
+    await page.goto(overviewUrl);
+    await expect(overviewBoard).toContainText('已启用 · 暂不可用');
+    await expect(overviewBoard).toContainText('待配置独立看板域名');
+    await expect(overviewBoard.getByRole('link')).toHaveCount(1);
 
     // Point independent board origin at local http://localhost:<port> so the browser can exercise the live public board.
     const localBoardOrigin = f.h.webhook.replace('://127.0.0.1:', '://localhost:');
@@ -379,10 +386,23 @@ test('project board settings customize title, branch lines, thresholds and tab v
     // 4. project_admin can self-service toggle public board visibility (with confirmation dialog),
     // manage basic config and reset defaults, without seeing any global settings link.
     await page.context().clearCookies();
-    await page.goto(f.h.admin + '/#/projects/101/board');
+    await page.goto(overviewUrl);
     await page.getByLabel('用户名', { exact: true }).fill('board-editor');
     await page.getByLabel('密码', { exact: true }).fill(editorPassword);
     await page.getByRole('button', { name: '登录', exact: true }).click();
+    const boardUrl = localBoardOrigin + '/boards/octo/hello/';
+    const boardLink = overviewBoard.getByRole('link', { name: boardUrl, exact: true });
+    await expect(overviewBoard).toContainText('已启用');
+    await expect(boardLink).toHaveAttribute('href', boardUrl);
+    for (const width of [1440, 390]) {
+      await page.setViewportSize({ width, height: 900 });
+      await expect(boardLink).toBeVisible();
+      expect(await overviewBoard.evaluate(el => el.scrollWidth <= el.clientWidth), `overview-board-${width}`).toBe(true);
+    }
+    const [publicPage] = await Promise.all([page.waitForEvent('popup'), boardLink.click()]);
+    await expect(publicPage).toHaveURL(boardUrl);
+    await publicPage.close();
+    await overviewBoard.getByRole('link', { name: '看板设置', exact: true }).click();
     await expect(page).toHaveURL(/#\/projects\/101\/members\?tab=board$/);
     await expect(page.getByRole('heading', { name: '基础看板配置', exact: true })).toBeVisible();
     const closeBoardBtn = page.getByRole('button', { name: '关闭公开看板', exact: true });
@@ -418,6 +438,11 @@ test('project board settings customize title, branch lines, thresholds and tab v
     await expect(page.getByRole('button', { name: '立即重新采集', exact: true })).toHaveCount(0);
     expect(visibilityWrites).toHaveLength(1);
     expect((await f.get('/boards/octo/hello/data/snapshot.json')).status).toBe(404);
+
+    await page.goto(overviewUrl);
+    await expect(overviewBoard).toContainText('已关闭');
+    await expect(overviewBoard.getByRole('link')).toHaveCount(1);
+    await overviewBoard.getByRole('link', { name: '看板设置', exact: true }).click();
 
     // Re-enable public board with confirmation dialog -> restores direct link, collect button, and live snapshot.
     await openBoardBtn.click();

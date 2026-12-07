@@ -60,6 +60,52 @@ function formatLinkLabel(link) {
   return `${prefix}${link.object_ref}${stateLabel}`;
 }
 
+function createOverviewPublicBoard({ repositoryId, alive, onRevoke }) {
+  const section = element('section', '', 'overview-public-board');
+  section.setAttribute('aria-labelledby', 'overview-public-board-title');
+  const heading = element('h2', '公开看板');
+  heading.id = 'overview-public-board-title';
+  const status = element('span', '');
+  status.setAttribute('role', 'status');
+  status.append(badge('正在读取状态', 'info'));
+  const header = element('div', '', 'overview-public-board-heading');
+  header.append(heading, status);
+  const address = element('div', '', 'overview-public-board-address');
+  const content = element('div', '', 'overview-public-board-content');
+  content.append(header, address);
+  const settings = element('a', '', 'button-link btn-secondary');
+  settings.href = `#/projects/${encodeURIComponent(repositoryId)}/members?tab=board`;
+  section.append(content);
+
+  async function load() {
+    try {
+      const { board, can_configure } = await api(`/api/repositories/${encodeURIComponent(repositoryId)}/board`);
+      if (!alive()) return;
+
+      settings.textContent = can_configure ? '看板设置' : '查看看板设置';
+      if (!settings.isConnected) section.append(settings);
+      address.replaceChildren();
+      if (!board.enabled) {
+        status.replaceChildren(badge('已关闭', 'info'));
+      } else if (board.state === 'published' && board.url) {
+        status.replaceChildren(badge('已启用', 'success'));
+        address.append(link(board.url, board.url));
+      } else {
+        status.replaceChildren(badge('已启用 · 暂不可用', 'warning'));
+        address.append(element('span', board.state === 'origin_required'
+          ? '待配置独立看板域名'
+          : board.state === 'collecting' ? '等待首次采集' : '访问地址暂不可用', 'muted'));
+      }
+    } catch (err) {
+      if (!alive() || onRevoke(err)) return;
+      status.replaceChildren(badge('状态读取失败', 'warning'));
+      address.replaceChildren(element('span', '可用「刷新总览」重试', 'muted'));
+    }
+  }
+
+  return { section, load };
+}
+
 function createCaretakingOverviewController({
   repositoryId,
   container,

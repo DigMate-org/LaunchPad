@@ -20,6 +20,42 @@
   gap: var(--space-5);
 }
 
+.overview-public-board {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--space-3) var(--space-5);
+  background: var(--color-surface);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-card);
+  padding: var(--space-4) var(--space-5);
+  box-shadow: var(--shadow-card);
+}
+
+.overview-public-board-content {
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.overview-public-board-heading {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2) var(--space-3);
+}
+
+.overview-public-board-heading h2 {
+  margin: 0;
+  font-size: var(--font-size-3);
+}
+
+.overview-public-board-address:not(:empty) {
+  margin-top: var(--space-2);
+  font-size: var(--font-size-1);
+  overflow-wrap: anywhere;
+}
+
 .overview-header-card {
   display: flex;
   flex-direction: column;
