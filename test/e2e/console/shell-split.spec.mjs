@@ -21,6 +21,10 @@ async function desktopFrame(page, height = 900) {
   await expect(page.locator('#console-sidebar #identity')).toBeVisible();
   await expect(page.locator('#console-sidebar #identity #console-identity-prefs')).toBeVisible();
   await expect(page.locator('#console-sidebar #logout')).toBeVisible();
+  const prefsBox = await page.locator('#console-sidebar #identity #console-identity-prefs').boundingBox();
+  const logoutBox = await page.locator('#console-sidebar #logout').boundingBox();
+  expect(Math.abs(prefsBox.width - logoutBox.width)).toBeLessThanOrEqual(1);
+  expect(Math.abs(prefsBox.height - logoutBox.height)).toBeLessThanOrEqual(1);
   const mainBox = await page.locator('#main-content').boundingBox();
   expect(Math.abs(mainBox.x - rail)).toBeLessThanOrEqual(1);
   expect(await page.evaluate(() => getComputedStyle(document.body).getPropertyValue('--console-header').trim())).toBe('0px');

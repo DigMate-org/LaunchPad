@@ -464,7 +464,8 @@ consoleIcon.shapes = {
   link: [['circle', { cx: '12', cy: '12', r: '8.5' }], ['path', { d: 'M12 8v8M8 12h8' }]],
   // consoleState() marks: an empty tray, and an alert for a failed read.
   tray: [['path', { d: 'M4 13h4l1.2 2.4a1 1 0 0 0 .9.6h3.8a1 1 0 0 0 .9-.6L16 13h4' }], ['path', { d: 'M5.5 13 7 20h10l1.5-7' }], ['path', { d: 'M12 4v8' }], ['path', { d: 'M8.5 8.5 12 12l3.5-3.5' }]],
-  alert: [['circle', { cx: '12', cy: '12', r: '9' }], ['path', { d: 'M12 8v5M12 16.5h.01' }]]
+  alert: [['circle', { cx: '12', cy: '12', r: '9' }], ['path', { d: 'M12 8v5M12 16.5h.01' }]],
+  logout: [['path', { d: 'M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4' }], ['path', { d: 'M16 17l5-5-5-5' }], ['path', { d: 'M21 12H9' }]]
 };
 function consoleIconName(href) {
   const path = String(href || '').replace(/^#/, '');
@@ -567,7 +568,16 @@ function initConsoleShell() {
   const identityPrefsLabel = element('span', t('nav.preferences'));
   identityPrefsLabel.setAttribute('data-i18n', 'nav.preferences');
   identityPrefs.append(identityPrefsIcon, identityPrefsLabel);
-  identityActions.append(identityPrefs, $('logout'));
+  const logoutBtn = $('logout');
+  if (logoutBtn) {
+    logoutBtn.removeAttribute('data-i18n');
+    const logoutIcon = consoleIcon('logout');
+    logoutIcon.classList.add('console-nav-icon');
+    const logoutLabel = element('span', t('chrome.logout'));
+    logoutLabel.setAttribute('data-i18n', 'chrome.logout');
+    logoutBtn.replaceChildren(logoutIcon, logoutLabel);
+  }
+  identityActions.append(identityPrefs, logoutBtn);
   identity.append(identityActions);
   const account = button('', () => setAccountMenu($('console-account-menu').hidden), 'quiet console-account');
   account.id = 'console-account'; account.setAttribute('aria-expanded', 'false');

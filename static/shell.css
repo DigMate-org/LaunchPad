@@ -126,29 +126,32 @@ body:has(#console-scope-picker:modal) { overflow: hidden; }
 .console-nav-label { font-size: var(--font-size-1); font-weight: 650; color: var(--color-text-muted); margin: 6px 10px 4px; letter-spacing: .07em; }
 #console-sidebar #tabs { display: flex; flex: 1; min-height: 0; flex-direction: column; margin: 0; padding: 0; height: auto; overflow: visible; gap: 8px; }
 .console-primary-nav { flex: 1; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 2px; }
-.console-settings-nav { flex-shrink: 0; display: flex; flex-direction: column; gap: 2px; padding-top: 8px; border-top: 1px solid var(--color-border); }
-.console-sidebar-meta { flex-shrink: 0; display: flex; flex-direction: column; gap: 8px; margin-top: 8px; padding-top: 10px; border-top: 1px solid var(--color-border); }
+.console-settings-nav { flex-shrink: 0; display: flex; flex-direction: column; gap: 1px; padding-top: 6px; border-top: 1px solid var(--color-border); }
+.console-sidebar-meta { flex-shrink: 0; display: flex; flex-direction: column; gap: 7px; margin-top: 4px; padding-top: 8px; border-top: 1px solid var(--color-border); }
 #console-sidebar #tabs button, #console-sidebar .console-link { display: flex; align-items: center; width: 100%; min-height: var(--control-min); height: auto; padding: 8px 12px; border: 0; border-radius: var(--radius-control); color: var(--color-nav); background: transparent; text-align: left; text-decoration: none; font-size: var(--font-size-2); font-weight: 550; }
 #console-sidebar #tabs button:hover, #console-sidebar .console-link:hover { background: var(--color-hover); filter: none; }
 #console-sidebar #tabs :is(button,a)[aria-current=page], #console-secondary-nav .project-nav a[aria-current=page] { background: var(--color-brand-weak); color: var(--color-brand); border: 0; font-weight: 600; }
 #console-sidebar .locale-switch { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); width: 100%; padding: 2px; gap: 2px; border: 1px solid var(--color-border); border-radius: var(--radius-control); background: var(--color-surface-alt); }
-#console-sidebar .locale-switch button { min-height: 28px; padding: 3px 6px; border: 0; border-radius: var(--radius-2); font-size: var(--font-size-1); font-weight: 550; color: var(--color-text-muted); background: transparent; }
+#console-sidebar .locale-switch button { min-height: 24px; padding: 2px 6px; border: 0; border-radius: var(--radius-2); font-size: var(--font-size-1); font-weight: 550; color: var(--color-text-muted); background: transparent; }
 #console-sidebar .locale-switch button + button { border-left: 0; }
 #console-sidebar .locale-switch button:hover { color: var(--color-text); filter: none; }
 #console-sidebar .locale-switch button[aria-pressed=true] { background: var(--color-surface); color: var(--color-brand); font-weight: 650; box-shadow: var(--shadow-card); }
 .console-identity-actions { display: contents; }
-.console-identity-prefs { display: none; }
-#console-sidebar #identity { display: flex; flex-direction: column; align-items: stretch; gap: 8px; padding: 9px 10px; border: 1px solid var(--color-border); border-radius: var(--radius-control); background: var(--color-surface-alt); min-width: 0; }
-#console-sidebar #who { max-width: none; width: 100%; gap: 8px; }
-#console-sidebar .current-user-name { font-size: var(--font-size-label); font-weight: 600; color: var(--color-text); }
-#console-sidebar .current-user-role { font-size: var(--font-size-1); color: var(--color-text-muted); }
-#console-sidebar .console-identity-actions { display: flex; flex-wrap: wrap; align-items: stretch; gap: 6px; min-width: 0; }
-#console-sidebar #identity .console-identity-prefs { display: inline-flex; align-items: center; justify-content: center; flex: 1 1 auto; gap: 4px; min-width: 0; min-height: 32px; padding: 4px 8px; font-size: var(--font-size-1); font-weight: 550; color: var(--color-text); background: var(--color-surface); border: 1px solid var(--color-border); border-radius: var(--radius-2); white-space: nowrap; text-decoration: none; transition: background-color var(--motion-fast), border-color var(--motion-fast), color var(--motion-fast); }
-#console-sidebar #identity .console-identity-prefs .console-nav-icon { width: 14px; height: 14px; }
+.console-identity-prefs, header #logout .console-nav-icon { display: none; }
+#console-sidebar #identity { display: flex; flex-direction: column; align-items: stretch; gap: 6px; padding: 0; border: 0; border-radius: 0; background: transparent; min-width: 0; }
+#console-sidebar #who { max-width: none; width: 100%; padding: 0 2px; gap: 6px; }
+#console-sidebar #who img { width: 20px; height: 20px; }
+#console-sidebar .current-user-copy { display: flex; flex-direction: row; align-items: baseline; justify-content: space-between; gap: 6px; flex: 1; min-width: 0; }
+#console-sidebar .current-user-name { font-size: var(--font-size-label); font-weight: 600; color: var(--color-text); min-width: 0; }
+#console-sidebar .current-user-role { font-size: var(--font-size-1); color: var(--color-text-muted); flex-shrink: 0; max-width: 55%; }
+#console-sidebar .console-identity-actions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: stretch; gap: 6px; min-width: 0; }
+html[lang="en"] #console-sidebar .console-identity-actions { grid-template-columns: minmax(0, 1fr); gap: 5px; }
+#console-sidebar #identity .console-identity-prefs,
+#console-sidebar #identity #logout { display: inline-flex; align-items: center; justify-content: center; gap: 4px; width: 100%; min-width: 0; height: 30px; min-height: 30px; padding: 0 6px; font-size: var(--font-size-1); font-weight: 550; line-height: 1; color: var(--color-text); background: var(--color-surface-alt); border: 1px solid var(--color-border); border-radius: var(--radius-2); white-space: nowrap; text-decoration: none; transition: background-color var(--motion-fast), border-color var(--motion-fast), color var(--motion-fast); }
+#console-sidebar #identity :is(.console-identity-prefs, #logout) .console-nav-icon { width: 13px; height: 13px; }
 #console-sidebar #identity .console-identity-prefs:hover { background: var(--color-hover); border-color: var(--color-brand); color: var(--color-brand); }
 #console-sidebar #identity .console-identity-prefs[aria-current=page] { background: var(--color-brand-weak); border-color: var(--color-info-border); color: var(--color-brand); font-weight: 600; }
-#console-sidebar #identity #logout { flex: 1 1 auto; width: auto; min-height: 32px; padding: 4px 8px; font-size: var(--font-size-1); font-weight: 550; color: var(--color-text); background: var(--color-surface); border: 1px solid var(--color-border); border-radius: var(--radius-2); white-space: nowrap; }
-#console-sidebar #identity #logout:hover { background: var(--color-hover); border-color: var(--color-brand); color: var(--color-brand); filter: none; }
+#console-sidebar #identity #logout:hover { background: var(--color-danger-soft); border-color: var(--color-danger-weak); color: var(--color-danger); filter: none; }
 #console-secondary-nav { margin: 0 0 var(--space-5); }
 #console-secondary-nav .project-nav { display: flex; flex-direction: row; flex-wrap: wrap; align-items: center; gap: 4px; background: var(--color-surface); border: 1px solid var(--color-border); border-radius: var(--radius-card); box-shadow: var(--shadow-card); padding: 6px 10px; margin: 0; }
 #console-secondary-nav .project-nav .console-nav-label { margin: 0 4px 0 8px; padding: 0; font-size: var(--font-size-1); font-weight: 650; color: var(--color-text-muted); letter-spacing: .04em; }
@@ -248,8 +251,8 @@ body.console-ready .management-page { left: var(--console-rail); }
 @media (max-width:1023px) and (min-width:768px) {
   :root { --console-rail: 192px; }
   #console-sidebar > .console-sidebar-brand .sub { display: none; }
-  #console-sidebar #identity { padding: 8px; gap: 6px; }
-  #console-sidebar #identity .console-identity-prefs, #console-sidebar #identity #logout { padding: 4px 6px; }
+  #console-sidebar .console-identity-actions { gap: 4px; }
+  #console-sidebar #identity .console-identity-prefs, #console-sidebar #identity #logout { padding: 0 4px; gap: 3px; }
   .console-ready .toolbar { padding: var(--space-5); }
   .console-ready .toolbar h1, .console-platform-header #page-title { font-size: var(--font-size-display); }
   .console-ready #filters { flex-wrap: wrap; padding: var(--space-4) var(--space-5); }
@@ -479,11 +482,11 @@ html { scroll-padding-top: calc(var(--console-header) + 12px); }
   .console-scope-trigger { padding: 6px 8px; min-height: 40px; }
   #console-sidebar #tabs { gap: 4px; }
   #console-sidebar #tabs button, #console-sidebar .console-link { min-height: 32px; padding: 4px 10px; }
-  .console-settings-nav { padding-top: 6px; }
-  .console-sidebar-meta { margin-top: 6px; padding-top: 6px; gap: 6px; }
-  #console-sidebar .locale-switch button { min-height: 24px; padding: 2px 6px; }
-  #console-sidebar #identity { padding: 6px 8px; gap: 4px; }
-  #console-sidebar #identity .console-identity-prefs, #console-sidebar #identity #logout { min-height: 26px; padding: 2px 6px; }
+  .console-settings-nav { padding-top: 5px; }
+  .console-sidebar-meta { margin-top: 4px; padding-top: 6px; gap: 5px; }
+  #console-sidebar .locale-switch button { min-height: 22px; padding: 2px 6px; }
+  #console-sidebar #identity { gap: 4px; }
+  #console-sidebar #identity .console-identity-prefs, #console-sidebar #identity #logout { height: 26px; min-height: 26px; padding: 0 4px; }
 }
 @media (min-width: 768px) and (max-height: 420px) {
   #console-sidebar { padding: 6px 10px; }
@@ -496,9 +499,9 @@ html { scroll-padding-top: calc(var(--console-header) + 12px); }
   #console-sidebar #tabs button, #console-sidebar .console-link { min-height: 28px; padding: 3px 8px; font-size: var(--font-size-label); }
   .console-settings-nav { padding-top: 4px; }
   .console-sidebar-meta { margin-top: 4px; padding-top: 4px; gap: 4px; }
-  #console-sidebar #identity { padding: 4px 6px; gap: 4px; }
+  #console-sidebar #identity { gap: 3px; }
   #console-sidebar #who .current-user-role { display: none; }
-  #console-sidebar #identity .console-identity-prefs, #console-sidebar #identity #logout { min-height: 24px; padding: 2px 6px; }
+  #console-sidebar #identity .console-identity-prefs, #console-sidebar #identity #logout { height: 24px; min-height: 24px; padding: 0 4px; }
 }
 @media (max-width: 767px) and (max-height: 600px) {
   body.management-page-mode .console-mobile-scope { display: none; }
