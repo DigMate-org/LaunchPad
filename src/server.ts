@@ -6,6 +6,7 @@ import { bindStoreClusterHub, unbindStoreClusterHub } from './projects/ssh-acces
 import { knowledgeFilesApi } from './projects/knowledge-files.js';
 import { registerKnowledge } from './memory/management.js';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
+import { consoleAssets } from './console/assets.js';
 import { readStaticAsset } from './console/modules.js';
 import { type Store } from './storage/database.js';
 import { actor, publicActor, session, sessionToken, superAdmin } from './app/auth.js';
@@ -456,24 +457,10 @@ export function createControlPlane(options: Options, security: { trustedProxies?
       const status = result && typeof result === 'object' && !Array.isArray(result) && typeof (result as { status?: unknown }).status === 'string' ? (result as { status: string }).status : 'ready';
       res.writeHead(303, { Location: githubSetupReturnPath(status) }); res.end(); return;
     }
-    const assets: Record<string, [string, string]> = { '/': ['index.html', 'text/html'], '/locale-boot.js': ['locale-boot.js', 'text/javascript'], '/app.js': ['app.js', 'text/javascript'], '/i18n.js': ['i18n.js', 'text/javascript'], '/channels.js': ['channels.js', 'text/javascript'], '/feishu-setup.js': ['feishu-setup.js', 'text/javascript'], '/org-github-apps.js': ['org-github-apps.js', 'text/javascript'], '/identity.js': ['identity.js', 'text/javascript'], '/agent-tokens.js': ['agent-tokens.js', 'text/javascript'], '/agent-tokens.css': ['agent-tokens.css', 'text/css'], '/management.js': ['management.js','text/javascript'], '/schedules.js': ['schedules.js','text/javascript'], '/actions-schedule-guard.js': ['actions-schedule-guard.js','text/javascript'], '/event-triggers.js': ['event-triggers.js','text/javascript'], '/subscriptions.js':['subscriptions.js','text/javascript'], '/subscriptions.css':['subscriptions.css','text/css'], '/schedule-records.js':['schedule-records.js','text/javascript'], '/schedule-records.css':['schedule-records.css','text/css'], '/style.css': ['style.css', 'text/css'],
-      '/views.js': ['views.js', 'text/javascript'], '/views.css': ['views.css', 'text/css'], '/metrics.js':['metrics.js','text/javascript'], '/costs.js':['costs.js','text/javascript'], '/costs.css':['costs.css','text/css'],'/design.js':['design.js','text/javascript'], '/design.css':['design.css','text/css'], '/external.js':['external.js','text/javascript'], '/release.js':['release.js','text/javascript'], '/release.css':['release.css','text/css'], '/project.js': ['project.js', 'text/javascript'], '/manager.js': ['manager.js', 'text/javascript'], '/roles.js': ['roles.js', 'text/javascript'], '/settings.js': ['settings.js', 'text/javascript'], '/onboarding.js': ['onboarding.js', 'text/javascript'],
-      '/knowledge.js':['knowledge.js','text/javascript'], '/knowledge.css':['knowledge.css','text/css'],
-      '/memory-consolidation.js':['memory-consolidation.js','text/javascript'], '/memory-consolidation.css':['memory-consolidation.css','text/css'],
-      '/feedback.css':['feedback.css','text/css'],
-      '/board-settings.css': ['board-settings.css', 'text/css'],
-      '/channel-console.js': ['channel-console.js', 'text/javascript'], '/channel-console.css': ['channel-console.css', 'text/css'],
-      '/schedules.css': ['schedules.css','text/css'],
-      '/access.css': ['access.css', 'text/css'],
-      '/workspace.js': ['workspace.js', 'text/javascript'], '/workspace.css': ['workspace.css', 'text/css'], '/overview.js': ['overview.js', 'text/javascript'], '/overview.css': ['overview.css', 'text/css'],
-      '/task-create.js': ['task-create.js', 'text/javascript'], '/task-create.css': ['task-create.css', 'text/css'],
-      '/scope-picker.js': ['scope-picker.js', 'text/javascript'], '/shell.js': ['shell.js', 'text/javascript'], '/shell.css': ['shell.css', 'text/css'], '/models.css': ['models.css', 'text/css'], '/management.css': ['management.css', 'text/css'], '/vendor/marked.js': ['../node_modules/marked/lib/marked.umd.js', 'text/javascript'], '/vendor/purify.js': ['../node_modules/dompurify/dist/purify.min.js', 'text/javascript'],
-      // Fetched by management/diagrams.js on the first Mermaid block only (#1123).
-      '/vendor/mermaid.js': ['../node_modules/@mermaid-js/tiny/dist/mermaid.tiny.js', 'text/javascript'], '/diagrams.css': ['diagrams.css', 'text/css'],
-      '/docs/external-token-api.md': ['../docs/external-token-api.md', 'text/plain'], '/favicon.ico': ['favicon.ico', 'image/x-icon'], '/favicon.svg': ['favicon.svg', 'image/svg+xml'] };
     if (await handleAgentSkillDocs(req, res, url, options.staticDirectory, agentApiOrigin)) return;
-    if (method === 'GET' && assets[path]) {
-      const [name, mime] = assets[path]; const bytes = await readStaticAsset(options.staticDirectory, name);
+    const asset = consoleAssets[path];
+    if (method === 'GET' && asset) {
+      const [name, mime] = asset; const bytes = await readStaticAsset(options.staticDirectory, name);
       const type = mime.startsWith('image/') ? mime : `${mime}; charset=utf-8`;
       res.writeHead(200, { 'Content-Type': type }); res.end(bytes); return;
     }

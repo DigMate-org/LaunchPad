@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { createContext, runInContext } from 'node:vm';
+import { consoleAssets } from '../../../dist/console/assets.js';
 import { readConsoleScriptSync } from '../../../dist/console/modules.js';
 
 function loadOverviewModule() {
@@ -236,11 +237,10 @@ test('buildCaretakingFindingTopicKey and buildCaretakingFindingConversationTitle
   assert.equal(buildCaretakingFindingConversationTitle(null), null);
 });
 
-test('overview static assets are wired into static/index.html and src/server.ts asset whitelist', () => {
+test('overview resources are wired into the console page and asset allowlist', () => {
   const html = readFileSync(new URL('../../../static/index.html', import.meta.url), 'utf8');
-  const server = readFileSync(new URL('../../../src/server.ts', import.meta.url), 'utf8');
   assert.match(html, /href="\/overview\.css"/);
   assert.match(html, /src="\/overview\.js"/);
-  assert.match(server, /'\/overview\.js':\s*\['overview\.js',\s*'text\/javascript'\]/);
-  assert.match(server, /'\/overview\.css':\s*\['overview\.css',\s*'text\/css'\]/);
+  assert.deepEqual(consoleAssets['/overview.js'], ['overview.js', 'text/javascript']);
+  assert.deepEqual(consoleAssets['/overview.css'], ['overview.css', 'text/css']);
 });
