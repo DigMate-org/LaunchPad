@@ -10,6 +10,17 @@ import { fail, HttpError, type Json } from '../core/security.js';
 import type { StallMonitor } from '../core/stalls.js';
 import { diskState, noteTaskUsage } from '../storage/disk.js';
 import { storageFootprint, type Footprint, type Category } from '../../manager/storage-footprint.mjs';
+import {
+  DEFAULT_STORAGE_SCAN_TIME,
+  DEFAULT_STORAGE_SCAN_TIMEZONE,
+  DEFAULT_STORAGE_SCAN_WINDOW_MS,
+  defaultStorageScanSchedule,
+  isDailyScanDue,
+  nextScheduledSlotMs,
+  normalizeStorageScanSchedule,
+  parseStorageScanScheduleInput,
+  type StorageScanSchedule,
+} from '../../manager/storage-schedule.mjs';
 import { machineSample, storageOverview, type MachineSample } from '../storage/overview.js';
 import { ManualReclaim } from '../storage/reclaim.js';
 import { primeRoleCandidates } from '../projects/workspace-cleanup.js';
@@ -28,8 +39,8 @@ export { databaseSize } from './storage-snapshot.js';
 // A page load reads the counters added when files close (trajectory_usage, a few rows per project), one statfs and a
 // snapshot the background refresh keeps: it never walks files or scans tables. The refresh (every five minutes) sizes
 // the files still open, asks the manager for its numbers (which carry the computers' last volume scans and Docker's
-// usage, both measured in the manager's background), classifies each newly scanned computer's task directories, and
-// measures the git cache and public boards with du at most once an hour.
+// usage, both measured once per day at the configured local scan time), classifies each newly scanned computer's task
+// directories, and measures the control-plane directories with du once per day at the same configured local scan time.
 
 interface Usage { count: number; bytes: number }
 interface Measured { bytes: number | null; measured_at: string }
@@ -38,13 +49,6 @@ interface Measured { bytes: number | null; measured_at: string }
 interface Snapshot { refreshed_at: string; control: Json; manager: Json | null; open: Record<string, Usage>; computers: Record<string, Json>; cleanup: Record<string, Json>;
   unfinished: Record<string, Json>; project_tools: Record<string, Json>; manager_error: string | null; manager_read_at: string | null }
 
-const hour = 3600_000;
-export const DEFAULT_STORAGE_FOOTPRINT_INTERVAL_MS = 6 * hour;
-function configuredFootprintIntervalMs(raw = process.env.BOT_STORAGE_FOOTPRINT_INTERVAL_MS): number {
-  if (raw === undefined || raw === null || String(raw).trim() === '') return DEFAULT_STORAGE_FOOTPRINT_INTERVAL_MS;
-  const parsed = Number(raw);
-  return Number.isFinite(parsed) && parsed >= 5 * 60_000 ? Math.floor(parsed) : DEFAULT_STORAGE_FOOTPRINT_INTERVAL_MS;
-}
 const run = (command: string, args: string[], timeout: number) => new Promise<{ error: Error | null; stdout: string }>(resolve =>
   execFile(command, args, { timeout, maxBuffer: 65536 }, (error, stdout) => resolve({ error, stdout: String(stdout) })));
 /** Disk space a directory uses, measured at the lowest CPU priority; 0 when it does not exist, null when du failed. */
@@ -61,9 +65,10 @@ export class StorageReport {
   private snapshot: Snapshot | null = null;
   private refreshing?: Promise<void>;
   private timer?: ReturnType<typeof setInterval>;
-  // The directories measured with du (at most once every 6 hours by default), and each computer's classification by the scan it came from.
+  // The directories measured with du (once per day at the configured local time), and each computer's classification by the scan it came from.
   private directories: { at: number; values: Record<string, Measured> } = { at: 0, values: {} };
-  footprintIntervalMs = configuredFootprintIntervalMs();
+  private scanScheduleCache: StorageScanSchedule;
+  footprintIntervalMs: number | null = null;
   private readonly classified = new Map<string, { scanned_at: string; value: Json | null }>();
   private readonly unfinishedCache = new Map<string, { scanKey: string; at: number; value: Json | null }>();
   private readonly machineDirectory?: string;
@@ -78,11 +83,51 @@ export class StorageReport {
       await this.refreshing;
       this.directories.at = 0;
       this.unfinishedCache.clear();
-      await this.refresh();
+      await this.refresh({ forceFootprint: true });
     });
     const data = store.trajectories.root ? dirname(store.trajectories.root) : null;
     this.paths = Object.fromEntries(Object.entries({ git_cache: paths.git_cache ?? (data && join(data, 'git-cache')), public_boards: paths.public_boards ?? (data && join(data, 'public-boards')), browser_evidence: data && join(data, 'browser-evidence'), channel_resources: data && join(data, 'channel-resources'), channel_cards: data && join(data, 'channel-cards'), feedback: store.path === ':memory:' ? undefined : store.feedbackDir, caretaking: store.path === ':memory:' ? undefined : store.caretakingDir, sync_blobs: store.path === ':memory:' ? undefined : store.syncBlobsDir, webhook_bodies: store.path === ':memory:' ? undefined : store.webhookBodiesDir, ...(paths.project_tools ? { project_tools: paths.project_tools } : {}), ...(paths.skill_store ? { skill_store: paths.skill_store } : {}) })
       .filter((entry): entry is [string, string] => typeof entry[1] === 'string'));
+    this.scanScheduleCache = this.loadScanSchedule();
+    if (store.path !== ':memory:') this.hydrateFootprint();
+  }
+
+  private loadScanSchedule(): StorageScanSchedule {
+    try {
+      const raw = this.store.get("SELECT value FROM settings WHERE key='storage_scan_schedule'")?.value;
+      if (raw) return normalizeStorageScanSchedule(JSON.parse(raw), defaultStorageScanSchedule());
+    } catch {}
+    return defaultStorageScanSchedule();
+  }
+
+  private hydrateFootprint(): void {
+    try {
+      const raw = this.store.get("SELECT value FROM settings WHERE key='storage_footprint'")?.value;
+      if (!raw) return;
+      const saved = JSON.parse(raw) as Footprint;
+      const measuredAt = saved && typeof saved === 'object' && typeof saved.measured_at === 'string' ? Date.parse(saved.measured_at) : NaN;
+      if (!Number.isFinite(measuredAt) || measuredAt <= 0 || !Array.isArray(saved.entries)) return;
+      this.footprint = saved;
+      const values: Record<string, Measured> = {};
+      for (const key of Object.keys(this.paths)) {
+        values[key] = {
+          bytes: saved.entries.find(row => row.label === key)?.bytes ?? null,
+          measured_at: saved.measured_at,
+        };
+      }
+      this.directories = { at: measuredAt, values };
+    } catch {}
+  }
+
+  scanScheduleView(now = Date.now()): Json {
+    const current = this.scanScheduleCache;
+    return {
+      time: current.time,
+      timezone: current.timezone,
+      next_run_at: new Date(nextScheduledSlotMs(now, current)).toISOString(),
+      window_hours: Math.round(DEFAULT_STORAGE_SCAN_WINDOW_MS / 3600_000),
+      defaults: { time: DEFAULT_STORAGE_SCAN_TIME, timezone: DEFAULT_STORAGE_SCAN_TIMEZONE },
+    };
   }
 
   /** Refreshes now and then every intervalMs; call after the service listens. */
@@ -97,15 +142,25 @@ export class StorageReport {
     await this.refreshing;
   }
 
-  refresh(): Promise<void> {
+  refresh(options: { forceFootprint?: boolean; now?: number } = {}): Promise<void> {
     return this.refreshing ??= (async () => {
       try {
+        const now = options.now ?? Date.now();
         // A read that fails keeps the numbers the manager gave last (#793): a timeout or a 5xx must not turn the project
         // computers, its database and disk figures and its alerts into "unknown" until it answers again.
         const previous = this.snapshot;
         let manager = previous?.manager ?? null, managerError: string | null = null, managerReadAt = previous?.manager_read_at ?? null;
         if (this.manager) {
-          try { manager = await this.manager.call('GET', '/v1/storage') as Json; managerReadAt = new Date().toISOString(); }
+          try {
+            manager = await this.manager.call('GET', '/v1/storage') as Json;
+            managerReadAt = new Date().toISOString();
+            const remoteSchedule = manager?.scan_schedule as Record<string, unknown> | undefined;
+            if (remoteSchedule && typeof remoteSchedule === 'object'
+              && (remoteSchedule.time !== this.scanScheduleCache.time || remoteSchedule.timezone !== this.scanScheduleCache.timezone)) {
+              const synced = await this.manager.call('PUT', '/v1/storage/scan-schedule', { ...this.scanScheduleCache }).catch(() => null);
+              if (synced) manager = { ...manager, scan_schedule: synced };
+            }
+          }
           catch (error) {
             // Only the client's own code leaves the server: an unexpected error's message may carry a host, an address or
             // text out of a manager response, and the API never returns those (docs/design/console-and-api.md).
@@ -113,7 +168,12 @@ export class StorageReport {
           }
         }
         this.machine = await machineSample(this.machineDirectory);
-        if (Date.now() - this.directories.at >= this.footprintIntervalMs) {
+        const dueFootprint = Boolean(options.forceFootprint)
+          || (this.footprintIntervalMs !== null
+            ? now - this.directories.at >= this.footprintIntervalMs
+            : isDailyScanDue(this.directories.at, now, this.scanScheduleCache));
+        if (dueFootprint) {
+          const measuredAtIso = options.now !== undefined ? new Date(now).toISOString() : new Date().toISOString();
           const values: Record<string, Measured> = {};
           if (this.store.path !== ':memory:') {
             const locations: [Category, string, boolean?, string?][] = [
@@ -121,13 +181,20 @@ export class StorageReport {
               ['other', this.store.trajectories.results.root], ...this.extra.map(path => ['other', path] as [Category, string]),
               ...Object.entries(this.paths).map(([name, path]) => ['other', path, name === 'project_tools', name] as [Category, string, boolean, string]),
             ];
-            this.footprint = await storageFootprint(this.store.path, locations);
+            const measured = await storageFootprint(this.store.path, locations);
+            this.footprint = options.now !== undefined ? { ...measured, measured_at: measuredAtIso } : measured;
+            try {
+              if (!this.store.isClosed) {
+                this.store.run("INSERT INTO settings(key,value) VALUES('storage_footprint',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", JSON.stringify(this.footprint));
+              }
+            } catch {}
           }
+          const timestamp = this.footprint?.measured_at ?? measuredAtIso;
           for (const key of Object.keys(this.paths)) values[key] = {
             bytes: this.footprint?.entries.find(row => row.label === key)?.bytes ?? null,
-            measured_at: new Date().toISOString(),
+            measured_at: timestamp,
           };
-          this.directories = { at: Date.now(), values };
+          this.directories = { at: options.now !== undefined ? now : Date.now(), values };
         }
         // Identify which computers need workspace classification and which repositories already have fresh unfinished caches.
         const managerComputers = !managerError && Array.isArray(manager?.computers) ? manager!.computers as Record<string, any>[] : [];
@@ -255,10 +322,30 @@ export class StorageReport {
       return fail(405, 'method_not_allowed');
     }
     if (path === '/api/storage/retention') return this.retention(user, method, input);
+    if (path === '/api/storage/scan-schedule') return this.scanSchedule(user, method, input);
     if (path !== '/api/storage' || method !== 'GET') return undefined;
     // While the production sampler warms up, return an explicitly incomplete overview without waiting on du.
     if (!this.snapshot && !this.timer) await this.refresh().catch(() => {});
     return this.view(user);
+  }
+
+  /** Daily disk-scan schedule (platform administrators only): GET reads the active schedule, PUT validates, persists, audits, and syncs to manager. */
+  private async scanSchedule(user: Actor, method: string, input: Json): Promise<Json> {
+    superAdmin(user);
+    if (method === 'PUT') {
+      let saved: StorageScanSchedule;
+      try { saved = parseStorageScanScheduleInput(input, this.scanScheduleCache); }
+      catch (error) { return fail(400, (error as { code?: string })?.code || 'invalid_storage_scan_schedule'); }
+      this.store.run("INSERT INTO settings(key,value) VALUES('storage_scan_schedule',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", JSON.stringify(saved));
+      this.scanScheduleCache = saved;
+      this.store.audit(user.id, 'storage.scan_schedule.updated', 'storage_scan_schedule');
+      const managerSynced = this.manager
+        ? await this.manager.call('PUT', '/v1/storage/scan-schedule', { ...saved }).then(() => true, () => false)
+        : true;
+      return { ...this.scanScheduleView(), manager_synced: managerSynced };
+    }
+    if (method !== 'GET') return fail(405, 'method_not_allowed');
+    return this.scanScheduleView();
   }
 
   /**
@@ -317,12 +404,13 @@ export class StorageReport {
     for (const id of Object.keys(snapshot?.computers ?? {})) if (allowed(id)) project(id, null);
     const list = [...projects.values()];
     const managerError = snapshot?.manager_error ?? null, managerReadAt = snapshot?.manager_read_at ?? null;
-    if (!platform) return { refreshed_at: snapshot?.refreshed_at ?? null, manager_read_at: managerReadAt, manager_error: managerError, projects: list };
+    const scanSchedule = this.scanScheduleView();
+    if (!platform) return { refreshed_at: snapshot?.refreshed_at ?? null, manager_read_at: managerReadAt, manager_error: managerError, scan_schedule: scanSchedule, projects: list };
     const control = snapshot ? { ...snapshot.control as Record<string, any>, disk: this.disk() as Record<string, any> | null } : null;
     // An alert the manager's last read raised stays, marked stale when the numbers beside it could not be read again (#793).
     const alerts = ([['control', control?.disk], ['manager', manager?.disk]] as [string, any][]).filter(([, disk]) => disk?.low)
       .map(([where, disk]) => ({ where, free_bytes: disk.free_bytes, total_bytes: disk.total_bytes, reserve_bytes: disk.reserve_bytes, stale: where === 'manager' && managerError !== null }));
-    return { refreshed_at: snapshot?.refreshed_at ?? null, manager_read_at: managerReadAt, manager_error: managerError, projects: list, alerts, overview: storageOverview(list.filter(p => registered.has(p.repository_id)) as {repository_id: string | null; name: string}[], this.footprint, manager?.footprint, manager?.workspace_projects, this.machine && Date.now() - Date.parse(this.machine.measured_at) <= 15 * 60_000 ? this.machine : null), ...summary(list, control, manager, snapshot?.cleanup ?? {}),
+    return { refreshed_at: snapshot?.refreshed_at ?? null, manager_read_at: managerReadAt, manager_error: managerError, scan_schedule: scanSchedule, projects: list, alerts, overview: storageOverview(list.filter(p => registered.has(p.repository_id)) as {repository_id: string | null; name: string}[], this.footprint, manager?.footprint, manager?.workspace_projects, this.machine && Date.now() - Date.parse(this.machine.measured_at) <= 15 * 60_000 ? this.machine : null), ...summary(list, control, manager, snapshot?.cleanup ?? {}),
       runtime: {
         sampled_at: new Date().toISOString(),
         worker_pool: this.store.readPoolStatus(),

@@ -30,10 +30,13 @@ test("the manager reads Docker's images and build cache in one background pass, 
   // Unlabelled volumes are outside what the table counts, so they are Docker's own footprint; no assistant HOME here.
   assert.deepEqual(f.projects.storage().docker.volumes, { count: 2, bytes: 400 });
   assert.equal(f.projects.storage().docker.assistant_homes, null);
-  // Read at most every six hours by default, so the page never waits for Docker and heavy volume walks stay infrequent.
-  await f.projects.readDockerUsage(Date.parse(dockerUsage.read_at) + 5 * 3600_000 + 59 * 60_000);
+  // Read once per day at 04:00 Asia/Shanghai by default, so the page never waits for Docker and heavy volume walks never run during daytime.
+  await f.projects.readDockerUsage(Date.parse('2026-10-02T03:59:00+08:00'));
   assert.equal(f.docker.calls.length, 3);
-  await f.projects.readDockerUsage(Date.parse(dockerUsage.read_at) + 6 * 3600_000 + 1000);
+  await f.projects.readDockerUsage(Date.parse('2026-10-02T04:00:00+08:00'));
+  assert.equal(f.docker.calls.length, 6);
+  await f.projects.readDockerUsage(Date.parse('2026-10-02T04:30:00+08:00'));
+  await f.projects.readDockerUsage(Date.parse('2026-10-02T15:00:00+08:00'));
   assert.equal(f.docker.calls.length, 6);
 });
 

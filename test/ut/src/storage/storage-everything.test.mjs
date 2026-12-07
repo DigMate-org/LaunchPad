@@ -47,7 +47,7 @@ test('a computer scan splits the work volume into task workspaces, journal, git 
   assert.equal((await directoryBytes(join(root, 'missing'))), 0); assert.ok(await directoryBytes(join(root, 'git')) >= 50_000);
 });
 
-test('the manager scans one running computer at a time every 24 hours (preferring idle over busy) and reads Docker usage every 6 hours', async t => {
+test('the manager scans one running computer at a time once per day in the configured window (preferring idle over busy) and reads Docker usage on the same daily schedule', async t => {
   const f = await managerFixture(t);
   for (const repo of ['101', '102']) await f.projects.register(repo);
   const scans = [], pending = [];
@@ -57,34 +57,43 @@ test('the manager scans one running computer at a time every 24 hours (preferrin
     return { ok: true, result: { scanned_at: new Date().toISOString(), complete: true, total_bytes: 1000, tasks: [{ name: 'a'.repeat(48), bytes: 600 }], tasks_bytes: 600 } };
   };
   const settle = async () => { while (pending.length) { pending.shift().resolve(); await new Promise(resolve => setImmediate(resolve)); } await new Promise(resolve => setImmediate(resolve)); };
-  f.projects.scanStorage(); f.projects.scanStorage();
+  const day1Daytime = Date.parse('2026-12-07T15:00:00+08:00');
+  // Baseline scan runs immediately for newly registered computers, one at a time.
+  f.projects.scanStorage(day1Daytime); f.projects.scanStorage(day1Daytime);
   assert.equal(scans.length, 1, 'one scan at a time');
-  await settle(); f.projects.scanStorage(); await settle();
+  await settle(); f.projects.scanStorage(day1Daytime); await settle();
   assert.equal(scans.length, 2); assert.match(scans[0], /-101-g1$/); assert.match(scans[1], /-102-g1$/);
-  f.projects.scanStorage(Date.now() + 23 * 3600_000); assert.equal(scans.length, 2, 'both were scanned within 24 hours');
-  // A busy computer defers periodic rescans until idle (up to 2x interval), while an idle computer scans at 24h.
+  // Outside the daily 04:00 Asia/Shanghai trigger window, no periodic rescan fires.
+  f.projects.scanStorage(Date.parse('2026-12-07T22:00:00+08:00'));
+  f.projects.scanStorage(Date.parse('2026-12-08T03:59:00+08:00'));
+  assert.equal(scans.length, 2, 'neither computer rescans before the next 04:00 Asia/Shanghai slot');
+  // At 04:00 Asia/Shanghai on Day 2, an idle computer scans first while a busy computer defers for one cycle.
   f.projects.db.prepare("UPDATE projects SET state='busy' WHERE repository_id='101'").run();
-  const after24h = Date.now() + 24 * 3600_000 + 1000;
-  f.projects.scanStorage(after24h); await settle();
-  assert.equal(scans.length, 3); assert.match(scans.at(-1), /-102-g1$/, 'idle computer scans before busy computer');
-  // Persist 102's recorded timestamp at the simulated clock so the next call checks 101 rather than re-scanning 102.
-  f.projects.db.prepare("UPDATE computer_storage SET scanned_at=? WHERE repository_id='102'").run(new Date(after24h).toISOString());
-  f.projects.scanStorage(after24h + 1000); await settle();
-  assert.equal(scans.length, 3, 'busy computer defers periodic rescan before 2x interval');
-  f.projects.db.prepare("UPDATE computer_storage SET scanned_at=? WHERE repository_id='102'").run(new Date(after24h + 12 * 3600_000).toISOString());
-  f.projects.scanStorage(Date.now() + 48 * 3600_000 + 2000); await settle();
-  assert.equal(scans.length, 4); assert.match(scans.at(-1), /-101-g1$/, 'busy computer scans once overdue by 2x interval');
+  const day2At0400 = Date.parse('2026-12-08T04:00:00+08:00');
+  f.projects.scanStorage(day2At0400); await settle();
+  assert.equal(scans.length, 3); assert.match(scans.at(-1), /-102-g1$/, 'idle computer scans in the daily window');
+  f.projects.scanStorage(Date.parse('2026-12-08T04:15:00+08:00')); await settle();
+  assert.equal(scans.length, 3, 'busy computer defers periodic rescan when it did not miss the prior cycle');
+  // Daytime on Day 2 still does not trigger rescans.
+  f.projects.scanStorage(Date.parse('2026-12-08T15:00:00+08:00')); await settle();
+  assert.equal(scans.length, 3, 'no daytime rescan');
+  // On Day 3 at 04:00 Asia/Shanghai, 102 scans first (ready), then 101 scans even while busy because it missed Day 2's slot.
+  const day3At0400 = Date.parse('2026-12-09T04:00:00+08:00');
+  f.projects.scanStorage(day3At0400); await settle();
+  assert.equal(scans.length, 4); assert.match(scans.at(-1), /-102-g1$/);
+  f.projects.scanStorage(day3At0400 + 60_000); await settle();
+  assert.equal(scans.length, 5); assert.match(scans.at(-1), /-101-g1$/, 'busy computer scans inside the daily window once it missed a prior cycle');
   f.projects.db.prepare("UPDATE projects SET state='ready' WHERE repository_id='101'").run();
-  // A reset computer (new generation) is due at once.
+  // A reset computer (new generation) is due at once even outside the daily window.
   f.projects.db.prepare("UPDATE projects SET generation=2 WHERE repository_id='102'").run();
   const resources = f.projects.db.prepare("INSERT INTO resources VALUES('102',2,'approved')"); resources.run();
   f.docker.containers.set(f.projects.names('102', 2).container, { Config: { Labels: f.projects.labels('102', 2, 'container') }, State: { Running: true } });
-  f.projects.scanStorage(); await settle(); assert.match(scans.at(-1), /-102-g2$/);
-  // A failed scan is kept with its error and waits for the next interval.
+  f.projects.scanStorage(Date.parse('2026-12-09T14:00:00+08:00')); await settle(); assert.match(scans.at(-1), /-102-g2$/);
+  // A failed scan is kept with its error and waits for the next daily slot.
   f.docker.runner = async () => ({ ok: false, error: 'storage_scan_failed' });
   t.mock.method(console, 'error', () => {});
-  f.projects.db.prepare("UPDATE computer_storage SET scanned_at='2000-01-01T00:00:00Z' WHERE repository_id='101'").run();
-  f.projects.scanStorage(); await settle();
+  const day4At0400 = Date.parse('2026-12-10T04:00:00+08:00');
+  f.projects.scanStorage(day4At0400); await settle();
   const report = f.projects.storage(), row = report.computers.find(entry => entry.repository_id === '101');
   assert.equal(row.result.error, 'storage_scan_failed');
   assert.equal(report.computers.find(entry => entry.repository_id === '102').result.total_bytes, 1000);
@@ -94,8 +103,10 @@ test('the manager scans one running computer at a time every 24 hours (preferrin
     Images: [{ Size: 5 * GiB, SharedSize: GiB, Containers: 2 }, { Size: 3 * GiB, SharedSize: GiB, Containers: 0 }, { Size: GiB, SharedSize: 0, Containers: 0 }],
     Containers: [{ SizeRw: 0.5 * GiB }, { SizeRw: 0.5 * GiB }],
     BuildCache: [{ Size: 2 * GiB, InUse: false, Shared: false }, { Size: GiB, InUse: true, Shared: false }] };
-  await f.projects.readDockerUsage(); await f.projects.readDockerUsage();
-  assert.equal(f.docker.calls.filter(call => call.startsWith('GET /system/df')).length, 3, 'read at most every 6 hours');
+  await f.projects.readDockerUsage(day1Daytime);
+  await f.projects.readDockerUsage(Date.parse('2026-12-07T22:00:00+08:00'));
+  await f.projects.readDockerUsage(Date.parse('2026-12-08T03:59:00+08:00'));
+  assert.equal(f.docker.calls.filter(call => call.startsWith('GET /system/df')).length, 3, 'read once per day at 04:00 Asia/Shanghai');
   const docker = f.projects.storage().docker;
   assert.deepEqual(docker.images, { count: 3, bytes: 9 * GiB, unused_count: 2, reclaimable_bytes: 3 * GiB });
   assert.deepEqual(docker.containers, { count: 2, bytes: GiB });
@@ -218,12 +229,13 @@ test('a removed workspace invalidates both the stored reading and an overlapping
     if (input.type === 'storage_scan') { await pending.promise; return { ok: true, result: { total_bytes: 9000 } }; }
     return { ok: true, result: { removed: [{ name: workspace, bytes: 4000 }] } };
   };
-  f.projects.scanStorage();
+  const inWindow = Date.parse('2026-12-08T04:00:00+08:00');
+  f.projects.scanStorage(inWindow);
   await f.projects.operate('101', 'execute', { operation_id: id(), generation: 1, request: { type: 'tasks_remove', entries: [{ name: workspace, active_at: 1 }] } });
   assert.equal(f.projects.storage().computers.length, 0);
   pending.resolve(); await new Promise(resolve => setImmediate(resolve));
   assert.equal(f.projects.storage().computers.length, 0, 'a pre-removal scan cannot repopulate the total');
   f.docker.runner = async () => ({ ok: true, result: { total_bytes: 5000, complete: true } });
-  f.projects.scanStorage(); await new Promise(resolve => setImmediate(resolve));
+  f.projects.scanStorage(inWindow); await new Promise(resolve => setImmediate(resolve));
   assert.equal(f.projects.storage().computers[0].result.total_bytes, 5000);
 });

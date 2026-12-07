@@ -1,4 +1,12 @@
 import { storageFootprint, managerLocations } from './storage-footprint.mjs';
+import {
+  DEFAULT_STORAGE_SCAN_WINDOW_MS,
+  defaultStorageScanSchedule,
+  isDailyScanDue,
+  latestScheduledSlotMs,
+  normalizeStorageScanSchedule,
+  parseStorageScanScheduleInput,
+} from './storage-schedule.mjs';
 import { computerResultOwner } from '../runner/result-owner.mjs';
 import { chmod, lstat, mkdir, readdir, rename, rm, unlink, writeFile } from 'node:fs/promises';
 import { DatabaseSync } from 'node:sqlite';
@@ -69,14 +77,6 @@ export const parallelBounds = [1, 32];
 // The control plane uses the same limit (src/storage/database.ts).
 export const walSizeLimit = 512 * 1024 * 1024;
 export const walAutoCheckpointPages = 4000;
-export const DEFAULT_STORAGE_SCAN_INTERVAL_MS = 24 * 3600_000;
-export const DEFAULT_DOCKER_USAGE_INTERVAL_MS = 6 * 3600_000;
-export const DEFAULT_STORAGE_FOOTPRINT_INTERVAL_MS = 6 * 3600_000;
-function configuredIntervalMs(raw, fallback, minMs) {
-  if (raw === undefined || raw === null || String(raw).trim() === '') return fallback;
-  const parsed = Number(raw);
-  return Number.isFinite(parsed) && parsed >= minMs ? Math.floor(parsed) : fallback;
-}
 function sqliteSynchronousMode(raw = process.env.BOT_SQLITE_SYNCHRONOUS) {
   return String(raw || '').trim().toUpperCase() === 'FULL' ? 'FULL' : 'NORMAL';
 }
@@ -90,7 +90,7 @@ export class Projects {
     // pruned: when each computer's journal was last pruned; pruning: computers with a prune running now.
     this.pruned = new Map(); this.pruning = new Set();
     // scanning: the work volume scan running now (one computer at a time); dockerUsageAt: when Docker's usage was read.
-    this.scanning = null; this.dockerUsageAt = 0; this.lastPruneAt = 0; this.approvedImageId = null;
+    this.scanning = null; this.dockerUsageAt = 0; this.footprint = null; this.lastPruneAt = 0; this.approvedImageId = null;
     this.reconcilingGlobal = null;
     this.globalReconcileState = { key: null, attempts: 0, nextRetryAt: 0 };
     this.globalBuildJob = null; this.projectBuildJobs = new Map();
@@ -145,6 +145,19 @@ export class Projects {
     this.db.exec('CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY,value TEXT NOT NULL)');
     // The last answer of each computer's work volume scan (#671): written by scanStorage, read by the storage page.
     this.db.exec('CREATE TABLE IF NOT EXISTS computer_storage(repository_id TEXT PRIMARY KEY,generation INTEGER NOT NULL,scanned_at TEXT NOT NULL,result TEXT NOT NULL)');
+    // Hydrate daily disk-scan schedule and previous scan timestamps so daytime restarts never re-trigger du or /system/df.
+    this._scanSchedule = this.loadScanSchedule();
+    try {
+      const savedDocker = JSON.parse(this.db.prepare("SELECT value FROM settings WHERE key='docker_usage'").get()?.value ?? 'null');
+      const parsedAt = savedDocker?.read_at ? Date.parse(savedDocker.read_at) : NaN;
+      if (Number.isFinite(parsedAt) && parsedAt > 0) this.dockerUsageAt = parsedAt;
+    } catch {}
+    try {
+      const savedFootprint = JSON.parse(this.db.prepare("SELECT value FROM settings WHERE key='storage_footprint'").get()?.value ?? 'null');
+      if (savedFootprint && typeof savedFootprint === 'object' && typeof savedFootprint.measured_at === 'string' && Array.isArray(savedFootprint.entries)) {
+        this.footprint = savedFootprint;
+      }
+    } catch {}
     // Before the defaults could change, a saved spec held all four resources. Values equal to the built-in defaults are
     // dropped once, so those projects follow the global default from then on; any other value stays the project's own.
     if (!this.db.prepare("SELECT 1 FROM settings WHERE key='own_resources'").get()) {
@@ -1230,44 +1243,64 @@ export class Projects {
         error => logFailure(`project ${repo} journal prune failed`, error))
       .finally(() => this.pruning.delete(repo));
   }
-  // Measures a running computer's work volume for the storage page (#671): every 24 hours by default (configurable via
-  // BOT_STORAGE_SCAN_INTERVAL_MS), one computer at a time so scans never compete for the disk, in the background and
-  // outside the project lock (it only reads). Idle (`ready`) computers take precedence; a busy computer defers periodic
-  // rescans until idle unless overdue by 2x the interval or newly provisioned/reset.
+  // Measures a running computer's work volume for the storage page (#671): once per day in the configured local
+  // trigger window (default 04:00 Asia/Shanghai, configurable via BOT_STORAGE_SCAN_TIME / BOT_STORAGE_SCAN_TIMEZONE
+  // or PUT /v1/storage/scan-schedule), one computer at a time so scans never compete for the disk, in the background
+  // and outside the project lock (it only reads). Newly provisioned/reset computers scan once immediately to build a
+  // baseline; periodic rescans only run inside the daily window, preferring idle (`ready`) computers and deferring
+  // `busy` computers until idle or until they have missed a full prior daily cycle.
   scanStorage(now = Date.now()) {
     if (this.scanning) return;
-    const intervalMs = this.scanIntervalMs ?? configuredIntervalMs(process.env.BOT_STORAGE_SCAN_INTERVAL_MS, DEFAULT_STORAGE_SCAN_INTERVAL_MS, 3600_000);
     const last = new Map(this.db.prepare('SELECT repository_id,generation,scanned_at FROM computer_storage').all().map(row => [row.repository_id, row]));
     const candidates = this.list().filter(p => ['ready', 'busy'].includes(p.state));
-    const isDue = (p, thresholdMs) => {
+    const schedule = this.getScanSchedule();
+    const slotMs = latestScheduledSlotMs(now, schedule);
+    const prevSlotMs = latestScheduledSlotMs(slotMs - 60_000, schedule);
+    const inWindow = now - slotMs >= 0 && now - slotMs < DEFAULT_STORAGE_SCAN_WINDOW_MS;
+    const isInitial = p => {
       const prior = last.get(p.repository_id);
-      return !prior || prior.generation !== p.generation || now - Date.parse(prior.scanned_at) >= thresholdMs;
+      return !prior || prior.generation !== p.generation;
     };
-    const due = candidates.find(p => p.state === 'ready' && isDue(p, intervalMs))
-      ?? candidates.find(p => p.state === 'busy' && isDue(p, intervalMs * 2));
+    const isPeriodicDue = (p, allowBusy) => {
+      const prior = last.get(p.repository_id);
+      if (!prior || prior.generation !== p.generation) return false;
+      const scannedAt = Date.parse(prior.scanned_at);
+      if (!Number.isFinite(scannedAt) || scannedAt <= 0) return true;
+      if (this.scanIntervalMs) {
+        const threshold = allowBusy ? this.scanIntervalMs * 2 : this.scanIntervalMs;
+        return now - scannedAt >= threshold;
+      }
+      if (!inWindow) return false;
+      return allowBusy ? scannedAt < prevSlotMs : scannedAt < slotMs;
+    };
+    const due = candidates.find(p => p.state === 'ready' && isInitial(p))
+      ?? candidates.find(p => p.state === 'busy' && isInitial(p))
+      ?? candidates.find(p => p.state === 'ready' && isPeriodicDue(p, false))
+      ?? candidates.find(p => p.state === 'busy' && isPeriodicDue(p, true));
     if (!due) return;
     const repo = due.repository_id, generation = due.generation;
+    const recordedAt = new Date(now).toISOString();
     this.scanning = repo; this.scanInvalidated = false;
     void this.docker.runner(this.names(repo, generation).container, { operation_id: randomId(), type: 'storage_scan' }, 0)
       .then(answer => {
         if (this.scanInvalidated) return;
-        // A failed scan is retried at the next interval, like a successful one, rather than every few seconds.
-        const result = answer?.ok ? answer.result : { scanned_at: new Date().toISOString(), error: answer?.error || 'storage_scan_failed' };
+        // A failed scan is retried at the next daily slot, like a successful one, rather than every few seconds.
+        const result = answer?.ok ? answer.result : { scanned_at: recordedAt, error: answer?.error || 'storage_scan_failed' };
         if (!answer?.ok) logFailure(`project ${repo} storage scan failed`, answer?.error || 'no detail');
         this.db.prepare(`INSERT INTO computer_storage VALUES(?,?,?,?) ON CONFLICT(repository_id) DO UPDATE SET generation=excluded.generation,
-          scanned_at=excluded.scanned_at,result=excluded.result`).run(repo, generation, new Date().toISOString(), JSON.stringify(result));
+          scanned_at=excluded.scanned_at,result=excluded.result`).run(repo, generation, recordedAt, JSON.stringify(result));
       }, error => {
         if (this.scanInvalidated) return;
         logFailure(`project ${repo} storage scan failed`, error);
         this.db.prepare(`INSERT INTO computer_storage VALUES(?,?,?,?) ON CONFLICT(repository_id) DO UPDATE SET generation=excluded.generation,
-          scanned_at=excluded.scanned_at,result=excluded.result`).run(repo, generation, new Date().toISOString(), JSON.stringify({ error: error instanceof ManagerError ? error.message : 'storage_scan_failed' }));
+          scanned_at=excluded.scanned_at,result=excluded.result`).run(repo, generation, recordedAt, JSON.stringify({ error: error instanceof ManagerError ? error.message : 'storage_scan_failed' }));
       })
       .finally(() => { this.scanning = null; });
   }
-  // What Docker keeps on the host (#671), read every six hours by default in the background (configurable via
-  // BOT_DOCKER_USAGE_INTERVAL_MS): the storage page shows it with what can be reclaimed, and this is the only place
-  // those numbers come from. The read never runs on the request path, and a stopped socket or an answer past the 4 MB
-  // cap in request() keeps the previous reading.
+  // What Docker keeps on the host (#671), read once per day in the configured local trigger window (default 04:00
+  // Asia/Shanghai): the storage page shows it with what can be reclaimed, and this is the only place those numbers
+  // come from. The read never runs on the request path, and a stopped socket or an answer past the 4 MB cap in
+  // request() keeps the previous reading.
   //
   // Images and the build cache come from one quick /system/df (#671); the containers are asked for on their own (#680),
   // because Docker sizes a container's writable layer by walking it, and a host with a slow or stuck container must not
@@ -1275,8 +1308,10 @@ export class Projects {
   // storage table already counts as a database, a trajectory directory or a project computer, and the assistant HOME gets
   // a row of its own instead of sitting in "other".
   async readDockerUsage(now = Date.now()) {
-    const intervalMs = this.dockerUsageIntervalMs ?? configuredIntervalMs(process.env.BOT_DOCKER_USAGE_INTERVAL_MS, DEFAULT_DOCKER_USAGE_INTERVAL_MS, 5 * 60_000);
-    if (now - this.dockerUsageAt < intervalMs) return;
+    const due = this.dockerUsageIntervalMs
+      ? now - this.dockerUsageAt >= this.dockerUsageIntervalMs
+      : isDailyScanDue(this.dockerUsageAt, now, this.getScanSchedule());
+    if (!due) return;
     this.dockerUsageAt = now;
     try {
       // Keep the reader entry points overridable; polling state and persisted snapshots stay on Projects.
@@ -1285,11 +1320,24 @@ export class Projects {
       this.db.prepare("INSERT INTO settings VALUES('docker_usage',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(JSON.stringify(usage));
     } catch (error) { logFailure('reading Docker disk usage failed', error); }
   }
-  refreshFootprint(now = Date.now()) {
-    const intervalMs = this.footprintIntervalMs ?? configuredIntervalMs(process.env.BOT_STORAGE_FOOTPRINT_INTERVAL_MS, DEFAULT_STORAGE_FOOTPRINT_INTERVAL_MS, 5 * 60_000);
-    if (!this.readingFootprint && (!this.footprint || now - Date.parse(this.footprint.measured_at) >= intervalMs)) {
+  refreshFootprint(now = Date.now(), { force = false } = {}) {
+    if (this.readingFootprint) return this.readingFootprint;
+    const lastAt = this.footprint?.measured_at ? Date.parse(this.footprint.measured_at) : 0;
+    const due = force
+      || (this.footprintIntervalMs
+        ? !lastAt || now - lastAt >= this.footprintIntervalMs
+        : isDailyScanDue(lastAt, now, this.getScanSchedule()));
+    if (due) {
+      const recordedAt = new Date(now).toISOString();
       this.readingFootprint = storageFootprint(this.databasePath, managerLocations(this.databasePath))
-        .then(result => { this.footprint = result; }).finally(() => { this.readingFootprint = null; });
+        .then(result => {
+          const stamped = { ...result, measured_at: recordedAt };
+          this.footprint = stamped;
+          try {
+            this.db.prepare("INSERT INTO settings VALUES('storage_footprint',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(JSON.stringify(stamped));
+          } catch {}
+        })
+        .finally(() => { this.readingFootprint = null; });
     }
     return this.readingFootprint;
   }
@@ -1958,7 +2006,25 @@ export class Projects {
       active_build: this.images.active ? { image_key: this.images.active.imageKey, tag: this.images.active.tag, kind: this.images.active.kind, started_at: this.images.active.startedAt } : null,
     };
     return { footprint: this.footprint ?? null, workspace_projects: this.db.prepare("SELECT DISTINCT r.repository_id FROM resources r JOIN projects p ON p.repository_id=r.repository_id AND p.generation=r.generation WHERE p.state<>'deleted'").all().map(row => row.repository_id), usage: [...usage, ...open.values()], database: { bytes: pageSize * pages, pages, page_size: pageSize, free_pages: free, free_bytes: pageSize * free, wal_bytes: wal, auto_vacuum: value('auto_vacuum') },
-      disk: this.disk.check(), migration: this.migration.state(), expiry: this.expiry.state(), computers, docker, compaction, vacuum: this.vacuum.state(), precompiled_images: precompiled };
+      disk: this.disk.check(), migration: this.migration.state(), expiry: this.expiry.state(), computers, docker, compaction, vacuum: this.vacuum.state(), precompiled_images: precompiled, scan_schedule: this.getScanSchedule() };
+  }
+  loadScanSchedule() {
+    try {
+      const saved = this.db.prepare("SELECT value FROM settings WHERE key='storage_scan_schedule'").get();
+      if (saved?.value) return normalizeStorageScanSchedule(JSON.parse(saved.value), defaultStorageScanSchedule());
+    } catch {}
+    return defaultStorageScanSchedule();
+  }
+  getScanSchedule() {
+    return { ...this._scanSchedule };
+  }
+  setScanSchedule(input) {
+    let parsed;
+    try { parsed = parseStorageScanScheduleInput(input, this._scanSchedule); }
+    catch (error) { throw new ManagerError(error?.code || 'invalid_storage_scan_schedule', 400); }
+    this.db.prepare("INSERT INTO settings VALUES('storage_scan_schedule',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(JSON.stringify(parsed));
+    this._scanSchedule = parsed;
+    return this.getScanSchedule();
   }
   /** Saves the expiry window in days (1–365); the next expiry pass uses it. */
   setRetention(input) {

@@ -27,7 +27,7 @@ test('the storage page speaks plainly without its old jargon in the headers', as
   // The intro says what is counted and how often, not how the snapshot is implemented.
   assert.match(shown, /这里统计/, 'the opening note says what this page counts');
   assert.match(shown, /每 5 分钟更新一次/, 'and how often it updates');
-  assert.match(shown, /目录每 6 小时测量，工作卷每 24 小时扫描/, 'states reduced directory and work-volume scan cadence');
+  assert.match(shown, /每 24 小时执行一次，每日 04:00（Asia\/Shanghai）触发/, 'states daily scheduled disk scan cadence');
   assert.doesNotMatch(shown, /轨迹文件按运行保存模型请求/, 'the implementation paragraph is gone');
   // Headers are words a project administrator can read; the old term is still there for anyone who knows it.
   const headers = byTag(panel, 'th');
@@ -76,7 +76,7 @@ test('both project_admin and super_admin read consistent project-level 存储 un
   const superPersonalText = textOf(superPersonal.$('storage-panel'));
   assert.match(superPersonalText, /按项目/);
   assert.match(superPersonalText, /项目电脑/);
-  assert.doesNotMatch(superPersonalText, /运行阻塞与慢查询|采集明细|空间回收|预编译镜像缓存|磁盘空间告警/);
+  assert.doesNotMatch(superPersonalText, /运行阻塞与慢查询|采集明细|空间回收|磁盘扫描计划|预编译镜像缓存|磁盘空间告警/);
   const superNavLinks = byTag(superPersonal.run('personalSettingsNav()'), 'a');
   assert.equal(superNavLinks.at(-1).textContent, '存储');
   assert.equal(superNavLinks.at(-1).href, '#/storage');
@@ -249,5 +249,34 @@ describe('storage-retention-labels', () => {
     const named = inputs.filter(input => globals.includes(input.name));
     assert.equal(named.length, 8);
     for (const control of named) assert.equal(control.getAttribute('aria-label'), null, `${control.name} keeps its <label>`);
+  });
+
+  test('storageScanScheduleCard renders daily schedule and saves updates via PUT /api/storage/scan-schedule', async () => {
+    const requests = [];
+    const ui = loadConsole(['static/app.js', 'static/views/widgets.js', 'static/project/fields.js', 'static/costs.js', 'static/settings.js'],
+      (method, path, body) => {
+        requests.push({ method, path, body });
+        if (method === 'PUT' && path === '/api/storage/scan-schedule') {
+          return [200, { time: body.time, timezone: body.timezone, next_run_at: '2026-12-08T19:30:00.000Z', window_hours: 2, manager_synced: true }];
+        }
+        throw new Error('Unexpected request: ' + method + ' ' + path);
+      });
+    ui.run("me = { role: 'super_admin', csrf_token: 'csrf' };");
+    const section = await ui.run("storageScanScheduleCard({ time: '04:00', timezone: 'Asia/Shanghai', next_run_at: '2026-12-07T20:00:00.000Z', window_hours: 2 }, v => v)");
+    assert.match(textOf(section), /磁盘扫描计划/);
+    assert.match(textOf(section), /每日 04:00（Asia\/Shanghai）/);
+    const inputs = section.querySelectorAll('input');
+    const timeInput = inputs.find(el => el.name === 'time');
+    const tzInput = inputs.find(el => el.name === 'timezone');
+    assert.equal(timeInput.value, '04:00');
+    assert.equal(tzInput.value, 'Asia/Shanghai');
+    timeInput.value = '03:30';
+    tzInput.value = 'Asia/Tokyo';
+    const form = section.querySelectorAll('form')[0];
+    await form.listeners.submit[0]({ preventDefault() {} });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(requests, [{ method: 'PUT', path: '/api/storage/scan-schedule', body: { time: '03:30', timezone: 'Asia/Tokyo' } }]);
+    assert.match(textOf(section), /每日 03:30（Asia\/Tokyo）/);
+    assert.match(textOf(section), /已保存，控制面与 manager 将按新时间每日扫描一次/);
   });
 });

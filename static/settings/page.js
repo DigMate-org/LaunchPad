@@ -50,7 +50,7 @@ const settingsCards = {
   // copies and an alert for a disk below its reserve.
   async storage(request, _id, retained, { personal = false } = {}) {
     const raw = await api('/api/storage'), size = storageSize, count = value => Number.isFinite(value) ? value.toLocaleString('zh-CN') : '未知';
-    const view = personal ? { refreshed_at: raw.refreshed_at ?? null, manager_read_at: raw.manager_read_at ?? null, manager_error: raw.manager_error ?? null, projects: raw.projects ?? [] } : raw;
+    const view = personal ? { refreshed_at: raw.refreshed_at ?? null, manager_read_at: raw.manager_read_at ?? null, manager_error: raw.manager_error ?? null, scan_schedule: raw.scan_schedule ?? null, projects: raw.projects ?? [] } : raw;
     const reasons = { disk_space: '剩余空间不够放下一份实际数据', few_free_pages: '空闲页不多，不需要', incremental: '已压缩，由后台增量回收', database_busy: '数据库正被占用', wal_not_empty: 'WAL 没能并入数据库',
       integrity_check: '新文件没通过完整性检查，旧文件保留', error: '出错，数据库保持原样', no_database: '还没有数据库' };
     const compacted = state => !state ? '尚未记录' : state.action === 'compacted' ? `${time(state.at)} 由 ${size(state.before?.bytes)} 压缩到 ${size(state.after_bytes)}，用时 ${Math.round(state.duration_ms / 1000)} 秒`
@@ -61,12 +61,17 @@ const settingsCards = {
       + (state.last_error ? `；最近一个错误：${state.last_error}` : '');
     const time = value => value ? timeText(value) : '—', row = (table, cells) => { const tr = document.createElement('tr'); for (const text of cells) tr.append(element('td', text)); table.body.append(tr); };
     const cards = [], intro = view.overview ? element('div', '', 'storage-updated') : settingsCard('存储', 'h2');
-    intro.append(note(`这里统计已采集的文件与项目工作卷。后台快照每 5 分钟更新一次，目录每 6 小时测量，工作卷每 24 小时扫描。最近刷新 ${view.refreshed_at ? time(view.refreshed_at) : '尚未刷新'}。`
-      // A failed manager read keeps the numbers it gave last (#793), so the page says which read they come from.
-      + (view.manager_error ? view.manager_read_at
-        ? `上次读取于 ${time(view.manager_read_at)}；本次 manager 读取失败（${view.manager_error}），manager 的数字保留上次结果，可能过期。`
-        : `本次 manager 读取失败（${view.manager_error}），还没有读到过 manager 的数字。`
-        : '')));
+    const buildIntroText = schedule => {
+      const s = schedule || { time: '04:00', timezone: 'Asia/Shanghai' };
+      return `这里统计已采集的文件与项目工作卷。后台快照每 5 分钟更新一次，磁盘扫描（目录占用、项目工作卷与 Docker 用量）每 24 小时执行一次，每日 ${s.time}（${s.timezone}）触发。最近刷新 ${view.refreshed_at ? time(view.refreshed_at) : '尚未刷新'}。`
+        // A failed manager read keeps the numbers it gave last (#793), so the page says which read they come from.
+        + (view.manager_error ? view.manager_read_at
+          ? `上次读取于 ${time(view.manager_read_at)}；本次 manager 读取失败（${view.manager_error}），manager 的数字保留上次结果，可能过期。`
+          : `本次 manager 读取失败（${view.manager_error}），还没有读到过 manager 的数字。`
+          : '');
+    };
+    const introNote = note(buildIntroText(view.scan_schedule));
+    intro.append(introNote);
     cards.push(intro);
     // A data disk below its reserve (#671): background writes pause, and tasks wait once the disk is all but full.
     if (view.alerts?.length) {
@@ -83,6 +88,9 @@ const settingsCards = {
         const tabs = parent?.querySelector(':scope > .project-subtabs') || null;
         parent.replaceChildren(...(tabs ? [tabs] : []), ...next);
       }
+    }));
+    if (view.totals) cards.push(storageScanScheduleCard(view.scan_schedule, time, next => {
+      introNote.textContent = buildIntroText(next);
     }));
     if (view.totals) {
       const precompiled = await api('/api/storage/precompiled-images').catch(() => null);

@@ -45,10 +45,11 @@ export function createManagerServer({ projects, token, assistants = null }) {
         result = await projects.expiry.pass();
         await projects.readingFootprint;
         projects.footprint = null;
-        await projects.refreshFootprint();
+        await projects.refreshFootprint(Date.now(), { force: true });
       }
       // The window of the manager's copies of runner-call bodies, set from the control plane's storage settings (#671).
       else if (req.method === 'PUT' && path === '/v1/storage/retention') result = projects.setRetention(await json(req));
+      else if (req.method === 'PUT' && path === '/v1/storage/scan-schedule') result = projects.setScanSchedule(await json(req));
       else if (req.method === 'PUT' && path === '/v1/defaults') {
         const input = await json(req);
         result = await projects.setDefaults(input);
