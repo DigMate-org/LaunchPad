@@ -222,7 +222,9 @@ export function manageableTrustedOrganizations(store: Store, user: Actor): Manag
 /** Fast check for whether the signed-in actor may access the Organization GitHub App console. */
 export function canManageAnyOrgGithubApp(store: Store, user: Actor): boolean {
   if (user.role === 'super_admin') {
-    return !!store.hasTable('trusted_organizations') && !!store.get('SELECT 1 FROM trusted_organizations LIMIT 1');
+    if (!store.hasTable('trusted_organizations')) return false;
+    if (user.context?.tenant_id) return manageableTrustedOrganizations(store, user).length > 0;
+    return !!store.get('SELECT 1 FROM trusted_organizations LIMIT 1');
   }
   return manageableTrustedOrganizations(store, user).length > 0;
 }

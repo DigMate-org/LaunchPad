@@ -48,8 +48,7 @@ async function renderFeishuBindingsPage(panel, current) {
   let openPersonalCreator = () => {};
   const createPersonalBtn = button('创建个人绑定', () => openPersonalCreator(), activePersonal.length ? 'quiet' : '');
   personalActions.append(createPersonalBtn);
-  if (me.role === 'super_admin') personalActions.append(channelLink('#/settings/feishu', '管理员：连接或管理飞书应用', 'button-link quiet'));
-  else if (data.can_manage_applications) personalActions.append(channelLink('#/identity/feishu-apps', '连接或管理本组织的飞书应用', 'button-link quiet'));
+  if (data.can_manage_applications) personalActions.append(channelLink('#/identity/feishu-apps', '连接或管理本组织的飞书应用', 'button-link quiet'));
   personalHead.append(element('h2', '飞书身份绑定'), personalActions);
   personalSection.append(personalHead,
     note('将本人的飞书账号关联到当前平台账户（本地账户和 GitHub 登录均可使用）。私聊使用管理助手并按当前账户实际获准的项目权限执行，绑定本身不会增加仓库权限。'));

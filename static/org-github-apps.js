@@ -1,5 +1,5 @@
 // Organization-exclusive GitHub App self-service console (#/identity/github-apps and #/identity/github-apps/:id).
-// Accessible only to administrators of trusted organizations (and super_admin via direct link).
+// Accessible to administrators of trusted organizations (and super_admin when trusted organizations exist).
 // Platform-shared accounts and other organizations' apps are strictly isolated on the server.
 
 function orgColHeader(caption) {

@@ -48,8 +48,9 @@ const settingsCards = {
   // from counters kept when files close and a background snapshot; platform administrators also see the data disk with
   // everything known on it and "other", what can be reclaimed, the databases, the migration, the removal of the manager's
   // copies and an alert for a disk below its reserve.
-  async storage(request, _id, retained) {
-    const view = await api('/api/storage'), size = storageSize, count = value => Number.isFinite(value) ? value.toLocaleString('zh-CN') : '未知';
+  async storage(request, _id, retained, { personal = false } = {}) {
+    const raw = await api('/api/storage'), size = storageSize, count = value => Number.isFinite(value) ? value.toLocaleString('zh-CN') : '未知';
+    const view = personal ? { refreshed_at: raw.refreshed_at ?? null, manager_read_at: raw.manager_read_at ?? null, manager_error: raw.manager_error ?? null, projects: raw.projects ?? [] } : raw;
     const reasons = { disk_space: '剩余空间不够放下一份实际数据', few_free_pages: '空闲页不多，不需要', incremental: '已压缩，由后台增量回收', database_busy: '数据库正被占用', wal_not_empty: 'WAL 没能并入数据库',
       integrity_check: '新文件没通过完整性检查，旧文件保留', error: '出错，数据库保持原样', no_database: '还没有数据库' };
     const compacted = state => !state ? '尚未记录' : state.action === 'compacted' ? `${time(state.at)} 由 ${size(state.before?.bytes)} 压缩到 ${size(state.after_bytes)}，用时 ${Math.round(state.duration_ms / 1000)} 秒`

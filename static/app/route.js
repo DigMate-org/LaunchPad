@@ -97,10 +97,9 @@ async function route() {
   // Accounts and users were tabs of their own; their old addresses open the matching settings section.
   const moved = /^#\/(accounts|users)$/.exec(location.hash); if (moved) history.replaceState(null, '', '#/settings/' + moved[1]);
   // #1555 Slice 4: decouple non-super-admin storage from Global Settings (#/settings/* is strictly super-admin-only).
+  // Super-admins keep direct access to Personal Settings -> 存储 (#/storage) without forced redirection.
   if (me.role !== 'super_admin' && /^#\/settings\/storage(?:\/.*|\?.*)?$/.test(location.hash)) {
     history.replaceState(null, '', '#/storage');
-  } else if (me.role === 'super_admin' && /^#\/storage(?:\/.*|\?.*)?$/.test(location.hash)) {
-    history.replaceState(null, '', '#/settings/operations');
   }
   if (me.role === 'super_admin' && typeof normalizeSettingsHash === 'function') {
     const normalizedSettings = normalizeSettingsHash(location.hash);
@@ -142,6 +141,7 @@ async function route() {
   if (tab !== 'task' && typeof leaveTaskDetailPage === 'function') leaveTaskDetailPage();
   if (tab !== 'settings') $('settings-panel').replaceChildren();
   if (tab !== 'storage') $('storage-panel')?.replaceChildren();
+  if (tab !== 'identity' && tab !== 'preferences') $('identity-panel')?.replaceChildren();
   const address=tab+':'+location.hash;if(messagePage!==address){notice('message');messagePage=address;}
   const consolePage = consoleTabs.includes(tab);
   if (!consolePage) $('console-page').replaceChildren();

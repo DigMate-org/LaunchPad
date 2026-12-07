@@ -109,7 +109,7 @@ function taskOriginCaption(origin) {
   const handoff = !to ? '由 Manager 团队处理' : from && origin.source_role === origin.executor_role ? `${to}自己执行` : `${from}交给${to}`;
   return '来源：' + source + ' · ' + handoff;
 }
-// Personal pages: the ones 个人设置 lists. For non-super-admins that includes 存储 (#/storage).
+// Personal pages: the ones 个人设置 lists (consistent across roles, including 存储 #/storage).
 const personalTabs = ['identity', 'preferences', 'external', 'conversations', 'storage'];
 const personalPage = () => personalTabs.includes(tab);
 // Real links expose their scope before activation. Reconcile in place so async page reads do not discard keyboard focus.

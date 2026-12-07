@@ -368,7 +368,7 @@ async function renderIdentity() {
   }
   const disabledHint = element('p', '', 'muted identity-disabled-hint');
   disabledHint.hidden = true;
-  if (data.can_manage_org_github_apps && me?.role !== 'super_admin') {
+  if (data.can_manage_org_github_apps) {
     const orgAppsRow = element('div', '', 'actions');
     const orgAppsLink = element('a', t('identity.manage_org_github_apps'), 'button-link btn-secondary');
     orgAppsLink.href = '#/identity/github-apps';

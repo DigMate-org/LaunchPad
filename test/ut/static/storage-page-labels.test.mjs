@@ -42,9 +42,10 @@ test('the storage page speaks plainly without its old jargon in the headers', as
   assert.deepEqual(byTag(panel, 'nav'), [], 'personal storage draws no settings nav bar');
 });
 
-// #1369, #1555: 存储 for a project administrator lives under Personal Settings (#/storage) in #storage-panel,
-// decoupled from Global Settings (#/settings/*). A super administrator manages storage under 全局设置 → 系统运维.
-test('a project administrator reads 存储 under 个人设置 (#/storage), decoupled from 全局设置', async () => {
+// #1369, #1555: 存储 under Personal Settings (#/storage) renders the same project-only view in #storage-panel for
+// both project_admin and super_admin (never mounting platform-operations-only cards), while 全局设置 → 系统运维 keeps
+// full platform storage for super_admin.
+test('both project_admin and super_admin read consistent project-level 存储 under 个人设置 (#/storage), separate from 全局设置', async () => {
   const page = pageFor('project_admin', ['static/channel-console.js']);
   await page.run('renderPersonalStorage(renderVersion)');
   assert.deepEqual(byTag(page.$('storage-panel'), 'nav'), [], 'the personal storage panel draws no category bar of its own');
@@ -54,7 +55,34 @@ test('a project administrator reads 存储 under 个人设置 (#/storage), decou
   assert.equal(links.at(-1).textContent, '存储');
   assert.equal(links.at(-1).href, '#/storage');
   assert.equal(links.at(-1).getAttribute('aria-current'), 'page');
-  // A super administrator keeps 存储 under 全局设置 → 系统运维, with the platform bar.
+
+  // Even when /api/storage returns platform fields for super_admin, renderPersonalStorage renders only the project view
+  // and does not issue platform-operations requests (/api/storage/retention, /api/storage/precompiled-images).
+  const superPersonal = loadConsole([...scripts, 'static/channel-console.js'], (method, path) => {
+    if (method === 'GET' && path === '/api/storage') return [200, {
+      refreshed_at: '2026-11-15T08:00:00.000Z',
+      alerts: [{ where: 'control', free_bytes: 1, total_bytes: 10, reserve_bytes: 5 }],
+      overview: { machine: { total_bytes: 100 }, launchpad: { total_bytes: 10 }, projects: [] },
+      host: { known: { control_database: 1024 }, unmeasured: [] },
+      totals: { control: {}, manager: null },
+      runtime: { sampled_at: '2026-11-15T08:00:00.000Z', worker_pool: { enabled: false }, stalls: null, slow_sql: { window_hours: 24, threshold_ms: 100, totals: { main: { count: 0, total_ms: 0, max_ms: 0, p95_ms: 0 }, worker: { count: 0, total_ms: 0, max_ms: 0, p95_ms: 0 } }, hours: [], top_statements: [] } },
+      projects: [{ repository_id: '101', name: 'fixture/project-101', files: { count: 1, bytes: 10 }, records: {}, blobs: { count: 0, bytes: 0 }, open: { count: 0, bytes: 0 }, manager: null, computer: { total_bytes: 100, complete: true, scanned_at: '2026-11-15T08:00:00.000Z' } }],
+    }];
+    if (method === 'GET' && path === '/api/channels/bindings') return [200, { bindings: [], can_manage_applications: true }];
+    throw new Error('Unexpected request: ' + method + ' ' + path);
+  });
+  superPersonal.run("me = { id: 'u1', role: 'super_admin', repositories: ['101'], csrf_token: 'csrf' }; location.hash = '#/storage'; tab = 'storage';");
+  await superPersonal.run('renderPersonalStorage(renderVersion)');
+  const superPersonalText = textOf(superPersonal.$('storage-panel'));
+  assert.match(superPersonalText, /按项目/);
+  assert.match(superPersonalText, /项目电脑/);
+  assert.doesNotMatch(superPersonalText, /运行阻塞与慢查询|采集明细|空间回收|预编译镜像缓存|磁盘空间告警/);
+  const superNavLinks = byTag(superPersonal.run('personalSettingsNav()'), 'a');
+  assert.equal(superNavLinks.at(-1).textContent, '存储');
+  assert.equal(superNavLinks.at(-1).href, '#/storage');
+  assert.equal(superNavLinks.at(-1).getAttribute('aria-current'), 'page');
+
+  // A super administrator keeps platform storage under 全局设置 → 系统运维, with the platform bar.
   const platform = pageFor('super_admin', ['static/channel-console.js']);
   await platform.run('renderSettings(renderVersion)');
   assert.equal(byTag(platform.$('settings-panel'), 'nav')[0].getAttribute('aria-label'), '全局设置类别');

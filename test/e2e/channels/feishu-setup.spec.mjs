@@ -410,7 +410,13 @@ test('ordinary users see connected bot names and private-chat links, confirm a p
     await page.setViewportSize({ width: 390, height: 844 });
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
     await page.evaluate(() => api('/api/auth/logout', 'POST', {})); await page.reload(); await login(page, f.h, f.password);
-    await expect(identity.getByRole('link', { name: '管理员：连接或管理飞书应用' })).toBeVisible();
+    await expect(identity.getByRole('link', { name: '管理员：连接或管理飞书应用' })).toHaveCount(0);
+    const superAppsLink = identity.getByRole('link', { name: '连接或管理本组织的飞书应用' });
+    await expect(superAppsLink).toBeVisible();
+    await expect(superAppsLink).toHaveAttribute('href', '#/identity/feishu-apps');
+    await superAppsLink.click();
+    await expect(page).toHaveURL(/#\/identity\/feishu-apps$/);
+    await expect(page.getByRole('heading', { name: '飞书应用连接', exact: true })).toBeVisible();
     expect(errors).toEqual([]);
   } finally { await f.close(); rmSync(f.h.directory, { recursive: true, force: true }); }
 });

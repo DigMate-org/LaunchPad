@@ -184,11 +184,19 @@ test.describe('admin-area', () => {
       await page.getByTestId('settings-rerun-onboarding').click();
       await expect(page).toHaveURL(/#\/settings\/onboarding/);
       await expect(page.locator('#onboarding-panel')).toBeVisible();
-      // 个人设置 for a super administrator omits duplicate 存储 (which lives in 全局设置 → 系统运维); visiting #/storage redirects there.
+      // 个人设置 for a super administrator matches other roles (including 组织飞书应用 & 存储); visiting #/storage opens
+      // the project storage view in #storage-panel, while legacy #/settings/storage still opens 全局设置 → 系统运维.
       await page.locator('#console-sidebar #identity').getByRole('link', { name: '个人设置', exact: true }).click();
       const superPersonalNav = page.getByRole('navigation', { name: '个人设置类别' });
-      await expect(superPersonalNav.getByRole('link')).toHaveText(['身份与权限', 'Agent API 与 Skill', '个人助手记忆', '飞书绑定', '飞书会话', '外部执行端']);
-      await page.goto(h.admin + '/#/storage');
+      await expect(superPersonalNav.getByRole('link')).toHaveText(['身份与权限', 'Agent API 与 Skill', '个人助手记忆', '飞书绑定', '组织飞书应用', '飞书会话', '外部执行端', '存储']);
+      await superPersonalNav.getByRole('link', { name: '存储', exact: true }).click();
+      await expect(page).toHaveURL(/#\/storage$/);
+      await expect(page.locator('#storage-panel')).toBeVisible();
+      await expect(page.locator('#settings-panel')).toBeHidden();
+      await expect(page.locator('#console-sidebar #identity').getByRole('link', { name: '个人设置', exact: true })).toHaveAttribute('aria-current', 'page');
+      await expect(superPersonalNav.getByRole('link', { name: '存储', exact: true })).toHaveAttribute('aria-current', 'page');
+      await expect.poll(() => page.locator('#storage-panel .side-card > :is(h2,h3)').allInnerTexts()).toEqual(['存储', '按项目', '项目电脑']);
+      await page.goto(h.admin + '/#/settings/storage');
       await expect(page).toHaveURL(/#\/settings\/operations$/);
       await expect(page.locator('.console-settings-nav').getByRole('link', { name: '全局设置', exact: true })).toHaveAttribute('aria-current', 'page');
 

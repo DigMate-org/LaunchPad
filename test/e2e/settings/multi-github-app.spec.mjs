@@ -154,9 +154,26 @@ test('multi-GitHub-App start picker, project members account hot switch, scope b
     await expect(page.locator('#project-page')).toContainText('@legacy-org-bot');
     await expect(page.locator('#project-page')).toContainText('@bot');
 
-    // Verify guidance copy on repo 303 (only covered by Legacy Org App).
+    // Verify unified guidance copy & link on repo 303 (only covered by Legacy Org App).
     await page.goto(h.admin + '/#/projects/303/members?tab=account');
-    await expect(page.getByTestId('project-account-switch-guide')).toContainText('当前没有其他覆盖此仓库的已安装账号');
+    const guide = page.getByTestId('project-account-switch-guide');
+    await expect(guide).toContainText('当前没有其他覆盖此仓库的已安装账号');
+    const guideLink = guide.getByRole('link', { name: '前往组织 GitHub App', exact: true });
+    await expect(guideLink).toHaveAttribute('href', '#/identity/github-apps');
+
+    // Super-admin sees the same Personal Settings -> 组织 GitHub App & Identity CTA once an org is trusted.
+    const sharedModel = (await admin('/api/models', 'POST', { model_name: 'Trusted Org Model', api_url: 'http://127.0.0.1:9/v1', api_key: 'k' })).value.model;
+    expect((await admin('/api/trusted-organizations/10', 'PUT', { model_id: sharedModel.id, capability_ceiling: 'develop' })).status).toBe(200);
+    await page.goto(h.admin + '/#/identity');
+    const superIdentityOrgLink = page.getByTestId('identity-org-github-apps-link');
+    await expect(superIdentityOrgLink).toBeVisible();
+    await expect(superIdentityOrgLink).toHaveAttribute('href', '#/identity/github-apps');
+    await expect(page.getByRole('navigation', { name: '个人设置类别' }).getByRole('link', { name: '组织 GitHub App', exact: true })).toBeVisible();
+    await superIdentityOrgLink.click();
+    await expect(page).toHaveURL(/#\/identity\/github-apps$/);
+    await expect(page.getByTestId('org-github-apps-console')).toBeVisible();
+    await expect(page.getByTestId('org-github-apps-console')).toContainText('acme');
+    await expect(page.getByTestId('org-github-apps-console')).toContainText('Backup Org App');
 
     // 4) Account detail batch migration (#/settings/accounts/:appA): shows ready (101, 202) vs not installed (303).
     await page.goto(h.admin + '/#/settings/accounts/' + encodeURIComponent(appA.id));
@@ -180,7 +197,7 @@ test('multi-GitHub-App start picker, project members account hot switch, scope b
     await page.setViewportSize({ width: 390, height: 844 });
     await page.goto(h.admin + '/#/settings/accounts/' + encodeURIComponent(appA.id));
     await expect(page.getByTestId('account-batch-migrate')).toBeVisible();
-    const mobileCheckboxBox = await page.locator('.account-migrate-table input[type="checkbox"]').first().boundingBox();
+    const mobileCheckboxBox = await page.getByTestId('account-batch-migrate').locator('.account-migrate-table input[type="checkbox"]').first().boundingBox();
     expect(mobileCheckboxBox).not.toBeNull();
     expect(mobileCheckboxBox.width).toBeGreaterThanOrEqual(12);
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);

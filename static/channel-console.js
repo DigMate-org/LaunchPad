@@ -4,12 +4,12 @@ titles.preferences = t('nav.preferences'); titles.conversations = t('nav.convers
 // starts from false, and every /api/channels/bindings read updates it, so the nav never depends on the page visited first.
 let personalCanManageApps = false, personalCanManageGithubApps = false, personalAppsOwner = null;
 function notePersonalApps(data) {
-  const next = !!(data?.can_manage_applications && me?.role !== 'super_admin');
+  const next = !!data?.can_manage_applications;
   personalAppsOwner = me?.id ?? null;
   if (next !== personalCanManageApps) { personalCanManageApps = next; if (typeof syncConsoleShell === 'function') syncConsoleShell(); }
 }
 function notePersonalGithubApps(data) {
-  const next = !!(data?.can_manage_org_github_apps && me?.role !== 'super_admin');
+  const next = !!data?.can_manage_org_github_apps;
   personalAppsOwner = me?.id ?? null;
   if (next !== personalCanManageGithubApps) { personalCanManageGithubApps = next; if (typeof syncConsoleShell === 'function') syncConsoleShell(); }
 }
@@ -19,10 +19,11 @@ function personalSettingsNav() {
   if (me && personalAppsOwner !== me.id) {
     // First personal page for this user: read the capability once instead of waiting for the identity overview.
     personalCanManageApps = false;
-    personalCanManageGithubApps = !!(me.can_manage_org_github_apps && me.role !== 'super_admin');
+    personalCanManageGithubApps = !!me.can_manage_org_github_apps;
     personalAppsOwner = me.id;
-    if (me.role !== 'super_admin') { const owner = me; api('/api/channels/bindings').then(data => { if (me === owner) notePersonalApps(data); }).catch(() => {}); }
-  } else if (me && me.role !== 'super_admin' && me.can_manage_org_github_apps && !personalCanManageGithubApps) {
+    const owner = me;
+    api('/api/channels/bindings').then(data => { if (me === owner) notePersonalApps(data); }).catch(() => {});
+  } else if (me && me.can_manage_org_github_apps && !personalCanManageGithubApps) {
     personalCanManageGithubApps = true;
   }
   const nav = element('nav', '', 'project-nav'), hash = location.hash;
@@ -35,7 +36,7 @@ function personalSettingsNav() {
     : /^#\/identity\/github-apps(?:\/|$|\?)/.test(hash) ? 'github-apps'
     : /^#\/identity\/feishu-apps(?:\/|$)/.test(hash) ? 'feishu-apps'
     : /^#\/identity\/feishu(?:$|\?|\/)/.test(hash) ? 'feishu' : 'identity';
-  const showOrgGithubApps = (personalCanManageGithubApps && me?.role !== 'super_admin') || activeKey === 'github-apps';
+  const showOrgGithubApps = personalCanManageGithubApps || activeKey === 'github-apps';
   const items = [
     ['identity', '#/identity', t('nav.identity')],
     ['agent-tokens', '#/identity/agent-tokens', t('nav.agent_tokens')],
@@ -45,9 +46,7 @@ function personalSettingsNav() {
     ...(personalCanManageApps || activeKey === 'feishu-apps' ? [['feishu-apps', '#/identity/feishu-apps', t('nav.feishu_apps')]] : []),
     ['conversations', '#/conversations', t('nav.conversations')],
     ['external', '#/external', t('nav.external')],
-    // #1555 Slice 4: non-super-admin storage lives cleanly under Personal Settings (#/storage); super-admins manage
-    // platform storage in Global Settings -> 系统运维 (#/settings/operations).
-    ...(me?.role !== 'super_admin' ? [['storage', '#/storage', t('nav.storage')]] : []),
+    ['storage', '#/storage', t('nav.storage')],
   ];
   for (const [key, href, caption] of items) {
     const item = element('a', caption); item.href = href;

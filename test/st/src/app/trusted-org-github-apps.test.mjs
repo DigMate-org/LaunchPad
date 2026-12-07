@@ -299,7 +299,9 @@ test('trusted organization self-service Manifest & manual GitHub App creation ve
     loginAdmin.result.principal_id, Date.now(),
   );
 
-  // Before fixture (10) is trusted: orgAdmin cannot manage org GitHub Apps.
+  // Before fixture (10) is trusted: neither orgAdmin nor super_admin has manageable trusted orgs.
+  assert.equal((await admin('/api/auth/me')).value.can_manage_org_github_apps, false);
+  assert.equal((await admin('/api/identity')).value.can_manage_org_github_apps, false);
   assert.equal((await orgAdmin('/api/auth/me')).value.can_manage_org_github_apps, false);
   assert.equal((await orgAdmin('/api/identity')).value.can_manage_org_github_apps, false);
   assert.equal((await orgAdmin('/api/org-github-apps/manifest', 'POST', { owner_id: '10', name: 'Too Early' })).value.error, 'organization_not_trusted');
@@ -310,7 +312,18 @@ test('trusted organization self-service Manifest & manual GitHub App creation ve
   assert.equal((await admin('/api/trusted-organizations/10', 'PUT', { model_id: model.id, capability_ceiling: 'develop' })).status, 200);
   assert.equal((await admin('/api/trusted-organizations/20', 'PUT', { model_id: model.id, capability_ceiling: 'issue' })).status, 200);
 
-  // After trusting fixture: orgAdmin gets can_manage_org_github_apps=true; orgMember stays false & forbidden!
+  // After trusting fixture: both super_admin and orgAdmin get can_manage_org_github_apps=true; orgMember stays false & forbidden!
+  assert.equal((await admin('/api/auth/me')).value.can_manage_org_github_apps, true);
+  assert.equal((await admin('/api/identity')).value.can_manage_org_github_apps, true);
+  const superOrgList = await admin('/api/org-github-apps');
+  assert.equal(superOrgList.status, 200);
+  assert.equal(superOrgList.value.can_manage, true);
+  assert.deepEqual(superOrgList.value.organizations.map(o => o.owner_id).sort(), ['10', '20']);
+  // When super_admin switches session tenant to an untrusted org (30), can_manage_org_github_apps reflects that scope.
+  assert.equal((await admin('/api/identity/tenant', 'POST', { tenant_id: 'github.com:30' })).status, 201);
+  assert.equal((await admin('/api/auth/me')).value.can_manage_org_github_apps, false);
+  assert.equal((await admin('/api/identity')).value.can_manage_org_github_apps, false);
+  assert.equal((await admin('/api/identity/tenant', 'POST', { tenant_id: null })).status, 201);
   assert.equal((await orgAdmin('/api/auth/me')).value.can_manage_org_github_apps, true);
   assert.equal((await orgAdmin('/api/identity')).value.can_manage_org_github_apps, true);
   assert.equal((await orgMember('/api/auth/me')).value.can_manage_org_github_apps, false);

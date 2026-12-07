@@ -46,8 +46,8 @@ async function renderSettings(request) {
   content.replaceChildren(...(subtabs ? [subtabs] : []), ...cards);
 }
 
-// #1555 Slice 4: Personal Settings -> Storage (#/storage) for non-super-admins. Renders into #storage-panel without
-// mounting #settings-panel or any Global Settings navigation bar.
+// #1555 Slice 4: Personal Settings -> Storage (#/storage) for every role. Renders project-level storage into
+// #storage-panel without mounting #settings-panel, Global Settings navigation, or platform-operations-only cards.
 async function renderPersonalStorage(request) {
   const panel = $('storage-panel');
   if (!panel) return;
@@ -58,7 +58,7 @@ async function renderPersonalStorage(request) {
   panel.replaceChildren(body);
   if (typeof syncConsoleShell === 'function') syncConsoleShell();
   let cards;
-  try { cards = await settingsCards.storage(request, null); }
+  try { cards = await settingsCards.storage(request, null, null, { personal: true }); }
   catch (err) {
     if (request !== renderVersion) return;
     $('count').textContent = '读取失败';

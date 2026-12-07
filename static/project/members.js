@@ -53,15 +53,12 @@ function projectAccountCard() {
   if (!others.length) {
     const guide = element('div', '', 'account-switch-guide');
     guide.dataset.testid = 'project-account-switch-guide';
-    const isSuper = isSuperAdminUser();
     guide.append(
-      note(isSuper
-        ? '当前没有其他覆盖此仓库的已安装账号。请先在「全局设置 → 机器人账号」添加新的 GitHub App、在 GitHub 将其安装到此仓库并同步安装列表，之后即可在此无损切换。'
-        : '当前没有其他覆盖此仓库的已安装账号。若所属组织已受信任，可在「个人设置 → 组织 GitHub App」创建并安装本组织专属 GitHub App、同步安装列表后再来此无损切换。'),
+      note('当前没有其他覆盖此仓库的已安装账号。若所属组织已受信任，可在「个人设置 → 组织 GitHub App」创建并安装本组织专属 GitHub App、同步安装列表后再来此无损切换。'),
     );
     const linkWrap = element('div', '', 'actions');
-    const goAccounts = element('a', isSuper ? '前往机器人账号设置' : '前往组织 GitHub App', 'button-link btn-secondary');
-    goAccounts.href = isSuper ? '#/settings/github' : '#/identity/github-apps';
+    const goAccounts = element('a', '前往组织 GitHub App', 'button-link btn-secondary');
+    goAccounts.href = '#/identity/github-apps';
     linkWrap.append(goAccounts);
     guide.append(linkWrap);
     host.append(guide);
@@ -119,9 +116,8 @@ function projectAccountCard() {
   const actions = element('div', '', 'actions');
   actions.append(switchBtn);
   if (!readyOthers.length) {
-    const isSuper = isSuperAdminUser();
-    const goAccounts = element('a', isSuper ? '查看机器人账号与安装' : '查看组织 GitHub App', 'button-link quiet');
-    goAccounts.href = isSuper ? '#/settings/github' : '#/identity/github-apps';
+    const goAccounts = element('a', '查看组织 GitHub App', 'button-link quiet');
+    goAccounts.href = '#/identity/github-apps';
     actions.append(goAccounts);
     controls.append(note('覆盖此仓库的其他账号当前均未就绪（缺少凭据或安装已暂停/待同步），请先修复后再切换。'));
   }

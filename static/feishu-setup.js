@@ -1,6 +1,6 @@
 const feishuWizardSteps = ['应用与凭据', '订阅事件与发布', '完成与绑定'];
-// Super administrators manage apps in global settings; organization and repository admins reach the same console from
-// personal settings (#424). The server decides which apps each person sees and may change.
+// Both global settings (#/settings/feishu, super_admin only) and personal settings (#/identity/feishu-apps, anyone
+// with application management capability including super_admin) share this console (#424). The server decides which apps each person sees and may change.
 const feishuBase = () => location.hash.startsWith('#/identity/') ? '#/identity/feishu-apps' : '#/settings/feishu';
 const feishuWizardAddress = (id = 'new', step = 0) => id === 'new' ? `${feishuBase()}/new/${step}` : `${feishuBase()}/${id}/setup/${step}`;
 const feishuDetailAddress = id => `${feishuBase()}/${id}`;
