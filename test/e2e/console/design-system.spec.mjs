@@ -175,8 +175,7 @@ test.describe('type-hierarchy', () => {
       await page.goto(h.admin + '/#/identity');
       await expect(page.getByRole('heading', { name: '身份与权限', exact: true })).toBeVisible();
       expect(await page.getByRole('heading', { name: '身份与权限', exact: true }).count()).toBe(1);
-      await expect(page.locator('#console-area')).toHaveText('个人设置');
-      await expect(page.locator('#console-context')).toHaveText('');
+      await expect(page.locator('#console-sidebar').getByRole('link', { name: '个人设置', exact: true })).toHaveAttribute('aria-current', 'page');
       expect(await page.locator('h1:visible').count()).toBe(1);
 
       await page.goto(h.admin + '/#/costs');

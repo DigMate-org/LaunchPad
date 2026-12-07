@@ -126,7 +126,7 @@ test('App 定义只在机器人账号检查，各功能的安装权限和事件�
     await expect(page.locator('#console-permission [data-permission]')).toHaveAttribute('title', /Pull request review comment.*Workflow run/);
     await expect(page.locator('.project-head h1')).toHaveText('自动化与权限');
     await expect(page.locator('.project-head [data-permission]')).toHaveCount(0);
-    await expect(page.locator('#console-project-header .workbench-tabs')).toHaveCount(0);
+    await expect(page.locator('.project-head .workbench-tabs')).toHaveCount(0);
     for (const width of [1440, 390]) {
       await page.setViewportSize({ width, height: 900 });
       expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);

@@ -18,14 +18,16 @@ test('shared desktop rail and mobile navigation expose real destinations across 
       expect(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth)).toBe(true);
       if(width>=768) {
         await expect(page.locator('#console-sidebar')).toBeVisible();
-        await expect(page.locator('#header-agent-api')).toBeVisible();
+        await expect(page.locator('body > header')).toBeHidden();
+        await expect(page.locator('#console-sidebar #locale-switch')).toBeVisible();
+        await expect(page.locator('#console-sidebar #identity')).toBeVisible();
         await expect(page.locator('#console-sidebar').getByRole('link',{name:'更多功能',exact:true})).toHaveCount(0);
-        const footer=await page.locator('.console-settings-nav').boundingBox();
+        const footer=await page.locator('.console-sidebar-meta').boundingBox();
         expect(footer.y+footer.height).toBeLessThanOrEqual(900);
         expect(footer.y+footer.height).toBeGreaterThan(870);
       } else {
         await expect(page.locator('#console-sidebar')).toBeHidden();
-        await expect(page.locator('#header-agent-api')).toBeHidden();
+        await expect(page.locator('body > header')).toBeVisible();
       }
       if(width<768){
         await expect(page.locator('#console-mobile-nav')).toBeVisible();
@@ -62,38 +64,37 @@ test('shared desktop rail and mobile navigation expose real destinations across 
     for(const width of [390,1440]) {
       await page.setViewportSize({width,height:width===390?844:900});
       await expect(redundantBar).toBeHidden();
-      await expect(page.locator('#console-location > #page-title')).toBeVisible();
-      await expect(page.locator('#console-location > #refresh')).toBeVisible();
-      await expect(page.locator('#console-context')).toBeHidden();
+      await expect(page.locator('#console-platform-header #page-title')).toBeVisible();
+      await expect(page.locator('#console-platform-header #refresh')).toBeVisible();
       await expect(page.locator('h1:visible')).toHaveCount(1);
       expect(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth)).toBe(true);
     }
-    await page.locator('#console-location > #refresh').focus();await page.evaluate(()=>syncConsoleShell());
-    await expect(page.locator('#console-location > #refresh')).toBeFocused();
+    await page.locator('#console-platform-header #refresh').focus();await page.evaluate(()=>syncConsoleShell());
+    await expect(page.locator('#console-platform-header #refresh')).toBeFocused();
     const refreshed=page.waitForResponse(response=>new URL(response.url()).pathname==='/api/onboarding'&&response.request().method()==='GET');
-    await page.locator('#console-location > #refresh').click();await refreshed;
+    await page.locator('#console-platform-header #refresh').click();await refreshed;
     // A short desktop keeps settings visible while a long category list scrolls above them.
     await page.setViewportSize({width:1440,height:360});await page.goto(h.admin+'/#/settings/users');
     await expect(page.locator('#settings-panel')).toContainText('administrator');
-    const primary=page.locator('.console-primary-nav'), settings=page.locator('.console-settings-nav');
+    const primary=page.locator('.console-primary-nav'), settings=page.locator('.console-settings-nav'), meta=page.locator('.console-sidebar-meta');
     expect(await primary.evaluate(node=>node.scrollHeight>node.clientHeight)).toBe(true);
     await primary.evaluate(node=>node.scrollTop=node.scrollHeight);
     await page.setViewportSize({width:1440,height:500});
-    const mainBox=await primary.boundingBox(), settingsBox=await settings.boundingBox();
+    const mainBox=await primary.boundingBox(), settingsBox=await settings.boundingBox(), metaBox=await meta.boundingBox();
     expect(mainBox.y+mainBox.height).toBeLessThanOrEqual(settingsBox.y);
-    expect(settingsBox.y+settingsBox.height).toBeLessThanOrEqual(500);
+    expect(settingsBox.y+settingsBox.height).toBeLessThanOrEqual(metaBox.y);
+    expect(metaBox.y+metaBox.height).toBeLessThanOrEqual(500);
     await settings.getByRole('link',{name:'个人设置',exact:true}).click();
     await expect(page.getByRole('heading',{name:'身份与权限',exact:true})).toBeVisible();
     await expect(redundantBar).toBeVisible();
     await expect(redundantBar.locator('#page-title')).toBeVisible();
     await expect(redundantBar.locator('#refresh')).toBeVisible();
-    await expect(page.locator('#console-context')).toBeHidden();
+    await expect(page.locator('#console-platform-header')).toBeHidden();
     await expect(settings.getByRole('link',{name:'个人设置',exact:true})).toHaveAttribute('aria-current','page');
-    await page.locator('#header-agent-api').click();
+    await settings.getByRole('link',{name:'Agent API 与 Skill',exact:true}).click();
     await expect(page).toHaveURL(/#\/identity\/agent-tokens$/);
     await expect(page.locator('h1:visible')).toHaveCount(1);
     await expect(page.getByRole('heading',{name:'Agent API 与 Skill',exact:true})).toBeVisible();
-    await expect(page.locator('#header-agent-api')).toHaveAttribute('aria-current','page');
     await expect(settings.getByRole('link',{name:'Agent API 与 Skill',exact:true})).toHaveAttribute('aria-current','page');
     await expect(primary.locator('[aria-current=page]')).toHaveCount(0);
     await expect(page.getByTestId('agent-paste-prompt-card')).toBeVisible();

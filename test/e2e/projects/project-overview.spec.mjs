@@ -27,7 +27,7 @@ test('project defaults to repository overview and switches cleanly to role and t
     await expect(page.locator('[data-workbench-view="summary"]')).toHaveAttribute('aria-current','page');
     await expect(page.getByTestId('project-caretaking-overview')).toBeVisible();
     await expect(page.locator('.workbench-top .workbench-tabs')).toBeVisible();
-    await expect(page.locator('#console-project-header .workbench-tabs')).toHaveCount(0);
+    await expect(page.locator('.project-head .workbench-tabs')).toHaveCount(0);
 
     // Switch to Role View (#952)
     await page.locator('[data-workbench-view="roles"]').click();
@@ -128,30 +128,23 @@ test.describe('project-header-actions', () => {
         });
         expect(offset).toBeLessThanOrEqual(1);
         await expect(page.locator('.workbench-top .workbench-tabs')).toBeVisible();
-        await expect(page.locator('#console-project-header')).toBeVisible();
-        await expect(page.locator('#console-location')).toBeHidden();
+        await expect(page.locator('#project-page > .project-head')).toBeVisible();
         if(width>=768) await expect(page.locator('#console-section-region')).toBeHidden();
         else {
           await expect(page.locator('#console-section-region')).toBeVisible();
           await expect(page.getByLabel('当前页面',{exact:true})).toBeVisible();
         }
-        await expect(page.locator('#console-project-header .workbench-tabs')).toHaveCount(0);
+        await expect(page.locator('.project-head .workbench-tabs')).toHaveCount(0);
         expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
         await expect(page.locator('.project-head').getByRole('link', { name: '在 GitHub 打开', exact: true })).toHaveText(['GitHub']);
-        await expect(page.locator('#console-context')).toHaveText('fixture / project-101');
         for(const [key,caption] of [['release','发版本'],['knowledge','项目知识'],['basic','自动化与权限']]) {
           if(width>=768) await page.locator('#tabs').getByRole('link',{name:key==='basic'?'项目设置':caption,exact:true}).click();
           else await page.getByLabel('当前页面',{exact:true}).selectOption('#/projects/101/'+key);
-          await expect(page.locator('.project-head h1')).toHaveText(caption);
+          await expect(page.locator('#project-page > .project-head h1')).toHaveText(caption);
+          await expect(page.locator('#project-page > .project-head .project-head-scope')).toHaveText('fixture / project-101');
           await expect(page.locator('#project-page .project-content > .console-state-loading')).toHaveCount(0);
           await expect(page.locator('.project-head a')).toHaveCount(0);
-          await expect(page.locator('#console-context')).toHaveText('fixture / project-101 / '+caption);
-          await expect(page.locator('#console-project-header .workbench-tabs')).toHaveCount(0);
-          await expect(page.locator('#console-project-header')).toBeVisible();
-          await expect(page.locator('#console-project-header .project-head h1')).toHaveText(caption);
-          await expect(page.locator('#console-project-header #console-context')).toHaveText('fixture / project-101 / '+caption);
-          await expect(page.locator('#project-page > .project-head')).toHaveCount(0);
-          await expect(page.locator('#console-location')).toBeVisible();
+          await expect(page.locator('.project-head .workbench-tabs')).toHaveCount(0);
         }
         await expect(page.locator('#main-content')).not.toContainText('← 全部项目');
         await expect(page.getByText('项目入口',{exact:false})).toHaveCount(0);

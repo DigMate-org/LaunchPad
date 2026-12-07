@@ -18,14 +18,13 @@ test('#642 未知地址与项目内未知子页显示「找不到这个页面」
       const state = page.locator('#console-page [data-page-not-found="console"]'), fits = () => page.evaluate(() => document.documentElement.scrollWidth <= innerWidth);
       // A fresh load of an unknown address, and a hash change to one from a working page.
       for (const from of [null, '#/inbox']) {
-        if (from) { await page.evaluate(hash => { location.hash = hash; }, from); await expect(page.locator('#console-context')).toHaveText('待处理'); }
+        if (from) { await page.evaluate(hash => { location.hash = hash; }, from); await expect(page.locator('.console-page-head h1')).toHaveText('待处理'); }
         const lists = []; page.on('request', r => { if (/\/api\/repositories\?/.test(r.url())) lists.push(r.url()); });
         if (from) await page.evaluate(() => { location.hash = '#/nonexistent'; });
         await expect(state.getByRole('heading', { name: '找不到这个页面', exact: true })).toBeVisible({ timeout: 1000 });
         await expect(state).toContainText('链接可能已过期或输入有误。');
         await expect(page.getByText('正在加载…')).toBeHidden();
         await expect(page.locator('.list-panel')).toBeHidden();
-        await expect(page.locator('#console-context')).toHaveText('找不到页面');
         await expect(page).toHaveTitle('找不到页面 · launchpad 管理');
         await expect(page.locator('#tabs [aria-current=page]')).toHaveCount(0);
         await expect(page.locator('#console-mobile-nav [aria-current=page]')).toHaveCount(0);
@@ -85,7 +84,7 @@ test('#642 未知地址与项目内未知子页显示「找不到这个页面」
       await page.getByLabel('密码', { exact: true }).fill(adminPassword); await page.getByRole('button', { name: '登录', exact: true }).click();
       const state = page.locator('#console-page [data-page-not-found="console"]');
       await expect(state.getByRole('heading', { name: '找不到这个页面', exact: true })).toBeVisible();
-      await expect(page.locator('#console-context')).toHaveText('找不到页面');
+      await expect(page).toHaveTitle('找不到页面 · launchpad 管理');
       await expect(page.locator('#tabs [aria-current=page]')).toHaveCount(0);
       await expect(page.locator('#console-mobile-nav [aria-current=page]')).toHaveCount(0);
       expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);

@@ -119,6 +119,14 @@ for (const [width, height] of viewports) {
         await expect(content.locator('.side-card, .console-state').first()).toBeVisible();
         problems.push(...(await outlineProblems(page, route)).problems);
         checked.push(route);
+        if (key === 'github') {
+          const toggleAll = content.getByTestId('github-toggle-all');
+          if (await toggleAll.isVisible() && await toggleAll.isEnabled()) {
+            await toggleAll.click();
+            await settledHeadings(page);
+            problems.push(...(await outlineProblems(page, route + ' (expanded)')).problems);
+          }
+        }
         await collectDetails(content);
         // Walk every non-default in-page subtab of composite pages as well so zero tabs escape heading-order checks.
         const subtabHrefs = await content.locator('.project-subtabs a[href]').evaluateAll(nodes =>

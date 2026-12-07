@@ -99,7 +99,8 @@ function syncManagementChat() {
   const chat = managementChat = { user: me.id, window: box, panel, client: null, loading: null, openVersion: 0, active: false, unread: false };
   const header = document.querySelector('body > header');
   const updateViewport = () => {
-    box.style.setProperty('--management-header-height', (header?.getBoundingClientRect().height || 0) + 'px');
+    const visible = !!header && getComputedStyle(header).display !== 'none';
+    box.style.setProperty('--management-header-height', (visible ? Math.ceil(header.getBoundingClientRect().height) : 0) + 'px');
     box.toggleAttribute('data-compact', !box.hidden && box.getBoundingClientRect().height < 520);
   };
   chat.updateViewport = updateViewport;

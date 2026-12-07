@@ -161,13 +161,12 @@ test.describe('unstarted-project', () => {
       await expect(state.getByRole('heading', {name: 'fixture/unstarted-501 还没有启动', exact: true})).toBeVisible();
       await expect(page.locator('#project-page')).not.toContainText('tenant_forbidden');
       await expect(page.locator('#project-page')).not.toContainText('repository_not_found');
-      await expect(page.locator('#console-context')).toHaveText('fixture · unstarted-501 · 未启动');
       await expect(state.getByRole('link', {name: /全局设置 · 项目/})).toHaveAttribute('href', '#/settings/projects');
       await state.getByRole('button', {name: '启动', exact: true}).click();
       await page.locator('#activation-view').getByRole('button', {name: '启动', exact: true}).click();
-      await expect(page.locator('#console-project-header .project-head h1')).toHaveText('自动化与权限');
+      await expect(page.locator('#project-page .project-head h1')).toHaveText('自动化与权限');
       await expect(page).toHaveURL(/#\/projects\/501\/basic$/);
-      await expect(page.locator('#console-context')).toHaveText('fixture / unstarted-501 / 自动化与权限');
+      await expect(page.locator('#project-page .project-head .project-head-scope')).toHaveText('fixture / unstarted-501');
 
       // The global project list links only started repositories to their project page.
       await page.goto(h.admin + '/#/settings/projects');

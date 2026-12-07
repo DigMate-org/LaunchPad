@@ -349,14 +349,14 @@ test('个人设置与全局设置类别只列出真正能打开的页面，目�
     // The group caption was a <p> that looked clickable: every entry in this bar must be a real link.
     await expect(nav.locator('p')).toHaveCount(0);
     await expect(nav.locator(':scope > :not(a)')).toHaveCount(0);
-    await expect(nav.getByRole('link')).toHaveText(['身份与权限', '个人助手记忆', '飞书绑定', '飞书会话', '外部执行端']);
+    await expect(nav.getByRole('link')).toHaveText(['身份与权限', 'Agent API 与 Skill', '个人助手记忆', '飞书绑定', '飞书会话', '外部执行端']);
     // At 390 the horizontal bar itself is display:none, so a role query over it can never fail. The phone's real control
     // is the 当前页面 picker, which mirrors the same groups as optgroups: no group label means no optgroup at all.
     await page.setViewportSize({ width: 390, height: 844 }); await page.goto(h.admin + '/#/identity');
     await expect(page.locator('#console-secondary-nav')).toBeHidden();
     const sectionPicker = page.locator('#console-section');
     await expect(sectionPicker).toBeVisible(); await expect(sectionPicker).toHaveAccessibleName('当前页面');
-    await expect(sectionPicker.locator('option')).toHaveText(['身份与权限', '个人助手记忆', '飞书绑定', '飞书会话', '外部执行端']);
+    await expect(sectionPicker.locator('option')).toHaveText(['身份与权限', 'Agent API 与 Skill', '个人助手记忆', '飞书绑定', '飞书会话', '外部执行端']);
     await expect(sectionPicker.locator('optgroup')).toHaveCount(0);
     await expect(sectionPicker).not.toContainText('个人设置');
     // The category entry names the page it opens instead of pointing at 个人设置 that renders 身份与权限.

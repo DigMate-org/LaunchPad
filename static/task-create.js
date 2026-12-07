@@ -34,7 +34,12 @@ async function renderNewTask(request) {
   const root = element('section', '', 'task-create-page');
   const alive = () => root.isConnected && me?.id === owner && location.hash === address && request === renderVersion;
   const heading = element('div', '', 'console-page-head');
-  heading.append(element('p', t('taskCreate.eyebrow'), 'eyebrow'), element('h1', t('taskCreate.title')), note(t('taskCreate.subtitle')));
+  const scopedRepo = id ? repositories.find(repo => String(repo.id) === id) : null;
+  const eyebrow = element('p', t('taskCreate.eyebrow'), 'eyebrow');
+  if (scopedRepo?.full_name) {
+    eyebrow.prepend(`${scopedRepo.full_name.includes('/') ? scopedRepo.full_name.split('/').join(' / ') : scopedRepo.full_name} · `);
+  }
+  heading.append(eyebrow, element('h1', t('taskCreate.title')), note(t('taskCreate.subtitle')));
   root.append(heading); page.replaceChildren(root);
   if (!id) {
     const picker = button(t('taskCreate.pick_project'), () => openScopePicker(picker), 'btn-primary');

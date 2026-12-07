@@ -98,11 +98,12 @@ test('#641 长视口与短视口（含 768×432 的 250% 缩放）下面板四�
       }, { timeout: 8000 }).toBe(true);
       const m = await measure();
       await expect.poll(async () => (await measure()).win.height).toBeGreaterThan(200);
+      const headerBottom = m.header ? m.header.bottom : 0, headerHeight = m.header ? m.header.height : 0;
       expect(m.win.left).toBeGreaterThanOrEqual(-0.5);
       expect(m.win.right).toBeLessThanOrEqual(m.viewport.width + 0.5);
-      expect(m.win.top).toBeGreaterThanOrEqual(m.header.bottom - 0.5);
+      expect(m.win.top).toBeGreaterThanOrEqual(headerBottom - 0.5);
       expect(m.win.bottom).toBeLessThanOrEqual(m.viewport.height + 0.5);
-      expect(m.win.height).toBeLessThanOrEqual(m.viewport.height - m.header.height + 0.5);
+      expect(m.win.height).toBeLessThanOrEqual(m.viewport.height - headerHeight + 0.5);
       expect(m.hitsHeader).toBe(false);
       expect(m.hitsLogout).toBe(false);
       expect(m.hitsAccount).toBe(false);
@@ -257,7 +258,7 @@ test('the desktop assistant keeps only the shell header and has no compact tag a
     expect(await panel.evaluate(node => node.hasAttribute('data-compact'))).toBe(false);
     await expect(panel.locator('.management-window-head')).toHaveCount(0);
     await expect(panel.getByText('从了解情况，到推进下一步', { exact: true })).toHaveCount(0);
-    await expect(page.locator('body > header')).toBeVisible(); await expect(panel.locator('.management-sidebar')).toBeVisible();
+    await expect(page.locator('body > header')).toBeHidden(); await expect(page.locator('#console-sidebar')).toBeVisible(); await expect(panel.locator('.management-sidebar')).toBeVisible();
   } finally { await f.close(); }
 });
 

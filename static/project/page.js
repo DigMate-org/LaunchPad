@@ -159,7 +159,7 @@ function projectStatus() {
 function applyInstalledRow(row) {
   if (!row || !current || String(row.id) !== String(current.id) || projectRoute()?.id !== String(current.id)) return false;
   current.installed = { ...(current.installed || {}), ...row };
-  const title = document.querySelector('#console-project-header .project-head .title-group, #project-page .project-head .title-group'), name = title?.querySelector('h1');
+  const title = document.querySelector('#project-page .project-head .title-group'), name = title?.querySelector('h1');
   if (!name || current.section !== 'overview') return false;
   title.replaceChildren(name, ...projectStatus());
   return true;
@@ -172,18 +172,28 @@ function projectEnvironmentState() {
   node.dataset.projectEnvironmentState='';return node;
 }
 function projectHeader(section = current.section) {
-  const head = element('div', '', 'project-head'), title = element('div', '', 'title-group');
+  const overview = section === 'overview';
+  const head = element('div', '', 'project-head' + (overview ? ' project-head-overview' : '')), title = element('div', '', 'title-group');
   head.dataset.projectId = current.id;
-  const overview = section === 'overview', caption = overview ? current.repository.full_name : projectSectionCaption(section) || '找不到页面';
+  const fullName = current.repository?.full_name || '';
+  const caption = overview ? fullName : projectSectionCaption(section) || '找不到页面';
+  if (!overview && fullName) {
+    const scopeText = fullName.includes('/') ? fullName.split('/').join(' / ') : fullName;
+    const scope = element('span', scopeText, 'eyebrow project-head-scope');
+    scope.title = fullName;
+    title.append(scope);
+  }
   const heading = element('h1', caption); if (overview) heading.title = caption; title.append(heading);
   if (overview) title.append(...projectStatus());
   head.append(title);
   if (overview) {
-    const actions = element('div', '', 'actions'), github = link(`https://github.com/${current.repository.full_name}`, 'GitHub', 'button-link btn-secondary');
+    const actions = element('div', '', 'actions'), github = link(`https://github.com/${fullName}`, 'GitHub', 'button-link btn-secondary');
     github.setAttribute('aria-label', '在 GitHub 打开'); actions.append(github);
     head.append(actions);
   } else if (section === 'basic' || (section === 'admin' && !['compute', 'ssh'].includes(projectQueryParams().get('tab') || ''))) {
-    head.append(button('刷新项目设置', () => reloadProject().catch(error), 'btn-secondary'));
+    const actions = element('div', '', 'actions');
+    actions.append(button('刷新项目设置', () => reloadProject().catch(error), 'btn-secondary'));
+    head.append(actions);
   }
   return head;
 }

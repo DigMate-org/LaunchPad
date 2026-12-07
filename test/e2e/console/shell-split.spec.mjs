@@ -10,33 +10,36 @@ async function login(page, h, password) {
   await expect(page.locator('#workspace')).toBeVisible();
 }
 
-async function unifiedHeader(page) {
-  const header = page.locator('#console-project-header');
-  await expect(header).toBeVisible();
-  await expect(page.locator('#main-content #console-location')).toHaveCount(0);
-  expect(await page.locator('#console-permission').evaluate(node => node.closest('header') !== null)).toBe(true);
-  await expect(page.locator('body > header #locale-switch')).toBeVisible();
-  await expect(page.locator('body > header #identity')).toBeVisible();
-  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1)).toBe(true);
-}
-
 async function desktopFrame(page, height = 900) {
   const sidebar = await page.locator('#console-sidebar').boundingBox();
-  const header = await page.locator('body > header').boundingBox();
   const rail = await page.locator('#console-sidebar').evaluate(node => node.getBoundingClientRect().width);
   expect(sidebar.y).toBe(0);
   expect(Math.round(sidebar.height)).toBe(height);
-  expect(Math.abs(header.x - rail)).toBeLessThanOrEqual(1);
-  const bodyWidth = await page.locator('body').evaluate(node => node.clientWidth);
-  expect(Math.round(header.width)).toBe(Math.round(bodyWidth - rail));
-  await expect.poll(async () => (await page.locator('body > header').boundingBox()).height).toBeLessThanOrEqual(100);
-  await expect(page.locator('body > header')).toHaveCSS('position', 'sticky');
-  await expect(page.locator('body > header > .brand')).toBeHidden();
+  await expect(page.locator('body > header')).toBeHidden();
   await expect(page.locator('#console-sidebar > .console-sidebar-brand')).toBeVisible();
-  await unifiedHeader(page);
+  await expect(page.locator('#console-sidebar #locale-switch')).toBeVisible();
+  await expect(page.locator('#console-sidebar #identity')).toBeVisible();
+  await expect(page.locator('#console-sidebar #logout')).toBeVisible();
+  const mainBox = await page.locator('#main-content').boundingBox();
+  expect(Math.abs(mainBox.x - rail)).toBeLessThanOrEqual(1);
+  expect(await page.evaluate(() => getComputedStyle(document.body).getPropertyValue('--console-header').trim())).toBe('0px');
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1)).toBe(true);
 }
 
-test('desktop keeps one sticky header over the workspace beside a full-height rail', async ({ page }) => {
+async function mobileHeader(page) {
+  await expect(page.locator('body > header')).toBeVisible();
+  await expect(page.locator('body > header > .brand')).toBeVisible();
+  await expect(page.locator('body > header #locale-switch')).toBeVisible();
+  await expect(page.locator('body > header #console-account')).toBeVisible();
+  await expect(page.locator('#console-sidebar')).toBeHidden();
+  await expect(page.locator('#console-mobile-nav')).toBeVisible();
+  const box = await page.locator('body > header').boundingBox();
+  expect(box.y).toBe(0);
+  expect(box.height).toBeLessThanOrEqual(68);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1)).toBe(true);
+}
+
+test('desktop removes the top bar and places brand, scope, permission, language, and account in the full-height rail', async ({ page }) => {
   const h = await harness();
   try {
     const { admin, password } = await setup(h), a = await account(admin);
@@ -46,30 +49,28 @@ test('desktop keeps one sticky header over the workspace beside a full-height ra
     await login(page, h, password);
     await page.goto(h.admin + '/#/projects/101/inbox');
     await expect(page.locator('.console-inbox')).toBeVisible();
-    await expect(page.locator('#console-context')).toHaveText('fixture / project-101 / 待处理');
-    await expect(page.locator('#console-project-header [data-permission]')).toBeVisible();
+    await expect(page.locator('.console-page-head .eyebrow')).toContainText('fixture / project-101');
+    await expect(page.locator('#console-sidebar #console-permission [data-permission]')).toBeVisible();
     await desktopFrame(page);
 
     await page.goto(h.admin + '/#/projects/101/basic');
-    await expect(page.locator('#console-project-header .project-head h1')).toHaveText('自动化与权限');
-    await expect(page.locator('#console-location')).toBeVisible();
-    await expect(page.locator('#console-context')).toHaveText('fixture / project-101 / 自动化与权限');
-    await expect(page.locator('#console-project-header [data-permission]')).toBeVisible();
-    await expect(page.locator('#project-page > .project-head')).toHaveCount(0);
+    await expect(page.locator('#project-page > .project-head h1')).toHaveText('自动化与权限');
+    await expect(page.locator('#project-page > .project-head .project-head-scope')).toHaveText('fixture / project-101');
+    await expect(page.locator('#console-sidebar #console-permission [data-permission]')).toBeVisible();
     await expect(page.getByRole('navigation', { name: '项目设置类别' })).toBeVisible();
     await desktopFrame(page);
 
     await page.setViewportSize({ width: 1440, height: 600 });
     await page.evaluate(() => scrollTo(0, 500));
     expect(await page.evaluate(() => scrollY)).toBeGreaterThan(0);
-    await expect(page.locator('body > header')).toHaveCSS('top', '0px');
-    expect((await page.locator('body > header').boundingBox()).y).toBe(0);
+    await expect(page.locator('body > header')).toBeHidden();
+    expect((await page.locator('#console-sidebar').boundingBox()).y).toBe(0);
     await page.evaluate(() => scrollTo(0, 0));
 
     await page.setViewportSize({ width: 1440, height: 900 });
     await page.goto(h.admin + '/#/projects/101/overview');
     await expect(page.locator('.workspace-overview')).toBeVisible();
-    await expect(page.locator('#console-location')).toBeHidden();
+    await expect(page.locator('#project-page > .project-head h1')).toHaveText('fixture/project-101');
     await expect(page.locator('.workbench-top .workbench-tabs')).toBeVisible();
     await desktopFrame(page);
 
@@ -84,7 +85,7 @@ test('desktop keeps one sticky header over the workspace beside a full-height ra
   } finally { await h.stop(); }
 });
 
-test('mobile keeps the header fixed and navigation reachable without a second location bar', async ({ page }) => {
+test('mobile keeps a compact single-row sticky header and attaches permission badge to mobile scope', async ({ page }) => {
   const h = await harness();
   try {
     const { admin, password } = await setup(h), a = await account(admin);
@@ -95,18 +96,15 @@ test('mobile keeps the header fixed and navigation reachable without a second lo
       await page.setViewportSize({ width, height: 700 });
       await page.goto(h.admin + '/#/projects/101/inbox');
       await expect(page.locator('.console-inbox')).toBeVisible();
-      await expect(page.locator('#console-context')).toHaveText('fixture / project-101 / 待处理');
-      await expect(page.locator('#console-project-header [data-permission]')).toBeVisible();
-      await unifiedHeader(page);
-      await expect(page.locator('#console-sidebar')).toBeHidden();
-      await expect(page.locator('#console-mobile-nav')).toBeVisible();
+      await expect(page.locator('.console-page-head .eyebrow')).toContainText('fixture / project-101');
+      await expect(page.locator('#console-mobile-scope #console-permission [data-permission]')).toBeVisible();
+      await mobileHeader(page);
 
       await page.goto(h.admin + '/#/projects/101/basic');
-      await expect(page.locator('#console-project-header .project-head h1')).toHaveText('自动化与权限');
-      await expect(page.locator('#console-location')).toBeVisible();
+      await expect(page.locator('#project-page > .project-head h1')).toHaveText('自动化与权限');
       await expect(page.locator('#console-section-region')).toBeVisible();
       await expect(page.getByLabel('当前页面', { exact: true })).toBeVisible();
-      await unifiedHeader(page);
+      await mobileHeader(page);
       await page.evaluate(() => scrollTo(0, 300));
       expect(await page.evaluate(() => scrollY)).toBeGreaterThan(0);
       expect((await page.locator('body > header').boundingBox()).y).toBe(0);
@@ -114,9 +112,9 @@ test('mobile keeps the header fixed and navigation reachable without a second lo
 
       await page.goto(h.admin + '/#/projects/101/overview');
       await expect(page.locator('.workspace-overview')).toBeVisible();
-      await expect(page.locator('#console-location')).toBeHidden();
+      await expect(page.locator('#project-page > .project-head h1')).toHaveText('fixture/project-101');
       await expect(page.locator('.workbench-top .workbench-tabs')).toBeVisible();
-      await unifiedHeader(page);
+      await mobileHeader(page);
       const mobileHeaderHeight = Math.round((await page.locator('body > header').boundingBox()).height);
       await expect.poll(() => page.evaluate(() => Math.round(parseFloat(getComputedStyle(document.body).getPropertyValue('--console-header'))))).toBe(mobileHeaderHeight);
     }
@@ -125,11 +123,10 @@ test('mobile keeps the header fixed and navigation reachable without a second lo
     await page.goto(h.admin + '/#/projects/101/basic');
     await expect(page.getByRole('button', { name: '刷新项目设置', exact: true })).toBeVisible();
     await desktopFrame(page);
-    expect(await page.evaluate(() => getComputedStyle(document.body).getPropertyValue('--console-header').trim())).toBe('64px');
   } finally { await h.stop(); }
 });
 
-test('all console route families keep location and permission content in the single header', async ({ page }) => {
+test('all console route families keep clean page tops without a desktop top bar', async ({ page }) => {
   const h = await harness();
   try {
     const { admin, password } = await setup(h), a = await account(admin);
@@ -146,7 +143,7 @@ test('all console route families keep location and permission content in the sin
     ];
     for (const route of routes) {
       await page.goto(h.admin + '/' + route);
-      await unifiedHeader(page);
+      await desktopFrame(page);
       await expect(page.locator('#project-page > .console-state-loading, #project-page .project-content > .console-state-loading, #console-page > .console-state-loading')).toHaveCount(0);
     }
   } finally { await h.stop(); }

@@ -25,17 +25,17 @@ test('a background snapshot answer reaches the project header, not only the shar
     });
     await page.setViewportSize({ width: 1440, height: 1000 });
     await login(page, h, password, '#/projects/101/overview');
-    const barBadge = page.locator('#console-project-header [data-permission]'), duplicateBadge = page.locator('#project-page [data-permission]');
+    const barBadge = page.locator('#console-permission [data-permission]'), duplicateBadge = page.locator('#project-page [data-permission]');
     await expect(barBadge).toBeVisible(); await expect(duplicateBadge).toHaveCount(0);
     // Open the list so the check starts, then open the project again while the answer is still in flight: its own read
-    // draws the gap once, and the check that lands afterwards removes that same global-header marker.
+    // draws the gap once, and the check that lands afterwards removes that same scope marker.
     await page.evaluate(() => { location.hash = '#/projects'; });
     await expect(page.locator('#rows .project-list-row')).toHaveCount(1);
     await page.evaluate(() => { location.hash = '#/projects/101/overview'; });
     await expect(duplicateBadge).toHaveCount(0);
     await expect(barBadge).toHaveCount(0, { timeout: 15000 });
     await expect(duplicateBadge).toHaveCount(0, { timeout: 15000 });
-    await expect(page.locator('#console-project-header .project-head')).toContainText('已移出安装');
+    await expect(page.locator('#project-page .project-head')).toContainText('已移出安装');
     expect(errors).toEqual([]);
   } finally { await h.stop(); }
 });
@@ -55,7 +55,7 @@ test('a sync started inside the onboarding wizard makes the project bar read the
     await page.route('**/api/installations/sync', route => route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ results: [], repositories: [] }) }));
     await page.setViewportSize({ width: 1440, height: 1000 });
     await login(page, h, password, '#/projects/101/overview');
-    const barBadge = page.locator('#console-project-header [data-permission]');
+    const barBadge = page.locator('#console-permission [data-permission]');
     await expect(barBadge).toBeVisible();
     expect(reads).toBe(1);
     // Step 6 is addressed in the URL, so the wizard opens there directly.

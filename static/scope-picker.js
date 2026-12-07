@@ -111,7 +111,12 @@ function openScopePicker(trigger) {
   const panel = $('console-scope-picker');
   if (!me || document.querySelector('dialog[open]')) return;
   scopePickerTrigger = trigger; $('console-scope-search').value = ''; drawScopePicker();
-  if (consoleMedia.matches) panel.showModal(); else panel.show();
+  if (consoleMedia.matches) panel.showModal();
+  else {
+    const rect = trigger?.getBoundingClientRect?.();
+    if (rect && rect.bottom > 0) panel.style.setProperty('--console-scope-picker-top', `${Math.ceil(rect.bottom + 6)}px`);
+    panel.show();
+  }
   for (const button of [$('console-project'), $('console-mobile-project')]) button.setAttribute('aria-expanded', 'true');
   trigger.setAttribute('aria-expanded', 'true');
   $('console-scope-search').setAttribute('aria-expanded', 'true');

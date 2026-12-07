@@ -154,7 +154,15 @@ function renderDesignPage() {
   const dialogCard = element('div', '', 'side-card');
   dialogCard.append(element('h3', '确认框'), element('p', '危险确认说明影响对象与不可逆性；Esc 关闭并把焦点还给触发按钮。'), dialogButton);
 
+  const pageHead = element('div', '', 'console-page-head');
+  pageHead.append(
+    element('p', '设计系统', 'eyebrow'),
+    element('h1', '设计样例'),
+    element('p', '共享设计令牌、按钮、表单、列表卡片与标准反馈状态的视觉基线。', 'muted'),
+  );
+
   host.append(
+    pageHead,
     designSection('design-tokens', '设计 token', '值只在 static/shell.css 声明（见 docs/design/console-and-api.md）；本页不声明任何 token，样例只用它们着色。', tokensGrid),
     designSection('design-buttons', '按钮与操作', '', buttons),
     designSection('design-form', '表单控件', '', form),

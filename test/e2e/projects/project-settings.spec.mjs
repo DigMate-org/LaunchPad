@@ -76,7 +76,8 @@ test('a delayed settings receipt cannot replace the next project or its unsaved 
     await page.route('**/api/repositories/101/policy', async route => { await gate; await route.continue(); });
     await consoleSave(page).click();
     await page.evaluate(() => { location.hash = '#/projects/201/basic'; });
-    await expect(page.locator('#console-context')).toHaveText('other / project-201 / 自动化与权限');
+    await expect(page.locator('#project-page .project-head h1')).toHaveText('自动化与权限');
+    await expect(page.locator('#project-page .project-head .project-head-scope')).toHaveText('other / project-201');
     await expect(page.getByLabel('基准分支', { exact: true })).toHaveValue(otherBranch);
     await page.getByLabel('基准分支', { exact: true }).fill('new-project-draft');
     release(); await page.unrouteAll({ behavior: 'wait' });
@@ -312,7 +313,7 @@ test.describe('flatten-settings-nav', () => {
           if(width>=768) await categories.getByRole('link',{name:caption,exact:true}).click();
           else await picker.selectOption('#/projects/101/'+key);
           await expect(page).toHaveURL(new RegExp('#/projects/101/'+key+'$'));
-          await expect(page.locator('#console-project-header .project-head h1')).toHaveText(caption);
+          await expect(page.locator('#project-page .project-head h1')).toHaveText(caption);
           await expect(page.locator('#project-page .project-content > .console-state-loading')).toHaveCount(0);
           await expect(categories.getByRole('link',{includeHidden:true})).toHaveText(superSettings.map(([name])=>name));
           await expect(categories.locator('[aria-current=page]')).toHaveText(caption);

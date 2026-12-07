@@ -35,7 +35,7 @@ test('#1369 旧地址 #/more 打开当前范围的控制台首页，不请求 /a
     await expect(page.locator('[data-page-not-found]')).toHaveCount(0);
     // Inside a project the same address opens that project's overview, and Back does not revisit the redirect.
     await page.evaluate(() => { location.hash = '#/projects/101/knowledge'; });
-    await expect(page.locator('#console-project-header .project-head h1')).toHaveText('项目知识');
+    await expect(page.locator('#project-page .project-head h1')).toHaveText('项目知识');
     await page.evaluate(() => { location.hash = '#/more'; });
     await expect(page).toHaveURL(/#\/projects\/101\/overview$/);
     await expect(page.locator('.workspace-overview')).toBeVisible();

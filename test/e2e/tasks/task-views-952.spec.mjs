@@ -127,7 +127,7 @@ test('role view, task flow list view, and #/tasks/:id two-level collapsible deta
     const roleBoard = page.getByTestId('project-role-board');
     await expect(roleBoard).toBeVisible();
     await expect(page.locator('.workbench-top .workbench-tabs')).toBeVisible();
-    await expect(page.locator('#console-project-header .workbench-tabs')).toHaveCount(0);
+    await expect(page.locator('.project-head .workbench-tabs')).toHaveCount(0);
     // No inline configuration forms mixed into Role View
     expect(await roleBoard.locator('select, textarea, input').count()).toBe(0);
 

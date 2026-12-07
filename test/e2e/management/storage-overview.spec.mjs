@@ -199,8 +199,7 @@ test.describe('storage layout, Docker breakdown, facts grid and role naming', ()
     await expect(panel).toContainText('这里统计');
     // A super administrator keeps the platform path under 全局设置 -> 系统运维.
     await expect(page.locator('#page-title')).toHaveText('全局设置');
-    await expect(page.locator('#console-area')).toHaveText('平台管理');
-    await expect(page.locator('#console-context')).toHaveText('全局设置');
+    await expect(page.locator('#console-sidebar').getByRole('link', { name: '全局设置', exact: true })).toHaveAttribute('aria-current', 'page');
     await expect(page).toHaveTitle(/^全局设置 · /);
     await page.getByText('查看采集、回收与项目明细', { exact: true }).click();
     const headers = panel.locator('.storage-projects thead');
@@ -229,8 +228,7 @@ test.describe('storage layout, Docker breakdown, facts grid and role naming', ()
       await expect(memberPanel).toContainText('这里统计');
       await expect(member.locator('#settings-panel')).toBeHidden();
       await expect(member.locator('#page-title')).toHaveText('存储');
-      await expect(member.locator('#console-area')).toHaveText('个人设置');
-      await expect(member.locator('#console-context')).toHaveText('存储');
+      await expect(member.locator('#console-sidebar').getByRole('link', { name: '个人设置', exact: true })).toHaveAttribute('aria-current', 'page');
       await expect(member).toHaveTitle(/^存储 · /);
       await expect(member.getByRole('navigation', { name: '个人设置类别' }).getByRole('link', { name: '存储', exact: true })).toHaveAttribute('aria-current', 'page');
       await expect(member.getByRole('navigation', { name: '全局设置类别' })).toHaveCount(0);

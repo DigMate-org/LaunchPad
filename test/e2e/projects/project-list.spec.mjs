@@ -417,7 +417,7 @@ test('全局项目管理跨页搜索，并可在桌面和手机用键盘折叠�
       if (width === 390) {
         await page.setViewportSize({width, height: 640});
         await page.goto(h.admin + '/#/projects');
-        await clickAccountMenuEntry(page, '全局设置', ['个人设置', '全局设置']);
+        await clickAccountMenuEntry(page, '全局设置', ['Agent API 与 Skill', '个人设置', '全局设置']);
         await page.getByLabel('当前页面', {exact: true}).selectOption('#/settings/projects');
       }
       await expect(search).toBeVisible();

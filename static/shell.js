@@ -135,7 +135,7 @@ function syncConsoleNavigation(repo) {
         if (item.group) nodes.push(element('p', item.group, 'console-nav-label'));
         const a = consoleLink(item.href, item.caption); a.dataset.consoleNav = item.key;
         if (item.key === 'inbox') a.id = 'console-inbox-link';
-        const icon = consoleIcon(item.key === 'preferences' ? 'user' : consoleIconName(item.href)); icon.classList.add('console-nav-icon'); a.prepend(icon); nodes.push(a);
+        const icon = consoleIcon(item.key === 'preferences' ? 'user' : item.key === 'settings' ? 'gear' : consoleIconName(item.href)); icon.classList.add('console-nav-icon'); a.prepend(icon); nodes.push(a);
       }
       container.replaceChildren(...nodes); container.dataset.entries = signature;
     }
@@ -145,22 +145,38 @@ function syncConsoleNavigation(repo) {
   };
   reconcile(primary, rows); reconcile(settings, pinned); settings.hidden = !pinned.length;
 }
+function syncConsoleHeaderHeight() {
+  const header = document.querySelector('body > header');
+  const visible = !!header && getComputedStyle(header).display !== 'none';
+  const height = `${visible ? Math.ceil(header.getBoundingClientRect().height) : 0}px`;
+  document.documentElement.style.setProperty('--console-header', height);
+  document.body.style.setProperty('--console-header', height);
+  if (typeof managementChat !== 'undefined' && managementChat?.updateViewport) managementChat.updateViewport();
+}
 function syncGlobalSettingsToolbar(platform) {
-  const toolbar = document.querySelector('.list-panel > .heading.toolbar'), locationBox = $('console-location'), context = $('console-context');
-  if (!toolbar || !locationBox || !context) return;
-  const title = $('page-title'), refresh = $('refresh');
+  const listPanel = document.querySelector('.card.list-panel');
+  const toolbar = document.querySelector('.list-panel > .heading.toolbar');
+  const platformHeader = $('console-platform-header');
+  if (!toolbar || !platformHeader) return;
+  const title = $('page-title'), count = $('count'), refresh = $('refresh');
   if (platform) {
-    if (title.parentElement !== locationBox) locationBox.append(title);
-    if (refresh.parentElement !== locationBox) locationBox.append(refresh);
+    const group = platformHeader.querySelector('.title-group');
+    if (title && title.parentElement !== group) group.append(title);
+    if (count && count.parentElement !== group) group.append(count);
+    if (refresh && refresh.parentElement !== platformHeader) platformHeader.append(refresh);
   } else {
     const titleGroup = toolbar.querySelector('.title-group'), actions = toolbar.querySelector('.actions');
-    if (title.parentElement !== titleGroup) titleGroup.prepend(title);
-    if (refresh.parentElement !== actions) actions.append(refresh);
+    if (title && title.parentElement !== titleGroup) titleGroup.append(title);
+    if (count && count.parentElement !== titleGroup) titleGroup.append(count);
+    if (refresh && refresh.parentElement !== actions) actions.append(refresh);
   }
-  context.hidden = toolbar.hidden = platform;
+  platformHeader.hidden = !platform;
+  toolbar.hidden = platform;
+  listPanel?.classList.toggle('list-panel-frameless', platform);
 }
 function syncConsoleShell() {
   const signedIn = !!me && !$('workspace').hidden;
+  const desktopShell = signedIn && !consoleMedia.matches;
   // #481: the account menu belongs to the page that opened it, and only lives below the phone breakpoint where
   // #console-account is visible. Close it on sign-out, route change, or widening past 767px — but do not slam it
   // shut when an async page load finishes and re-syncs the shell on the same route at the same mobile viewport.
@@ -171,16 +187,21 @@ function syncConsoleShell() {
   document.body.classList.toggle('console-ready', signedIn);
   $('console-sidebar').hidden = !signedIn;
   $('console-mobile-nav').hidden = !signedIn;
-  $('console-location').hidden = !signedIn;
   $('console-mobile-scope').hidden = !signedIn;
-  const headerAgentApi = $('header-agent-api');
-  if (headerAgentApi) {
-    headerAgentApi.hidden = !signedIn;
-    if (signedIn && tab === 'identity' && /^#\/identity\/agent-tokens(?:$|\?|\/)/.test(location.hash)) {
-      headerAgentApi.setAttribute('aria-current', 'page');
-    } else {
-      headerAgentApi.removeAttribute('aria-current');
-    }
+  // Move shared language switch and account controls into the desktop sidebar footer, and back to the compact header
+  // on phones or signed-out screens without recreating DOM nodes or dropping listeners/focus.
+  const toolsTarget = desktopShell ? $('console-sidebar-meta') : $('header-tools');
+  const localeSwitch = $('locale-switch'), identityBox = $('identity');
+  if (toolsTarget) {
+    if (localeSwitch && localeSwitch.parentElement !== toolsTarget) toolsTarget.append(localeSwitch);
+    if (identityBox && identityBox.parentElement !== toolsTarget) toolsTarget.append(identityBox);
+  }
+  const permission = $('console-permission');
+  const permissionTarget = desktopShell
+    ? document.querySelector('#console-sidebar .console-project-picker')
+    : $('console-mobile-scope');
+  if (permission && permissionTarget && permission.parentElement !== permissionTarget) {
+    permissionTarget.append(permission);
   }
   if (!signedIn || consoleOwner !== me.id) {
     if (typeof resetTaskCreation === 'function') resetTaskCreation();
@@ -197,14 +218,16 @@ function syncConsoleShell() {
     updateConsoleAssistant();
   }
   if (!signedIn) {
-    const globalHeader = $('console-project-header');
-    globalHeader.hidden = true;
-    globalHeader.querySelector('.project-head')?.remove(); globalHeader.querySelector('.workbench-tabs')?.remove();
-    $('console-location').hidden = true; $('console-section-region').hidden = true;
-    $('console-permission').replaceChildren();
-    syncScopePicker(); return;
+    syncGlobalSettingsToolbar(false);
+    $('console-section-region').hidden = true;
+    permission?.replaceChildren();
+    const pageScope = $('page-scope');
+    if (pageScope) { pageScope.textContent = ''; pageScope.hidden = true; }
+    syncScopePicker();
+    syncConsoleHeaderHeight();
+    return;
   }
-  // The menu names the same person the header used to print beside the sign-out button.
+  // The menu names the same person the sidebar shows beside the sign-out button.
   $('console-account-login').textContent = userDisplayName(me);
   $('console-account-role').textContent = currentRoleText();
   // #1369: the phone has no sidebar, so a super administrator's one extra entry, 全局设置, sits here beside 个人设置.
@@ -214,45 +237,23 @@ function syncConsoleShell() {
   const consoleProject = consoleScope(), repo = repositories.find(r => String(r.id) === consoleProject);
   syncConsoleNavigation(repo);
   if (typeof syncManagementScope === 'function') syncManagementScope();
-  // A GitHub full name carries its owner, so the picker groups by organization without asking for another projection:
-  // the same repository name can arrive from two owners and then must not look like one project.
-  const organization = scopeOrganization;
   syncScopePicker();
   const personal = !project && personalPage(), platform = tab === 'settings' && !personal;
-  const settingsContext = tab === 'settings' && typeof settingsPageTitle === 'function' ? settingsPageTitle() : t('nav.settings');
-  $('console-area').textContent = platform ? t('nav.platform') : project ? t('nav.project_workspace') : personal ? t('nav.personal') : t('nav.workspace');
-  // The scope bar names both halves of the current address: a project name alone does not say which organization it is in.
-  const shortName = r => (r.full_name || '').includes('/') ? r.full_name.split('/').slice(1).join('/') : r.full_name;
-  // #558: the identity page already has a single h1; repeating the same words in the
-  // breadcrumb made two visible titles. The crumb stays "个人设置" and the h1 names the page.
-  // An installed repository nobody has started is no project yet; its cached installation row still names it.
-  const unstarted = project && !repo ? consoleGaps.get(String(project.id)) : null;
-  $('console-context').textContent = project ? (repo ? organization(repo) + ' / ' + shortName(repo) + (project.section === 'overview' ? '' : ' / ' + (projectSectionCaption(project.section) || '找不到页面'))
-    : unstarted?.registered === false ? organization(unstarted) + ' · ' + shortName(unstarted) + ' · ' + t('nav.unstarted')
-      : typeof current !== 'undefined' && current?.unavailable && String(current.id) === String(project.id) ? t(current.unavailable === 'missing' ? 'nav.project_not_found' : 'nav.project_unavailable') : t('nav.reading_project'))
-    : tab === 'identity' || tab === 'preferences' ? '' : ({ inbox: t('nav.inbox'), settings: settingsContext, storage: t('nav.storage') }[tab] || (tab === 'projects' ? t('nav.projects') : titles[tab]) || t('identity.title'));
+  const pageScope = $('page-scope');
+  if (pageScope) {
+    const showScope = !platform && !!project && !!repo && tab === 'costs';
+    pageScope.textContent = showScope ? `${scopeOrganization(repo)} / ${scopeRepository(repo)}` : '';
+    pageScope.hidden = !showScope;
+  }
   syncGlobalSettingsToolbar(platform);
-  // A project can be reachable while some of its features cannot run; the navigation every page shares has to say so.
+  // A project can be reachable while some of its features cannot run; the shared scope chrome has to say so.
   // Only the installation snapshot names the gaps, and only a super administrator may read it, so nothing is invented.
-  const permission = $('console-permission');
-  // Until this project's own snapshot answers, the bar must not keep the badge of the project the reader just left:
-  // the badge names a project and opens its dialog, so a stale one would describe something other than the scope text.
+  // Until this project's own snapshot answers, never keep the badge of the project the reader just left.
   if (!repo || me.role !== 'super_admin' || !consoleGaps.has(String(repo.id))) permission.replaceChildren();
   else {
     const row = consoleGaps.get(String(repo.id));
     permission.replaceChildren(...(row?.access_gaps?.length ? [permissionBadge(row)] : []));
   }
-  const locationBox = $('console-location'), overview = project?.section === 'overview', globalHeader = $('console-project-header');
-  const activeProject = project && String(current?.id) === String(project.id) && current.section === project.section && !!current.repository && !current.unavailable;
-  const activeOverview = overview && activeProject;
-  const existingHead = globalHeader.querySelector('.project-head');
-  const nextHead = activeProject ? $('project-page').querySelector('.project-head') : null;
-  if (nextHead && nextHead !== existingHead) { existingHead?.remove(); globalHeader.prepend(nextHead); }
-  else if (!nextHead && (!activeProject || existingHead?.dataset.projectId !== String(project.id))) existingHead?.remove();
-  globalHeader.append(permission);
-  globalHeader.hidden = false;
-  globalHeader.dataset.overview = String(activeOverview);
-  locationBox.hidden = activeOverview;
   if (repo && me.role === 'super_admin' && !consoleGaps.has(String(repo.id))) setTimeout(() => loadConsoleGaps(String(repo.id)), 0);
 
   const scopeKey = project ? 'project:' + project.id : platform ? 'settings' : personal ? 'personal' : '';
@@ -295,6 +296,7 @@ function syncConsoleShell() {
   $('console-section-region').hidden = !sectionPicker.options.length;
   syncConsoleMobileCurrent();
   $('console-sidebar').classList.toggle('console-platform', platform);
+  syncConsoleHeaderHeight();
 }
 // #481: 助手 is the assistant itself: while the chat is open the bar reports it as the current destination instead of
 // naming a page underneath it. A page the bar does not carry (settings, a task) marks no destination (#1369).
@@ -329,11 +331,14 @@ function updateConsoleAssistant() {
 }
 async function renderConsoleInbox(request) {
   const page = $('console-page'), match = consoleInboxRoute(), id = match?.[1] === 'all' ? '' : match?.[1] || '', offset = Number(match?.[2] || 0);
-  const head = element('div', '', 'console-page-head'), title = element('div');
-  title.append(element('p', '需要关注', 'eyebrow'), element('h1', '待处理'), element('p', '需要关注的真实任务；自动排队和正常执行不计入。具体操作以当前权限和任务回执为准。', 'muted'));
-  head.append(title); page.replaceChildren(head);
+  const scopedRepo = id ? repositories.find(r => String(r.id) === String(id)) : null;
+  const head = element('div', '', 'console-page-head console-page-head-split'), title = element('div', '', 'console-page-head-copy');
+  const eyebrow = element('p', '需要关注', 'eyebrow');
+  if (scopedRepo) eyebrow.prepend(`${scopeOrganization(scopedRepo)} / ${scopeRepository(scopedRepo)} · `);
+  title.append(eyebrow, element('h1', '待处理'), element('p', '需要关注的真实任务；自动排队和正常执行不计入。具体操作以当前权限和任务回执为准。', 'muted'));
   const filters = element('div', '', 'console-inbox-filters');
-  filters.append(button('刷新待处理', () => renderConsoleInbox(++renderVersion))); page.append(filters);
+  filters.append(button('刷新待处理', () => renderConsoleInbox(++renderVersion), 'btn-secondary'));
+  head.append(title, filters); page.replaceChildren(head);
   // #934: start requests (#933) wait for a super administrator before any task exists, so they head the inbox.
   if (!id && me.role === 'super_admin' && typeof renderStartRequests === 'function') {
     const requests = element('div', '', 'console-start-requests'); page.append(requests);
@@ -496,35 +501,25 @@ function consoleIconName(href) {
 
 function initConsoleShell() {
   const sidebar = $('console-sidebar'), header = document.querySelector('body > header');
-  new ResizeObserver(() => {
-    const height = `${Math.ceil(header.getBoundingClientRect().height)}px`;
-    document.documentElement.style.setProperty('--console-header', height);
-    document.body.style.setProperty('--console-header', height);
-  }).observe(header);
+  new ResizeObserver(() => syncConsoleHeaderHeight()).observe(header);
   initScopePicker();
-  const headerAgentApi = $('header-agent-api');
-  if (headerAgentApi && !headerAgentApi.querySelector('.console-icon')) {
-    const agentIcon = consoleIcon('bot');
-    agentIcon.classList.add('console-nav-icon');
-    headerAgentApi.prepend(agentIcon);
-  }
   const sidebarBrand = header.querySelector('.brand').cloneNode(true); sidebarBrand.classList.add('console-sidebar-brand');
   const scopeCaption = element('span', t('nav.switch_project')); scopeCaption.setAttribute('data-i18n', 'nav.switch_project');
-  const scope = element('div', '', 'console-project-picker'); scope.append(scopeCaption, scopePickerButton('console-project'));
+  const scope = element('div', '', 'console-project-picker');
+  const permission = element('div', '', 'console-permission'); permission.id = 'console-permission';
+  scope.append(scopeCaption, scopePickerButton('console-project'), permission);
   const tabs = $('tabs'), primary = element('div', '', 'console-primary-nav'), settings = element('div', '', 'console-settings-nav');
   settings.setAttribute('role', 'group'); settings.setAttribute('aria-label', t('nav.settings_group'));
   settings.setAttribute('data-i18n', 'nav.settings_group'); settings.setAttribute('data-i18n-attr', 'aria-label');
-  tabs.replaceChildren(primary, settings); sidebar.append(sidebarBrand, scope, tabs);
-  const globalHeader = element('div', '', 'console-project-header'); globalHeader.id = 'console-project-header'; globalHeader.hidden = true;
-  const locationBox = element('div', '', 'console-location'); locationBox.id = 'console-location'; locationBox.hidden = true;
-  const area = element('span', '', 'eyebrow'), context = element('span'); area.id = 'console-area'; context.id = 'console-context';
-  const permission = element('span', '', 'console-permission'); permission.id = 'console-permission';
-  locationBox.append(area, context); globalHeader.append(locationBox, permission); header.insertBefore(globalHeader, $('header-tools'));
+  const sidebarMeta = element('div', '', 'console-sidebar-meta'); sidebarMeta.id = 'console-sidebar-meta';
+  tabs.replaceChildren(primary, settings); sidebar.append(sidebarBrand, scope, tabs, sidebarMeta);
+  const platformHeader = element('div', '', 'console-platform-header'); platformHeader.id = 'console-platform-header'; platformHeader.hidden = true;
+  platformHeader.append(element('div', '', 'title-group'));
   const secondary = element('div', '', 'console-secondary-nav'); secondary.id = 'console-secondary-nav'; secondary.hidden = true;
   const sectionRegion = element('div', '', 'console-section-region'); sectionRegion.id = 'console-section-region'; sectionRegion.hidden = true;
   const mobileScope = element('div', '', 'console-mobile-scope'); mobileScope.id = 'console-mobile-scope'; mobileScope.hidden = true;
   mobileScope.append(scopePickerButton('console-mobile-project'));
-  $('main-content').prepend(mobileScope, sectionRegion, secondary);
+  $('main-content').prepend(mobileScope, platformHeader, sectionRegion, secondary);
   // The fixed assistant page and the board's filter scroller share the space the mobile range bar consumes.
   new ResizeObserver(() => {
     const height = mobileScope.getBoundingClientRect().height;

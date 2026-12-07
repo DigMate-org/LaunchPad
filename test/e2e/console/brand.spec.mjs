@@ -24,7 +24,7 @@ test('浏览器标题与页头品牌在登录页和管理控制台都是 launchp
     // #737: the console page names itself in front of the brand, so a tab reads as the page it belongs to. A first
     // sign-in with no robot account lands on the access wizard, which is a global-settings page.
     await expect(page).toHaveTitle('全局设置 · ' + brand + ' 管理');
-    await expect(page.locator('header .brand strong')).toHaveText(brand);
+    await expect(page.locator('#console-sidebar .console-sidebar-brand strong')).toHaveText(brand);
     expect(errors).toEqual([]);
   } finally { await h.stop(); rmSync(h.directory, { recursive: true, force: true }); }
 });

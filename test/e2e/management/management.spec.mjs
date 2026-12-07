@@ -267,10 +267,10 @@ test('management uses one shell header and a persistent conversation sidebar on 
     for (const name of ['快捷操作', '全屏显示管理助手', '切换为悬浮窗口', '收起管理助手']) await expect(page.getByRole('button', { name, exact: true })).toHaveCount(0);
     for (const text of ['查看任务进展', '分析阻塞原因', '了解项目配置', '从了解情况，到推进下一步']) await expect(page.getByText(text, { exact: true })).toHaveCount(0);
     await expect(page.locator('#management-launcher')).toHaveCount(0); await expect(page.locator('.management-window-head')).toHaveCount(0);
-    await expect(page.locator('body > header')).toBeVisible(); await expect(page.locator('#tabs [aria-current=page]')).toHaveText('管理助手');
-    const pageBox = await chat.boundingBox(), header = await page.locator('body > header').boundingBox();
+    await expect(page.locator('body > header')).toBeHidden(); await expect(page.locator('#tabs [aria-current=page]')).toHaveText('管理助手');
+    const pageBox = await chat.boundingBox();
     const rail = await page.locator('#console-sidebar').boundingBox(), sidebar = await page.locator('.management-sidebar').boundingBox();
-    expect(pageBox.x).toBe(rail.x + rail.width); expect(pageBox.width).toBe(1440 - rail.width); expect(Math.abs(pageBox.y - header.height)).toBeLessThan(2); expect(pageBox.y + pageBox.height).toBe(1000);
+    expect(pageBox.x).toBe(rail.x + rail.width); expect(pageBox.width).toBe(1440 - rail.width); expect(pageBox.y).toBe(0); expect(pageBox.y + pageBox.height).toBe(1000);
     expect(sidebar.x).toBe(pageBox.x); expect(sidebar.width).toBeGreaterThan(200); expect(sidebar.x + sidebar.width).toBeLessThan((await message.boundingBox()).x);
     await consoleNavigate(page, '身份与权限'); await expect(chat).toBeHidden();
     await consoleNavigate(page, '管理助手'); await expect(message).toHaveValue('保留这条尚未发送的草稿');
