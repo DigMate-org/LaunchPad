@@ -5,9 +5,11 @@
 ## 1. 核心数据与身份模型
 
 - **不可变数字主键**：一个租户对应 GitHub 数字 `owner_id`，一个项目对应数字 `repository_id`，一个外部用户绑定 `provider + host + numeric_user_id`；登录名和仓库名仅作为展示快照，改名不会合并或破坏身份。
-- **双 App 职责分离**：
-  - **独立 OAuth App**（`/auth/github/start`、`/auth/github/callback`）：仅用于控制台用户登录，固定请求**空 `scope`**，采用浏览器绑定 `state`（10 分钟单次事务消费）+ `S256 PKCE`，只读取 `/user` 核实身份；若上游返回额外 scope 则直接拒绝。
-  - **仓库 GitHub App**：仅负责仓库连接、安装同步、成员权限核验与自动化执行；全局初始化与受信任组织专属 App 的 manifest 均统一以 `src/app/access.ts` 的 `allPermissions`（含 `workflows: 'write'`）与 `allEvents`（含 `check_run`、`check_suite`、`status`、`workflow_run`、`push`、`release`）为单一声明源，仅申请仓库级权限、不申请组织级 `Members` 权限，使新建 App 即满足 `appGaps() === []` 且仓库管理员无需组织 Owner 审批即可自助安装；运行时安装令牌仍严格遵循最小权限（`workflows: 'write'` 仅在 bot PR 推送涉及 `.github/workflows/` 的分支前按需申请）。
+- **登录认证双模式与仓库 App 边界（`src/identity/github-login.ts`、`src/identity/github.ts`）**：
+  - **自定义独立 OAuth App 模式（`application_type: 'oauth_app'`）**：仅用于控制台用户登录（`/auth/github/start`、`/auth/github/callback`），固定请求**空 `scope`**，采用浏览器绑定 `state`（10 分钟单次事务消费）+ `S256 PKCE`，只读取 `/user` 核实身份；若上游返回额外 scope 则直接拒绝（`403 github_oauth_excessive_scope`），并拦截误填 `Iv...` 或已登记 GitHub App 的 `oauth_client_id`。
+  - **复用现有工作 GitHub App 模式（`application_type: 'github_app'`）**：允许超级管理员关联一台已登记的**平台共享**工作 GitHub App（`type = 'github_app' AND scope_owner_id IS NULL`，严格拒绝组织专属 App `409 org_scoped_app_not_allowed` 与凭据已撤销 App `409 github_credentials_missing`）作为登录认证来源；支持自动复用 Manifest 创建或 `/app` 读取时保存的 `oauth_client_id`/`oauth_client_secret`，也允许手工补充或轮换。登录凭据独立加密密封在 `settings['identity.github_login']`，切回独立 OAuth App 或清除登录凭据绝不修改 `accounts.credentials`（不影响私钥、安装令牌缓存与仓库连接）。支持 GitHub App 短期过期用户令牌（`ghu_...` + `ghr_...` 自动刷新）与非过期令牌。
+  - **切换、删除与撤销保护**：切换认证模式/应用、更换 Client ID 或停用登录时，在事务内清空 `github_oauth_states`、清除旧外部身份凭据、终止 GitHub 登录会话（保留本地管理员会话）并使派生授权待复核，下次登录按不可变数字 `userId` 无损延续绑定。正在用于登录的工作 GitHub App 禁止直接删除（`409 account_used_for_github_login`）；撤销其账号凭据时在同事务内 fail-closed 停用登录并清理会话。
+  - **仓库 GitHub App**：负责仓库连接、安装同步、成员权限核验与自动化执行；全局初始化与受信任组织专属 App 的 manifest 均统一以 `src/app/access.ts` 的 `allPermissions`（含 `workflows: 'write'`）与 `allEvents`（含 `check_run`、`check_suite`、`status`、`workflow_run`、`push`、`release`）为单一声明源，仅申请仓库级权限、不申请组织级 `Members` 权限，使新建 App 即满足 `appGaps() === []` 且仓库管理员无需组织 Owner 审批即可自助安装；运行时安装令牌仍严格遵循最小权限（`workflows: 'write'` 仅在 bot PR 推送涉及 `.github/workflows/` 的分支前按需申请）。更换全局默认仓库 App 不会自动改写登录配置。
 
 ## 2. GitHub App 安装档案与持久化同步（`src/installations/`）
 
@@ -51,7 +53,7 @@ flowchart LR
 - **刷新节奏（#1411）**：Webhook、登录和 `scheduleRepositoryMemberSync` 按事件刷新相关安装；每次定时安装同步之后只刷新成员缓存需要刷新的安装（冷、脏、失败到期，或 revision/target/selection 变化），无变化时不发 GitHub 请求；`GitHubRefresh` 启动时和此后每 8 小时做一轮全量 `checkAll` 兜底。因此没有 Webhook 或登录触发时，GitHub 上被移除的协作者最长 8 小时后才失去派生授权。
 - **只读令牌复用（#1411）**：只读安装令牌按账号、安装和权限集缓存在控制面内存（`src/identity/read-tokens.ts`），跨轮复用到剩余不足 15 分钟；GitHub 的 ETag 与令牌绑定，令牌存活期内的条件请求才能得到 `304`。换新令牌或账号凭据变化时吊销旧令牌（仍有同步轮持有时等其释放后吊销），GitHub 返回 401 时丢弃，控制面关闭时全部吊销；提交前仍核对账号凭据未变，变化则整轮作废。
 - **秒级登录与容错**：OAuth 登录命中就绪缓存时直接派生授权并生效；冷启动尚未完成首次同步时登录不阻塞，后台单飞同步并通过 `/api/auth/me` 报告进度。遇到 429/5xx/网络故障时保留上一份已证实缓存并退避，不误撤有效权限。
-- **Webhook 联动撤权**：`github_app_authorization.revoked`、`member.removed`、`organization.member_removed` 立即挂起/撤销对应身份与派生授权并触发缓存刷新。
+- **Webhook 联动撤权**：`github_app_authorization.revoked`（严格按当前生效的登录配置隔离，仅对当前作为登录认证源的平台共享 GitHub App 生效，组织专属 App、无关 App 及独立 OAuth App 模式下的 GitHub App 事件不会误伤现有登录会话）、`member.removed`、`organization.member_removed` 立即挂起/撤销对应身份与派生授权并触发缓存刷新。
 
 ## 4. 统一授权与授权版本（`ActorContext`）
 

@@ -34,7 +34,7 @@ async function renderOnboarding(request,panel,feedback=''){
     if(fallback)tunnel.append(note('没有匹配到已发布域名的请求会返回 404。这是 Cloudflare Tunnel 自带的兜底规则，不是连接故障。'));
     tunnel.append(button('刷新 tunnel 状态',()=>render().catch(error)));if(data.tunnel.token_configured)tunnel.append(button('停用 tunnel',async()=>{await api('/api/onboarding/tunnel','POST',{revoke:true});await render();}));panel.append(tunnel);next();
   }else if(onboardingStep===1){
-    panel.append(note('这个 GitHub App 用于连接和操作仓库，并按仓库级只读权限核验协作者身份；默认不申请组织级权限，仓库管理员可直接安装到自己管理的仓库。用户登录在第 3 步单独登记 OAuth App，登录回调不填在这个仓库 App 中。'));
+    panel.append(note('这个 GitHub App 用于连接和操作仓库，并按仓库级只读权限核验协作者身份；默认不申请组织级权限，仓库管理员可直接安装到自己管理的仓库。用户登录在第 3 步配置，可选择复用此平台共享工作 GitHub App，也可单独登记独立 OAuth App。'));
     if(data.app){
       const selected=card('当前仓库 GitHub App'),status=element('p','','muted');let app=data.app;
       const draw=()=>{selected.replaceChildren(element('h3','当前仓库 GitHub App'),note(`${app.slug} · App ID ${app.app_id}`));if(app.settings_url)selected.append(link(app.settings_url,'打开仓库 App 设置'),link(app.settings_url+'/permissions','打开 Permissions & events'));selected.append(refresh,status);};
@@ -45,7 +45,7 @@ async function renderOnboarding(request,panel,feedback=''){
     const existing=accounts.filter(a=>a.type==='github_app'&&!a.scope_owner_id);if(existing.length){const list=card('使用已登记的 App');list.append(note('使用此 App 会将它的 webhook 更新为第 1 步验证过的地址；已有账号凭据保持不变。'));for(const account of existing){const row=element('div','','row'),info=element('div','','row-content');info.append(element('p',account.name+' · App ID '+account.app_id),appPermissionCheck(account));row.append(info,button('使用此 App',async()=>{try{await api('/api/onboarding/use-app','POST',{account_id:account.id,update_webhook:true});wizardNext(2);}catch(e){error(e);}}));list.append(row);}panel.append(list);}
     const section=wizardForm('创建新的 GitHub App',[note('不填写权限，不使用 PAT。这里生成 manifest；浏览器提交到 GitHub 后，你只需确认创建。已有 App 时优先使用上面的账号。'),field('App 所属组织',input('organization','',{required:true})),field('App 名称',input('name','',{required:true})),checkbox('public',false,'公开 App，允许安装到其他账号'),note('这是 App 的归属组织；实际安装目标在第 4 步选择。不勾选时是组织私有 App；需要安装到其他组织或个人账号时勾选。权限始终固定。')],'准备 GitHub 确认页',async value=>{
       const result=await api('/api/onboarding/manifest','POST',{...value,public:value.public==='on'}),form=element('form','');form.method='POST';form.action=result.create_url;form.target='_blank';
-      const manifest=element('textarea','');manifest.name='manifest';manifest.value=JSON.stringify(result.manifest);manifest.hidden=true;form.append(manifest,element('p','固定权限：Contents／Issues／Pull requests／Commit statuses／Actions／Checks／Workflows 写，Metadata 读（默认不申请组织级权限）；订阅 issues、pull_request、issue_comment、pull_request_review、pull_request_review_comment、check_run、check_suite、status、workflow_run、push 和 release。'),element('p','仓库成员与角色由仓库级只读令牌核验；用户登录使用第 3 步的独立 OAuth App。'),element('p','在 GitHub 确认后会回到本机向导。不要关闭本机服务。'));
+      const manifest=element('textarea','');manifest.name='manifest';manifest.value=JSON.stringify(result.manifest);manifest.hidden=true;form.append(manifest,element('p','固定权限：Contents／Issues／Pull requests／Commit statuses／Actions／Checks／Workflows 写，Metadata 读（默认不申请组织级权限）；订阅 issues、pull_request、issue_comment、pull_request_review、pull_request_review_comment、check_run、check_suite、status、workflow_run、push 和 release。'),element('p','仓库成员与角色由仓库级只读令牌核验；用户登录在第 3 步配置，可复用此工作 GitHub App 或单独登记独立 OAuth App。'),element('p','在 GitHub 确认后会回到本机向导。不要关闭本机服务。'));
       const submit=element('button','前往 GitHub 确认创建');submit.type='submit';form.append(submit);section.replaceChildren(element('h3','等待你在 GitHub 确认'),form);return false;
     });if(!data.public_address)section.append(note('先在第 1 步验证公网 HTTPS 地址，才能准备 manifest。'));panel.append(section);if(data.app)next();
   }else if(onboardingStep===2){
@@ -64,7 +64,12 @@ async function renderOnboarding(request,panel,feedback=''){
     for(const [path,content]of Object.entries(data.defaults))if(sectionNames[path])panel.append(collapsible(sectionNames[path]+' · 内置文本',content));
     panel.append(note('仓库还可提供 .agents/skills/**/SKILL.md。项目「模型」页配置项目默认模型与 CLI 本地配置，「角色与工作流」页可按角色单独指定模型、职责、权限和预算，并在「Manager 提示词与规则」页签编辑分派提示词、常设规则并查看仓库 skill。项目「自动化与权限」页配置能力上限、事件来源和标签触发。项目电脑的构建与密钥在「运行环境」修改；资源覆写、计算节点与 SSH 主机由超级管理员在「超管设置」管理。'));next();
   }else{
-    const summary=card('接入状态');summary.append(facts([['公网地址',data.public_address?.origin||'待验证'],['App',data.app?.slug||'待选择'],['安装',progress[3].text],['GitHub 登录',data.github_login?.enabled?'已启用':'使用本地账号'],['默认模型',progress[4].ready?models.find(m=>m.id===data.model_id)?.model_name||'已配置':'待配置'],['Agent','Pi 1.4.0 · 每仓库长期容器 · 模型请求经控制面代理']]));panel.append(summary);
+    const loginSummary = data.github_login?.enabled
+      ? (data.github_login.application_type === 'github_app'
+        ? `已启用（工作 GitHub App${data.github_login.account?.name ? '：' + data.github_login.account.name : ''}）`
+        : '已启用（独立 OAuth App）')
+      : '使用本地账号';
+    const summary=card('接入状态');summary.append(facts([['公网地址',data.public_address?.origin||'待验证'],['App',data.app?.slug||'待选择'],['安装',progress[3].text],['GitHub 登录',loginSummary],['默认模型',progress[4].ready?models.find(m=>m.id===data.model_id)?.model_name||'已配置':'待配置'],['Agent','Pi 1.4.0 · 每仓库长期容器 · 模型请求经控制面代理']]));panel.append(summary);
     const missing=progress.slice(0,6).map((item,index)=>({...item,index})).filter(item=>!item.ready);
     if(missing.length){const gaps=card('接入尚未完成');gaps.append(note('以下必需配置仍待补齐。可以继续查看或返回项目，当前状态不会标记为已完成。'));for(const item of missing)gaps.append(button(`前往第 ${item.index+1} 步：${onboardingSteps[item.index]}`,()=>wizardNext(item.index)));panel.append(gaps);}
     const projects=card('选择项目开始检视'),sync=button('同步已安装仓库',async()=>{sync.disabled=true;sync.textContent='正在同步安装范围…';try{const result=await api('/api/installations/sync','POST',{});if(result.results.some(r=>r.error))throw new Error('安装同步失败：'+result.results.filter(r=>r.error).map(r=>r.error).join('，'));if(typeof forgetConsoleGaps==='function')forgetConsoleGaps();await render();}catch(e){error(e);}finally{sync.disabled=false;sync.textContent='同步已安装仓库';}});projects.append(sync);

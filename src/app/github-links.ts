@@ -52,16 +52,16 @@ function savedValue(store: Store, key: string): any {
   }
 }
 
-export function accountAppPermissionsUrl(store: Store, row: Row): string {
+export function accountAppSettingsUrl(store: Store, row: Row): string {
   if (String(row.type || '') !== 'github_app') return '';
   const id = String(row.id || ''), slug = accountActorSummary(store, id, 'github_app').app_slug;
   if (!slug) return '';
   const cached = savedValue(store, `github_app.settings:${id}`);
   if (cached?.slug === slug && cached.owner?.login && ['Organization', 'User'].includes(cached.owner?.type))
-    return appSettingsUrl(cached) + '/permissions';
+    return appSettingsUrl(cached);
   const onboarding = savedValue(store, 'onboarding.app');
   if (String(onboarding?.account_id || '') === id && onboarding.slug === slug && onboarding.owner && ['Organization', 'User'].includes(onboarding.owner_type)) {
-    return appSettingsUrl({ slug, html_url: onboarding.settings_url, owner: { login: onboarding.owner, type: onboarding.owner_type } }) + '/permissions';
+    return appSettingsUrl({ slug, html_url: onboarding.settings_url, owner: { login: onboarding.owner, type: onboarding.owner_type } });
   }
   const scopeOwnerId = row.scope_owner_id ? String(row.scope_owner_id) : null;
   if (!scopeOwnerId) return '';
@@ -72,5 +72,10 @@ export function accountAppPermissionsUrl(store: Store, row: Row): string {
     slug,
     html_url: `https://${host}`,
     owner: { login: resolveScopeOwnerLogin(store, scopeOwnerId), type: resolveScopeOwnerType(store, scopeOwnerId) },
-  }) + '/permissions';
+  });
+}
+
+export function accountAppPermissionsUrl(store: Store, row: Row): string {
+  const url = accountAppSettingsUrl(store, row);
+  return url ? url + '/permissions' : '';
 }

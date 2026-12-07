@@ -1002,10 +1002,12 @@ function githubConnectionsCard(view, reloadAll) {
         subEl.title = subText;
         botCopy.append(nameEl, subEl);
         const isDefaultOnboarding = Boolean(onboardingApp && onboardingApp.account_id === account.id);
+        const isGithubLogin = Boolean(account.used_for_github_login);
         const webhookMismatch = isDefaultOnboarding && Boolean(onboardingApp.webhook_url && publicOrigin && !onboardingApp.webhook_url.startsWith(publicOrigin + '/'));
-        if (isDefaultOnboarding || webhookMismatch) {
+        if (isDefaultOnboarding || isGithubLogin || webhookMismatch) {
           const flags = element('div', '', 'gh-inline-flags');
           if (isDefaultOnboarding) flags.append(badge(t('settings.github.badge_onboarding_default'), 'info'));
+          if (isGithubLogin) flags.append(badge(t('settings.github.badge_github_login'), 'info'));
           if (webhookMismatch) flags.append(badge(t('settings.github.badge_webhook_mismatch'), 'warning'));
           botCopy.append(flags);
         }

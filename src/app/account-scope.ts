@@ -11,6 +11,7 @@ import {
 import { tenantId } from '../identity/storage.js';
 import { trustedOrganization } from './trusted-organizations.js';
 import { dropUninstalledIntegrations } from '../projects/integrations.js';
+import { cleanupDisabledGithubLoginAccountRef, isAccountUsedForGithubLogin } from '../identity/github-login.js';
 
 /** Maximum number of organization-scoped GitHub Apps allowed per trusted organization. */
 export const MAX_ORG_GITHUB_APPS = 5;
@@ -231,11 +232,14 @@ export function deleteAccountRecord(store: Store, userId: string, id: string, au
   return store.transaction(() => {
     if (!store.get('SELECT 1 FROM accounts WHERE id=?', id)) fail(404, 'account_not_found');
     if (store.get('SELECT 1 FROM repositories WHERE account_id=?', id)) fail(409, 'account_has_projects');
+    if (isAccountUsedForGithubLogin(store, id)) fail(409, 'account_used_for_github_login');
     for (const table of ['endpoints', 'installation_syncs', 'installed_repositories', 'processed_deliveries', 'github_actors']) {
       store.run(`DELETE FROM ${table} WHERE account_id=?`, id);
     }
     if (store.hasTable('app_manifest_states')) store.run('DELETE FROM app_manifest_states WHERE account_id=?', id);
     store.run("DELETE FROM settings WHERE key='onboarding.app' AND json_valid(value) AND json_extract(value,'$.account_id')=?", id);
+    store.run('DELETE FROM settings WHERE key=?', `github_app.settings:${id}`);
+    cleanupDisabledGithubLoginAccountRef(store, id);
     dropUninstalledIntegrations(store);
     store.run('DELETE FROM accounts WHERE id=?', id);
     store.audit(userId, auditAction, id);

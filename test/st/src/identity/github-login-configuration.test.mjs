@@ -184,7 +184,8 @@ test('legacy App login stays active until an administrator replaces it; saved lo
   assert.equal(view.migration_required, true); assert.equal(view.application_type, 'github_app');
   const started = await fetch(h.admin + '/auth/github/start', { redirect: 'manual' });
   assert.equal(new URL(started.headers.get('location')).searchParams.get('client_id'), 'Iv1.legacy');
-  assert.equal((await admin(path, 'PUT', { enabled: true })).value.error, 'github_login_oauth_app_required');
+  assert.equal((await admin(path, 'PUT', { enabled: true })).value.error, 'github_app_not_found');
+  assert.equal((await admin(path, 'PUT', { enabled: true, application_type: 'oauth_app', client_id: 'Iv1.legacy', client_secret: testPassword() })).value.error, 'github_login_oauth_app_required');
   assert.equal((await admin(path, 'PUT', { enabled: true, client_id: 'Ov23.new-login' })).value.error, 'github_login_secret_required');
   const saved = await admin(path, 'PUT', { enabled: true, client_id: 'Ov23.new-login', client_secret: testPassword() });
   assert.equal(saved.status, 200); assert.equal(saved.value.github_login.migration_required, false);
@@ -249,4 +250,245 @@ test('migrating legacy App login clears old tokens and GitHub sessions but prese
   assert.equal(resolveActor(h.store, local.token).principal_id, first.principal_id);
   const second = await complete(); assert.equal(second.principal_id, first.principal_id); assert.equal(second.identity_id, first.identity_id);
   assert.equal(h.store.get('SELECT count(*) n FROM external_identities').n, 1);
+});
+
+test('working GitHub App login reuses manifest OAuth credentials, enforces platform-shared scope, and leaves account credentials untouched', async t => {
+  const pem = generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey.export({ type: 'pkcs8', format: 'pem' });
+  const appSecret = testPassword();
+  let onboarding;
+  const h = await harness(t, undefined, store => ({
+    onboarding: onboarding = new Onboarding(store, {
+      fetcher: async () => new Response(JSON.stringify({
+        id: 123,
+        slug: 'shared-app',
+        name: 'Shared App',
+        owner: { login: 'fixture-org', type: 'Organization' },
+        html_url: 'https://github.com/apps/shared-app',
+        pem,
+        webhook_secret: testPassword(),
+        client_id: 'Iv1.shared-app',
+        client_secret: appSecret,
+      })),
+    }),
+  }));
+  const { admin } = await setup(h);
+  onboarding.save('public', { origin: 'https://bot.invalid' });
+  const manifest = await admin('/api/onboarding/manifest', 'POST', { organization: 'fixture-org', name: 'Shared App' });
+  const callbackRes = await onboarding.callback('manifest-code', new URL(manifest.value.create_url).searchParams.get('state'));
+  const sharedAccountId = callbackRes.account_id;
+
+  // Register a manual platform-shared GitHub App (no oauth_client_id / oauth_client_secret), a bot_account, and an org-scoped GitHub App.
+  const manualApp = await account(admin, { name: 'Manual App', type: 'github_app', app_id: '456', token: undefined, private_key: pem });
+  const patAccount = await account(admin, { name: 'PAT Bot', type: 'bot_account' });
+  const orgAppId = 'org-scoped-app';
+  h.store.run(
+    "INSERT INTO accounts(id,name,type,app_id,credentials,created_at,scope_owner_id) VALUES(?,?,'github_app','789',?,?,'10')",
+    orgAppId, 'Org Only App', h.store.secrets.seal({ private_key: pem, oauth_client_id: 'Iv1.org-only', oauth_client_secret: testPassword() }, `account:${orgAppId}`), new Date().toISOString(),
+  );
+
+  // Onboarding view lists only platform-shared GitHub Apps (never org-scoped or PAT accounts) and never leaks secrets.
+  const initialView = (await admin('/api/onboarding')).value.github_login;
+  assert.deepEqual(initialView.available_apps.map(a => a.id), [sharedAccountId, manualApp.id]);
+  const sharedCandidate = initialView.available_apps.find(a => a.id === sharedAccountId);
+  assert.equal(sharedCandidate.oauth_client_id, 'Iv1.shared-app');
+  assert.equal(sharedCandidate.oauth_secret_configured, true);
+  assert.equal(sharedCandidate.settings_url, 'https://github.com/organizations/fixture-org/settings/apps/shared-app');
+  assert.ok(!JSON.stringify(initialView).includes(appSecret));
+
+  // Boundary rejections: org-scoped app, PAT account, missing account, invalid oauth_app + account_id combo, mismatched client_id.
+  assert.equal((await admin(path, 'PUT', { enabled: true, application_type: 'github_app', account_id: orgAppId })).status, 409);
+  assert.equal((await admin(path, 'PUT', { enabled: true, application_type: 'github_app', account_id: orgAppId })).value.error, 'org_scoped_app_not_allowed');
+  assert.equal((await admin(path, 'PUT', { enabled: true, application_type: 'github_app', account_id: patAccount.id })).status, 404);
+  assert.equal((await admin(path, 'PUT', { enabled: true, application_type: 'github_app', account_id: 'nonexistent' })).value.error, 'github_app_not_found');
+  assert.equal((await admin(path, 'PUT', { enabled: true, application_type: 'github_app' })).value.error, 'github_login_account_required');
+  assert.equal((await admin(path, 'PUT', { enabled: true, application_type: 'oauth_app', account_id: sharedAccountId, client_id: 'Ov23.x', client_secret: testPassword() })).value.error, 'invalid_github_login_configuration');
+  assert.equal((await admin(path, 'PUT', { enabled: true, application_type: 'github_app', account_id: sharedAccountId, client_id: 'Iv1.wrong' })).value.error, 'github_login_client_id_mismatch');
+
+  // Enable login with manifest-created platform-shared GitHub App without supplying client_id or client_secret.
+  const credentialsBefore = h.store.get('SELECT credentials FROM accounts WHERE id=?', sharedAccountId).credentials;
+  const enabledRes = await admin(path, 'PUT', { enabled: true, application_type: 'github_app', account_id: sharedAccountId });
+  assert.equal(enabledRes.status, 200);
+  const login = enabledRes.value.github_login;
+  assert.equal(login.enabled, true);
+  assert.equal(login.application_type, 'github_app');
+  assert.equal(login.account_id, sharedAccountId);
+  assert.equal(login.account.name, 'Shared App');
+  assert.equal(login.client_id, 'Iv1.shared-app');
+  assert.equal(login.secret_configured, true);
+  assert.equal(login.migration_required, false);
+  assert.equal(login.legacy_unlinked, false);
+  assert.ok(!JSON.stringify(enabledRes.value).includes(appSecret));
+  assert.equal(h.store.get('SELECT credentials FROM accounts WHERE id=?', sharedAccountId).credentials, credentialsBefore);
+
+  const started = await fetch(h.admin + '/auth/github/start', { redirect: 'manual' });
+  assert.equal(started.status, 303);
+  assert.equal(new URL(started.headers.get('location')).searchParams.get('client_id'), 'Iv1.shared-app');
+
+  // Persists across restart.
+  await h.stop();
+  await h.start();
+  const afterRestart = (await admin('/api/onboarding')).value.github_login;
+  assert.equal(afterRestart.enabled, true);
+  assert.equal(afterRestart.application_type, 'github_app');
+  assert.equal(afterRestart.account_id, sharedAccountId);
+
+  // Revoking login secret disables login, leaves accounts.credentials intact, and refuses bare re-enable without a new secret.
+  const revokedRes = await admin(path, 'PUT', { enabled: false, application_type: 'github_app', account_id: sharedAccountId, revoke_secret: true });
+  assert.equal(revokedRes.status, 200);
+  assert.equal(revokedRes.value.github_login.secret_configured, false);
+  assert.equal(h.store.get('SELECT credentials FROM accounts WHERE id=?', sharedAccountId).credentials, credentialsBefore);
+  assert.equal((await admin(path, 'PUT', { enabled: true, application_type: 'github_app', account_id: sharedAccountId })).value.error, 'github_login_secret_required');
+
+  // Manual GitHub App requires admin-supplied Client ID & secret, rejects Ov... or another App's Client ID, and never touches private_key.
+  const manualCredBefore = h.store.get('SELECT credentials FROM accounts WHERE id=?', manualApp.id).credentials;
+  assert.equal((await admin(path, 'PUT', { enabled: true, application_type: 'github_app', account_id: manualApp.id })).value.error, 'github_client_id_required');
+  assert.equal((await admin(path, 'PUT', { enabled: true, application_type: 'github_app', account_id: manualApp.id, client_id: 'Ov23.wrong', client_secret: testPassword() })).value.error, 'github_login_github_app_client_id_invalid');
+  assert.equal((await admin(path, 'PUT', { enabled: true, application_type: 'github_app', account_id: manualApp.id, client_id: 'Iv1.shared-app', client_secret: testPassword() })).value.error, 'github_login_client_id_mismatch');
+  const manualSecret = testPassword();
+  const manualRes = await admin(path, 'PUT', { enabled: true, application_type: 'github_app', account_id: manualApp.id, client_id: 'Iv1.manual-app', client_secret: manualSecret });
+  assert.equal(manualRes.status, 200);
+  assert.equal(manualRes.value.github_login.account_id, manualApp.id);
+  assert.equal(manualRes.value.github_login.client_id, 'Iv1.manual-app');
+  assert.equal(h.store.get('SELECT credentials FROM accounts WHERE id=?', manualApp.id).credentials, manualCredBefore);
+});
+
+test('switching between OAuth App and working GitHub Apps invalidates GitHub sessions, preserves identity ownership, and supports GitHub App token refresh', async t => {
+  const f = await identityFixture(t, { wizardOnly: true }), { h, admin } = f;
+  const pem = generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey.export({ type: 'pkcs8', format: 'pem' });
+  // Seed OAuth credentials on f.a (App A) and create a second platform-shared App B.
+  const appASecrets = h.store.secrets.open(h.store.get('SELECT credentials FROM accounts WHERE id=?', f.a.id).credentials, `account:${f.a.id}`);
+  h.store.run('UPDATE accounts SET credentials=? WHERE id=?',
+    h.store.secrets.seal({ ...appASecrets, oauth_client_id: 'Iv1.app-a', oauth_client_secret: 'secret-a' }, `account:${f.a.id}`), f.a.id);
+  const appB = await account(admin, { name: 'App B', type: 'github_app', app_id: '999', token: undefined, private_key: pem });
+  h.store.run('UPDATE accounts SET credentials=? WHERE id=?',
+    h.store.secrets.seal({ private_key: pem, oauth_client_id: 'Iv1.app-b', oauth_client_secret: 'secret-b' }, `account:${appB.id}`), appB.id);
+
+  const complete = async () => {
+    const identity = f.githubLogin.identity;
+    const begun = new URL(identity.begin('switch-browser', 'login').url);
+    const response = await fetch(begun, { redirect: 'manual' });
+    const callback = new URL(response.headers.get('location'));
+    const result = await identity.callback('switch-browser', callback.searchParams.get('state'), callback.searchParams.get('code'));
+    await result.verification;
+    return result;
+  };
+
+  // 1. Start in independent OAuth App mode.
+  assert.equal((await admin(path, 'PUT', { enabled: true, application_type: 'oauth_app', client_id: 'Ov23.login', client_secret: 'oauth-secret' })).status, 200);
+  const first = await complete();
+  const s1 = session(h.store, first.principal_id, first.identity_id);
+  const local = session(h.store, first.principal_id);
+  authorize(resolveActor(h.store, s1.token), 'config.write', { project_id: '101' });
+
+  // 2. Switch to working GitHub App A -> old GitHub session & tokens cleared, local session preserved.
+  assert.equal((await admin(path, 'PUT', { enabled: true, application_type: 'github_app', account_id: f.a.id })).status, 200);
+  assert.equal(h.store.get('SELECT credentials FROM external_identities WHERE id=?', first.identity_id).credentials, null);
+  assert.throws(() => resolveActor(h.store, s1.token), /login_required/);
+  assert.equal(resolveActor(h.store, local.token).principal_id, first.principal_id);
+
+  // Re-sign in under GitHub App A (also verify GitHub App accepts non-empty/missing scope behavior and refreshes expiring token).
+  f.state.scope = 'ignored-or-empty';
+  const second = await complete();
+  assert.equal(second.principal_id, first.principal_id);
+  assert.equal(second.identity_id, first.identity_id);
+  // Expire access token to test GitHub App user access token refresh flow.
+  h.store.run('UPDATE external_identities SET expires_at=? WHERE id=?', Date.now() - 1000, second.identity_id);
+  const refreshedBefore = f.state.refreshed;
+  await f.githubLogin.identity.reverify(second.principal_id);
+  assert.equal(f.state.refreshed, refreshedBefore + 1);
+  assert.equal(h.store.get('SELECT status FROM external_identities WHERE id=?', second.identity_id).status, 'active');
+
+  // 3. Switch to working GitHub App B -> sessions invalidated again, next login preserves numeric identity.
+  // Also verify non-expiring GitHub App user access tokens (no scope field, expires_in: null) do not expire immediately.
+  const s2 = session(h.store, second.principal_id, second.identity_id);
+  assert.equal((await admin(path, 'PUT', { enabled: true, application_type: 'github_app', account_id: appB.id })).status, 200);
+  assert.throws(() => resolveActor(h.store, s2.token), /login_required/);
+  f.state.tokenResponse = id => ({ access_token: 'fixture-user-' + id, expires_in: null });
+  const third = await complete();
+  f.state.tokenResponse = null;
+  assert.equal(third.principal_id, first.principal_id);
+  assert.equal(third.identity_id, first.identity_id);
+  assert.equal(h.store.get('SELECT expires_at FROM external_identities WHERE id=?', third.identity_id).expires_at, null);
+  await f.githubLogin.identity.reverify(third.principal_id);
+  assert.equal(h.store.get('SELECT status FROM external_identities WHERE id=?', third.identity_id).status, 'active');
+
+  // 4. Switch back to independent OAuth App -> refuses reusing App B's secret, accepts new OAuth secret, preserves identity.
+  f.state.scope = '';
+  assert.equal((await admin(path, 'PUT', { enabled: true, application_type: 'oauth_app', client_id: 'Ov23.back' })).value.error, 'github_login_secret_required');
+  assert.equal((await admin(path, 'PUT', { enabled: true, application_type: 'oauth_app', client_id: 'Ov23.back', client_secret: 'oauth-back' })).status, 200);
+  const fourth = await complete();
+  assert.equal(fourth.principal_id, first.principal_id);
+  assert.equal(fourth.identity_id, first.identity_id);
+  assert.equal(h.store.get('SELECT count(*) n FROM external_identities').n, 1);
+});
+
+test('active login GitHub App blocks deletion, fails closed on credential revocation, and isolates github_app_authorization.revoked webhooks', async t => {
+  const f = await identityFixture(t, { wizardOnly: true }), { h, admin } = f;
+  const pem = generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey.export({ type: 'pkcs8', format: 'pem' });
+  const appA = await account(admin, { name: 'Login App A', type: 'github_app', app_id: '301', token: undefined, private_key: pem });
+  const appB = await account(admin, { name: 'Other App B', type: 'github_app', app_id: '302', token: undefined, private_key: pem });
+  h.store.run('UPDATE accounts SET credentials=? WHERE id=?',
+    h.store.secrets.seal({ private_key: pem, oauth_client_id: 'Iv1.login-a', oauth_client_secret: 'sec-a' }, `account:${appA.id}`), appA.id);
+  h.store.run('UPDATE accounts SET credentials=? WHERE id=?',
+    h.store.secrets.seal({ private_key: pem, oauth_client_id: 'Iv1.other-b', oauth_client_secret: 'sec-b' }, `account:${appB.id}`), appB.id);
+
+  const complete = async () => {
+    const identity = f.githubLogin.identity;
+    const begun = new URL(identity.begin('guard-browser', 'login').url);
+    const response = await fetch(begun, { redirect: 'manual' });
+    const callback = new URL(response.headers.get('location'));
+    const result = await identity.callback('guard-browser', callback.searchParams.get('state'), callback.searchParams.get('code'));
+    await result.verification;
+    return result;
+  };
+
+  assert.equal((await admin(path, 'PUT', { enabled: true, application_type: 'github_app', account_id: appA.id })).status, 200);
+  assert.equal((await admin(`/api/accounts/${appA.id}`)).value.account.used_for_github_login, true);
+  assert.equal((await admin(`/api/accounts/${appB.id}`)).value.account.used_for_github_login, false);
+
+  // Deletion of the active login App is refused with 409 account_used_for_github_login.
+  const blockedDelete = await admin(`/api/accounts/${appA.id}`, 'DELETE', { confirm: true });
+  assert.deepEqual([blockedDelete.status, blockedDelete.value.error], [409, 'account_used_for_github_login']);
+
+  // Sign in under App A; webhook from unrelated App B must NOT revoke the user's session.
+  const signedIn = await complete();
+  const extSession = session(h.store, signedIn.principal_id, signedIn.identity_id);
+  assert.equal((await h.hook(appB.path, appB.secret, 'revoke-from-b', { action: 'revoked', sender: { id: 42 } }, { 'X-GitHub-Event': 'github_app_authorization' })).status, 200);
+  assert.equal(resolveActor(h.store, extSession.token).principal_id, signedIn.principal_id);
+  assert.equal(h.store.get('SELECT status FROM external_identities WHERE id=?', signedIn.identity_id).status, 'active');
+
+  // Webhook from the active login App A DOES revoke the user's identity & session immediately.
+  assert.equal((await h.hook(appA.path, appA.secret, 'revoke-from-a', { action: 'revoked', sender: { id: 42 } }, { 'X-GitHub-Event': 'github_app_authorization' })).status, 200);
+  assert.throws(() => resolveActor(h.store, extSession.token), /login_required/);
+  assert.equal(h.store.get('SELECT status FROM external_identities WHERE id=?', signedIn.identity_id).status, 'revoked');
+
+  // In independent OAuth App mode, a GitHub App's github_app_authorization.revoked webhook does NOT revoke OAuth App sessions.
+  assert.equal((await admin(path, 'PUT', { enabled: true, application_type: 'oauth_app', client_id: 'Ov23.isolated', client_secret: 'sec-oauth' })).status, 200);
+  const oauthSignIn = await complete();
+  const oauthSession = session(h.store, oauthSignIn.principal_id, oauthSignIn.identity_id);
+  assert.equal((await h.hook(appA.path, appA.secret, 'revoke-while-oauth', { action: 'revoked', sender: { id: 42 } }, { 'X-GitHub-Event': 'github_app_authorization' })).status, 200);
+  assert.equal(resolveActor(h.store, oauthSession.token).principal_id, oauthSignIn.principal_id);
+
+  // Switch back to App A, sign in, then revoke App A's account credentials -> fail-closed disables login & terminates GitHub session.
+  assert.equal((await admin(path, 'PUT', { enabled: true, application_type: 'github_app', account_id: appA.id })).status, 200);
+  const beforeRevoke = await complete();
+  const activeSession = session(h.store, beforeRevoke.principal_id, beforeRevoke.identity_id);
+  assert.equal((await admin(`/api/accounts/${appA.id}/credentials/revoke`, 'POST', {})).status, 201);
+  assert.equal((await admin('/api/auth/github/status')).value.enabled, false);
+  const afterRevokeView = (await admin('/api/onboarding')).value.github_login;
+  assert.equal(afterRevokeView.enabled, false);
+  assert.equal(afterRevokeView.secret_configured, false);
+  assert.throws(() => resolveActor(h.store, activeSession.token), /login_required/);
+  // Re-enabling a credential-revoked App is refused with 409 github_credentials_missing.
+  assert.deepEqual(
+    [
+      (await admin(path, 'PUT', { enabled: true, application_type: 'github_app', account_id: appA.id, client_id: 'Iv1.login-a', client_secret: 'new' })).status,
+      (await admin(path, 'PUT', { enabled: true, application_type: 'github_app', account_id: appA.id, client_id: 'Iv1.login-a', client_secret: 'new' })).value.error,
+    ],
+    [409, 'github_credentials_missing'],
+  );
+
+  // Now that login is disabled, deleting App A succeeds and clears the stale account_id reference.
+  assert.equal((await admin(`/api/accounts/${appA.id}`, 'DELETE', { confirm: true })).status, 200);
+  assert.equal((await admin('/api/onboarding')).value.github_login.account_id, null);
 });

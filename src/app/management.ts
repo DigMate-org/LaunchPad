@@ -23,6 +23,7 @@ import { accountActorSummary } from '../github/mentions.js';
 import { accountMigrationTargets, accountRegisteredProjects, projectAccountSummary, repositoryAccountCandidates } from './account-switch.js';
 import { accountScopeSummary, deleteAccountRecord } from './account-scope.js';
 import { accountAppPermissionsUrl } from './github-links.js';
+import { isAccountUsedForGithubLogin, revokeGithubLoginForAccount } from '../identity/github-login.js';
 
 export const publicUser = (row: Row) => ({ id: row.id, username: row.username, role: row.role, active: !!row.active });
 // A user created by signing in with GitHub has no local password: the column is NOT NULL, so it carries this sentinel
@@ -138,6 +139,7 @@ export function accountView(store: Store, row: Row): Json {
   return { id: row.id, name: row.name, type: row.type, app_id: row.app_id,
     actor_login: actor.actor_login, app_slug: actor.app_slug,
     app_permissions_url: accountAppPermissionsUrl(store, row) || null,
+    used_for_github_login: isAccountUsedForGithubLogin(store, String(row.id)),
     ...accountScopeSummary(store, row),
     credentials_configured: !!(secret.private_key || secret.token), created_at: row.created_at,
     endpoints: store.all('SELECT id,secret FROM endpoints WHERE account_id=?', row.id).map(e => ({
@@ -298,6 +300,7 @@ export async function management(store: Store, user: Actor, method: string, url:
       fields(body, []);
       return store.transaction(() => {
         store.run('UPDATE accounts SET credentials=? WHERE id=?', store.secrets.seal({}, `account:${id}`), id);
+        revokeGithubLoginForAccount(store, user.id, id);
         store.audit(user.id, 'account.credentials_revoked', id);
         return { revoked: true };
       });

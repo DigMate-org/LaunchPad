@@ -5,6 +5,7 @@ import { recordInstallationEvent } from '../installations/sync.js';
 import { archiveInstallationEvent, isInstallationControlEvent, numericId } from '../installations/archive.js';
 import { dropUninstalledIntegrations } from '../projects/integrations.js';
 import { activeScopes, invalidate, invalidateIfLost } from '../identity/authorization.js';
+import { shouldRevokeGithubLoginOnAppWebhook } from '../identity/github-login.js';
 import { markInstallationMemberCacheDirty, markRepositoryMemberCacheDirty } from '../identity/storage.js';
 import { pruneRejectedArchive, rejectionHeaders, rejectionSummary } from './delivery-audit.js';
 import { deliverySummary, inlineDeliveryBytes, removeDeliveryBody, writeDeliveryBody, type StoredBody } from '../storage/webhook-bodies.js';
@@ -192,7 +193,8 @@ export async function acceptWebhook(
       ) {
         store.run('UPDATE installed_repositories SET private=1 WHERE repository_id=?', repoId);
       }
-      if (accepted && !duplicate && payload && event === 'github_app_authorization' && action === 'revoked') {
+      if (accepted && !duplicate && payload && event === 'github_app_authorization' && action === 'revoked'
+        && shouldRevokeGithubLoginOnAppWebhook(store, accountId)) {
         const senderId = String((payload.sender as Json)?.id || '');
         for (const identity of store.all("SELECT * FROM external_identities WHERE provider='github' AND external_actor=? AND status<>'revoked'", senderId)) {
           store.run("UPDATE external_identities SET status='revoked',credentials=NULL WHERE id=?", identity.id);

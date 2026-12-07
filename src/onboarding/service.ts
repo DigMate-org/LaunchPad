@@ -15,7 +15,7 @@ import { installationAccount, accountInstallUrl } from './installation-target.js
 import { githubAppInstallUrl, withGithubAppInstallUrl } from '../github/app-install-url.js';
 import { InstallationSetup } from '../installations/setup.js';
 import { tunnelToken } from './tunnel-token.js';
-import { appSettingsUrl, githubOrigin, installationSettingsUrl } from '../app/github-links.js';
+import { appSettingsUrl, githubOrigin, installationSettingsUrl, rememberAppSettings } from '../app/github-links.js';
 import type { GitHubLogin } from '../identity/github-login.js';
 import { adoptDefaultModel } from '../service-roles/roles.js';
 import { recordAccountActor } from '../github/mentions.js';
@@ -189,6 +189,7 @@ export class Onboarding {
     if (current?.account_id !== accountId || String(current.app_id) !== String(account.app_id)) return fail(409, 'github_app_changed');
     const value = { ...current, slug: app.slug, ...owner, install_url: githubAppInstallUrl(app.slug) };
     recordAccountActor(this.store, accountId, `${app.slug}[bot]`);
+    rememberAppSettings(this.store, accountId, app);
     this.save('app', value);
     return value;
   }
@@ -235,6 +236,7 @@ export class Onboarding {
       if (typeof app.client_id === 'string') this.store.run('UPDATE accounts SET credentials=? WHERE id=?',
         this.store.secrets.seal({ ...secrets, oauth_client_id: app.client_id }, 'account:' + account!.id), account!.id);
       recordAccountActor(this.store, String(account!.id), `${app.slug}[bot]`);
+      rememberAppSettings(this.store, String(account!.id), app);
       this.save('app', value); this.save('installation_skipped', false); return { app: value };
     }
     if (method === 'POST' && url.pathname === '/api/onboarding/address') {
@@ -414,6 +416,7 @@ export class Onboarding {
         );
         this.store.run('INSERT INTO endpoints VALUES(?,?,?)', pending!.endpoint_id, pending!.account_id, this.store.secrets.seal({ value: value.webhook_secret }, 'endpoint:' + pending!.endpoint_id));
         recordAccountActor(this.store, String(pending!.account_id), `${value.slug}[bot]`);
+        rememberAppSettings(this.store, String(pending!.account_id), value);
         if (!isOrgApp) {
           this.save('app', { account_id: pending!.account_id, app_id: String(value.id), slug: value.slug, ...this.owner(value), install_url: githubAppInstallUrl(value.slug) });
         }

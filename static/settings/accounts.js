@@ -2,6 +2,7 @@
 function accountChangeMessage(err) {
   const code = err.code || String(err.message).replace(/^\d+\s*·\s*/, '');
   if (code === 'account_has_projects') return '这个账号下还有已登记的项目，请先在本页将它们批量迁移到其他账号（或先处理这些项目），才能删除账号。';
+  if (code === 'account_used_for_github_login') return '这个 GitHub App 当前正用于控制台 GitHub 登录认证，请先到「系统初始化第 3 步（GitHub 登录）」切换为其他认证方式或停用登录，再删除该账号。';
   if (code === 'account_not_found') return '这个账号已经不存在，请刷新机器人账号列表。';
   if (code === 'invalid_rsa_private_key') return '这不是有效的 RSA 私钥：GitHub App 账号要保存 App 的私钥（PEM），不是令牌。';
   if (code === 'conflicting_credentials') return '一个账号只能用一种凭据：GitHub App 账号保存私钥，Token 账号保存 Token。';
@@ -186,6 +187,7 @@ function accountDetailBody(account, projects, migrationTargets, redraw) {
     facts([['类型', isApp ? `GitHub App · App ID ${account.app_id}` : '用户 Token'],
       ['作用域', scopeLabel],
       ['凭据', account.credentials_configured ? '凭据已配置' : '凭据已撤销，需要重新登记'],
+      ...(account.used_for_github_login ? [['GitHub 登录认证', '当前用于控制台 GitHub 登录（删除前需先在「系统初始化第 3 步」切换或停用）']] : []),
       ...(mentionIdentity ? [['自适应 @ 提及', mentionIdentity]] : []),
       ...(account.created_by_name ? [['创建人', account.created_by_name]] : []),
       ['登记时间', account.created_at ? timestamp(account.created_at) : '未记录']]));
@@ -289,7 +291,7 @@ function accountDetailBody(account, projects, migrationTargets, redraw) {
     try {
       const removed = await confirmDialog({ title: `删除账号 ${account.name}？`, danger: true, action: '删除',
         body: ['只从本控制台删除这个账号；GitHub 上的 App 安装和仓库不会被改动。',
-          '账号的 Webhook 入口、安装列表和封存的凭据一起删除；项目还登记在这个账号下时，服务端会拒绝。'],
+          '账号的 Webhook 入口、安装列表和封存的凭据一起删除；项目还登记在这个账号下、或该 App 正用于 GitHub 登录认证时，服务端会拒绝。'],
         run: async () => { try { await api('/api/accounts/' + id, 'DELETE', { confirm: true }); } catch (err) { throw new Error(accountChangeMessage(err)); } } });
       if (removed) location.hash = '#/settings/github';
     } finally { deleteAccount.disabled = false; }

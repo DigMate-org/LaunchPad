@@ -82,9 +82,18 @@ label.check{flex-direction:row;align-items:flex-start;gap:8px;font-size:var(--fo
 .project-form textarea{min-height:0;font-size:var(--font-size-label)}.project-form textarea.code{font:var(--font-size-1)/1.5 ui-monospace,monospace}.project-form p{margin:0}
 /* One section per GitHub settings page, with its input beside the instructions. */
 .github-login-instructions{min-width:0}.login-guide{margin:0;padding-left:24px;display:flex;flex-direction:column;gap:16px;min-width:0}
-.login-guide>li{padding:12px;background:#f7fafb;border:1px solid #dde6eb;border-radius:6px;min-width:0;overflow-wrap:anywhere}
+.login-guide>li{padding:12px;background:var(--color-surface-alt);border:1px solid var(--color-border);border-radius:var(--radius-3);min-width:0;overflow-wrap:anywhere}
 .login-guide>li>*{display:block;margin-top:8px}.login-guide>li>strong{margin-top:0;font-size:var(--font-size-2)}.login-guide>li>label{display:flex}
-.github-login-callback{padding:8px;background:#edf2f5;white-space:normal;overflow-wrap:anywhere;word-break:break-word;min-width:0}
+.login-guide select{width:100%;max-width:100%;min-width:0}
+.login-mode-fieldset{gap:var(--space-2);min-width:0}.login-mode-legend{font-size:var(--font-size-label);font-weight:600;color:var(--color-text);margin-bottom:var(--space-2);padding:0}
+.choice.login-mode-choice{flex-wrap:nowrap;align-items:flex-start;cursor:pointer;background:var(--color-surface);border-color:var(--color-border)}
+.choice.login-mode-choice:has(input:checked){border-color:var(--color-brand);background:var(--color-brand-weak)}
+.choice.login-mode-choice input[type=radio]{flex:none;margin-top:3px}
+.login-mode-copy{display:flex;flex-direction:column;gap:2px;flex:1;min-width:0;overflow-wrap:anywhere}
+.login-mode-copy strong{font-size:var(--font-size-2);color:var(--color-text)}
+.login-mode-copy .muted{font-size:var(--font-size-1);line-height:var(--line-height-body)}
+.login-doc-links{margin-top:var(--space-3);font-size:var(--font-size-label);line-height:var(--line-height-relaxed);overflow-wrap:anywhere}
+.github-login-callback{padding:8px;background:var(--color-status-neutral-bg);white-space:normal;overflow-wrap:anywhere;word-break:break-word;min-width:0}
 .login-addresses{min-width:0}.login-addresses code{overflow-wrap:anywhere;word-break:break-word}
 .release-panel>label,.release-panel>details,.release-record>label,.release-record>details{margin-top:10px}.release-history{display:grid;gap:12px;margin-top:10px}.release-panel .release-jobs{display:grid;gap:8px;margin-top:10px}.release-job{padding:8px 10px;border:1px solid #e3eaf0;border-radius:5px}.release-job p{margin:0 0 4px}.release-panel summary{cursor:pointer;color:var(--color-brand);font-size:var(--font-size-label)}.release-record textarea{font:var(--font-size-label)/1.5 ui-monospace,monospace;min-height:240px}.release-record .actions a{font-size:var(--font-size-label)}.release-panel>.view-error:empty{display:none}.release-panel .release-check-failed{color:#a2292b;font-weight:600}
 .form-actions{justify-content:flex-start}.view-success{margin:0;color:#24603d}.flash{padding:8px 12px;border-radius:5px;background:#e5f2e9}.view-progress{margin:0;color:#2c5791}.view-success:empty,.view-progress:empty{display:none}

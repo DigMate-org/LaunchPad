@@ -6,7 +6,7 @@
 
 - **首位管理员初始化**：全新部署访问统一入口（如 `http://127.0.0.1:8791/`）时，页面提示「创建第一名管理员」（用户名 + 12–256 位密码）。初始化仅允许成功一次，之后首页固定呈现登录入口。
 - **双登录入口**：
-  - **GitHub 登录（推荐）**：超级管理员配置独立 OAuth App 后启用。登录只请求空 `scope` 核实公开 GitHub 身份，不申请 `repo` 或组织写权限；新登录的 GitHub 账号默认无平台权限，只按仓库真实协作者/管理员角色获得对应项目权限，不会自动合并同名本地账号。
+  - **GitHub 登录（推荐）**：超级管理员在初始化第 3 步启用，支持「使用现有工作 GitHub App」（复用平台共享工作 GitHub App）与「自定义独立 OAuth App」两种认证方式并可随时互切。独立 OAuth App 模式只请求空 `scope` 核实公开 GitHub 身份，不申请 `repo` 或组织写权限；两种模式下新登录的 GitHub 账号均默认无平台权限，只按仓库真实协作者/管理员角色获得对应项目权限，不会自动合并同名本地账号。
   - **本地恢复账号**：保留用户名/密码登录，作为首位管理员与离线恢复入口；本地账号登录后可在「个人设置 → 身份与权限」绑定 GitHub 身份。
 
 ![桌面首次初始化](../images/console-setup-desktop.png)
@@ -25,7 +25,10 @@
 
 1. **公网 HTTPS 入口**：准备唯一 HTTPS 域名（控制台、登录、GitHub 回调与 Webhook 共用业务端口 `8791`）。可选自建 HTTPS 反向代理或内置 Cloudflare Tunnel（粘贴 token 或完整 `cloudflared` 命令，路由指向 `http://webhook:8791`），点击「检查并使用」校验本实例归属后生效。
 2. **仓库 GitHub App**：选用已登记 App 或通过 manifest 创建新 App（默认仅申请完整仓库级权限 `contents`、`issues`、`pull_requests`、`statuses`、`actions`、`checks`、`workflows` 写及 `metadata` 读，不申请组织级权限；订阅 `issues`、`pull_request`、`issue_comment`、`pull_request_review`、`pull_request_review_comment`、`check_run`、`check_suite`、`status`、`workflow_run`、`push`、`release`，新建后无权限或事件缺口；运行时令牌仍按需最小授权，仅 bot PR 推送涉及 `.github/workflows/` 的分支前按需申请 `workflows: write`）。已有 App 可随时使用「检查权限和事件订阅」核对基线与扩展功能缺项。权限检查结果、全局「GitHub 连接」展开区和项目缺口对话框使用同一套指引：先说清实际影响，再由 App 所有者在 `Permissions & events` 修改并保存；提高或新增权限时，各安装的组织或个人管理员还需点 `Review request` → `Accept new permissions`，只补事件则保存后即生效；最后回控制台重新检查或同步。能确认地址时提供 App 与安装配置页直达链接，否则显示 GitHub 页面路径。
-3. **GitHub 用户登录**：使用**独立的 OAuth App**（不复用仓库 GitHub App），填写 Homepage URL 与 `<统一入口>/auth/github/callback`，填入 Client ID 与 Client Secret 后启用。
+3. **GitHub 用户登录**：支持两种认证方式并在运行时随时互切（状态可在「全局设置 → 公网与外部接入」的只读卡片查看）：
+   - **使用现有工作 GitHub App**：从已登记的**平台共享**工作 GitHub App 中选择（组织专属 GitHub App 不可用于全平台登录）。通过 Manifest 创建的 App 已自动保存 OAuth Client ID 与 Client Secret 可直接复用，手工登记的 App 可在本步补充或更新；需在所选 GitHub App 设置页的 `Callback URL` 中添加 `<统一入口>/auth/github/callback`（不覆盖原有 Setup URL 或 Webhook URL）。正在用于登录的工作 GitHub App 删除前需先切换或停用登录；若撤销其账号凭据，控制面会同步停用登录并清理 GitHub 会话。
+   - **自定义独立 OAuth App**：单独创建仅用于登录的 OAuth App，填写 Homepage URL 与 `<统一入口>/auth/github/callback`，填入 Client ID 与 Client Secret 后启用（空 `scope`，与仓库连接完全解耦）。
+   - 切换认证方式、更换 GitHub App 或更换 Client ID 后，现有 GitHub 登录会话将失效，重新登录后按不可变 GitHub 数字 ID 保留原有账号绑定，本地管理员会话与仓库 App 连接均不受影响。
 4. **安装到 GitHub 账号**：输入组织名、个人账号名或仓库链接解析目标账号，跳转到 GitHub 定向安装页选择仓库范围，返回后点击「重新检查安装」。
 5. **配置模型**：添加部署共享模型（可设置供应商名称和接口协议，名称留空时取地址主机名、重名自动加序号；支持「获取模型列表」与「测试模型」），保存为一个独立的供应商。
 6. **查看内置规则**：了解内置默认规则和角色配置入口。

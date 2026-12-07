@@ -60,7 +60,7 @@ export async function githubIdentityServer(t) {
       if (body.grant_type === 'refresh_token') { state.refreshed++; return send({ scope: state.scope || '', access_token: 'fixture-user-' + state.id, refresh_token: 'fixture-refresh', expires_in: 28800, refresh_token_expires_in: 15897600 }); }
       const saved = state.codes.get(body.code);
       if (!saved || saved.used || createHash('sha256').update(body.code_verifier).digest('base64url') !== saved.challenge) return send({ error: 'bad_verification_code' });
-      saved.used = true; return send({ scope: state.scope || '', access_token: 'fixture-user-' + saved.id, refresh_token: 'fixture-refresh', expires_in: 28800, refresh_token_expires_in: 15897600 });
+      saved.used = true; return send(state.tokenResponse ? state.tokenResponse(saved.id) : { scope: state.scope || '', access_token: 'fixture-user-' + saved.id, refresh_token: 'fixture-refresh', expires_in: 28800, refresh_token_expires_in: 15897600 });
     }
     if (state.failure) return send({ error: 'blocked' }, state.failure, state.failure === 429 ? { 'Retry-After': '1' } : {});
     await state.apiGate?.(path);

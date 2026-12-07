@@ -1,6 +1,8 @@
 import { test, expect } from '@playwright/test';
 import { rmSync } from 'node:fs';
-import { harness, setup, testPassword } from '../../fixtures/helpers.mjs';
+import { generateKeyPairSync } from 'node:crypto';
+import { harness, setup, account, testPassword } from '../../fixtures/helpers.mjs';
+import { recordAccountActor } from '../../../dist/github/mentions.js';
 
 // 公网接入页：公网地址、它的检查结果、Tunnel 状态和 GitHub 登录配置要能同屏读完。登录配置在这里只读，
 // 编辑仍然只在接入向导第 3 步，所以这一页不新增请求，也不出现能改配置的控件。
@@ -31,15 +33,15 @@ test('公网接入同屏显示地址、验证结果、Tunnel 与只读的 GitHub
     const card = loginCard(page);
     await expect(card).toContainText('未启用：只能用本地账号登录');
     // 没保存过配置就不点名任何 App：这里说「未配置」，与下一行的「Client ID 未填写」一致。
-    await expect(card).toContainText(/OAuth App\s*未配置/);
-    await expect(card).not.toContainText('独立 OAuth App（只用于登录）');
+    await expect(card).toContainText(/认证方式\s*未配置/);
+    await expect(card).not.toContainText('独立 OAuth App（仅用于登录）');
     await expect(card).toContainText('未填写');
     await expect(card).toContainText('未保存');
     await expect(card).toContainText(h.admin + '/auth/github/callback');
     // 只读：没有输入框、选择框或按钮，只有一条去向导第 3 步的链接。
     await expect(card.locator('input, select, textarea, button')).toHaveCount(0);
     await expect(card.getByRole('link', { name: '系统初始化第 3 步（GitHub 登录）', exact: true })).toHaveAttribute('href', '#/settings/onboarding/2');
-    await expect(card).toContainText('换 OAuth App 或 Client ID 后，现有 GitHub 会话失效');
+    await expect(card).toContainText('切换认证方式、更换 GitHub App 或更换 Client ID 后，现有 GitHub 会话将失效');
     await expect(page.locator('#settings-panel')).toContainText('还没有验证过的公网地址');
     // 这一页沿用打开控制台时已经发出的请求：只读登录配置不再多读一次接口。
     expect(reads.filter(path => path === '/api/onboarding')).toHaveLength(1);
@@ -76,7 +78,43 @@ test('已启用独立 OAuth App 时只读页显示生效值，且不回显 Clien
   } finally { await h.stop(); rmSync(h.directory, { recursive: true, force: true }); }
 });
 
-test('登录仍复用仓库 GitHub App 时只读页点名迁移，并保留旧回调地址的提醒', async ({ page }) => {
+test('已启用现有工作 GitHub App 时只读页展示关联 App 与回调地址，不出现强迫迁移提示且不新增请求', async ({ page }) => {
+  const h = await harness(), errors = [], reads = [];
+  page.on('pageerror', error => errors.push(error.message));
+  page.on('request', request => { const url = new URL(request.url()); if (url.pathname.startsWith('/api/')) reads.push(url.pathname); });
+  try {
+    const { admin, password } = await setup(h), secret = testPassword();
+    const pem = generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey.export({ type: 'pkcs8', format: 'pem' });
+    const app = await account(admin, { name: 'Launchpad Work App', type: 'github_app', app_id: '555', token: undefined, private_key: pem });
+    h.store.run('UPDATE accounts SET credentials=? WHERE id=?',
+      h.store.secrets.seal({ private_key: pem, oauth_client_id: 'Iv1.work-555', oauth_client_secret: secret }, `account:${app.id}`), app.id);
+    recordAccountActor(h.store, app.id, 'launchpad-work[bot]');
+    const saved = await admin('/api/onboarding/github-login', 'PUT', { enabled: true, application_type: 'github_app', account_id: app.id });
+    expect(saved.status).toBe(200);
+    await localLogin(page, h.admin, password);
+    await page.waitForLoadState('networkidle'); reads.length = 0;
+    await page.getByRole('link', { name: '全局设置', exact: true }).click();
+    await expect(page).toHaveURL(/#\/settings\/access$/);
+    const card = loginCard(page);
+    await expect(card).toContainText('已启用：用户可以用 GitHub 账号登录');
+    await expect(card).toContainText('现有工作 GitHub App');
+    await expect(card).toContainText('Launchpad Work App（launchpad-work） · App ID 555');
+    await expect(card).toContainText('Iv1.work-555');
+    await expect(card).toContainText('已保存（接口不回读）');
+    await expect(card).toContainText(h.admin + '/auth/github/callback');
+    await expect(card).not.toContainText('仍复用仓库 GitHub App');
+    await expect(card).not.toContainText('历史遗留');
+    await expect(card.locator('input, select, textarea, button')).toHaveCount(0);
+    expect(await page.locator('#settings-panel').innerText()).not.toContain(secret);
+    expect(reads.filter(path => path === '/api/onboarding')).toHaveLength(1);
+    expect(reads.filter(path => path.includes('github-login'))).toEqual([]);
+    await page.setViewportSize({ width: 390, height: 844 });
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+    expect(errors).toEqual([]);
+  } finally { await h.stop(); rmSync(h.directory, { recursive: true, force: true }); }
+});
+
+test('登录仍使用历史未关联 GitHub App 时只读页提示重新关联或切换，并保留旧回调地址的提醒', async ({ page }) => {
   const h = await harness(), errors = [];
   page.on('pageerror', error => errors.push(error.message));
   try {
@@ -87,12 +125,12 @@ test('登录仍复用仓库 GitHub App 时只读页点名迁移，并保留旧�
     await localLogin(page, h.admin, password);
     await page.goto(h.admin + '/#/settings/access');
     const card = loginCard(page);
-    await expect(card).toContainText('仍复用仓库 GitHub App（登录与仓库连接没有分开）');
-    await expect(card).toContainText('登录仍复用仓库 GitHub App：切换成独立 OAuth App 后');
+    await expect(card).toContainText('历史 GitHub App（未关联已登记账号）');
+    await expect(card).toContainText('当前登录仍使用历史遗留的 GitHub App 凭据');
     await expect(card).toContainText('登录 Callback URL');
     await expect(card).toContainText('https://bot.example.com/auth/github/callback');
     await expect(card).toContainText('https://old.example.com/auth/github/callback');
-    await expect(card).toContainText('请在该 OAuth App 里把 Authorization callback URL 改成上面的登录 Callback URL');
+    await expect(card).toContainText('请在该 GitHub App 设置的 Callback URL 中补充或更新为上面的登录 Callback URL');
     // 已验证的公网地址与登录回调同屏，读的人能直接对照。
     await expect(page.locator('#settings-panel')).toContainText('https://bot.example.com');
     expect(errors).toEqual([]);

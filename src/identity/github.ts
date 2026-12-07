@@ -216,9 +216,13 @@ export class GitHubIdentity implements InstallationIdentity {
   }
 
   private saveToken(id: string, token: Json, now = Date.now()): void {
+    const positiveSeconds = (value: unknown): number | null => {
+      if (typeof value !== 'number' && (typeof value !== 'string' || !value.trim())) return null;
+      const n = Number(value);
+      return Number.isFinite(n) && n > 0 ? now + n * 1000 : null;
+    };
     this.store.run(`UPDATE external_identities SET credentials=?,expires_at=?,refresh_expires_at=?,status='active',verified_at=? WHERE id=?`,
-      this.store.secrets.seal(token, `identity:${id}`), Number.isFinite(Number(token.expires_in)) ? now + Number(token.expires_in) * 1000 : null,
-      Number.isFinite(Number(token.refresh_token_expires_in)) ? now + Number(token.refresh_token_expires_in) * 1000 : null, now, id);
+      this.store.secrets.seal(token, `identity:${id}`), positiveSeconds(token.expires_in), positiveSeconds(token.refresh_token_expires_in), now, id);
   }
 
   /**

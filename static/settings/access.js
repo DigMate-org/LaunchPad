@@ -87,28 +87,52 @@ function tunnelBody(view, redraw) {
   }, configured ? [revoke] : []));
   return nodes;
 }
-// The GitHub login configuration as it is in force: the OAuth App, where GitHub returns the user, and what a change does.
-// It is read-only here; the wizard's third step is the only place that writes it, so the two never disagree about a value.
+// The GitHub login configuration as it is in force: the authentication mode (working GitHub App or independent OAuth App),
+// where GitHub returns the user, and what a change does. It is read-only here; the wizard's third step is the only place
+// that writes it, so the two never disagree about a value.
 const loginOriginSources = { public_address: '已验证的公网地址', deployment: '部署配置的入口（BOT_PUBLIC_ORIGIN）', local: '本机地址（只在本地测试时可用）' };
 const loginConfigSources = { wizard: '控制台向导保存', deployment: '部署环境变量', empty: '未配置' };
 function loginAccessCard(login) {
   const section = settingsCard('GitHub 登录（只读）');
   if (!login) { section.append(note('这个部署没有登录配置接口，读不到 GitHub 登录设置。')); return section; }
-  const separate = login.application_type === 'oauth_app', configured = login.source !== 'empty';
-  section.append(facts([['登录状态', login.enabled ? '已启用：用户可以用 GitHub 账号登录' : '未启用：只能用本地账号登录'],
-    // Nothing saved means no App at all: naming one here would contradict「Client ID 未填写」on the next line.
-    ['OAuth App', !configured ? '未配置' : separate ? '独立 OAuth App（只用于登录）' : '仍复用仓库 GitHub App（登录与仓库连接没有分开）'],
+  const isGithubApp = login.application_type === 'github_app';
+  const configured = login.source !== 'empty';
+  const linked = isGithubApp && login.account ? login.account : null;
+  const legacyUnlinked = Boolean(login.legacy_unlinked || (isGithubApp && !linked && login.migration_required));
+  const modeLabel = !configured
+    ? '未配置'
+    : !isGithubApp
+      ? '独立 OAuth App（仅用于登录）'
+      : linked
+        ? '现有工作 GitHub App'
+        : login.source === 'deployment'
+          ? '工作 GitHub App（部署环境变量）'
+          : '历史 GitHub App（未关联已登记账号）';
+  const linkedLabel = linked
+    ? `${linked.name}${linked.app_slug ? `（${linked.app_slug}）` : ''} · App ID ${linked.app_id}${linked.credentials_configured === false ? '（凭据已撤销）' : ''}`
+    : null;
+  section.append(facts([
+    ['登录状态', login.enabled ? '已启用：用户可以用 GitHub 账号登录' : '未启用：只能用本地账号登录'],
+    ['认证方式', modeLabel],
+    ...(linkedLabel ? [['关联 GitHub App', linkedLabel]] : []),
     ['Client ID', login.client_id || '未填写'],
     ['Client secret', login.secret_configured ? '已保存（接口不回读）' : '未保存'],
     ['登录 Callback URL', login.callback_url || '还没有可用的公网地址'],
     ['回调地址来源', loginOriginSources[login.origin_source] || login.origin_source],
-    ['配置来源', loginConfigSources[login.source] || login.source]]));
+    ['配置来源', loginConfigSources[login.source] || login.source],
+  ]));
   // A configuration saved under another address still has that callback registered at GitHub.
-  if (login.previous_callback_url) section.append(note(`这个配置是在旧地址保存的：GitHub 目前仍把用户送回 ${login.previous_callback_url}。请在该 OAuth App 里把 Authorization callback URL 改成上面的登录 Callback URL。`));
-  if (login.migration_required) section.append(note('登录仍复用仓库 GitHub App：切换成独立 OAuth App 后，仓库 App 与它的安装都不变，但登录凭据要换。'));
-  section.append(note('换 OAuth App 或 Client ID 后，现有 GitHub 会话失效，需重新登录；不影响「GitHub 连接」中的仓库 App 与安装。'));
+  if (login.previous_callback_url) {
+    section.append(note(isGithubApp
+      ? `这个配置是在旧地址保存的：GitHub 目前仍把用户送回 ${login.previous_callback_url}。请在该 GitHub App 设置的 Callback URL 中补充或更新为上面的登录 Callback URL。`
+      : `这个配置是在旧地址保存的：GitHub 目前仍把用户送回 ${login.previous_callback_url}。请在该 OAuth App 里把 Authorization callback URL 改成上面的登录 Callback URL。`));
+  }
+  if (legacyUnlinked) {
+    section.append(note('当前登录仍使用历史遗留的 GitHub App 凭据（未关联到控制台已登记的工作 GitHub App 账号）；请到系统初始化第 3 步重新关联现有工作 GitHub App，或切换为独立 OAuth App。'));
+  }
+  section.append(note('切换认证方式、更换 GitHub App 或更换 Client ID 后，现有 GitHub 会话将失效，需重新登录；不影响「GitHub 连接」中的仓库 App 与安装。'));
   // Read-only on purpose: the wizard owns the editor, this page only states what is in force and what changing it means.
-  const onlyRead = element('p', '这里只显示当前生效的登录配置，不在这里修改；改配置或换凭据请到 ', 'muted');
+  const onlyRead = element('p', '这里只显示当前生效的登录配置，不在这里修改；切换认证方式或改凭据请到 ', 'muted');
   onlyRead.append(settingsLink('#/settings/onboarding/2', '系统初始化第 3 步（GitHub 登录）'), '。');
   section.append(onlyRead);
   return section;
