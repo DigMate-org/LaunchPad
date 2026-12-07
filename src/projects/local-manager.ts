@@ -1,24 +1,25 @@
-import { spawn } from 'node:child_process';
 import { lstatSync, mkdirSync, readFileSync, writeFileSync, renameSync, readdirSync } from 'node:fs';
-import { dirname, resolve } from 'node:path';
+import { resolve } from 'node:path';
 import { concurrencyValue } from '../app/settings.js';
 import { randomId, fail, type Json } from '../core/security.js';
 import type { Manager } from './service.js';
+import { LocalRunnerWorker } from './local-runner-worker.js';
 import { FileTree } from '../../manager/file-tree.mjs';
 
 /** Single-repository development backend. Commands run as the current host user. */
 export class LocalManager implements Manager {
   private state: any = null;
   private readonly file: string;
-  private readonly runner: string;
-  constructor(readonly repositoryId: string, readonly root: string) {
+  private readonly worker: LocalRunnerWorker;
+  constructor(readonly repositoryId: string, readonly root: string, options: { oneshot?: boolean } = {}) {
     if (!/^[1-9]\d*$/.test(repositoryId) || !root.startsWith('/')) throw new Error('invalid_local_project');
     mkdirSync(root, { recursive: true, mode: 0o700 });
     mkdirSync(root + '/project-notes', { recursive: true, mode: 0o700 });
     mkdirSync(root + '/home', { recursive: true, mode: 0o700 });
     mkdirSync(root + '/tmp', { recursive: true, mode: 0o700 });
     this.file = root + '/local-state.json';
-    this.runner = resolve(import.meta.dirname, '../../runner/runner.mjs');
+    const runner = resolve(import.meta.dirname, '../../runner/runner.mjs');
+    this.worker = new LocalRunnerWorker({ root, runnerScript: runner, oneshot: options.oneshot });
     try { this.state = JSON.parse(readFileSync(this.file, 'utf8')); } catch (e) { if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e; }
   }
   private save() { writeFileSync(this.file + '.tmp', JSON.stringify(this.state), { mode: 0o600 }); renameSync(this.file + '.tmp', this.file); }
@@ -29,39 +30,19 @@ export class LocalManager implements Manager {
   }
   async execute(input: any, timeoutMs = 90000): Promise<any> {
     if (!/^[a-f0-9]{48}$/.test(input.operation_id || '')) fail(400, 'invalid_operation_id');
-    return new Promise((resolveResult, reject) => {
-      // Deliberately do not inherit the control plane's environment or credentials.
-      // Deliver payload over stdin (`--stdin`) instead of argv so requests up to runnerRequestLimit (8 MiB) never hit Linux MAX_ARG_STRLEN.
-      const child = spawn(process.execPath, [this.runner, '--stdin'], {
-        env: {
-          PATH: dirname(process.execPath) + ':/usr/local/bin:/usr/bin:/bin',
-          LANG: 'C.UTF-8',
-          BOT_LOCAL_EXECUTION: 'true',
-          BOT_LOCAL_WORKSPACE: this.root,
-          BOT_OPERATION_ID: input.operation_id,
-          ...(process.env.BOT_AGENT_TOOLS_DIR ? { BOT_AGENT_TOOLS_DIR: process.env.BOT_AGENT_TOOLS_DIR } : {}),
-          ...(process.env.BOT_SKILL_STORE_DIR ? { BOT_SKILL_STORE_DIR: process.env.BOT_SKILL_STORE_DIR } : {}),
-          ...(process.env.BOT_REAL_GH_BIN ? { BOT_REAL_GH_BIN: process.env.BOT_REAL_GH_BIN } : {}),
-          ...(process.env.BOT_BROWSER_EXECUTABLE ? { BOT_BROWSER_EXECUTABLE: process.env.BOT_BROWSER_EXECUTABLE } : {}),
-          ...(process.env.PLAYWRIGHT_BROWSERS_PATH ? { PLAYWRIGHT_BROWSERS_PATH: process.env.PLAYWRIGHT_BROWSERS_PATH } : {}),
-        },
-        stdio: ['pipe', 'pipe', 'pipe'] });
-      let out = '', err = '';
-      const timer = timeoutMs ? setTimeout(() => { child.kill('SIGKILL'); reject(new Error('local_runner_timeout')); }, timeoutMs) : undefined;
-      child.stdout.setEncoding('utf8');child.stderr.setEncoding('utf8');
-      child.stdin.on('error', () => {});
-      child.stdin.end(JSON.stringify(input));
-      child.stdout.on('data', chunk => { out += chunk; if (out.length > 16 * 1024 * 1024) child.kill('SIGKILL'); });
-      child.stderr.on('data', chunk => { err = (err + chunk).slice(-1000); });
-      child.on('error', error => { clearTimeout(timer); reject(error); });
-      child.on('close', code => { clearTimeout(timer); if (code !== 0) { reject(new Error('local_runner_failed:' + code + ':' + err)); return; }
-        try { resolveResult(JSON.parse(out)); } catch { reject(new Error('local_runner_invalid_response')); } });
-    });
+    return this.worker.execute(input, timeoutMs);
+  }
+  close(): void {
+    this.worker.close();
   }
   async recover() {
     // Only known workspace processes can be stopped; never use an unscoped host reap.
-    let ids: string[] = []; try { ids = readdirSync(this.root + '/tasks').filter(id => /^[a-f0-9]{48}$/.test(id)); } catch {}
-    for (const workspace_id of ids) { const result = await this.execute({ operation_id: randomId(), type: 'reap', workspace_id }); if (!result.ok) throw new Error('local_recovery_failed'); }
+    try {
+      let ids: string[] = []; try { ids = readdirSync(this.root + '/tasks').filter(id => /^[a-f0-9]{48}$/.test(id)); } catch {}
+      for (const workspace_id of ids) { const result = await this.execute({ operation_id: randomId(), type: 'reap', workspace_id }); if (!result.ok) throw new Error('local_recovery_failed'); }
+    } finally {
+      this.close();
+    }
   }
   async call(method: string, path: string, input?: Json, timeoutMs = 90000): Promise<any> {
     const url = new URL(path, 'http://local');

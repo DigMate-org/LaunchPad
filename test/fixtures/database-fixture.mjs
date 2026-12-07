@@ -17,13 +17,13 @@ function template() {
 
 // Reuse only the completed schema. Every Store still seeds its own defaults with its own key and current time;
 // copying a populated database would reuse timestamps and other generated state between fixtures.
-export function fixtureStore(path, key) {
+export function fixtureStore(path, key, options) {
   if (schemaSql && !existsSync(path)) {
     // Do not build a template at all when a test set needs only one fresh database.
     schemaFile ??= template();
     copyFileSync(schemaFile, path);
   }
-  const store = new Store(path, key);
+  const store = new Store(path, key, options);
   try {
     if (!schemaSql) {
       // Virtual tables create their shadow tables themselves.

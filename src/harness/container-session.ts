@@ -1,9 +1,8 @@
 import { acpProductExecutable, icodeProductId, workswarmProductId, type AcpProductManifest } from '../../runner/acp-products.mjs';
 import { RUNNER_TRANSFER_CHUNK_BYTES } from '../../runner/command-policy.mjs';
-import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { join, resolve } from 'node:path';
 import { randomId } from '../core/security.js';
 import { HttpError } from '../core/security.js';
 import { stop, TaskError } from '../agent/common.js';
@@ -28,6 +27,7 @@ import { secretAccess, type SecretGrantPayload } from '../projects/secret-access
 import { DEFAULT_CONTEXT_WINDOW, DEFAULT_MAX_OUTPUT_TOKENS } from '../models/catalog.js';
 import { registerModelGatewaySession, type FileBackedModelProvider } from './model-gateway.js';
 import { LocalManager } from '../projects/local-manager.js';
+import { LocalRunnerWorker } from '../projects/local-runner-worker.js';
 import { toHarnessSkillSetConfig } from '../roles/skill-store.js';
 
 /**
@@ -124,52 +124,31 @@ interface RunnerTransport {
   deliver: (request: Record<string, unknown>, extra?: { ssh?: SshGrantPayload; secrets?: SecretGrantPayload }) => Promise<any>;
   deliverCleanup: (request: Record<string, unknown>) => Promise<any>;
   reap: (instanceId: string, superseded: boolean) => Promise<void>;
+  close?: () => void;
 }
 
 function createDirectLocalRunner(root: string) {
   mkdirSync(root, { recursive: true, mode: 0o700 });
   mkdirSync(root + '/tasks', { recursive: true, mode: 0o700 });
   mkdirSync(root + '/project-notes', { recursive: true, mode: 0o700 });
-  const runnerScript = resolve(import.meta.dirname, '../../runner/runner.mjs');
-  return (input: Record<string, unknown>, timeoutMs = 90_000): Promise<any> =>
-    new Promise((resolveResult, reject) => {
-      const payload = { operation_id: randomId(), ...input };
-      const child = spawn(process.execPath, [runnerScript, '--stdin'], {
-        env: {
-          PATH: dirname(process.execPath) + ':/usr/local/bin:/usr/bin:/bin',
-          LANG: 'C.UTF-8',
-          BOT_LOCAL_EXECUTION: 'true',
-          BOT_LOCAL_WORKSPACE: root,
-          BOT_OPERATION_ID: String(payload.operation_id),
-          ...(process.env.BOT_AGENT_TOOLS_DIR ? { BOT_AGENT_TOOLS_DIR: process.env.BOT_AGENT_TOOLS_DIR } : {}),
-          ...(process.env.BOT_SKILL_STORE_DIR ? { BOT_SKILL_STORE_DIR: process.env.BOT_SKILL_STORE_DIR } : {}),
-          ...(process.env.BOT_REAL_GH_BIN ? { BOT_REAL_GH_BIN: process.env.BOT_REAL_GH_BIN } : {}),
-        },
-        stdio: ['pipe', 'pipe', 'pipe'],
-      });
-      let out = '', err = '';
-      const timer = timeoutMs ? setTimeout(() => { child.kill('SIGKILL'); reject(new Error('local_runner_timeout')); }, timeoutMs) : undefined;
-      child.stdout.setEncoding('utf8');
-      child.stderr.setEncoding('utf8');
-      child.stdin.on('error', () => {});
-      child.stdin.end(JSON.stringify(payload));
-      child.stdout.on('data', chunk => { out += chunk; if (out.length > 16 * 1024 * 1024) child.kill('SIGKILL'); });
-      child.stderr.on('data', chunk => { err = (err + chunk).slice(-1000); });
-      child.on('error', error => { clearTimeout(timer); reject(error); });
-      child.on('close', code => {
-        clearTimeout(timer);
-        if (code !== 0) {
-          resolveResult({ error: 'local_runner_failed', detail: err || String(code) });
-          return;
-        }
-        try {
-          const parsed = JSON.parse(out);
-          resolveResult(parsed?.ok ? parsed.result : { error: parsed?.error || 'runner_operation_failed', ...(parsed?.detail ? { detail: parsed.detail } : {}) });
-        } catch {
-          resolveResult({ error: 'local_runner_invalid_response' });
-        }
-      });
-    });
+  const worker = new LocalRunnerWorker({
+    root,
+    runnerScript: resolve(import.meta.dirname, '../../runner/runner.mjs'),
+    extraEnvKeys: ['BOT_AGENT_TOOLS_DIR', 'BOT_SKILL_STORE_DIR', 'BOT_REAL_GH_BIN'],
+  });
+  const execute = async (input: Record<string, unknown>, timeoutMs = 90_000): Promise<any> => {
+    const payload = { operation_id: randomId(), ...input };
+    try {
+      const parsed = await worker.execute(payload, timeoutMs);
+      return parsed?.ok ? parsed.result : { error: parsed?.error || 'runner_operation_failed', ...(parsed?.detail ? { detail: parsed.detail } : {}) };
+    } catch (error: any) {
+      const msg = String(error?.message || error || '');
+      if (msg === 'local_runner_timeout') throw error;
+      if (msg === 'local_runner_invalid_response') return { error: 'local_runner_invalid_response' };
+      return { error: 'local_runner_failed', detail: msg.replace(/^local_runner_failed:/, '') };
+    }
+  };
+  return { execute, close: () => worker.close() };
 }
 
 function resolveRunnerTransport<T>(spec: AgentSpec<T>, launch: ContainerHarnessLaunch): RunnerTransport {
@@ -201,7 +180,8 @@ function resolveRunnerTransport<T>(spec: AgentSpec<T>, launch: ContainerHarnessL
   }
 
   if (launch.localWorkspaceRoot) {
-    const execLocal = createDirectLocalRunner(launch.localWorkspaceRoot);
+    const localRunner = createDirectLocalRunner(launch.localWorkspaceRoot);
+    const execLocal = localRunner.execute;
     const seed = spec.roleRun?.instance_id
       ? `${spec.task?.id ?? 'task'}:${spec.roleRun.instance_id}`
       : `${spec.task?.id ?? 'task'}:${randomId()}`;
@@ -227,6 +207,7 @@ function resolveRunnerTransport<T>(spec: AgentSpec<T>, launch: ContainerHarnessL
         if (intRes?.stale_instance) return;
         await execLocal({ type: 'reap', workspace_id: workspaceId }, 15_000).catch(() => {});
       },
+      close: localRunner.close,
     };
   }
 
@@ -624,6 +605,7 @@ export async function withContainerHarnessSession<T, R>(
     secretGrant?.close();
     offLimit?.();
     await Promise.allSettled([transport.reap(instanceId, false), modelGateway?.close(), dispatcher.close(), readTokens?.revoke()]);
+    transport.close?.();
     throw error;
   }
   const startedPid = typeof started?.pid === 'number' ? started.pid : null;
@@ -1009,5 +991,6 @@ export async function withContainerHarnessSession<T, R>(
       readTokens?.revoke(),
       transport.reap(instanceId, superseded),
     ]);
+    transport.close?.();
   }
 }
