@@ -82,7 +82,7 @@ flowchart LR
 
 ```text
 src/
-├── main.ts / server.ts          # 启动编排、路由分派、静态白名单、健康/就绪探针
+├── main.ts / server.ts          # 启动编排、路由分派、静态资源服务、健康/就绪探针
 ├── core/                        # 加密密封、脱敏、参数校验、基础错误类型
 ├── identity/ & installations/   # Principal/Tenant、OAuth 登录、安装档案同步、成员缓存、ActorContext
 ├── dispatch/ & tasks/           # 对象持久 Manager 线程、常设规则、通用任务引擎、优先级/父子/协调
