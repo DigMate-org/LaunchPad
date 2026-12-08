@@ -16,7 +16,11 @@ import {
 } from './types.js';
 import { reasonCodeOf, verifyTriggerExecutionActor } from './service.js';
 
-const TERMINAL_TASK_STATUSES = "('succeeded','failed','cancelled','completed','pr_opened','superseded')";
+// Only actively executing, queued, or engine-managed wait states count toward concurrency overlap.
+// Parked human-intervention states (waiting_permission, waiting_configuration, waiting_environment,
+// waiting_publication, needs_replan, needs_help, paused) must not permanently wedge an event trigger.
+const ACTIVE_TRIGGER_TASK_STATUSES =
+  "('queued','preparing','running','implementing','validating','publishing','result_ready','retry_wait','waiting_coordination','waiting_event','waiting_pr_head')";
 
 let wakeEngineCallback: (() => void) | null = null;
 export function onEventTriggerTaskCreated(cb: (() => void) | null): void {
@@ -132,7 +136,7 @@ function activeTriggerTaskCount(store: Store, triggerId: string): number {
       `SELECT COUNT(*) AS count
          FROM project_event_trigger_runs r
          JOIN tasks t ON t.id = r.task_id
-        WHERE r.trigger_id=? AND r.status='created' AND t.status NOT IN ${TERMINAL_TASK_STATUSES}`,
+        WHERE r.trigger_id=? AND r.status='created' AND t.status IN ${ACTIVE_TRIGGER_TASK_STATUSES}`,
       triggerId,
     )?.count ?? 0,
   );

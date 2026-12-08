@@ -12,6 +12,16 @@ import { planSchema, schedulingCommands, subscriptionSchema } from './schema.js'
 import { localParts, nextTime, parseCron, previewTimes, quietUntil } from './time.js';
 import { defaultLimits, type Plan, type SubscriptionSpec, type TriggerHandler, type ActionUsage } from './types.js';
 import { budgetScopes, notificationWorkflow, reserve, terminalRunStates } from './budget.js';
+import { traceEvent } from '../tasks/trace.js';
+
+// Actively running, queued, or engine-managed wait states that legitimately block a new scheduled occurrence as overlap.
+// Parked/stalled states waiting on human intervention (waiting_permission, waiting_configuration, waiting_environment,
+// waiting_publication, needs_replan, needs_help, paused) must never permanently jam future scheduled runs.
+const activeScheduledTaskStatuses = "('queued','preparing','running','implementing','validating','publishing','result_ready','retry_wait','waiting_coordination','waiting_event','waiting_pr_head')";
+// Prior scheduled tasks parked in these stalled states are superseded once the next occurrence of the same schedule dispatches,
+// preventing stale permission/config/env waits from cluttering 待处理 or waking up later to duplicate the fresh cycle.
+// `paused` (explicit human hold) and `waiting_publication` (unconfirmed external write) stay untouched.
+const supersedableStalledTaskStatuses = "('waiting_permission','waiting_configuration','waiting_environment','needs_replan','needs_help')";
 
 export const reasonOf = (e: unknown): string => e instanceof HttpError ? e.code : 'schedule_service_failed';
 const missingServiceIdentity = 'actor_id is not a service identity of this project, and a project plan runs as one. For a new project plan pass actor_id "auto": '
@@ -254,10 +264,10 @@ export class ScheduleService {
     if (row.kind === 'personal' && row.owner_id !== actor.principal_id) fail(403, 'personal_schedule_owner_required');
     if (row.kind === 'project') authorize(actor, 'config.write', { project_id: row.project_id });
   }
-  /** A later tick or run-now must not stack on a check that is still queued, running, or waiting to be decided.
-   *  task.request normally ends as completed (also pr_opened or superseded); those are finished, not busy.
-   *  Only non-terminal occurrences, runs, events, or tasks are considered, so a long history of finished
-   *  checks is not scanned. A still-busy task is detected even when its occurrence already finished. */
+  /** A later tick or run-now must not stack on a check that is still queued, running, or waiting on active runtime progress.
+   *  Finished tasks and parked human-intervention states (waiting_permission, waiting_configuration, waiting_environment,
+   *  waiting_publication, needs_replan, needs_help, paused) are not busy, so a single stalled run never wedges future ticks.
+   *  Only active occurrences, runs, events, or tasks are considered, so a long history of finished checks is not scanned. */
   busyManagerCheck(scheduleId: string, projectId: string): boolean {
     const taskKey = `${projectId}:task.request:`;
     return !!this.store.get(`SELECT 1 AS n WHERE EXISTS(
@@ -273,10 +283,62 @@ export class ScheduleService {
         WHERE e.type='schedule.due' AND e.state IN ('pending','dispatching') AND o.schedule_id=?
       ) OR EXISTS(
         SELECT 1 FROM tasks t
-        WHERE t.status NOT IN ('succeeded','failed','cancelled','completed','pr_opened','superseded')
+        WHERE t.status IN ${activeScheduledTaskStatuses}
           AND t.unique_key LIKE ? || '%'
           AND EXISTS(SELECT 1 FROM schedule_occurrences o WHERE o.schedule_id=? AND t.unique_key=? || o.id)
       )`, scheduleId, scheduleId, scheduleId, taskKey, scheduleId, taskKey);
+  }
+  /** Moves prior stalled tasks of the same scheduled check out of 待处理 when a newer occurrence dispatches, so old
+   *  waiting_permission/waiting_configuration/waiting_environment/needs_* rows cannot wake up later as duplicates. */
+  supersedeStalledManagerCheckTasks(scheduleId: string, projectId: string, newOccurrenceId: string): string[] {
+    const taskKey = `${projectId}:task.request:`;
+    const stalled = this.store.all(
+      `SELECT t.id, t.status, t.error_code, o.id AS occurrence_id
+         FROM tasks t
+         JOIN schedule_occurrences o ON o.schedule_id=? AND t.unique_key=? || o.id
+        WHERE t.status IN ${supersedableStalledTaskStatuses}
+          AND t.unique_key LIKE ? || '%'
+          AND o.id<>?`,
+      scheduleId, taskKey, taskKey, newOccurrenceId,
+    );
+    if (!stalled.length) return [];
+    const at = new Date(this.clock()).toISOString();
+    const superseded: string[] = [];
+    for (const row of stalled) {
+      const taskId = String(row.id), prevStatus = String(row.status), prevCode = row.error_code ?? null;
+      if (this.store.get('SELECT 1 FROM task_claims WHERE task_id=?', taskId)) continue;
+      // Preserve updated_at to match ObsoleteSweep (#713); SQLite's task_permission_waits_end trigger clears permission waits.
+      const changed = this.store.run(
+        `UPDATE tasks SET status='cancelled', claim_token=NULL, error_code='obsolete_superseded', next_run_at=0
+          WHERE id=? AND status=?`,
+        taskId, prevStatus,
+      ).changes;
+      if (!changed) continue;
+      const was = `原状态 ${prevStatus}${prevCode ? `（${prevCode}）` : ''}`;
+      const record = {
+        rule: 'superseded',
+        previous_status: prevStatus,
+        previous_error_code: prevCode,
+        status: 'cancelled',
+        code: 'obsolete_superseded',
+        schedule_id: scheduleId,
+        newer_occurrence_id: newOccurrenceId,
+      };
+      traceEvent(this.store, taskId, 'obsolete_dismissed', record, null, 'framework');
+      this.store.run(
+        'INSERT INTO task_logs(id,task_id,content,created_at) VALUES(?,?,?,?)',
+        randomId(),
+        taskId,
+        JSON.stringify({
+          type: 'obsolete',
+          ...record,
+          detail: `同一计划已进入新周期（${newOccurrenceId}），此前停滞的旧巡检任务已自动移出待处理；${was}，可手动重试。`,
+        }),
+        at,
+      );
+      superseded.push(taskId);
+    }
+    return superseded;
   }
   occurrence(row: Row, key: string, logical: number, source: string, state = 'pending', reason?: string, initiator?: string): Row {
     const previous = this.store.get('SELECT * FROM schedule_occurrences WHERE schedule_id=? AND logical_key=?', row.id, key);

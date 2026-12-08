@@ -197,10 +197,15 @@ test('event triggers match workflow_run/workflow_job/board_data.uploaded and enf
   assert.equal(cool.createdTaskIds.length, 0);
   assert.equal(cool.skipped[0].status, 'skipped_cooldown');
 
-  // Concurrency overlap blocks after cooldown while task1 is still queued.
+  // Concurrency overlap blocks after cooldown while task1 is still queued or waiting_event.
   const overlap = evaluateWebhookEventTriggers(store, 'repo-1', 'workflow_run', makeWorkflowRunPayload({ id: 50003 }), 'del-overlap', { now: baseNow + 120_000 });
   assert.equal(overlap.createdTaskIds.length, 0);
   assert.equal(overlap.skipped[0].status, 'skipped_overlap');
+
+  store.run("UPDATE tasks SET status='waiting_event' WHERE id=?", task1.id);
+  const overlapWaitingEvent = evaluateWebhookEventTriggers(store, 'repo-1', 'workflow_run', makeWorkflowRunPayload({ id: 50004 }), 'del-overlap-event', { now: baseNow + 125_000 });
+  assert.equal(overlapWaitingEvent.createdTaskIds.length, 0);
+  assert.equal(overlapWaitingEvent.skipped[0].status, 'skipped_overlap');
 
   // Mark task1 completed -> now test anti-self-recursion!
   store.run("UPDATE tasks SET status='completed' WHERE id=?", task1.id);
@@ -285,6 +290,15 @@ test('event triggers match workflow_run/workflow_job/board_data.uploaded and enf
   );
   assert.equal(overBudget.createdTaskIds.length, 0);
   assert.equal(overBudget.skipped[0].status, 'skipped_budget');
+
+  // Next day: a parked task (waiting_permission) must NOT permanently jam concurrency overlap.
+  const day2 = baseNow + 86_400_000;
+  const day2Run1 = evaluateWebhookEventTriggers(store, 'repo-1', 'workflow_run', makeWorkflowRunPayload({ id: 50020 }), 'del-day2-1', { now: day2 });
+  assert.equal(day2Run1.createdTaskIds.length, 1);
+  store.run("UPDATE tasks SET status='waiting_permission', error_code='github_permission_403' WHERE id=?", day2Run1.createdTaskIds[0]);
+  const day2Run2 = evaluateWebhookEventTriggers(store, 'repo-1', 'workflow_run', makeWorkflowRunPayload({ id: 50021 }), 'del-day2-2', { now: day2 + 120_000 });
+  assert.equal(day2Run2.createdTaskIds.length, 1, 'waiting_permission task does not block next trigger event as skipped_overlap');
+  store.run("UPDATE tasks SET status='completed' WHERE id=?", day2Run2.createdTaskIds[0]);
 
   // workflow_job trigger matching.
   const jobTrig = saveEventTrigger(store, adminActor, 'repo-1', {
