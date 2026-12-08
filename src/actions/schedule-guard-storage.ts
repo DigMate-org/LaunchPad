@@ -4,11 +4,14 @@ import { installationExecutionDenied } from '../installations/archive.js';
 import { covers, projectCeiling, type Ceiling } from '../projects/ceiling.js';
 import {
   buildWorkflowRecommendations,
+  formatEventBranchMismatchJobs,
   nextWorkflowCycleAt,
   normalizeGuardWorkflowPath,
+  parseEventBranchMismatchJobsJson,
   resolveWorkflowCycle,
   workflowBasename,
   type CancelInProgressMode,
+  type EventBranchMismatchJob,
   type ParsedScheduledWorkflow,
   type WorkflowRecommendation,
 } from './schedule-guard-parser.js';
@@ -74,6 +77,7 @@ export type GuardWorkflowReadiness =
   | 'excluded'
   | 'missing_workflow_dispatch'
   | 'required_inputs_missing_default'
+  | 'event_branch_mismatch'
   | 'invalid_cron'
   | 'invalid_yaml'
   | 'blocked_by_project_preflight';
@@ -158,6 +162,7 @@ export interface GuardWorkflowView {
   invalid_crons: string[];
   has_workflow_dispatch: boolean;
   required_inputs_missing_default: string[];
+  event_branch_mismatch_jobs: EventBranchMismatchJob[];
   has_concurrency: boolean;
   concurrency_group: string | null;
   cancel_in_progress: CancelInProgressMode;
@@ -212,6 +217,7 @@ export function actionsScheduleGuardStorage(store: Store): void {
       invalid_crons_json TEXT NOT NULL DEFAULT '[]',
       has_workflow_dispatch INTEGER NOT NULL DEFAULT 0,
       required_inputs_missing_default_json TEXT NOT NULL DEFAULT '[]',
+      event_branch_mismatch_jobs_json TEXT NOT NULL DEFAULT '[]',
       has_concurrency INTEGER NOT NULL DEFAULT 0,
       concurrency_group TEXT,
       cancel_in_progress TEXT NOT NULL DEFAULT 'unset',
@@ -282,6 +288,12 @@ export function actionsScheduleGuardStorage(store: Store): void {
     CREATE INDEX IF NOT EXISTS idx_asg_cancels_pending
       ON actions_schedule_guard_cancels(decision, updated_at);
   `);
+  const wfCols = store.all('PRAGMA table_info(actions_schedule_guard_workflows)').map(c => String(c.name));
+  if (!wfCols.includes('event_branch_mismatch_jobs_json')) {
+    store.db.exec("ALTER TABLE actions_schedule_guard_workflows ADD COLUMN event_branch_mismatch_jobs_json TEXT NOT NULL DEFAULT '[]'");
+    // Force upgraded instances to re-scan default-branch workflows immediately so event-branch divergence is populated.
+    store.db.exec('UPDATE actions_schedule_guard_state SET scan_needed=1, last_scanned_sha=NULL, next_scan_at_ms=0');
+  }
 }
 
 function parseJsonStringArray(raw: unknown): string[] {
@@ -519,9 +531,10 @@ export function saveScannedScheduledWorkflows(
       store.run(
         `INSERT INTO actions_schedule_guard_workflows
           (repository_id, workflow_path, workflow_basename, workflow_name, crons_json, invalid_crons_json,
-           has_workflow_dispatch, required_inputs_missing_default_json, has_concurrency, concurrency_group,
-           cancel_in_progress, has_schedule_guard, parse_error, first_seen_at_ms, last_seen_sha, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           has_workflow_dispatch, required_inputs_missing_default_json, event_branch_mismatch_jobs_json,
+           has_concurrency, concurrency_group, cancel_in_progress, has_schedule_guard, parse_error,
+           first_seen_at_ms, last_seen_sha, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(repository_id, workflow_path) DO UPDATE SET
            workflow_basename=excluded.workflow_basename,
            workflow_name=excluded.workflow_name,
@@ -529,6 +542,7 @@ export function saveScannedScheduledWorkflows(
            invalid_crons_json=excluded.invalid_crons_json,
            has_workflow_dispatch=excluded.has_workflow_dispatch,
            required_inputs_missing_default_json=excluded.required_inputs_missing_default_json,
+           event_branch_mismatch_jobs_json=excluded.event_branch_mismatch_jobs_json,
            has_concurrency=excluded.has_concurrency,
            concurrency_group=excluded.concurrency_group,
            cancel_in_progress=excluded.cancel_in_progress,
@@ -544,6 +558,7 @@ export function saveScannedScheduledWorkflows(
         JSON.stringify(wf.invalid_crons),
         Number(wf.has_workflow_dispatch),
         JSON.stringify(wf.required_inputs_missing_default),
+        JSON.stringify(wf.event_branch_mismatch_jobs),
         Number(wf.has_concurrency),
         wf.concurrency_group,
         wf.cancel_in_progress,
@@ -826,6 +841,7 @@ export function buildActionsScheduleGuardView(
     const invalidCrons = parseJsonStringArray(row.invalid_crons_json);
     const hasDispatch = Boolean(row.has_workflow_dispatch);
     const missingRequired = parseJsonStringArray(row.required_inputs_missing_default_json);
+    const eventBranchMismatchJobs = parseEventBranchMismatchJobsJson(row.event_branch_mismatch_jobs_json);
     const hasConcurrency = Boolean(row.has_concurrency);
     const cancelInProgress = (String(row.cancel_in_progress || 'unset') as CancelInProgressMode);
     const hasScheduleGuard = Boolean(row.has_schedule_guard);
@@ -849,6 +865,9 @@ export function buildActionsScheduleGuardView(
     } else if (missingRequired.length) {
       readiness = 'required_inputs_missing_default';
       readinessReason = `存在无默认值的必填 workflow_dispatch inputs：${missingRequired.join('、')}（已跳过避免 422）。`;
+    } else if (eventBranchMismatchJobs.length) {
+      readiness = 'event_branch_mismatch';
+      readinessReason = `schedule 与无参 workflow_dispatch 会触发不同 job（${formatEventBranchMismatchJobs(eventBranchMismatchJobs)}），已自动跳过补触发与迟到取消以防误触发。`;
     } else if (!preflight.ready_for_dispatch) {
       readiness = 'blocked_by_project_preflight';
       readinessReason = preflight.blockers[0]?.message || '项目前置条件未满足，暂不补触发。';
@@ -863,6 +882,7 @@ export function buildActionsScheduleGuardView(
       invalid_crons: invalidCrons,
       has_workflow_dispatch: hasDispatch,
       required_inputs_missing_default: missingRequired,
+      event_branch_mismatch_jobs: eventBranchMismatchJobs,
       has_concurrency: hasConcurrency,
       cancel_in_progress: cancelInProgress,
       has_schedule_guard: hasScheduleGuard,
@@ -877,6 +897,7 @@ export function buildActionsScheduleGuardView(
       invalid_crons: invalidCrons,
       has_workflow_dispatch: hasDispatch,
       required_inputs_missing_default: missingRequired,
+      event_branch_mismatch_jobs: eventBranchMismatchJobs,
       has_concurrency: hasConcurrency,
       concurrency_group: row.concurrency_group ? String(row.concurrency_group) : null,
       cancel_in_progress: cancelInProgress,
@@ -1177,6 +1198,16 @@ export function scheduleGuardWebhook(
     const settings = getActionsScheduleGuardSettings(store, repositoryId);
     const excluded = settings.excluded_workflows.some(w => w.toLowerCase() === workflowPath.toLowerCase());
     if (excluded) return { wake: false };
+    const wfMeta = store.hasTable('actions_schedule_guard_workflows')
+      ? store.get(
+          'SELECT event_branch_mismatch_jobs_json FROM actions_schedule_guard_workflows WHERE repository_id=? AND lower(workflow_path)=lower(?)',
+          repositoryId,
+          workflowPath,
+        )
+      : undefined;
+    if (wfMeta && parseEventBranchMismatchJobsJson(wfMeta.event_branch_mismatch_jobs_json).length > 0) {
+      return { wake: false };
+    }
 
     const runStatus = typeof run?.status === 'string' ? run.status.toLowerCase() : '';
     let initialDecision: GuardCancelDecision = 'pending';

@@ -22,14 +22,21 @@ an hour late.
    - the evidence: the workflow, its cron and the late runs;
    - part 1, LaunchPad built-in fallback triggering: LaunchPad's built-in **定时 Actions 延迟兜底触发** on the project's
      「定时任务与通知」 page is enabled by default, automatically discovers trusted default-branch `on.schedule`
-     workflows, deterministically triggers `workflow_dispatch` after the grace window (default 15 minutes, zero AI cost;
-     needs project capability ceiling at least `issue` and App `actions: write`), works seamlessly with downstream
-     `workflow_run`/`workflow_job` AI analysis event triggers, and safely cancels late duplicate `schedule` runs (live-
-     checking the fallback run before cancelling to prevent double-kill). Do not recommend creating a separate manual
-     project scheduled task for standard `on.schedule` fallback—remind maintainers that this built-in guard already
-     handles it without extra scheduled tasks;
+     workflows, deterministically triggers **empty-input `workflow_dispatch`** (no custom inputs; GitHub applies each
+     input's declared default) after the grace window (default 15 minutes, zero AI cost; needs project capability
+     ceiling at least `issue` and App `actions: write`), automatically skips (fail-closed) workflows with missing
+     `workflow_dispatch`, required inputs lacking defaults, or `event_branch_mismatch` (job-level `if` conditions where
+     `schedule` and empty-input `workflow_dispatch` execute different jobs—never mis-triggering the wrong job or
+     cancelling native `schedule` runs), works seamlessly with downstream `workflow_run`/`workflow_job` AI analysis
+     event triggers, and safely cancels late duplicate `schedule` runs (live-checking the fallback run before cancelling
+     to prevent double-kill). Do not recommend creating a separate manual project scheduled task for standard
+     `on.schedule` fallback—remind maintainers that this built-in guard already handles it without extra scheduled tasks;
    - part 2, changing the workflow: add `workflow_dispatch` (without required inputs lacking defaults) and keep
-     `schedule` as a fallback, set top-level `concurrency` with `cancel-in-progress: false` so a late scheduled run
+     `schedule` as a fallback, **ensure empty-input `workflow_dispatch` executes the exact same jobs as `schedule`** (do
+     not gate the scheduled job solely on `github.event_name == 'schedule'` or `github.event.schedule`, and do not let
+     default `workflow_dispatch.inputs` route to a different manual job—if a multi-purpose workflow serves different
+     jobs on manual dispatch vs schedule, align the empty-input defaults/conditions or split a dedicated parameterless
+     scheduled workflow), set top-level `concurrency` with `cancel-in-progress: false` so a late scheduled run
      waits instead of preempting a running `workflow_dispatch` run, and optionally add a lightweight `guard` job that
      skips all other jobs when the run was started by `schedule` and a `workflow_dispatch` run already succeeded in the
      current cycle. For example, adapting the cron, the file name and the time window:

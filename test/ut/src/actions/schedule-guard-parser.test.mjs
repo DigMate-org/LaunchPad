@@ -206,3 +206,254 @@ jobs:
   assert.ok(broken.parse_error);
   assert.equal(buildWorkflowRecommendations(broken)[0]?.code, 'invalid_yaml');
 });
+
+test('detects schedule vs empty-input workflow_dispatch job-level event branch divergence without false positives', () => {
+  // 1. Multi-purpose operations workflow (mirrors DigitalMate/ci-operations.yml):
+  //    - automation-limits-audit runs ONLY on schedule (schedule_only)
+  //    - arkts-lint runs on empty-input workflow_dispatch (dispatch_only)
+  //    - merge-gate-rehearsal / report / review-subject / protected-review-refresh are skipped in BOTH scenarios -> NOT flagged!
+  const ciOps = parseScheduledWorkflowYaml(
+    '.github/workflows/ci-operations.yml',
+    `name: CI Operations
+on:
+  schedule:
+    - cron: '*/30 * * * *'
+  workflow_dispatch:
+    inputs:
+      rehearse_merge:
+        type: boolean
+        default: false
+      pr_number:
+        type: string
+        required: false
+      review_pr_number:
+        type: string
+        required: false
+      architecture_review_pr_number:
+        type: string
+        required: false
+jobs:
+  arkts-lint:
+    name: 2 · ArkTS Lint
+    if: \${{ github.event_name == 'workflow_dispatch' && !inputs.rehearse_merge && inputs.pr_number == '' && inputs.review_pr_number == '' && inputs.architecture_review_pr_number == '' }}
+    runs-on: ubuntu-latest
+  merge-gate-rehearsal:
+    if: \${{ github.event_name == 'workflow_dispatch' && inputs.rehearse_merge && inputs.pr_number == '' }}
+    runs-on: ubuntu-latest
+  report:
+    if: \${{ github.event_name == 'workflow_dispatch' && inputs.pr_number != '' }}
+    runs-on: ubuntu-latest
+  automation-limits-audit:
+    name: Automation Limits periodic audit
+    if: \${{ github.event_name == 'schedule' && vars.DM_CI_AUTOMATION_LIMITS_ENABLED == 'true' }}
+    runs-on: ubuntu-latest
+  review-subject:
+    if: \${{ github.event_name == 'workflow_run' && vars.DM_CI_PROTECTED_CHANGES_ENABLED == 'true' }}
+    runs-on: ubuntu-latest
+  protected-review-refresh:
+    if: \${{ always() && vars.DM_CI_PROTECTED_CHANGES_ENABLED == 'true' && ((github.event_name == 'workflow_dispatch' && !inputs.rehearse_merge && inputs.architecture_review_pr_number == '' && ((inputs.review_pr_number != '' && inputs.pr_number == '') || (inputs.review_pr_number == '' && inputs.pr_number != '' && needs.merge-gate.result == 'success'))) || (github.event_name == 'workflow_run' && needs.review-subject.result == 'success')) }}
+    runs-on: ubuntu-latest
+`,
+  );
+  assert.ok(ciOps);
+  assert.equal(ciOps.has_schedule_guard, false);
+  assert.deepEqual(ciOps.event_branch_mismatch_jobs, [
+    { job_id: 'arkts-lint', job_name: '2 · ArkTS Lint', kind: 'dispatch_only' },
+    { job_id: 'automation-limits-audit', job_name: 'Automation Limits periodic audit', kind: 'schedule_only' },
+  ]);
+  const ciOpsRecs = buildWorkflowRecommendations(ciOps).map(r => r.code);
+  assert.ok(ciOpsRecs.includes('event_branch_mismatch'));
+  assert.ok(!ciOpsRecs.includes('schedule_guard_recommended'));
+
+  // 2. Benchmark workflow whose default input selects a different job than schedule (mirrors DigitalMate/bench.yml):
+  const bench = parseScheduledWorkflowYaml(
+    '.github/workflows/bench.yml',
+    `name: Bench
+on:
+  schedule:
+    - cron: '30 20 * * *'
+  workflow_dispatch:
+    inputs:
+      profile:
+        type: choice
+        options: [pi-bench, gaia-release, gaia-main]
+        default: pi-bench
+jobs:
+  bench:
+    name: Bench (\${{ inputs.profile }})
+    if: github.event_name != 'schedule' && inputs.profile != 'gaia-release' && inputs.profile != 'gaia-main'
+    runs-on: ubuntu-latest
+  gaia-release:
+    if: github.repository == 'openJiuwen-ai/DigitalMate' && inputs.profile == 'gaia-release'
+    runs-on: ubuntu-latest
+  gaia-main:
+    name: Bench Nullius GAIA (main)
+    if: github.repository == 'openJiuwen-ai/DigitalMate' && (inputs.profile == 'gaia-main' || github.event_name == 'schedule')
+    runs-on: ubuntu-latest
+`,
+  );
+  assert.ok(bench);
+  assert.equal(bench.has_schedule_guard, false);
+  assert.deepEqual(bench.event_branch_mismatch_jobs, [
+    { job_id: 'bench', job_name: 'Bench (${{ inputs.profile }})', kind: 'dispatch_only' },
+    { job_id: 'gaia-main', job_name: 'Bench Nullius GAIA (main)', kind: 'schedule_only' },
+  ]);
+
+  // 3. Equivalent empty-input workflow_dispatch (mirrors DigitalMate/nightly.yml): MUST NOT false-positive!
+  const nightly = parseScheduledWorkflowYaml(
+    '.github/workflows/nightly.yml',
+    `name: Nightly
+on:
+  schedule:
+    - cron: '0 18 * * *'
+  workflow_dispatch:
+    inputs:
+      skip_st:
+        type: boolean
+        default: false
+      skip_image:
+        type: boolean
+        default: false
+      resource_receipt_run:
+        type: string
+        default: ''
+concurrency:
+  group: nightly-\${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  case-review:
+    if: github.event_name == 'workflow_dispatch' && inputs.resource_receipt_run != ''
+    runs-on: ubuntu-latest
+  digitalmate-image:
+    if: vars.ENABLE_DEVICE_ST == 'true' && (github.event_name != 'workflow_dispatch' || inputs.skip_image != true) && inputs.resource_receipt_run == ''
+    runs-on: ubuntu-latest
+  digitalmate-st:
+    if: vars.ENABLE_DIGITALMATE_ST == 'true' && (github.event_name != 'workflow_dispatch' || inputs.skip_st != true) && inputs.resource_receipt_run == '' && !cancelled() && (needs.digitalmate-image.result == 'success' || needs.digitalmate-image.result == 'skipped')
+    runs-on: ubuntu-latest
+  report:
+    if: always() && inputs.resource_receipt_run == ''
+    runs-on: ubuntu-latest
+`,
+  );
+  assert.ok(nightly);
+  assert.deepEqual(nightly.event_branch_mismatch_jobs, []);
+  assert.ok(!buildWorkflowRecommendations(nightly).some(r => r.code === 'event_branch_mismatch'));
+
+  // 4. Standard dedup guard job with job-level if: github.event_name == 'schedule' (or step $GITHUB_EVENT_NAME) MUST NOT false-positive!
+  const withGuardJobIf = parseScheduledWorkflowYaml(
+    '.github/workflows/guarded.yml',
+    `name: Guarded Nightly
+on:
+  schedule:
+    - cron: '0 2 * * *'
+  workflow_dispatch:
+concurrency:
+  group: guarded
+  cancel-in-progress: false
+jobs:
+  guard:
+    if: github.event_name == 'schedule'
+    outputs:
+      skip: \${{ steps.check.outputs.skip }}
+    steps:
+      - id: check
+        run: gh run list -w guarded.yml -e workflow_dispatch -s success
+  run:
+    needs: guard
+    if: always() && needs.guard.outputs.skip != 'true'
+    runs-on: ubuntu-latest
+`,
+  );
+  assert.ok(withGuardJobIf);
+  assert.equal(withGuardJobIf.has_schedule_guard, true);
+  assert.deepEqual(withGuardJobIf.event_branch_mismatch_jobs, []);
+
+  const withEnvGuard = parseScheduledWorkflowYaml(
+    '.github/workflows/env-guarded.yml',
+    `name: Env Guarded Nightly
+on:
+  schedule:
+    - cron: '0 16 * * *'
+  workflow_dispatch:
+concurrency:
+  group: nightly-\${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  guard:
+    outputs:
+      run: \${{ steps.check.outputs.run }}
+    steps:
+      - id: check
+        run: |
+          if [[ "\${GITHUB_EVENT_NAME}" == "schedule" ]]; then
+            echo "run=false" >> "\${GITHUB_OUTPUT}"
+          fi
+  gate:
+    needs: guard
+    if: needs.guard.outputs.run == 'true'
+    runs-on: ubuntu-latest
+`,
+  );
+  assert.ok(withEnvGuard);
+  assert.equal(withEnvGuard.has_schedule_guard, true);
+  assert.deepEqual(withEnvGuard.event_branch_mismatch_jobs, []);
+  assert.deepEqual(buildWorkflowRecommendations(withEnvGuard), []);
+
+  // 5. Equivalent default input aligning with schedule branch -> NO mismatch.
+  const alignedDefault = parseScheduledWorkflowYaml(
+    '.github/workflows/aligned.yml',
+    `on:
+  schedule:
+    - cron: '0 4 * * *'
+  workflow_dispatch:
+    inputs:
+      profile:
+        type: choice
+        default: gaia-main
+jobs:
+  gaia-main:
+    if: inputs.profile == 'gaia-main' || github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+  both-events:
+    if: contains(fromJSON('["schedule", "workflow_dispatch"]'), github.event_name)
+    runs-on: ubuntu-latest
+`,
+  );
+  assert.ok(alignedDefault);
+  assert.deepEqual(alignedDefault.event_branch_mismatch_jobs, []);
+
+  // 6. github.event.schedule, contains(fromJSON(...)), boolean default=true divergence, and fail-closed parse fallback.
+  const subtle = parseScheduledWorkflowYaml(
+    '.github/workflows/subtle.yml',
+    `on:
+  schedule:
+    - cron: '0 2 * * *'
+    - cron: '0 14 * * *'
+  workflow_dispatch:
+    inputs:
+      run_extra:
+        type: boolean
+        default: true
+jobs:
+  cron-split:
+    if: github.event.schedule == '0 2 * * *'
+    runs-on: ubuntu-latest
+  extra-default-true:
+    if: inputs.run_extra
+    runs-on: ubuntu-latest
+  contains-schedule-only:
+    if: contains(fromJSON('["push", "schedule"]'), github.event_name)
+    runs-on: ubuntu-latest
+  unparseable-event-expr:
+    if: github.event_name == 'schedule' ??? broken
+    runs-on: ubuntu-latest
+`,
+  );
+  assert.ok(subtle);
+  assert.deepEqual(subtle.event_branch_mismatch_jobs, [
+    { job_id: 'contains-schedule-only', job_name: 'contains-schedule-only', kind: 'schedule_only' },
+    { job_id: 'cron-split', job_name: 'cron-split', kind: 'schedule_only' },
+    { job_id: 'extra-default-true', job_name: 'extra-default-true', kind: 'dispatch_only' },
+    { job_id: 'unparseable-event-expr', job_name: 'unparseable-event-expr', kind: 'event_divergent' },
+  ]);
+});

@@ -9,6 +9,7 @@ import { covers, projectCeiling } from '../projects/ceiling.js';
 import { recordBotWorkflowDispatch } from '../tasks/workflow-dispatch.js';
 import {
   isWorkflowFilePath,
+  parseEventBranchMismatchJobsJson,
   parseScheduledWorkflowYaml,
   resolveDueWorkflowCycle,
   type ParsedScheduledWorkflow,
@@ -282,7 +283,7 @@ export class ActionsScheduleGuard {
     if (state.actions_permission && !['write', 'admin'].includes(state.actions_permission)) return false;
 
     const rows = this.store.all(
-      'SELECT workflow_path, crons_json, has_workflow_dispatch, required_inputs_missing_default_json, parse_error, first_seen_at_ms FROM actions_schedule_guard_workflows WHERE repository_id=?',
+      'SELECT workflow_path, crons_json, has_workflow_dispatch, required_inputs_missing_default_json, event_branch_mismatch_jobs_json, parse_error, first_seen_at_ms FROM actions_schedule_guard_workflows WHERE repository_id=?',
       repoId,
     );
     if (!rows.length) return false;
@@ -295,6 +296,7 @@ export class ActionsScheduleGuard {
       if (excluded.has(wfPath.toLowerCase())) continue;
       if (row.parse_error || !row.has_workflow_dispatch) continue;
       if (parseJsonStringArray(row.required_inputs_missing_default_json).length > 0) continue;
+      if (parseEventBranchMismatchJobsJson(row.event_branch_mismatch_jobs_json).length > 0) continue;
       const crons = parseJsonStringArray(row.crons_json);
       if (!crons.length) continue;
       const baselineMs = Math.max(Number(state.activated_at_ms), Number(row.first_seen_at_ms));
@@ -652,6 +654,7 @@ export class ActionsScheduleGuard {
       if (excluded.has(wfPath.toLowerCase())) continue;
       if (row.parse_error || !row.has_workflow_dispatch) continue;
       if (parseJsonStringArray(row.required_inputs_missing_default_json).length > 0) continue;
+      if (parseEventBranchMismatchJobsJson(row.event_branch_mismatch_jobs_json).length > 0) continue;
       const crons = parseJsonStringArray(row.crons_json);
       if (!crons.length) continue;
 
@@ -1022,6 +1025,12 @@ export class ActionsScheduleGuard {
         d.id,
       );
       if (excluded.has(wfPath.toLowerCase())) continue;
+      const wfMeta = this.store.get(
+        'SELECT event_branch_mismatch_jobs_json FROM actions_schedule_guard_workflows WHERE repository_id=? AND lower(workflow_path)=lower(?)',
+        repoId,
+        wfPath,
+      );
+      if (wfMeta && parseEventBranchMismatchJobsJson(wfMeta.event_branch_mismatch_jobs_json).length > 0) continue;
       let listing: any;
       try {
         listing = await github.request(
@@ -1127,6 +1136,15 @@ export class ActionsScheduleGuard {
       const excluded = latestSettings.excluded_workflows.some(w => w.toLowerCase() === String(dispatch.workflow_path).toLowerCase());
       if (!policy?.enabled || !latestSettings.enabled || !latestSettings.cancel_late_duplicate || excluded) {
         recordDecision(cancelId, 'preserved_cancel_disabled', '项目停用、已排除该工作流或已关闭迟到重复自动取消开关，已放行该运行。');
+        continue;
+      }
+      const wfCancelMeta = this.store.get(
+        'SELECT event_branch_mismatch_jobs_json FROM actions_schedule_guard_workflows WHERE repository_id=? AND lower(workflow_path)=lower(?)',
+        repoId,
+        dispatch.workflow_path,
+      );
+      if (wfCancelMeta && parseEventBranchMismatchJobsJson(wfCancelMeta.event_branch_mismatch_jobs_json).length > 0) {
+        recordDecision(cancelId, 'preserved_cancel_disabled', '该工作流 schedule 与无参 workflow_dispatch 事件分支不一致，已放行原生 schedule 运行。');
         continue;
       }
       if (!covers(projectCeiling(this.store, repoId, policy), ACTIONS_SCHEDULE_GUARD_REQUIRED_CEILING) || !this.canWriteActions(state)) {
