@@ -359,10 +359,15 @@ export class ChannelSchedules {
   }
   /** The owner's management assistant in a conversation of this timer, under the owner's current authority only. */
   private async personal(row: Row, chat: Row, run: string, prompt: string, guard: () => void): Promise<void> {
+    const confined = Boolean(this.host.applicationTenant(chat));
     // A lapsed GitHub proof of the owner is checked before their authority is read (#846).
-    await this.host.renewal([row.owner_id]);
+    await this.host.renewal([row.owner_id], { confined });
     const owner = this.owner(chat, row.owner_id);
-    const actor = restrictActor(this.host.personalActor(owner.principal_id, chat, 'api'), guard), management = this.host.management;
+    let actor = restrictActor(this.host.personalActor(owner.principal_id, chat, 'api'), guard), management = this.host.management;
+    if (confined && !management.service.projects(actor).length && !this.host.proofLapsed(owner.principal_id, { confined: true })) {
+      this.host.syncPrincipalFromCache(owner.principal_id);
+      actor = restrictActor(this.host.personalActor(owner.principal_id, chat, 'api'), guard);
+    }
     let conversation = row.conversation_id as string | null;
     if (!conversation || !this.store.get('SELECT 1 FROM management_conversations WHERE id=? AND principal_id=?', conversation, actor.principal_id)) {
       conversation = String((management.create(actor, { scope: this.host.personalScope(actor) }).conversation as Json).id);

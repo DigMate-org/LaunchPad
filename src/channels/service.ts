@@ -49,7 +49,11 @@ const personalResultReasons: Record<string, string> = {
   channel_employee_source_inactive: '私聊或飞书连接已停用', capability_forbidden: '创建者已没有该仓库的读取权限',
   tenant_forbidden: '创建者已没有该仓库的读取权限', principal_inactive: '创建者的账号已停用' };
 /** The deployment's GitHub permission checks, as far as Feishu turns use them (#846). */
-export interface GitHubProofs { lapsed(principal: string): boolean; renewIfLapsed(principal: string): Promise<boolean> }
+export interface GitHubProofs {
+  lapsed(principal: string, options?: { confined?: boolean }): boolean;
+  renewIfLapsed(principal: string, options?: { confined?: boolean }): Promise<boolean>;
+  syncPrincipalFromCache?(principal: string): void;
+}
 export interface ChannelOptions { origin?: string; fetch?: ChannelFetch; longConnections?: boolean; manager?: Manager; githubUrl?: string; github?: () => GitHubProofs | undefined; clock?: () => number; }
 /** Per-group cooldown for minimal system/model failure notices sent to a group chat (at most 1 per category in window). */
 export const GROUP_FAILURE_NOTICE_COOLDOWN_MS = 5 * 60_000;
@@ -558,19 +562,27 @@ export class ChannelService {
    * flight (#846). Resolves when those checks end, or undefined when none is needed. A principal checked here within the last
    * minute is not checked again for every message: a failing GitHub must not slow each one.
    */
-  renewal(principals: Iterable<string>): Promise<void> | undefined {
+  renewal(principals: Iterable<string>, options?: { confined?: boolean }): Promise<void> | undefined {
     const github = this.options.github?.(), now = Date.now(), waits: Promise<void>[] = [];
     if (!github) return;
     for (const [principal, at] of this.renewed) if (now - at >= renewalPause) this.renewed.delete(principal);
     for (const principal of new Set(principals)) {
       let work = this.renewals.get(principal);
-      if (!work && !this.renewed.has(principal) && github.lapsed(principal)) {
-        work = github.renewIfLapsed(principal).then(() => {}, () => {}).finally(() => { this.renewals.delete(principal); this.renewed.set(principal, Date.now()); });
+      if (!work && !this.renewed.has(principal) && github.lapsed(principal, options)) {
+        work = github.renewIfLapsed(principal, options).then(() => {}, () => {}).finally(() => { this.renewals.delete(principal); this.renewed.set(principal, Date.now()); });
         this.renewals.set(principal, work);
       }
       if (work) waits.push(work);
     }
     return waits.length ? Promise.all(waits).then(() => {}) : undefined;
+  }
+  /** Reconciles one principal's GitHub-derived grants synchronously from the warm local member cache when available. */
+  syncPrincipalFromCache(principal: string): void {
+    this.options.github?.()?.syncPrincipalFromCache?.(principal);
+  }
+  /** Whether a principal's GitHub proof needs renewal before relying on derived grants. */
+  proofLapsed(principal: string, options?: { confined?: boolean }): boolean {
+    return Boolean(this.options.github?.()?.lapsed(principal, options));
   }
   /** A private chat's owner, with the authority the chat's app lets them use (see actor), for work without a live message. */
   personalActor(principal: string, chat: Row, channel: ActorContext['channel']): ActorContext {
@@ -903,13 +915,18 @@ export class ChannelService {
     this.store.run("UPDATE channel_inbox SET state='completed' WHERE id=?", row.id);
   }
   private async personalMessage(row:Row,e:ChannelEvent,chat:Row,content:string):Promise<void>{
-    const actor=await this.actor(e);
+    let actor=await this.actor(e);
+    const confined=Boolean(confinedTenant(actor));
     // A lapsed GitHub proof is checked first (#846). The check runs in the background and the message waits in the inbox, so a
     // slow GitHub never holds up other chats; the next tick takes the message again with the grants the check left.
-    const renewal=this.renewal([actor.principal_id]);
+    const renewal=this.renewal([actor.principal_id],{confined});
     if(renewal){
       this.business.set(chat.id,renewal.finally(()=>this.business.delete(chat.id)));
       this.store.run("UPDATE channel_inbox SET state='queued' WHERE id=?",row.id);return;
+    }
+    if(confined&&!this.management.service.projects(actor).length&&!this.proofLapsed(actor.principal_id,{confined:true})){
+      this.syncPrincipalFromCache(actor.principal_id);
+      actor=await this.actor(e);
     }
     this.employees.personalOwner(chat.id,e,actor);
     // Through an organization's app a person without any project there has nothing to manage; one whose GitHub authorization
