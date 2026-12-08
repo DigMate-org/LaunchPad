@@ -113,7 +113,7 @@ test('a write whose proof is pending checks once, concurrent writes share that c
   assert.equal((await write(f, credentials)).status, 403); assert.equal(userReads(f) - sent, 1);
 });
 
-test('the background refresh syncs installation member caches once per installation (0 /user calls), and super admins / explicit delegations stay exempt', async t => {
+test('the background refresh syncs installation member caches once per installation (0 /user calls); super admins keep derived grants while staying exempt on console writes, and explicit delegations stay exempt', async t => {
   const f = await identityFixture(t), { h, state, admin } = f;
   state.owners = [{ id: 42, login: 'owner-a' }];
   state.collaborators = [{ id: 43, login: 'writer-b', role_name: 'write' }, { id: 44, login: 'reader-c', role_name: 'read' }];
@@ -138,17 +138,29 @@ test('the background refresh syncs installation member caches once per installat
   assert.deepEqual(usable(h, C), []);
   assert.ok(usable(h, A).length > 0 && usable(h, B).length > 0);
 
-  // Super administrators and accounts holding independent explicit delegation keep no derived grants and send no OAuth requests.
+  // Super administrators with a bound GitHub identity still derive real tenant/project grants from the local member cache
+  // (so org-owned Feishu apps confined via confineActor see their actual GitHub permissions), while console writes stay
+  // exempt from OAuth checks. Non-super-admin accounts with independent explicit delegation keep no derived grants.
   const sessionA = session(h.store, A, a.result.identity_id), sessionB = session(h.store, B, b.result.identity_id);
   h.store.run("UPDATE users SET role='super_admin' WHERE id=?", A);
   assert.equal((await admin('/api/identity/grants', 'POST', { principal_id: B, tenant_id: 'github.com:20', project_id: '201', capabilities: ['tasks.read'] })).status, 201);
+  const superAdminUserReadsBefore = userReads(f, 42);
   await refresh.run();
-  assert.deepEqual(derived(h, A), []); assert.deepEqual(derived(h, B), []);
+  assert.equal(userReads(f, 42), superAdminUserReadsBefore, 'super_admin derived grants refresh from member cache without /user');
+  assert.ok(usable(h, A).length > 0, 'super_admin retains GitHub-derived grants from member cache');
+  assert.deepEqual(derived(h, B), [], 'independent explicit delegation drops derived grants');
+
+  // Even when a super_admin's derived grant is lapsed, unconfined console writes never wait on GitHub.
+  lapse(h, A);
   const sent = state.requests.length;
   assert.equal((await write(f, sessionA, '/api/identity/tenant', 'POST', { tenant_id: null })).status, 201);
   assert.equal((await write(f, sessionB, '/api/identity/tenant', 'POST', { tenant_id: null })).status, 201);
-  await f.identity.reverify(A); await f.identity.reverify(B);
-  assert.equal(state.requests.length, sent);
+  await f.identity.reverify(B);
+  assert.equal(state.requests.length, sent, 'console writes for super_admin/explicit_delegation and reverify for explicit_delegation send 0 requests');
+
+  // Explicit manual reverify for a super_admin refreshes their GitHub-derived grants on demand.
+  await f.identity.reverify(A);
+  assert.ok(usable(h, A).length > 0);
   const reads = installationReads(f);
   state.id = 42; state.login = 'owner-a'; await f.login();
   state.id = 43; state.login = 'writer-b'; await f.login();

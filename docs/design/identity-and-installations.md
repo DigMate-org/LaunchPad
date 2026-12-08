@@ -52,7 +52,7 @@ flowchart LR
 - **纯仓库权限下的成员发现**：在默认无组织 `Members` 权限时，同步器使用只读安装令牌，以 `/repos/{owner}/{repo}/assignees`（真实仓库成员，排除 Public 仓外部陌生人）合并 `/collaborators`，再按已绑定账号查询 `/collaborators/{username}/permission` 定档五级角色（`admin`/`maintain`/`write`/`triage`/`read`），全程利用 `ETag` / `304 Not Modified` 节省配额，并回读 `repository_id` 防止改名/转移串库。
 - **刷新节奏（#1411）**：Webhook、登录和 `scheduleRepositoryMemberSync` 按事件刷新相关安装；每次定时安装同步之后只刷新成员缓存需要刷新的安装（冷、脏、失败到期，或 revision/target/selection 变化），无变化时不发 GitHub 请求；`GitHubRefresh` 启动时和此后每 8 小时做一轮全量 `checkAll` 兜底。因此没有 Webhook 或登录触发时，GitHub 上被移除的协作者最长 8 小时后才失去派生授权。
 - **只读令牌复用（#1411）**：只读安装令牌按账号、安装和权限集缓存在控制面内存（`src/identity/read-tokens.ts`），跨轮复用到剩余不足 15 分钟；GitHub 的 ETag 与令牌绑定，令牌存活期内的条件请求才能得到 `304`。换新令牌或账号凭据变化时吊销旧令牌（仍有同步轮持有时等其释放后吊销），GitHub 返回 401 时丢弃，控制面关闭时全部吊销；提交前仍核对账号凭据未变，变化则整轮作废。
-- **秒级登录与容错**：OAuth 登录命中就绪缓存时直接派生授权并生效；冷启动尚未完成首次同步时登录不阻塞，后台单飞同步并通过 `/api/auth/me` 报告进度。遇到 429/5xx/网络故障时保留上一份已证实缓存并退避，不误撤有效权限。
+- **秒级登录与容错**：OAuth 登录命中就绪缓存时直接派生授权并生效；冷启动尚未完成首次同步时登录不阻塞，后台单飞同步并通过 `/api/auth/me` 报告进度。遇到 429/5xx/网络故障时保留上一份已证实缓存并退避，不误撤有效权限。非超级管理员若持有独立显式委派（非 `project_delegation`），豁免 GitHub 校验并清理 `github_derived` 授权；已绑定 GitHub 身份的超级管理员在平台级控制台写操作与全平台入口继续免于阻塞式 OAuth 核验，但仍从本地成员缓存正常派生自身在各组织/仓库的真实 `github_derived` 授权，供组织专属飞书应用经 `confineActor` 剥离平台权限后按实际组织权限降级生效。
 - **Webhook 联动撤权**：`github_app_authorization.revoked`（严格按当前生效的登录配置隔离，仅对当前作为登录认证源的平台共享 GitHub App 生效，组织专属 App、无关 App 及独立 OAuth App 模式下的 GitHub App 事件不会误伤现有登录会话）、`member.removed`、`organization.member_removed` 立即挂起/撤销对应身份与派生授权并触发缓存刷新。
 
 ## 4. 统一授权与授权版本（`ActorContext`）

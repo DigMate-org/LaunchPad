@@ -20,8 +20,9 @@ export const fullRefreshInterval = 8 * 3600_000;
  * Refreshes the local repository-collaborator and installation-owner caches (#1158).
  * Work scales with active installations rather than signed-in users: each installation reuses a cached read-only installation
  * token while it lives (#1411) and sends `If-None-Match` (`304 Not Modified` costs zero quota), then recomputes `scoped_grants`
- * for every bound GitHub account (console sessions, Feishu users and group-binding grantors alike). Super administrators and
- * principals holding independent explicit delegation remain exempt. Rate limits pause the refresh until GitHub's reset.
+ * for every bound GitHub account (console sessions, Feishu users, group-binding grantors, and super administrators
+ * whose confined organization apps rely on tenant-scoped grants). Non-super-admin principals holding independent
+ * explicit delegation remain exempt. Rate limits pause the refresh until GitHub's reset.
  *
  * `run` is the full round: on start and then every eight hours it revalidates every installation, which is how a collaborator
  * removed on GitHub without a webhook loses the derived grants. `runChanged` follows each periodic installation sync and only

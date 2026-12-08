@@ -65,7 +65,7 @@ flowchart LR
 - **入站消息解析**：`FeishuAdapter` 负责回调验签、解密和历史拉取。`feishu-message-format.ts` 解析正文和提及，供实时消息与历史记录共用。
 - **连接归属与传输安全**：
   - 支持全平台应用与组织专属应用（`owner_tenant` 不可变）；非超级管理员仅允许配置「企业自建 + SDK 长连接」（防 HTTP Verification Token / Encrypt Key 持有者伪造用户消息）。
-  - 组织专属应用经 `confineActor` 强制隔离：群范围只能选本组织仓库，经其绑定的私聊身份仅在本组织内有效。
+  - 组织专属应用经 `confineActor` 强制隔离：群范围只能选本组织仓库，经其绑定的私聊身份仅在本组织内有效（平台超级管理员亦剥离 `platform` 权限，仅按其在该组织内实际持有的租户/仓库授权及 GitHub 派生授权降级生效；受限私聊与私聊定时回合按需从本地成员缓存同步或触发一次 GitHub 证明续期）。
   - 所有应用权限集中在 `src/channels/feishu.ts` 的 `FEISHU_SCOPES` 单源声明，统一驱动导入 JSON 与自动权限巡检。
 - **群绑定权限交集与围栏**：
   - 创建页通过 `GET /api/channels/service-bindings/candidates` 按页核验未绑定群。控制面先按连接、个人绑定有效性和组织配置权限筛选，再复用飞书群成员核验，按 `open_id` 和 `tenant_key` 匹配。每次只核验一批，单批最多四个群。普通列表只读本地数据，候选资格只用于创建页。保存时重新校验个人绑定、飞书成员和所选范围，群名刷新与会话读取继续检查会话权限。
