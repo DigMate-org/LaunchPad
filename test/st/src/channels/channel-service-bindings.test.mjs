@@ -533,7 +533,8 @@ test('a disabled binding stops answering and history import; a binding without a
   const noModel = await post(h, f.id, groupMessage('还在吗？'));
   const failed = await done(f, noModel);
   assert.deepEqual([failed.state, failed.error], ['failed', 'channel_service_model_not_configured']);
-  await until(() => f.wire.sent.find(s => JSON.stringify(s.content).includes('尚未配置模型') && JSON.stringify(s.content).includes('个人设置 → 飞书绑定')));
+  await until(() => f.wire.sent.find(s => s.receive_id === 'oc_group' && JSON.stringify(s.content).includes('暂时遇到服务异常未能回复')));
+  assert.ok(!f.wire.sent.some(s => s.receive_id === 'oc_group' && JSON.stringify(s.content).includes('个人设置 → 飞书绑定')));
   const disabled = await f.admin('/api/channels/chats/' + chat.id + '/service-binding', 'PUT', { enabled: false, expected_revision: 1 });
   assert.equal(disabled.value.state, 'disabled');
   const binding = h.store.get('SELECT * FROM channel_service_bindings');
@@ -1154,7 +1155,8 @@ test('organization scope refuses restricted shared models when empty and pauses 
   const failedTurn = await done(f, await post(h, f.id, groupMessage('新仓库加入后提问')));
   assert.deepEqual([failedTurn.state, failedTurn.error], ['failed', 'channel_service_model_unavailable']);
   assert.equal(f.requests.length, callsBefore, 'group fails closed without calling the model when a new org repo lacks model grant');
-  await until(() => f.wire.sent.find(s => JSON.stringify(s.content).includes('模型不可用') && JSON.stringify(s.content).includes('fixture/project-103')));
+  await until(() => f.wire.sent.find(s => s.receive_id === 'oc_group' && JSON.stringify(s.content).includes('暂时遇到服务异常未能回复')));
+  assert.ok(!f.wire.sent.some(s => s.receive_id === 'oc_group' && JSON.stringify(s.content).includes('fixture/project-103')));
 });
 
 test('deleteProjectRecords clears group binding model_id, bumps revision and writes model_cleared audit (#1249)', async t => {
@@ -1235,7 +1237,8 @@ test('a group may only use a model every project in its scope has: saves and eac
   const row = await done(f, await post(h, f.id, groupMessage('第二次提问')));
   assert.deepEqual([row.state, row.error], ['failed', 'channel_service_model_unavailable']);
   assert.equal(f.requests.length, before, 'never another model');
-  await until(() => f.wire.sent.find(s => JSON.stringify(s.content).includes('模型不可用') && JSON.stringify(s.content).includes(repo(101))));
+  await until(() => f.wire.sent.find(s => s.receive_id === 'oc_group' && JSON.stringify(s.content).includes('暂时遇到服务异常未能回复')));
+  assert.ok(!f.wire.sent.some(s => s.receive_id === 'oc_group' && JSON.stringify(s.content).includes(repo(101))));
   const view = (await f.admin('/api/channels/service-bindings')).value.bindings[0];
   assert.deepEqual([view.state, view.error, view.model_gaps], ['paused', 'channel_service_model_unavailable', [repo(101)]]);
 });

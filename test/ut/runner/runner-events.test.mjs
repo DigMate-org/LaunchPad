@@ -115,11 +115,11 @@ test('review file tools can update project notes but refuse repository writes',a
 
 // A model turn can end without the finishing call (an empty or failed reply, or prose). The runner asks the same session
 // to continue, keeping its work, and fails with agent_finish_missing only after a bounded number of tries.
-async function finishRun(t,{calls,env}){
+async function finishRun(t,{calls,env,configExtra={}}){
   const base=await mkdtemp(join(tmpdir(),'pi-finish-')),id=randomWorkspaceId(),root=join(base,id),dir=join(root,'agent');
   await mkdir(dir,{recursive:true});await mkdir(join(root,'repo'));t.after(()=>rm(base,{recursive:true,force:true}));
   await writeFile(join(dir,'input.json'),JSON.stringify({model_transport:'gateway',workspace_id:id,system:'Review fixture',capabilities:workspaceProfile('review.issue',{}).capabilities,prompt:JSON.stringify(calls),
-    tools:['read_file','finish_review'].map(name=>({function:{name,parameters:{type:'object'}}}))}));
+    tools:['read_file','finish_review'].map(name=>({function:{name,parameters:{type:'object'}}})),...configExtra}));
   await writeFile(join(root,'repo','README.md'),'fixture');
   const entry=pathToFileURL(resolve('runner/pi-entry.mjs')).href,fixture=pathToFileURL(resolve('test/fixtures/pi-session.mjs')).href,hook=join(base,'hooks.mjs');
   await writeFile(hook,`import {registerHooks} from 'node:module';registerHooks({resolve(specifier,context,next){if(specifier==='@earendil-works/pi-coding-agent'||context.parentURL===${JSON.stringify(entry)}&&specifier==='./workspace.mjs')return {url:${JSON.stringify(fixture)},shortCircuit:true};return next(specifier,context);}});`);
@@ -162,6 +162,31 @@ test('a session that never finishes after a failed model reply names that error'
   const failed={type:'message_end',message:{role:'assistant',stopReason:'error',errorMessage:'429 rate limit reached',content:[]}};
   const {state}=await finishRun(t,{calls:[{event:failed}],env:{BOT_FIXTURE_LAST_TEXT:''}});
   assert.equal(state.error,'agent_finish_missing');assert.match(state.detail,/ended 4 turns without calling finish_review\. Last model error: 429 rate limit reached/);
+});
+
+test('a conversational turn (accept_turn_result) fails with redacted detail on stopReason=error instead of returning empty completed',async t=>{
+  const secret='runner-secret-token-422';
+  const failed={type:'message_end',message:{role:'assistant',stopReason:'error',errorMessage:`422 model not found: deepseek-flash (${secret})`,content:[]}};
+  const {state}=await finishRun(t,{
+    calls:[{event:failed}],
+    env:{BOT_FIXTURE_LAST_TEXT:''},
+    configExtra:{accept_turn_result:true,finish_tools:[],run_token:secret},
+  });
+  assert.equal(state.state,'failed');
+  assert.equal(state.error,'model_response_invalid');
+  assert.match(state.detail,/422 model not found: deepseek-flash \(\[REDACTED\]\)/);
+  assert.ok(!state.detail.includes(secret));
+
+  // Normal empty response (stopReason !== 'error') still returns completed with empty text so the caller decides.
+  const emptyNormal={type:'message_end',message:{role:'assistant',stopReason:'stop',content:[]}};
+  const normal=await finishRun(t,{
+    calls:[{event:emptyNormal}],
+    env:{BOT_FIXTURE_LAST_TEXT:''},
+    configExtra:{accept_turn_result:true,finish_tools:[]},
+  });
+  assert.equal(normal.state.state,'completed');
+  assert.equal(normal.state.result.harness_turn,true);
+  assert.equal(normal.state.result.text,'');
 });
 
 test('a JSON answer written as text still finishes the session without asking it to continue',async t=>{

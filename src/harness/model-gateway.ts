@@ -101,9 +101,9 @@ export interface ModelGatewaySessionOptions {
   /** Optional post-response hook (used by Pi to screen denied tool calls across all protocols). */
   onResponseComplete?: (summary: PassthroughResponseSummary, tap: PassthroughTap, isSubagent: boolean, isCompaction: boolean) => void;
   /** Optional hook when an upstream HTTP status should also raise a control-plane session fault (e.g. Pi 401/403). */
-  onUpstreamHttpError?: (status: number, detail: string) => void;
+  onUpstreamHttpError?: (status: number, detail: string, isSubagent: boolean, isCompaction: boolean) => void;
   /** Optional hook when an upstream request fails with a transport or timeout error before completing. */
-  onUpstreamTransportError?: (reason: string) => void;
+  onUpstreamTransportError?: (reason: string, isSubagent: boolean, isCompaction: boolean) => void;
   /** Optional callback for fatal control-plane errors raised inside a request handler. */
   onSessionFault?: (error: TaskError) => void;
   /**
@@ -703,6 +703,9 @@ function createRegisteredSession(options: ModelGatewaySessionOptions): Registere
       }
     };
 
+    const isSubagent = req.headers['x-bot-subagent'] === '1';
+    const isCompaction = req.headers['x-bot-compaction'] === '1';
+
     const work = (async () => {
       try {
         try {
@@ -773,8 +776,6 @@ function createRegisteredSession(options: ModelGatewaySessionOptions): Registere
           return;
         }
 
-        const isSubagent = req.headers['x-bot-subagent'] === '1';
-        const isCompaction = req.headers['x-bot-compaction'] === '1';
         // Safe shutdown (#1463): a main-session request while the run should pause is its boundary. A sub-agent's session
         // lives in memory, so its requests go on and the main session pauses after its tool returns. A frozen session
         // holds everything. The held request is never forwarded or recorded; it ends with the session, after the agent
@@ -1006,7 +1007,7 @@ function createRegisteredSession(options: ModelGatewaySessionOptions): Registere
           if (retryAfter) errHeaders['retry-after'] = retryAfter;
           const errBody = rawErr || formatErrorPayload(endpoint, 'api_error', `upstream_http_${upstream.status}`);
           sendJson(res, upstream.status, errBody, errHeaders);
-          onUpstreamHttpError?.(upstream.status, extractUpstreamErrorMessage(parsedErr) || rawErr.slice(0, 300));
+          onUpstreamHttpError?.(upstream.status, extractUpstreamErrorMessage(parsedErr) || rawErr.slice(0, 300), isSubagent, isCompaction);
           return;
         }
 
@@ -1173,7 +1174,7 @@ function createRegisteredSession(options: ModelGatewaySessionOptions): Registere
           const transportReason = isTimeout
             ? `连续 ${Math.round(timing.idleMs / 1000)} 秒没有响应`
             : networkReason(err, timing.idleMs);
-          onUpstreamTransportError?.(transportReason);
+          onUpstreamTransportError?.(transportReason, isSubagent, isCompaction);
         }
         // A frozen session (#1463) tells the agent nothing: it is being stopped at its safe point.
         if (!clientClosed && !frozen && !res.writableEnded && !res.destroyed) {
