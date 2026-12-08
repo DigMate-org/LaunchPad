@@ -427,7 +427,7 @@ export const commands: Record<string, { capability: string; arguments: Json; des
   'actions_schedule_guard.scan': {
     capability: 'schedules.manage',
     arguments: obj({}),
-    description: '立即从项目可信默认分支扫描 .github/workflows/*.yml 中的 on.schedule 定时工作流，刷新 workflow_dispatch / 必填 inputs / concurrency 就绪状态与前置权限体检。',
+    description: '立即从项目可信默认分支扫描 .github/workflows/*.yml 中的 on.schedule 定时工作流，刷新 workflow_dispatch、必填 inputs、schedule 与无参 workflow_dispatch 事件分支一致性（event_branch_mismatch）、concurrency 就绪状态与前置权限体检。',
   },
   ...schedulingCommands,
 };

@@ -2,13 +2,15 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
-import { generateKeyPairSync, randomUUID } from 'node:crypto';
+import { generateKeyPairSync, randomBytes, randomUUID } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { harness, setup, account, repository } from '../../../fixtures/helpers.mjs';
 import { ActionsScheduleGuard } from '../../../../dist/actions/schedule-guard.js';
+import { actionsScheduleGuardStorage } from '../../../../dist/actions/schedule-guard-storage.js';
+import { Store } from '../../../../dist/storage/database.js';
 import { GitCache } from '../../../../dist/agent/git-cache.js';
 import { appEvents } from '../../../../dist/github/client.js';
 import { deleteProjectRecords } from '../../../../dist/projects/removal.js';
@@ -957,4 +959,196 @@ test('schedule guard fallback runs seamlessly trigger downstream workflow_run/wo
   assert.equal(f.h.store.get('SELECT count(*) n FROM tasks').n, 2, 'AI task rerun must still be blocked against self-recursion');
   const skipped = f.h.store.get("SELECT status FROM project_event_trigger_runs WHERE dedup_key='workflow_job:88103'");
   assert.equal(skipped?.status, 'skipped_bot_dispatched');
+});
+
+test('auto-skips event_branch_mismatch workflows for both fallback dispatch and late-schedule cancellation, while keeping aligned nightly ready', async t => {
+  const alignedNightly = `name: Aligned Nightly
+on:
+  schedule:
+    - cron: '0 2 * * *'
+  workflow_dispatch:
+    inputs:
+      skip_st:
+        type: boolean
+        default: false
+      receipt:
+        type: string
+        default: ''
+concurrency:
+  group: nightly-\${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  case-review:
+    if: github.event_name == 'workflow_dispatch' && inputs.receipt != ''
+    runs-on: ubuntu-latest
+  st:
+    if: vars.ENABLE_ST == 'true' && (github.event_name != 'workflow_dispatch' || inputs.skip_st != true) && inputs.receipt == ''
+    runs-on: ubuntu-latest
+`;
+  const divergentCiOps = `name: CI Operations
+on:
+  schedule:
+    - cron: '0 2 * * *'
+  workflow_dispatch:
+    inputs:
+      rehearse_merge:
+        type: boolean
+        default: false
+      pr_number:
+        type: string
+        required: false
+jobs:
+  arkts-lint:
+    name: 2 · ArkTS Lint
+    if: \${{ github.event_name == 'workflow_dispatch' && !inputs.rehearse_merge && inputs.pr_number == '' }}
+    runs-on: ubuntu-latest
+  automation-limits-audit:
+    name: Automation Limits periodic audit
+    if: \${{ github.event_name == 'schedule' && vars.DM_CI_AUTOMATION_LIMITS_ENABLED == 'true' }}
+    runs-on: ubuntu-latest
+`;
+  const divergentBench = `name: Bench
+on:
+  schedule:
+    - cron: '0 2 * * *'
+  workflow_dispatch:
+    inputs:
+      profile:
+        type: choice
+        default: pi-bench
+jobs:
+  bench:
+    if: github.event_name != 'schedule' && inputs.profile != 'gaia-main'
+    runs-on: ubuntu-latest
+  gaia-main:
+    if: github.repository == 'org/repo' && (inputs.profile == 'gaia-main' || github.event_name == 'schedule')
+    runs-on: ubuntu-latest
+`;
+
+  const f = await createGuardFixture(t, {
+    ceiling: 'issue',
+    startMs: Date.parse('2026-12-08T01:50:00.000Z'),
+    filesBySha: {
+      [SHA_A]: {
+        '.github/workflows/nightly.yml': alignedNightly,
+        '.github/workflows/ci-operations.yml': divergentCiOps,
+        '.github/workflows/bench.yml': divergentBench,
+      },
+    },
+  });
+
+  await f.guard.tick();
+  const view = await f.query('get_actions_schedule_guard');
+  assert.equal(view.summary.total_workflows, 3);
+  assert.equal(view.summary.ready_workflows, 1);
+  assert.equal(view.summary.ineligible_workflows, 2);
+
+  const byPath = Object.fromEntries(view.workflows.map(w => [w.workflow_path, w]));
+  assert.equal(byPath['.github/workflows/nightly.yml'].readiness, 'ready');
+  assert.deepEqual(byPath['.github/workflows/nightly.yml'].event_branch_mismatch_jobs, []);
+
+  assert.equal(byPath['.github/workflows/ci-operations.yml'].readiness, 'event_branch_mismatch');
+  assert.deepEqual(byPath['.github/workflows/ci-operations.yml'].event_branch_mismatch_jobs, [
+    { job_id: 'arkts-lint', job_name: '2 · ArkTS Lint', kind: 'dispatch_only' },
+    { job_id: 'automation-limits-audit', job_name: 'Automation Limits periodic audit', kind: 'schedule_only' },
+  ]);
+  assert.ok(byPath['.github/workflows/ci-operations.yml'].recommendations.some(r => r.code === 'event_branch_mismatch'));
+
+  assert.equal(byPath['.github/workflows/bench.yml'].readiness, 'event_branch_mismatch');
+  assert.deepEqual(byPath['.github/workflows/bench.yml'].event_branch_mismatch_jobs, [
+    { job_id: 'bench', job_name: 'bench', kind: 'dispatch_only' },
+    { job_id: 'gaia-main', job_name: 'gaia-main', kind: 'schedule_only' },
+  ]);
+
+  // Past 15m grace window -> ONLY aligned nightly.yml is fallback-dispatched!
+  f.setNow(Date.parse('2026-12-08T02:16:00.000Z'));
+  await f.guard.tick();
+  assert.deepEqual(f.state.dispatches.map(d => d.workflow), ['nightly.yml']);
+
+  // Even if a pre-upgrade dispatched row existed for ci-operations.yml, a real schedule webhook must NEVER be cancelled.
+  f.h.store.run(
+    `INSERT INTO actions_schedule_guard_dispatches
+      (id, repository_id, workflow_path, workflow_basename, default_branch, cycle_key,
+       cycle_at_ms, next_cycle_at_ms, grace_minutes, state, reason, dispatch_run_id,
+       dispatched_at_ms, dispatched_at, created_at, updated_at)
+     VALUES ('asgd_legacy_ops', '101', '.github/workflows/ci-operations.yml', 'ci-operations.yml', 'main', '2026-12-08T02:00:00.000Z',
+             ?, ?, 15, 'dispatched', 'delayed_schedule_fallback', 6001, ?, '2026-12-08T02:15:00.000Z', '2026-12-08T02:15:00.000Z', '2026-12-08T02:15:00.000Z')`,
+    Date.parse('2026-12-08T02:00:00.000Z'),
+    Date.parse('2026-12-09T02:00:00.000Z'),
+    Date.parse('2026-12-08T02:15:00.000Z'),
+  );
+  f.state.runs.push(
+    { id: 6001, workflow_basename: 'ci-operations.yml', head_branch: 'main', event: 'workflow_dispatch', status: 'completed', conclusion: 'success', created_at: '2026-12-08T02:15:02.000Z' },
+    { id: 6002, workflow_basename: 'ci-operations.yml', head_branch: 'main', event: 'schedule', status: 'queued', conclusion: null, created_at: '2026-12-08T02:20:00.000Z' },
+  );
+  await f.deliverHook('workflow_run', {
+    action: 'requested',
+    repository: { id: 101, default_branch: 'main' },
+    workflow: { path: '.github/workflows/ci-operations.yml', name: 'CI Operations' },
+    workflow_run: f.state.runs.find(r => r.id === 6002),
+  });
+  await f.guard.tick();
+  assert.deepEqual(f.state.cancels, [], 'event_branch_mismatch workflow must never cancel native schedule runs');
+});
+
+test('upgrading legacy actions_schedule_guard_workflows schema adds event_branch_mismatch_jobs_json and triggers immediate rescan', t => {
+  const store = new Store(':memory:', randomBytes(32));
+  t.after(() => store.close());
+  store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','fixture','github_app','1','{}','now')");
+  store.run("INSERT INTO repositories VALUES('101','fixture/repo','o','a')");
+
+  // Simulate legacy pre-migration tables without event_branch_mismatch_jobs_json.
+  store.db.exec('DROP TABLE IF EXISTS actions_schedule_guard_cancels; DROP TABLE IF EXISTS actions_schedule_guard_dispatches; DROP TABLE IF EXISTS actions_schedule_guard_workflows; DROP TABLE IF EXISTS actions_schedule_guard_state;');
+  store.db.exec(`
+    CREATE TABLE actions_schedule_guard_state(
+      repository_id TEXT PRIMARY KEY REFERENCES repositories(id) ON DELETE CASCADE,
+      activated_at_ms INTEGER NOT NULL,
+      default_branch TEXT,
+      last_scanned_sha TEXT,
+      last_scanned_at_ms INTEGER NOT NULL DEFAULT 0,
+      next_scan_at_ms INTEGER NOT NULL DEFAULT 0,
+      scan_needed INTEGER NOT NULL DEFAULT 1,
+      account_type TEXT,
+      actions_permission TEXT,
+      contents_permission TEXT,
+      has_workflow_run_webhook INTEGER,
+      has_push_webhook INTEGER,
+      last_error TEXT,
+      lease TEXT,
+      lease_until INTEGER NOT NULL DEFAULT 0,
+      updated_at TEXT NOT NULL
+    );
+    CREATE TABLE actions_schedule_guard_workflows(
+      repository_id TEXT NOT NULL REFERENCES repositories(id) ON DELETE CASCADE,
+      workflow_path TEXT NOT NULL,
+      workflow_basename TEXT NOT NULL,
+      workflow_name TEXT NOT NULL,
+      crons_json TEXT NOT NULL,
+      invalid_crons_json TEXT NOT NULL DEFAULT '[]',
+      has_workflow_dispatch INTEGER NOT NULL DEFAULT 0,
+      required_inputs_missing_default_json TEXT NOT NULL DEFAULT '[]',
+      has_concurrency INTEGER NOT NULL DEFAULT 0,
+      concurrency_group TEXT,
+      cancel_in_progress TEXT NOT NULL DEFAULT 'unset',
+      has_schedule_guard INTEGER NOT NULL DEFAULT 0,
+      parse_error TEXT,
+      first_seen_at_ms INTEGER NOT NULL,
+      last_seen_sha TEXT,
+      updated_at TEXT NOT NULL,
+      PRIMARY KEY(repository_id, workflow_path)
+    );
+  `);
+  store.run(
+    "INSERT INTO actions_schedule_guard_state(repository_id, activated_at_ms, default_branch, last_scanned_sha, last_scanned_at_ms, next_scan_at_ms, scan_needed, updated_at) VALUES('101', 1000, 'main', ?, 2000, 999999999, 0, 'now')",
+    SHA_A,
+  );
+
+  actionsScheduleGuardStorage(store);
+
+  const cols = store.all('PRAGMA table_info(actions_schedule_guard_workflows)').map(c => c.name);
+  assert.ok(cols.includes('event_branch_mismatch_jobs_json'));
+  const migratedState = store.get("SELECT scan_needed, last_scanned_sha, next_scan_at_ms FROM actions_schedule_guard_state WHERE repository_id='101'");
+  assert.equal(migratedState.scan_needed, 1);
+  assert.equal(migratedState.last_scanned_sha, null);
+  assert.equal(migratedState.next_scan_at_ms, 0);
 });
