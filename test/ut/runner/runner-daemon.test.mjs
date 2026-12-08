@@ -4,7 +4,7 @@ import http from 'node:http';
 import { randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, relative } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { RunnerClient } from '../../../manager/runner-client.mjs';
 import { commandLimit, runnerRequestLimit } from '../../../runner/command-policy.mjs';
@@ -40,7 +40,9 @@ async function startLocalDaemon(t, opts = {}) {
     tokenFile = join(sockDir, '.token');
     writeFileSync(tokenFile, token + '\n', { mode: 0o640 });
   }
-  const socketPath = opts.socketPath === null ? null : join(sockDir, 'r.sock');
+  // The daemon and test clients share a working directory. A relative address keeps the socket
+  // inside the test set's TMPDIR without including the worktree prefix in sun_path.
+  const socketPath = opts.socketPath === null ? null : relative(process.cwd(), join(sockDir, 'r.sock'));
   const daemon = await startRunnerDaemon({
     socketPath,
     listen: opts.listen ?? null,
