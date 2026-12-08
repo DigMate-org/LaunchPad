@@ -13,6 +13,7 @@ import { concurrencyValue, defaultConcurrency } from './settings.js';
 import { setDeliveryGates } from '../tasks/grants.js';
 import { policyView, roleBoard, roleConcurrency, roleConcurrencyValue } from '../roles/board.js';
 import { activateActions } from '../actions/storage.js';
+import { requestScheduleGuardScan } from '../actions/schedule-guard-storage.js';
 import { authorize, listEffectiveProjectAccess, listEffectiveScopes } from '../identity/authorization.js';
 import { isCeiling, legacySwitchCeiling, projectCeiling, setCeiling, type Ceiling } from '../projects/ceiling.js';
 import { autoMergePolicy, directBranchWrites, isAutoMergePolicy } from '../github/merge-policy.js';
@@ -404,6 +405,7 @@ export function updatePolicy(store:Store,user:Actor,id:string,body:Json):Json {
           if (body.actions_failures_enabled && !previous.actions_failures_enabled) activateActions(store, id);
         }
         store.run('UPDATE policies SET model_id=?,enabled=? WHERE repository_id=?', model, body.enabled === undefined ? previous.enabled : Number(body.enabled), id);
+        if (body.enabled === true && !previous.enabled) requestScheduleGuardScan(store, id, Date.now(), true);
         setCeiling(store, id, ceiling, user.id);
         // Delivery gates are project policy (#814): independent QA before a PR is on unless the project turns it off.
         if (body.delivery_gates !== undefined) setDeliveryGates(store, id, body.delivery_gates, user.id);

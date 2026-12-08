@@ -31,6 +31,10 @@ import {
   CARETAKING_LINK_SOURCES,
 } from '../caretaking/types.js';
 import { CARETAKING_MANAGEMENT_QUERIES } from '../caretaking/management.js';
+import {
+  ACTIONS_SCHEDULE_GUARD_DEFAULTS,
+  ACTIONS_SCHEDULE_GUARD_MANAGEMENT_QUERIES,
+} from '../actions/schedule-guard-storage.js';
 
 export { str, obj } from './catalog-base.js';
 const bool = { type: 'boolean' }, integer = { type: 'integer', minimum: 0 };
@@ -400,10 +404,35 @@ export const commands: Record<string, { capability: string; arguments: Json; des
       description: '显式' + action + '项目事件触发 AI 任务规则。',
     },
   ])),
+  'actions_schedule_guard.update': {
+    capability: 'schedules.manage',
+    arguments: obj({
+      enabled: bool,
+      grace_minutes: {
+        type: 'integer',
+        minimum: ACTIONS_SCHEDULE_GUARD_DEFAULTS.min_grace_minutes,
+        maximum: ACTIONS_SCHEDULE_GUARD_DEFAULTS.max_grace_minutes,
+      },
+      cancel_late_duplicate: bool,
+      excluded_workflows: {
+        type: 'array',
+        maxItems: ACTIONS_SCHEDULE_GUARD_DEFAULTS.max_excluded_workflows,
+        items: { ...str, maxLength: 220 },
+      },
+      exclude_workflow: { ...str, maxLength: 220 },
+      include_workflow: { ...str, maxLength: 220 },
+    }),
+    description: '更新项目「定时 GitHub Actions 延迟兜底触发」配置：开关总控、延迟宽限分钟数（默认 15）、迟到重复 schedule 安全自动取消开关，以及按黑名单排除或恢复单条 workflow。',
+  },
+  'actions_schedule_guard.scan': {
+    capability: 'schedules.manage',
+    arguments: obj({}),
+    description: '立即从项目可信默认分支扫描 .github/workflows/*.yml 中的 on.schedule 定时工作流，刷新 workflow_dispatch / 必填 inputs / concurrency 就绪状态与前置权限体检。',
+  },
   ...schedulingCommands,
 };
 export const schedulingQueries = ['list_schedules','list_subscriptions','list_occurrences','list_notification_deliveries','list_schedule_audit','list_schedule_destinations','preview_schedule','preview_subscription','list_schedule_migrations'];
-export const queries = ['list_projects','list_tasks','get_task','get_effective_config','list_skills','get_skill','list_skill_versions','get_usage','list_audit','get_capabilities','search_knowledge','read_knowledge','knowledge_versions','get_computer_defaults','get_environment','list_precompiled_images','list_project_secrets',...BOARD_MANAGEMENT_QUERIES, ...CARETAKING_MANAGEMENT_QUERIES, ...EVENT_TRIGGER_MANAGEMENT_QUERIES, ...schedulingQueries] as const;
+export const queries = ['list_projects','list_tasks','get_task','get_effective_config','list_skills','get_skill','list_skill_versions','get_usage','list_audit','get_capabilities','search_knowledge','read_knowledge','knowledge_versions','get_computer_defaults','get_environment','list_precompiled_images','list_project_secrets',...BOARD_MANAGEMENT_QUERIES, ...CARETAKING_MANAGEMENT_QUERIES, ...EVENT_TRIGGER_MANAGEMENT_QUERIES, ...ACTIONS_SCHEDULE_GUARD_MANAGEMENT_QUERIES, ...schedulingQueries] as const;
 export const querySchema = obj({ operation: { type:'string', enum: queries }, target: obj({ project_id: str, task_id: str }), arguments: obj({ offset: integer, limit: { type:'integer',minimum:1,maximum:100 }, section: { type:'string',enum:['detail','logs','runs','events','roles','source'] }, source: str, query: str, id:str, path: { type:'string', minLength:1, maxLength: BOARD_SCRIPTS_LIMITS.max_path_length }, prefix: { type:'string', maxLength: BOARD_DATA_LIMITS.max_path_length }, goal_id: { ...str, maxLength: 120 }, run_id: { ...str, maxLength: 120 }, trigger_id: { ...str, maxLength: 120 }, status: { type:'string', enum: [...CARETAKING_GOAL_STATUSES] }, kind: { type:'string', enum: [...CARETAKING_GOAL_KINDS] }, slug: { ...str, maxLength: BOARD_EXTENSION_LIMITS.slug_max_length }, environment: { ...str, maxLength: 64 }, revision:{type:'integer',minimum:1}, version:{type:'integer',minimum:1}, origin:{type:'string',enum:['builtin','repository','console']}, include_builtin:bool, include_content:bool, include_files:bool, baseline:str, plan: planSchema, subscription: subscriptionSchema, schedule_id: str }) }, ['operation','target','arguments']);
 export const commandSchema = obj({ operation: { type:'string',enum:Object.keys(commands) }, target: targetSchema, arguments: { type:'object' }, expected_revision: str,
   idempotency_key: { ...str,maxLength:240 }, source_conversation: { ...str,maxLength:240 }, source_message: { ...str,maxLength:240 } }, ['operation','target','arguments','expected_revision','idempotency_key','source_conversation','source_message']);

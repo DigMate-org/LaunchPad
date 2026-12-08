@@ -44,3 +44,24 @@
   - `ingestBoardDataViaOidc`（OIDC 上传）与 `executeTaskBoardDataWrite`（AI 任务写看板）在写入成功后同步调用 `evaluateBoardDataUploadedTriggers`（去重键 `board_data:<upload_id>`），且若写入任务的来源触发器与目标规则相同则无条件按 `skipped_bot_dispatched`（`self_trigger`）拦截防自递归。
 - **反自递归台账（`bot_workflow_dispatches`）**：`executeTaskWorkflowDispatch`（受控 `dispatch_workflow` 工具）与 `github_write` 的 `workflow_dispatch` 路径共用 `recordBotWorkflowDispatch` 落库记录 `(repository_id, task_id, key, workflow, ref, run_id, dispatched_at)`；调用 GitHub dispatch API 时请求 `return_run_details: true`，若 GitHub 返回 204 无 `workflow_run_id`，则只读反查近期匹配 `workflow_dispatch` 运行补填 `run_id`。后续 Webhook 到达时 `matchBotDispatchedWebhook` 先按精确 `run_id` 命中，再在紧缩窗口内按 `(workflow, head_branch, event='workflow_dispatch', actor_is_bot)` 补关联并回填 `run_id`，确保 `exclude_bot_dispatched: true` 精确跳过 bot 重跑而不误伤人类手动 `workflow_dispatch`。
 - **事务内原子建任务与多轮等待衔接**：命中规则后在事务内复验服务身份有效权限，随后直接插入 `kind='task.request'` 通用任务、写入 `task_authorizations`（关联服务主体 `tasks.write`）、授予 `task_write_grants` 并把结构化 `trigger` 事实与不可变 `workflow_dispatch_policy` / `board_data_rule_ids` 写入 `task.input`，事务提交后回调唤醒 `TaskEngine.tick()`。任务内可通过增强后的 `subscribe_event`（新增可选 `job_name`、`trigger_event` 与 `created_after` 过滤，含 15 秒时钟漂移容差）在每次 `dispatch_workflow` 后进入 `waiting_event` 释放执行槽位并在重跑完成时自动唤醒，形成多轮“诊断 → 重跑 → 收敛 → 回写看板”闭环。
+
+
+## 6. 定时 GitHub Actions 延迟自动兜底引擎（`src/actions/schedule-guard*.ts`）
+
+控制面内置独立确定性后台服务 `ActionsScheduleGuard`，零模型调用、零 `manager.check` 任务开销，复用 `GitCache`、`GitHub` 最小权限令牌与 `bot_workflow_dispatches` 防自递归账本：
+
+- **可信默认分支扫描与 YAML 解析（`schedule-guard-parser.ts`）**：
+  - 仅读取默认分支最新提交 SHA（严禁读取外部 PR 或未合入分支）；优先命中控制面本地 `GitCache`（零额外 GitHub API 调用），未命中时回退至固定提交 SHA 的 `GET /contents/.github/workflows?ref=<sha>` + 不可变 `snapshotBlob`，并在提交 SHA 未变时直接短路跳过文件拉取。
+  - 使用 5 段 UTC POSIX Cron 解析器（兼容 `0`/`7` 周日、`JAN-DEC`/`SUN-SAT` 与多 `on.schedule` 合并时间轴），精确计算逻辑周期 `[cycleAt, nextCycleAt)`，并对周期短于宽限期的高频 Cron 按 `now - grace` 连续停摆窗口收敛，防止漏检或风暴补发。
+  - 自动识别 `on.workflow_dispatch`、无默认值的 `required: true` inputs（自动跳过防 422）、顶层 `concurrency.cancel-in-progress`（`false` / `true` / `expression` / `unset`）与仓库侧 `guard` 提示，生成结构化就绪状态与仓库侧推荐建议。
+- **持久化存储与配置版本隔离（`schedule-guard-storage.ts`）**：
+  - `actions_schedule_guard_settings`（默认无行即 `enabled=1, grace_minutes=15, cancel_late_duplicate=1, excluded_workflows=[]`，计入 `ManagementService.revision()` 乐观锁）、`actions_schedule_guard_state`（运行时扫描游标、单写租约、默认分支、权限与 Webhook 快照，不污染配置 revision）、`actions_schedule_guard_workflows`、`actions_schedule_guard_dispatches`（`UNIQUE(repository_id, workflow_path, cycle_key)`）与 `actions_schedule_guard_cancels`（`UNIQUE(repository_id, late_run_id)`）；所有表均纳入 `deleteProjectRecords` 清理清单。
+  - `activated_at_ms` 与 `first_seen_at_ms` 共同构成基线护栏（叠加滞后上限），防止首次启用、开关重开或长期停机恢复时对历史周期产生补发风暴。
+- **确定性补触发与最小权限令牌**：
+  - 常驻读客户端仅请求 `{ metadata: 'read', contents: 'read', actions: 'read' }`；前置条件校验项目启用、总开关开启、项目能力上限达 `issue`（与 `workflow_dispatch` 写档位一致，无需 `develop`）且安装具备 `actions: write`，缺项时仅更新前置体检并静默降级。
+  - 超过宽限期且未见周期内 `schedule` Webhook 记录时，先实时拉取默认分支最近 runs 确认周期内无 `schedule` 运行（含已失败运行，避免与 CI 失败分析冲突）且无 `queued`/`in_progress` 或已 `success` 运行，随后原子写入 `inflight` 账本与 `bot_workflow_dispatches`，按需通过 `github.withPermissions({ actions: 'write' })` 签发短时写令牌调用 `POST /actions/workflows/:file/dispatches`（带 `return_run_details: true`，204 时反查补填 `run_id`）并立即吊销写令牌。
+- **Webhook 衔接与防双杀安全取消**：
+  - `src/app/webhook-processor.ts` 在 Phase B 事务内同步调用 `scheduleGuardWebhook`：默认分支 `push` 涉及 `.github/workflows/` 时标记立即重扫；`workflow_run` 收到 `schedule` 运行时，若归属已补触发周期 `[cycleAt, nextCycleAt)` 且 `runB.id !== runA.id`，入队 `actions_schedule_guard_cancels(decision='pending')` 并唤醒 `ActionsScheduleGuard` 异步核验（正常准点 `schedule` 则直接记为 `schedule_observed`，后续宽限期零 API 调用）。
+  - 异步取消处理器按 fail-closed 顺序执行：① 实时核验 `runB` 仍未完成且同仓、同默认分支、`event === 'schedule'`、严格落入 `[cycleAt, nextCycleAt)`；② 若仓库配置了 `cancel-in-progress: true`/表达式且 `runB` 刚创建则做短时 settle 等待；③ **取消前强制实时回查 `runA`（`GET /actions/runs/:runAId`）**，仅当 `runA.status` 为 `queued`/`in_progress` 或 `completed` 且 `conclusion === 'success'` 时才签发短时 `actions: write` 令牌调用 `POST /actions/runs/:runBId/cancel`；若 `runA` 为 `cancelled`、`failure`、`timed_out`、其他非成功状态或不可确认，则一律放行 `runB` 并落库审计（`preserved_run_a_cancelled` / `preserved_run_a_failed` / `preserved_run_a_unconfirmed`），彻底杜绝双杀。
+- **统一管理面与助手接入（`schedule-guard-management.ts`）**：
+  - 通过管理服务暴露 `get_actions_schedule_guard`、`list_actions_schedule_guard_dispatches` 查询与 `actions_schedule_guard.update`、`actions_schedule_guard.scan` 命令（操作名命中 `schedules` 资源权限分类，自动复用于控制台「定时与通知」页、管理助手与飞书群聊助手）。
