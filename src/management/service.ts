@@ -60,6 +60,15 @@ import {
   executeEventTriggerManagementCommand,
   runEventTriggerManagementQuery,
 } from '../triggers/service.js';
+import type { ActionsScheduleGuard } from '../actions/schedule-guard.js';
+import {
+  ACTIONS_SCHEDULE_GUARD_MANAGEMENT_COMMAND_SET,
+  ACTIONS_SCHEDULE_GUARD_MANAGEMENT_QUERY_SET,
+} from '../actions/schedule-guard-storage.js';
+import {
+  executeActionsScheduleGuardManagementCommand,
+  runActionsScheduleGuardManagementQuery,
+} from '../actions/schedule-guard-management.js';
 import { boardScriptsRevision } from '../public-board/scripts.js';
 import {
   assertHumanBoardAdminActor,
@@ -103,6 +112,7 @@ export class ManagementService {
   gitCache?: GitCache;
   /** Public board service for extension manifest sync and deterministic dry-run / publish runs (#1541). */
   boards?: PublicBoards;
+  actionsScheduleGuard?: ActionsScheduleGuard;
   /** Reconciles project environments after starting a repository through the management assistant or start requests. */
   reconcileProjects?: () => void;
   constructor(readonly store: Store, readonly rules: RuleService, readonly tasks: TaskCommands, readonly computer?:Manager, readonly githubUrl?:string) {}
@@ -195,6 +205,7 @@ export class ManagementService {
       console_spec:this.store.hasTable('computer_console_specs')?this.store.get('SELECT spec FROM computer_console_specs WHERE repository_id=?',target.project_id):null,
       schedules:this.store.all('SELECT id,revision FROM schedules WHERE project_id=? ORDER BY id',target.project_id),
       event_triggers:this.store.hasTable('project_event_triggers')?this.store.all('SELECT id,revision FROM project_event_triggers WHERE project_id=? ORDER BY id',target.project_id):[],
+      actions_schedule_guard:this.store.hasTable('actions_schedule_guard_settings')?this.store.get('SELECT enabled,grace_minutes,cancel_late_duplicate,excluded_workflows,revision FROM actions_schedule_guard_settings WHERE repository_id=?',target.project_id):null,
       subscriptions:this.store.all('SELECT id,revision FROM notification_subscriptions WHERE project_id=? ORDER BY id',target.project_id),
       manager:managerPrompt(this.store,target.project_id).revision,labels:projectLabels(this.store,target.project_id),
       roles:this.store.get('SELECT value FROM settings WHERE key=?','roles:'+target.project_id),
@@ -256,6 +267,7 @@ export class ManagementService {
       return;
     }
     if(CARETAKING_METADATA_COMMAND_SET.has(operation))return;
+    if(operation==='actions_schedule_guard.update')return;
     if(environmentOperations.has(operation)){
       if(!this.computer)fail(503,'manager_not_configured');
       if(operation==='environment.configure')authorizeComputerSpec(this.user(actor),command.arguments);
@@ -366,6 +378,11 @@ export class ManagementService {
       if(!target.project_id||target.project_id==='platform')fail(400,'project_target_required');
       this.scope(actor,target.project_id,'tasks.read');
       return traceClean(runEventTriggerManagementQuery(this.store,actor,operation,target.project_id,args,this.revision({project_id:target.project_id})));
+    }
+    if(ACTIONS_SCHEDULE_GUARD_MANAGEMENT_QUERY_SET.has(operation)){
+      if(!target.project_id||target.project_id==='platform')fail(400,'project_target_required');
+      this.scope(actor,target.project_id,'tasks.read');
+      return traceClean(runActionsScheduleGuardManagementQuery(this.store,actor,operation,target.project_id,args,this.revision({project_id:target.project_id})));
     }
     if(operation==='search_knowledge'){if(!target.project_id)fail(400,'project_target_required');if(!this.knowledgeSearch)fail(409,'knowledge_not_registered');return this.knowledgeSearch!(actor,target.project_id,args.query??'',offset,limit);}
     if(['read_knowledge','knowledge_versions'].includes(operation)){if(!target.project_id||typeof args.id!=='string')fail(400,'knowledge_target_required');if(!this.knowledgeRead)fail(409,'knowledge_not_registered');return this.knowledgeRead!(actor,target.project_id,args.id,args.revision,operation==='knowledge_versions',args.baseline);}
@@ -550,6 +567,23 @@ export class ManagementService {
             command.operation,
             command.target.project_id,
             command.arguments,
+          );
+          this.finish(id,'succeeded',repoRedactor.clean(result) as Json);
+        }catch(error){
+          this.finish(id,'failed',repoRedactor.clean({error:error instanceof HttpError||error instanceof TaskError?error.code:'management_tool_failed',http_status:error instanceof HttpError?error.status:503,...(error instanceof HttpError&&error.field?{field:error.field}:{}),...(error instanceof HttpError&&error.detail?{detail:error.detail}:{})}) as Json);
+        }
+      }else if(ACTIONS_SCHEDULE_GUARD_MANAGEMENT_COMMAND_SET.has(command.operation)){
+        this.expectRevision(command.target,command.expected_revision);
+        this.store.run("UPDATE management_commands SET state='executing',updated_at=? WHERE id=?",now(),id);
+        const repoRedactor=configuredRedactor(this.store,command.target.project_id);
+        try{
+          const result=await executeActionsScheduleGuardManagementCommand(
+            this.store,
+            actor,
+            command.operation,
+            command.target.project_id,
+            command.arguments,
+            this.actionsScheduleGuard,
           );
           this.finish(id,'succeeded',repoRedactor.clean(result) as Json);
         }catch(error){

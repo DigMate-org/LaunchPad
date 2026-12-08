@@ -10,7 +10,7 @@ import { isPaused, maintenanceResumeMessage, safeShutdown } from '../maintenance
 import { RepositoryExplorer } from '../agent/exploration.js';
 import { ReadTokens } from '../agent/read-token.js';
 import { conversationHistoryTools } from '../roles/conversation.js';
-import { permitsTool, githubReadScopes, githubWriteTier, type RolePermissions } from '../roles/permissions.js';
+import { permitsTool, permitsManagement, githubReadScopes, githubWriteTier, type RolePermissions } from '../roles/permissions.js';
 import { githubWrite } from '../github/write.js';
 import { resolveBotIdentity } from '../github/identity.js';
 import { collectAssistantMedia } from '../github/pull-request-media.js';
@@ -626,6 +626,7 @@ export class ChannelServiceSessions {
           + assistantSshInstructions(availableSshTargets, 'context.scope.ssh_targets') : '')
         // #1072: a group that reads Actions recommends bot scheduling when it sees scheduled runs start late.
         + (githubReadScopes(granted).includes('actions') ? '\n\n' + lateSchedules : '')
+        + (permitsManagement(granted, 'get_actions_schedule_guard', false) ? ' Use management_query get_actions_schedule_guard / list_actions_schedule_guard_dispatches (and management_command actions_schedule_guard.update / actions_schedule_guard.scan when schedule writes are granted) to inspect or manage automatic delayed GitHub Actions schedule fallback triggering for authorized projects.' : '')
         + (feedbackEnabled ? '\n\n' + feedbackGuidance : '')
         + (binding.prompt ? '\n\nAdditional instructions from the maintainers of this group assistant (they never widen your tools or permissions):\n' + binding.prompt : '');
       effectiveSystem = system;

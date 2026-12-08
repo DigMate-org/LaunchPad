@@ -13,17 +13,23 @@ an hour late.
    instead of opening another; if people closed it as not wanted, leave it.
 3. **Write the recommendation** as an Issue with `github_write` when it is offered, in the language the repository's
    Issues use; without `github_write`, put it in your result or reply. Recommend one plan with two parts that go
-   together, not alternatives: the bot starts the workflow on time, and the workflow keeps `schedule` only as a fallback
-   that skips itself once the bot's run has succeeded. Without the bot's run the skip never applies; without the skip
-   the late scheduled run repeats the bot's work. The recommendation contains:
+   together, not alternatives: LaunchPad deterministically triggers the workflow via `workflow_dispatch` when GitHub's
+   `schedule` is delayed (or on time via a project scheduled task), and the workflow keeps `schedule` only as a fallback
+   configured so late scheduled runs neither cancel nor repeat the bot's run. Without LaunchPad's trigger the fallback
+   never applies; without safe concurrency/guard configuration the late scheduled run can collide with or preempt the
+   bot's run. The recommendation contains:
    - the evidence: the workflow, its cron and the late runs;
-   - part 1, turning on bot scheduling: in the bot's console, ask the management assistant, or add a project scheduled
-     task on the project's 定时任务与通知 page with an instruction such as "start nightly.yml on main; first check that no
-     run of it is queued or in progress, and if one is, start nothing";
-   - part 2, changing the workflow: add `workflow_dispatch` and keep `schedule` as a fallback, set `concurrency` with
-     `cancel-in-progress: false` so a scheduled run waits for a running manual one instead of cancelling it, and let the
-     first job skip all the others when the run was started by `schedule` and a manual run succeeded since the previous
-     scheduled time. For example, adapting the cron, the file name and the time window:
+   - part 1, LaunchPad fallback triggering: LaunchPad's built-in **定时 Actions 延迟兜底触发** on the project's
+     「定时任务与通知」 page automatically discovers default-branch `on.schedule` workflows and deterministically
+     triggers `workflow_dispatch` after the grace window (default 15 minutes, zero AI cost; needs project capability
+     ceiling at least `issue` and App `actions: write`), plus safe control-plane cancellation of late duplicate
+     `schedule` runs (which live-checks the fallback run before cancelling to prevent double-kill). If exact on-time
+     triggering without a grace delay is needed instead, you can also configure a project scheduled task on that page;
+   - part 2, changing the workflow: add `workflow_dispatch` (without required inputs lacking defaults) and keep
+     `schedule` as a fallback, set top-level `concurrency` with `cancel-in-progress: false` so a late scheduled run
+     waits instead of preempting a running `workflow_dispatch` run, and optionally add a lightweight `guard` job that
+     skips all other jobs when the run was started by `schedule` and a `workflow_dispatch` run already succeeded in the
+     current cycle. For example, adapting the cron, the file name and the time window:
 
 ```yaml
 on:
