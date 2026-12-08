@@ -205,8 +205,8 @@ test('persistent conversations execute actual model tools, replay messages and s
   assert.ok(!JSON.stringify(requests).includes('fixture-provider-key'));
   // The assistant is not told about a repository .bot/ layer: none exists since #935, and a workflow.update takes effect.
   const system=requests[0].messages[0].content;assert.doesNotMatch(system,/\.bot\b/);assert.match(system,/pull request adding or changing repository skills \(\.agents\/skills\/\)/);
-  // #1072: an example scheduled task that starts a workflow (checking for a running run first), and the late-schedule recommendation.
-  assert.match(system,/POST \/actions\/workflows\/nightly\.yml\/dispatches.*有没有排队或正在运行的运行，有就不再触发/);assert.match(system,/# Late scheduled workflow runs[\s\S]*cancel-in-progress: false/);
+  // Built-in Actions Schedule Guard supersedes the old hardcoded nightly workflow-dispatch schedule example; assistant reminds users before creating duplicate schedules.
+  assert.doesNotMatch(system,/POST \/actions\/workflows\/nightly\.yml\/dispatches/);assert.match(system,/Actions Schedule Guard[\s\S]*get_actions_schedule_guard[\s\S]*DO NOT create a duplicate/);assert.match(system,/# Late scheduled workflow runs[\s\S]*cancel-in-progress: false/);
   // #1123: a flow is explained from the project's own Manager prompt and changed only after a confirmed before/after flowchart.
   assert.match(system,/# Explaining and changing how the bot works[\s\S]*「当前流程」[\s\S]*「修改后流程」[\s\S]*Save only after the user confirms[\s\S]*manager\.update/);
   assert.equal(result.events.find(e=>e.type==='tool_result'&&e.data.result.state==='succeeded').data.result.result.effective,true);

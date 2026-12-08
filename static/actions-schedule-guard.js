@@ -150,7 +150,7 @@ function renderActionsScheduleGuard(panel, ctx) {
     host.replaceChildren();
     host.append(
       element('h3', '定时 Actions 延迟兜底触发'),
-      note('自动从可信默认分支扫描 .github/workflows/*.yml 中声明了 on.schedule（UTC Cron）的工作流。超过宽限期未见该周期 schedule 运行且实时确认无进行中或已成功运行时，由控制面确定性调用 workflow_dispatch 补触发（零 AI 成本，仅需项目能力上限至少「可提 Issue」及 App 具备 actions: write）；迟到的重复 schedule 运行会先实时核验补触发 run 状态再安全取消，绝不双杀或误杀。'),
+      note('自动从可信默认分支扫描 .github/workflows/*.yml 中声明了 on.schedule（UTC Cron）的工作流。超过宽限期未见该周期 schedule 运行且实时确认无进行中或已成功运行时，由控制面确定性调用 workflow_dispatch 补触发（零 AI 成本，仅需项目能力上限至少「可提 Issue」及 App 具备 actions: write）；补触发运行可正常衔接下游事件触发 AI 分析与看板更新，迟到的重复 schedule 运行会先实时核验补触发 run 状态再安全取消，绝不双杀或误杀。'),
     );
 
     if (loadErr) {

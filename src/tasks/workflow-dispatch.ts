@@ -72,6 +72,8 @@ export const dispatchWorkflowTool = {
   },
 };
 
+export type BotWorkflowDispatchSource = 'task' | 'github_write' | 'schedule_guard';
+
 export function workflowDispatchStorage(store: Store): void {
   store.db.exec(`
     CREATE TABLE IF NOT EXISTS bot_workflow_dispatches(
@@ -79,6 +81,7 @@ export function workflowDispatchStorage(store: Store): void {
       repository_id TEXT NOT NULL REFERENCES repositories(id) ON DELETE CASCADE,
       task_id TEXT,
       trigger_id TEXT,
+      source TEXT NOT NULL DEFAULT 'task' CHECK(source IN ('task','github_write','schedule_guard')),
       dispatch_key TEXT NOT NULL,
       workflow TEXT NOT NULL,
       workflow_basename TEXT NOT NULL,
@@ -97,6 +100,18 @@ export function workflowDispatchStorage(store: Store): void {
       ON bot_workflow_dispatches(repository_id, workflow_basename, ref, dispatched_at_ms DESC);
     CREATE INDEX IF NOT EXISTS idx_bot_workflow_dispatches_task
       ON bot_workflow_dispatches(task_id, state);
+  `);
+  const cols = new Set(store.all('PRAGMA table_info(bot_workflow_dispatches)').map(r => String(r.name)));
+  if (!cols.has('source')) {
+    store.db.exec("ALTER TABLE bot_workflow_dispatches ADD COLUMN source TEXT NOT NULL DEFAULT 'task'");
+  }
+  store.db.exec(`
+    UPDATE bot_workflow_dispatches
+       SET source='schedule_guard'
+     WHERE source='task' AND dispatch_key LIKE 'schedule_guard:%';
+    UPDATE bot_workflow_dispatches
+       SET source='github_write'
+     WHERE source='task' AND dispatch_key LIKE 'github_write:%';
   `);
 }
 
@@ -195,6 +210,7 @@ export interface RecordBotWorkflowDispatchInput {
   repositoryId: string;
   taskId?: string | null;
   triggerId?: string | null;
+  source?: BotWorkflowDispatchSource;
   dispatchKey: string;
   workflow: string;
   ref: string;
@@ -205,14 +221,28 @@ export interface RecordBotWorkflowDispatchInput {
   dispatchedAtMs: number;
 }
 
+function resolveDispatchSource(input: { source?: BotWorkflowDispatchSource; dispatchKey: string }): BotWorkflowDispatchSource {
+  if (input.source) return input.source;
+  if (input.dispatchKey.startsWith('schedule_guard:')) return 'schedule_guard';
+  if (input.dispatchKey.startsWith('github_write:')) return 'github_write';
+  return 'task';
+}
+
+function isScheduleGuardDispatchRow(row: Row): boolean {
+  return String(row.source || '') === 'schedule_guard'
+    || String(row.dispatch_key || '').startsWith('schedule_guard:');
+}
+
 /**
- * Records a platform-initiated `workflow_dispatch` (from either `dispatch_workflow` or `github_write`)
- * so event triggers with `exclude_bot_dispatched: true` never self-recurse on bot reruns.
+ * Records a platform-initiated `workflow_dispatch` (from `dispatch_workflow`, `github_write`, or `ActionsScheduleGuard`).
+ * Task/github_write dispatches feed `exclude_bot_dispatched: true` anti-self-recursion, while `schedule_guard`
+ * fallback dispatches keep `run_id` claim isolation without suppressing downstream event triggers.
  */
 export function recordBotWorkflowDispatch(store: Store, input: RecordBotWorkflowDispatchInput): string {
   if (!store.hasTable('bot_workflow_dispatches')) return '';
   const id = `bwd_${randomId().slice(0, 16)}`;
   const nowIso = new Date(input.dispatchedAtMs).toISOString();
+  const source = resolveDispatchSource(input);
   const normalizedWf = input.workflow.startsWith('.github/workflows/')
     ? input.workflow
     : input.workflow.includes('/')
@@ -221,13 +251,14 @@ export function recordBotWorkflowDispatch(store: Store, input: RecordBotWorkflow
   const cleanRef = input.ref.replace(/^refs\/heads\//, '');
   store.run(
     `INSERT INTO bot_workflow_dispatches
-      (id, repository_id, task_id, trigger_id, dispatch_key, workflow, workflow_basename, ref,
+      (id, repository_id, task_id, trigger_id, source, dispatch_key, workflow, workflow_basename, ref,
        inputs_digest, state, run_id, html_url, dispatched_at_ms, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     id,
     input.repositoryId,
     input.taskId ?? null,
     input.triggerId ?? null,
+    source,
     input.dispatchKey,
     normalizedWf,
     basenameOfWorkflow(normalizedWf),
@@ -252,7 +283,9 @@ export interface BotDispatchMatch {
 
 /**
  * Determines whether an incoming `workflow_run` or `workflow_job` webhook corresponds to a
- * platform-initiated `workflow_dispatch` recorded in `bot_workflow_dispatches`.
+ * task/bot-initiated rerun `workflow_dispatch` recorded in `bot_workflow_dispatches` (excluding
+ * `schedule_guard` delayed-schedule fallback runs, which substitute for native `on.schedule` runs
+ * and must still reach downstream AI analysis event triggers).
  * Backfills `run_id` onto an unmatched dispatch row when correlated tightly so subsequent
  * `workflow_job` or redelivered webhooks match directly by `run_id`.
  */
@@ -274,7 +307,7 @@ export function matchBotDispatchedWebhook(
   // 1. Exact run_id match against recorded dispatches.
   if (runId !== null) {
     const exact = store.get(
-      `SELECT id, task_id, trigger_id
+      `SELECT id, task_id, trigger_id, source, dispatch_key
          FROM bot_workflow_dispatches
         WHERE repository_id=? AND run_id=? AND state IN ('inflight','sent','unknown')
         ORDER BY dispatched_at_ms DESC LIMIT 1`,
@@ -282,12 +315,25 @@ export function matchBotDispatchedWebhook(
       runId,
     );
     if (exact) {
+      if (isScheduleGuardDispatchRow(exact)) return null;
       return {
         dispatch_id: String(exact.id),
         task_id: exact.task_id ? String(exact.task_id) : null,
         trigger_id: exact.trigger_id ? String(exact.trigger_id) : null,
         matched_by: 'run_id',
       };
+    }
+    if (
+      store.hasTable('actions_schedule_guard_dispatches')
+      && store.get(
+        `SELECT 1 FROM actions_schedule_guard_dispatches
+          WHERE repository_id=? AND dispatch_run_id=? AND state IN ('inflight','dispatched','unknown')
+          LIMIT 1`,
+        repositoryId,
+        runId,
+      )
+    ) {
+      return null;
     }
   }
 
@@ -312,7 +358,8 @@ export function matchBotDispatchedWebhook(
         : '';
   const runCreatedMs = createdStr && !Number.isNaN(Date.parse(createdStr)) ? Date.parse(createdStr) : nowMs;
 
-  // Look for recent unmatched dispatches around the run's creation timestamp (up to 10 min before, 60s clock skew after).
+  // Look for recent unmatched task/github_write dispatches around the run's creation timestamp
+  // (excluding schedule_guard fallback rows so delayed-schedule fallbacks are never suppressed).
   const windowMin = runCreatedMs - 10 * 60_000;
   const windowMax = runCreatedMs + 60_000;
   const candidates = store.all(
@@ -320,6 +367,8 @@ export function matchBotDispatchedWebhook(
        FROM bot_workflow_dispatches
       WHERE repository_id=?
         AND run_id IS NULL
+        AND source <> 'schedule_guard'
+        AND dispatch_key NOT LIKE 'schedule_guard:%'
         AND state IN ('inflight','sent','unknown')
         AND dispatched_at_ms BETWEEN ? AND ?
       ORDER BY dispatched_at_ms DESC
@@ -609,6 +658,7 @@ export async function executeTaskWorkflowDispatch(opts: ExecuteTaskWorkflowDispa
     repositoryId: repoId,
     taskId,
     triggerId,
+    source: 'task',
     dispatchKey: key,
     workflow: normalizedWorkflow,
     ref: cleanRef,
