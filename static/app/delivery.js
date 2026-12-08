@@ -1,4 +1,4 @@
-function deliveryCaption(row){return {tasks_created:'已创建任务',queued:'排队处理中',processing_failed:'处理失败',draft:'因草稿跳过',not_trigger:'不是触发事件',duplicate:'重复，不重复建任务',review_disabled:'检视未开启，仅归档',project_disabled:'项目已禁用，仅归档',unregistered_repository:'仓库未启动，仅归档'}[row.processing_result]||row.processing_result||'已归档';}
+function deliveryCaption(row){return {tasks_created:'已创建任务',queued:'排队处理中',processing_failed:'处理失败',draft:'因草稿跳过',not_trigger:'不是触发事件',duplicate:'重复，不重复建任务',review_disabled:'检视未开启，仅归档',project_disabled:'项目已停用，仅归档',unregistered_repository:'仓库未启动，仅归档'}[row.processing_result]||row.processing_result||'已归档';}
 // Why a body kept in its own file (#1403) cannot be shown in the raw section.
 const deliveryBodyErrors={
   delivery_body_missing:'正文文件已不存在，无法显示原始正文。',
@@ -10,7 +10,7 @@ const deliveryBodyErrors={
 const deliveryOutcomes = {
   // The delivery detail keeps this archive wording. These are outcomes, not failures.
   tasks_created:['已创建任务','success'], queued:['排队处理中','info'], processing_failed:['处理失败','danger'], duplicate:['重复，不重复建任务','info'], draft:['因草稿跳过','info'], not_trigger:['不是触发事件',''],
-  review_disabled:['检视未开启，仅归档',''], project_disabled:['项目已禁用，仅归档',''], unregistered_repository:['仓库未启动，仅归档',''],
+  review_disabled:['检视未开启，仅归档',''], project_disabled:['项目已停用，仅归档',''], unregistered_repository:['仓库未启动，仅归档',''],
   invalid_signature:['未处理：签名无效','danger'], invalid_payload:['未处理：正文无效','danger'], payload_too_large:['未处理：正文过大','danger'],
   unknown_endpoint:['未处理：入口不存在','danger'], missing_event_or_delivery:['未处理：投递信息不全','danger'] };
 const deliveryIgnoreReasons = {

@@ -149,7 +149,7 @@ test('settings keep platform mutations in global settings and project administra
   const f = await channelFixture();
   try {
     await login(page, f, '#/projects/101/admin');
-    await expect(page.getByRole('button', { name: '禁用项目', exact: true })).toBeVisible();
+    await expect(page.getByRole('button', { name: '停用项目', exact: true })).toBeVisible();
     await expect(page.getByRole('button', { name: '删除项目', exact: true })).toBeVisible();
     await page.getByRole('button', { name: '退出登录', exact: true }).click();
     const password = testPassword(); await f.admin('/api/users', 'POST', { username: 'project-owner', password, repository_ids: ['101'] });
@@ -165,7 +165,8 @@ test('settings keep platform mutations in global settings and project administra
     await page.evaluate(() => { location.hash = '#/projects/101/basic'; });
     await expect(page.getByLabel('基准分支', { exact: true })).toBeEnabled();
     await expect(page.getByRole('button', { name: '删除项目', exact: true })).toHaveCount(0);
-    await expect(page.getByRole('button', { name: '禁用项目', exact: true })).toHaveCount(0);
+    await expect(page.getByRole('button', { name: '停用项目', exact: true })).toHaveCount(0);
+    await expect(page.getByRole('button', { name: '停用', exact: true })).toHaveCount(0);
     await expect(page.getByTestId('project-nav-admin')).toHaveCount(0);
     await page.goto(f.h.admin + '/#/projects/101/admin');
     await expect(page.getByRole('heading', { name: '找不到这个页面', exact: true })).toBeVisible();

@@ -70,6 +70,10 @@ label.check{flex-direction:row;align-items:flex-start;gap:8px;font-size:var(--fo
 .project-head{display:flex;flex-wrap:wrap;align-items:center;gap:8px 16px;padding:12px 16px;border-bottom:1px solid #e3eaf0}
 /* #707: the project name keeps 16rem; when the header actions do not fit beside it they wrap below instead of squeezing it. */
 .project-head .title-group{flex:1 1 16rem;min-width:0;display:flex;align-items:center;gap:8px;flex-wrap:wrap}.project-head h1{font-size:19px;margin:0;overflow-wrap:anywhere}
+/* #1: the header lifecycle action keeps its two characters on one line instead of being squeezed mid-character. */
+.project-head .title-group>button{white-space:nowrap;flex:0 0 auto}
+/* The 项目概况 status row pairs the state text with the short lifecycle action (static/project/basic.js). */
+.project-status-facts{display:inline-flex;align-items:center;gap:8px;flex-wrap:wrap}
 .back-link{flex-basis:100%;font-size:var(--font-size-1);color:var(--color-brand);text-decoration:none}.back-link:hover{text-decoration:underline}
 .project-body{display:grid;grid-template-columns:minmax(0,1fr);min-height:calc(100svh - 200px)}
 .project-nav{display:flex;flex-direction:column;gap:2px;padding:12px 8px;border-right:1px solid #e3eaf0;background:#f7fafb}
@@ -318,7 +322,7 @@ label.check{flex-direction:row;align-items:flex-start;gap:8px;font-size:var(--fo
    every organization. The header owns the labels; the rows only carry the values. */
 :is(#rows[data-view=projects], .global-project-table){--project-columns:minmax(120px,1.6fr) 58px 50px 50px 78px 66px 62px 92px 68px}
 /* Wide desktop only: the same columns with more room, still one shared definition for the whole list. */
-@media(min-width:1280px){:is(#rows[data-view=projects], .global-project-table){--project-columns:minmax(180px,1.7fr) 76px 64px 64px 104px 96px 92px 120px 84px}}
+@media(min-width:1280px){:is(#rows[data-view=projects], .global-project-table){--project-columns:minmax(180px,1.7fr) 76px 64px 64px 104px 96px 92px 120px 112px}}
 .global-project-table{min-width:0;border:1px solid var(--color-border);border-radius:var(--radius-2);overflow:visible}
 .global-project-search{display:grid;gap:var(--space-2);margin-block:var(--space-3);max-width:24rem}
 .global-project-search input{width:100%;min-width:0}
@@ -369,6 +373,8 @@ label.check{flex-direction:row;align-items:flex-start;gap:8px;font-size:var(--fo
 :is(#rows[data-view=projects], .global-project-table) .project-list-row>.project-cell[data-label="project"]>p{grid-column:1;grid-row:3;margin:1px 0 0}
 .project-list-row .project-cell .status{max-width:100%;overflow:hidden;text-overflow:ellipsis}
 .project-list-row .project-cell>.actions{gap:4px}
+/* #1: 设置 and 停用 sit beside each other; nowrap keeps the two-character action from breaking mid-character. */
+.project-list-row .project-cell[data-label="actions"] button{white-space:nowrap}
 .project-empty{color:#879da7;font-size:12px}
 .project-row-detail{margin:2px 0 0;font-size:12px;color:var(--color-text-muted);overflow-wrap:anywhere}
 .project-overview{min-width:0;max-width:none}.project-controls{min-width:0}.project-features{display:flex;align-items:center;justify-content:flex-end;flex-wrap:wrap;gap:8px 12px}
@@ -390,7 +396,7 @@ label.check{flex-direction:row;align-items:flex-start;gap:8px;font-size:var(--fo
   /* #1002: include 操作 in the same labelled grid so 设置 does not sit on the ::before caption. 任务 stays out: it is a longer summary line.
      操作 uses max-content for the button so tablet (flex-end) and phone layouts keep a compact 设置 control instead of stretching it. */
   .project-list-row>.project-cell[data-label]:not([data-label="project"]):not([data-label="tasks"]){display:grid;grid-template-columns:58px minmax(0,1fr);align-items:center;gap:6px;font-size:12px}
-  .project-list-row>.project-cell[data-label="actions"]:not([data-label="project"]):not([data-label="tasks"]){grid-template-columns:58px max-content}
+  .project-list-row>.project-cell[data-label="actions"]:not([data-label="project"]):not([data-label="tasks"]){grid-template-columns:58px max-content;grid-auto-flow:column;grid-auto-columns:max-content}
   .project-list-row>.project-cell[data-label]:not([data-label="project"])::before{content:attr(data-col-label);color:var(--color-text-muted);font-size:11px;line-height:1.3}
   .project-features{justify-content:flex-start}.project-control-feedback{text-align:left}
 }
@@ -406,12 +412,12 @@ label.check{flex-direction:row;align-items:flex-start;gap:8px;font-size:var(--fo
   .global-project-table .project-feature-switch{gap:4px;padding:4px;min-width:0}
   .global-project-table .project-feature-switch>span:first-child{display:none}
   .global-project-table .project-list-row>.project-cell[data-label]:not([data-label="project"]):not([data-label="tasks"]){grid-template-columns:44px minmax(0,1fr)}
-  :is(#rows[data-view=projects], .global-project-table) .project-list-row>.project-cell[data-label="actions"]{grid-template-columns:44px max-content}
+  :is(#rows[data-view=projects], .global-project-table) .project-list-row>.project-cell[data-label="actions"]{grid-template-columns:44px max-content;grid-auto-flow:column;grid-auto-columns:max-content}
 }
 @media(max-width:360px){
   #settings-panel .global-project-table .project-list-row{grid-template-columns:minmax(0,1fr)}
   #settings-panel .global-project-table .project-list-row>.project-cell[data-label]:not([data-label="project"]):not([data-label="tasks"]){grid-template-columns:58px minmax(0,1fr)}
-  #settings-panel .global-project-table .project-list-row>.project-cell[data-label="actions"]{grid-template-columns:58px max-content}
+  #settings-panel .global-project-table .project-list-row>.project-cell[data-label="actions"]{grid-template-columns:58px max-content;grid-auto-flow:column;grid-auto-columns:max-content}
   #settings-panel .global-project-table .project-list-row>.project-cell[data-label="tasks"],#settings-panel .global-project-table .project-list-row>.project-cell[data-label="actions"]{grid-column:1;justify-content:flex-start}
 }
 

@@ -15,7 +15,7 @@ export function releaseRedactor(store: Store, repositoryId: string): Redactor {
 }
 export function enabled(store: Store, id: string): void {
   const repo = store.get('SELECT * FROM repositories WHERE id=?', id);
-  if (!repo || !store.get('SELECT 1 FROM policies WHERE repository_id=? AND enabled=1', id)) return stop('release_disabled', 'waiting_permission', '项目已禁用，发版本不可用。');
+  if (!repo || !store.get('SELECT 1 FROM policies WHERE repository_id=? AND enabled=1', id)) return stop('release_disabled', 'waiting_permission', '项目已停用，发版本不可用。');
   if (!store.get('SELECT 1 FROM installed_repositories WHERE repository_id=? AND account_id=? AND installed=1', id, repo.account_id)) stop('release_uninstalled', 'waiting_permission', 'GitHub App 已卸载或仓库已移出安装。');
   if (store.get('SELECT type FROM accounts WHERE id=?', repo.account_id)?.type !== 'github_app') stop('release_app_required', 'waiting_permission', '发版本需要 GitHub App 安装令牌，不能使用机器人账号写令牌。');
 }

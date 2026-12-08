@@ -469,8 +469,8 @@ const removalErrors = {
   github_credentials_missing: '账号没有保存凭据，无法向 GitHub 核对，记录保留，没有删除。',
   github_rate_limited: 'GitHub 限流，暂时无法核对，记录保留，没有删除。',
   sync_not_configured: '控制面没有配置 GitHub 访问，无法核对，记录保留。',
-  tasks_still_stopping: '项目已禁用，但正在执行的任务还没停下；稍后再删除。',
-  manager_unavailable: '虚拟电脑管理服务不可用，容器和网络没能去掉；项目已禁用，记录保留，稍后再删除。',
+  tasks_still_stopping: '项目已停用，但正在执行的任务还没停下；稍后再删除。',
+  manager_unavailable: '虚拟电脑管理服务不可用，容器和网络没能去掉；项目已停用，记录保留，稍后再删除。',
   repository_deleting: '这个项目正在删除。',
   last_super_admin: '不能删除最后一名活跃的管理员。',
   account_has_projects: '还有项目使用这个账号，请先在账号详情页批量迁移项目，或删除这些项目后再删账号。',
@@ -556,21 +556,51 @@ function updateIntegrationChips(integrations, root = document) {
     chips[0].replaceWith(...installedIntegration(integration)); chips.slice(1).forEach(chip => chip.remove());
   }
 }
+// Issue #1: one super-administrator control stops or starts a project from every console entry that offers it. It keeps
+// the danger area's confirmation wording, reports a failure with readErrorText, and refreshes only the page it was
+// pressed on: an answer that arrives after the reader has moved on must not redraw another project or page.
+function projectLifecycleControl(row, after, { caption = null, className = 'quiet', feedback = null } = {}) {
+  if (me?.role !== 'super_admin' || row.registered === false) return null;
+  const enabled = !!row.enabled, action = enabled ? '停用' : '启用';
+  const control = button(caption || t(enabled ? 'projects.list.disable' : 'projects.list.enable'), async () => {
+    // The session object is rebuilt by background refreshes, so the ownership guard compares the stable user id.
+    const owner = me?.id, address = location.hash, left = () => me?.id !== owner || location.hash !== address;
+    const confirmed = await askConfirm({ title: `${action} ${row.full_name}？`,
+      body: enabled
+        ? ['新 Issue／PR 不再处理；正在执行的任务会中止，虚拟电脑停止，已有数据保留。',
+          '公开看板的可见性由「项目设置 → 看板」独立控制。']
+        : ['恢复按当前自动化与模型配置处理任务。',
+          '公开看板的可见性由「项目设置 → 看板」独立控制。'],
+      action, danger: enabled });
+    if (!confirmed || left()) return;
+    control.disabled = true;
+    if (feedback) { feedback.textContent = ''; feedback.classList.remove('view-error'); }
+    // A shared-strip error from an earlier action is not this action's result. Clearing it before the write also keeps
+    // error() from refusing to replace it, which is what used to swallow the new failure.
+    else notice('message');
+    let written = false;
+    try {
+      await api(`/api/installations/${row.id}/${enabled ? 'disable' : 'activate'}`, 'POST', {});
+      written = true;
+      if (!left()) await after();
+    } catch (err) {
+      if (left()) return;
+      // A write that failed and a refresh that failed after a successful write read differently to the administrator.
+      const text = written ? `项目已${action}，但页面刷新失败：${readErrorText(err)}` : `项目${action}失败：${readErrorText(err)}`;
+      if (feedback) { feedback.classList.add('view-error'); feedback.textContent = text; }
+      else if (written) notice('message', text, '', 'alert');
+      else { notice('message'); error(err); }
+    } finally { control.disabled = false; }
+  }, className);
+  control.dataset.projectLifecycle = enabled ? 'disable' : 'activate';
+  return control;
+}
 function installedActions(row, after, { includeSettings = true } = {}) {
   const actions = element('div', '', 'actions');
-  const call = async (path, body, caption) => {
-    actions.querySelectorAll('button').forEach(b => { b.disabled = true; }); notice('message', caption);
-    try { await api(`/api/installations/${row.id}/${path}`, 'POST', body); notice('message'); } catch (err) { error(err); }
-    await after();
-  };
   // Boards are managed by the list switch.
   if (!row.registered && row.installed) actions.append(button('启动', () => openActivation(row, after), ''));
-  // Review has its own switch; this action resumes a disabled project.
-  if (row.registered && !row.enabled) actions.append(button('启用', () => call('activate', {}, `正在启用 ${row.full_name}…`), 'quiet'));
-  if (row.registered && row.enabled) actions.append(button('禁用', async () => {
-    if (await askConfirm({ title: `禁用 ${row.full_name}？`, body: ['新的 Issue／PR 不再处理，正在执行的任务会中止，虚拟电脑停止但数据保留，之后可以再启用。'], action: '禁用', danger: true }))
-      call('disable', {}, `正在禁用 ${row.full_name}…`);
-  }, 'quiet'));
+  const lifecycle = projectLifecycleControl(row, after);
+  if (lifecycle) actions.append(lifecycle);
   if (row.registered && includeSettings) actions.append(button('设置', () => openProject(row.id), 'quiet'));
   // A project still off the installation is deleted only after GitHub confirms the account lost it; a started project can
   // also be deleted here from the control plane alone; an installed but never started repository is only hidden.

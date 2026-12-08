@@ -49,7 +49,7 @@ test('searchable scope list, long names, disabled state, keyboard and focus acro
     await expect(page.locator('#console-scope-org-0-label')).toHaveText('alpha · 2');
     await expect(page.locator('#console-scope-org-1-label')).toHaveText('beta · 1');
     await expect(options(page).locator('.console-scope-name')).toHaveText(['a-repository-with-a-name-longer-than-forty-characters', 'charlie', 'bravo']);
-    await expect(options(page).filter({ hasText: 'bravo' })).toContainText('已禁用');
+    await expect(options(page).filter({ hasText: 'bravo' })).toContainText('已停用');
     await expect(options(page).locator('[data-permission], .console-nav-badge')).toHaveCount(0);
     await expect(page.locator('#console-scope-footer a')).toHaveText(['管理所有项目 →', '启动新仓库 →']);
     await search.fill('ALPHA/CHAR');

@@ -122,6 +122,13 @@ test.describe('project-header-actions', () => {
         await expect(page.locator('.workspace-overview')).toBeVisible();
         await expect(page.locator('.project-head h1')).toHaveText('fixture/project-101');
         await expect(page.locator('.project-head .status')).not.toHaveCount(0);
+        await expect(page.locator('.project-head .title-group').getByRole('button', { name: '停用', exact: true })).toBeVisible();
+        // #1: the action shares the status line; the header never grows a second row for it.
+        const drift = await page.locator('.project-head .title-group').evaluate(group => {
+          const marker = group.querySelector('.status').getBoundingClientRect(), action = group.querySelector('[data-project-lifecycle]').getBoundingClientRect();
+          return Math.abs(marker.y + marker.height / 2 - action.y - action.height / 2);
+        });
+        expect(drift).toBeLessThanOrEqual(1);
         const offset = await page.locator('.project-head .title-group').evaluate(group => {
           const title = group.querySelector('h1').getBoundingClientRect(), marker = group.querySelector('.status').getBoundingClientRect();
           return Math.abs(title.y + title.height / 2 - marker.y - marker.height / 2);

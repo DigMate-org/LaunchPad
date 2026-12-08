@@ -142,7 +142,7 @@ function adminProjectDangerCard() {
   const danger = card('项目启停与删除');
   danger.classList.add('project-danger');
   danger.dataset.testid = 'admin-project-danger';
-  danger.append(note('禁用会停止新任务、中止正在执行的任务并停止虚拟电脑，保留已有数据；删除会清除本系统项目数据，且仍须通过服务端实时检查。'));
+  danger.append(note('停用会停止新任务、中止正在执行的任务并停止虚拟电脑，保留已有数据；删除会清除本系统项目数据，且仍须通过服务端实时检查。'));
   const impact = element('p', '', 'muted');
   impact.dataset.projectDangerTasks = '';
   impact.setAttribute('role', 'status');
@@ -153,42 +153,28 @@ function adminProjectDangerCard() {
     const active = data.summary?.active;
     if (!Number.isSafeInteger(active)) throw new Error('任务计数格式无法识别');
     impact.textContent = active
-      ? `当前 ${active} 项任务在推进中；禁用会中止其中正在执行的任务，已有数据保留。`
-      : '当前没有推进中的任务；禁用后不再处理新的 Issue／PR。';
+      ? `当前 ${active} 项任务在推进中；停用会中止其中正在执行的任务，已有数据保留。`
+      : '当前没有推进中的任务；停用后不再处理新的 Issue／PR。';
   }).catch(() => {
     if (current !== target) return;
     impact.classList.add('view-error');
-    impact.textContent = '暂时无法读取推进中的任务数；禁用会中止正在执行的任务，这里不按零处理。可用页面上的“刷新项目设置”重试。';
+    impact.textContent = '暂时无法读取推进中的任务数；停用会中止正在执行的任务，这里不按零处理。可用页面上的“刷新项目设置”重试。';
   });
   const feedback = element('p', '', 'view-error');
   feedback.setAttribute('role', 'alert');
   const actions = element('div', '', 'actions');
-  const change = button(policy.enabled ? '禁用项目' : '启用项目', async () => {
-    if (!await askConfirm({
-      title: `${policy.enabled ? '禁用' : '启用'} ${repository.full_name}？`,
-      body: [
-        policy.enabled ? '新 Issue／PR 不再处理；正在执行的任务会中止，虚拟电脑停止，已有数据保留。' : '恢复按当前自动化与模型配置处理任务。',
-        '公开看板可见性由上方「公开看板可见性」独立控制。',
-      ],
-      action: policy.enabled ? '禁用' : '启用',
-      danger: !!policy.enabled,
-    })) return;
-    change.disabled = true;
-    feedback.textContent = '';
-    try {
-      await api(`/api/installations/${id}/${policy.enabled ? 'disable' : 'activate'}`, 'POST', {});
-      if (current === target) await reloadProject();
-    } catch (err) {
-      feedback.textContent = `项目${policy.enabled ? '禁用' : '启用'}失败：${readErrorText(err)}`;
-    } finally {
-      change.disabled = false;
-    }
-  }, policy.enabled ? 'destructive' : '');
+  // Issue #1: the danger area keeps its own longer action beside the short 停用/启用 entries elsewhere on the page; the
+  // shared control also keeps a failed page refresh after a successful write from reading as a failed stop/start.
+  const change = typeof projectLifecycleControl === 'function'
+    ? projectLifecycleControl({ id, full_name: repository.full_name, registered: true, enabled: !!policy.enabled }, () => reloadProject(),
+      { caption: policy.enabled ? '停用项目' : '启用项目', className: policy.enabled ? 'destructive' : '', feedback })
+    : null;
+  if (change) actions.append(change);
   const remove = button('删除项目', () => deleteProject({ id, full_name: repository.full_name, registered: true }, async () => {
     const fromList = !!(history.state && history.state.projectListOrigin);
     if (current === target) { current = null; location.hash = target.globalSettings || fromList ? '#/settings/projects' : '#/projects'; }
   }), 'quiet destructive');
-  actions.append(change, remove);
+  actions.append(remove);
   danger.append(actions, feedback);
   return danger;
 }

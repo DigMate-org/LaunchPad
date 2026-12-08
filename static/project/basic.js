@@ -42,10 +42,17 @@ function basicSection() {
   const editable = target.canConfigure !== false;
   const info = card('项目概况');
   info.classList.add('project-overview-strip');
+  // Issue #1: 项目概况 is the first-screen status row, so its 停用/启用 action is visible without opening the danger area.
+  const statusCell = element('span', '', 'project-status-facts');
+  statusCell.append(element('span', policy.enabled ? '已启用' : '已停用'));
+  const statusLifecycle = typeof projectLifecycleControl === 'function'
+    ? projectLifecycleControl({ id, full_name: repository.full_name, enabled: !!policy.enabled }, () => reloadProject(), { caption: policy.enabled ? '停用' : '启用' })
+    : null;
+  if (statusLifecycle) statusCell.append(statusLifecycle);
   info.append(facts([
     ['仓库', link(`https://github.com/${repository.full_name}`, repository.full_name)],
     ['可见性', installed ? installed.private ? '私有' : '公开' : null],
-    ['项目状态', policy.enabled ? '已启用' : '已禁用'],
+    ['项目状态', statusCell],
   ]));
   if (target.rules?.retired_files?.length) info.append(retiredRulesNotice(target.rules));
 
