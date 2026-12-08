@@ -591,6 +591,7 @@ export async function githubWrite(context: WriteContext, args: unknown): Promise
           recordBotWorkflowDispatch(store, {
             repositoryId,
             taskId: context.actor.task_id ?? null,
+            source: 'github_write',
             dispatchKey: `github_write:${key}`,
             workflow: decodedWf,
             ref: rawRef,

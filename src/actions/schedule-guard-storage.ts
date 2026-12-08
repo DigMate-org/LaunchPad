@@ -1003,6 +1003,48 @@ function resolveWebhookWorkflowPath(store: Store, repositoryId: string, payload:
   return matches.length === 1 ? String(matches[0]!.workflow_path) : null;
 }
 
+export interface ScheduleGuardFallbackMatch {
+  dispatch_id: string;
+  workflow_path: string;
+  cycle_key: string;
+  cycle_at_ms: number;
+  dispatched_at: string | null;
+}
+
+/**
+ * Looks up whether a GitHub Actions `run_id` belongs to a deterministic delayed-schedule fallback
+ * run dispatched by `ActionsScheduleGuard`. Used by event triggers so fallback runs are treated
+ * as scheduled cycle runs (never blocked by `exclude_bot_dispatched` and compatible with
+ * `trigger_events: ["schedule"]`).
+ */
+export function findScheduleGuardFallbackByRunId(
+  store: Store,
+  repositoryId: string,
+  runId: number | null,
+): ScheduleGuardFallbackMatch | null {
+  if (runId === null || !Number.isSafeInteger(runId) || runId < 1) return null;
+  if (!store.hasTable('actions_schedule_guard_dispatches')) return null;
+  const row = store.get(
+    `SELECT id, workflow_path, cycle_key, cycle_at_ms, dispatched_at
+       FROM actions_schedule_guard_dispatches
+      WHERE repository_id=?
+        AND dispatch_run_id=?
+        AND state IN ('inflight','dispatched','unknown')
+      ORDER BY dispatched_at_ms DESC
+      LIMIT 1`,
+    repositoryId,
+    runId,
+  );
+  if (!row) return null;
+  return {
+    dispatch_id: String(row.id),
+    workflow_path: String(row.workflow_path),
+    cycle_key: String(row.cycle_key),
+    cycle_at_ms: Number(row.cycle_at_ms),
+    dispatched_at: row.dispatched_at ? String(row.dispatched_at) : null,
+  };
+}
+
 /**
  * Synchronous Phase-B webhook handler executed inside `processWebhookDelivery`'s SQLite transaction.
  * Never performs outbound HTTP: marks default-branch workflow rescans, records observed `schedule` runs,
@@ -1054,6 +1096,18 @@ export function scheduleGuardWebhook(
 
   // Backfill dispatch_run_id when GitHub previously answered 204 without workflow_run_id.
   if (triggerEvent === 'workflow_dispatch') {
+    const claimedByOtherDispatch = store.hasTable('bot_workflow_dispatches')
+      && Boolean(store.get(
+        `SELECT 1 FROM bot_workflow_dispatches
+          WHERE repository_id=? AND run_id=?
+            AND source <> 'schedule_guard' AND dispatch_key NOT LIKE 'schedule_guard:%'
+          LIMIT 1`,
+        repositoryId,
+        runId,
+      ));
+    if (claimedByOtherDispatch) {
+      return { wake: false };
+    }
     const repoRow = store.get('SELECT account_id FROM repositories WHERE id=?', repositoryId);
     const botActorId = repoRow && store.hasTable('github_actors')
       ? store.get('SELECT actor_id FROM github_actors WHERE account_id=?', repoRow.account_id)?.actor_id
