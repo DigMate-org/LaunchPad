@@ -47,7 +47,14 @@ export class Scheduler {
       for (const row of this.store.all("SELECT * FROM schedules WHERE state='active' ORDER BY next_at,id")) {
         const plan = JSON.parse(row.spec) as Plan;
         try { this.service.actor(row, plan); } catch (error) { this.service.pause(row, reasonOf(error)); continue; }
-        if (row.next_at === null) { this.store.run("UPDATE schedules SET state='expired',reason='validity_ended',revision=revision+1 WHERE id=?", row.id); continue; }
+        if (row.next_at === null) {
+          // The validity window bounds new triggers, not work already accepted by the plan.
+          const unfinished = this.store.get(`SELECT 1 FROM schedule_occurrences o WHERE o.schedule_id=?
+            AND (o.state IN ('pending','retry','running') OR EXISTS(SELECT 1 FROM schedule_business_runs b
+              WHERE b.occurrence_id=o.id AND b.state NOT IN ${terminalRunStates})) LIMIT 1`, row.id);
+          if (!unfinished) this.store.run("UPDATE schedules SET state='expired',reason='validity_ended',revision=revision+1 WHERE id=?", row.id);
+          continue;
+        }
         if (row.next_at > now) continue;
         const late = now - row.next_at, missed = late > plan.grace_ms || plan.misfire === 'skip' && late >= 60000;
         const overlap = !missed && plan.workflow === 'manager.check' && this.service.busyManagerCheck(row.id, row.project_id);
