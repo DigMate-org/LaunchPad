@@ -3,6 +3,7 @@
  * settings/storage-overview.js
  * settings/render.js
  * settings/retention.js
+ * settings/scan-schedule.js
  * settings/page.js
  * settings/agent-tools.js
  * settings/projects.js
