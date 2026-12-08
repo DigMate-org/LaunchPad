@@ -52,6 +52,7 @@ interface CheckSummary {
   passed: number;
   failed: number;
   running: number;
+  failed_names: string[];
 }
 
 interface BotPrInfo {
@@ -67,6 +68,24 @@ function checkSummaryLabel(checks: CheckSummary | null): string {
   if (checks.failed > 0) return `CI ${checks.failed} 项失败`;
   if (checks.running > 0) return 'CI 运行中';
   return `CI ${checks.passed}/${checks.total} 通过`;
+}
+
+function failedChecksPreview(checks: CheckSummary | null, max = 3): string {
+  const names = checks?.failed_names ?? [];
+  if (!names.length) return '';
+  const shown = names.slice(0, max).join('、');
+  return names.length > max ? `${shown} 等` : shown;
+}
+
+function preferSourceDevTask(src: Row, existing: Row): boolean {
+  if (String(existing.task_id) === String(src.task_id)) return false;
+  const srcActive = activeDevStates.has(String(src.status));
+  const curActive = activeDevStates.has(String(existing.status));
+  if (srcActive !== curActive) return srcActive;
+  const srcUpdated = String(src.updated_at || src.created_at || '');
+  const curUpdated = String(existing.updated_at || existing.created_at || '');
+  if (srcUpdated !== curUpdated) return srcUpdated > curUpdated;
+  return String(src.created_at || '') > String(existing.created_at || '');
 }
 
 function derivePrRow(
@@ -110,6 +129,8 @@ function derivePrRow(
     || (!!review.human_action && !['ready_for_development', 'no_code_change'].includes(String(review.conclusion ?? '')))
   );
 
+  const isInitialSourcePr = !!dev && !!botPr && String(dev.task_id) === botPr.source_task_id && botPr.revisions === 0 && !review;
+
   let status: PrProgressStatus = isDraft ? 'draft' : 'pending';
   let reason = isDraft ? '草稿 PR，bot 默认不触发自动检视' : '尚未开始检视';
   let nextStep: string | null = null;
@@ -117,7 +138,8 @@ function derivePrRow(
   if (dev && activeDevStates.has(devStatus)) {
     status = 'revising';
     const stageText = devStateNames[devStatus] || devStatus;
-    reason = `正在跟进修改 PR（${stageText}）`;
+    const ciLabel = checks && checks.failed > 0 ? checkSummaryLabel(checks) : '';
+    reason = ciLabel ? `正在跟进修改 PR（${stageText}，${ciLabel}）` : `正在跟进修改 PR（${stageText}）`;
   } else if (review && activeReviewStates.has(reviewStatus)) {
     status = 'reviewing';
     reason = '正在检视 PR 改动与测试证据';
@@ -133,9 +155,12 @@ function derivePrRow(
     nextStep = cause?.action || '打开检视任务查看原因并处理';
   } else if (!isClosed && !isDraft && checks && checks.failed > 0) {
     status = 'needs_attention';
-    reason = `必需检查存在 ${checks.failed} 项失败（共 ${checks.total} 项）`;
+    const preview = failedChecksPreview(checks);
+    reason = preview
+      ? `必需检查存在 ${checks.failed} 项失败（共 ${checks.total} 项）：${preview}`
+      : `必需检查存在 ${checks.failed} 项失败（共 ${checks.total} 项）`;
     nextStep = botPr ? '查看失败日志，可由维护者处理或指示 bot 继续修复' : '查看 GitHub Actions 失败检查并推送修复提交';
-  } else if (dev && doneStates.has(devStatus) && devNewerThanReview) {
+  } else if (dev && doneStates.has(devStatus) && devNewerThanReview && !isInitialSourcePr) {
     if (isDraft) {
       status = 'draft';
       reason = '草稿 PR，已完成跟进修改，转为 Ready for review 后将重新检视';
@@ -176,6 +201,10 @@ function derivePrRow(
   } else if (intakeDispatch && String(intakeDispatch.decision) === 'ignore') {
     status = 'pending';
     reason = clip(intakeDispatch.reason, 220) || 'Manager 暂未启动检视';
+  } else if (isInitialSourcePr && doneStates.has(devStatus)) {
+    status = 'pending';
+    const ciLabel = checkSummaryLabel(checks);
+    reason = ciLabel ? `已由 bot 打开 PR，等待检视（${ciLabel}）` : '已由 bot 打开 PR，等待检视';
   }
 
   const lastActivity = [obj.last_seen, reviewTime, devTime, governingDispatch?.decided_at || governingDispatch?.created_at]
@@ -299,6 +328,7 @@ function loadPrContextMaps(store: ReadStore, objects: Row[]) {
   }
 
   const shaByPr = new Map<string, { repoId: string; sha: string }>();
+  const missingSourcePrsByTaskId = new Map<string, Array<{ key: string; repoId: string }>>();
   if (store.hasTable('bot_pull_requests')) {
     const hasIssueTasks = store.hasTable('board_issue_tasks');
     for (const [repoId, nums] of numbersByRepo.entries()) {
@@ -306,11 +336,21 @@ function loadPrContextMaps(store: ReadStore, objects: Row[]) {
         const numMarks = batch.map(() => '?').join(',');
         const botRows = store.all(
           hasIssueTasks
-            ? `SELECT p.repository_id, p.number, p.branch, p.sha, p.revisions, p.source_task_id, it.object_number AS source_issue_number
+            ? `SELECT p.repository_id, p.number, p.branch, p.sha, p.revisions, p.source_task_id,
+                      it.object_number AS source_issue_number,
+                      it.task_id AS source_it_task_id, it.status AS source_it_status,
+                      it.error_code AS source_it_error_code, it.no_changes AS source_it_no_changes,
+                      it.summary AS source_it_summary, it.created_at AS source_it_created_at,
+                      it.updated_at AS source_it_updated_at
                FROM bot_pull_requests p
                LEFT JOIN board_issue_tasks it ON it.task_id=p.source_task_id AND it.role_kind='development'
                WHERE p.repository_id=? AND p.number IN (${numMarks})`
-            : `SELECT p.repository_id, p.number, p.branch, p.sha, p.revisions, p.source_task_id, NULL AS source_issue_number
+            : `SELECT p.repository_id, p.number, p.branch, p.sha, p.revisions, p.source_task_id,
+                      NULL AS source_issue_number,
+                      NULL AS source_it_task_id, NULL AS source_it_status,
+                      NULL AS source_it_error_code, NULL AS source_it_no_changes,
+                      NULL AS source_it_summary, NULL AS source_it_created_at,
+                      NULL AS source_it_updated_at
                FROM bot_pull_requests p
                WHERE p.repository_id=? AND p.number IN (${numMarks})`,
           repoId,
@@ -319,14 +359,59 @@ function loadPrContextMaps(store: ReadStore, objects: Row[]) {
         for (const r of botRows) {
           const key = `${r.repository_id}:${r.number}`;
           const sha = r.sha ? String(r.sha) : null;
+          const sourceTaskId = r.source_task_id ? String(r.source_task_id) : null;
           botPrMap.set(key, {
             branch: r.branch ? String(r.branch) : null,
             sha,
             revisions: Number(r.revisions ?? 0),
-            source_task_id: r.source_task_id ? String(r.source_task_id) : null,
+            source_task_id: sourceTaskId,
             source_issue_number: r.source_issue_number ? Number(r.source_issue_number) : null,
           });
           if (sha) shaByPr.set(key, { repoId: String(r.repository_id), sha });
+          if (r.source_it_task_id) {
+            const srcRow: Row = {
+              task_id: String(r.source_it_task_id),
+              repository_id: String(r.repository_id),
+              status: String(r.source_it_status),
+              error_code: r.source_it_error_code ?? null,
+              no_changes: Number(r.source_it_no_changes ?? 0),
+              summary: r.source_it_summary ?? null,
+              created_at: String(r.source_it_created_at || ''),
+              updated_at: String(r.source_it_updated_at || r.source_it_created_at || ''),
+            };
+            const existing = latestDev.get(key);
+            if (!existing || preferSourceDevTask(srcRow, existing)) latestDev.set(key, srcRow);
+          } else if (sourceTaskId) {
+            const existing = latestDev.get(key);
+            if (!existing || String(existing.task_id) !== sourceTaskId) {
+              let list = missingSourcePrsByTaskId.get(sourceTaskId);
+              if (!list) missingSourcePrsByTaskId.set(sourceTaskId, list = []);
+              list.push({ key, repoId: String(r.repository_id) });
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // Fallback PK lookup for Bot PR source tasks that are not projected into board_issue_tasks (e.g. scheduled/manual requests).
+  if (missingSourcePrsByTaskId.size) {
+    for (const batch of chunkArray([...missingSourcePrsByTaskId.keys()])) {
+      const idMarks = batch.map(() => '?').join(',');
+      const srcRows = store.all(
+        `SELECT id AS task_id, repository_id, status, error_code, head_sha, summary,
+                0 AS no_changes, created_at, coalesce(nullif(updated_at,''), created_at) AS updated_at
+         FROM tasks
+         WHERE id IN (${idMarks})`,
+        ...batch,
+      );
+      for (const row of srcRows) {
+        const refs = missingSourcePrsByTaskId.get(String(row.task_id));
+        if (!refs) continue;
+        for (const { key, repoId } of refs) {
+          if (String(row.repository_id) !== repoId) continue;
+          const existing = latestDev.get(key);
+          if (!existing || preferSourceDevTask(row, existing)) latestDev.set(key, row);
         }
       }
     }
@@ -361,21 +446,26 @@ function loadPrContextMaps(store: ReadStore, objects: Row[]) {
       for (const batch of chunkArray([...shaSet])) {
         const shaMarks = batch.map(() => '?').join(',');
         for (const c of store.all(
-          `SELECT repository_id, head_sha, status, conclusion FROM commit_checks WHERE repository_id=? AND head_sha IN (${shaMarks})`,
+          `SELECT repository_id, head_sha, name, status, conclusion FROM commit_checks WHERE repository_id=? AND head_sha IN (${shaMarks})`,
           repoId,
           ...batch,
         )) {
           const ck = `${c.repository_id}:${c.head_sha}`;
-          const acc = checksBySha.get(ck) ?? { total: 0, passed: 0, failed: 0, running: 0 };
+          const acc = checksBySha.get(ck) ?? { total: 0, passed: 0, failed: 0, running: 0, failed_names: [] };
           acc.total++;
           const st = String(c.status || '').toLowerCase(), conc = String(c.conclusion || '').toLowerCase();
           if (st !== 'completed') acc.running++;
           else if (['success', 'neutral', 'skipped'].includes(conc)) acc.passed++;
-          else acc.failed++;
+          else {
+            acc.failed++;
+            const name = clip(c.name, 80);
+            if (name && acc.failed_names.length < 20 && !acc.failed_names.includes(name)) acc.failed_names.push(name);
+          }
           checksBySha.set(ck, acc);
         }
       }
     }
+    for (const acc of checksBySha.values()) acc.failed_names.sort((a, b) => a.localeCompare(b));
     for (const [key, { repoId, sha }] of shaByPr.entries()) {
       const found = checksBySha.get(`${repoId}:${sha}`);
       if (found) checksByPr.set(key, found);
@@ -553,11 +643,12 @@ export function queryBoardPrDetail(store: ReadStore, { repoId, prNumber }: Board
 
     const maps = loadPrContextMaps(store, [obj]);
     const key = `${repoId}:${prNumber}`;
+    const botPr = maps.botPrMap.get(key) ?? null;
     const pr = derivePrRow(
       obj,
       maps.latestReview.get(key),
       maps.latestDev.get(key),
-      maps.botPrMap.get(key) ?? null,
+      botPr,
       maps.checksByPr.get(key) ?? null,
       maps.latestReviewDispatch.get(key),
       maps.latestIntakeDispatch.get(key),
@@ -570,10 +661,22 @@ export function queryBoardPrDetail(store: ReadStore, { repoId, prNumber }: Board
       }
     }
 
+    const formatTask = (t: Row, fallbackRole: string | null = null) => ({
+      id: String(t.id),
+      kind: String(t.kind),
+      role_kind: roleByTask.get(String(t.id)) ?? fallbackRole ?? (String(t.kind).startsWith('development.') ? 'development' : String(t.kind).startsWith('review.') ? 'review' : null),
+      status: String(t.status),
+      summary: t.summary ? String(t.summary) : null,
+      error_code: t.error_code ? String(t.error_code) : null,
+      error_cause: explainFailure(t.error_code, t.status),
+      created_at: String(t.created_at),
+      updated_at: String(t.updated_at || t.created_at),
+    });
+
     const taskWhere = `repository_id=? AND object_number=?
       AND (kind IN ('review.pr','development.pr','workflow.pr')
         OR (kind='task.request' AND json_valid(input) AND json_extract(input,'$.target.type')='pr'))`;
-    const tasksTotal = Number(store.get(`SELECT count(*) AS n FROM tasks WHERE ${taskWhere}`, repoId, prNumber)?.n ?? 0);
+    let tasksTotal = Number(store.get(`SELECT count(*) AS n FROM tasks WHERE ${taskWhere}`, repoId, prNumber)?.n ?? 0);
     // `+created_at`: keep SQLite on board_task_object(repository_id,object_number) instead of scanning tasks_repo_created (#1457).
     const tasks = store.all(
       `SELECT id, kind, status, summary, error_code, created_at, updated_at
@@ -582,17 +685,36 @@ export function queryBoardPrDetail(store: ReadStore, { repoId, prNumber }: Board
        ORDER BY +created_at DESC, rowid DESC
        LIMIT 20`,
       repoId, prNumber,
-    ).map(t => ({
-      id: String(t.id),
-      kind: String(t.kind),
-      role_kind: roleByTask.get(String(t.id)) ?? (String(t.kind).startsWith('development.') ? 'development' : String(t.kind).startsWith('review.') ? 'review' : null),
-      status: String(t.status),
-      summary: t.summary ? String(t.summary) : null,
-      error_code: t.error_code ? String(t.error_code) : null,
-      error_cause: explainFailure(t.error_code, t.status),
-      created_at: String(t.created_at),
-      updated_at: String(t.updated_at || t.created_at),
-    }));
+    ).map(t => formatTask(t));
+
+    // Include Bot PR's source task (often an Issue task kept alive for PR follow-up rounds) via PK lookup without disturbing board_task_object.
+    if (botPr?.source_task_id) {
+      const srcTask = store.get(
+        `SELECT id, repository_id, kind, status, summary, error_code, object_number,
+                CASE WHEN json_valid(input) THEN json_extract(input,'$.target.type') END AS target_type,
+                created_at, updated_at
+         FROM tasks
+         WHERE id=?`,
+        botPr.source_task_id,
+      );
+      if (srcTask && String(srcTask.repository_id) === repoId) {
+        const srcKind = String(srcTask.kind || '');
+        const matchedPrWhere = Number(srcTask.object_number) === prNumber && (
+          srcKind === 'review.pr'
+          || srcKind === 'development.pr'
+          || srcKind === 'workflow.pr'
+          || (srcKind === 'task.request' && String(srcTask.target_type || '') === 'pr')
+        );
+        if (!matchedPrWhere) {
+          tasksTotal += 1;
+          if (!tasks.some(t => t.id === String(srcTask.id))) {
+            tasks.push(formatTask(srcTask, 'development'));
+            tasks.sort((a, b) => b.updated_at.localeCompare(a.updated_at) || b.created_at.localeCompare(a.created_at));
+            if (tasks.length > 20) tasks.length = 20;
+          }
+        }
+      }
+    }
 
     const tKey = `${repoId}:pr:${prNumber}`;
     const dispatchEventsTotal = store.hasTable('dispatch_events')
@@ -622,7 +744,10 @@ export function queryBoardPrDetail(store: ReadStore, { repoId, prNumber }: Board
         }))
       : [];
 
-    const thread = readDispatchThread(store, tKey, repoId);
+    let thread = readDispatchThread(store, tKey, repoId);
+    if (!thread.summary && botPr?.source_issue_number) {
+      thread = readDispatchThread(store, `${repoId}:issue:${botPr.source_issue_number}`, repoId);
+    }
 
     return {
       pr,

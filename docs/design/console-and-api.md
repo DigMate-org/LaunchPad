@@ -54,6 +54,8 @@ GitHub App 缺项展示由 `static/views/github-gap-guidance.js` 统一生成影
 
 `GET /api/tasks?trigger=scheduled` 在现有授权范围内，沿 `task_events` 的 `created` 关系匹配 `schedule.due` 事件及其 `source='timer'` 的项目调度实例。查询先按项目索引定位调度事件，再按实例和事件关联查找任务，筛选先于计数和分页，无需回填历史记录。定时筛选关闭时，任务视图通过 `summary=1&scheduled_count=1` 在同一读取快照中获取当前状态分组和搜索条件下的 `scheduled_count`，此计数独立于 `limit` 和 `offset`。开启后，徽标复用筛选后的分组计数。指定 `repository_id` 和 `summary=1` 时，触发或搜索筛选下的 `project_total` 提供任务视图标签使用的项目总数。
 
+PR 进展（`/api/board/prs*`）在聚合 `board_pr_tasks` 的同时，通过 `bot_pull_requests.source_task_id` 关联 Bot PR 的来源开发任务：列表优先复用已连接的 `board_issue_tasks` 主键投影，仅对非 Issue 来源任务按主键分批回退读取 `tasks`；详情页单独按主键补入来源开发任务并回退读取根 Issue 分派线程摘要，保持 `board_task_object` 索引查询计划不变；同时在 `checks.failed_names` 与失败原因中透出具体失败检查项名称。
+
 ## 4. 模型供应商与接口协议（`src/app/models.ts`、`src/models/`）
 
 - **供应商分组**：供应商不是独立的表，而是同一范围（`models.repository_id`，`NULL` 为部署共享）内 `models.provider_name` 相同的模型。地址和密封的 Key 仍存在每个模型行上，由 `PATCH /api/models/:id/provider` 在一个事务里对全部成员统一更新；成员按 `provider_name` 确定，请求必须带上全部成员的 `versions` 防止并发覆盖。名称在同一范围内不区分大小写唯一（`409 provider_name_taken`），地址不参与分组，所以同一地址可以有多个供应商。
