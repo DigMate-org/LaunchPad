@@ -893,8 +893,11 @@ export class ChannelServiceSessions {
       if (isPaused(reason) && this.store.run("UPDATE channel_service_turns SET state='paused',error=?,updated_at=? WHERE id=? AND state='running'", reason.code, Date.now(), id).changes) { event('paused'); safeShutdown.noted({ kind: 'group_turn', id }); throw reason; }
       event(this.store.get('SELECT state FROM channel_service_turns WHERE id=?', id)?.state === 'stopped' ? 'stopped' : 'error');
       // The reason (for example a model that sent nothing for 90 seconds, retried five times) stays with the turn for the console.
+      const errorDetail = reason instanceof TaskError && reason.detail
+        ? publicText(redactor.text(reason.detail), configuredRedactor(this.store))
+        : null;
       this.store.run("UPDATE channel_service_turns SET state='failed',error=?,error_detail=?,updated_at=? WHERE id=? AND state='running'",
-        reason instanceof HttpError || reason instanceof TaskError ? reason.code : 'conversation_failed', reason instanceof TaskError && reason.detail ? redactor.text(reason.detail) : null, Date.now(), id);
+        reason instanceof HttpError || reason instanceof TaskError ? reason.code : 'conversation_failed', errorDetail, Date.now(), id);
       throw reason;
     } finally {
       closeCommandSsh();

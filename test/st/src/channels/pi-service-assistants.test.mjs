@@ -460,3 +460,30 @@ for (const personal of [false, true]) test(`#1359 Feishu ${personal ? 'private' 
   assert.match(systemText, /Consult the natively loaded feishu-cards skill/, 'card instructions must match native skill loading');
   assert.match(systemText, /<location>[^<]*\/sets\/[a-f0-9]{64}\/bot\/skills\/feishu-cards\/SKILL\.md<\/location>/, 'Pi must natively load mounted feishu-cards/SKILL.md');
 });
+
+test('a Pi group turn hitting upstream HTTP 422 records model_http_422 + redacted error_detail instead of conversation_reply_invalid, notifies maintainer DM, and keeps group notice minimal', { skip: piSkip, timeout: 120000 }, async t => {
+  const f = await piGroup(t);
+  await privateChat(f, 'ou_alice', f.principal, 'oc_maintainer_dm');
+  f.modelState.respond = async (_body, res) => {
+    res.writeHead(422, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ error: { message: 'model not found: deepseek-flash (token fixture-provider-key)' } }));
+  };
+  const asked = await post(f.h, f.id, inGroup('帮我查下最近的 PR', 'ou_bob'));
+  const failed = await done(f, asked);
+  assert.deepEqual([failed.state, failed.error], ['failed', 'model_http_422']);
+  const turn = f.h.store.get('SELECT * FROM channel_service_turns WHERE source_message=?', asked.value.operation_id);
+  assert.equal(turn.state, 'failed');
+  assert.equal(turn.error, 'model_http_422');
+  assert.match(turn.error_detail, /返回 HTTP 422：model not found: deepseek-flash/);
+  assert.ok(!turn.error_detail.includes('fixture-provider-key'), 'model API key must be redacted from error_detail');
+  const groupNotice = await until(() => f.wire.sent.find(s => s.receive_id === 'oc_group'));
+  assert.match(JSON.stringify(groupNotice.content), /暂时遇到服务异常未能回复，已通知维护人处理，请稍后再试。/);
+  assert.doesNotMatch(JSON.stringify(groupNotice.content), /conversation_reply_invalid|model_http_422|无法处理的结果|deepseek-flash/);
+  const dmAlert = await until(() => f.wire.sent.find(s => s.receive_id === 'oc_maintainer_dm'));
+  const dmText = JSON.stringify(dmAlert.content);
+  assert.match(dmText, /项目讨论群/);
+  assert.match(dmText, /错误码：model_http_422/);
+  assert.match(dmText, /model not found: deepseek-flash/);
+  assert.match(dmText, new RegExp(`https://console\\.example\\.test/#/conversations/${f.chat.id}`));
+  assert.ok(!dmText.includes('fixture-provider-key') && !dmText.includes('帮我查下最近的 PR'));
+});

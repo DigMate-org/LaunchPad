@@ -1,5 +1,7 @@
 import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
+import { createServer } from 'node:http';
+import { once } from 'node:events';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -222,4 +224,137 @@ test('through Workspace, only a call the manager did not answer is retried, for 
       assert.equal(retries(refused).length, 0, `${kind}:${code}`);
     }
   }
+});
+
+test('piAdapter propagates upstream HTTP 422 gatewayFailure even if the runner reports completed, while ignoring subagent/compaction errors and clearing on retry success', async t => {
+  let responder;
+  const upstream = createServer(async (req, res) => {
+    for await (const _ of req);
+    responder(req, res);
+  });
+  upstream.listen(0, '127.0.0.1');
+  await once(upstream, 'listening');
+  t.after(() => new Promise(resolve => { upstream.close(resolve); upstream.closeAllConnections?.(); }));
+  const host = '127.0.0.1:' + upstream.address().port;
+  const apiKey = 'sk-fixture-secret-value-422-test';
+
+  const setupStore = () => {
+    const db = store(t);
+    db.run(
+      'INSERT INTO models(id,repository_id,api_url,model_name,api_key,version,updated_at) VALUES(?,?,?,?,?,?,?)',
+      'm422', '101', `http://${host}/v1`, 'deepseek-flash', db.secrets.seal({ value: apiKey }, 'model:m422'), 1, '2026-12-08',
+    );
+    return db;
+  };
+  const runWithGateway = (db, mailbox) => {
+    const adapter = piAdapter({
+      store: db, taskId: 't', workspace: mailbox.workspace, redactor: new Redactor(), guard: async () => {},
+      config: { prompt: 'hello', tools: [], control_tools: [], accept_turn_result: true },
+      runtime: { version: '1.4.0', report: () => {} }, offered: () => false, complete: state => state.result,
+    });
+    return adapter({
+      request: async () => assert.fail('direct request unused'),
+      model: { id: 'm422', version: 1, model: 'deepseek-flash', url: `http://${host}/v1`, key: apiKey },
+    });
+  };
+
+  // Case 1: main request returns HTTP 422 and runner still reports state='completed' with empty text -> must raise model_http_422 + redacted detail.
+  responder = (_req, res) => {
+    res.writeHead(422, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ error: { message: `model not found: deepseek-flash (key=${apiKey})` } }));
+  };
+  let gw1 = null;
+  const mailbox422 = computer({
+    polls: async () => {
+      const res = await fetch(`${gw1.model_gateway_url}/v1/chat/completions`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: 'Bearer ' + gw1.run_token },
+        body: JSON.stringify({ model: 'deepseek-flash', messages: [{ role: 'user', content: 'hi' }] }),
+      });
+      assert.equal(res.status, 422);
+      return { state: 'completed', events: [], offset: 0, result: { harness_turn: true, text: '' } };
+    },
+  });
+  const origDeliver1 = mailbox422.workspace.deliver;
+  mailbox422.workspace.deliver = async request => {
+    if (request.type === 'workspace_agent_gateway') gw1 = JSON.parse(Buffer.from(request.base64, 'base64').toString('utf8'));
+    return origDeliver1(request);
+  };
+  await assert.rejects(
+    runWithGateway(setupStore(), mailbox422),
+    err => err.code === 'model_http_422'
+      && err.state === 'failed'
+      && /模型 deepseek-flash（.*）返回 HTTP 422：model not found: deepseek-flash \(key=\[REDACTED\]\)/.test(err.detail)
+      && !err.detail.includes(apiKey),
+  );
+
+  // Case 2: subagent and compaction HTTP 422 failures must NOT poison main session gatewayFailure.
+  let reqIndex = 0;
+  responder = (_req, res) => {
+    reqIndex++;
+    if (reqIndex <= 2) {
+      res.writeHead(422, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: { message: 'subagent/compaction error' } }));
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ choices: [{ message: { role: 'assistant', content: 'main ok' } }], usage: { prompt_tokens: 5, completion_tokens: 3 } }));
+  };
+  let gw2 = null;
+  const mailboxSub = computer({
+    polls: async () => {
+      await fetch(`${gw2.model_gateway_url}/v1/chat/completions`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: 'Bearer ' + gw2.run_token, 'x-bot-subagent': '1' },
+        body: JSON.stringify({ model: 'deepseek-flash', messages: [{ role: 'user', content: 'sub' }] }),
+      });
+      await fetch(`${gw2.model_gateway_url}/v1/chat/completions`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: 'Bearer ' + gw2.run_token, 'x-bot-compaction': '1' },
+        body: JSON.stringify({ model: 'deepseek-flash', messages: [{ role: 'user', content: 'compact' }] }),
+      });
+      return { state: 'completed', events: [], offset: 0, result: { harness_turn: true, text: 'main ok' } };
+    },
+  });
+  const origDeliver2 = mailboxSub.workspace.deliver;
+  mailboxSub.workspace.deliver = async request => {
+    if (request.type === 'workspace_agent_gateway') gw2 = JSON.parse(Buffer.from(request.base64, 'base64').toString('utf8'));
+    return origDeliver2(request);
+  };
+  assert.deepEqual(await runWithGateway(setupStore(), mailboxSub), { harness_turn: true, text: 'main ok' });
+
+  // Case 3: main request hits HTTP 422 then succeeds on retry -> onResponseComplete clears gatewayFailure.
+  let retryAttempt = 0;
+  responder = (_req, res) => {
+    retryAttempt++;
+    if (retryAttempt === 1) {
+      res.writeHead(503, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: { message: 'temporary outage' } }));
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ choices: [{ message: { role: 'assistant', content: 'recovered' } }], usage: { prompt_tokens: 5, completion_tokens: 3 } }));
+  };
+  let gw3 = null;
+  const mailboxRecover = computer({
+    polls: async () => {
+      await fetch(`${gw3.model_gateway_url}/v1/chat/completions`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: 'Bearer ' + gw3.run_token },
+        body: JSON.stringify({ model: 'deepseek-flash', messages: [{ role: 'user', content: 'first' }] }),
+      });
+      await fetch(`${gw3.model_gateway_url}/v1/chat/completions`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: 'Bearer ' + gw3.run_token },
+        body: JSON.stringify({ model: 'deepseek-flash', messages: [{ role: 'user', content: 'second' }] }),
+      });
+      return { state: 'completed', events: [], offset: 0, result: { harness_turn: true, text: 'recovered' } };
+    },
+  });
+  const origDeliver3 = mailboxRecover.workspace.deliver;
+  mailboxRecover.workspace.deliver = async request => {
+    if (request.type === 'workspace_agent_gateway') gw3 = JSON.parse(Buffer.from(request.base64, 'base64').toString('utf8'));
+    return origDeliver3(request);
+  };
+  assert.deepEqual(await runWithGateway(setupStore(), mailboxRecover), { harness_turn: true, text: 'recovered' });
 });

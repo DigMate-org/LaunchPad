@@ -360,12 +360,12 @@ export function piAdapter<T>(session: PiSession<T>) {
       },
       onTextDelta: service ? async delta => { await service.text(delta); } : undefined,
       onResponseComplete: (_summary, tap, isSubagent, isCompaction) => {
-        gatewayFailure.current = null;
+        if (!isSubagent && !isCompaction) gatewayFailure.current = null;
         const msg = tap.assistantMessage();
         session.inspect?.(msg);
         if (service && !isSubagent && !isCompaction) service.responded(Boolean(msg.tool_calls?.length));
       },
-      onUpstreamHttpError: (status, detail) => {
+      onUpstreamHttpError: (status, detail, isSubagent, isCompaction) => {
         const said = detail ? '：' + redactor.text(detail).replace(/\s+/g, ' ').trim().slice(0, 320) : '';
         if (status === 401 || status === 403) {
           failSession(new TaskError(
@@ -375,13 +375,15 @@ export function piAdapter<T>(session: PiSession<T>) {
           ));
           return;
         }
+        if (isSubagent || isCompaction) return;
         gatewayFailure.current = {
           code: 'model_http_' + status,
           state: status === 408 || status === 429 || status >= 500 ? 'retry_wait' : 'failed',
           detail: `${modelTarget}返回 HTTP ${status}${said}`,
         };
       },
-      onUpstreamTransportError: reason => {
+      onUpstreamTransportError: (reason, isSubagent, isCompaction) => {
+        if (isSubagent || isCompaction) return;
         gatewayFailure.current = {
           code: 'model_unavailable',
           state: 'retry_wait',
@@ -583,10 +585,16 @@ export function piAdapter<T>(session: PiSession<T>) {
           if (inFlight.size) await Promise.allSettled([...inFlight.values()]);
           await modelGateway.drain();
           if (backgroundError !== null) throw backgroundError;
+          if (gatewayFailure.current) stop(gatewayFailure.current.code, gatewayFailure.current.state, gatewayFailure.current.detail);
           return session.complete({ ...state, result: redactor.clean(state.result) }, publication);
         }
         // The runner's reason goes into the task log before any stop, and the fault names it too (#1040).
-        if (state.state === 'failed') workspace.log({ type: 'agent_failure', error: state.error || null, detail: redactor.text(String(state.detail || '')).slice(0, 1000) || null });
+        if (state.state === 'failed') {
+          workspace.log({ type: 'agent_failure', error: state.error || null, detail: redactor.text(String(state.detail || '')).slice(0, 1000) || null });
+          if (inFlight.size) await Promise.allSettled([...inFlight.values()]);
+          await modelGateway.drain();
+          if (backgroundError !== null) throw backgroundError;
+        }
         const reason = state.detail ? '：' + redactor.text(String(state.detail)).replace(/\s+/g, ' ').slice(0, 300) : '';
         // The session no longer fits after Pi compacted it and retried; the next run does not reopen it (src/roles/harness.ts).
         if (state.error === 'agent_context_too_large') stop('agent_context_too_large', 'failed', `Pi 压缩会话并重试后，请求仍超过模型上下文${reason}。重试时不再续接这个会话，按任务记录重新开始。`);
@@ -595,6 +603,7 @@ export function piAdapter<T>(session: PiSession<T>) {
         // A failed agent carries error as well, so it takes this path and is retried in a fresh workspace; its reason is kept.
         if (state.error === 'disk_full') stop('disk_full', 'waiting_environment', `项目电脑的工作卷空间不足，任务执行进程已停止${reason}。`);
         if (state.state === 'failed' && gatewayFailure.current) stop(gatewayFailure.current.code, gatewayFailure.current.state, gatewayFailure.current.detail);
+        if (state.state === 'failed' && state.error === 'model_response_invalid') stop('model_response_invalid', 'failed', `${modelTarget}返回错误${reason}。`);
         if (state.error || ['interrupted', 'missing'].includes(state.state)) stop('execution_interrupted', 'waiting_environment', state.state === 'failed'
           ? `任务执行进程失败：${redactor.text(String(state.detail || '没有返回原因')).replace(/\s+/g, ' ').slice(0, 300)}。`
           : `轮询任务执行进程时中断，状态=${state.state || '未知'}${state.error ? `（${redactor.text(String(state.error)).replace(/\s+/g, ' ').slice(0, 80)}）` : ''}，offset=${offset}。`);

@@ -10,6 +10,26 @@ const reauthorize='你的 GitHub 授权已失效（可能已在 GitHub 上撤销
 const modelFault=/^(model_unavailable|model_http_|model_authentication_failed|model_not_available|model_not_configured|model_key_missing|model_configuration_changed|task_models_)/;
 const outputFault=/^(management_model_invalid|service_model_invalid|own_task_model_invalid|model_response_invalid|model_response_too_large|conversation_reply_invalid)$/;
 const contextFault=/^(agent_context_too_large|model_request_invalid)$/;
+const speakerInputFault=/^(channel_resource_too_large|channel_image_model_unsupported|channel_image_model_limit|channel_image_format_unsupported|channel_binary_requires_computer)$/;
+const turnControlFault=/conversation_source_changed|channel_service_binding|channel_sensitive_message|channel_source_message/;
+const modelConfigFault=/^(service_role_model_not_configured|channel_service_model_not_configured|channel_service_model_unavailable|service_role_.*|model_not_available|model_not_configured|model_key_missing|model_configuration_changed|task_models_.*)$/;
+
+export type ServiceFailureCategory = 'model_config' | 'model_auth' | 'model_service' | 'model_output' | 'channel_config' | 'system';
+
+/**
+ * Classifies a group-assistant failure into an operational category when it represents a system/model/config/output
+ * fault (requiring maintainer alerting and group notice cooldown), or returns null for speaker-actionable input and
+ * turn-control notices (e.g. oversized attachments, context limit, manual stop, or concurrent source change).
+ */
+export function serviceFailureCategory(code:string):ServiceFailureCategory|null {
+  if(speakerInputFault.test(code)||contextFault.test(code)||code==='conversation_stopped'||turnControlFault.test(code))return null;
+  if(code==='model_authentication_failed')return 'model_auth';
+  if(code==='channel_resource_permission_required')return 'channel_config';
+  if(modelConfigFault.test(code))return 'model_config';
+  if(modelFault.test(code))return 'model_service';
+  if(outputFault.test(code))return 'model_output';
+  return 'system';
+}
 
 /** Public explanations contain no request data; detailed codes remain in the authenticated trace. */
 export function managementFailure(code:string):string {
@@ -35,19 +55,56 @@ export function managementFailure(code:string):string {
   if(/budget/.test(code))return '当前角色的资源上限已达到，请检查角色配置。';
   return '本次请求未完成，请登录控制台查看执行记录；已有操作以回执为准。';
 }
-/** What a group sees when its assistant cannot answer: who can fix it and where, without request data or internal IDs. */
-export function serviceFailure(code:string,role:string,detail?:string):string {
-  if(/^channel_(resource|image|binary)/.test(code))return managementFailure(code);
-  if(code==='service_role_model_not_configured'||code==='channel_service_model_not_configured')return `${role}尚未配置模型，请维护人在控制台「个人设置 → 飞书绑定」点击本群「配置群聊助手」选择模型。`;
-  // #849, #1249: the model must serve every project the group reads; detail names the projects it does not. Never another model.
-  if(code==='channel_service_model_unavailable')return `${role}的模型不可用：${detail??'它没有授权给本群范围内的全部项目。'}请项目管理员在控制台「个人设置 → 飞书绑定」点击本群「配置群聊助手」更换对范围内每个项目都可用的模型，或调整范围。`;
-  if(code==='service_role_unavailable'||code==='service_role_not_bindable')return `${role}的配置已失效，请维护人在控制台「个人设置 → 飞书绑定」点击本群「配置群聊助手」重新保存。`;
-  if(modelFault.test(code))return `${role}的模型服务暂不可用，请稍后重试；持续失败时请管理员检查模型设置。`;
-  if(outputFault.test(code))return `${role}的模型返回了无法处理的结果，本次未完成；请重试，持续出现时请维护人在控制台查看本群助手的会话记录。`;
+/** What a group sees when its assistant cannot answer a direct @: concise speaker guidance for input/turn-control issues,
+ * and a single plain, jargon-free notice for system/model/config/output faults (technical details go to the maintainer). */
+export function serviceFailure(code:string,role='群聊助手',_detail?:string,options?:{maintainerNotified?:boolean}):string {
+  if(speakerInputFault.test(code))return managementFailure(code);
   if(contextFault.test(code))return `本次问题需要的上下文超过${role}的模型请求上限，请缩小范围（例如指定仓库）后重试。`;
   if(code==='conversation_stopped')return `${role}的本次回答已在控制台停止，不再发送最终回答；已经发出的进展消息保留。`;
-  if(/conversation_source_changed|channel_service_binding|channel_sensitive_message|channel_source_message/.test(code))return '本群助手的配置或来源消息刚刚变化，本次回答已停止，请重新发送请求。';
-  return `群助手本次未完成（${code}），请稍后重试，或请维护人在控制台检查本群助手的配置。`;
+  if(turnControlFault.test(code))return '本群助手的配置或来源消息刚刚变化，本次回答已停止，请重新发送请求。';
+  return options?.maintainerNotified===false
+    ? '暂时遇到服务异常未能回复，请稍后再试或联系维护人处理。'
+    : '暂时遇到服务异常未能回复，已通知维护人处理，请稍后再试。';
+}
+function maintainerFailureSummary(code:string,category:ServiceFailureCategory):string {
+  if(code==='channel_service_model_not_configured'||code==='service_role_model_not_configured')
+    return '本群聊助手尚未配置可用的模型，请在控制台为本群选择模型。';
+  if(code==='channel_service_model_unavailable')
+    return '本群聊助手所选模型未授权给范围内的全部项目，请在控制台补齐授权或更换模型。';
+  if(code==='service_role_unavailable'||code==='service_role_not_bindable')
+    return '本群聊助手的配置已失效，请在控制台检查并重新保存群配置。';
+  if(code==='channel_resource_permission_required')
+    return '飞书应用缺少图片与文件权限，请在控制台飞书连接设置中补齐权限并发布生效。';
+  if(category==='model_auth')return '模型服务拒绝认证或访问，请检查模型 API Key 与权限。';
+  if(category==='model_config')return '模型配置不可用或已变更，请在控制台检查模型与群配置。';
+  if(category==='model_service')return '模型服务返回异常或暂时不可用，请检查模型名称、接口地址与上游服务状态。';
+  if(category==='model_output')return '模型返回了空内容或无法解析的结果，请在控制台查看本群会话记录。';
+  return '群聊助手运行异常，请在控制台查看本群会话记录。';
+}
+export interface GroupMaintainerFailureAlertInput {
+  groupName: string;
+  chatId: string;
+  code: string;
+  category: ServiceFailureCategory;
+  /** Redacted technical error_detail only; never raw group messages or credentials. */
+  detail?: string | null;
+  origin?: string;
+  sourceLabel?: string;
+}
+/** Concise private-chat operational alert sent to a bound group's active maintainer. */
+export function groupMaintainerFailureAlert(input:GroupMaintainerFailureAlertInput):string {
+  const {groupName,chatId,code,category,origin,sourceLabel}=input;
+  const cleanDetail=typeof input.detail==='string'?input.detail.replace(/\s+/g,' ').trim().slice(0,280):'';
+  const summary=cleanDetail||maintainerFailureSummary(code,category);
+  const title=sourceLabel?`群聊助手异常告警（${groupName} · ${sourceLabel}）`:`群聊助手异常告警（${groupName}）`;
+  const lines=[title,`错误码：${code}`,`原因：${summary}`];
+  if(origin){
+    const base=origin.replace(/\/+$/,''),encoded=encodeURIComponent(chatId);
+    lines.push(`会话记录：${base}/#/conversations/${encoded}`);
+    if(['model_config','model_auth','channel_config'].includes(category))
+      lines.push(`群配置：${base}/#/identity/feishu/groups/${encoded}`);
+  }
+  return lines.join('\n');
 }
 /** What the management assistant answers a person who can open no project (#846): why, as GitHub's latest check tells it. */
 export function noProjectsReply(store:Store,principal:string):string {
