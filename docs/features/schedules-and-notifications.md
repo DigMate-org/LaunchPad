@@ -64,6 +64,7 @@ launchpad 区分 **项目定时任务**、**飞书会话定时任务** 与 **事
 - **单一事实源自动发现（免手工建任务）**：仅从项目**可信默认分支**自动扫描 `.github/workflows/*.yml`（与 `*.yaml`，不读取外部 PR 或未合入分支，不引入 `.bot/` 私有文件），在项目启用、默认分支 `push` 涉及工作流变更以及周期巡检时自动识别所有声明 `on.schedule`（UTC Cron）的工作流，并自动检查：
   - 是否声明 `on.workflow_dispatch`；
   - `workflow_dispatch.inputs` 是否存在无默认值的必填项（存在时自动跳过并在清单写明缺失默认值的字段名，避免 HTTP 422）；
+  - **事件分支一致性（`event_branch_mismatch` 自动安全跳过）**：控制面补触发发送的是**无参 `workflow_dispatch`**（GitHub 自动套用各 `inputs` 声明的默认值）。扫描阶段会对各 job 级 `if:` 表达式分别在 `schedule` 与无参 `workflow_dispatch` 语境下做静态求值对比，一旦检测到二者会执行不同的 job（例如某 job 仅在 `github.event_name == 'schedule'` 或 `github.event.schedule` 时运行、或 `github.event_name != 'schedule'` / 默认 `inputs` 在无参 `workflow_dispatch` 下会误触另一条手动 job；标准去重 `guard` job 除外），即自动标为「事件分支不一致（已跳过）」，既不补触发也不取消原生 `schedule` 运行，并在控制台与管理接口列明冲突 job 名与改造建议（对齐无参 `workflow_dispatch` 与 `schedule` 条件，或拆分无参定时专用工作流）。若分歧仅存在于 step 内部脚本，仍可通过黑名单显式排除；
   - 顶层 `concurrency` 与 `cancel-in-progress` 配置及可选的仓库侧 `guard` 守卫。
 - **默认开启与细粒度控制**：对已有及新启用项目均默认开启，支持在控制台页面或经管理助手/飞书对话调整：
   - 项目级总开关（默认开启）；

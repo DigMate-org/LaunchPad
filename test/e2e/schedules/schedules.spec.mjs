@@ -487,12 +487,19 @@ test('actions schedule guard panel renders preflight, workflows, recommendations
     store.run(
       `INSERT INTO actions_schedule_guard_workflows
         (repository_id, workflow_path, workflow_basename, workflow_name, crons_json, invalid_crons_json,
-         has_workflow_dispatch, required_inputs_missing_default_json, has_concurrency, concurrency_group,
-         cancel_in_progress, has_schedule_guard, parse_error, first_seen_at_ms, last_seen_sha, updated_at)
+         has_workflow_dispatch, required_inputs_missing_default_json, event_branch_mismatch_jobs_json,
+         has_concurrency, concurrency_group, cancel_in_progress, has_schedule_guard, parse_error,
+         first_seen_at_ms, last_seen_sha, updated_at)
        VALUES
-        ('101', '.github/workflows/nightly.yml', 'nightly.yml', 'Nightly CI', '["0 2 * * *"]', '[]', 1, '[]', 1, 'nightly', 'true', 0, NULL, ?, ?, ?),
-        ('101', '.github/workflows/needs-input.yml', 'needs-input.yml', 'Deploy Nightly', '["0 3 * * *"]', '[]', 1, '["target_env"]', 0, NULL, 'unset', 0, NULL, ?, ?, ?)`,
+        ('101', '.github/workflows/nightly.yml', 'nightly.yml', 'Nightly CI', '["0 2 * * *"]', '[]', 1, '[]', '[]', 1, 'nightly', 'true', 0, NULL, ?, ?, ?),
+        ('101', '.github/workflows/needs-input.yml', 'needs-input.yml', 'Deploy Nightly', '["0 3 * * *"]', '[]', 1, '["target_env"]', '[]', 0, NULL, 'unset', 0, NULL, ?, ?, ?),
+        ('101', '.github/workflows/ci-operations.yml', 'ci-operations.yml', 'CI Operations', '["*/30 * * * *"]', '[]', 1, '[]', ?, 0, NULL, 'unset', 0, NULL, ?, ?, ?)`,
       nowMs - 3600_000, 'a'.repeat(40), nowIso,
+      nowMs - 3600_000, 'a'.repeat(40), nowIso,
+      JSON.stringify([
+        { job_id: 'arkts-lint', job_name: '2 · ArkTS Lint', kind: 'dispatch_only' },
+        { job_id: 'automation-limits-audit', job_name: 'Automation Limits periodic audit', kind: 'schedule_only' },
+      ]),
       nowMs - 3600_000, 'a'.repeat(40), nowIso,
     );
     store.run(
@@ -527,6 +534,9 @@ test('actions schedule guard panel renders preflight, workflows, recommendations
     await expect(section.getByTestId('asg-preflight')).toContainText('可提 Issue (issue)');
     await expect(section.getByTestId('asg-workflows')).toContainText('Nightly CI');
     await expect(section.getByTestId('asg-workflows')).toContainText('target_env');
+    await expect(section.getByTestId('asg-workflows')).toContainText('事件分支不一致（已跳过）');
+    await expect(section.getByTestId('asg-workflows')).toContainText('arkts-lint（仅无参 dispatch 运行）');
+    await expect(section.getByTestId('asg-workflows')).toContainText('automation-limits-audit（仅 schedule 运行）');
     await expect(section.getByTestId('asg-workflows')).toContainText('cancel-in-progress: true');
     await expect(section.getByTestId('asg-records')).toContainText('补触发 run #9101');
     await expect(section.getByTestId('asg-records')).toContainText('已放行防双杀');

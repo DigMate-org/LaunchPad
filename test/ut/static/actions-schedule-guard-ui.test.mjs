@@ -139,7 +139,7 @@ test('actions schedule guard UI renders preflight, workflows, recommendations, a
       scan_needed: false,
       last_error: null,
     },
-    summary: { total_workflows: 3, ready_workflows: 1, excluded_workflows: 1, ineligible_workflows: 1, warnings_count: 2 },
+    summary: { total_workflows: 4, ready_workflows: 1, excluded_workflows: 1, ineligible_workflows: 2, warnings_count: 3 },
     workflows: [
       {
         workflow_path: '.github/workflows/nightly.yml',
@@ -149,6 +149,7 @@ test('actions schedule guard UI renders preflight, workflows, recommendations, a
         invalid_crons: [],
         has_workflow_dispatch: true,
         required_inputs_missing_default: [],
+        event_branch_mismatch_jobs: [],
         has_concurrency: true,
         concurrency_group: 'nightly',
         cancel_in_progress: 'true',
@@ -171,6 +172,7 @@ test('actions schedule guard UI renders preflight, workflows, recommendations, a
         invalid_crons: [],
         has_workflow_dispatch: true,
         required_inputs_missing_default: ['target_env'],
+        event_branch_mismatch_jobs: [],
         has_concurrency: false,
         concurrency_group: null,
         cancel_in_progress: 'unset',
@@ -186,6 +188,33 @@ test('actions schedule guard UI renders preflight, workflows, recommendations, a
         latest_dispatch: null,
       },
       {
+        workflow_path: '.github/workflows/ci-operations.yml',
+        workflow_basename: 'ci-operations.yml',
+        workflow_name: 'CI Operations',
+        crons: ['*/30 * * * *'],
+        invalid_crons: [],
+        has_workflow_dispatch: true,
+        required_inputs_missing_default: [],
+        event_branch_mismatch_jobs: [
+          { job_id: 'arkts-lint', job_name: '2 · ArkTS Lint', kind: 'dispatch_only' },
+          { job_id: 'automation-limits-audit', job_name: 'Automation Limits periodic audit', kind: 'schedule_only' },
+        ],
+        has_concurrency: false,
+        concurrency_group: null,
+        cancel_in_progress: 'unset',
+        has_schedule_guard: false,
+        parse_error: null,
+        excluded: false,
+        readiness: 'event_branch_mismatch',
+        readiness_reason: 'schedule 与无参 workflow_dispatch 会触发不同 job（arkts-lint（仅无参 dispatch 运行）、automation-limits-audit（仅 schedule 运行）），已自动跳过补触发与迟到取消以防误触发。',
+        recommendations: [
+          { code: 'event_branch_mismatch', severity: 'warn', message: '检测到 schedule 与无参 workflow_dispatch 会执行不同的 job，已自动跳过补触发与迟到取消以防误触发。' },
+          { code: 'concurrency_missing', severity: 'info', message: '建议补充顶层 concurrency' },
+        ],
+        next_cycle_at: '2026-12-08T02:30:00.000Z',
+        latest_dispatch: null,
+      },
+      {
         workflow_path: '.github/workflows/excluded.yml',
         workflow_basename: 'excluded.yml',
         workflow_name: 'Manual Cleanup',
@@ -193,6 +222,7 @@ test('actions schedule guard UI renders preflight, workflows, recommendations, a
         invalid_crons: [],
         has_workflow_dispatch: true,
         required_inputs_missing_default: [],
+        event_branch_mismatch_jobs: [],
         has_concurrency: true,
         concurrency_group: 'cleanup',
         cancel_in_progress: 'false',
@@ -254,14 +284,22 @@ test('actions schedule guard UI renders preflight, workflows, recommendations, a
   assert.match(txt, /前置就绪/);
   assert.match(txt, /Nightly CI/);
   assert.match(txt, /target_env/);
+  assert.match(txt, /事件分支不一致（已跳过）/);
+  assert.match(txt, /arkts-lint（仅无参 dispatch 运行）/);
+  assert.match(txt, /automation-limits-audit（仅 schedule 运行）/);
   assert.match(txt, /cancel-in-progress: true/);
   assert.match(txt, /已放行防双杀/);
   assert.match(txt, /补触发 run #9001/);
 
+  // Event-branch mismatch card hides the generic concurrency+guard snippet fold.
+  const opsCard = findAll(panel, n => n.dataset?.workflowPath === '.github/workflows/ci-operations.yml')[0];
+  assert.ok(opsCard);
+  assert.equal(findAll(opsCard, n => n.tagName === 'DETAILS').length, 0);
+
   // Test exclude & include workflow buttons.
   const excludeBtns = findAll(panel, n => n.tagName === 'BUTTON' && n.textContent === '排除托管');
   const restoreBtns = findAll(panel, n => n.tagName === 'BUTTON' && n.textContent === '恢复托管');
-  assert.equal(excludeBtns.length, 2);
+  assert.equal(excludeBtns.length, 3);
   assert.equal(restoreBtns.length, 1);
   excludeBtns[0].click();
   restoreBtns[0].click();

@@ -15,10 +15,27 @@ const asgReadinessLabels = {
   excluded: { text: '已排除', cls: 'status' },
   missing_workflow_dispatch: { text: '缺少 workflow_dispatch', cls: 'status status-warning' },
   required_inputs_missing_default: { text: '必填 inputs 缺默认值', cls: 'status status-warning' },
+  event_branch_mismatch: { text: '事件分支不一致（已跳过）', cls: 'status status-warning' },
   invalid_cron: { text: 'Cron 无效', cls: 'status status-warning' },
   invalid_yaml: { text: 'YAML 异常', cls: 'status status-danger' },
   blocked_by_project_preflight: { text: '项目前置未就绪', cls: 'status status-warning' },
 };
+
+const asgMismatchKindLabels = {
+  schedule_only: '仅 schedule 运行',
+  dispatch_only: '仅无参 dispatch 运行',
+  event_divergent: '条件不一致',
+};
+
+function asgFormatMismatchJobs(jobs) {
+  if (!Array.isArray(jobs) || !jobs.length) return '';
+  const shown = jobs.slice(0, 4).map(j => {
+    const id = j?.job_id || j?.job_name || 'unknown';
+    const label = asgMismatchKindLabels[j?.kind] || '条件不一致';
+    return `${id}（${label}）`;
+  });
+  return jobs.length > 4 ? `${shown.join('、')} 等 ${jobs.length} 个 job` : shown.join('、');
+}
 
 const asgDispatchStateLabels = {
   inflight: '补触发进行中',
@@ -150,7 +167,7 @@ function renderActionsScheduleGuard(panel, ctx) {
     host.replaceChildren();
     host.append(
       element('h3', '定时 Actions 延迟兜底触发'),
-      note('自动从可信默认分支扫描 .github/workflows/*.yml 中声明了 on.schedule（UTC Cron）的工作流。超过宽限期未见该周期 schedule 运行且实时确认无进行中或已成功运行时，由控制面确定性调用 workflow_dispatch 补触发（零 AI 成本，仅需项目能力上限至少「可提 Issue」及 App 具备 actions: write）；补触发运行可正常衔接下游事件触发 AI 分析与看板更新，迟到的重复 schedule 运行会先实时核验补触发 run 状态再安全取消，绝不双杀或误杀。'),
+      note('自动从可信默认分支扫描 .github/workflows/*.yml 中声明了 on.schedule（UTC Cron）的工作流。超过宽限期未见该周期 schedule 运行且实时确认无进行中或已成功运行时，由控制面确定性调用无参 workflow_dispatch 补触发（零 AI 成本，仅需项目能力上限至少「可提 Issue」及 App 具备 actions: write）；对必填 inputs 缺默认值或 schedule 与无参 workflow_dispatch 触发的 job 条件不一致的工作流会自动跳过防误触发；补触发运行可正常衔接下游事件触发 AI 分析与看板更新，迟到的重复 schedule 运行会先实时核验补触发 run 状态再安全取消，绝不双杀或误杀。'),
     );
 
     if (loadErr) {
@@ -314,11 +331,14 @@ function renderActionsScheduleGuard(panel, ctx) {
         const badgeInfo = asgReadinessLabels[wf.readiness] || { text: wf.readiness, cls: 'status' };
         head.append(titleWrap, element('span', badgeInfo.text, badgeInfo.cls));
 
+        const mismatchJobs = Array.isArray(wf.event_branch_mismatch_jobs) ? wf.event_branch_mismatch_jobs : [];
         const wdSummary = !wf.has_workflow_dispatch
           ? '未声明（无法补触发）'
           : (wf.required_inputs_missing_default?.length
             ? `已跳过：必填项缺少默认值（${wf.required_inputs_missing_default.join('、')}）`
-            : '已声明且无缺默认值的必填项');
+            : (mismatchJobs.length
+              ? `已跳过：事件分支不一致（${asgFormatMismatchJobs(mismatchJobs)}）`
+              : '已声明且与 schedule 无参分支一致'));
 
         const latestDispatchText = wf.latest_dispatch
           ? `${asgDispatchStateLabels[wf.latest_dispatch.state] || wf.latest_dispatch.state} · 周期 ${wf.latest_dispatch.cycle_key}`
@@ -344,7 +364,7 @@ function renderActionsScheduleGuard(panel, ctx) {
           for (const rec of recs) {
             recList.append(element('p', rec.message, rec.severity === 'warn' ? 'asg-alert asg-alert-warn' : 'asg-alert asg-alert-info'));
           }
-          const needsYamlHint = recs.some(r => [
+          const needsYamlHint = !mismatchJobs.length && recs.some(r => [
             'missing_workflow_dispatch',
             'concurrency_cancel_in_progress_true',
             'concurrency_missing',
