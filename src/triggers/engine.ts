@@ -2,6 +2,7 @@ import type { Row, Store } from '../storage/database.js';
 import { randomId, type Json } from '../core/security.js';
 import { matchesBranchPattern, matchesWorkflowPattern } from '../public-board/extension-triggers.js';
 import { matchBotDispatchedWebhook } from '../tasks/workflow-dispatch.js';
+import { findScheduleGuardFallbackByRunId, type ScheduleGuardFallbackMatch } from '../actions/schedule-guard-storage.js';
 import { captureTaskConfiguration } from '../tasks/configuration.js';
 import { projectRefusal, setGrant } from '../tasks/grants.js';
 import { TaskRecords } from '../tasks/service.js';
@@ -433,6 +434,7 @@ function matchWebhookTrigger(
   spec: EventTriggerSpec,
   event: string,
   payload: Json,
+  scheduleGuardFallback: ScheduleGuardFallbackMatch | null = null,
 ): { dedupKey: string; facts: Record<string, unknown> } | null {
   if (spec.event !== event) return null;
   const p = payload as any;
@@ -453,7 +455,15 @@ function matchWebhookTrigger(
     if (spec.filters.workflow && !matchesWorkflowPattern(wfName, wfPath, spec.filters.workflow)) return null;
     if (spec.filters.branch && !matchesBranchPattern(branch, spec.filters.branch)) return null;
     if (spec.filters.conclusions?.length && (!conclusion || !spec.filters.conclusions.includes(conclusion))) return null;
-    if (spec.filters.trigger_events?.length && (!triggerEvent || !spec.filters.trigger_events.includes(triggerEvent))) return null;
+    if (spec.filters.trigger_events?.length) {
+      const eventMatched = Boolean(triggerEvent && spec.filters.trigger_events.includes(triggerEvent));
+      const fallbackMatchesSchedule = Boolean(
+        scheduleGuardFallback
+        && triggerEvent === 'workflow_dispatch'
+        && spec.filters.trigger_events.includes('schedule'),
+      );
+      if (!eventMatched && !fallbackMatchesSchedule) return null;
+    }
 
     const runId = Number(run.id);
     if (!Number.isSafeInteger(runId) || runId < 1) return null;
@@ -473,6 +483,13 @@ function matchWebhookTrigger(
         head_sha: typeof run.head_sha === 'string' ? run.head_sha : null,
         conclusion: conclusion || null,
         trigger_event: triggerEvent || null,
+        ...(scheduleGuardFallback
+          ? {
+              schedule_guard_fallback: true,
+              schedule_guard_dispatch_id: scheduleGuardFallback.dispatch_id,
+              schedule_guard_cycle_key: scheduleGuardFallback.cycle_key,
+            }
+          : {}),
         html_url: typeof run.html_url === 'string' ? run.html_url : null,
         created_at: typeof run.created_at === 'string' ? run.created_at : null,
         updated_at: typeof run.updated_at === 'string' ? run.updated_at : null,
@@ -511,6 +528,13 @@ function matchWebhookTrigger(
         branch: branch || null,
         head_sha: typeof job.head_sha === 'string' ? job.head_sha : null,
         conclusion: conclusion || null,
+        ...(scheduleGuardFallback
+          ? {
+              schedule_guard_fallback: true,
+              schedule_guard_dispatch_id: scheduleGuardFallback.dispatch_id,
+              schedule_guard_cycle_key: scheduleGuardFallback.cycle_key,
+            }
+          : {}),
         html_url: typeof job.html_url === 'string' ? job.html_url : null,
         started_at: typeof job.started_at === 'string' ? job.started_at : null,
         completed_at: typeof job.completed_at === 'string' ? job.completed_at : null,
@@ -552,10 +576,18 @@ export function evaluateWebhookEventTriggers(
   if (!rows.length) return result;
 
   const nowMs = options.now ?? Date.now();
+  const payloadObj = payload as any;
+  const webhookRunIdRaw = event === 'workflow_run' ? payloadObj?.workflow_run?.id : payloadObj?.workflow_job?.run_id;
+  const webhookRunId = Number.isSafeInteger(Number(webhookRunIdRaw)) && Number(webhookRunIdRaw) > 0
+    ? Number(webhookRunIdRaw)
+    : null;
+  const scheduleGuardFallback = findScheduleGuardFallbackByRunId(store, repositoryId, webhookRunId);
+
   // Resolve bot-dispatched status once per webhook delivery (and backfill run_id if correlated).
   let botMatchResolved = false;
   let botDispatchMatch: ReturnType<typeof matchBotDispatchedWebhook> = null;
   const getBotMatch = () => {
+    if (scheduleGuardFallback) return null;
     if (!botMatchResolved) {
       botMatchResolved = true;
       botDispatchMatch = matchBotDispatchedWebhook(store, repositoryId, event, payload, nowMs);
@@ -571,7 +603,7 @@ export function evaluateWebhookEventTriggers(
       continue;
     }
     if (!spec.enabled) continue;
-    const hit = matchWebhookTrigger(spec, event, payload);
+    const hit = matchWebhookTrigger(spec, event, payload, scheduleGuardFallback);
     if (!hit) continue;
     result.matched++;
 

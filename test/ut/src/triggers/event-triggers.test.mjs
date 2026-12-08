@@ -22,6 +22,7 @@ import {
   matchBotDispatchedWebhook,
   recordBotWorkflowDispatch,
   validateWorkflowDispatchPolicy,
+  workflowDispatchStorage,
 } from '../../../../dist/tasks/workflow-dispatch.js';
 import {
   executeTaskSubscriptionTool,
@@ -680,4 +681,224 @@ test('write_board_data works at read ceiling, enforces prefix/ext/overwrite/size
   const writes = listBoardTaskDataWrites(store, 'repo-1').writes;
   assert.equal(writes.length, 3);
   assert.deepEqual(writes.map(w => w.status), ['rejected', 'written', 'rejected']);
+});
+
+test('schedule_guard fallback dispatches trigger workflow_run/workflow_job AI analysis even with exclude_bot_dispatched and trigger_events=["schedule"], while task reruns remain blocked', t => {
+  const { store, adminActor } = createFixture(t, 'issue');
+  const rule = createBoardTaskDataRule(store, 'repo-1', {
+    name: 'GAIA Daily Board',
+    path_prefix: 'gaia-daily',
+    allowed_extensions: ['.json', '.md'],
+    allow_overwrite: true,
+    trigger_extensions: [],
+  }, 'u-admin');
+
+  // Trigger 1: workflow_run with exclude_bot_dispatched: true AND trigger_events strictly ['schedule'].
+  const runTrig = saveEventTrigger(store, adminActor, 'repo-1', {
+    name: 'GAIA Schedule-Only AI Analysis',
+    event: 'workflow_run',
+    actor_id: 'auto',
+    owner_id: 'self',
+    maintainer_id: 'self',
+    filters: {
+      workflow: 'bench.yml',
+      branch: 'main',
+      conclusions: ['success', 'failure'],
+      trigger_events: ['schedule'],
+    },
+    guardrails: {
+      exclude_bot_dispatched: true,
+      cooldown_ms: 0,
+      max_runs_per_day: 10,
+      concurrency: 2,
+      overlap_policy: 'skip',
+    },
+    task: {
+      instruction: 'Analyze scheduled GAIA run and update board.',
+      writes: ['workflow_dispatch', 'board_data'],
+      workflow_dispatch_policy: { allowed_workflows: ['bench.yml'], allowed_refs: ['main'], max_dispatches: 2 },
+      board_data_rule_ids: [rule.id],
+    },
+  });
+
+  // Trigger 2: workflow_run strictly filtering ['push'] -> must NOT match schedule_guard fallback.
+  saveEventTrigger(store, adminActor, 'repo-1', {
+    name: 'Push-Only Trigger',
+    event: 'workflow_run',
+    actor_id: 'auto',
+    owner_id: 'self',
+    maintainer_id: 'self',
+    filters: {
+      workflow: 'bench.yml',
+      branch: 'main',
+      conclusions: ['success', 'failure'],
+      trigger_events: ['push'],
+    },
+    guardrails: { exclude_bot_dispatched: true, cooldown_ms: 0 },
+    task: { instruction: 'Only for push runs' },
+  });
+
+  // Trigger 3: workflow_job with exclude_bot_dispatched: true.
+  saveEventTrigger(store, adminActor, 'repo-1', {
+    name: 'GAIA Job AI Analysis',
+    event: 'workflow_job',
+    actor_id: 'auto',
+    owner_id: 'self',
+    maintainer_id: 'self',
+    filters: {
+      workflow: 'bench.yml',
+      job_name: 'bench-gaia-*',
+      branch: 'main',
+      conclusions: ['failure'],
+    },
+    guardrails: { exclude_bot_dispatched: true, cooldown_ms: 0 },
+    task: { instruction: 'Analyze failed GAIA job' },
+  });
+
+  const baseNow = Date.parse('2026-12-08T02:15:00Z');
+  const bwdId = recordBotWorkflowDispatch(store, {
+    repositoryId: 'repo-1',
+    taskId: null,
+    triggerId: null,
+    source: 'schedule_guard',
+    dispatchKey: 'schedule_guard:.github/workflows/bench.yml:2026-12-08T02:00:00.000Z',
+    workflow: '.github/workflows/bench.yml',
+    ref: 'main',
+    state: 'sent',
+    runId: 61001,
+    dispatchedAtMs: baseNow,
+  });
+  assert.equal(store.get('SELECT source FROM bot_workflow_dispatches WHERE id=?', bwdId).source, 'schedule_guard');
+
+  store.run(
+    `INSERT INTO actions_schedule_guard_dispatches
+      (id, repository_id, workflow_path, workflow_basename, default_branch, cycle_key,
+       cycle_at_ms, next_cycle_at_ms, grace_minutes, state, reason, bot_dispatch_id,
+       dispatch_run_id, dispatched_at_ms, dispatched_at, created_at, updated_at)
+     VALUES ('asgd_ut_1','repo-1','.github/workflows/bench.yml','bench.yml','main','2026-12-08T02:00:00.000Z',
+       ?,?,?, 'dispatched', 'delayed_schedule_fallback', ?, 61001, ?, ?, ?, ?)`,
+    Date.parse('2026-12-08T02:00:00Z'),
+    Date.parse('2026-12-09T02:00:00Z'),
+    15,
+    bwdId,
+    baseNow,
+    new Date(baseNow).toISOString(),
+    new Date(baseNow).toISOString(),
+    new Date(baseNow).toISOString(),
+  );
+
+  // 1. matchBotDispatchedWebhook MUST return null for schedule_guard run_id (both workflow_run and workflow_job).
+  const runPayload = makeWorkflowRunPayload({
+    id: 61001,
+    head_branch: 'main',
+    event: 'workflow_dispatch',
+    conclusion: 'success',
+    created_at: new Date(baseNow + 2000).toISOString(),
+    actor: { id: 77777, login: 'launchpad[bot]', type: 'Bot' },
+  });
+  const jobPayload = makeWorkflowJobPayload({
+    id: 91001,
+    run_id: 61001,
+    head_branch: 'main',
+    conclusion: 'failure',
+  });
+  assert.equal(matchBotDispatchedWebhook(store, 'repo-1', 'workflow_run', runPayload, baseNow + 60_000), null);
+  assert.equal(matchBotDispatchedWebhook(store, 'repo-1', 'workflow_job', jobPayload, baseNow + 60_000), null);
+
+  // 2. workflow_run trigger (trigger_events=['schedule'] + exclude_bot_dispatched=true) FIRES; push-only trigger does NOT.
+  const runOutcome = evaluateWebhookEventTriggers(store, 'repo-1', 'workflow_run', runPayload, 'del-sg-run', { now: baseNow + 60_000 });
+  assert.equal(runOutcome.matched, 1);
+  assert.equal(runOutcome.createdTaskIds.length, 1);
+  const runTask = JSON.parse(store.get('SELECT input FROM tasks WHERE id=?', runOutcome.createdTaskIds[0]).input);
+  assert.equal(runTask.trigger.trigger_event, 'workflow_dispatch');
+  assert.equal(runTask.trigger.schedule_guard_fallback, true);
+  assert.equal(runTask.trigger.schedule_guard_dispatch_id, 'asgd_ut_1');
+  assert.equal(runTask.trigger.schedule_guard_cycle_key, '2026-12-08T02:00:00.000Z');
+  assert.deepEqual(grantedWrites(store, runOutcome.createdTaskIds[0]), ['workflow_dispatch', 'board_data']);
+
+  // 3. workflow_job trigger (exclude_bot_dispatched=true) ALSO FIRES with schedule_guard_fallback metadata.
+  const jobOutcome = evaluateWebhookEventTriggers(store, 'repo-1', 'workflow_job', jobPayload, 'del-sg-job', { now: baseNow + 61_000 });
+  assert.equal(jobOutcome.matched, 1);
+  assert.equal(jobOutcome.createdTaskIds.length, 1);
+  const jobTask = JSON.parse(store.get('SELECT input FROM tasks WHERE id=?', jobOutcome.createdTaskIds[0]).input);
+  assert.equal(jobTask.trigger.schedule_guard_fallback, true);
+  assert.equal(jobTask.trigger.schedule_guard_cycle_key, '2026-12-08T02:00:00.000Z');
+
+  // 4. Unmatched 204 schedule_guard dispatch (run_id IS NULL) MUST NOT trigger fallback bot-dispatch suppression either.
+  recordBotWorkflowDispatch(store, {
+    repositoryId: 'repo-1',
+    taskId: null,
+    triggerId: null,
+    source: 'schedule_guard',
+    dispatchKey: 'schedule_guard:.github/workflows/bench.yml:2026-12-09T02:00:00.000Z',
+    workflow: '.github/workflows/bench.yml',
+    ref: 'main',
+    state: 'sent',
+    runId: null,
+    dispatchedAtMs: baseNow + 86_400_000,
+  });
+  const unmatchedPayload = makeWorkflowRunPayload({
+    id: 61099,
+    head_branch: 'main',
+    event: 'workflow_dispatch',
+    created_at: new Date(baseNow + 86_402_000).toISOString(),
+    actor: { id: 77777, login: 'launchpad[bot]', type: 'Bot' },
+  });
+  assert.equal(matchBotDispatchedWebhook(store, 'repo-1', 'workflow_run', unmatchedPayload, baseNow + 86_410_000), null);
+
+  // 5. AI task rerun (source='task') MUST STILL be blocked by exclude_bot_dispatched: true!
+  store.run("UPDATE tasks SET status='completed' WHERE id IN (?,?)", runOutcome.createdTaskIds[0], jobOutcome.createdTaskIds[0]);
+  recordBotWorkflowDispatch(store, {
+    repositoryId: 'repo-1',
+    taskId: runOutcome.createdTaskIds[0],
+    triggerId: runTrig.trigger.id,
+    source: 'task',
+    dispatchKey: 'gaia-rerun-1',
+    workflow: '.github/workflows/bench.yml',
+    ref: 'main',
+    state: 'sent',
+    runId: 61002,
+    dispatchedAtMs: baseNow + 120_000,
+  });
+  const rerunJobOutcome = evaluateWebhookEventTriggers(
+    store,
+    'repo-1',
+    'workflow_job',
+    makeWorkflowJobPayload({ id: 91002, run_id: 61002, head_branch: 'main', conclusion: 'failure' }),
+    'del-rerun-job',
+    { now: baseNow + 180_000 },
+  );
+  assert.equal(rerunJobOutcome.createdTaskIds.length, 0);
+  assert.equal(rerunJobOutcome.skipped[0].status, 'skipped_bot_dispatched');
+
+  // 6. Legacy migration backfills source='schedule_guard' and source='github_write' from dispatch_key.
+  const legacyStore = new Store(':memory:', Buffer.alloc(32, 9));
+  t.after(() => legacyStore.close());
+  legacyStore.db.exec('DROP TABLE bot_workflow_dispatches');
+  legacyStore.db.exec(`
+    CREATE TABLE bot_workflow_dispatches(
+      id TEXT PRIMARY KEY,
+      repository_id TEXT NOT NULL,
+      task_id TEXT,
+      trigger_id TEXT,
+      dispatch_key TEXT NOT NULL,
+      workflow TEXT NOT NULL,
+      workflow_basename TEXT NOT NULL,
+      ref TEXT NOT NULL,
+      inputs_digest TEXT NOT NULL DEFAULT '',
+      state TEXT NOT NULL,
+      run_id INTEGER,
+      html_url TEXT,
+      dispatched_at_ms INTEGER NOT NULL,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+    INSERT INTO bot_workflow_dispatches VALUES
+      ('b1','r1',NULL,NULL,'schedule_guard:.github/workflows/a.yml:2026-12-08T02:00:00.000Z','.github/workflows/a.yml','a.yml','main','','sent',100,NULL,1000,'2026-12-08T00:00:00Z','2026-12-08T00:00:00Z'),
+      ('b2','r1','t1',NULL,'github_write:k1','.github/workflows/a.yml','a.yml','main','','sent',101,NULL,1000,'2026-12-08T00:00:00Z','2026-12-08T00:00:00Z'),
+      ('b3','r1','t2','evt_1','rerun-1','.github/workflows/a.yml','a.yml','main','','sent',102,NULL,1000,'2026-12-08T00:00:00Z','2026-12-08T00:00:00Z');
+  `);
+  workflowDispatchStorage(legacyStore);
+  const sources = Object.fromEntries(legacyStore.all('SELECT id, source FROM bot_workflow_dispatches').map(r => [r.id, r.source]));
+  assert.deepEqual(sources, { b1: 'schedule_guard', b2: 'github_write', b3: 'task' });
 });

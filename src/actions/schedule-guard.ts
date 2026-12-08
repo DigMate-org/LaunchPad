@@ -814,6 +814,7 @@ export class ActionsScheduleGuard {
       repositoryId: repoId,
       taskId: null,
       triggerId: null,
+      source: 'schedule_guard',
       dispatchKey,
       workflow: wfPath,
       ref: defaultBranch,
@@ -928,6 +929,14 @@ export class ActionsScheduleGuard {
         repoId,
       ).map(r => Number(r.dispatch_run_id)),
     );
+    if (this.store.hasTable('bot_workflow_dispatches')) {
+      for (const row of this.store.all(
+        'SELECT run_id FROM bot_workflow_dispatches WHERE repository_id=? AND run_id IS NOT NULL',
+        repoId,
+      )) {
+        claimedIds.add(Number(row.run_id));
+      }
+    }
     const attempts = this.dispatchLookupDelayMs > 0 ? 2 : 1;
     for (let attempt = 0; attempt < attempts; attempt++) {
       if (attempt > 0 && this.dispatchLookupDelayMs > 0) {

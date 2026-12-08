@@ -435,7 +435,7 @@ function renderEventTriggerEditor(panel, ctx) {
         jobRow,
         trigEvRow,
         boardEvGroup,
-        wrap('排除本平台发起的 workflow_dispatch（防自递归）', excludeBotCb),
+        wrap('排除本平台任务发起的 workflow_dispatch（防自递归，不拦截定时兜底补触发）', excludeBotCb),
         wrap('冷却时间（毫秒）', cooldownIn),
         wrap('每日最多触发次数', budgetIn),
         wrap('单规则最大并发任务数', concIn),

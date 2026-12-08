@@ -13,7 +13,7 @@ export const subscriptionSchema = obj({ name: str, destination_id: str, events: 
   projects: { type: 'array', minItems: 1, maxItems: 100, items: str }, aggregate_ms: { ...integer, maximum: 86400000 }, timezone: str,
   quiet_start: str, quiet_end: str, enabled: bool }, ['name', 'destination_id', 'events', 'projects', 'aggregate_ms', 'timezone', 'enabled']);
 export const schedulingCommands = {
-  'schedule.register': { capability: 'schedules.manage', arguments: obj({ plan: planSchema }, ['plan']), description: '保存持久化个人或项目服务计划，返回解析时区及下次触发。' },
+  'schedule.register': { capability: 'schedules.manage', arguments: obj({ plan: planSchema }, ['plan']), description: '保存持久化个人或项目服务计划，返回解析时区及下次触发。注意：默认分支 on.schedule 工作流延迟兜底已由内置「定时 Actions 延迟兜底触发」（get_actions_schedule_guard / actions_schedule_guard.update）默认托管，勿重复注册定时触发 workflow 计划。' },
   'schedule.update': { capability: 'schedules.manage', arguments: obj({ id: str, revision: integer, plan: planSchema }, ['id', 'revision', 'plan']), description: '按版本修改计划；已有实例保留原始快照。' },
   ...Object.fromEntries(['pause', 'resume', 'delete', 'run-now'].map(action => ['schedule.' + action, { capability: 'schedules.manage', arguments: obj({ id: str, revision: integer }, ['id', 'revision']), description: '显式' + action + '持久化计划。' }])),
   'notification.register': { capability: 'schedules.manage', arguments: obj({ subscription: subscriptionSchema }, ['subscription']), description: '保存可解除的事件订阅及受控目的地。' },

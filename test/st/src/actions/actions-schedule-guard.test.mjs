@@ -13,6 +13,9 @@ import { GitCache } from '../../../../dist/agent/git-cache.js';
 import { appEvents } from '../../../../dist/github/client.js';
 import { deleteProjectRecords } from '../../../../dist/projects/removal.js';
 import { permitsManagement, fullPermissions } from '../../../../dist/roles/permissions.js';
+import { recordBotWorkflowDispatch } from '../../../../dist/tasks/workflow-dispatch.js';
+import { createBoardTaskDataRule } from '../../../../dist/public-board/task-data.js';
+import { grantedWrites } from '../../../../dist/tasks/grants.js';
 
 const pem = generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey.export({ type: 'pkcs8', format: 'pem' });
 const SHA_A = 'a'.repeat(40);
@@ -386,6 +389,7 @@ test('auto-discovers trusted default-branch scheduled workflows, skips non-dispa
   assert.equal(guardDispatch.dispatch_run_id, 5001);
   const bwd = f.h.store.get('SELECT * FROM bot_workflow_dispatches WHERE run_id=5001');
   assert.ok(bwd);
+  assert.equal(bwd.source, 'schedule_guard');
   assert.equal(bwd.state, 'sent');
   assert.equal(bwd.workflow, '.github/workflows/nightly.yml');
   assert.equal(bwd.ref, 'main');
@@ -762,4 +766,195 @@ test('correlates runA after 204 dispatch without workflow_run_id and preserves r
     f2.h.store.get('SELECT decision FROM actions_schedule_guard_cancels WHERE late_run_id=9101').decision,
     'preserved_run_a_unconfirmed',
   );
+});
+
+test('schedule guard fallback runs seamlessly trigger downstream workflow_run/workflow_job AI analysis & board_data updates while cancelling late schedule duplicates and still blocking AI reruns', async t => {
+  const f = await createGuardFixture(t, {
+    ceiling: 'issue',
+    dispatchMode: '204_no_run', // Also proves 204 backfill runs inside Phase B BEFORE event trigger evaluation!
+    startMs: Date.parse('2026-12-08T01:50:00.000Z'),
+    filesBySha: { [SHA_A]: { '.github/workflows/nightly.yml': NIGHTLY_YAML } },
+  });
+
+  // Configure a board task-data rule + two downstream event triggers (workflow_run with trigger_events=['schedule'] and workflow_job),
+  // both with default exclude_bot_dispatched: true.
+  const boardRule = createBoardTaskDataRule(f.h.store, '101', {
+    name: 'Nightly AI Board',
+    path_prefix: 'nightly-ai',
+    allowed_extensions: ['.json', '.md'],
+    allow_overwrite: true,
+    trigger_extensions: [],
+  }, 'admin');
+
+  const runTriggerRes = await f.command('event_trigger.save', {
+    name: 'Nightly Schedule AI Diagnosis',
+    event: 'workflow_run',
+    actor_id: 'auto',
+    owner_id: 'self',
+    maintainer_id: 'self',
+    filters: {
+      workflow: 'nightly.yml',
+      branch: 'main',
+      conclusions: ['success', 'failure'],
+      trigger_events: ['schedule'],
+    },
+    guardrails: { exclude_bot_dispatched: true, cooldown_ms: 0, max_runs_per_day: 10 },
+    task: {
+      instruction: 'Analyze Nightly results and update the public board.',
+      writes: ['workflow_dispatch', 'board_data'],
+      workflow_dispatch_policy: { allowed_workflows: ['nightly.yml'], allowed_refs: ['main'], max_dispatches: 2 },
+      board_data_rule_ids: [boardRule.id],
+    },
+  });
+  assert.equal(runTriggerRes.status, 201);
+  const runTriggerId = runTriggerRes.value.result.trigger.id;
+
+  const jobTriggerRes = await f.command('event_trigger.save', {
+    name: 'Nightly Failed Job Diagnosis',
+    event: 'workflow_job',
+    actor_id: 'auto',
+    owner_id: 'self',
+    maintainer_id: 'self',
+    filters: {
+      workflow: 'nightly.yml',
+      job_name: 'run*',
+      branch: 'main',
+      conclusions: ['failure'],
+    },
+    guardrails: { exclude_bot_dispatched: true, cooldown_ms: 0, max_runs_per_day: 10 },
+    task: { instruction: 'Inspect failed Nightly job.' },
+  });
+  assert.equal(jobTriggerRes.status, 201);
+
+  // 1. Trigger delayed fallback at 02:16 UTC (GitHub returns 204 with no workflow_run_id).
+  await f.guard.tick();
+  f.setNow(Date.parse('2026-12-08T02:16:00.000Z'));
+  await f.guard.tick();
+  assert.equal(f.state.dispatches.length, 1);
+  assert.equal(f.h.store.get("SELECT source FROM bot_workflow_dispatches WHERE repository_id='101'").source, 'schedule_guard');
+
+  // 2. Fallback runA (#5001, event=workflow_dispatch) starts -> scheduleGuardWebhook backfills run_id=5001.
+  const runA = {
+    id: 5001,
+    repository: { id: 101 },
+    workflow_basename: 'nightly.yml',
+    path: '.github/workflows/nightly.yml',
+    name: 'Nightly Suite',
+    head_branch: 'main',
+    head_sha: SHA_A,
+    event: 'workflow_dispatch',
+    status: 'in_progress',
+    conclusion: null,
+    run_attempt: 1,
+    created_at: '2026-12-08T02:16:02.000Z',
+    html_url: 'https://github.com/fixture/project-101/actions/runs/5001',
+    triggering_actor: { id: 97 },
+  };
+  f.state.runs.push(runA);
+  await f.deliverHook('workflow_run', {
+    action: 'in_progress',
+    repository: { id: 101, default_branch: 'main' },
+    workflow: { path: '.github/workflows/nightly.yml', name: 'Nightly Suite' },
+    workflow_run: runA,
+  });
+
+  // 3. Late duplicate schedule runB (#5002) arrives -> safely cancelled (runA is in_progress), and cancelled runB does NOT fire AI triggers.
+  const runB = {
+    id: 5002,
+    repository: { id: 101 },
+    workflow_basename: 'nightly.yml',
+    path: '.github/workflows/nightly.yml',
+    name: 'Nightly Suite',
+    head_branch: 'main',
+    head_sha: SHA_A,
+    event: 'schedule',
+    status: 'queued',
+    conclusion: null,
+    run_attempt: 1,
+    created_at: '2026-12-08T02:20:00.000Z',
+    html_url: 'https://github.com/fixture/project-101/actions/runs/5002',
+  };
+  f.state.runs.push(runB);
+  await f.deliverHook('workflow_run', {
+    action: 'requested',
+    repository: { id: 101, default_branch: 'main' },
+    workflow: { path: '.github/workflows/nightly.yml', name: 'Nightly Suite' },
+    workflow_run: runB,
+  });
+  await f.guard.tick();
+  assert.deepEqual(f.state.cancels.map(c => c.runId), [5002]);
+  await f.deliverHook('workflow_run', {
+    action: 'completed',
+    repository: { id: 101, default_branch: 'main' },
+    workflow: { path: '.github/workflows/nightly.yml', name: 'Nightly Suite' },
+    workflow_run: { ...runB, status: 'completed', conclusion: 'cancelled' },
+  });
+  assert.equal(f.h.store.get('SELECT count(*) n FROM tasks').n, 0);
+
+  // 4. Fallback runA completes (job failed, overall failure) -> BOTH workflow_job AND workflow_run (trigger_events=['schedule']) triggers FIRE!
+  await f.deliverHook('workflow_job', {
+    action: 'completed',
+    repository: { id: 101, default_branch: 'main' },
+    workflow: { path: '.github/workflows/nightly.yml', name: 'Nightly Suite' },
+    workflow_job: {
+      id: 88101,
+      run_id: 5001,
+      workflow_name: 'Nightly Suite',
+      name: 'run-e2e',
+      head_branch: 'main',
+      head_sha: SHA_A,
+      status: 'completed',
+      conclusion: 'failure',
+      html_url: 'https://github.com/fixture/project-101/actions/runs/5001/job/88101',
+    },
+  });
+  await f.deliverHook('workflow_run', {
+    action: 'completed',
+    repository: { id: 101, default_branch: 'main' },
+    workflow: { path: '.github/workflows/nightly.yml', name: 'Nightly Suite' },
+    workflow_run: { ...runA, status: 'completed', conclusion: 'failure' },
+  });
+
+  const createdTasks = f.h.store.all('SELECT id, input FROM tasks ORDER BY rowid ASC');
+  assert.equal(createdTasks.length, 2, 'both workflow_job and schedule-filtered workflow_run event triggers must fire on fallback runA');
+  const jobTask = JSON.parse(createdTasks[0].input);
+  const runTask = JSON.parse(createdTasks[1].input);
+  assert.equal(jobTask.trigger.schedule_guard_fallback, true);
+  assert.equal(runTask.trigger.schedule_guard_fallback, true);
+  assert.equal(runTask.trigger.trigger_event, 'workflow_dispatch');
+  assert.equal(runTask.trigger.schedule_guard_cycle_key, '2026-12-08T02:00:00.000Z');
+  assert.deepEqual(grantedWrites(f.h.store, createdTasks[1].id), ['workflow_dispatch', 'board_data']);
+
+  // 5. AI task reruns nightly.yml via dispatch_workflow (source='task', run_id=5003) -> MUST STILL be skipped by exclude_bot_dispatched!
+  f.h.store.run("UPDATE tasks SET status='completed'");
+  recordBotWorkflowDispatch(f.h.store, {
+    repositoryId: '101',
+    taskId: createdTasks[1].id,
+    triggerId: runTriggerId,
+    source: 'task',
+    dispatchKey: 'ai-rerun-1',
+    workflow: '.github/workflows/nightly.yml',
+    ref: 'main',
+    state: 'sent',
+    runId: 5003,
+    dispatchedAtMs: Date.parse('2026-12-08T02:35:00.000Z'),
+  });
+  await f.deliverHook('workflow_job', {
+    action: 'completed',
+    repository: { id: 101, default_branch: 'main' },
+    workflow: { path: '.github/workflows/nightly.yml', name: 'Nightly Suite' },
+    workflow_job: {
+      id: 88103,
+      run_id: 5003,
+      workflow_name: 'Nightly Suite',
+      name: 'run-e2e',
+      head_branch: 'main',
+      head_sha: SHA_A,
+      status: 'completed',
+      conclusion: 'failure',
+    },
+  });
+  assert.equal(f.h.store.get('SELECT count(*) n FROM tasks').n, 2, 'AI task rerun must still be blocked against self-recursion');
+  const skipped = f.h.store.get("SELECT status FROM project_event_trigger_runs WHERE dedup_key='workflow_job:88103'");
+  assert.equal(skipped?.status, 'skipped_bot_dispatched');
 });
