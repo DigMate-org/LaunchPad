@@ -109,6 +109,9 @@ export class Scheduler {
         // Persist the downstream run identifier; a dispatched business run is not a completed workflow.
         const result: Json = { ...dispatched, business_state: dispatched.state };
         guard();
+        if (plan.workflow === 'manager.check' && String(result.business_state) !== 'cancelled') {
+          this.service.supersedeStalledManagerCheckTasks(String(row.schedule_id), String(row.project_id), String(row.id));
+        }
         this.store.run('INSERT INTO schedule_business_runs VALUES(?,?,?,?,?,?,?)', row.run_id, row.id, plan.workflow, categoryOf(plan), String(result.business_state), JSON.stringify(result), this.service.clock());
         const state = ['queued', 'running'].includes(String(result.business_state)) ? 'dispatched' : String(result.business_state);
         this.finishOccurrence(row, state, null, { ...result, scheduler_run_id: row.run_id });
