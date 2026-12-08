@@ -10,6 +10,7 @@ import { scheduleBotPrBranchCleanup } from '../review/bot-pr-branch-cleanup.js';
 import { GitHub, revokeInstallationToken } from '../github/client.js';
 import { enqueueForwards } from '../external/forward.js';
 import { actionsWebhook } from '../actions/storage.js';
+import { scheduleGuardWebhook } from '../actions/schedule-guard-storage.js';
 import { recordCheckWebhook } from '../tasks/external-links.js';
 import { covers, projectCeiling } from '../projects/ceiling.js';
 import { matchWebhookSubscriptions, shouldFallbackWebhookToManager } from '../tasks/event-subscriptions.js';
@@ -46,11 +47,13 @@ export interface WebhookProcessResult {
   processed: boolean;
   response: Json | null;
   branchCleanup: BranchCleanupTarget | null;
+  scheduleGuardWake?: boolean;
 }
 
 export interface WebhookProcessorOptions {
   githubUrl?: string;
   engine?: { botPrWake?: { scheduleBranchCleanup(repositoryId: string, prNumber: number): unknown } };
+  actionsScheduleGuard?: { wake(): void };
   concurrency?: number;
   pollIntervalMs?: number;
   retryBaseMs?: number;
@@ -341,9 +344,11 @@ export async function processWebhookDelivery(
       tasks_created: 0,
     };
     let branchCleanup: BranchCleanupTarget | null = null;
+    let scheduleGuardWake = false;
     if (freshOwner) {
       const ownerId = String(freshOwner.id);
       actionsWebhook(store, ownerId, item.event, payload);
+      scheduleGuardWake = scheduleGuardWebhook(store, ownerId, item.event, payload, nowMs).wake;
       recordCheckWebhook(store, ownerId, item.event, payload);
       if (['issues', 'pull_request'].includes(item.event)) {
         store.run('DELETE FROM external_events WHERE received_at<=?', new Date(nowMs - 86_400_000).toISOString());
@@ -422,7 +427,7 @@ export async function processWebhookDelivery(
       nowMs,
       item.delivery_record_id,
     );
-    return { processed: true, response, branchCleanup };
+    return { processed: true, response, branchCleanup, scheduleGuardWake };
   });
 }
 
@@ -694,6 +699,9 @@ export class WebhookProcessor {
         now: this.now,
         requireProcessing: true,
       });
+      if (outcome.scheduleGuardWake && !this.stopped) {
+        this.options.actionsScheduleGuard?.wake();
+      }
       if (outcome.branchCleanup && !this.stopped) {
         const { repositoryId, prNumber } = outcome.branchCleanup;
         if (this.options.engine?.botPrWake) {

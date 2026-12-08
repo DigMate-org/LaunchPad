@@ -28,6 +28,7 @@ import { boardStorage } from '../board/storage.js';
 import { metricsStorage } from '../metrics/storage.js';
 import { rateLimitStorage } from '../github/rate-limits.js';
 import { actionsStorage } from '../actions/storage.js';
+import { actionsScheduleGuardStorage } from '../actions/schedule-guard-storage.js';
 import { managerStorage } from '../dispatch/settings.js';
 import { ceilingStorage } from '../projects/ceiling.js';
 import { migrateRetireWorkTypes } from '../dispatch/migration.js';
@@ -568,6 +569,7 @@ export class Store implements ReadStore {
     // Durable async processing queue for accepted GitHub webhooks (#1402).
     webhookInboxStorage(this);
     actionsStorage(this);
+    actionsScheduleGuardStorage(this);
     rateLimitStorage(this);
     externalStorage(this);
     boardStorage(this);

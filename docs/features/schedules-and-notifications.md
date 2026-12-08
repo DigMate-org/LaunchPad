@@ -20,7 +20,7 @@ launchpad 区分 **项目定时任务**、**飞书会话定时任务** 与 **事
   - **项目服务计划**：由项目管理员或超管在高级选项创建项目服务身份（Service Principal）并指定维护人运行，不依赖创建人保持登录（创建人/维护人失权或委托撤销时自动暂停）。管理助手登记项目计划时执行身份可填 `"auto"`：使用项目已有的服务身份，没有时在保存时按当前用户在本项目的权限新建；预览同样接受 `"auto"`，按保存时的规则校验但不创建任何东西。执行身份不是本项目的服务身份时报 `project_service_identity_missing`（并说明可用 `"auto"`），只有服务身份本身已停用才报 `service_paused`。
 - **报告型交付与允许创建 Issue 开关（`manager.check` / `schedule.due`）**：项目定时任务的交付终点固定为报告（不直接改代码或开 PR）。计划的 `file_issues` 开关可显式设为「允许」（即使执行角色无 GitHub 写权限也允许创建或回复本仓 Issue）、「拒绝」（即使角色有写权限也拒绝）或「跟随角色」；所有写入仍受项目能力上限（至少 `comment`）硬约束。
 - **仓库概览与日常看护模式（`mode: 'overview_caretaking'`）**：在编辑器的「执行模式」选择「仓库概览与日常看护评估」（或一键套用「仓库概览看护」模板，默认每天 `02:00`），仍复用 `manager.check` 计划引擎。到点仅对可信基准分支发起只读评估（不改代码、不自动发 Issue），评估快照与目标进展直接更新至「项目总览 → 仓库概览」；若项目已关闭看护评估或已有在途评估任务则自动跳过防重叠。
-- **准点触发 GitHub Actions Workflow**：为避免 GitHub 自带 `on.schedule` 高峰期延迟或丢触发，可直接选用「定时触发 workflow」模板，让 Manager 按计划通过 `github_write` 调用 `workflow_dispatch`（要求能力上限至少 `develop`（可开 PR）、Manager 的 GitHub 写入档位也到「可开 PR」，且 App 具备 `actions: write`）。若同一计划上一次到期运行尚未结束，新到期会自动跳过防重叠。
+- **准点触发 GitHub Actions Workflow**：为避免 GitHub 自带 `on.schedule` 高峰期延迟或丢触发，可直接选用「定时触发 workflow」模板，让 Manager 按计划通过 `github_write` 调用 `workflow_dispatch`（要求能力上限至少 `develop`（可开 PR）、Manager 的 GitHub 写入档位也到「可开 PR」，且 App 具备 `actions: write`）。若同一计划上一次到期运行尚未结束，新到期会自动跳过防重叠。对于无需准点抢跑、只需自动延迟兜底的定时 workflow，平台已默认内置下方第 6 节的零 AI 成本「定时 Actions 延迟兜底触发」。
 
 ## 3. 飞书会话定时任务
 
@@ -55,3 +55,23 @@ launchpad 区分 **项目定时任务**、**飞书会话定时任务** 与 **事
 - **最小权限窄授权与多轮受控重跑**：事件触发任务以项目服务身份运行，禁止自动授予代码写权限（`pull_request`），按需显式绑定两项窄写入权限：
   - `workflow_dispatch`（需 `issue` 级能力上限，无需 `develop`）：通过 `dispatch_workflow` 工具仅允许触发规则白名单中的非通配符 workflow 与允许分支，并受不可变单任务次数预算（`max_dispatches`，1–20，默认 3）和幂等 `key` 约束；配合 `subscribe_event`（支持 `job_name`、`trigger_event`、`created_after` 过滤）释放执行槽位等待重跑完成，支持多轮诊断—重跑—收敛闭环。
   - `board_data`（需人类项目管理员预先在「成员与集成 → 公开看板」配置 AI 任务看板数据写入规则）：通过 `write_board_data` 工具向限定 `path_prefix` 与非可执行数据扩展名写入分析产物，经 fail-closed 密钥/私钥/预签名 URL 扫描后落盘并立即触发关联自定义静态标签重建。
+
+
+## 6. 定时 Actions 延迟自动兜底触发（零 AI 成本）
+
+针对 GitHub Actions 原生 `on.schedule` 在高峰期延迟或丢触发的问题，launchpad 在项目「定时与通知」（`#/projects/<id>/schedules`）内提供开箱即用、默认开启的 **定时 Actions 延迟兜底触发** 能力（也可经管理助手、飞书对话与管理 API 查询和开关）：
+
+- **单一事实源自动发现（免手工建任务）**：仅从项目**可信默认分支**自动扫描 `.github/workflows/*.yml`（与 `*.yaml`，不读取外部 PR 或未合入分支，不引入 `.bot/` 私有文件），在项目启用、默认分支 `push` 涉及工作流变更以及周期巡检时自动识别所有声明 `on.schedule`（UTC Cron）的工作流，并自动检查：
+  - 是否声明 `on.workflow_dispatch`；
+  - `workflow_dispatch.inputs` 是否存在无默认值的必填项（存在时自动跳过并在清单写明缺失默认值的字段名，避免 HTTP 422）；
+  - 顶层 `concurrency` 与 `cancel-in-progress` 配置及可选的仓库侧 `guard` 守卫。
+- **默认开启与细粒度控制**：对已有及新启用项目均默认开启，支持在控制台页面或经管理助手/飞书对话调整：
+  - 项目级总开关（默认开启）；
+  - 延迟宽限分钟数（默认 **15 分钟**，可调范围 1–720 分钟）；
+  - 迟到重复 `schedule` 安全自动取消开关（默认开启）；
+  - 单条 workflow 的黑名单排除/恢复（默认全部就绪 workflow 纳入托管）。
+- **权限解耦与前置体检**：纯控制面确定性执行，**不创建 LLM 或 `manager.check` 任务（0 AI 成本）**。仅需项目处于启用态、项目能力上限达到「可提 Issue」（`issue`，**无需拉高到「可开 PR」`develop`**）、且 GitHub App 安装具备 `actions: write`（扫描另需 `contents: read`；实时取消/刷新推荐订阅 `workflow_run` 与 `push`）。不满足前置条件时页面与查询接口清晰展示阻塞项与提示，静默降级不刷屏。
+- **确定性补触发与双层防重复（绝不双杀/误杀）**：
+  - 每个托管 workflow 的 UTC Cron 逻辑周期超过宽限期仍未见 `schedule` 运行时，控制面实时查询 GitHub 确认该周期内既无 `schedule` 运行也无 `queued`/`in_progress` 或已 `success` 的运行后，才确定性调用 `workflow_dispatch` 补触发，并写入 `bot_workflow_dispatches` 防自递归账本。
+  - **仓库侧推荐**：对缺少 `concurrency: { cancel-in-progress: false }`、显式写了 `cancel-in-progress: true` 或缺少 `guard` 的 workflow，控制台清单与延迟提示均给出推荐配置片段。
+  - **控制面安全取消**：收到同周期迟到的 `event === 'schedule'` 运行（`runB`）时，仅在同时确认同仓、同 workflow、同默认分支、`runB.id !== runA.id`、`runB.created_at` 归属已补触发周期 `[cycleAt, nextCycleAt)`，且**取消前实时回查补触发 `runA` 的 GitHub 最新状态确认为 `queued`/`in_progress` 或 `completed` + `success`** 时才取消 `runB`；若 `runA` 已被 `cancelled`（例如仓库误配 `cancel-in-progress: true` 导致 `runB` 抢占杀掉 `runA`）、`failure`、`timed_out` 或状态不可确认，绝不取消 `runB`，放行其跑完以杜绝双杀导致零执行。

@@ -45,6 +45,7 @@ import { ProjectRemoval } from './projects/removal.js';
 import { DEFAULT_PROJECT_TOOLS_ROOT, ProjectToolsService } from './projects/tools.js';
 import { listNotesOrphans, NotesReclaimer, notesOrphanIntents, orphanTrajectoryDirectories, type ReclaimReport } from './projects/reclaim.js';
 import { ReleaseService } from './releases/service.js';
+import type { ActionsScheduleGuard } from './actions/schedule-guard.js';
 import { HttpError, digest, fail, fields, hashPassword, object, password, randomId, text, verifyPassword, type Json } from './core/security.js';
 
 import type { JWTVerifyGetKey } from 'jose';
@@ -96,7 +97,7 @@ interface Options { store: Store; staticDirectory: string; secureCookies?: boole
   // BOT_PUBLIC_BOARD_ORIGIN: optional dedicated public-board origin (distinct hostname from the console).
   publicBoardOrigin?: string; maxBodyBytes?: number; projects?: ProjectService; engine?: TaskEngine; gitCache?: GitCache;
   installations?: InstallationSync; external?: ExternalService; onboarding?: Onboarding;
-  integrations?: IntegrationChecker; githubUrl?: string; releases?: ReleaseService;
+  integrations?: IntegrationChecker; githubUrl?: string; releases?: ReleaseService; actionsScheduleGuard?: ActionsScheduleGuard;
   // BOT_IMAGE_TAG of the running deployment; unset when the control plane runs from a source checkout.
   imageTag?: string; boards?: PublicBoards;
   /** Optional JWKS override for GitHub Actions OIDC board data ingest (used in offline tests). */
@@ -232,6 +233,7 @@ export function createControlPlane(options: Options, security: { trustedProxies?
   sharedManagement.projectTools = projectTools;
   sharedManagement.gitCache = options.gitCache ?? options.engine?.gitCache;
   sharedManagement.boards = options.boards;
+  sharedManagement.actionsScheduleGuard = options.actionsScheduleGuard;
   if (options.engine && options.boards && !options.engine.boards) options.engine.boards = options.boards;
   sharedManagement.reconcileProjects = () => {
     void options.projects?.reconcile().catch(() => {});
@@ -268,7 +270,7 @@ export function createControlPlane(options: Options, security: { trustedProxies?
   const prevOnDisabled = channels.serviceBindings.onDisabled;
   channels.serviceBindings.onDisabled = chatId => { prevOnDisabled?.(chatId); consolidation.stopScope('group_assistant', chatId); };
   options.onConsolidation?.(consolidation);
-  const webhooks = new WebhookProcessor(store, { githubUrl: options.githubUrl, engine: options.engine, ...options.webhooks });
+  const webhooks = new WebhookProcessor(store, { githubUrl: options.githubUrl, engine: options.engine, actionsScheduleGuard: options.actionsScheduleGuard, ...options.webhooks });
   options.onWebhooks?.(webhooks);
   const removal = new ProjectRemoval(store, options.installations, options.projects, options.engine, 120_000, projectTools, consolidation, webhooks, options.boards);
   const storage = options.storage ?? new StorageReport(store, options.projects?.manager, {}, undefined, undefined, undefined, options.stalls);
@@ -454,7 +456,7 @@ export function createControlPlane(options: Options, security: { trustedProxies?
       const status = result && typeof result === 'object' && !Array.isArray(result) && typeof (result as { status?: unknown }).status === 'string' ? (result as { status: string }).status : 'ready';
       res.writeHead(303, { Location: githubSetupReturnPath(status) }); res.end(); return;
     }
-    const assets: Record<string, [string, string]> = { '/': ['index.html', 'text/html'], '/locale-boot.js': ['locale-boot.js', 'text/javascript'], '/app.js': ['app.js', 'text/javascript'], '/i18n.js': ['i18n.js', 'text/javascript'], '/channels.js': ['channels.js', 'text/javascript'], '/feishu-setup.js': ['feishu-setup.js', 'text/javascript'], '/org-github-apps.js': ['org-github-apps.js', 'text/javascript'], '/identity.js': ['identity.js', 'text/javascript'], '/agent-tokens.js': ['agent-tokens.js', 'text/javascript'], '/agent-tokens.css': ['agent-tokens.css', 'text/css'], '/management.js': ['management.js','text/javascript'], '/schedules.js': ['schedules.js','text/javascript'], '/event-triggers.js': ['event-triggers.js','text/javascript'], '/subscriptions.js':['subscriptions.js','text/javascript'], '/subscriptions.css':['subscriptions.css','text/css'], '/schedule-records.js':['schedule-records.js','text/javascript'], '/schedule-records.css':['schedule-records.css','text/css'], '/style.css': ['style.css', 'text/css'],
+    const assets: Record<string, [string, string]> = { '/': ['index.html', 'text/html'], '/locale-boot.js': ['locale-boot.js', 'text/javascript'], '/app.js': ['app.js', 'text/javascript'], '/i18n.js': ['i18n.js', 'text/javascript'], '/channels.js': ['channels.js', 'text/javascript'], '/feishu-setup.js': ['feishu-setup.js', 'text/javascript'], '/org-github-apps.js': ['org-github-apps.js', 'text/javascript'], '/identity.js': ['identity.js', 'text/javascript'], '/agent-tokens.js': ['agent-tokens.js', 'text/javascript'], '/agent-tokens.css': ['agent-tokens.css', 'text/css'], '/management.js': ['management.js','text/javascript'], '/schedules.js': ['schedules.js','text/javascript'], '/actions-schedule-guard.js': ['actions-schedule-guard.js','text/javascript'], '/event-triggers.js': ['event-triggers.js','text/javascript'], '/subscriptions.js':['subscriptions.js','text/javascript'], '/subscriptions.css':['subscriptions.css','text/css'], '/schedule-records.js':['schedule-records.js','text/javascript'], '/schedule-records.css':['schedule-records.css','text/css'], '/style.css': ['style.css', 'text/css'],
       '/views.js': ['views.js', 'text/javascript'], '/views.css': ['views.css', 'text/css'], '/metrics.js':['metrics.js','text/javascript'], '/costs.js':['costs.js','text/javascript'], '/costs.css':['costs.css','text/css'],'/design.js':['design.js','text/javascript'], '/design.css':['design.css','text/css'], '/external.js':['external.js','text/javascript'], '/release.js':['release.js','text/javascript'], '/release.css':['release.css','text/css'], '/project.js': ['project.js', 'text/javascript'], '/manager.js': ['manager.js', 'text/javascript'], '/roles.js': ['roles.js', 'text/javascript'], '/settings.js': ['settings.js', 'text/javascript'], '/onboarding.js': ['onboarding.js', 'text/javascript'],
       '/knowledge.js':['knowledge.js','text/javascript'], '/knowledge.css':['knowledge.css','text/css'],
       '/memory-consolidation.js':['memory-consolidation.js','text/javascript'], '/memory-consolidation.css':['memory-consolidation.css','text/css'],

@@ -462,3 +462,106 @@ test('#744: a hand-edited Cron or a 重复方式 switch keeps 常用触发时间
     await expect(cron).toHaveValue('15 6 * * *');
   } finally { await f.close(); }
 });
+
+test('actions schedule guard panel renders preflight, workflows, recommendations, audit records, saves settings and workflow exclusions cleanly at 1440px and 390px', async ({ page }) => {
+  test.setTimeout(90000);
+  const f = await environment();
+  const errors = [];
+  page.on('pageerror', e => errors.push(e.message));
+  try {
+    const store = f.h.store;
+    const nowIso = '2026-12-08T02:25:00.000Z';
+    const nowMs = Date.parse(nowIso);
+    store.run("UPDATE policies SET enabled=1, capability_ceiling='issue' WHERE repository_id='101'");
+    store.run(
+      `INSERT INTO actions_schedule_guard_state
+        (repository_id, activated_at_ms, default_branch, last_scanned_sha, last_scanned_at_ms, next_scan_at_ms,
+         scan_needed, account_type, actions_permission, contents_permission, has_workflow_run_webhook, has_push_webhook, updated_at)
+       VALUES ('101', ?, 'main', ?, ?, ?, 0, 'github_app', 'write', 'read', 1, 1, ?)`,
+      nowMs - 3600_000,
+      'a'.repeat(40),
+      nowMs - 60_000,
+      nowMs + 1800_000,
+      nowIso,
+    );
+    store.run(
+      `INSERT INTO actions_schedule_guard_workflows
+        (repository_id, workflow_path, workflow_basename, workflow_name, crons_json, invalid_crons_json,
+         has_workflow_dispatch, required_inputs_missing_default_json, has_concurrency, concurrency_group,
+         cancel_in_progress, has_schedule_guard, parse_error, first_seen_at_ms, last_seen_sha, updated_at)
+       VALUES
+        ('101', '.github/workflows/nightly.yml', 'nightly.yml', 'Nightly CI', '["0 2 * * *"]', '[]', 1, '[]', 1, 'nightly', 'true', 0, NULL, ?, ?, ?),
+        ('101', '.github/workflows/needs-input.yml', 'needs-input.yml', 'Deploy Nightly', '["0 3 * * *"]', '[]', 1, '["target_env"]', 0, NULL, 'unset', 0, NULL, ?, ?, ?)`,
+      nowMs - 3600_000, 'a'.repeat(40), nowIso,
+      nowMs - 3600_000, 'a'.repeat(40), nowIso,
+    );
+    store.run(
+      `INSERT INTO actions_schedule_guard_dispatches
+        (id, repository_id, workflow_path, workflow_basename, default_branch, cycle_key,
+         cycle_at_ms, next_cycle_at_ms, grace_minutes, state, reason, dispatch_run_id, dispatch_html_url,
+         dispatched_at_ms, dispatched_at, created_at, updated_at)
+       VALUES ('asgd_e2e_1', '101', '.github/workflows/nightly.yml', 'nightly.yml', 'main', '2026-12-08T02:00:00.000Z',
+               ?, ?, 15, 'dispatched', 'delayed_schedule_fallback', 9101, 'https://github.com/fixture/project-101/actions/runs/9101',
+               ?, '2026-12-08T02:15:05.000Z', '2026-12-08T02:15:05.000Z', '2026-12-08T02:15:05.000Z')`,
+      Date.parse('2026-12-08T02:00:00.000Z'),
+      Date.parse('2026-12-09T02:00:00.000Z'),
+      Date.parse('2026-12-08T02:15:05.000Z'),
+    );
+    store.run(
+      `INSERT INTO actions_schedule_guard_cancels
+        (id, repository_id, dispatch_id, workflow_path, cycle_key, late_run_id, late_run_created_at,
+         late_run_html_url, dispatch_run_id, dispatch_run_status, dispatch_run_conclusion, decision, detail, created_at, updated_at)
+       VALUES ('asgc_e2e_1', '101', 'asgd_e2e_1', '.github/workflows/nightly.yml', '2026-12-08T02:00:00.000Z',
+               9102, '2026-12-08T02:19:00.000Z', 'https://github.com/fixture/project-101/actions/runs/9102',
+               9101, 'completed', 'cancelled', 'preserved_run_a_cancelled',
+               '实时核验发现补触发运行 #9101 已被取消，已放行迟到 schedule 运行 #9102 防止双杀。',
+               '2026-12-08T02:19:02.000Z', '2026-12-08T02:19:02.000Z')`,
+    );
+
+    await page.setViewportSize({ width: 1440, height: 1100 });
+    await login(page, f);
+
+    const section = page.getByTestId('actions-schedule-guard-section');
+    await expect(section).toBeVisible();
+    await expect(section.getByTestId('asg-preflight')).toContainText('前置就绪');
+    await expect(section.getByTestId('asg-preflight')).toContainText('可提 Issue (issue)');
+    await expect(section.getByTestId('asg-workflows')).toContainText('Nightly CI');
+    await expect(section.getByTestId('asg-workflows')).toContainText('target_env');
+    await expect(section.getByTestId('asg-workflows')).toContainText('cancel-in-progress: true');
+    await expect(section.getByTestId('asg-records')).toContainText('补触发 run #9101');
+    await expect(section.getByTestId('asg-records')).toContainText('已放行防双杀');
+
+    // Expand recommended YAML snippet on Nightly CI card.
+    const nightlyCard = section.locator('[data-workflow-path=".github/workflows/nightly.yml"]');
+    await nightlyCard.locator('summary').click();
+    await expect(nightlyCard.locator('.asg-snippet')).toContainText('cancel-in-progress: false');
+
+    // Exclude Nightly CI via single-workflow button and verify persistence.
+    await nightlyCard.getByRole('button', { name: '排除托管', exact: true }).click();
+    await expect.poll(() => JSON.parse(store.get("SELECT excluded_workflows FROM actions_schedule_guard_settings WHERE repository_id='101'")?.excluded_workflows || '[]')).toEqual(['.github/workflows/nightly.yml']);
+    await expect(section.locator('[data-workflow-path=".github/workflows/nightly.yml"]')).toContainText('已排除');
+
+    // Restore Nightly CI.
+    await section.locator('[data-workflow-path=".github/workflows/nightly.yml"]').getByRole('button', { name: '恢复托管', exact: true }).click();
+    await expect.poll(() => JSON.parse(store.get("SELECT excluded_workflows FROM actions_schedule_guard_settings WHERE repository_id='101'")?.excluded_workflows || '[]')).toEqual([]);
+
+    // Update grace_minutes and cancel_late_duplicate via settings form.
+    await section.getByTestId('asg-grace-minutes').fill('25');
+    await section.getByTestId('asg-cancel-late').uncheck();
+    await section.getByRole('button', { name: '保存兜底配置', exact: true }).click();
+    await expect.poll(() => {
+      const row = store.get("SELECT grace_minutes, cancel_late_duplicate FROM actions_schedule_guard_settings WHERE repository_id='101'");
+      return row ? { grace_minutes: row.grace_minutes, cancel_late_duplicate: row.cancel_late_duplicate } : null;
+    }).toEqual({ grace_minutes: 25, cancel_late_duplicate: 0 });
+
+    // Responsive layout & zero horizontal overflow at both 1440px and 390px.
+    for (const width of [1440, 390]) {
+      await page.setViewportSize({ width, height: 900 });
+      await section.scrollIntoViewIfNeeded();
+      expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+    }
+    expect(errors).toEqual([]);
+  } finally {
+    await f.close();
+  }
+});

@@ -1,0 +1,765 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createServer } from 'node:http';
+import { once } from 'node:events';
+import { generateKeyPairSync, randomUUID } from 'node:crypto';
+import { execFileSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { harness, setup, account, repository } from '../../../fixtures/helpers.mjs';
+import { ActionsScheduleGuard } from '../../../../dist/actions/schedule-guard.js';
+import { GitCache } from '../../../../dist/agent/git-cache.js';
+import { appEvents } from '../../../../dist/github/client.js';
+import { deleteProjectRecords } from '../../../../dist/projects/removal.js';
+import { permitsManagement, fullPermissions } from '../../../../dist/roles/permissions.js';
+
+const pem = generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey.export({ type: 'pkcs8', format: 'pem' });
+const SHA_A = 'a'.repeat(40);
+const SHA_B = 'b'.repeat(40);
+
+const NIGHTLY_YAML = `name: Nightly Suite
+on:
+  schedule:
+    - cron: '0 2 * * *'
+  workflow_dispatch:
+concurrency:
+  group: nightly-\${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo ok
+`;
+
+const PREEMPT_YAML = `name: Preempt Risk
+on:
+  schedule:
+    - cron: '0 2 * * *'
+  workflow_dispatch:
+concurrency:
+  group: preempt
+  cancel-in-progress: true
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo ok
+`;
+
+const REQUIRED_INPUT_YAML = `name: Needs Input
+on:
+  schedule:
+    - cron: '0 2 * * *'
+  workflow_dispatch:
+    inputs:
+      target_env:
+        required: true
+jobs:
+  run:
+    runs-on: ubuntu-latest
+`;
+
+const NO_DISPATCH_YAML = `name: Schedule Only
+on:
+  schedule:
+    - cron: '0 2 * * *'
+jobs:
+  run:
+    runs-on: ubuntu-latest
+`;
+
+const PR_ONLY_YAML = `name: PR Check
+on:
+  pull_request:
+jobs:
+  test:
+    runs-on: ubuntu-latest
+`;
+
+function blobSha(index) {
+  return String(index).padStart(40, '1');
+}
+
+async function createGuardFixture(t, options = {}) {
+  let clockMs = options.startMs ?? Date.parse('2026-12-08T01:50:00.000Z');
+  const state = {
+    headSha: options.headSha ?? SHA_A,
+    defaultBranch: options.defaultBranch ?? 'main',
+    permissions: options.permissions ?? { metadata: 'read', contents: 'read', actions: 'write' },
+    events: options.events ?? [...appEvents, 'workflow_run', 'push'],
+    filesBySha: options.filesBySha ?? {
+      [SHA_A]: {
+        '.github/workflows/nightly.yml': NIGHTLY_YAML,
+        '.github/workflows/needs-input.yml': REQUIRED_INPUT_YAML,
+        '.github/workflows/no-dispatch.yml': NO_DISPATCH_YAML,
+        '.github/workflows/pr-only.yml': PR_ONLY_YAML,
+      },
+    },
+    runs: options.runs ? [...options.runs] : [],
+    nextRunId: 5000,
+    dispatchMode: options.dispatchMode ?? 'return_details', // 'return_details' | '204_with_run' | '204_no_run'
+    runAOverrides: new Map(), // runId -> object | { statusCode }
+    requests: [],
+    dispatches: [],
+    cancels: [],
+  };
+
+  const blobMap = new Map();
+  let blobSeq = 1;
+  const registerFiles = () => {
+    for (const files of Object.values(state.filesBySha)) {
+      for (const [path, content] of Object.entries(files)) {
+        const key = `${path}::${content}`;
+        if (!blobMap.has(key)) {
+          blobMap.set(key, { sha: blobSha(blobSeq++), content });
+        }
+      }
+    }
+  };
+  registerFiles();
+
+  const server = createServer(async (req, res) => {
+    let raw = '';
+    for await (const chunk of req) raw += chunk;
+    const url = new URL(req.url, 'http://fixture');
+    const path = url.pathname;
+    const body = raw ? JSON.parse(raw) : undefined;
+    state.requests.push({ method: req.method, path, query: url.search, body });
+    const send = (value, status = 200) => {
+      res.writeHead(status, { 'Content-Type': 'application/json' });
+      res.end(value === undefined ? '' : JSON.stringify(value));
+    };
+
+    if (path === '/app') return send({ slug: 'guard-fixture' });
+    if (path === '/users/guard-fixture%5Bbot%5D') return send({ login: 'guard-fixture[bot]', id: 97 });
+    if (path === '/repos/fixture/project-101/installation') {
+      return send({ id: 9, account: { id: 10 }, events: state.events, permissions: state.permissions });
+    }
+    if (path.endsWith('/access_tokens')) {
+      const requested = body?.permissions || {};
+      if (requested.actions === 'write' && state.permissions.actions !== 'write') {
+        return send({ message: 'The permissions requested are not granted to this installation.' }, 422);
+      }
+      return send({
+        token: 'fixture-token-' + state.requests.length,
+        expires_at: new Date(Date.now() + 3600_000).toISOString(),
+        permissions: requested,
+      });
+    }
+    if (path === '/installation/token') return send({});
+    if (path === '/repositories/101') {
+      return send({
+        id: 101,
+        owner: { id: 10 },
+        full_name: 'fixture/project-101',
+        default_branch: state.defaultBranch,
+        clone_url: 'https://github.com/fixture/project-101.git',
+      });
+    }
+    if (path === `/repos/fixture/project-101/git/ref/heads/${encodeURIComponent(state.defaultBranch)}`) {
+      if (!state.headSha) return send({ message: 'Git Repository is empty.' }, 409);
+      return send({ ref: `refs/heads/${state.defaultBranch}`, object: { type: 'commit', sha: state.headSha } });
+    }
+    if (path === '/repos/fixture/project-101/contents/.github/workflows') {
+      registerFiles();
+      const ref = url.searchParams.get('ref') || state.headSha;
+      const files = state.filesBySha[ref];
+      if (!files) return send({ message: 'Not Found' }, 404);
+      const entries = Object.entries(files).map(([filePath, content]) => {
+        const meta = blobMap.get(`${filePath}::${content}`);
+        return {
+          type: 'file',
+          name: filePath.split('/').pop(),
+          path: filePath,
+          sha: meta.sha,
+          size: Buffer.byteLength(content, 'utf8'),
+        };
+      });
+      return send(entries);
+    }
+    const blobMatch = /^\/repos\/fixture\/project-101\/git\/blobs\/([a-f0-9]{40})$/.exec(path);
+    if (blobMatch) {
+      for (const entry of blobMap.values()) {
+        if (entry.sha === blobMatch[1]) {
+          return send({ sha: entry.sha, encoding: 'base64', content: Buffer.from(entry.content, 'utf8').toString('base64') });
+        }
+      }
+      return send({ message: 'Not Found' }, 404);
+    }
+
+    const wfRunsMatch = /^\/repos\/fixture\/project-101\/actions\/workflows\/([^/]+)\/runs$/.exec(path);
+    if (wfRunsMatch && req.method === 'GET') {
+      const wfBase = decodeURIComponent(wfRunsMatch[1]);
+      const branch = url.searchParams.get('branch');
+      const ev = url.searchParams.get('event');
+      const filtered = state.runs.filter(r => {
+        if (r.workflow_basename && r.workflow_basename !== wfBase) return false;
+        if (branch && r.head_branch !== branch) return false;
+        if (ev && r.event !== ev) return false;
+        return true;
+      });
+      return send({ total_count: filtered.length, workflow_runs: filtered });
+    }
+
+    const dispatchMatch = /^\/repos\/fixture\/project-101\/actions\/workflows\/([^/]+)\/dispatches$/.exec(path);
+    if (dispatchMatch && req.method === 'POST') {
+      const wfBase = decodeURIComponent(dispatchMatch[1]);
+      state.dispatches.push({ workflow: wfBase, body, atMs: clockMs });
+      const runId = ++state.nextRunId;
+      const htmlUrl = `https://github.com/fixture/project-101/actions/runs/${runId}`;
+      const createdRun = {
+        id: runId,
+        repository: { id: 101 },
+        workflow_basename: wfBase,
+        path: `.github/workflows/${wfBase}`,
+        head_branch: body?.ref || state.defaultBranch,
+        event: 'workflow_dispatch',
+        status: 'in_progress',
+        conclusion: null,
+        created_at: new Date(clockMs).toISOString(),
+        html_url: htmlUrl,
+        triggering_actor: { id: 97 },
+      };
+      if (state.dispatchMode !== '204_no_run') {
+        state.runs.push(createdRun);
+      }
+      if (state.dispatchMode === 'return_details') {
+        return send({ workflow_run_id: runId, html_url: htmlUrl }, 200);
+      }
+      res.writeHead(204);
+      return res.end();
+    }
+
+    const cancelMatch = /^\/repos\/fixture\/project-101\/actions\/runs\/(\d+)\/cancel$/.exec(path);
+    if (cancelMatch && req.method === 'POST') {
+      const runId = Number(cancelMatch[1]);
+      state.cancels.push({ runId, atMs: clockMs });
+      const found = state.runs.find(r => r.id === runId);
+      if (found) {
+        found.status = 'completed';
+        found.conclusion = 'cancelled';
+      }
+      return send({}, 202);
+    }
+
+    const singleRunMatch = /^\/repos\/fixture\/project-101\/actions\/runs\/(\d+)$/.exec(path);
+    if (singleRunMatch && req.method === 'GET') {
+      const runId = Number(singleRunMatch[1]);
+      if (state.runAOverrides.has(runId)) {
+        const ov = state.runAOverrides.get(runId);
+        if (ov && typeof ov.statusCode === 'number') return send({ message: ov.message || 'error' }, ov.statusCode);
+        return send(ov);
+      }
+      const found = state.runs.find(r => r.id === runId);
+      return found ? send(found) : send({ message: 'Not Found' }, 404);
+    }
+
+    return send({ message: 'Unknown fixture endpoint: ' + path }, 404);
+  });
+
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => new Promise(resolve => { server.close(resolve); server.closeAllConnections(); }));
+  const apiUrl = `http://127.0.0.1:${server.address().port}`;
+
+  let guard;
+  const h = await harness(t, undefined, {
+    githubUrl: apiUrl,
+    webhooks: { automatic: false },
+    ...options.harnessOptions,
+  });
+  const { admin } = await setup(h);
+  const a = await account(admin, { type: 'github_app', app_id: '1', private_key: pem, token: undefined });
+  await repository(admin, a.id, '101');
+  const ceiling = options.ceiling ?? 'issue';
+  const enabled = options.enabled ?? true;
+  const pat = await admin('/api/repositories/101/policy', 'PATCH', {
+    enabled,
+    capability_ceiling: ceiling,
+  });
+  assert.equal(pat.status, 200);
+
+  guard = new ActionsScheduleGuard(h.store, {
+    apiUrl,
+    gitCache: options.gitCache,
+    now: () => clockMs,
+    scanIntervalMs: 30 * 60_000,
+    lateCheckIntervalMs: 5 * 60_000,
+    dispatchLookupDelayMs: 0,
+    cancelSettleMs: 0,
+  });
+  t.after(() => guard.close());
+
+  const query = async (operation, args = {}) => {
+    const res = await admin('/api/management/query', 'POST', {
+      operation,
+      target: { project_id: '101' },
+      arguments: args,
+    });
+    assert.ok([200, 201].includes(res.status), `unexpected status ${res.status}: ${JSON.stringify(res.value)}`);
+    return res.value;
+  };
+
+  const command = async (operation, args = {}, expectedRevision) => {
+    const rev = expectedRevision ?? (await query('get_actions_schedule_guard')).revision;
+    const key = randomUUID();
+    const res = await admin('/api/management/commands', 'POST', {
+      operation,
+      target: { project_id: '101' },
+      arguments: args,
+      expected_revision: rev,
+      idempotency_key: key,
+      source_conversation: 'test:guard',
+      source_message: key,
+    });
+    return res;
+  };
+
+  const deliverHook = async (event, payload) => {
+    const res = await h.hook(a.path, a.secret, 'del-' + randomUUID(), payload, { 'X-GitHub-Event': event });
+    assert.equal(res.status, 200);
+    await h.webhooks.drain();
+    return res;
+  };
+
+  return {
+    state,
+    h,
+    a,
+    admin,
+    guard,
+    query,
+    command,
+    deliverHook,
+    now: () => clockMs,
+    setNow: ms => { clockMs = ms; },
+    advance: ms => { clockMs += ms; },
+  };
+}
+
+test('auto-discovers trusted default-branch scheduled workflows, skips non-dispatchable ones, triggers deterministic 0-AI workflow_dispatch after 15m grace with issue ceiling, and writes bot_workflow_dispatches', async t => {
+  const f = await createGuardFixture(t, {
+    ceiling: 'issue', // Explicitly NOT develop!
+    startMs: Date.parse('2026-12-08T01:50:00.000Z'),
+  });
+
+  // Initial tick scans default branch workflows; before 02:00 UTC nothing dispatches.
+  await f.guard.tick();
+  const initial = await f.query('get_actions_schedule_guard');
+  assert.equal(initial.settings.enabled, true);
+  assert.equal(initial.settings.grace_minutes, 15);
+  assert.equal(initial.settings.cancel_late_duplicate, true);
+  assert.equal(initial.preflight.capability_ceiling, 'issue');
+  assert.equal(initial.preflight.ready_for_dispatch, true);
+  assert.equal(initial.preflight.actions_write_ok, true);
+  assert.equal(initial.summary.total_workflows, 3); // pr-only.yml ignored
+  assert.equal(initial.summary.ready_workflows, 1);
+
+  const byPath = Object.fromEntries(initial.workflows.map(w => [w.workflow_path, w]));
+  assert.equal(byPath['.github/workflows/nightly.yml'].readiness, 'ready');
+  assert.equal(byPath['.github/workflows/needs-input.yml'].readiness, 'required_inputs_missing_default');
+  assert.deepEqual(byPath['.github/workflows/needs-input.yml'].required_inputs_missing_default, ['target_env']);
+  assert.equal(byPath['.github/workflows/no-dispatch.yml'].readiness, 'missing_workflow_dispatch');
+
+  // 02:14:00 UTC (only 14m past 02:00) -> still within 15m grace, 0 dispatches.
+  f.setNow(Date.parse('2026-12-08T02:14:00.000Z'));
+  await f.guard.tick();
+  assert.equal(f.state.dispatches.length, 0);
+
+  // 02:15:05 UTC (past 15m grace) -> deterministic dispatch ONLY for nightly.yml (not needs-input or no-dispatch!).
+  f.setNow(Date.parse('2026-12-08T02:15:05.000Z'));
+  await f.guard.tick();
+  assert.equal(f.state.dispatches.length, 1);
+  assert.equal(f.state.dispatches[0].workflow, 'nightly.yml');
+  assert.deepEqual(f.state.dispatches[0].body, { ref: 'main', return_run_details: true });
+
+  // Zero AI tasks and zero dispatch_events created!
+  assert.equal(f.h.store.get('SELECT count(*) n FROM tasks').n, 0);
+  assert.equal(f.h.store.get('SELECT count(*) n FROM dispatch_events').n, 0);
+
+  // Recorded in both actions_schedule_guard_dispatches and bot_workflow_dispatches anti-self-recursion ledger!
+  const guardDispatch = f.h.store.get('SELECT * FROM actions_schedule_guard_dispatches WHERE workflow_path=?', '.github/workflows/nightly.yml');
+  assert.equal(guardDispatch.state, 'dispatched');
+  assert.equal(guardDispatch.cycle_key, '2026-12-08T02:00:00.000Z');
+  assert.equal(guardDispatch.dispatch_run_id, 5001);
+  const bwd = f.h.store.get('SELECT * FROM bot_workflow_dispatches WHERE run_id=5001');
+  assert.ok(bwd);
+  assert.equal(bwd.state, 'sent');
+  assert.equal(bwd.workflow, '.github/workflows/nightly.yml');
+  assert.equal(bwd.ref, 'main');
+
+  // Subsequent ticks in same cycle never dispatch a second time.
+  f.setNow(Date.parse('2026-12-08T02:30:00.000Z'));
+  await f.guard.tick();
+  assert.equal(f.state.dispatches.length, 1);
+
+  // Non-default branch push does NOT trigger a workflow rescan.
+  const contentsBefore = f.state.requests.filter(r => r.path.includes('/contents/.github/workflows')).length;
+  await f.deliverHook('push', {
+    ref: 'refs/heads/feature-pr',
+    repository: { id: 101, default_branch: 'main' },
+    commits: [{ added: ['.github/workflows/untrusted.yml'], modified: [], removed: [] }],
+  });
+  await f.guard.tick();
+  assert.equal(f.state.requests.filter(r => r.path.includes('/contents/.github/workflows')).length, contentsBefore);
+
+  // Default branch push modifying .github/workflows/ triggers immediate rescan.
+  f.state.headSha = SHA_B;
+  f.state.filesBySha[SHA_B] = { '.github/workflows/nightly.yml': NIGHTLY_YAML };
+  await f.deliverHook('push', {
+    ref: 'refs/heads/main',
+    repository: { id: 101, default_branch: 'main' },
+    commits: [{ added: [], modified: ['.github/workflows/nightly.yml'], removed: ['.github/workflows/no-dispatch.yml'] }],
+  });
+  await f.guard.tick();
+  const afterPush = await f.query('get_actions_schedule_guard');
+  assert.equal(afterPush.scan.last_scanned_sha, SHA_B);
+  assert.equal(afterPush.summary.total_workflows, 1);
+});
+
+test('prefers local GitCache commit when present (zero GitHub contents/blob API calls)', async t => {
+  const cacheDir = mkdtempSync(join(tmpdir(), 'asg-gitcache-'));
+  const workDir = mkdtempSync(join(tmpdir(), 'asg-work-'));
+  t.after(() => {
+    rmSync(cacheDir, { recursive: true, force: true });
+    rmSync(workDir, { recursive: true, force: true });
+  });
+  const git = (args, cwd) => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
+  git(['init', '-b', 'main'], workDir);
+  git(['config', 'user.email', 'test@example.com'], workDir);
+  git(['config', 'user.name', 'Test'], workDir);
+  mkdirSync(join(workDir, '.github/workflows'), { recursive: true });
+  writeFileSync(join(workDir, '.github/workflows/cached.yml'), NIGHTLY_YAML);
+  git(['add', '.'], workDir);
+  git(['commit', '-m', 'add nightly'], workDir);
+  const realSha = git(['rev-parse', 'HEAD'], workDir);
+
+  const gitCache = new GitCache(cacheDir);
+  assert.equal(await gitCache.pinFromStage('101', workDir, realSha), true);
+
+  const f = await createGuardFixture(t, {
+    headSha: realSha,
+    filesBySha: {}, // Empty on REST API: MUST succeed from GitCache!
+    gitCache,
+  });
+  await f.guard.tick();
+
+  const view = await f.query('get_actions_schedule_guard');
+  assert.equal(view.summary.total_workflows, 1);
+  assert.equal(view.workflows[0].workflow_path, '.github/workflows/cached.yml');
+  assert.equal(f.state.requests.filter(r => r.path.includes('/contents/.github/workflows')).length, 0);
+});
+
+test('skips fallback dispatch when schedule webhook was already observed or live GitHub shows schedule/active/succeeded run', async t => {
+  const f = await createGuardFixture(t, {
+    startMs: Date.parse('2026-12-08T01:50:00.000Z'),
+    filesBySha: {
+      [SHA_A]: {
+        '.github/workflows/a-webhook.yml': NIGHTLY_YAML,
+        '.github/workflows/b-failed-sched.yml': NIGHTLY_YAML,
+        '.github/workflows/c-active-manual.yml': NIGHTLY_YAML,
+        '.github/workflows/d-success-manual.yml': NIGHTLY_YAML,
+      },
+    },
+  });
+  await f.guard.tick();
+
+  // a-webhook.yml receives an on-time schedule webhook at 02:02 UTC.
+  f.setNow(Date.parse('2026-12-08T02:02:00.000Z'));
+  await f.deliverHook('workflow_run', {
+    action: 'requested',
+    repository: { id: 101, default_branch: 'main' },
+    workflow: { path: '.github/workflows/a-webhook.yml', name: 'Nightly Suite' },
+    workflow_run: {
+      id: 7001,
+      event: 'schedule',
+      head_branch: 'main',
+      status: 'queued',
+      created_at: '2026-12-08T02:02:00.000Z',
+    },
+  });
+
+  // b-failed-sched.yml had a schedule run on GitHub that failed -> do NOT re-trigger CI failure as delayed schedule!
+  f.state.runs.push({
+    id: 7002,
+    repository: { id: 101 },
+    workflow_basename: 'b-failed-sched.yml',
+    head_branch: 'main',
+    event: 'schedule',
+    status: 'completed',
+    conclusion: 'failure',
+    created_at: '2026-12-08T02:03:00.000Z',
+  });
+  // c-active-manual.yml has an in_progress manual run in the cycle.
+  f.state.runs.push({
+    id: 7003,
+    repository: { id: 101 },
+    workflow_basename: 'c-active-manual.yml',
+    head_branch: 'main',
+    event: 'workflow_dispatch',
+    status: 'in_progress',
+    conclusion: null,
+    created_at: '2026-12-08T02:04:00.000Z',
+  });
+  // d-success-manual.yml already succeeded via manual run in the cycle.
+  f.state.runs.push({
+    id: 7004,
+    repository: { id: 101 },
+    workflow_basename: 'd-success-manual.yml',
+    head_branch: 'main',
+    event: 'workflow_dispatch',
+    status: 'completed',
+    conclusion: 'success',
+    created_at: '2026-12-08T02:05:00.000Z',
+  });
+
+  const runsReqsBefore = f.state.requests.filter(r => r.path.includes('a-webhook.yml/runs')).length;
+  f.setNow(Date.parse('2026-12-08T02:20:00.000Z'));
+  await f.guard.tick();
+
+  assert.equal(f.state.dispatches.length, 0);
+  // a-webhook.yml made 0 GitHub runs-list calls because the webhook already recorded the cycle!
+  assert.equal(f.state.requests.filter(r => r.path.includes('a-webhook.yml/runs')).length, runsReqsBefore);
+
+  const dispatches = f.h.store.all('SELECT workflow_basename, state, reason FROM actions_schedule_guard_dispatches ORDER BY workflow_basename');
+  assert.deepEqual(
+    dispatches.map(d => ({ w: d.workflow_basename, s: d.state, r: d.reason })),
+    [
+      { w: 'a-webhook.yml', s: 'skipped', r: 'schedule_observed' },
+      { w: 'b-failed-sched.yml', s: 'skipped', r: 'schedule_already_ran' },
+      { w: 'c-active-manual.yml', s: 'skipped', r: 'cycle_run_active' },
+      { w: 'd-success-manual.yml', s: 'skipped', r: 'cycle_already_succeeded' },
+    ],
+  );
+});
+
+test('late duplicate schedule safe-cancel: cancels ONLY when runA is live-confirmed queued/in_progress/success and STRICTLY preserves runB when runA is cancelled/failed/timed_out/unconfirmed/out-of-cycle', async t => {
+  const f = await createGuardFixture(t, {
+    startMs: Date.parse('2026-12-08T01:50:00.000Z'),
+    filesBySha: {
+      [SHA_A]: { '.github/workflows/nightly.yml': PREEMPT_YAML },
+    },
+  });
+  await f.guard.tick();
+
+  // Trigger fallback runA at 02:16 UTC (run id 5001).
+  f.setNow(Date.parse('2026-12-08T02:16:00.000Z'));
+  await f.guard.tick();
+  assert.equal(f.state.dispatches.length, 1);
+  const runA = f.state.runs.find(r => r.id === 5001);
+  assert.ok(runA);
+
+  const sendLateSchedule = async (lateId, createdAt, extra = {}) => {
+    const lateRun = {
+      id: lateId,
+      repository: { id: 101 },
+      workflow_basename: 'nightly.yml',
+      path: '.github/workflows/nightly.yml',
+      head_branch: extra.head_branch ?? 'main',
+      event: extra.event ?? 'schedule',
+      status: extra.status ?? 'in_progress',
+      conclusion: extra.conclusion ?? null,
+      created_at: createdAt,
+      html_url: `https://github.com/fixture/project-101/actions/runs/${lateId}`,
+    };
+    f.state.runs.push(lateRun);
+    await f.deliverHook('workflow_run', {
+      action: 'in_progress',
+      repository: { id: 101, default_branch: 'main' },
+      workflow: { path: '.github/workflows/nightly.yml', name: 'Preempt Risk' },
+      workflow_run: lateRun,
+    });
+    await f.guard.tick();
+  };
+
+  // Case 1: ANTI-DOUBLE-KILL! runA was preempted & cancelled by cancel-in-progress: true -> MUST NOT cancel runB!
+  runA.status = 'completed';
+  runA.conclusion = 'cancelled';
+  await sendLateSchedule(8001, '2026-12-08T02:20:00.000Z');
+  assert.equal(f.state.cancels.some(c => c.runId === 8001), false);
+  assert.equal(f.h.store.get('SELECT decision FROM actions_schedule_guard_cancels WHERE late_run_id=8001').decision, 'preserved_run_a_cancelled');
+
+  // Case 2: runA failed -> MUST NOT cancel runB!
+  runA.status = 'completed';
+  runA.conclusion = 'failure';
+  await sendLateSchedule(8002, '2026-12-08T02:21:00.000Z');
+  assert.equal(f.state.cancels.some(c => c.runId === 8002), false);
+  assert.equal(f.h.store.get('SELECT decision FROM actions_schedule_guard_cancels WHERE late_run_id=8002').decision, 'preserved_run_a_failed');
+
+  // Case 3: runA timed_out -> MUST NOT cancel runB!
+  runA.status = 'completed';
+  runA.conclusion = 'timed_out';
+  await sendLateSchedule(8003, '2026-12-08T02:22:00.000Z');
+  assert.equal(f.state.cancels.some(c => c.runId === 8003), false);
+  assert.equal(f.h.store.get('SELECT decision FROM actions_schedule_guard_cancels WHERE late_run_id=8003').decision, 'preserved_run_a_failed');
+
+  // Case 4: runA status unconfirmed (GitHub 500 on live re-check) -> MUST NOT cancel runB!
+  f.state.runAOverrides.set(5001, { statusCode: 500, message: 'Server Error' });
+  await sendLateSchedule(8004, '2026-12-08T02:23:00.000Z');
+  f.state.runAOverrides.delete(5001);
+  assert.equal(f.state.cancels.some(c => c.runId === 8004), false);
+  assert.equal(f.h.store.get('SELECT decision FROM actions_schedule_guard_cancels WHERE late_run_id=8004').decision, 'preserved_run_a_unconfirmed');
+
+  // Case 5: runB belongs to NEXT cycle (2026-12-09T02:01:00Z >= nextCycleAt) -> MUST NOT cancel runB!
+  runA.status = 'completed';
+  runA.conclusion = 'success';
+  await sendLateSchedule(8005, '2026-12-09T02:01:00.000Z');
+  assert.equal(f.state.cancels.some(c => c.runId === 8005), false);
+  assert.equal(f.h.store.get('SELECT * FROM actions_schedule_guard_cancels WHERE late_run_id=8005'), undefined);
+
+  // Case 6: runA is live-confirmed in_progress -> SAFE TO CANCEL runB!
+  runA.status = 'in_progress';
+  runA.conclusion = null;
+  await sendLateSchedule(8006, '2026-12-08T02:24:00.000Z');
+  assert.equal(f.state.cancels.some(c => c.runId === 8006), true);
+  assert.equal(f.h.store.get('SELECT decision FROM actions_schedule_guard_cancels WHERE late_run_id=8006').decision, 'cancelled');
+
+  // Case 7: runA is live-confirmed queued -> SAFE TO CANCEL runB!
+  runA.status = 'queued';
+  runA.conclusion = null;
+  await sendLateSchedule(8007, '2026-12-08T02:25:00.000Z');
+  assert.equal(f.state.cancels.some(c => c.runId === 8007), true);
+  assert.equal(f.h.store.get('SELECT decision FROM actions_schedule_guard_cancels WHERE late_run_id=8007').decision, 'cancelled');
+
+  // Case 8: runA is live-confirmed completed + success -> SAFE TO CANCEL runB!
+  runA.status = 'completed';
+  runA.conclusion = 'success';
+  await sendLateSchedule(8008, '2026-12-08T02:26:00.000Z');
+  assert.equal(f.state.cancels.some(c => c.runId === 8008), true);
+  assert.equal(f.h.store.get('SELECT decision FROM actions_schedule_guard_cancels WHERE late_run_id=8008').decision, 'cancelled');
+
+  // Case 9: cancel_late_duplicate switched OFF -> preserves runB without calling cancel!
+  const offRes = await f.command('actions_schedule_guard.update', { cancel_late_duplicate: false });
+  assert.ok([200, 201].includes(offRes.status), `unexpected status ${offRes.status}`);
+  assert.equal(offRes.value.state, 'succeeded');
+  await sendLateSchedule(8009, '2026-12-08T02:27:00.000Z');
+  assert.equal(f.state.cancels.some(c => c.runId === 8009), false);
+  assert.equal(f.h.store.get('SELECT decision FROM actions_schedule_guard_cancels WHERE late_run_id=8009').decision, 'preserved_cancel_disabled');
+});
+
+test('degrades quietly when ceiling < issue or actions: write is missing, supports exclude/include & management API, and cleans up on deleteProjectRecords', async t => {
+  const f = await createGuardFixture(t, {
+    ceiling: 'comment',
+    permissions: { metadata: 'read', contents: 'read', actions: 'read' },
+    startMs: Date.parse('2026-12-08T01:50:00.000Z'),
+  });
+
+  await f.guard.tick();
+  f.setNow(Date.parse('2026-12-08T02:20:00.000Z'));
+  await f.guard.tick();
+
+  // Scans cleanly without errors, dispatches nothing, exposes exact preflight blockers.
+  assert.equal(f.state.dispatches.length, 0);
+  const blocked = await f.query('get_actions_schedule_guard');
+  assert.equal(blocked.preflight.ready_for_dispatch, false);
+  const blockerCodes = blocked.preflight.blockers.map(b => b.code);
+  assert.ok(blockerCodes.includes('capability_ceiling_insufficient'));
+  assert.ok(blockerCodes.includes('actions_write_missing'));
+  assert.equal(blocked.workflows.find(w => w.workflow_path === '.github/workflows/nightly.yml').readiness, 'blocked_by_project_preflight');
+
+  // Raise ceiling to issue + grant actions: write on GitHub; guard automatically refreshes incomplete permissions on next scan.
+  await f.admin('/api/repositories/101/policy', 'PATCH', { capability_ceiling: 'issue' });
+  f.state.permissions = { metadata: 'read', contents: 'read', actions: 'write' };
+  const scanRes = await f.guard.scanRepository('101', { force: true });
+  assert.equal(scanRes.scanned, true);
+
+  const exRes = await f.command('actions_schedule_guard.update', {
+    grace_minutes: 20,
+    exclude_workflow: 'nightly.yml',
+  });
+  assert.ok([200, 201].includes(exRes.status), `unexpected status ${exRes.status}`);
+  assert.equal(exRes.value.state, 'succeeded');
+  assert.deepEqual(exRes.value.result.settings.excluded_workflows, ['.github/workflows/nightly.yml']);
+  assert.equal(exRes.value.result.settings.grace_minutes, 20);
+
+  await f.guard.tick();
+  assert.equal(f.state.dispatches.length, 0); // Excluded!
+
+  // Restore nightly.yml and trigger dispatch at 02:21 (> 20m grace).
+  const inRes = await f.command('actions_schedule_guard.update', { include_workflow: '.github/workflows/nightly.yml' });
+  assert.ok([200, 201].includes(inRes.status), `unexpected status ${inRes.status}`);
+  assert.equal(inRes.value.state, 'succeeded');
+  assert.deepEqual(inRes.value.result.settings.excluded_workflows, []);
+
+  f.setNow(Date.parse('2026-12-08T02:21:00.000Z'));
+  await f.guard.tick();
+  assert.equal(f.state.dispatches.length, 1);
+
+  const listRes = await f.query('list_actions_schedule_guard_dispatches', { limit: 10 });
+  assert.equal(listRes.dispatches.length, 1);
+  assert.equal(listRes.dispatches[0].state, 'dispatched');
+
+  // Assistant permission mapping classifies actions_schedule_guard under 'schedules'.
+  assert.equal(permitsManagement({ schedules: 'read' }, 'get_actions_schedule_guard', false), true);
+  assert.equal(permitsManagement({ schedules: 'read' }, 'actions_schedule_guard.update', true), false);
+  assert.equal(permitsManagement({ schedules: 'write' }, 'actions_schedule_guard.update', true), true);
+  assert.equal(permitsManagement(fullPermissions(), 'actions_schedule_guard.scan', true), true);
+
+  // deleteProjectRecords removes all guard tables cleanly without FK errors.
+  f.h.store.transaction(() => deleteProjectRecords(f.h.store, '101', { files: false }));
+  for (const table of [
+    'actions_schedule_guard_settings',
+    'actions_schedule_guard_state',
+    'actions_schedule_guard_workflows',
+    'actions_schedule_guard_dispatches',
+    'actions_schedule_guard_cancels',
+  ]) {
+    assert.equal(f.h.store.get(`SELECT count(*) n FROM ${table}`).n, 0, `${table} must be empty after deleteProjectRecords`);
+  }
+});
+
+test('correlates runA after 204 dispatch without workflow_run_id and preserves runB when runA remains unresolvable', async t => {
+  // 1. GitHub returns 204 but materializes the run on workflow runs listing -> correlated and safely cancels runB.
+  const f1 = await createGuardFixture(t, {
+    dispatchMode: '204_with_run',
+    startMs: Date.parse('2026-12-08T01:50:00.000Z'),
+    filesBySha: { [SHA_A]: { '.github/workflows/nightly.yml': NIGHTLY_YAML } },
+  });
+  await f1.guard.tick();
+  f1.setNow(Date.parse('2026-12-08T02:16:00.000Z'));
+  await f1.guard.tick();
+  const d1 = f1.h.store.get('SELECT * FROM actions_schedule_guard_dispatches WHERE workflow_path=?', '.github/workflows/nightly.yml');
+  assert.equal(d1.state, 'dispatched');
+  assert.equal(d1.dispatch_run_id, 5001);
+
+  // 2. GitHub returns 204 and runA cannot be found anywhere -> late runB MUST be preserved (fail-closed).
+  const f2 = await createGuardFixture(t, {
+    dispatchMode: '204_no_run',
+    startMs: Date.parse('2026-12-08T01:50:00.000Z'),
+    filesBySha: { [SHA_A]: { '.github/workflows/nightly.yml': NIGHTLY_YAML } },
+  });
+  await f2.guard.tick();
+  f2.setNow(Date.parse('2026-12-08T02:16:00.000Z'));
+  await f2.guard.tick();
+  const d2 = f2.h.store.get('SELECT * FROM actions_schedule_guard_dispatches WHERE workflow_path=?', '.github/workflows/nightly.yml');
+  assert.equal(d2.state, 'dispatched');
+  assert.equal(d2.dispatch_run_id, null);
+
+  const lateRun = {
+    id: 9101,
+    repository: { id: 101 },
+    workflow_basename: 'nightly.yml',
+    path: '.github/workflows/nightly.yml',
+    head_branch: 'main',
+    event: 'schedule',
+    status: 'queued',
+    conclusion: null,
+    created_at: '2026-12-08T02:20:00.000Z',
+    html_url: 'https://github.com/fixture/project-101/actions/runs/9101',
+  };
+  f2.state.runs.push(lateRun);
+  await f2.deliverHook('workflow_run', {
+    action: 'requested',
+    repository: { id: 101, default_branch: 'main' },
+    workflow: { path: '.github/workflows/nightly.yml', name: 'Nightly Suite' },
+    workflow_run: lateRun,
+  });
+  await f2.guard.tick();
+  assert.equal(f2.state.cancels.length, 0);
+  assert.equal(
+    f2.h.store.get('SELECT decision FROM actions_schedule_guard_cancels WHERE late_run_id=9101').decision,
+    'preserved_run_a_unconfirmed',
+  );
+});
