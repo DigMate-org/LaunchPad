@@ -11,7 +11,7 @@ import { githubProof } from '../identity/github.js';
 import { commands } from '../management/catalog.js';
 import { managementAssistant } from '../service-roles/roles.js';
 import { ChannelBindings, externalSubject } from './binding.js';
-import { FeishuAdapter, type ChannelFetch } from './feishu.js';
+import { ChannelRateLimitError, FeishuAdapter, type ChannelFetch } from './feishu.js';
 import type { ChannelDelivery, ChannelEvent, StoredMessage } from './types.js';
 import { ChannelLedger, clearConnectorTopicSummaries } from './ledger.js';
 import { ChannelHistorySync } from './history-sync.js';
@@ -1322,7 +1322,8 @@ export class ChannelService {
           const resultEvent=this.store.get('SELECT * FROM channel_task_results WHERE outbox_id=?',row.id);
           const retry = resultEvent ? this.retryResult(error) : error instanceof HttpError && error.status >= 500 && row.attempts < 4;
           if(resultEvent)this.resultFailure(resultEvent,error,!retry,'delivery');
-          this.store.run('UPDATE channel_outbox SET state=?,last_error=?,next_attempt=? WHERE id=?', retry ? 'retry' : 'failed', errorCode(error), Date.now() + 1000 * 2 ** Math.min(row.attempts, 6), row.id);
+          const delay = Math.max(1000 * 2 ** Math.min(row.attempts, 6), error instanceof ChannelRateLimitError ? error.retryAfterMs : 0);
+          this.store.run('UPDATE channel_outbox SET state=?,last_error=?,next_attempt=? WHERE id=?', retry ? 'retry' : 'failed', errorCode(error), Date.now() + delay, row.id);
           this.store.run('UPDATE channel_connectors SET last_error=? WHERE id=?', errorCode(error), row.connector_id);
           if(!retry){
             const payload=this.store.secrets.open(row.payload,'channel-outbox:'+row.id) as any;

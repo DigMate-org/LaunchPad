@@ -5,6 +5,7 @@ import { identityFixture } from '../../../fixtures/identity-fixture.mjs';
 import { session } from '../../../../dist/app/auth.js';
 import { resolveActor, authorize, invalidate, narrowActor, resolvePrincipalActor } from '../../../../dist/identity/authorization.js';
 import { ChannelConnections } from '../../../../dist/channels/connections.js';
+import { ChannelService } from '../../../../dist/channels/service.js';
 import { ChannelHistoryError } from '../../../../dist/channels/feishu.js';
 import { channelFixture, transport, connector, envelope, post, until, finished, bindFixture, inGroup, cardEvent, cardToken, digest, credentials, scriptedModel, managementOutcome, privateChat, boundGroup, registerDestination, repositoryAssistant } from '../../../fixtures/channel-fixture.mjs';
 
@@ -507,6 +508,59 @@ test('HTTP and enterprise SDK ingress share dedup; config CAS, outbox retries, c
   await post(h, id, uninstall);
   assert.throws(() => authorize(actor, 'tasks.read', { project_id: '101' }), /channel_connector_inactive/);
   assert.equal((await post(h, id, envelope(ask()))).value.error, 'channel_connector_inactive');
+});
+
+for (const limit of [
+  { name: 'HTTP 429 with delay seconds', status: 429, header: () => '60' },
+  { name: 'Feishu rate-limit code with an HTTP date', status: 200, header: () => new Date(Date.now() + 60_000).toUTCString() },
+]) {
+  test(`outbox honors Retry-After for ${limit.name} and delivers once after the cooldown`, async t => {
+    const f = await channelFixture(t), attempts = []; let limitedAt;
+    scriptedModel(f, ['查询结果：当前有 3 个待处理的问题。']);
+    f.wire.state.sendHandler = (_url, _init, request) => {
+      attempts.push(request.uuid);
+      if (attempts.length === 1) {
+        limitedAt = Date.now();
+        return Response.json({ code: 99991400 }, { status: limit.status, headers: { 'Retry-After': limit.header() } });
+      }
+    };
+    const receipt = await post(f.h, f.id, envelope('查询待处理问题数量'));
+    const row = await until(() => f.h.store.get('SELECT * FROM channel_outbox WHERE source_event=?', receipt.value.operation_id), r => r?.state === 'retry');
+    f.service.close(); await f.service.drain();
+    assert.equal(row.last_error, 'channel_rate_limited');
+    assert.equal(row.attempts, 1);
+    assert.ok(row.next_attempt >= limitedAt + 59_000, 'the server cooldown must not be replaced by the local one-second backoff');
+
+    // A worker restart must preserve the persisted cooldown and the part's idempotency key.
+    const reopened = new ChannelService(f.h.store, f.service.management, f.service.options);
+    t.after(async () => { reopened.close(); await reopened.drain(); });
+    assert.equal(f.h.store.get('SELECT next_attempt FROM channel_outbox WHERE id=?', row.id).next_attempt, row.next_attempt);
+    await reopened.tick();
+    assert.equal(attempts.length, 1);
+    f.h.store.run('UPDATE channel_outbox SET next_attempt=0 WHERE id=?', row.id);
+    await reopened.tick();
+    assert.equal(f.h.store.get('SELECT state FROM channel_outbox WHERE id=?', row.id).state, 'sent');
+    assert.equal(f.wire.sent.length, 1);
+    assert.match(JSON.stringify(f.wire.sent[0].content), /当前有 3 个待处理的问题/);
+    assert.deepEqual(attempts, [attempts[0], attempts[0]]);
+  });
+}
+
+test('outbox retains exponential backoff for ordinary transient delivery failures', async t => {
+  const f = await channelFixture(t); let failedAt;
+  scriptedModel(f, ['查询完成。']);
+  f.wire.state.sendHandler = () => {
+    failedAt = Date.now();
+    return Response.json({ code: 999 }, { status: 503 });
+  };
+  const receipt = await post(f.h, f.id, envelope('查询仓库状态'));
+  const row = await until(() => f.h.store.get('SELECT * FROM channel_outbox WHERE source_event=?', receipt.value.operation_id), r => r?.state === 'retry');
+  const observedAt = Date.now();
+  f.service.close(); await f.service.drain();
+  assert.equal(row.last_error, 'channel_delivery_rejected');
+  const delay = 1000 * 2 ** (row.attempts - 1);
+  assert.ok(row.next_attempt >= failedAt + delay);
+  assert.ok(row.next_attempt <= observedAt + delay);
 });
 
 test('revoking project access while a model is waiting blocks its command and reply', async t => {
