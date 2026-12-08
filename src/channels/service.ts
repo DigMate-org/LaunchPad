@@ -6,7 +6,7 @@ import { assertCurrent, authorize, confineActor, confinedTenant, resolvePrincipa
 import { digest, fail, fields, HttpError, object, randomId, text, type Json } from '../core/security.js';
 import { ManagementAgent } from '../management/agent.js';
 import type { RequestNotice } from '../management/onboarding-requests.js';
-import { managementFailure, managementStates, pausedGroupNotice, serviceFailure } from '../management/presentation.js';
+import { groupMaintainerFailureAlert, managementFailure, managementStates, pausedGroupNotice, serviceFailure, serviceFailureCategory, type ServiceFailureCategory } from '../management/presentation.js';
 import { githubProof } from '../identity/github.js';
 import { commands } from '../management/catalog.js';
 import { managementAssistant } from '../service-roles/roles.js';
@@ -29,7 +29,7 @@ import { ChannelMedia, MediaTurn } from './media.js';
 import { cardText, markdownPosts } from './format.js';
 import { applyInteractiveCardAction, ChannelInteractiveCards, FeishuCardTurn, renderFeishuCard, type StagedFeishuCard } from './cards.js';
 import { messageRelationFields, ReplyTargetTurn, revalidateReplyTarget, type ResolvedReplyTarget } from './reply-target.js';
-import { asksForHelp, assistantMessage, ChannelTurnMessages } from './turn-messages.js';
+import { asksForHelp, assistantMessage, ChannelTurnMessages, directMention } from './turn-messages.js';
 import { ChannelMembers } from './members.js';
 import { MentionGate } from './mentions.js';
 import { chatProfile } from './profiles.js';
@@ -50,7 +50,11 @@ const personalResultReasons: Record<string, string> = {
   tenant_forbidden: '创建者已没有该仓库的读取权限', principal_inactive: '创建者的账号已停用' };
 /** The deployment's GitHub permission checks, as far as Feishu turns use them (#846). */
 export interface GitHubProofs { lapsed(principal: string): boolean; renewIfLapsed(principal: string): Promise<boolean> }
-export interface ChannelOptions { origin?: string; fetch?: ChannelFetch; longConnections?: boolean; manager?: Manager; githubUrl?: string; github?: () => GitHubProofs | undefined; }
+export interface ChannelOptions { origin?: string; fetch?: ChannelFetch; longConnections?: boolean; manager?: Manager; githubUrl?: string; github?: () => GitHubProofs | undefined; clock?: () => number; }
+/** Per-group cooldown for minimal system/model failure notices sent to a group chat (at most 1 per category in window). */
+export const GROUP_FAILURE_NOTICE_COOLDOWN_MS = 5 * 60_000;
+/** Per-group/owner/category cooldown for private-chat operational failure alerts sent to the group maintainer. */
+export const MAINTAINER_FAILURE_ALERT_COOLDOWN_MS = 15 * 60_000;
 // A principal a Feishu turn just checked is not checked again for each of its next messages, whatever the check found.
 const renewalPause = 60_000;
 // How old a message may be and still start a reply, whether it arrived live or was recovered.
@@ -85,6 +89,10 @@ export class ChannelService {
   // GitHub checks Feishu turns started (#846), and when the latest one of each principal ended.
   private readonly renewals = new Map<string,Promise<void>>();
   private readonly renewed = new Map<string,number>();
+  // Cooldown maps preventing repeated group failure cards and maintainer DM alert storms.
+  private readonly groupFailureNotices = new Map<string,number>();
+  private readonly maintainerFailureAlerts = new Map<string,{at:number;notified:boolean}>();
+  clock: () => number;
   private lastCardPrune = 0;
   private timer?: ReturnType<typeof setInterval>;
   private syncTimer?: ReturnType<typeof setInterval>;
@@ -94,6 +102,7 @@ export class ChannelService {
   private busy = false;
   private stopped = false;
   constructor(readonly store: Store, readonly management: ManagementAgent, readonly options: ChannelOptions = {}) {
+    this.clock = options.clock ?? (() => Date.now());
     this.bindings = new ChannelBindings(store, e => this.source(e));
     this.ledger = new ChannelLedger(store);
     this.media = new ChannelMedia(store,this.ledger,(chat,guard)=>this.adapter(this.connector(chat.connector_id),guard));
@@ -880,11 +889,12 @@ export class ChannelService {
         const work = this.serviceMessage(row,e,chat,binding).catch(error=>{
           // A turn paused for an update (#1463) keeps what it took in; its message waits to continue it, with no failure card.
           if(isPaused(error)){this.store.run("UPDATE channel_inbox SET state='queued',error=? WHERE id=?",error.code,row.id);return;}
-          const turn=this.store.get('SELECT id FROM channel_service_turns WHERE chat_id=? AND source_message=?',chat.id,row.id);
+          const turn=this.store.get('SELECT id,error_detail FROM channel_service_turns WHERE chat_id=? AND source_message=?',chat.id,row.id);
+          const mergedDirect=turn?this.turnHasDirectMention(String(turn.id)):false;
           if(turn)this.turnMessages.release(turn.id);
           if(this.stopped)return;
           this.store.run("UPDATE channel_inbox SET state='failed',error=? WHERE id=?",errorCode(error),row.id);
-          try { this.source(e);this.queue(e,card(serviceFailure(errorCode(error),'群聊助手',error instanceof TaskError?error.detail:undefined)),row.id+':business-error',row.id); } catch {}
+          this.handleGroupServiceFailure(row,e,chat,binding,error,turn?.error_detail?String(turn.error_detail):undefined,mergedDirect);
         }).finally(()=>this.business.delete(chat.id));
         this.business.set(chat.id,work);return;
       }
@@ -980,6 +990,172 @@ export class ChannelService {
       // A message whose turn was paused for an update (#1463) carried maintenance_paused while it waited; it succeeded now.
       this.store.run("UPDATE channel_inbox SET state='completed',message_id=?,error=NULL WHERE id=?",result.id,row.id);
     });
+    this.clearGroupFailureCooldown(String(chat.id));
+  }
+  /** Clears per-group failure notice cooldowns once any group turn succeeds so a later recurrence notifies promptly. */
+  clearGroupFailureCooldown(chatId:string):void {
+    const prefix=chatId+':';
+    for(const key of this.groupFailureNotices.keys())if(key.startsWith(prefix))this.groupFailureNotices.delete(key);
+  }
+  private pruneFailureCooldowns(now:number):void {
+    if(this.groupFailureNotices.size>256){
+      for(const [k,at] of this.groupFailureNotices)if(now-at>=GROUP_FAILURE_NOTICE_COOLDOWN_MS)this.groupFailureNotices.delete(k);
+    }
+    if(this.maintainerFailureAlerts.size>256){
+      for(const [k,entry] of this.maintainerFailureAlerts)if(now-entry.at>=MAINTAINER_FAILURE_ALERT_COOLDOWN_MS)this.maintainerFailureAlerts.delete(k);
+    }
+  }
+  private turnHasDirectMention(turnId:string):boolean {
+    for(const row of this.store.all(
+      "SELECT m.source_event,i.payload FROM channel_turn_inputs m JOIN channel_inbox i ON i.id=m.source_event WHERE m.turn_id=? AND m.state<>'changed'",
+      turnId,
+    )){
+      try{
+        const event=this.turnMessages.event({id:row.source_event,payload:row.payload});
+        if(event.addressed||directMention(event))return true;
+      }catch{}
+    }
+    return false;
+  }
+  private resolveMaintainerAlertChat(chat:Row,binding:Row):{dmChat:Row;ownerId:string}|null {
+    const ownerId=String(binding.owner_id??'');
+    if(!ownerId)return null;
+    if(!this.store.get("SELECT 1 FROM principals p JOIN users u ON u.id=p.user_id WHERE p.id=? AND p.kind='human' AND p.active=1 AND u.active=1",ownerId))return null;
+    const groupAppTenant=this.applicationTenant(chat);
+    const grantTenants=[...new Set(this.serviceBindings.grants(binding).map(g=>String(g.tenant_id??'')).filter(Boolean))];
+    const candidates=this.store.all(
+      `SELECT c.id FROM channel_chats c JOIN channel_personal_owners o ON o.chat_id=c.id
+       WHERE o.principal_id=? AND c.chat_type='p2p' AND c.state='active'
+       ORDER BY CASE WHEN c.connector_id=? THEN 0 ELSE 1 END, c.created_at DESC`,
+      ownerId,
+      chat.connector_id,
+    );
+    for(const candidate of candidates){
+      try{
+        const dmChat=this.employees.chat(String(candidate.id));
+        const dmAppTenant=this.applicationTenant(dmChat);
+        if(dmAppTenant){
+          const matchesTenant=groupAppTenant?dmAppTenant===groupAppTenant:grantTenants.length>0&&grantTenants.every(t=>t===dmAppTenant);
+          if(!matchesTenant)continue;
+        }
+        this.schedules.owner(dmChat,ownerId);
+        return {dmChat,ownerId};
+      }catch(error){
+        if(!(error instanceof HttpError))throw error;
+      }
+    }
+    return null;
+  }
+  private notifyGroupMaintainerFailure(
+    chat:Row,
+    binding:Row,
+    code:string,
+    category:ServiceFailureCategory,
+    rawDetail:string|undefined,
+    meta:{source:'message'|'schedule'|'task_result';sourceId:string;label?:string},
+  ):{notified:boolean;queued:boolean;reason?:string} {
+    const now=this.clock();
+    this.pruneFailureCooldowns(now);
+    const ownerId=String(binding.owner_id??'');
+    try{
+      const target=this.resolveMaintainerAlertChat(chat,binding);
+      const alertKey=`${chat.id}:${target?.ownerId??ownerId}:${category}`;
+      const prev=this.maintainerFailureAlerts.get(alertKey);
+      if(!target){
+        const reason=!ownerId||!this.store.get("SELECT 1 FROM principals p JOIN users u ON u.id=p.user_id WHERE p.id=? AND p.kind='human' AND p.active=1 AND u.active=1",ownerId)
+          ?'owner_inactive':'no_personal_chat';
+        if(!prev||prev.notified||now-prev.at>=MAINTAINER_FAILURE_ALERT_COOLDOWN_MS){
+          this.maintainerFailureAlerts.set(alertKey,{at:now,notified:false});
+          try{this.store.audit(ownerId||'system','channel.group_failure_alert.skipped',`${chat.id}:${code}:${reason}`);}catch{}
+        }
+        return {notified:false,queued:false,reason};
+      }
+      if(prev?.notified&&now-prev.at<MAINTAINER_FAILURE_ALERT_COOLDOWN_MS){
+        return {notified:true,queued:false,reason:'cooldown'};
+      }
+      const groupName=String(chatProfile(this.store,String(chat.id)).display_name||chat.chat_id);
+      const detail=rawDetail?publicText(rawDetail,registeredRedactor(this.store)):undefined;
+      const alertText=groupMaintainerFailureAlert({
+        groupName,
+        chatId:String(chat.id),
+        code,
+        category,
+        detail,
+        origin:this.options.origin,
+        sourceLabel:meta.label,
+      });
+      const key=`group-failure-alert:${chat.id}:${category}:${meta.source}:${meta.sourceId}`;
+      this.post(
+        target.dmChat,
+        alertText,
+        key,
+        `group-failure:${meta.source}:${meta.sourceId}`,
+        {kind:'group_failure_alert',chat_id:target.dmChat.id,principal_id:target.ownerId,group_chat_id:chat.id,binding_id:binding.id,code},
+      );
+      this.maintainerFailureAlerts.set(alertKey,{at:now,notified:true});
+      try{this.store.audit(target.ownerId,'channel.group_failure_alert.queued',`${chat.id}:${code}`);}catch{}
+      return {notified:true,queued:true};
+    }catch{
+      const alertKey=`${chat.id}:${ownerId}:${category}`;
+      const prev=this.maintainerFailureAlerts.get(alertKey);
+      if(!prev||prev.notified||now-prev.at>=MAINTAINER_FAILURE_ALERT_COOLDOWN_MS){
+        this.maintainerFailureAlerts.set(alertKey,{at:now,notified:false});
+        try{this.store.audit(ownerId||'system','channel.group_failure_alert.failed',`${chat.id}:${code}`);}catch{}
+      }
+      return {notified:false,queued:false,reason:'post_failed'};
+    }
+  }
+  /** Sends a redacted private-chat ops alert to the group's maintainer for background group failures without posting to the group. */
+  notifyGroupBackgroundFailure(chatId:string,error:unknown,meta:{source:'schedule'|'task_result';sourceId:string;label?:string}):void {
+    if(this.stopped||isPaused(error))return;
+    const code=errorCode(error);
+    const category=serviceFailureCategory(code);
+    if(!category)return;
+    const chat=this.store.get('SELECT * FROM channel_chats WHERE id=?',chatId);
+    const binding=chat?this.serviceBindings.get(chat.id):undefined;
+    if(!chat||!binding)return;
+    const turn=meta.source==='schedule'
+      ? this.store.get('SELECT error_detail FROM channel_service_turns WHERE chat_id=? AND source_message=?',chat.id,'schedule:'+meta.sourceId)
+      : this.store.get('SELECT error_detail FROM channel_service_turns WHERE chat_id=? AND (source_message=? OR source_message LIKE ?) ORDER BY created_at DESC,rowid DESC LIMIT 1',
+          chat.id,'task_result:'+meta.sourceId,'task_result:'+meta.sourceId+':r%');
+    const rawDetail=(error instanceof TaskError&&error.detail?error.detail:undefined)??(turn?.error_detail?String(turn.error_detail):undefined);
+    this.notifyGroupMaintainerFailure(chat,binding,code,category,rawDetail,meta);
+  }
+  private handleGroupServiceFailure(
+    row:Row,
+    e:ChannelEvent,
+    chat:Row,
+    binding:Row,
+    error:unknown,
+    turnErrorDetail:string|undefined,
+    mergedDirect:boolean,
+  ):void {
+    const code=errorCode(error);
+    const category=serviceFailureCategory(code);
+    const rawDetail=(error instanceof TaskError&&error.detail?error.detail:undefined)??turnErrorDetail;
+    const alertResult=category
+      ? this.notifyGroupMaintainerFailure(chat,binding,code,category,rawDetail,{source:'message',sourceId:String(row.id)})
+      : {notified:false,queued:false};
+    const direct=Boolean(e.addressed||directMention(e)||mergedDirect);
+    // Non-direct group triggers stay completely silent in the group chat; only records and maintainer alerts capture the fault.
+    if(!direct)return;
+    if(category){
+      const now=this.clock();
+      this.pruneFailureCooldowns(now);
+      const noticeKey=`${chat.id}:${category}`;
+      const lastSent=this.groupFailureNotices.get(noticeKey);
+      if(lastSent!==undefined&&now-lastSent<GROUP_FAILURE_NOTICE_COOLDOWN_MS)return;
+      try{
+        this.source(e);
+        this.queue(e,card(serviceFailure(code,'群聊助手',rawDetail,{maintainerNotified:alertResult.notified})),row.id+':business-error',row.id);
+        this.groupFailureNotices.set(noticeKey,now);
+      }catch{}
+      return;
+    }
+    try{
+      this.source(e);
+      this.queue(e,card(serviceFailure(code,'群聊助手',rawDetail)),row.id+':business-error',row.id);
+    }catch{}
   }
   private async result(row: Row): Promise<void> {
     const m = this.store.get('SELECT state FROM management_messages WHERE id=?', row.message_id);
@@ -1044,7 +1220,7 @@ export class ChannelService {
       }
       return;
     }
-    if(['employee','personal_conversation','personal_task','service_binding','service_binding_notice','service_task','channel_schedule','onboarding_request'].includes(protection?.kind)){
+    if(['employee','personal_conversation','personal_task','service_binding','service_binding_notice','service_task','channel_schedule','onboarding_request','group_failure_alert'].includes(protection?.kind)){
       const guard=()=>{
         this.source(event);if(this.stopped)fail(409,'channel_stopped');
         // A start request notice (#933): still the person's own chat, through an application allowed for the repository, and a
@@ -1053,6 +1229,14 @@ export class ChannelService {
           const chat=this.employees.chat(String(protection.chat_id));this.schedules.owner(chat,String(protection.principal_id));
           const application=this.applicationTenant(chat);if(application&&application!==protection.tenant)fail(403,'channel_application_tenant_mismatch');
           if(protection.audience==='super_admin'&&!this.store.get("SELECT 1 FROM principals p JOIN users u ON u.id=p.user_id WHERE p.id=? AND u.role='super_admin' AND u.active=1",protection.principal_id))fail(403,'super_admin_required');
+          return;
+        }
+        // Operational alert to a bound group's active maintainer: recheck private-chat ownership and group binding owner.
+        if(protection.kind==='group_failure_alert'){
+          const dmChat=this.employees.chat(String(protection.chat_id));this.schedules.owner(dmChat,String(protection.principal_id));
+          if(!this.store.get("SELECT 1 FROM principals p JOIN users u ON u.id=p.user_id WHERE p.id=? AND p.kind='human' AND p.active=1 AND u.active=1",protection.principal_id))fail(403,'principal_inactive');
+          const currentBinding=this.serviceBindings.get(String(protection.group_chat_id));
+          if(!currentBinding||currentBinding.id!==protection.binding_id||currentBinding.owner_id!==protection.principal_id)fail(409,'conversation_source_changed');
           return;
         }
         if(protection.kind==='channel_schedule'){this.schedules.guardDelivery(protection);return;}
@@ -1089,8 +1273,8 @@ export class ChannelService {
           if(turn?.state!=='completed'||turn.fence!==protection.source_fence||this.businessFence(this.store.get('SELECT * FROM channel_chats WHERE id=?',protection.chat_id)!)!==turn.fence)fail(409,'conversation_source_changed');}
       };
       guard();const remote=await this.sendParts(row,event,delivery,protection,guard,(remote,part)=>{
-        // Private timer results and private-chat task results are personal replies: they join no group's context.
-        if(protection.kind==='personal_task'||protection.kind==='onboarding_request'||protection.kind==='channel_schedule'&&!protection.binding_id)return;
+        // Private timer results, operational alerts and private-chat task results are personal replies: they join no group's context.
+        if(protection.kind==='personal_task'||protection.kind==='onboarding_request'||protection.kind==='group_failure_alert'||protection.kind==='channel_schedule'&&!protection.binding_id)return;
         const chat=this.store.get('SELECT * FROM channel_chats WHERE id=?',protection.chat_id)!;
         const content=part.message_type==='post'?String((part.content.zh_cn as any)?.content?.[0]?.[0]?.text??''):part.message_type==='image'?'[图片附件]':part.message_type==='file'?'[文件附件]':cardText(part.content);
         const replied=part.reply_to?this.store.get('SELECT root_id,thread_id FROM channel_messages WHERE chat_id=? AND message_id=?',chat.id,part.reply_to):undefined;
@@ -1311,6 +1495,7 @@ export class ChannelService {
           this.store.run("UPDATE channel_inbox SET state='failed',error=? WHERE id=?", errorCode(error), row.id);
           // Stable public diagnostics never contain request contents, project data or credentials.
           const e = this.store.secrets.open(row.payload, 'channel-event:' + row.id) as unknown as ChannelEvent;
+          if (e.chat_type === 'group' && !e.addressed && !directMention(e)) continue;
           try { this.source(e); this.queue(e, card(e.chat_type==='p2p'?managementFailure(errorCode(error)):'未执行或无法展示：' + errorCode(error) + '。请登录后台检查；绑定需在私聊发起。', this.url()), row.id + ':error', row.id); } catch { /* An uninstalled connector cannot send. */ }
         }
       }
@@ -1652,6 +1837,7 @@ export class ChannelService {
         }
         this.turnMessages.complete(result.id,outbox);
       });
+      this.clearGroupFailureCooldown(String(chat.id));
       completedTurnId=null;
     }catch(error){
       if(completedTurnId)this.turnMessages.release(completedTurnId);
@@ -1683,6 +1869,7 @@ export class ChannelService {
         this.resultHistory(event,'retry',code,'assistant');
         return;
       }
+      this.notifyGroupBackgroundFailure(String(link.chat_id),error,{source:'task_result',sourceId:String(eventId),label:`任务结果汇报（${link.task_id}）`});
       try{
         this.store.transaction(()=>{
           const current=this.verifyServiceTaskAuthority(link);

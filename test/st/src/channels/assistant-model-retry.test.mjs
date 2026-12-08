@@ -40,8 +40,9 @@ test('a group turn fails only after five retries, and the console shows why (#48
   assert.equal(f.h.store.get("SELECT count(*) n FROM channel_service_events WHERE turn_id=? AND type='model_retry'", turn.id).n, 5);
   const view = (await f.admin(`/api/channels/chats/${f.chat.id}/timeline`)).value.conversation.turns[0];
   assert.equal(view.error, 'model_http_503'); assert.equal(view.error_detail, turn.error_detail);
-  // The group still learns that the assistant could not answer.
-  await until(() => sent(f).some(s => s.includes('模型服务暂不可用')));
+  // The group receives only a concise plain-language notice without exposing internal model jargon.
+  await until(() => sent(f).some(s => s.includes('暂时遇到服务异常未能回复')));
+  assert.ok(!sent(f).some(s => s.includes('模型服务暂不可用') || s.includes('model_http_503')));
 });
 
 test('a management message drops the text a failed attempt streamed and answers from the retry (#489 follow-up)', async t => {

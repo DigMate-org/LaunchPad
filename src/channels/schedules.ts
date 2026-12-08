@@ -328,6 +328,7 @@ export class ChannelSchedules {
         const failed = this.store.get('SELECT trigger,schedule_revision FROM channel_schedule_runs WHERE id=?', run);
         if (failed?.trigger === 'timer') this.retry(row, Number(failed.schedule_revision));
       }
+      if (row.kind === 'group') this.host.notifyGroupBackgroundFailure(String(row.chat_id), error, { source: 'schedule', sourceId: run, label: `定时任务「${row.name}」` });
     }).finally(() => this.running.delete(row.id));
     this.running.set(row.id, work);
   }
@@ -402,6 +403,7 @@ export class ChannelSchedules {
         request: this.frame(row, prompt), allowSilence: true, schedule: { name: row.name, guard } });
     });
     this.store.run('UPDATE channel_schedule_runs SET turn_id=? WHERE id=?', result.id, run);
+    this.host.clearGroupFailureCooldown(String(chat.id));
     try {
       guard();
       this.store.transaction(()=>{

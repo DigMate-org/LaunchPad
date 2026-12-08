@@ -333,9 +333,10 @@ try{
       }
       if(event.type==='message_end'&&event.message.role==='assistant'){
         guard.check.reset();
-        const m=event.message;lastModelError=m.stopReason==='error'&&m.errorMessage?String(m.errorMessage):undefined;
-        if(m.stopReason==='error'&&lastModelError&&lastSentImages.length>0&&isImageOrPayloadRejection(lastModelError)){
-          const reason=lastModelError.slice(0,400);
+        const m=event.message,msgError=m.stopReason==='error'?String(m.errorMessage||'model_response_error'):undefined;
+        if(!agent)lastModelError=msgError;
+        if(m.stopReason==='error'&&msgError&&lastSentImages.length>0&&isImageOrPayloadRejection(msgError)){
+          const reason=msgError.slice(0,400);
           for(const key of lastSentImages)rejectedImages.set(key,reason);
           if(!agent)pendingImageRecovery=reason;
           lastSentImages=[];
@@ -421,6 +422,7 @@ try{
   // times) rather than failing the attempt and starting again in a fresh workspace.
   async function untilFinished(input){
     let imageRecoveries=0;
+    lastModelError=undefined;
     for(let nudge=0;;nudge++){
       try{await session.prompt(input);}catch(error){if((!finished||requestFailure)&&(!pendingImageRecovery||imageRecoveries>=4))throw error;}
       if(requestFailure)throw Object.assign(new Error(requestFailure),failureDetail?{detail:failureDetail}:{});
@@ -433,7 +435,10 @@ try{
         continue;
       }
       // A controlled session ends only through its control-plane submission; without one the control plane decides.
-      if(config.accept_turn_result)return {harness_turn:true,text:session.getLastAssistantText()??'',session_id:nativeSessionId};
+      if(config.accept_turn_result){
+        if(lastModelError)throw Object.assign(new Error('model_response_invalid'),{detail:lastModelError});
+        return {harness_turn:true,text:session.getLastAssistantText()??'',session_id:nativeSessionId};
+      }
       if(controlTools.size)return null;
       const result=textResult();if(result!==undefined)return result;
       const names=finishingNames.join(' or ')||'a finishing tool';
@@ -459,6 +464,6 @@ try{
   }
 }catch(error){await events.catch(()=>{});
   // The reason goes into the task log; issued tokens are masked like every event.
-  const known=['agent_context_too_large','agent_compaction_failed','agent_finish_missing','disk_full'];
+  const known=['agent_context_too_large','agent_compaction_failed','agent_finish_missing','disk_full','model_response_invalid'];
   await save({state:'failed',error:requestFailure||(known.includes(error?.message)?error.message:noSpace(error)?'disk_full':'pi_execution_failed'),detail:clean(String(failureDetail||error?.detail||error?.message||error||'unknown')).slice(0,1000)});}
 finally{session?.dispose();await bridge?.close();await credentialHelper?.close();}
