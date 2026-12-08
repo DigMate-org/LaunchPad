@@ -123,6 +123,8 @@ test('board prs projects all 6 statuses, Bot PR source Issue link, CI checks, fi
   assert.equal(byNum.get(12).status, 'reviewing');
   assert.equal(byNum.get(13).status, 'needs_attention');
   assert.match(byNum.get(13).reason, /1 项失败/);
+  assert.match(byNum.get(13).reason, /e2e/);
+  assert.deepEqual(byNum.get(13).checks.failed_names, ['e2e']);
   assert.equal(byNum.get(14).status, 'needs_attention');
   assert.match(byNum.get(14).reason, /保留兼容字段/);
   assert.equal(byNum.get(15).status, 'draft');
@@ -215,4 +217,157 @@ test('board prs reflects newer completed revision as pending re-review and selec
   assert.equal(byNum.get(31).checks.failed, 0);
   assert.equal(byNum.get(31).checks.passed, 1);
   assert.match(byNum.get(31).reason, /Looks good on latest head/);
+});
+
+test('board prs links Bot PR source_task_id into status and detail chain and lists failed check names', async t => {
+  const { h, admin } = await fixture(t);
+  const store = h.store;
+  const sha2152 = '5'.repeat(40);
+  const sha2153 = '6'.repeat(40);
+  const sha2154 = '7'.repeat(40);
+  const sha2155 = '8'.repeat(40);
+
+  // #2152: Bot PR opened by Issue #2142 task.request that is still active (retry_wait / manager_deferred) with 0 board_pr_tasks rows and 3 failed checks
+  seedPr(store, '101', 2152, 'Fix benchmark prompt loader', { lastSeen: '2026-11-20T12:00:00.000Z' });
+  store.run(
+    `INSERT INTO tasks(id,repository_id,kind,status,error_code,summary,input,result,object_number,created_at,updated_at)
+     VALUES('t-iss-2142','101','task.request','retry_wait','manager_deferred','处理 Issue #2142 并跟进 PR #2152',?,?,2142,'2026-11-20T10:00:00.000Z','2026-11-20T12:05:00.000Z')`,
+    JSON.stringify({ target: { type: 'issue', number: 2142 }, intent: 'development' }),
+    JSON.stringify({ pr_number: 2152, pr_url: 'https://github.com/org/repo/pull/2152' }),
+  );
+  store.run('INSERT INTO task_write_grants VALUES(?,?,1,?)', 't-iss-2142', JSON.stringify(['pull_request']), '2026-11-20T10:00:00.000Z');
+  store.run(
+    `INSERT INTO bot_pull_requests(repository_id,number,pr_id,author_id,head_repository_id,branch,sha,source_task_id,revisions)
+     VALUES('101',2152,'pr-2152','999','101','bot/issue-2142',?,'t-iss-2142',0)`,
+    sha2152,
+  );
+  store.run(
+    `INSERT INTO commit_checks(repository_id,head_sha,check_key,name,status,conclusion,details_url,updated_at) VALUES
+      ('101',?,'ci:build','build','completed','success','https://github.com/org/repo/runs/100','2026-11-20T12:01:00.000Z'),
+      ('101',?,'ci:l1','L1 (static checks)','completed','failure','https://github.com/org/repo/runs/101','2026-11-20T12:01:00.000Z'),
+      ('101',?,'ci:gate','merge-gate','completed','failure','https://github.com/org/repo/runs/102','2026-11-20T12:01:00.000Z'),
+      ('101',?,'ci:main','CI','completed','failure','https://github.com/org/repo/runs/103','2026-11-20T12:01:00.000Z')`,
+    sha2152, sha2152, sha2152, sha2152,
+  );
+  store.run(
+    `INSERT INTO dispatch_threads(thread_key,repository_id,object_type,object_number,messages,summary,active_task_id,updated_at)
+     VALUES('101:issue:2142','101','issue',2142,'[]','Issue #2142 与 PR #2152 正在第 2 轮跟进','t-iss-2142','2026-11-20T12:05:00.000Z')`,
+  );
+
+  // #2153: freshly opened Bot PR (pr_opened, revisions=0, green CI, no review, no filter) -> pending with accurate initial-PR copy
+  seedPr(store, '101', 2153, 'Add telemetry metrics', { lastSeen: '2026-11-20T11:50:00.000Z' });
+  store.run(
+    `INSERT INTO tasks(id,repository_id,kind,status,summary,result,object_number,created_at,updated_at)
+     VALUES('t-iss-2143','101','development.issue','pr_opened','开发 Issue #2143',?,2143,'2026-11-20T11:30:00.000Z','2026-11-20T11:50:00.000Z')`,
+    JSON.stringify({ pr_number: 2153 }),
+  );
+  store.run(
+    `INSERT INTO bot_pull_requests(repository_id,number,pr_id,author_id,head_repository_id,branch,sha,source_task_id,revisions)
+     VALUES('101',2153,'pr-2153','999','101','bot/issue-2143',?,'t-iss-2143',0)`,
+    sha2153,
+  );
+  store.run(
+    `INSERT INTO commit_checks(repository_id,head_sha,check_key,name,status,conclusion,details_url,updated_at)
+     VALUES('101',?,'ci:unit','unit','completed','success','https://github.com/org/repo/runs/110','2026-11-20T11:51:00.000Z')`,
+    sha2153,
+  );
+
+  // #2154: freshly opened Bot PR with filtered intake dispatch -> preserves filter reason
+  seedPr(store, '101', 2154, 'Filtered initial bot PR', { lastSeen: '2026-11-20T11:40:00.000Z' });
+  store.run(
+    `INSERT INTO tasks(id,repository_id,kind,status,summary,result,object_number,created_at,updated_at)
+     VALUES('t-iss-2144','101','development.issue','pr_opened','开发 Issue #2144',?,2144,'2026-11-20T11:20:00.000Z','2026-11-20T11:40:00.000Z')`,
+    JSON.stringify({ pr_number: 2154 }),
+  );
+  store.run(
+    `INSERT INTO bot_pull_requests(repository_id,number,pr_id,author_id,head_repository_id,branch,sha,source_task_id,revisions)
+     VALUES('101',2154,'pr-2154','999','101','bot/issue-2144',?,'t-iss-2144',0)`,
+    sha2154,
+  );
+  store.run(
+    `INSERT INTO dispatch_events(id,repository_id,event_key,type,source,object_type,object_number,summary,facts,options,state,decision,reason,created_at,decided_at)
+     VALUES('ev-2154','101','k-2154','pull_request.opened','github','pr',2154,'PR #2154 opened','{}','[]','filtered','ignore','规则跳过自动检视','2026-11-20T11:41:00.000Z','2026-11-20T11:41:00.000Z')`,
+  );
+
+  // #2155: standalone/scheduled Bot PR whose source_task_id is NOT in board_issue_tasks
+  seedPr(store, '101', 2155, 'Nightly dependency bump', { lastSeen: '2026-11-20T11:30:00.000Z' });
+  store.run(
+    `INSERT INTO tasks(id,repository_id,kind,status,summary,input,created_at,updated_at)
+     VALUES('t-sched-2155','101','task.request','implementing','定时修复依赖 PR #2155',?,'2026-11-20T11:00:00.000Z','2026-11-20T12:04:00.000Z')`,
+    JSON.stringify({ request: 'Nightly fix' }),
+  );
+  store.run(
+    `INSERT INTO bot_pull_requests(repository_id,number,pr_id,author_id,head_repository_id,branch,sha,source_task_id,revisions)
+     VALUES('101',2155,'pr-2155','999','101','bot/nightly-2155',?,'t-sched-2155',0)`,
+    sha2155,
+  );
+  store.run(
+    `INSERT INTO commit_checks(repository_id,head_sha,check_key,name,status,conclusion,details_url,updated_at)
+     VALUES('101',?,'ci:lint','lint','completed','failure','https://github.com/org/repo/runs/120','2026-11-20T12:02:00.000Z')`,
+    sha2155,
+  );
+
+  const list1 = await admin('/api/board/prs?repository_id=101');
+  assert.equal(list1.status, 200);
+  const byNum1 = new Map(list1.value.prs.map(p => [p.number, p]));
+
+  assert.equal(byNum1.get(2152).status, 'revising');
+  assert.equal(byNum1.get(2152).development.task_id, 't-iss-2142');
+  assert.equal(byNum1.get(2152).development.status, 'retry_wait');
+  assert.match(byNum1.get(2152).reason, /正在跟进修改 PR.*CI 3 项失败/);
+  assert.deepEqual(byNum1.get(2152).checks.failed_names, ['CI', 'L1 (static checks)', 'merge-gate']);
+  assert.equal(list1.value.counts.revising, 2);
+  assert.equal(list1.value.counts.needs_attention, 0);
+
+  assert.equal(byNum1.get(2153).status, 'pending');
+  assert.match(byNum1.get(2153).reason, /已由 bot 打开 PR，等待检视（CI 1\/1 通过）/);
+  assert.equal(byNum1.get(2154).status, 'pending');
+  assert.equal(byNum1.get(2154).reason, '规则跳过自动检视');
+
+  assert.equal(byNum1.get(2155).status, 'revising');
+  assert.equal(byNum1.get(2155).development.task_id, 't-sched-2155');
+  assert.match(byNum1.get(2155).reason, /正在跟进修改 PR.*CI 1 项失败/);
+
+  // Detail chain for #2152 includes Issue source_task_id and falls back to Issue dispatch thread summary
+  const detail2152 = await admin('/api/board/prs/101/2152');
+  assert.equal(detail2152.status, 200);
+  assert.equal(detail2152.value.pr.status, 'revising');
+  assert.equal(detail2152.value.tasks_total, 1);
+  assert.equal(detail2152.value.tasks_truncated, false);
+  assert.equal(detail2152.value.tasks[0].id, 't-iss-2142');
+  assert.equal(detail2152.value.tasks[0].role_kind, 'development');
+  assert.equal(detail2152.value.thread_summary, 'Issue #2142 与 PR #2152 正在第 2 轮跟进');
+
+  // Detail chain for standalone/scheduled #2155 also includes its source_task_id
+  const detail2155 = await admin('/api/board/prs/101/2155');
+  assert.equal(detail2155.status, 200);
+  assert.equal(detail2155.value.tasks_total, 1);
+  assert.equal(detail2155.value.tasks[0].id, 't-sched-2155');
+  assert.equal(detail2155.value.tasks[0].role_kind, 'development');
+
+  // Transition #2152 source task to blocked (needs_help) -> needs_attention with task failure cause (not generic CI fallback)
+  store.run(
+    `UPDATE tasks SET status='needs_help', error_code='manager_needs_help', updated_at='2026-11-20T12:10:00.000Z' WHERE id='t-iss-2142'`,
+  );
+  const list2 = await admin('/api/board/prs?repository_id=101');
+  const pr2152Blocked = list2.value.prs.find(p => p.number === 2152);
+  assert.equal(pr2152Blocked.status, 'needs_attention');
+  assert.equal(pr2152Blocked.development.status, 'needs_help');
+  assert.doesNotMatch(pr2152Blocked.reason, /必需检查存在/);
+
+  // Transition #2152 source task back to pr_opened while 4 checks remain failed -> needs_attention naming top 3 checks + "等"
+  store.run(
+    `UPDATE tasks SET status='pr_opened', error_code=NULL, updated_at='2026-11-20T12:15:00.000Z' WHERE id='t-iss-2142'`,
+  );
+  store.run(
+    `INSERT INTO commit_checks(repository_id,head_sha,check_key,name,status,conclusion,details_url,updated_at)
+     VALUES('101',?,'ci:zlint','z-lint','completed','failure','https://github.com/org/repo/runs/104','2026-11-20T12:15:00.000Z')`,
+    sha2152,
+  );
+  const list3 = await admin('/api/board/prs?repository_id=101');
+  const pr2152CiFail = list3.value.prs.find(p => p.number === 2152);
+  assert.equal(pr2152CiFail.status, 'needs_attention');
+  assert.equal(pr2152CiFail.checks.failed, 4);
+  assert.deepEqual(pr2152CiFail.checks.failed_names, ['CI', 'L1 (static checks)', 'merge-gate', 'z-lint']);
+  assert.match(pr2152CiFail.reason, /必需检查存在 4 项失败（共 5 项）：CI、L1 \(static checks\)、merge-gate 等/);
 });

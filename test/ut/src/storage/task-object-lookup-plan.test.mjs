@@ -190,19 +190,37 @@ test('boardIssueDetail and boardPrDetail read an object’s tasks through board_
   store.transaction(() => {
     store.run("INSERT INTO board_objects(repository_id,object_type,object_number,title,github_state,draft,last_seen) VALUES('r1','issue',4277,'Issue 4277','open',NULL,?)", at(1000));
     store.run("INSERT INTO board_objects(repository_id,object_type,object_number,title,github_state,draft,last_seen) VALUES('r1','pr',4288,'PR 4288','open',0,?)", at(1001));
+    store.run("INSERT INTO board_objects(repository_id,object_type,object_number,title,github_state,draft,last_seen) VALUES('r1','pr',4289,'Bot PR 4289','open',0,?)", at(1002));
     task('issue-4277-t1', { kind: 'review.issue', number: 4277, created: 1002 });
+    task('issue-4277-dev', { kind: 'development.issue', number: 4277, status: 'retry_wait', created: 1003, updated: 1010 });
     task('pr-4288-t1', { kind: 'review.pr', number: 4288, created: 1003 });
+    task('pr-4289-rev', { kind: 'review.pr', number: 4289, created: 1004, updated: 1005 });
+    store.run(
+      "INSERT INTO bot_pull_requests(repository_id,number,pr_id,author_id,head_repository_id,branch,sha,source_task_id,revisions) VALUES('r1',4289,'PR_4289','99','r1','bot/issue-4277',?,'issue-4277-dev',0)",
+      'b'.repeat(40),
+    );
   });
   const admin = { id: 'admin', role: 'super_admin', repositories: [] };
   const { result: issueRes, seen: issueSeen } = statements(() => boardIssueDetail(store, admin, 'r1', 4277));
   const { result: prRes, seen: prSeen } = statements(() => boardPrDetail(store, admin, 'r1', 4288));
-  assert.equal(issueRes.tasks_total, 1);
+  const { result: botPrRes, seen: botPrSeen } = statements(() => boardPrDetail(store, admin, 'r1', 4289));
+  assert.equal(issueRes.tasks_total, 2);
   assert.equal(prRes.tasks_total, 1);
+  assert.equal(botPrRes.tasks_total, 2);
+  assert.deepEqual(botPrRes.tasks.map(row => row.id), ['issue-4277-dev', 'pr-4289-rev']);
+  assert.equal(botPrRes.pr.status, 'revising');
 
-  const reads = byNumber([...issueSeen, ...prSeen]);
-  assert.ok(reads.length >= 4, `expected count and list queries for both issue and PR details, got ${reads.length}`);
+  const reads = byNumber([...issueSeen, ...prSeen, ...botPrSeen]);
+  assert.ok(reads.length >= 6, `expected count and list queries for issue and PR details, got ${reads.length}`);
   for (const statement of reads) {
     assert.match(plan(statement), objectIndex, `${statement.sql}\n${plan(statement)}`);
+    assert.doesNotMatch(plan(statement), repositoryWalk, `${statement.sql}\n${plan(statement)}`);
+  }
+
+  const pkReads = botPrSeen.filter(({ sql }) => /\bFROM tasks\b/.test(sql) && /\bWHERE id(?:=\?| IN \()/.test(sql));
+  assert.ok(pkReads.length >= 1, `expected PK lookup for Bot PR source_task_id`);
+  for (const statement of pkReads) {
+    assert.match(plan(statement), /SEARCH tasks USING (?:COVERING )?INDEX sqlite_autoindex_tasks_1 \(id=\?\)/, `${statement.sql}\n${plan(statement)}`);
     assert.doesNotMatch(plan(statement), repositoryWalk, `${statement.sql}\n${plan(statement)}`);
   }
 });
