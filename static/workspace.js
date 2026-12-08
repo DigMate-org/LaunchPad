@@ -489,7 +489,9 @@ function renderWorkbenchPrRow(item, { expanded, detail, loading, err, onToggle }
     const c = item.checks;
     const cls = c.failed > 0 ? 'check-pill-fail' : c.running > 0 ? 'check-pill-running' : 'check-pill-pass';
     const txt = c.failed > 0 ? `CI ${c.failed} 失败` : c.running > 0 ? 'CI 运行中' : `CI ${c.passed}/${c.total} ✓`;
-    sub.append(element('span', txt, `task-check-pill ${cls}`));
+    const pill = element('span', txt, `task-check-pill ${cls}`);
+    if (c.failed > 0 && Array.isArray(c.failed_names) && c.failed_names.length) pill.title = `失败检查：${c.failed_names.join('、')}`;
+    sub.append(pill);
   }
   if (sub.childElementCount) infoCol.append(sub);
 
