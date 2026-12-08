@@ -190,13 +190,33 @@ export function resetGithubPacingConfig(): void {
   globalConfig = initialGithubPacingConfig();
 }
 
-function isGraphqlMutation(body: unknown): boolean {
-  if (!body || typeof body !== 'object') return false;
+function graphqlNeedsWriteLane(body: unknown): boolean {
+  if (!body || typeof body !== 'object') return true;
   const query = typeof (body as any).query === 'string' ? (body as any).query : '';
-  if (!query) return false;
-  // Strip leading comments (`# ...`) and whitespace before inspecting operation keyword.
-  const stripped = query.replace(/^(?:\s|#[^\n]*\n?)*/g, '');
-  return /^mutation\b/i.test(stripped);
+  // Inspect every definition: fragments may precede operations, and operationName can select a later mutation.
+  // Mixed documents are conservatively writes even when a query is selected. Names, comments and string contents
+  // are not operation keywords. This small lexer only classifies; GitHub still validates the GraphQL document.
+  const tokens = /(#[^\r\n]*|[\s,\uFEFF]+)|("""(?:\\"""|(?!""")[\s\S])*"""|"(?:\\[^\r\n]|[^"\\\r\n])*")|([_A-Za-z][_0-9A-Za-z]*)|([\s\S])/g;
+  let definition = true, braces = 0, parentheses = 0, hasQuery = false;
+  for (const match of query.matchAll(tokens)) {
+    if (match[1]) continue;
+    const token = match[0];
+    if (definition) {
+      if (!['query', 'fragment', '{'].includes(token)) return true;
+      hasQuery ||= token !== 'fragment';
+      definition = false;
+    }
+    if (match[2] || match[3]) continue;
+    if (token === '"') return true; // Unclosed or malformed string: never assume read-only.
+    if (token === '(') parentheses++;
+    else if (token === ')') { if (--parentheses < 0) return true; }
+    else if (token === '{') braces++;
+    else if (token === '}') {
+      if (--braces < 0) return true;
+      if (!braces && !parentheses) definition = true;
+    }
+  }
+  return !hasQuery || !definition || braces !== 0 || parentheses !== 0;
 }
 
 /** Classifies a GitHub REST or GraphQL request into read/write pacing lanes and point weight. */
@@ -213,7 +233,7 @@ export function classifyGithubRequest(method: string, path: string, body?: unkno
     return { lane: 'read', points: 1, countTowardsWriteCaps: false, resource: 'core' };
   }
   if (cleanPath === '/graphql') {
-    if (isGraphqlMutation(body)) {
+    if (graphqlNeedsWriteLane(body)) {
       return { lane: 'write', points: 5, countTowardsWriteCaps: true, resource: 'graphql' };
     }
     return { lane: 'read', points: 1, countTowardsWriteCaps: false, resource: 'graphql' };

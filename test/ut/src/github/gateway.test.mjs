@@ -228,6 +228,15 @@ test('openGithubApiProxy enforces token isolation, read-only & repo scope, Link 
   assert.equal((await fetch(`${proxy.url}/repos/octo/hello/issues`, { method: 'POST', headers: auth, body: JSON.stringify({ title: 'x' }) })).status, 403);
   assert.equal((await fetch(`${proxy.url}/repos/octo/hello/issues/1`, { method: 'PATCH', headers: auth, body: '{}' })).status, 403);
   assert.equal((await fetch(`${proxy.url}/graphql`, { method: 'POST', headers: auth, body: JSON.stringify({ query: 'mutation { addComment(input:{}) { clientMutationId } }' }) })).status, 403);
+  for (const query of [
+    'fragment Result on AddCommentPayload { clientMutationId } mutation Write { addComment(input:{}) { ...Result } }',
+    'query Read { viewer { login } } mutation Write { addComment(input:{}) { clientMutationId } }',
+    ', mutation Write { addComment(input:{}) { clientMutationId } }',
+  ]) {
+    const response = await fetch(`${proxy.url}/graphql`, { method: 'POST', headers: auth, body: JSON.stringify({ query, operationName: 'Write' }) });
+    assert.equal(response.status, 403, 'mutations must be rejected regardless of definition order or ignored tokens');
+    assert.equal((await response.json()).error, 'github_proxy_write_forbidden');
+  }
 
   // 3. Repository scope enforcement blocks other repos, /app, and unscoped /search.
   assert.equal((await fetch(`${proxy.url}/repos/evil/other/issues`, { headers: auth })).status, 403);
