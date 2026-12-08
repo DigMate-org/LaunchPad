@@ -29,15 +29,33 @@ const issues = (list: { installation: string | null; code: string }[]): string |
 // A write or Feishu turn whose proof is pending does not repeat a check that failed this recently.
 const retryPause = 60_000;
 
+function isSuperAdmin(store: Store, principal: string): boolean {
+  return !!store.get("SELECT 1 FROM principals p JOIN users u ON u.id=p.user_id WHERE p.id=? AND u.role='super_admin'", principal);
+}
+
 /**
- * Platform super administrators and principals holding explicit delegation are never verified on GitHub (#708): their
- * access does not depend on it, and they receive no GitHub-derived grants. A project administrator's delegation (#847) is
- * not that kind: it adds to what GitHub gives its holder, so they keep being checked.
+ * Principals holding independent explicit delegation (manual assignments or super-admin console delegations)
+ * receive no GitHub-derived grants (#708). A project administrator's delegation (#847) adds to what GitHub gives
+ * its holder, so they keep deriving from GitHub.
+ *
+ * Platform super administrators with a bound GitHub identity still derive their real organization/repository grants
+ * from the local member cache: their platform role covers the console and platform-wide Feishu apps, while
+ * organization-owned Feishu apps (#424) strip `platform` grants via `confineActor` and rely on tenant-scoped grants.
  */
-export function verificationExempt(store: Store, principal: string): boolean {
-  return !!store.get("SELECT 1 FROM principals p JOIN users u ON u.id=p.user_id WHERE p.id=? AND u.role='super_admin'", principal) ||
+export function derivedGrantsExempt(store: Store, principal: string): boolean {
+  return !isSuperAdmin(store, principal) &&
     !!store.get(`SELECT 1 FROM scoped_grants WHERE principal_id=? AND source='explicit_delegation' AND policy<>'project_delegation' AND revoked_at IS NULL
       AND (expires_at IS NULL OR expires_at>?) LIMIT 1`, principal, Date.now());
+}
+
+/**
+ * Platform super administrators and principals holding independent explicit delegation are never forced through
+ * blocking GitHub OAuth checks on unconfined console writes or platform-wide logins (#708): their platform access
+ * does not depend on GitHub. A project administrator's delegation (#847) is not that kind, so its holder keeps being
+ * checked.
+ */
+export function verificationExempt(store: Store, principal: string): boolean {
+  return isSuperAdmin(store, principal) || derivedGrantsExempt(store, principal);
 }
 
 /** Whether every active installation and present repository has completed its initial local member-cache sync (#1158). */
@@ -259,7 +277,7 @@ export class GitHubIdentity implements InstallationIdentity {
       else this.store.run('UPDATE external_identities SET display_name=?,verification_issues=NULL WHERE id=?', login, id);
       this.saveToken(id, token, now); this.store.audit(principal, 'github.authorized', id);
 
-      if (verificationExempt(this.store, principal)) {
+      if (derivedGrantsExempt(this.store, principal)) {
         this.dropDerived(principal);
         return { principal_id: principal, identity_id: id, setup_state: row.setup_state as string | null, warm: true };
       }
@@ -286,7 +304,7 @@ export class GitHubIdentity implements InstallationIdentity {
     const previous = this.refreshing.get(principal);
     const promise = (async () => {
       if (previous) await previous.catch(() => {});
-      if (verificationExempt(this.store, principal)) { this.dropDerived(principal); return; }
+      if (derivedGrantsExempt(this.store, principal)) { this.dropDerived(principal); return; }
       const pending = installationsNeedingMemberSync(this.store, Date.now());
       if (pending.length && this.rateLimitedUntil <= Date.now()) {
         const progress = { checked: 0, total: pending.length };
@@ -325,7 +343,7 @@ export class GitHubIdentity implements InstallationIdentity {
 
   /** Reconciles one principal's derived grants synchronously from the local member cache when warm (#1158). */
   syncPrincipalFromCache(principal: string): void {
-    if (verificationExempt(this.store, principal)) { this.dropDerived(principal); return; }
+    if (derivedGrantsExempt(this.store, principal)) { this.dropDerived(principal); return; }
     if (!memberCacheWarm(this.store, principal)) return;
     const identity = this.store.get("SELECT status,credentials FROM external_identities WHERE principal_id=? AND provider='github' AND status='active'", principal);
     if (!identity?.credentials) return;
@@ -476,11 +494,11 @@ export class GitHubIdentity implements InstallationIdentity {
     }
   }
 
-  refresh(principal: string): Promise<void> {
+  refresh(principal: string, options?: { confined?: boolean }): Promise<void> {
     const previous = this.refreshing.get(principal);
     const promise = (async () => {
       if (previous) await previous.catch(() => {});
-      for (let attempt = 0; attempt < 5; attempt++) if (await this.verifyPermissions(principal, false) === 'done') return;
+      for (let attempt = 0; attempt < 5; attempt++) if (await this.verifyPermissions(principal, false, options) === 'done') return;
     })().finally(() => {
       this.finished.set(principal, Date.now());
       if (this.refreshing.get(principal) === promise) { this.refreshing.delete(principal); this.progress.delete(principal); }
@@ -497,25 +515,25 @@ export class GitHubIdentity implements InstallationIdentity {
    * Joins a check already in flight, else starts one. Used when a principal's identity or derived grants were left
    * pending verification (for example after a login configuration update, a cold start, or an invalidated grant).
    */
-  renew(principal: string): Promise<void> {
+  renew(principal: string, options?: { confined?: boolean }): Promise<void> {
     const inflight = this.refreshing.get(principal); if (inflight) return inflight;
-    if (!verificationExempt(this.store, principal))
+    if (!(options?.confined ? derivedGrantsExempt(this.store, principal) : verificationExempt(this.store, principal)))
       this.store.run("UPDATE external_identities SET status='active' WHERE principal_id=? AND provider='github' AND status='pending_verification' AND credentials IS NOT NULL", principal);
-    return this.refresh(principal);
+    return this.refresh(principal, options);
   }
 
   /**
    * Daily writes and Feishu turns read valid cached grants directly without hitting GitHub (#1158). Only when the
    * principal's identity/grants are pending verification or the member cache is still cold does it reconcile once.
    */
-  async renewIfLapsed(principal: string): Promise<boolean> {
-    if (!this.lapsed(principal)) return false;
-    await this.renew(principal); return true;
+  async renewIfLapsed(principal: string, options?: { confined?: boolean }): Promise<boolean> {
+    if (!this.lapsed(principal, options)) return false;
+    await this.renew(principal, options); return true;
   }
 
   /** Whether `renewIfLapsed` needs to reconcile now (or join an in-flight check). False in normal warm-cache operation (#1158). */
-  lapsed(principal: string): boolean {
-    if (verificationExempt(this.store, principal)) return false;
+  lapsed(principal: string, options?: { confined?: boolean }): boolean {
+    if (options?.confined ? derivedGrantsExempt(this.store, principal) : verificationExempt(this.store, principal)) return false;
     const identity = this.store.get(`SELECT status,verified_at FROM external_identities WHERE principal_id=? AND provider='github'
       AND status IN ('active','pending_verification') AND credentials IS NOT NULL`, principal), now = Date.now();
     if (!identity) return false;
@@ -530,8 +548,9 @@ export class GitHubIdentity implements InstallationIdentity {
     return true;
   }
 
-  private async verifyPermissions(principal: string, checkAll: boolean): Promise<'done' | 'retry'> {
-    if (verificationExempt(this.store, principal)) { this.dropDerived(principal); return 'done'; }
+  private async verifyPermissions(principal: string, checkAll: boolean, options?: { confined?: boolean }): Promise<'done' | 'retry'> {
+    if (derivedGrantsExempt(this.store, principal)) { this.dropDerived(principal); return 'done'; }
+    if (!options?.confined && verificationExempt(this.store, principal)) return 'done';
     const identity = this.store.get("SELECT * FROM external_identities WHERE principal_id=? AND provider='github' AND status='active'", principal);
     if (!identity?.credentials) return 'done';
     const startRevision = revision(this.store, principal);
@@ -599,7 +618,7 @@ export class GitHubIdentity implements InstallationIdentity {
 
   private reconcilePrincipalInTransaction(principal: string, options: { login?: string; verifiedAt?: number; fromUserCheck: boolean }): void {
     const now = Date.now();
-    if (verificationExempt(this.store, principal)) {
+    if (derivedGrantsExempt(this.store, principal)) {
       const before = activeScopes(this.store, principal);
       this.store.run("UPDATE scoped_grants SET revoked_at=? WHERE principal_id=? AND source='github_derived' AND revoked_at IS NULL", now, principal);
       if (options.login) this.store.run("UPDATE external_identities SET display_name=?,verification_issues=NULL WHERE principal_id=? AND provider='github' AND status<>'revoked'", options.login, principal);
@@ -835,7 +854,7 @@ export class GitHubIdentity implements InstallationIdentity {
   async reverify(principal: string): Promise<string | undefined> {
     const status = () => this.store.get("SELECT status FROM external_identities WHERE principal_id=? AND provider='github' ORDER BY verified_at DESC", principal)?.status as string | undefined;
     // Never sent to GitHub: the check only drops leftover derived grants.
-    if (verificationExempt(this.store, principal)) { this.dropDerived(principal); return status(); }
+    if (derivedGrantsExempt(this.store, principal)) { this.dropDerived(principal); return status(); }
     this.store.run("UPDATE external_identities SET status='active' WHERE principal_id=? AND provider='github' AND status='pending_verification' AND credentials IS NOT NULL", principal);
     const identity = this.store.get("SELECT * FROM external_identities WHERE principal_id=? AND provider='github' AND status='active' AND credentials IS NOT NULL", principal);
     if (!identity) return status();

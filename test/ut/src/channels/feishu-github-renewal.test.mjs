@@ -2,9 +2,10 @@
 // GitHub, Feishu and the model are local protocol fixtures.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { githubChannelFixture as fixture, post, finished, until, inGroup, boundGroup, privateChat, repositoryAssistant, scriptedModel } from '../../../fixtures/channel-fixture.mjs';
+import { githubChannelFixture as fixture, post, finished, until, inGroup, boundGroup, privateChat, repositoryAssistant, scriptedModel, envelope } from '../../../fixtures/channel-fixture.mjs';
 import { GitHubRefresh } from '../../../../dist/identity/github-refresh.js';
-import { listEffectiveScopes, resolvePrincipalActor } from '../../../../dist/identity/authorization.js';
+import { authorize, listEffectiveScopes, resolvePrincipalActor } from '../../../../dist/identity/authorization.js';
+import { derivedGrantsExempt, verificationExempt } from '../../../../dist/identity/github.js';
 
 const say = (res, content) => { res.setHeader('Content-Type', 'application/json'); res.end(JSON.stringify({ choices: [{ message: { role: 'assistant', content } }], usage: { prompt_tokens: 12, completion_tokens: 4 } })); };
 const usable = (h, p) => listEffectiveScopes(h.store, p).filter(g => g.source === 'github_derived' && g.state === 'active');
@@ -99,4 +100,74 @@ test('a group binding disabled while its grantor is checked gets no paused-scope
   await f.sent('本群助手的配置或来源消息刚刚变化');
   assert.ok(!JSON.stringify(f.wire.sent).includes('暂停使用'), 'no notice explaining a binding that is gone');
   assert.equal(f.requests.length, requests, 'no model call');
+});
+
+test('a super administrator with a bound GitHub identity acts through an organization app with only their real GitHub grants there (#424)', async t => {
+  const f = await fixture(t), { h, id, service } = f;
+  // Make the connector an organization-owned Feishu app for tenant github.com:10, and move repo 201 to another tenant.
+  h.store.run("UPDATE installed_repositories SET owner_id='20',owner_login='second-fixture' WHERE repository_id='201'");
+  h.store.run("UPDATE channel_connectors SET owner_tenant='github.com:10' WHERE id=?", id);
+
+  // Enroll a maintainer of repo 101, promote them to super_admin, and clear their derived grants to simulate an upgraded DB
+  // whose member cache is already warm before the first background round finishes.
+  Object.assign(f.github.state, { owner: false, permission: 'maintain' });
+  const superAdmin = await f.person(60, 'org-maintainer-sa', 'ou_org_sa');
+  h.store.run("UPDATE users SET role='super_admin' WHERE id=?", superAdmin);
+  h.store.run("UPDATE scoped_grants SET revoked_at=? WHERE principal_id=? AND source='github_derived'", Date.now(), superAdmin);
+  assert.equal(verificationExempt(h.store, superAdmin), true);
+  assert.equal(derivedGrantsExempt(h.store, superAdmin), false);
+  assert.deepEqual(usable(h, superAdmin), []);
+
+  // Messaging the org-owned app reconciles synchronously from the warm local cache (0 /user calls) instead of failing with
+  // channel_application_tenant_forbidden, while keeping platform authority stripped via confineActor.
+  f.modelState.respond = async (_body, res) => say(res, '你在本组织可访问 101。');
+  const readsBeforeWarm = f.reads(60);
+  const warmTurn = await f.privately('ou_org_sa', '查看本组织项目');
+  assert.equal(warmTurn.state, 'completed', warmTurn.error);
+  await f.sent('你在本组织可访问 101。');
+  assert.equal(f.reads(60), readsBeforeWarm, 'warm member cache needs no /user call');
+  assert.ok(usable(h, superAdmin).some(g => g.project_id === '101' && g.role === 'project_member'));
+
+  const confinedActor = await service.actor(service.adapter(service.connector(id)).normalize(envelope('查看本组织项目', { sender: { sender_id: { open_id: 'ou_org_sa' } } })));
+  assert.equal(confinedActor.tenant_id, 'github.com:10');
+  assert.equal(service.management.service.user(confinedActor).role, 'project_admin');
+  authorize(confinedActor, 'tasks.read', { project_id: '101' });
+  authorize(confinedActor, 'tasks.write', { project_id: '101' });
+  assert.throws(() => authorize(confinedActor, 'config.write', { project_id: '101' }), /capability_forbidden/);
+  assert.throws(() => authorize(confinedActor, 'platform.manage'), /capability_forbidden/);
+  assert.throws(() => authorize(confinedActor, 'tasks.read', { project_id: '201' }), /tenant_forbidden/);
+
+  // Lapsed proof: unconfined console checks stay exempt, while confined org-app turns renew once on demand.
+  lapse(h, superAdmin);
+  assert.equal(f.identity().lapsed(superAdmin), false);
+  assert.equal(f.identity().lapsed(superAdmin, { confined: true }), true);
+  const readsBeforeRenew = f.reads(60);
+  f.modelState.respond = async (_body, res) => say(res, '已重新核验本组织权限。');
+  const renewedTurn = await f.privately('ou_org_sa', '再查一次');
+  assert.equal(renewedTurn.state, 'completed', renewedTurn.error);
+  await f.sent('已重新核验本组织权限。');
+  assert.equal(f.reads(60) - readsBeforeRenew, 1, 'confined org-app turn renews lapsed super_admin proof once');
+
+  // If GitHub revokes a super_admin's OAuth authorization (401), the org-owned app asks for reauthorization while unconfined
+  // platform super_admin authority remains intact (use a second super_admin so the 60s renewal cooldown from above does not skip).
+  const revokedSuperAdmin = await f.person(61, 'org-revoked-sa', 'ou_org_sa_revoked');
+  h.store.run("UPDATE users SET role='super_admin' WHERE id=?", revokedSuperAdmin);
+  lapse(h, revokedSuperAdmin);
+  f.github.state.failure = 401;
+  const reauthTurn = await f.privately('ou_org_sa_revoked', '再次查询');
+  assert.equal(reauthTurn.state, 'failed');
+  assert.equal(reauthTurn.error, 'github_reauthorization_required');
+  await f.sent('请登录控制台并用 GitHub 重新登录');
+  authorize(resolvePrincipalActor(h.store, revokedSuperAdmin, null), 'platform.manage');
+
+  // Once the super_admin has no GitHub access in this organization, the org-owned app still rejects them with
+  // channel_application_tenant_forbidden — platform authority never leaks through an organization app.
+  f.github.state.failure = 0;
+  Object.assign(f.github.state, { owner: false, permission: 'none' });
+  await new GitHubRefresh(h.store, f.identity, { stagger: 0 }).run();
+  assert.deepEqual(usable(h, superAdmin), []);
+  const denied = await f.privately('ou_org_sa', '还查得到吗');
+  assert.equal(denied.state, 'failed');
+  assert.equal(denied.error, 'channel_application_tenant_forbidden');
+  await f.sent('属于一个 GitHub 组织');
 });
