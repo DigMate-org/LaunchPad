@@ -1003,3 +1003,74 @@ test('a fixture project effective config still fits in one management tool resul
   assert.ok(margin >= 256, `get_effective_config has only ${margin} bytes of headroom under the 256 KiB tool budget (${bytes} bytes used). Reduce Manager section volume or truncate large sections before this query grows past the budget; do not paginate get_effective_config.`);
 });
 
+test('parked manager.check tasks do not cause overlap skips, and stalled prior tasks are superseded when the next cycle dispatches', async t => {
+  const f = await fixture(t), store = f.h.store;
+  await f.admin('/api/repositories/101/policy', 'PATCH', { enabled: true });
+  configureDispatch(context => scheduledCheckDecision(context) ?? ruleDecider(context));
+  t.after(() => configureDispatch(ruleDecider));
+  const plan = await f.create(f.plan({
+    name: '夜间 CI 巡检', workflow: 'manager.check', misfire: 'once', grace_ms: 86400000,
+    start_at: f.now() + 60000, interval_ms: 60000,
+    parameters: { instruction: 'Check nightly workflow run.', file_issues: false },
+  }));
+
+  const triggerNext = () => {
+    f.advance(60000);
+    f.worker.produce();
+    const claim = f.worker.claimOccurrence();
+    assert.ok(claim, 'occurrence should be claimable when prior task is parked');
+    f.worker.dispatch(claim);
+    const event = store.get('SELECT result FROM dispatch_events WHERE event_key=?', '101:schedule.due:' + claim.id);
+    return { occId: claim.id, taskId: JSON.parse(event.result).created[0] };
+  };
+
+  // 1. First scheduled run stalls in waiting_permission (e.g., GitHub 403) with an open permission wait.
+  const first = triggerNext();
+  store.run("UPDATE tasks SET status='waiting_permission', error_code='github_permission_403' WHERE id=?", first.taskId);
+  store.run("INSERT INTO task_permission_waits(task_id,write,missing,created_at) VALUES(?,'github','actions:write',?)", first.taskId, new Date(f.now()).toISOString());
+  assert.equal(f.worker.service.busyManagerCheck(plan.id, '101'), false, 'waiting_permission must not count as busy');
+
+  // 2. Next scheduled tick runs normally without overlap and supersedes the stalled waiting_permission task.
+  const second = triggerNext();
+  assert.equal(store.get("SELECT count(*) n FROM schedule_occurrences WHERE schedule_id=? AND reason='overlap'", plan.id).n, 0);
+  const firstAfter = store.get('SELECT status, error_code FROM tasks WHERE id=?', first.taskId);
+  assert.equal(firstAfter.status, 'cancelled');
+  assert.equal(firstAfter.error_code, 'obsolete_superseded');
+  assert.equal(store.get('SELECT 1 FROM task_permission_waits WHERE task_id=?', first.taskId), undefined, 'permission wait trigger cleared row');
+  const obsoleteLog = store.get("SELECT content FROM task_logs WHERE task_id=? ORDER BY rowid DESC LIMIT 1", first.taskId);
+  assert.equal(JSON.parse(obsoleteLog.content).type, 'obsolete');
+  const obsoleteHistory = store.get("SELECT data FROM task_history WHERE task_id=? AND type='obsolete_dismissed' ORDER BY id DESC LIMIT 1", first.taskId);
+  assert.equal(JSON.parse(obsoleteHistory.data).previous_status, 'waiting_permission');
+  assert.equal(JSON.parse(obsoleteHistory.data).newer_occurrence_id, second.occId);
+
+  // 3. Stalled waiting_configuration, waiting_environment, needs_help, and needs_replan also unblock and supersede.
+  let current = second;
+  for (const stalledStatus of ['waiting_configuration', 'waiting_environment', 'needs_help', 'needs_replan']) {
+    store.run('UPDATE tasks SET status=?, error_code=? WHERE id=?', stalledStatus, 'test_' + stalledStatus, current.taskId);
+    assert.equal(f.worker.service.busyManagerCheck(plan.id, '101'), false, `${stalledStatus} must not count as busy`);
+    const next = triggerNext();
+    const prevAfter = store.get('SELECT status, error_code FROM tasks WHERE id=?', current.taskId);
+    assert.equal(prevAfter.status, 'cancelled', `${stalledStatus} should be superseded`);
+    assert.equal(prevAfter.error_code, 'obsolete_superseded');
+    current = next;
+  }
+
+  // 4. paused and waiting_publication do not block future ticks, and are preserved untouched for humans.
+  for (const preservedStatus of ['paused', 'waiting_publication']) {
+    store.run('UPDATE tasks SET status=? WHERE id=?', preservedStatus, current.taskId);
+    assert.equal(f.worker.service.busyManagerCheck(plan.id, '101'), false, `${preservedStatus} must not block future ticks`);
+    const next = triggerNext();
+    assert.equal(store.get('SELECT status FROM tasks WHERE id=?', current.taskId).status, preservedStatus, `${preservedStatus} stays untouched in 待处理`);
+    current = next;
+  }
+
+  // 5. Truly active / runtime-waiting states still block as overlap (and reject run-now with 409).
+  for (const activeStatus of ['queued', 'running', 'retry_wait', 'waiting_event', 'waiting_coordination']) {
+    store.run('UPDATE tasks SET status=? WHERE id=?', activeStatus, current.taskId);
+    assert.equal(f.worker.service.busyManagerCheck(plan.id, '101'), true, `${activeStatus} must still count as busy`);
+  }
+  const runNow = await command(f, 'schedule.run-now', { id: plan.id, revision: plan.revision });
+  assert.equal(runNow.value.result?.error || runNow.value.error, 'schedule_occurrence_in_progress');
+});
+
+
