@@ -39,6 +39,7 @@ flowchart LR
 ## 2. 数据库压缩、按天回收与剩余空间保护
 
 - **WAL 参数、压缩与每日定时低频磁盘扫描（`src/storage/database.ts`、`manager/compaction.mjs`、`manager/storage-schedule.mjs`、`src/app/storage.ts`、`manager/projects.mjs`）**：控制面与 manager 的文件型 SQLite 连接均采用 `journal_mode=WAL`、`synchronous=NORMAL`（WAL 推荐配置，可通过 `BOT_SQLITE_SYNCHRONOUS=FULL` 切换为严格逐提交刷盘）、`wal_autocheckpoint=4000`、`journal_size_limit=512 MiB` 及更大页缓存（控制面 `cache_size=-65536` / 64 MiB、只读 worker 与 manager `-32768` / 32 MiB）；启动前若空闲页 > 30% 且 > 1 GiB 且磁盘余量充足，自动执行 `VACUUM INTO` 切换为 `auto_vacuum = INCREMENTAL` 并做 `integrity_check` 原子替换；后续后台每 10 分钟分步 `incremental_vacuum` 无停机归还空间。全部三类重型后台盘扫——控制面与 manager 目录占用（`storageFootprint`）、Docker 用量（`/system/df`）与项目工作卷 `storage_scan`（`du -kx --max-depth=2`）——均统一收敛为每 24 小时一次，由 `manager/storage-schedule.mjs` 按可配置本地时间窗口（默认每日 `04:00` `Asia/Shanghai`，触发窗口 2 小时；支持 `BOT_STORAGE_SCAN_TIME` / `BOT_STORAGE_SCAN_TIMEZONE` 环境变量与控制台 `GET/PUT /api/storage/scan-schedule` → `PUT /v1/storage/scan-schedule` 持久化配置）触发；其中 `storage_footprint`、`docker_usage` 与 `computer_storage` 的最近采样时间均持久化于 SQLite，确保白天重启或发版不会重新触发盘扫；窗口内项目工作卷一次仅扫一台容器，优先空闲（`ready`）容器，繁忙（`busy`）容器延后至空闲或错过前一完整日周期后再扫。
+- **控制台存储运维卡片**：`static/settings/page.js` 装配系统运维页。扫描时间、时区和保存状态归 `static/settings/scan-schedule.js`，保留期限与清理记录归 `static/settings/retention.js`。两张卡片按 `static/settings.js` 的清单在同一脚本中加载。
 - **按天数清理**：控制面启动后及每日分批按保留天数清理过期轨迹文件、Webhook 正文、超龄 `commit_checks` 与已结束 `event_subscriptions`；manager 默认每小时清理关闭超过 2 天的重复操作正文（过期后重放返回 `410 operation_result_expired`）。
 - **三层剩余空间保护**：
   1. 低于保留空间（总容量 5% 与 50 GiB 取小）时暂停后台迁移写入并告警；
