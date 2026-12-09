@@ -4,7 +4,7 @@ import { randomBytes } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { Store } from '../../../../dist/storage/database.js';
+import { Store, sqliteSynchronousMode } from '../../../../dist/storage/database.js';
 import { fixtureStore } from '../../../fixtures/database-fixture.mjs';
 
 function databases(t) {
@@ -29,7 +29,7 @@ test('schema fixtures have fresh Store defaults, isolated data and the same dura
   assert.notDeepEqual(first.key, second.key);
   for (const { store } of [fresh, first, second]) {
     assert.equal(store.get('PRAGMA journal_mode').journal_mode, 'wal');
-    assert.equal(store.get('PRAGMA synchronous').synchronous, 2);
+    assert.equal(store.get('PRAGMA synchronous').synchronous, sqliteSynchronousMode() === 'FULL' ? 2 : 1);
     assert.equal(store.get('PRAGMA foreign_keys').foreign_keys, 1);
     assert.deepEqual(store.all('PRAGMA foreign_key_check'), []);
   }
