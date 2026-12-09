@@ -30,9 +30,9 @@ test('scaffold previews without writes and produces a complete Node.js project',
   assert.equal(generated.status, 0, generated.stderr);
   const read = file => readFileSync(join(output, file), 'utf8');
   for (const path of [
-    'AGENTS.md', 'CONTRIBUTING.md', 'docs/README.md', 'docs/design/greeting.md',
+    'AGENTS.md', 'CONTRIBUTING.md', 'docs/README.md', 'docs/design/greeting.md', 'docs/design/ci.md',
     'docs/verification/greeting.md', '.gitignore', '.github/pull_request_template.md',
-    'src/cli.ts', 'test/greeting.test.mjs',
+    'src/cli.ts', 'test/unit/greeting.test.mjs', 'test/integration/cli.test.mjs',
   ]) assert.notEqual(read(path).trim(), '', path);
   const agents = read('AGENTS.md');
   for (const name of ['development', 'bug-fix', 'verification', 'review', 'documentation', 'ci']) {
@@ -46,12 +46,48 @@ test('scaffold previews without writes and produces a complete Node.js project',
   assert.equal(lock.name, 'test-project');
   assert.equal(lock.packages[''].name, 'test-project');
 
-  const workflow = parse(read('.github/workflows/checks.yml'));
-  assert.deepEqual(workflow.on, { pull_request: null, push: { branches: ['main'] }, merge_group: null });
-  const commands = workflow.jobs.checks.steps.flatMap(step => step.run ? [step.run] : []);
+  const workflows = file => parse(read(`.github/workflows/${file}.yml`));
+  const checks = workflows('checks');
+  assert.deepEqual(checks.on, {
+    pull_request: null, merge_group: null, push: { branches: ['main'] }, workflow_dispatch: null,
+  });
+  assert.equal(checks.jobs.checks.name, 'checks');
+  assert.equal(checks.jobs.checks.needs, 'validate');
+  assert.equal(checks.jobs.checks.if, 'always()');
+  assert.equal(checks.jobs.checks.steps[0].run, 'test "$VALIDATION" = success');
+  assert.equal(checks.jobs.validate.uses, './.github/workflows/validate.yml');
+  assert.equal(checks.jobs.validate.with.integration, "${{ github.event_name != 'pull_request' }}");
+
+  const validation = workflows('validate');
+  const steps = validation.jobs.validate.steps;
+  const commands = steps.flatMap(step => step.run ? [step.run] : []);
   const contributing = read('CONTRIBUTING.md');
-  assert.deepEqual(commands, ['npm ci', 'npm run check', 'npm test']);
+  assert.deepEqual(commands, ['npm ci', 'npm run check', 'npm test', 'npm run test:integration']);
+  assert.equal(steps.find(step => step.run === 'npm run test:integration').if, 'inputs.integration || inputs.compatibility');
   for (const command of commands) assert.ok(contributing.includes(command));
+
+  const nightly = workflows('nightly');
+  assert.ok(nightly.on.schedule.length);
+  assert.ok(Object.hasOwn(nightly.on, 'workflow_dispatch'));
+  assert.equal(nightly.jobs.compatibility.uses, './.github/workflows/validate.yml');
+  assert.equal(nightly.jobs.compatibility.with.compatibility, true);
+
+  const release = workflows('release');
+  assert.deepEqual(release.on.push.tags, ['v*']);
+  assert.equal(release.jobs.validate.needs, 'version');
+  assert.equal(release.jobs.validate.uses, './.github/workflows/validate.yml');
+  assert.equal(release.jobs.validate.with.compatibility, true);
+  assert.equal(release.jobs.package.needs, 'validate');
+
+  const checkTestLayout = () => spawnSync(process.execPath, ['scripts/check-test-layout.mjs'], {
+    cwd: output, encoding: 'utf8',
+  });
+  const collected = checkTestLayout();
+  assert.equal(collected.status, 0, collected.stderr);
+  writeFileSync(join(output, 'test', 'orphan.test.mjs'), '');
+  const uncollected = checkTestLayout();
+  assert.equal(uncollected.status, 1);
+  assert.match(uncollected.stderr, /Uncollected test: test\/orphan\.test\.mjs/);
 
   writeFileSync(join(output, 'README.md'), '# Maintainer changes\n');
   const repeat = run('test-project', output);

@@ -8,4 +8,4 @@ npm run build
 npm start -- Ada
 ```
 
-The last command prints `Hello, Ada!`. See [the contribution guide](CONTRIBUTING.md) for tests and [the docs index](docs/README.md) for design and verification.
+The last command prints `Hello, Ada!`. See [the contribution guide](CONTRIBUTING.md) for tests, [the docs index](docs/README.md) for design and verification, and [the CI layers](docs/design/ci.md) for gates by event.

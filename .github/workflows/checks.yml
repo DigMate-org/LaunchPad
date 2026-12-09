@@ -89,7 +89,16 @@ jobs:
           npm ci
           npm run check
           npm test
+          npm run test:integration
           test "$(node dist/cli.js Ada)" = 'Hello, Ada!'
+
+      - uses: actions/setup-node@v7
+        if: matrix.shard == 1
+        with:
+          node-version: 24
+      - name: Verify the scaffold on Node.js 24
+        if: matrix.shard == 1
+        run: node --test test/ut/scripts/repository-bootstrap.test.mjs
 
   # Keep the required check named unit. Success requires both jobs and a disjoint,
   # complete report for the current source/weight plan, including on merge_group.

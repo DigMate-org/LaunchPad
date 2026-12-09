@@ -8,14 +8,18 @@ Use Node.js 22.13 or newer. Run these commands from the repository root. GitHub 
 npm ci
 npm run check
 npm test
+npm run test:integration
 ```
 
 | Command | What it checks |
 | --- | --- |
 | `npm ci` | Installs the dependencies pinned in `package-lock.json`. |
-| `npm run check` | Checks TypeScript types without emitting files. |
-| `npm test` | Builds the project and exercises its actual CLI with Node's test runner. |
+| `npm run check` | Checks TypeScript types and verifies test discovery. |
+| `npm test` | Builds the project and checks the greeting rules with unit tests. |
+| `npm run test:integration` | Builds and exercises the actual CLI with Node's test runner. |
 | `npm run build` | Refreshes `dist/` before a focused test or manual run. |
+
+Place unit tests in `test/unit/` and tests that launch the built CLI in `test/integration/`. Use the `.test.mjs` suffix so the local scripts and CI discover the same cases.
 
 ## Trace the affected behavior
 
@@ -35,9 +39,11 @@ For a focused greeting check, rebuild first so the assertion runs the current co
 
 ```sh
 npm run build
-node --test --test-name-pattern="the CLI trims the supplied name" test/greeting.test.mjs
+node --test --test-name-pattern="the CLI trims the supplied name" test/integration/cli.test.mjs
 ```
 
 ## Prepare the PR
 
 Use the [PR template](.github/pull_request_template.md) to describe the trigger and the old and new result from the caller's perspective. Link the affected design and verification pages. Record the tested commit, commands or steps, actual outcomes, and the reason for any relevant check left unrun. Include the old and new regression results for fixes. Refresh the affected verification when the PR head changes.
+
+See the [CI layers](docs/design/ci.md) for the checks expected before and after a merge.

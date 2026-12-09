@@ -11,9 +11,10 @@ cd ../example-app
 npm ci
 npm run check
 npm test
+npm run test:integration
 npm start -- Ada
 ```
 
-Choose a lowercase name with letters, digits, and single hyphens between segments. The destination must be a new directory under an existing parent. Dry-run resolves the destination and checks for conflicts without writing. `npm test` builds and runs the behavior tests. The start command should print `Hello, Ada!`.
+Choose a lowercase name with letters, digits, and single hyphens between segments. The destination must be a new directory under an existing parent. Dry-run resolves the destination and checks for conflicts without writing. `npm test` builds and runs unit tests. The integration command tests the built CLI, and the start command should print `Hello, Ada!`.
 
-For a GitHub repository, use `main` as the default branch or update the workflow's push filter to match the chosen branch. After the first push and CI run, a maintainer can require the `checks` job in the repository ruleset. The workflow includes the merge queue event for repositories that use one.
+For a GitHub repository, use `main` as the default branch or update the workflow's push filter to match the chosen branch. After the first push and CI run, a maintainer can require the stable `checks` job and enable a merge queue if supported. The generated `docs/design/ci.md` lists PR, queue, main, nightly, and release gates. Follow the [repository creation standard](repository-standard.md) for the complete acceptance record.

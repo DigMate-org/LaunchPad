@@ -6,7 +6,7 @@ This project is a Node.js 22.13+ TypeScript CLI. Its executable starts at [`src/
 
 1. Read the task and identify the expected outcome. For work in a checkout, check `git status --short` and preserve existing changes.
 2. Pick the workflow for the current task. Open the linked design or verification page only for the feature involved. If the task moves to another stage, open the next workflow then.
-3. Before handing off a code or test change, run `npm run check` and `npm test`. Use `npm ci` when you need to install or refresh dependencies. For a documentation change, check the links and any commands you edited.
+3. Before handing off a code or test change, run `npm run check` and `npm test`. Run `npm run test:integration` for CLI behavior changes. Use `npm ci` when you need to install or refresh dependencies. For a documentation change, check the links and any commands you edited.
 
 ## Choose a workflow
 

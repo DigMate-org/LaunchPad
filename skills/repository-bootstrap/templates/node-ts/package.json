@@ -7,10 +7,11 @@
     "node": ">=22.13.0"
   },
   "scripts": {
-    "check": "tsc --noEmit",
+    "check": "tsc --noEmit && node scripts/check-test-layout.mjs",
     "build": "tsc",
-    "test": "npm run build && node --test test/*.test.mjs",
-    "start": "node dist/cli.js"
+    "test": "npm run build && node --test \"test/unit/**/*.test.mjs\"",
+    "start": "node dist/cli.js",
+    "test:integration": "npm run build && node --test \"test/integration/**/*.test.mjs\""
   },
   "devDependencies": {
     "@types/node": "22.20.5",

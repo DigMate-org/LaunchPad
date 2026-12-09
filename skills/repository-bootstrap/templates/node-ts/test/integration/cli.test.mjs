@@ -3,7 +3,7 @@ import { execFileSync } from 'node:child_process';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
-const cli = fileURLToPath(new URL('../dist/cli.js', import.meta.url));
+const cli = fileURLToPath(new URL('../../dist/cli.js', import.meta.url));
 
 test('the CLI trims the supplied name', () => {
   assert.equal(execFileSync(process.execPath, [cli, '  Ada  '], { encoding: 'utf8' }).trim(), 'Hello, Ada!');

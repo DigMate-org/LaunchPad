@@ -13,7 +13,7 @@ Run `npm ci` and `npm run build` from the repository root. A user can start the 
 | Omitted name | `node dist/cli.js` | One line containing `Hello, world!` |
 | Blank name | `node dist/cli.js "  "` | One line containing `Hello, world!` |
 
-Each case exits with status 0. [The behavior tests](../../test/greeting.test.mjs) spawn the emitted CLI and assert its stdout for the surrounding-spaces, omitted-name, and blank-name cases. Run `npm test` to rebuild and run them together.
+Each case exits with status 0. [The integration tests](../../test/integration/cli.test.mjs) spawn the emitted CLI and assert stdout for the surrounding-spaces, omitted-name, and blank-name cases. Run `npm run test:integration` to rebuild and run them together. The [unit tests](../../test/unit/greeting.test.mjs) cover the formatting function directly.
 
 ## Pitfalls
 

@@ -1,5 +1,5 @@
-import { cpSync, lstatSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { basename, dirname, join, resolve } from 'node:path';
+import { cpSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 
@@ -33,6 +33,10 @@ function main() {
   if (!statSync(parent, { throwIfNoEntry: false })?.isDirectory()) {
     throw new Error(`Destination parent must exist: ${parent}`);
   }
+  const inside = relative(realpathSync(template), join(realpathSync(parent), basename(output)));
+  if (!isAbsolute(inside) && inside.split(sep)[0] !== '..') {
+    throw new Error('Destination must be outside the template directory.');
+  }
   if (values['dry-run']) {
     console.log(`Would create ${name} at ${output}`);
     return;
@@ -41,12 +45,14 @@ function main() {
   // Claim a new directory before copying. Concurrent invocations targeting it fail at mkdir.
   mkdirSync(output);
   try {
-    cpSync(template, output, {
-      recursive: true,
-      force: false,
-      errorOnExist: true,
-      filter: source => !ignored.has(basename(source)),
-    });
+    for (const entry of readdirSync(template)) {
+      cpSync(join(template, entry), join(output, entry), {
+        recursive: true,
+        force: false,
+        errorOnExist: true,
+        filter: source => !ignored.has(basename(source)),
+      });
+    }
     for (const file of ['package.json', 'package-lock.json', 'README.md']) {
       const destination = join(output, file);
       const content = readFileSync(destination, 'utf8');
