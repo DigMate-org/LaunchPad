@@ -18,6 +18,8 @@ class FakeElement {
     };
   }
   get childElementCount() { return this.children.length; }
+  get firstChild() { return this.children[0] || null; }
+  get firstElementChild() { return this.children[0] || null; }
   get lastElementChild() { return this.children.at(-1) || null; }
   // A select lists its choices through `options`, and `add` appends to that same list.
   get options() { return this.children.filter(child => child.tagName === 'OPTION'); }

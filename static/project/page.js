@@ -151,8 +151,13 @@ async function reloadProject() {
 async function reloadWith(notice) { if (notice) current.flash = notice; await reloadProject(); }
 function projectStatus() {
   const { policy, installed } = current;
-  const status = !policy.enabled ? badge('已禁用', 'warning') : badge('已启用', 'info');
-  return [status, ...(installed?.installed === false ? [badge('已移出安装', 'danger')] : []), ...(current.environment ? [projectEnvironmentState()] : [])];
+  const status = !policy.enabled ? badge('已停用', 'warning') : badge('已启用', 'info');
+  // Issue #1: the overview header puts the same super-administrator stop/start action beside the status badge as the
+  // basic settings status row and the workspace list. The danger area keeps its own full-width action.
+  const lifecycle = typeof projectLifecycleControl === 'function'
+    ? projectLifecycleControl({ id: current.id, full_name: current.repository.full_name, enabled: !!policy.enabled }, () => reloadProject(), { caption: policy.enabled ? '停用' : '启用' })
+    : null;
+  return [status, ...(lifecycle ? [lifecycle] : []), ...(installed?.installed === false ? [badge('已移出安装', 'danger')] : []), ...(current.environment ? [projectEnvironmentState()] : [])];
 }
 // A background installation snapshot can change the header's membership status as well as the bar's grant details. Only
 // the header is redrawn: re-reading the page would discard what the reader has already typed into the settings forms.

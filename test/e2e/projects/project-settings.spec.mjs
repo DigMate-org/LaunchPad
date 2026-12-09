@@ -34,19 +34,22 @@ test('settings preserve a draft across refresh and save errors, with separate co
       await page.evaluate(() => scrollTo(0, 0));
       expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
     }
+    // #1: the first-screen 项目概况 row carries the short stop/start action; the danger area lives on the admin page.
+    await expect(page.getByRole('button', { name: '停用', exact: true })).toBeVisible();
+    await expect(page.getByRole('button', { name: '停用项目', exact: true })).toHaveCount(0);
     // Super-admin lifecycle and public board visibility controls live in #/projects/101/admin (#1555).
     await page.getByTestId('project-nav-admin').click();
     await expect(page).toHaveURL(/#\/projects\/101\/admin$/);
     const danger = page.locator('.project-danger');
-    await danger.getByRole('button', { name: '禁用项目', exact: true }).click();
+    await danger.getByRole('button', { name: '停用项目', exact: true }).click();
     const dialog = page.getByRole('dialog'); await expect(dialog).toContainText('正在执行的任务会中止'); await expect(dialog).toContainText('公开看板');
     await dialog.getByRole('button', { name: '取消', exact: true }).click();
     expect(f.h.store.get("SELECT enabled FROM policies WHERE repository_id='101'").enabled).toBe(1);
     await page.route('**/api/installations/101/disable', route => route.fulfill({ status: 503, json: { error: 'disable_unavailable' } }));
-    await danger.getByRole('button', { name: '禁用项目', exact: true }).click();
-    await dialog.getByRole('button', { name: '禁用', exact: true }).click();
+    await danger.getByRole('button', { name: '停用项目', exact: true }).click();
+    await dialog.getByRole('button', { name: '停用', exact: true }).click();
     await expect(danger.getByRole('alert')).toContainText('disable_unavailable');
-    await expect(danger.getByRole('button', { name: '禁用项目', exact: true })).toBeEnabled();
+    await expect(danger.getByRole('button', { name: '停用项目', exact: true })).toBeEnabled();
     const visibility = page.getByTestId('admin-board-visibility');
     const publish = visibility.getByRole('button', { name: '开启公开看板', exact: true });
     // Without an independent public-board origin, enabling the board stays disabled.
@@ -216,15 +219,16 @@ test.describe('basic-layering', () => {
       await expect(page.getByLabel('开发中标签', { exact: true })).toHaveValue('bot-developing');
       await expect(page.locator('#project-page')).not.toContainText('当前配置一览');
       await expect(page.locator('#project-page')).not.toContainText('规则来源');
-      // Technical IDs and super-admin danger actions never appear on ordinary project settings.
+      // Technical IDs and the danger card never appear on ordinary project settings; the short 停用 action does.
       await expect(page.getByText('仓库 ID', { exact: true })).toHaveCount(0);
-      await expect(page.getByRole('button', { name: '禁用项目', exact: true })).toHaveCount(0);
+      await expect(page.getByRole('button', { name: '停用', exact: true })).toBeVisible();
+      await expect(page.getByRole('button', { name: '停用项目', exact: true })).toHaveCount(0);
       await expect(page.getByRole('button', { name: '删除项目', exact: true })).toHaveCount(0);
 
       // Super-admin controls live exclusively under #/projects/101/admin.
       await page.getByTestId('project-nav-admin').click();
       await expect(page).toHaveURL(/#\/projects\/101\/admin$/);
-      await expect(page.getByRole('button', { name: '禁用项目', exact: true })).toBeVisible();
+      await expect(page.getByRole('button', { name: '停用项目', exact: true })).toBeVisible();
       await expect(page.getByRole('button', { name: '删除项目', exact: true })).toBeVisible();
       const techFold = page.getByTestId('admin-tech-info');
       await expect(techFold).not.toHaveAttribute('open', /.+/);
@@ -238,7 +242,7 @@ test.describe('basic-layering', () => {
       await expect(page.evaluate(() => document.documentElement.scrollWidth)).resolves.toBeLessThanOrEqual(390);
       await page.goto(h.admin + '/#/projects/101/basic');
       await expect(page.getByLabel('基准分支', { exact: true })).toBeVisible();
-      await expect(page.getByRole('button', { name: '禁用项目', exact: true })).toHaveCount(0);
+      await expect(page.getByRole('button', { name: '停用项目', exact: true })).toHaveCount(0);
       await expect(page.evaluate(() => document.documentElement.scrollWidth)).resolves.toBeLessThanOrEqual(390);
     } finally { await h.stop(); }
   });

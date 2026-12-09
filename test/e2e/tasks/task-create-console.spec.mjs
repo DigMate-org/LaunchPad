@@ -170,7 +170,7 @@ test('server preflight blocks a disabled project and a late context response can
   try {
     await login(page, f); f.h.store.run("UPDATE policies SET enabled=0 WHERE repository_id='101'");
     await page.getByRole('button', { name: '重新读取执行上下文', exact: true }).click();
-    await expect(page.getByRole('region', { name: '执行上下文', exact: true })).toContainText('项目已禁用');
+    await expect(page.getByRole('region', { name: '执行上下文', exact: true })).toContainText('项目已停用');
     await expect(page.getByRole('button', { name: '提交任务', exact: true })).toBeDisabled();
     const gate = new Promise(resolve => { release = resolve; });
     await page.route('**/api/management/query', async route => {

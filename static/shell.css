@@ -160,7 +160,7 @@ html[lang="en"] #console-sidebar .console-identity-actions { grid-template-colum
 .console-ready .project-head .title-group { display: flex; flex-direction: column; align-items: flex-start; gap: 2px; flex: 1 1 10rem; min-width: 0; }
 .console-ready .project-head.project-head-overview .title-group { flex-direction: row; flex-wrap: nowrap; align-items: center; gap: var(--space-3); }
 .console-ready .project-head.project-head-overview .title-group > h1 { flex: 0 1 auto; }
-.console-ready .project-head.project-head-overview .title-group > .status { flex: none; white-space: nowrap; }
+.console-ready .project-head.project-head-overview .title-group > .status, .console-ready .project-head.project-head-overview .title-group > button { flex: none; white-space: nowrap; }
 .console-ready .project-head h1 { font-size: var(--font-size-display); font-weight: 650; line-height: var(--line-height-tight); letter-spacing: -.02em; margin: 0; }
 .console-ready .project-head .actions { flex: none; }
 .console-ready .project-head .btn-secondary { min-height: 36px; padding: 6px 12px; font-size: var(--font-size-label); white-space: nowrap; }
