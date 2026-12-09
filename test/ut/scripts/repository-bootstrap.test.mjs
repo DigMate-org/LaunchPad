@@ -34,6 +34,12 @@ test('scaffold previews without writes and produces a complete Node.js project',
     'docs/verification/greeting.md', '.gitignore', '.github/pull_request_template.md',
     'src/cli.ts', 'test/greeting.test.mjs',
   ]) assert.notEqual(read(path).trim(), '', path);
+  const agents = read('AGENTS.md');
+  for (const name of ['development', 'bug-fix', 'verification', 'review', 'documentation', 'ci']) {
+    const path = `docs/workflows/${name}.md`;
+    assert.ok(agents.includes(`](${path})`), `AGENTS.md links to ${path}`);
+    assert.notEqual(read(path).trim(), '', path);
+  }
   assert.match(read('README.md'), /^# test-project\n/);
   assert.equal(JSON.parse(read('package.json')).name, 'test-project');
   const lock = JSON.parse(read('package-lock.json'));

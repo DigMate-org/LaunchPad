@@ -57,7 +57,7 @@ npm test
 npm start -- Ada
 ```
 
-生成的仓库含 `AGENTS.md`、开发和设计文档、按功能组织的验证说明、行为测试和 GitHub Actions。用 `--dry-run` 可先查看将生成的位置。维护者将初始提交推送到 GitHub 后再安装 App。对于已有仓库，可以让管理助手先盘点缺项，确认后按现有开发流程提交补齐 PR。
+生成的仓库含 `AGENTS.md`、开发和设计文档、按功能组织的验证说明、行为测试和 GitHub Actions。根 `AGENTS.md` 先给出通用规则，再按任务链接到开发、修复、验证、评审、文档和 CI 流程。每个流程按需指向相关子系统或功能的细节。用 `--dry-run` 可先查看将生成的位置。维护者将初始提交推送到 GitHub 后再安装 App。对于已有仓库，可以让管理助手先盘点缺项，确认后按现有开发流程提交补齐 PR。
 
 模板的 `CONTRIBUTING.md` 从定位受影响的行为写到 PR 交付。子系统设计页链接到实现入口、行为契约和相关测试。功能验证页列出实际入口、前置条件、可复现步骤、预期结果和易误判的现象。PR 模板保留测试的提交 SHA、命令及实际结果，修复时可并列记录旧实现失败与修复后通过的证据。[Magpie 子系统文档](https://github.com/yetone/magpie/blob/383bc23acffbcff7e540a68641cc018d624a5c97/docs/subsystems/README.md) · [Magpie 开发规范](https://github.com/yetone/magpie/blob/383bc23acffbcff7e540a68641cc018d624a5c97/docs/code-standards.md) · [poteto 功能验证示例](https://github.com/poteto/verification-skill-example/blob/d5abe70d0d8c671672b6cef4069363f26c488feb/.cursor/skills/verify-atlas/references/features/sign-in.md)
 
