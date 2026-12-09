@@ -394,7 +394,7 @@ export const commands: Record<string, { capability: string; arguments: Json; des
         executor_role: { anyOf: [{ ...str, maxLength: 64 }, { type: 'null' }] },
       }, ['instruction']),
     }),
-    description: '创建（省略 id）或按 revision 更新项目级事件触发 AI 任务规则（支持 workflow_run、workflow_job 完成与 board_data.uploaded；内置防自递归、幂等去重、冷却、每日预算、受控 workflow_dispatch 白名单与受窄 board_data 写入绑定）。',
+    description: '创建（省略 id）或按 revision 更新项目级事件触发 AI 任务规则（支持 workflow_run、workflow_job 完成与 board_data.uploaded；内置防自递归、幂等去重、冷却、每日预算、受控 workflow_dispatch 白名单、受窄 board_data 写入绑定，以及返回 GitHub App Webhook 订阅前置体检 preflight.warnings）。',
   },
   ...Object.fromEntries(['pause', 'resume', 'delete'].map(action => [
     'event_trigger.' + action,

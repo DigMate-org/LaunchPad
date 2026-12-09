@@ -49,8 +49,9 @@ launchpad 区分 **项目定时任务**、**飞书会话定时任务** 与 **事
 
 - **支持事件源**：
   - `workflow_run`（`completed`）：按 workflow 文件名/名称、分支通配符（如 `bench-*`）、结论集合（如 `["success", "failure"]`）与触发事件过滤。
-  - `workflow_job`（`completed`）：按 workflow、job 名称、分支通配符与结论过滤。
+  - `workflow_job`（`completed`）：按 workflow（支持 `.github/workflows/*.yml`、文件名或工作流名称）、job 名称、分支通配符与结论过滤。由于 GitHub 真实 `workflow_job` Webhook 载荷不含 `workflow.path`，控制面会在 `workflow_run` 到达时自动缓存 `run_id -> workflow_path` 映射并结合派发台账与工作流名称做零 API 自动回填，确保配置 `.github/workflows/*.yml` 的 `workflow_job` 规则与 `subscribe_event` 均可直接命中。
   - `board_data.uploaded`：在 GitHub Actions OIDC 或 AI 任务向 `$BOARD_DATA_DIR` 成功写入文件后按路径前缀、规则 ID 与来源（`oidc` / `task`）触发（自动拦截同规则自递归）。
+- **Webhook 订阅前置体检（Preflight）**：对于 GitHub App 安装的仓库，`list_event_triggers`、`event_trigger.save`、`event_trigger.resume` 与控制台「事件触发 AI 任务」页面会自动校验安装档案是否已订阅 `workflow_job` / `workflow_run` Webhook 事件；若启用了 `workflow_job` 触发器（或在新建/编辑表单中选中 `workflow_job`）而 GitHub App 尚未勾选 `Workflow job` 事件，页面与接口回执会显式提示 `workflow_job_webhook_missing`（及 `workflow_run_webhook_missing`）并指引前往 GitHub App 开启订阅并同步安装档案，或改用 `workflow_run`。
 - **防自递归、幂等去重与预算护栏**：每条规则按 `(trigger_id, dedup_key)` 持久化去重；默认开启 `exclude_bot_dispatched: true`，自动跳过由本仓 AI 任务发起的 `dispatch_workflow` / `github_write` 复测运行（不影响人类手动触发的 `workflow_dispatch`，也**不拦截**内置「定时 Actions 延迟兜底触发」替延迟 `schedule` 发起的周期运行）；同时提供冷却窗口 `cooldown_ms`、每日上限 `max_runs_per_day` 与并发重叠策略（`skip` / `queue`），所有跳过与触发回执均可在页面「最近触发记录」中追踪。对于过滤 `trigger_events: ["schedule"]` 的 `workflow_run` 规则，定时兜底补触发的运行也会等效命中并在任务触发上下文附带 `schedule_guard_fallback: true`，确保与下游 AI 分析及看板回写无缝协作。
 - **最小权限窄授权与多轮受控重跑**：事件触发任务以项目服务身份运行，禁止自动授予代码写权限（`pull_request`），按需显式绑定两项窄写入权限：
   - `workflow_dispatch`（需 `issue` 级能力上限，无需 `develop`）：通过 `dispatch_workflow` 工具仅允许触发规则白名单中的非通配符 workflow 与允许分支，并受不可变单任务次数预算（`max_dispatches`，1–20，默认 3）和幂等 `key` 约束；配合 `subscribe_event`（支持 `job_name`、`trigger_event`、`created_after` 过滤）释放执行槽位等待重跑完成，支持多轮诊断—重跑—收敛闭环。

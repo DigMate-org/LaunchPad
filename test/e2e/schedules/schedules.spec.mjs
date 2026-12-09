@@ -472,6 +472,14 @@ test('actions schedule guard panel renders preflight, workflows, recommendations
     const store = f.h.store;
     const nowIso = '2026-12-08T02:25:00.000Z';
     const nowMs = Date.parse(nowIso);
+    const repoRow = store.get("SELECT account_id FROM repositories WHERE id='101'");
+    store.run("UPDATE accounts SET type='github_app', app_id='123' WHERE id=?", repoRow.account_id);
+    store.run(
+      'UPDATE installed_repositories SET events=? WHERE account_id=? AND repository_id=?',
+      JSON.stringify(['push', 'workflow_run']),
+      repoRow.account_id,
+      '101',
+    );
     store.run("UPDATE policies SET enabled=1, capability_ceiling='issue' WHERE repository_id='101'");
     store.run(
       `INSERT INTO actions_schedule_guard_state
@@ -525,8 +533,43 @@ test('actions schedule guard panel renders preflight, workflows, recommendations
                '2026-12-08T02:19:02.000Z', '2026-12-08T02:19:02.000Z')`,
     );
 
+    // Create a workflow_job event trigger while GitHub App only subscribes to push/workflow_run,
+    // then reload to verify both list-level and live form-level webhook preflight warnings.
+    const trigRev = (await read(f, 'list_event_triggers')).revision;
+    const trigKey = randomId();
+    const trigRes = await f.admin('/api/management/commands', 'POST', {
+      operation: 'event_trigger.save',
+      target: { project_id: '101' },
+      expected_revision: trigRev,
+      idempotency_key: trigKey,
+      source_conversation: 'test:schedules-e2e',
+      source_message: trigKey,
+      arguments: {
+        actor_id: 'auto',
+        owner_id: 'self',
+        maintainer_id: 'self',
+        name: 'GAIA Job Preflight Check',
+        enabled: true,
+        event: 'workflow_job',
+        filters: { workflow: '.github/workflows/nightly.yml', job_name: 'run*' },
+        task: { instruction: 'Analyze Nightly job.' },
+      },
+    });
+    expect(trigRes.status).toBe(201);
+    expect(trigRes.value.result.preflight.warnings.map(w => w.code)).toEqual(['workflow_job_webhook_missing']);
+
     await page.setViewportSize({ width: 1440, height: 1100 });
     await login(page, f);
+
+    const triggersSection = page.getByTestId('event-triggers-section');
+    await expect(triggersSection.getByTestId('event-trigger-preflight-warning')).toContainText('未订阅 workflow_job');
+    await triggersSection.getByRole('button', { name: '新建事件触发器', exact: true }).click();
+    const triggerForm = triggersSection.getByTestId('event-trigger-form');
+    await expect(triggerForm.getByTestId('event-trigger-form-webhook-warning')).toBeHidden();
+    await triggerForm.locator('select').first().selectOption('workflow_job');
+    await expect(triggerForm.getByTestId('event-trigger-form-webhook-warning')).toBeVisible();
+    await expect(triggerForm.getByTestId('event-trigger-form-webhook-warning')).toContainText('未订阅 workflow_job');
+    await triggerForm.getByRole('button', { name: '取消', exact: true }).click();
 
     const section = page.getByTestId('actions-schedule-guard-section');
     await expect(section).toBeVisible();
