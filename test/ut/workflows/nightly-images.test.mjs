@@ -73,7 +73,7 @@ esac
 fake=$(dirname "$0")
 printf 'docker %s\\n' "$*" >> "$fake/calls.log"
 [ "$1 $2 $3" = "buildx imagetools inspect" ] || exit 2
-name=\${4#ghcr.io/agent-ci-infra/}
+name=\${4#ghcr.io/digmate-org/}
 [ "\${name#*:}" = "sha-$(cat "$fake/short")" ] && grep -qx "\${name%%:*}" "$fake/published"
 `,
   // A Nightly run that is going publishes the names in arrive during the first wait, then completes.
@@ -107,7 +107,7 @@ test('a commit whose four images Nightly published is released at once', t => {
   const run = wait(t, { published: all });
   assert.equal(run.status, 0, run.log);
   assert.equal(run.output, `short=${short}\n`);
-  assert.deepEqual(run.calls.filter(call => call.startsWith('docker')), all.map(name => `docker buildx imagetools inspect ghcr.io/agent-ci-infra/${name}:sha-${short}`));
+  assert.deepEqual(run.calls.filter(call => call.startsWith('docker')), all.map(name => `docker buildx imagetools inspect ghcr.io/digmate-org/${name}:sha-${short}`));
   assert.deepEqual([run.sleeps, run.runLists.length], [0, 0]);
 });
 
