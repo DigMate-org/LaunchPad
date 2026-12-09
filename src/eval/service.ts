@@ -22,8 +22,19 @@ import {
   type EvalTaskSummary,
   type EvalTaskDetail,
 } from './storage.js';
+import { evalChecks } from './scoring.js';
 
 const nowIso = () => new Date().toISOString();
+
+/**
+ * Validates the optional `checks` contract, but only when this write explicitly carries it: an
+ * `expected` without `checks` (or with `checks: null`) keeps the legacy free-form behavior, and a
+ * PATCH of unrelated fields never re-validates what is already stored.
+ */
+function assertEvalChecks(expected: Json, carried: boolean): void {
+  if (!carried || expected.checks === undefined || expected.checks === null) return;
+  evalChecks(expected.checks);
+}
 
 function requireRepository(store: Store, repositoryId: unknown): string {
   if (typeof repositoryId !== 'string' || !repositoryId || repositoryId.includes('\0')) fail(400, 'eval_invalid_repository', 'repository_id');
@@ -115,6 +126,7 @@ export function createEvalTask(
   const prompt = evalText(input.prompt, 'prompt', EVAL_TASK_PROMPT_MAX);
   const context = evalJsonObject(input.context, 'context', EVAL_TASK_CONTEXT_MAX_BYTES);
   const expected = evalJsonObject(input.expected ?? {}, 'expected', EVAL_TASK_EXPECTED_MAX_BYTES);
+  assertEvalChecks(expected, input.expected !== undefined);
   const tags = evalTags(input.tags);
   return store.transaction(() => {
     const id = insertTask(store, set!, { split, title, prompt, context, expected, source: 'manual', sourceRef: null, tags }, actor);
@@ -183,6 +195,7 @@ export function updateEvalTask(
   const expected = input.expected === undefined
     ? parseStoredJson(String(row!.expected ?? '{}'))
     : evalJsonObject(input.expected, 'expected', EVAL_TASK_EXPECTED_MAX_BYTES);
+  assertEvalChecks(expected, input.expected !== undefined);
   const tags = input.tags === undefined ? JSON.parse(String(row!.tags ?? '[]')) as string[] : evalTags(input.tags);
   const key = evalTaskKey(prompt);
   if (key !== String(row!.task_key) && store.get('SELECT 1 FROM eval_tasks WHERE set_id=? AND task_key=? AND id<>?', String(row!.set_id), key, id)) {

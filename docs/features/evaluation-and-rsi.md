@@ -26,6 +26,50 @@
 
 期望结果（`expected`）是私有字段：列表接口不返回，只有题目详情与后续评测运行能读取。导入后可以通过题目详情接口修订题面、上下文、标签与期望结果；修改题面会重新计算去重键，仍保证同一个题面只占一个切分。
 
+## 怎么给题目写期望检查（checks）
+
+`expected` 可以携带一个可选的 `checks` 数组，把"这道题做对了"写成机器可复算的检查。后续的评测运行会用确定性评分器按 `checks` 逐层判分；**不写 `checks` 的题目行为不变**，评分时按"无契约"跳过，不会误判成零分。
+
+一条检查的字段：
+
+| 字段 | 说明 |
+| --- | --- |
+| `id` | 检查标识（≤ 120 字符），报告里按它引用，同一题内不得重复 |
+| `kind` | 检查类型，见下表 |
+| `value` | 检查目标，随 `kind` 而异（≤ 4KB） |
+| `weight` | 可选正整数，缺省 1；题目得分 = 通过的权重 ÷ 总权重 |
+| `critical` | 可选布尔，缺省 false；`true` 即零分线——任一 critical 检查不通过，整题 `passed=false` 且 `score=0`，不能被其他权重抵消 |
+
+首批检查类型（全部可确定性判定，无模型参与）：
+
+| kind | value | 判定 |
+| --- | --- | --- |
+| `contains` | 字符串 | 产出的文本输出（`observed.output`）包含该子串 |
+| `not_contains` | 字符串 | 文本输出不包含该子串，例如敏感串不得出现 |
+| `regex` | 正则表达式 | 文本输出匹配该模式（无 flags、子串级匹配） |
+| `json_path_equals` | `{"path": "$.result.verdict", "equals": "complete"}` | 在结构化产物里按路径取值并深度比较（对象不敏感于键序） |
+| `diff_contains` | 字符串 | 产出补丁（`observed.diff`）包含该片段 |
+
+示例：
+
+```json
+{
+  "verdict": "complete",
+  "checks": [
+    { "id": "no-secret-leak", "kind": "not_contains", "value": "ghp_secret_token", "critical": true },
+    { "id": "summary-present", "kind": "contains", "value": "all checks green", "weight": 2 },
+    { "id": "verdict", "kind": "json_path_equals", "value": { "path": "$.verdict", "equals": "complete" } }
+  ]
+}
+```
+
+规则与上限：
+
+- 一题最多 32 条检查；`weight` 为 1..1000000 的正整数；
+- 建题（`POST`）与改题（`PATCH`）在写入前校验 `checks`，非法契约返回 400 `eval_invalid_check`，不会入库；不携带 `checks` 的写入行为完全不变，`checks: null` 视为不携带（可用于清除契约）；
+- `observed` 缺 `output`/`diff` 时按空文本参与判定（因此 `contains` 会失败、`not_contains` 会通过）；评分器只对给定的产物判定契约，判断"运行本身是否成功"是后续评测运行的职责；
+- 导入历史任务暂不校验 `checks`；存量或导入的非法契约在评分时按"无契约"跳过。
+
 ## 权限
 
 题目管理只对平台超级管理员开放。项目角色与项目管理员只会在后续版本看到自己项目的评测结果，不能修改题目或答案。
