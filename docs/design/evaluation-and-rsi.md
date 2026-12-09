@@ -16,8 +16,11 @@
 | --- | --- | --- |
 | `eval_sets` | 一个仓库的一组评测题 | `repository_id` 外键到 `repositories`，删除仓库时级联清理 |
 | `eval_tasks` | 单道题 | `split` 三选一；`task_key` 在 set 内唯一 |
+| `eval_runs` | 一次评测运行 | `set_id`/`repository_id` 级联清理；`status` 五态；聚合三量与错误摘要 |
+| `eval_run_results` | 运行中每道题的分层结果 | `run_id` 级联清理；`layers`/`observed` 为 JSON 文本；**永不含 `expected`** |
+| `eval_run_usage` | 运行的独立用量账本（每次模型调用一行） | `run_id` 级联清理；与生产 `model_requests` 完全独立，互不读写 |
 
-`eval_tasks` 的公开字段是 `prompt` 与 `context`；`expected` 是 **benchmark 私有工件**，只由评测运行（后续版本）读取，任何列表接口都不返回。
+`eval_tasks` 的公开字段是 `prompt` 与 `context`；`expected` 是 **benchmark 私有工件**，只由评测运行读取，任何列表接口都不返回。
 
 ### 三个切分
 
@@ -54,8 +57,15 @@
 | `PATCH /api/eval/tasks/:id` | 修订题面、标题、上下文、标签与 `expected`；题面变化会重算 `task_key`，切分不可改 |
 | `GET /api/eval/tasks/:id` | 读取题目详情（含 `expected`） |
 | `POST /api/eval/tasks/:id/retire` | 退役题目（保留历史，不再计入活跃题数） |
+| `POST /api/eval/runs` | 创建评测运行（`set_id` 必填，`model_id` 缺省取仓库默认模型，`split` 可选钉住一个切分）；花名册为空返回 400 `eval_run_no_tasks` |
+| `GET /api/eval/runs?repository_id=&set_id=` | 列出运行 |
+| `GET /api/eval/runs/:id` | 读取运行状态与进度 |
+| `POST /api/eval/runs/:id/start` | **唯一的启动入口**：pending → running，并在本请求内同步执行完整个串行循环，响应即终态摘要；非 pending 返回 409 `eval_run_not_pending` |
+| `POST /api/eval/runs/:id/cancel` | 协作式取消（任务间检查点 + 中断在飞请求）；终态后返回 409 `eval_run_not_cancellable` |
+| `GET /api/eval/runs/:id/report` | 运行报告：终态摘要、每题分层结果（不含 `observed` 原文）与用量合计 |
+| `GET /api/eval/run-results/:id` | 单题结果详情（唯一的 `observed` 读取入口） |
 
-响应面由隔离测试矩阵钉死：列表与集合读取永远不携带 `expected`，任务详情（`GET /api/eval/tasks/:id`）是唯一的 `expected` 读取入口（`test/st/src/eval/eval-isolation.test.mjs`）。
+响应面由隔离测试矩阵钉死：列表与集合读取永远不携带 `expected`，任务详情（`GET /api/eval/tasks/:id`）是唯一的 `expected` 读取入口（`test/st/src/eval/eval-isolation.test.mjs`）；所有运行面（列表、详情、报告、结果、用量行）同样永不携带 `expected`，结果摘要不携带 `observed` 原文（`test/st/src/eval/eval-run-isolation.test.mjs`）。
 
 ## 期望检查契约与确定性评分器
 
@@ -105,17 +115,60 @@
 - 校验只作用于显式携带 `checks` 的写入：PATCH 其他字段不重验存量数据；`checks: []`、> 32 条、单条 `value` > 4KB、未知字段、不合法正则等都在入口拒绝（上限防异常负载）；
 - 导入路径（`importEvalTaskFromHistory`）暂不做契约校验：导入与存量数据中的非法契约在评分时按"无契约"跳过，不会让评测运行失败。
 
+## 评测运行与独立用量账本
+
+`src/eval/run-storage.ts`（存储）、`src/eval/run-completion.ts`（单次补全客户端与纯函数）、`src/eval/run-service.ts`（编排）共同构成演进计划第 2 步：把 `scoreEvalTask` 真正消费起来（发起 → 出报告）。
+
+### 默认休眠（hard red line）
+
+- 不存在任何定时器、调度、任务钩子或后台路径能创建或启动一次运行；唯一触发方式是超管显式调用 `POST /api/eval/runs/:id/start`。
+- `POST /api/eval/runs` 只落一条 `pending` 档案，不花一次模型调用；花名册为空（该集没有活跃题）在建档时即拒绝（400 `eval_run_no_tasks`），pending 运行不会挂在永远无法度量的评测集上。
+- `start` 在**单个 HTTP 请求内同步**执行整个串行循环后返回终态，因此服务重启不会留下合法的 `running` 行；存储初始化时把孤儿 `running` 行 fail-closed 为 `failed`（错误码 `eval_run_interrupted`）——无评测活动时这是一次空索引范围扫描，行为不变。
+- 验证方式：`test/st/src/eval/eval-run-engine.test.mjs` 在每个场景断言生产 `model_requests` 账本零写入。
+
+### 执行层
+
+每道题一次**单轮模型补全**，直连模型配置的 wire URL（打开的密钥只存在于该次调用），不经过 harness 会话或 Docker 项目电脑：一次会话会消耗共享网关并把调用计入生产 `model_requests`，而 benchmark 每题只需要一个可判定的产物。请求/响应形状逐协议复用 `src/app/model-probe.ts` 的实现（Chat Completions → `max_completion_tokens` + Bearer；Responses → `max_output_tokens` + Bearer；Anthropic Messages → `max_tokens` + `x-api-key` + `anthropic-version`，一律 `stream: false`），不跨协议转写；协议不匹配是模型配置错误，表现为该题失败。每次调用 120 秒超时、单次尝试、无重试——benchmark 需要可复算，不追求最终一致的重试成功率。
+
+- 题面原样发送（不注入人设与 system 消息）；任务 `context` 非空时以 `<context>` 块附在题面后。
+- 观察产物：`{ output: 原始文本 }`；原始文本可解析为 JSON 对象时，字段并入根对象供 `json_path_equals` 使用，但 `output` 恒为原始文本（原文是权威来源）、`expected` 键一律丢弃（模型回显什么都不能把私有字段名带进运行面）；不伪造 `diff`、不去除代码围栏。
+- 花名册在 start 时固化：评测集全部活跃题（可钉住单一切分），`ORDER BY created_at, id`；无合法契约的题标记 `skipped`（`evalHasContract` 与评分器同一解析，永不互相矛盾），不花模型调用。
+
+### 状态机与取消
+
+`pending → running → completed | failed | cancelled`：
+
+- 单题失败（HTTP 错误、超时、不可达、响应不可解析）是该题的 `failed` 结果行，不连坐整个运行；只有运行器自身故障（如契约解析漂移）才把整个运行置 `failed`。
+- 取消是协作式：任务间检查运行状态，`AbortController` 中断在飞请求；被取消的在飞尝试仍记账（state `cancelled`），已产生的计数保留，聚合三量保持 NULL——取消的运行什么也没度量。
+- 模型在创建时解析（显式指定或仓库默认，严格失败闭环，不静默换模型），在 start 时打开（配置损坏整个运行 fail-closed）。
+
+### 三个聚合量
+
+由存储的每题行重算（`evalRunAggregates`），分母为零时为 `null`（不是 0）：
+
+| 量 | 定义 |
+| --- | --- |
+| `coverage` | 有可度量契约的题（scored + failed）÷ 花名册总数 |
+| `complete` | 实际执行并评分的题 ÷ 有契约的题 |
+| `valid` | 得分之和 ÷ 已评分题数（权重归一分的均值） |
+
+### 独立用量账本
+
+每次模型调用在 `eval_run_usage` 记一行（后端、token、时长、HTTP 状态、费用），使用与生产账本**相同的 per-million 成本公式**，但表完全独立：生产 `model_requests` 的写入方（`beginModelRequest`/`finishModelRequest`/网关）从不被评测代码路径调用，生产用量读取路径也从不读评测账本。未知的 usage 记 `null` 而非已知零，缓存输入超出输入总量视为未知，缺失缓存费率时不凭空计费。
+
 ## 与 CO-RSI 的对应关系
 
 | CO-RSI 概念 | 本模块 |
 | --- | --- |
 | Benchmark 的固定任务与私有答案 | `eval_tasks.prompt` / `eval_tasks.expected` |
 | Train / Validation / Test 三分 | `eval_tasks.split` + `task_key` 唯一约束 |
-| 报告中的 `complete` / `valid` / `coverage` | 由后续评测运行按结果重算；重算的确定性判分输入是 `scoreEvalTask` 产出的 `layers` / `score`（`expected.checks` 契约，见上文）。分层信号与三个聚合量之间的精确对应由评测运行定义，本模块只保证：同一输入永远得到同一分层结果 |
+| Target 执行与观察产物 | 评测运行的单轮补全（见「评测运行与独立用量账本」），`observed` 只含模型产物，不含答案 |
+| Gate 的确定性判分 | `scoreEvalTask(expected.checks, observed)` 产出的 `layers` / `score`，按 `eval_run_results` 落库 |
+| 报告中的 `complete` / `valid` / `coverage` | 运行报告按存储的每题结果重算（见「三个聚合量」），分母为零时为 `null`；同一输入永远得到同一分层结果 |
 
 ## 演进计划
 
 1. ✅ 确定性评分器（分层信号、`zero_is_failure`）——已落地为 `expected.checks` 契约与 `src/eval/scoring.ts` 的纯函数评分器（见「期望检查契约与确定性评分器」）。
-2. 评测运行与独立用量账本（不写生产 `model_requests`）。
+2. ✅ 评测运行与独立用量账本——已落地为 `src/eval/run-service.ts`（编排）与 `eval_run_usage` 独立账本（见「评测运行与独立用量账本」）；默认休眠：唯一触发入口是超管 start API，生产 `model_requests` 零写入。
 3. 技能候选与 Scope 校验（`Editable` / `Readonly` / `NoAccess`）。
 4. 对照评测门禁与晋升回滚（严格提升 + retention + 成本比）。

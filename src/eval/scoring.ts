@@ -175,7 +175,9 @@ function jsonEquals(a: unknown, b: unknown): boolean {
 }
 
 function evaluateCheck(check: EvalCheck, observed: unknown): EvalScoreLayer {
-  const layer = (pass: boolean, detail?: string): EvalScoreLayer => ({ id: check.id, kind: check.kind, pass, ...(detail ? { detail } : {}) });
+  // The detail explains a loss: it exists on failed layers only, so a passing check never carries
+  // a failure sentence (the interface contract above).
+  const layer = (pass: boolean, detail?: string): EvalScoreLayer => ({ id: check.id, kind: check.kind, pass, ...(!pass && detail ? { detail } : {}) });
   if (check.kind === 'contains') {
     return layer(observedText(observed).includes(check.value as string), 'expected text not found in observed output');
   }
@@ -205,6 +207,16 @@ function expectedChecks(expected: unknown): EvalCheck[] | null {
   if (!isPlainObject(expected)) return null;
   if (expected.checks === undefined || expected.checks === null) return null;
   return parseChecks(expected.checks);
+}
+
+/**
+ * Whether an `expected` payload carries a legal `checks` contract. Evaluation runs use this to skip
+ * tasks without a contract (they are never executed against the model and never read as a zero
+ * score); it is the same parse `scoreEvalTask` applies, so a skipped task and a null score can
+ * never disagree.
+ */
+export function evalHasContract(expected: unknown): boolean {
+  return expectedChecks(expected) !== null;
 }
 
 /**

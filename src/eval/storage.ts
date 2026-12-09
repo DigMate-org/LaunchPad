@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import type { Row, Store } from '../storage/database.js';
 import { fail, type Json } from '../core/security.js';
+import { evalRunStorage } from './run-storage.js';
 
 /**
  * Evaluation task bank: the fixed task set RSI candidates are judged against.
@@ -91,6 +92,9 @@ export function evalStorage(store: Store): void {
     CREATE INDEX IF NOT EXISTS eval_tasks_set_split ON eval_tasks(set_id, split, status);
     CREATE INDEX IF NOT EXISTS eval_tasks_repository ON eval_tasks(repository_id, status);
   `);
+  // Runs ride the same init: run tables plus the crash-recovery sweep for orphaned `running` rows
+  // (src/eval/run-storage.ts). No run activity keeps both steps no-ops.
+  evalRunStorage(store);
 }
 
 export function parseEvalSplit(value: unknown): EvalSplit {

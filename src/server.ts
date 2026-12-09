@@ -748,7 +748,7 @@ export function createControlPlane(options: Options, security: { trustedProxies?
         onRebound: () => { void options.projects?.reconcile().catch(() => {}); }
       })
       ?? feedbackApi(store, current, method, url, input)
-      ?? evalApi(store, current, method, url, input)
+      ?? await evalApi(store, current, method, url, input)
       ?? await consolidationApi.api(current, method, url, input)
       ?? identityApi(store, current, sessionToken(req), method, url, input)
       ?? await releases.api(user, method, url, input)
