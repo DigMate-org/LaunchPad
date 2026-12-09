@@ -1,6 +1,7 @@
 import { boardWebhook } from '../public-board/state.js';
 import { boardExtensionWebhook } from '../public-board/extension-triggers.js';
 import { evaluateWebhookEventTriggers } from '../triggers/engine.js';
+import { recordWorkflowRunMetadata } from '../triggers/storage.js';
 import type { Row, Store } from '../storage/database.js';
 import { HttpError, type Json } from '../core/security.js';
 import { Redactor, TaskError } from '../agent/common.js';
@@ -349,6 +350,7 @@ export async function processWebhookDelivery(
       const ownerId = String(freshOwner.id);
       actionsWebhook(store, ownerId, item.event, payload);
       scheduleGuardWake = scheduleGuardWebhook(store, ownerId, item.event, payload, nowMs).wake;
+      recordWorkflowRunMetadata(store, ownerId, item.event, payload, nowMs);
       recordCheckWebhook(store, ownerId, item.event, payload);
       if (['issues', 'pull_request'].includes(item.event)) {
         store.run('DELETE FROM external_events WHERE received_at<=?', new Date(nowMs - 86_400_000).toISOString());

@@ -19,6 +19,7 @@ import {
   extractWebhookSubscriptionFacts,
   resolveSubscriptionsByManager,
 } from '../tasks/event-subscriptions.js';
+import { resolveWorkflowJobMetadata } from '../triggers/storage.js';
 import { assertManagedTask, assertTaskCaller, createManagedTask, eventTaskCaller } from '../tasks/management.js';
 import { ownIssue, recordBasis, type Basis } from './basis.js';
 import { scheduledCheckCriteria } from '../tasks/schedule-write.js';
@@ -1392,7 +1393,10 @@ export function queueSubscriptionFallbackEvent(
 ): number {
   const policy = store.get('SELECT * FROM policies WHERE repository_id=?', repositoryId);
   if (!policy?.enabled) return 0;
-  const extracted = extractWebhookSubscriptionFacts(event, payload);
+  const resolvedJobMeta = event === 'workflow_job'
+    ? resolveWorkflowJobMetadata(store, repositoryId, payload)
+    : undefined;
+  const extracted = extractWebhookSubscriptionFacts(event, payload, resolvedJobMeta);
   const p = payload as any;
   const object = p?.pull_request?.number
     ? { type: 'pr' as const, number: Number(p.pull_request.number) }

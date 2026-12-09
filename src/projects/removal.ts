@@ -91,6 +91,7 @@ export function deleteProjectRecords(store: Store, id: string, options: { files?
     ['DELETE FROM public_board_extensions WHERE repository_id=?', 1],
     ['DELETE FROM project_event_trigger_runs WHERE project_id=?', 1],
     ['DELETE FROM project_event_triggers WHERE project_id=?', 1],
+    ['DELETE FROM workflow_run_metadata WHERE repository_id=?', 1],
     ['DELETE FROM bot_workflow_dispatches WHERE repository_id=?', 1],
     ['DELETE FROM public_board_settings WHERE repository_id=?', 1], ['DELETE FROM public_board_consents WHERE repository_id=?', 1], ['DELETE FROM public_board_jobs WHERE repository_id=?', 1],
     ["DELETE FROM settings WHERE key IN ('board_scripts_rev:'||?,'board_data_rev:'||?)", 2],

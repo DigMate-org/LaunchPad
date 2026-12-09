@@ -5,6 +5,7 @@ import { Redactor, stop, TaskError } from '../agent/common.js';
 import { registeredRedactor } from '../core/redaction.js';
 import { GitHub } from '../github/client.js';
 import { matchesBranchPattern, matchesWorkflowPattern } from '../public-board/extension-triggers.js';
+import { resolveWorkflowJobMetadata } from '../triggers/storage.js';
 import { taskInput } from '../storage/payloads.js';
 import { WORKFLOW_DISPATCH_LIMITS, type TaskWorkflowDispatchPolicy } from '../triggers/types.js';
 import { effectiveWrites, heldWriteRefusal, waitForPermission, waitsForPermission } from './grants.js';
@@ -344,8 +345,16 @@ export function matchBotDispatchedWebhook(
     if (triggerEvent !== 'workflow_dispatch') return null;
   }
 
-  const wfName = String(p?.workflow?.name || runObj?.name || jobObj?.workflow_name || '');
-  const wfPath = String(p?.workflow?.path || runObj?.path || '');
+  const resolvedJobMeta = event === 'workflow_job'
+    ? resolveWorkflowJobMetadata(store, repositoryId, payload)
+    : null;
+  // For workflow_job with known trigger_event from cached workflow_run metadata, skip non-workflow_dispatch runs.
+  if (event === 'workflow_job' && resolvedJobMeta?.trigger_event && resolvedJobMeta.trigger_event !== 'workflow_dispatch') {
+    return null;
+  }
+
+  const wfName = String(p?.workflow?.name || runObj?.name || jobObj?.workflow_name || resolvedJobMeta?.workflow_name || '');
+  const wfPath = String(p?.workflow?.path || runObj?.path || resolvedJobMeta?.workflow_path || '');
   const branch = String(runObj?.head_branch || jobObj?.head_branch || '').trim();
   if (!branch) return null;
 

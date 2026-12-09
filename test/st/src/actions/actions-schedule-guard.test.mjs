@@ -811,6 +811,11 @@ test('schedule guard fallback runs seamlessly trigger downstream workflow_run/wo
   assert.equal(runTriggerRes.status, 201);
   const runTriggerId = runTriggerRes.value.result.trigger.id;
 
+  f.h.store.run(
+    "UPDATE installed_repositories SET events=? WHERE account_id=? AND repository_id='101'",
+    JSON.stringify(f.state.events),
+    f.a.id,
+  );
   const jobTriggerRes = await f.command('event_trigger.save', {
     name: 'Nightly Failed Job Diagnosis',
     event: 'workflow_job',
@@ -818,7 +823,7 @@ test('schedule guard fallback runs seamlessly trigger downstream workflow_run/wo
     owner_id: 'self',
     maintainer_id: 'self',
     filters: {
-      workflow: 'nightly.yml',
+      workflow: '.github/workflows/nightly.yml',
       job_name: 'run*',
       branch: 'main',
       conclusions: ['failure'],
@@ -827,6 +832,11 @@ test('schedule guard fallback runs seamlessly trigger downstream workflow_run/wo
     task: { instruction: 'Inspect failed Nightly job.' },
   });
   assert.equal(jobTriggerRes.status, 201);
+  assert.equal(jobTriggerRes.value.result.preflight.workflow_job_webhook_ok, false);
+  assert.deepEqual(
+    jobTriggerRes.value.result.preflight.warnings.map(w => w.code),
+    ['workflow_job_webhook_missing'],
+  );
 
   // 1. Trigger delayed fallback at 02:16 UTC (GitHub returns 204 with no workflow_run_id).
   await f.guard.tick();
@@ -893,11 +903,10 @@ test('schedule guard fallback runs seamlessly trigger downstream workflow_run/wo
   });
   assert.equal(f.h.store.get('SELECT count(*) n FROM tasks').n, 0);
 
-  // 4. Fallback runA completes (job failed, overall failure) -> BOTH workflow_job AND workflow_run (trigger_events=['schedule']) triggers FIRE!
+  // 4. Fallback runA completes (job failed, overall failure) -> BOTH workflow_job (real GitHub payload WITHOUT top-level workflow object!) AND workflow_run (trigger_events=['schedule']) triggers FIRE!
   await f.deliverHook('workflow_job', {
     action: 'completed',
     repository: { id: 101, default_branch: 'main' },
-    workflow: { path: '.github/workflows/nightly.yml', name: 'Nightly Suite' },
     workflow_job: {
       id: 88101,
       run_id: 5001,
@@ -921,6 +930,7 @@ test('schedule guard fallback runs seamlessly trigger downstream workflow_run/wo
   assert.equal(createdTasks.length, 2, 'both workflow_job and schedule-filtered workflow_run event triggers must fire on fallback runA');
   const jobTask = JSON.parse(createdTasks[0].input);
   const runTask = JSON.parse(createdTasks[1].input);
+  assert.equal(jobTask.trigger.workflow_path, '.github/workflows/nightly.yml');
   assert.equal(jobTask.trigger.schedule_guard_fallback, true);
   assert.equal(runTask.trigger.schedule_guard_fallback, true);
   assert.equal(runTask.trigger.trigger_event, 'workflow_dispatch');
@@ -944,7 +954,6 @@ test('schedule guard fallback runs seamlessly trigger downstream workflow_run/wo
   await f.deliverHook('workflow_job', {
     action: 'completed',
     repository: { id: 101, default_branch: 'main' },
-    workflow: { path: '.github/workflows/nightly.yml', name: 'Nightly Suite' },
     workflow_job: {
       id: 88103,
       run_id: 5003,

@@ -4,6 +4,7 @@ import { clip, stop } from '../agent/common.js';
 import { traceEvent } from './trace.js';
 import { insertTaskLog, storedInput, taskInput } from '../storage/payloads.js';
 import { matchesBranchPattern } from '../public-board/extension-triggers.js';
+import { resolveWorkflowJobMetadata, type ResolvedWorkflowJobMetadata } from '../triggers/storage.js';
 
 export type EventSubscriptionState = 'active' | 'matched' | 'timed_out' | 'cancelled';
 export type EventWakeReason = 'webhook_matched' | 'manager_assigned' | 'timeout' | 'operator_cancelled';
@@ -660,7 +661,11 @@ function basenameOf(path: unknown): string | null {
   return parts.at(-1) || null;
 }
 
-export function extractWebhookSubscriptionFacts(event: string, payload: Json): ExtractedWebhookFacts {
+export function extractWebhookSubscriptionFacts(
+  event: string,
+  payload: Json,
+  resolvedJobMeta?: ResolvedWorkflowJobMetadata,
+): ExtractedWebhookFacts {
   const p = payload as any;
   const action = typeof p?.action === 'string' && p.action ? p.action.toLowerCase() : null;
   const normalizedEvent = event === 'issue' ? 'issues' : event;
@@ -668,6 +673,13 @@ export function extractWebhookSubscriptionFacts(event: string, payload: Json): E
 
   const runIdRaw = p?.workflow_run?.id ?? p?.workflow_job?.run_id ?? p?.check_run?.id ?? null;
   const run_id = Number.isSafeInteger(Number(runIdRaw)) && Number(runIdRaw) > 0 ? Number(runIdRaw) : null;
+
+  const resolvedJobPath = normalizedEvent === 'workflow_job'
+    ? (resolvedJobMeta?.workflow_path ?? (typeof p?.workflow?.path === 'string' && p.workflow.path.trim() ? p.workflow.path.trim() : null))
+    : null;
+  const resolvedJobWorkflowName = normalizedEvent === 'workflow_job'
+    ? (resolvedJobMeta?.workflow_name ?? null)
+    : null;
 
   const workflowCandidatesRaw = [
     p?.workflow_run?.name,
@@ -678,6 +690,9 @@ export function extractWebhookSubscriptionFacts(event: string, payload: Json): E
     p?.workflow?.path,
     basenameOf(p?.workflow?.path),
     p?.workflow?.id != null ? String(p.workflow.id) : null,
+    resolvedJobPath,
+    basenameOf(resolvedJobPath),
+    resolvedJobWorkflowName,
     p?.workflow_job?.workflow_name,
     p?.workflow_job?.name,
     p?.check_run?.name,
@@ -730,8 +745,9 @@ export function extractWebhookSubscriptionFacts(event: string, payload: Json): E
   const job_name = typeof p?.workflow_job?.name === 'string' && p.workflow_job.name.trim()
     ? p.workflow_job.name.trim().toLowerCase()
     : null;
-  const trigger_event = typeof p?.workflow_run?.event === 'string' && p.workflow_run.event.trim()
-    ? p.workflow_run.event.trim().toLowerCase()
+  const triggerEventRaw = p?.workflow_run?.event ?? (normalizedEvent === 'workflow_job' ? resolvedJobMeta?.trigger_event : null) ?? null;
+  const trigger_event = typeof triggerEventRaw === 'string' && triggerEventRaw.trim()
+    ? triggerEventRaw.trim().toLowerCase()
     : null;
   const createdRaw = p?.workflow_run?.created_at ?? p?.workflow_job?.created_at ?? p?.workflow_job?.started_at ?? null;
   const parsedCreatedMs = typeof createdRaw === 'string' ? Date.parse(createdRaw) : NaN;
@@ -784,7 +800,9 @@ export function extractWebhookSubscriptionFacts(event: string, payload: Json): E
       id: p.workflow_job.id,
       run_id: p.workflow_job.run_id ?? null,
       name: p.workflow_job.name ?? null,
-      workflow_name: p.workflow_job.workflow_name ?? null,
+      workflow_name: p.workflow_job.workflow_name ?? resolvedJobWorkflowName ?? null,
+      ...(resolvedJobPath ? { workflow_path: resolvedJobPath } : {}),
+      ...(trigger_event ? { trigger_event } : {}),
       status: p.workflow_job.status ?? null,
       conclusion: p.workflow_job.conclusion ?? null,
       head_branch: p.workflow_job.head_branch ?? null,
@@ -1058,7 +1076,10 @@ export function matchWebhookSubscriptions(
     .map(parseRow);
   if (!activeRows.length) return { matched: [], tasksWoken: [] };
 
-  const facts = extractWebhookSubscriptionFacts(event, payload);
+  const resolvedJobMeta = event === 'workflow_job'
+    ? resolveWorkflowJobMetadata(store, repositoryId, payload)
+    : undefined;
+  const facts = extractWebhookSubscriptionFacts(event, payload, resolvedJobMeta);
   const matched: string[] = [];
   const tasksWoken = new Set<string>();
   const nowIso = new Date(now).toISOString();
