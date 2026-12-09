@@ -972,7 +972,7 @@ export const AGENT_TOOL_CATALOG: readonly AgentToolDefinition[] = [
     read_only: true,
     destructive: false,
     idempotent: true,
-    description: 'List project event-triggered AI task rules (workflow_run, workflow_job, board_data.uploaded) or their recent trigger/skip run ledger.',
+    description: 'List project event-triggered AI task rules (workflow_run, workflow_job, board_data.uploaded) with GitHub App webhook subscription preflight warnings, or their recent trigger/skip run ledger.',
     input_schema: schema({
       project: projectParam,
       view: {
@@ -994,7 +994,7 @@ export const AGENT_TOOL_CATALOG: readonly AgentToolDefinition[] = [
     read_only: false,
     destructive: false,
     idempotent: false,
-    description: 'Create (omit id) or update (pass id + revision) a project event trigger rule (workflow_run/workflow_job completion or board_data.uploaded) with anti-self-recursion guardrails, controlled workflow_dispatch allowlist, and narrow board_data rule binding.',
+    description: 'Create (omit id) or update (pass id + revision) a project event trigger rule (workflow_run/workflow_job completion or board_data.uploaded) with anti-self-recursion guardrails, controlled workflow_dispatch allowlist, narrow board_data rule binding, and webhook subscription preflight warnings.',
     input_schema: schema({
       project: projectParam,
       ...cmdProps('event_trigger.save'),

@@ -33,6 +33,7 @@ import {
   type EventTriggerFilters,
   type EventTriggerGuardrails,
   type EventTriggerOverlapPolicy,
+  type EventTriggerPreflightWarning,
   type EventTriggerRunRecord,
   type EventTriggerRunStatus,
   type EventTriggerSpec,
@@ -40,6 +41,7 @@ import {
   type EventTriggerTaskConfig,
   type EventTriggerType,
   type EventTriggerView,
+  type EventTriggerWebhookPreflight,
 } from './types.js';
 
 export {
@@ -524,13 +526,102 @@ export function projectEventTriggerRow(store: Store, row: Row): EventTriggerView
   };
 }
 
+function parseJsonStringArray(raw: unknown): string[] | null {
+  if (typeof raw !== 'string' || !raw.trim()) return null;
+  try {
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.filter((v): v is string => typeof v === 'string') : null;
+  } catch {
+    return null;
+  }
+}
+
+export function computeEventTriggerWebhookPreflight(
+  store: Store,
+  projectId: string,
+  eventsToCheck?: readonly EventTriggerType[],
+): EventTriggerWebhookPreflight {
+  const repo = store.get('SELECT id, account_id FROM repositories WHERE id=?', projectId);
+  const account = repo ? store.get('SELECT type FROM accounts WHERE id=?', repo.account_id) : undefined;
+  const accountType = account?.type ? String(account.type) : null;
+
+  let events: string[] | null = null;
+  if (repo && accountType === 'github_app' && store.hasTable('installed_repositories')) {
+    const ir = store.get(
+      'SELECT installation_id, events FROM installed_repositories WHERE account_id=? AND repository_id=? LIMIT 1',
+      repo.account_id,
+      repo.id,
+    );
+    if (ir) {
+      events = parseJsonStringArray(ir.events);
+      if (ir.installation_id && store.hasTable('github_installations')) {
+        const gi = store.get(
+          'SELECT events FROM github_installations WHERE account_id=? AND installation_id=? LIMIT 1',
+          repo.account_id,
+          ir.installation_id,
+        );
+        const giEvents = gi ? parseJsonStringArray(gi.events) : null;
+        if (giEvents && (giEvents.length > 0 || !events)) {
+          events = giEvents;
+        }
+      }
+    }
+  }
+
+  const workflowRunWebhookOk = accountType === 'github_app' && events !== null ? events.includes('workflow_run') : null;
+  const workflowJobWebhookOk = accountType === 'github_app' && events !== null ? events.includes('workflow_job') : null;
+
+  let activeEventTypes: Set<string>;
+  if (eventsToCheck !== undefined) {
+    activeEventTypes = new Set(eventsToCheck);
+  } else if (store.hasTable('project_event_triggers')) {
+    const rows = store.all(
+      "SELECT DISTINCT event_type FROM project_event_triggers WHERE project_id=? AND state='active'",
+      projectId,
+    );
+    activeEventTypes = new Set(rows.map(r => String(r.event_type)));
+  } else {
+    activeEventTypes = new Set();
+  }
+
+  const warnings: EventTriggerPreflightWarning[] = [];
+  if (activeEventTypes.has('workflow_job') && workflowJobWebhookOk === false) {
+    warnings.push({
+      code: 'workflow_job_webhook_missing',
+      event: 'workflow_job',
+      message: '当前 GitHub App 未订阅 workflow_job（Workflow job）Webhook 事件，workflow_job 事件触发器将无法收到 GitHub 回调；请在 GitHub App 设置中勾选「Subscribe to events → Workflow job」并同步安装档案，或改用 workflow_run 触发器。',
+    });
+  }
+  if (activeEventTypes.has('workflow_run') && workflowRunWebhookOk === false) {
+    warnings.push({
+      code: 'workflow_run_webhook_missing',
+      event: 'workflow_run',
+      message: '当前 GitHub App 未订阅 workflow_run（Workflow run）Webhook 事件，workflow_run 事件触发器将无法收到 GitHub 回调；请在 GitHub App 设置中勾选「Subscribe to events → Workflow run」并同步安装档案。',
+    });
+  }
+
+  return {
+    account_type: accountType,
+    workflow_run_webhook_ok: workflowRunWebhookOk,
+    workflow_job_webhook_ok: workflowJobWebhookOk,
+    warnings,
+  };
+}
+
 export function listEventTriggers(
   store: Store,
   projectId: string,
   options: { offset?: number; limit?: number; includeDeleted?: boolean } = {},
-): { triggers: EventTriggerView[]; total: number; next_offset: number | null; limits: typeof EVENT_TRIGGER_LIMITS } {
+): {
+  triggers: EventTriggerView[];
+  total: number;
+  next_offset: number | null;
+  limits: typeof EVENT_TRIGGER_LIMITS;
+  preflight: EventTriggerWebhookPreflight;
+} {
+  const preflight = computeEventTriggerWebhookPreflight(store, projectId);
   if (!store.hasTable('project_event_triggers')) {
-    return { triggers: [], total: 0, next_offset: null, limits: EVENT_TRIGGER_LIMITS };
+    return { triggers: [], total: 0, next_offset: null, limits: EVENT_TRIGGER_LIMITS, preflight };
   }
   const offset = typeof options.offset === 'number' && Number.isSafeInteger(options.offset) && options.offset >= 0 ? options.offset : 0;
   const limit = typeof options.limit === 'number' && Number.isSafeInteger(options.limit) && options.limit >= 1
@@ -548,7 +639,7 @@ export function listEventTriggers(
   );
   const triggers = rows.map(r => projectEventTriggerRow(store, r));
   const nextOffset = offset + triggers.length < total ? offset + triggers.length : null;
-  return { triggers, total, next_offset: nextOffset, limits: EVENT_TRIGGER_LIMITS };
+  return { triggers, total, next_offset: nextOffset, limits: EVENT_TRIGGER_LIMITS, preflight };
 }
 
 export function listEventTriggerRuns(
@@ -585,7 +676,7 @@ export function saveEventTrigger(
   projectId: string,
   rawArgs: unknown,
   clock: () => number = Date.now,
-): { trigger: EventTriggerView } {
+): { trigger: EventTriggerView; preflight: EventTriggerWebhookPreflight } {
   authorize(actor, 'schedules.manage', { project_id: projectId });
   authorize(actor, 'config.write', { project_id: projectId });
 
@@ -732,7 +823,8 @@ export function saveEventTrigger(
       store.audit(actor.principal_id, 'event_trigger.created', `${id}:${event}:${name}`, projectId);
     }
     const row = store.get('SELECT * FROM project_event_triggers WHERE id=? AND project_id=?', id, projectId)!;
-    return { trigger: projectEventTriggerRow(store, row) };
+    const preflight = computeEventTriggerWebhookPreflight(store, projectId, enabled ? [event] : []);
+    return { trigger: projectEventTriggerRow(store, row), preflight };
   });
 }
 
@@ -744,7 +836,7 @@ export function controlEventTrigger(
   id: string,
   revision: number | undefined,
   clock: () => number = Date.now,
-): { trigger: EventTriggerView } {
+): { trigger: EventTriggerView; preflight: EventTriggerWebhookPreflight } {
   authorize(actor, 'schedules.manage', { project_id: projectId });
   authorize(actor, 'config.write', { project_id: projectId });
 
@@ -778,7 +870,12 @@ export function controlEventTrigger(
     );
     store.audit(actor.principal_id, `event_trigger.${action}`, `${id}:${spec.event}:${spec.name}`, projectId);
     const updated = store.get('SELECT * FROM project_event_triggers WHERE id=? AND project_id=?', id, projectId)!;
-    return { trigger: projectEventTriggerRow(store, updated) };
+    const preflight = computeEventTriggerWebhookPreflight(
+      store,
+      projectId,
+      action === 'resume' ? [spec.event] : undefined,
+    );
+    return { trigger: projectEventTriggerRow(store, updated), preflight };
   });
 }
 

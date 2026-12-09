@@ -15,6 +15,11 @@ import {
   type EventTriggerRunStatus,
   type EventTriggerSpec,
 } from './types.js';
+import {
+  recordWorkflowRunMetadata,
+  resolveWorkflowJobMetadata,
+  type ResolvedWorkflowJobMetadata,
+} from './storage.js';
 import { reasonCodeOf, verifyTriggerExecutionActor } from './service.js';
 
 // Only actively executing, queued, or engine-managed wait states count toward concurrency overlap.
@@ -435,6 +440,7 @@ function matchWebhookTrigger(
   event: string,
   payload: Json,
   scheduleGuardFallback: ScheduleGuardFallbackMatch | null = null,
+  resolvedJobMeta: ResolvedWorkflowJobMetadata | null = null,
 ): { dedupKey: string; facts: Record<string, unknown> } | null {
   if (spec.event !== event) return null;
   const p = payload as any;
@@ -501,8 +507,8 @@ function matchWebhookTrigger(
   if (event === 'workflow_job') {
     const job = p?.workflow_job;
     if (!job || typeof job !== 'object') return null;
-    const wfName = String(job.workflow_name || p?.workflow?.name || '');
-    const wfPath = String(p?.workflow?.path || '');
+    const wfName = String(job.workflow_name || p?.workflow?.name || resolvedJobMeta?.workflow_name || '');
+    const wfPath = String(p?.workflow?.path || resolvedJobMeta?.workflow_path || '');
     const jobName = String(job.name || '');
     const branch = String(job.head_branch || '');
     const conclusion = typeof job.conclusion === 'string' ? job.conclusion.toLowerCase() : '';
@@ -528,6 +534,7 @@ function matchWebhookTrigger(
         branch: branch || null,
         head_sha: typeof job.head_sha === 'string' ? job.head_sha : null,
         conclusion: conclusion || null,
+        ...(resolvedJobMeta?.trigger_event ? { trigger_event: resolvedJobMeta.trigger_event } : {}),
         ...(scheduleGuardFallback
           ? {
               schedule_guard_fallback: true,
@@ -566,6 +573,10 @@ export function evaluateWebhookEventTriggers(
 ): EvaluateTriggersResult {
   const result: EvaluateTriggersResult = { matched: 0, createdTaskIds: [], skipped: [] };
   if (event !== 'workflow_run' && event !== 'workflow_job') return result;
+  const nowMs = options.now ?? Date.now();
+  if (event === 'workflow_run') {
+    recordWorkflowRunMetadata(store, repositoryId, event, payload, nowMs);
+  }
   if (!store.hasTable('project_event_triggers')) return result;
 
   const rows = store.all(
@@ -575,13 +586,15 @@ export function evaluateWebhookEventTriggers(
   );
   if (!rows.length) return result;
 
-  const nowMs = options.now ?? Date.now();
   const payloadObj = payload as any;
   const webhookRunIdRaw = event === 'workflow_run' ? payloadObj?.workflow_run?.id : payloadObj?.workflow_job?.run_id;
   const webhookRunId = Number.isSafeInteger(Number(webhookRunIdRaw)) && Number(webhookRunIdRaw) > 0
     ? Number(webhookRunIdRaw)
     : null;
   const scheduleGuardFallback = findScheduleGuardFallbackByRunId(store, repositoryId, webhookRunId);
+  const resolvedJobMeta = event === 'workflow_job'
+    ? resolveWorkflowJobMetadata(store, repositoryId, payload)
+    : null;
 
   // Resolve bot-dispatched status once per webhook delivery (and backfill run_id if correlated).
   let botMatchResolved = false;
@@ -603,7 +616,7 @@ export function evaluateWebhookEventTriggers(
       continue;
     }
     if (!spec.enabled) continue;
-    const hit = matchWebhookTrigger(spec, event, payload, scheduleGuardFallback);
+    const hit = matchWebhookTrigger(spec, event, payload, scheduleGuardFallback, resolvedJobMeta);
     if (!hit) continue;
     result.matched++;
 

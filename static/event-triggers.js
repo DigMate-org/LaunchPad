@@ -134,6 +134,8 @@ function renderEventTriggerEditor(panel, ctx) {
 
     const triggers = triggersData?.triggers || [];
     const runs = runsData?.runs || [];
+    const preflight = triggersData?.preflight || null;
+    const preflightWarnings = Array.isArray(preflight?.warnings) ? preflight.warnings : [];
     const bar = element('div', '', 'actions');
     const newBtn = button('新建事件触发器', () => {
       selectedId = '';
@@ -143,6 +145,18 @@ function renderEventTriggerEditor(panel, ctx) {
     newBtn.disabled = busy();
     bar.append(newBtn, button('刷新触发器', () => void load(), 'quiet'));
     host.append(bar);
+
+    if (preflightWarnings.length) {
+      const warnBox = element('div', '', 'event-trigger-alerts');
+      warnBox.setAttribute('data-testid', 'event-trigger-preflight-warnings');
+      for (const w of preflightWarnings) {
+        const alert = element('p', 'Webhook 订阅提示：' + w.message, 'asg-alert asg-alert-warn');
+        alert.setAttribute('data-testid', 'event-trigger-preflight-warning');
+        if (w.code) alert.dataset.warningCode = w.code;
+        warnBox.append(alert);
+      }
+      host.append(warnBox);
+    }
 
     if (!triggers.length && !editing) {
       host.append(note('当前尚未配置项目事件触发器。可点击「新建事件触发器」配置 CI 完成后自动诊断并回写公开看板的无人值守闭环。'));
@@ -237,7 +251,7 @@ function renderEventTriggerEditor(panel, ctx) {
 
       const wfIn = document.createElement('input');
       wfIn.value = editing.workflow;
-      wfIn.placeholder = '例如：bench.yml 或 .github/workflows/bench.yml';
+      wfIn.placeholder = '例如：bench.yml、.github/workflows/bench.yml 或工作流名称';
 
       const jobIn = document.createElement('input');
       jobIn.value = editing.job_name;
@@ -355,6 +369,10 @@ function renderEventTriggerEditor(panel, ctx) {
         bdGroup.append(note('本项目已有看板数据写入规则：' + boardRules.map(r => `${r.id}（${r.name} · ${r.path_prefix}/）`).join('；')));
       }
 
+      const eventPreflightWarn = element('p', '', 'asg-alert asg-alert-warn event-trigger-form-warn');
+      eventPreflightWarn.setAttribute('data-testid', 'event-trigger-form-webhook-warning');
+      eventPreflightWarn.hidden = true;
+
       const syncVisibility = () => {
         const ev = eventSel.value;
         wfGroup.hidden = ev === 'board_data.uploaded';
@@ -363,6 +381,16 @@ function renderEventTriggerEditor(panel, ctx) {
         boardEvGroup.hidden = ev !== 'board_data.uploaded';
         wdGroup.hidden = !writeChecks.get('workflow_dispatch').checked;
         bdGroup.hidden = !writeChecks.get('board_data').checked;
+        if (ev === 'workflow_job' && preflight?.workflow_job_webhook_ok === false) {
+          eventPreflightWarn.textContent = 'Webhook 订阅提示：当前 GitHub App 未订阅 workflow_job（Workflow job）事件，保存后将无法收到 GitHub 回调；请先在 GitHub App 设置中勾选「Workflow job」并同步安装档案，或改选 workflow_run。';
+          eventPreflightWarn.hidden = false;
+        } else if (ev === 'workflow_run' && preflight?.workflow_run_webhook_ok === false) {
+          eventPreflightWarn.textContent = 'Webhook 订阅提示：当前 GitHub App 未订阅 workflow_run（Workflow run）事件，保存后将无法收到 GitHub 回调；请先在 GitHub App 设置中勾选「Workflow run」并同步安装档案。';
+          eventPreflightWarn.hidden = false;
+        } else {
+          eventPreflightWarn.textContent = '';
+          eventPreflightWarn.hidden = true;
+        }
       };
       eventSel.onchange = syncVisibility;
       for (const cb of writeChecks.values()) cb.onchange = syncVisibility;
@@ -430,6 +458,7 @@ function renderEventTriggerEditor(panel, ctx) {
       form.append(
         wrap('规则名称', nameIn),
         wrap('触发事件类型', eventSel),
+        eventPreflightWarn,
         wrap('启用该触发器', enabledCb),
         wfGroup,
         jobRow,

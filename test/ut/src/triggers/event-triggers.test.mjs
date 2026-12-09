@@ -17,6 +17,8 @@ import {
 import { createBoardExtension } from '../../../../dist/public-board/extensions.js';
 import { saveEventTrigger, controlEventTrigger, listEventTriggers, listEventTriggerRuns } from '../../../../dist/triggers/service.js';
 import { evaluateWebhookEventTriggers, evaluateBoardDataUploadedTriggers } from '../../../../dist/triggers/engine.js';
+import { recordWorkflowRunMetadata, resolveWorkflowJobMetadata } from '../../../../dist/triggers/storage.js';
+import { deleteProjectRecords } from '../../../../dist/projects/removal.js';
 import {
   executeTaskWorkflowDispatch,
   matchBotDispatchedWebhook,
@@ -901,4 +903,292 @@ test('schedule_guard fallback dispatches trigger workflow_run/workflow_job AI an
   workflowDispatchStorage(legacyStore);
   const sources = Object.fromEntries(legacyStore.all('SELECT id, source FROM bot_workflow_dispatches').map(r => [r.id, r.source]));
   assert.deepEqual(sources, { b1: 'schedule_guard', b2: 'github_write', b3: 'task' });
+});
+
+test('real GitHub workflow_job payloads (without payload.workflow) resolve .github/workflows/*.yml across event triggers, subscribe_event, and matchBotDispatchedWebhook', t => {
+  const { store, adminActor } = createFixture(t, 'issue');
+  const baseNow = Date.parse('2026-12-09T02:00:00Z');
+
+  // Authentic GitHub workflow_job payloads NEVER include a top-level `workflow` object.
+  const makeRealGitHubJobPayload = (overrides = {}) => ({
+    action: 'completed',
+    workflow_job: {
+      id: 99001,
+      run_id: 70001,
+      workflow_name: 'Nightly',
+      name: 'Bench Nullius (GAIA full) / Bench Nullius GAIA',
+      head_branch: 'main',
+      head_sha: 'c'.repeat(40),
+      status: 'completed',
+      conclusion: 'success',
+      html_url: 'https://github.com/openJiuwen-ai/DigitalMate/actions/runs/70001/job/99001',
+      started_at: '2026-12-09T01:05:00Z',
+      completed_at: '2026-12-09T01:55:00Z',
+      ...overrides,
+    },
+    sender: { id: 77777, login: 'digitalmate-bot[bot]', type: 'Bot' },
+  });
+
+  saveEventTrigger(store, adminActor, 'repo-1', {
+    name: 'GAIA Nightly Path Trigger',
+    event: 'workflow_job',
+    actor_id: 'auto',
+    owner_id: 'self',
+    maintainer_id: 'self',
+    filters: {
+      workflow: '.github/workflows/nightly.yml',
+      job_name: 'Bench Nullius*',
+      branch: 'main',
+      conclusions: ['success', 'failure'],
+    },
+    guardrails: { exclude_bot_dispatched: true, cooldown_ms: 0, max_runs_per_day: 20, concurrency: 3 },
+    task: { instruction: 'Analyze Nightly GAIA job.' },
+  });
+
+  saveEventTrigger(store, adminActor, 'repo-1', {
+    name: 'GAIA Main Bench Path Trigger',
+    event: 'workflow_job',
+    actor_id: 'auto',
+    owner_id: 'self',
+    maintainer_id: 'self',
+    filters: {
+      workflow: '.github/workflows/bench-gaia-main.yml',
+      job_name: 'Bench Nullius GAIA (main)',
+      branch: 'main',
+      conclusions: ['success', 'failure'],
+    },
+    guardrails: { exclude_bot_dispatched: true, cooldown_ms: 0, max_runs_per_day: 20, concurrency: 3 },
+    task: { instruction: 'Analyze Main GAIA job.' },
+  });
+
+  // 1. Resolution via workflow_run_metadata populated from an earlier workflow_run.in_progress webhook.
+  recordWorkflowRunMetadata(store, 'repo-1', 'workflow_run', {
+    action: 'in_progress',
+    workflow: { id: 101, name: 'Nightly', path: '.github/workflows/nightly.yml' },
+    workflow_run: {
+      id: 70001,
+      name: 'Nightly',
+      path: '.github/workflows/nightly.yml',
+      event: 'schedule',
+      head_branch: 'main',
+      status: 'in_progress',
+    },
+  }, baseNow);
+
+  const realJob1 = makeRealGitHubJobPayload({ id: 99001, run_id: 70001, workflow_name: 'Nightly' });
+  assert.equal('workflow' in realJob1, false);
+  const resolved1 = resolveWorkflowJobMetadata(store, 'repo-1', realJob1);
+  assert.equal(resolved1.workflow_path, '.github/workflows/nightly.yml');
+  assert.equal(resolved1.trigger_event, 'schedule');
+  assert.equal(resolved1.source, 'workflow_run_metadata');
+
+  const out1 = evaluateWebhookEventTriggers(store, 'repo-1', 'workflow_job', realJob1, 'del-real-1', { now: baseNow + 1000 });
+  assert.equal(out1.createdTaskIds.length, 1);
+  const task1 = JSON.parse(store.get('SELECT input FROM tasks WHERE id=?', out1.createdTaskIds[0]).input);
+  assert.equal(task1.trigger.workflow_path, '.github/workflows/nightly.yml');
+  assert.equal(task1.trigger.trigger_event, 'schedule');
+
+  // 2. Resolution via actions_schedule_guard_dispatches (even if no workflow_run webhook arrived first).
+  store.run(
+    `INSERT INTO actions_schedule_guard_dispatches
+      (id, repository_id, workflow_path, workflow_basename, default_branch, cycle_key,
+       cycle_at_ms, next_cycle_at_ms, grace_minutes, state, reason, dispatch_run_id,
+       dispatched_at_ms, dispatched_at, created_at, updated_at)
+     VALUES ('asgd_real_2','repo-1','.github/workflows/nightly.yml','nightly.yml','main','2026-12-09T01:00:00.000Z',
+       ?,?,?, 'dispatched', 'delayed_schedule_fallback', 70002, ?, ?, ?, ?)`,
+    baseNow - 3600_000,
+    baseNow + 82800_000,
+    15,
+    baseNow - 2700_000,
+    new Date(baseNow - 2700_000).toISOString(),
+    new Date(baseNow - 2700_000).toISOString(),
+    new Date(baseNow - 2700_000).toISOString(),
+  );
+  const realJob2 = makeRealGitHubJobPayload({ id: 99002, run_id: 70002, workflow_name: 'Nightly' });
+  const resolved2 = resolveWorkflowJobMetadata(store, 'repo-1', realJob2);
+  assert.equal(resolved2.workflow_path, '.github/workflows/nightly.yml');
+  assert.equal(resolved2.source, 'schedule_guard_dispatch');
+  const out2 = evaluateWebhookEventTriggers(store, 'repo-1', 'workflow_job', realJob2, 'del-real-2', { now: baseNow + 2000 });
+  assert.equal(out2.createdTaskIds.length, 1);
+  const task2 = JSON.parse(store.get('SELECT input FROM tasks WHERE id=?', out2.createdTaskIds[0]).input);
+  assert.equal(task2.trigger.workflow_path, '.github/workflows/nightly.yml');
+  assert.equal(task2.trigger.schedule_guard_fallback, true);
+
+  // 3. Resolution via unambiguous workflow_name in actions_schedule_guard_workflows; ambiguous duplicates stay fail-closed.
+  const nowIso = new Date(baseNow).toISOString();
+  store.run(
+    `INSERT INTO actions_schedule_guard_workflows
+      (repository_id, workflow_path, workflow_basename, workflow_name, crons_json, invalid_crons_json,
+       has_workflow_dispatch, required_inputs_missing_default_json, event_branch_mismatch_jobs_json,
+       has_concurrency, concurrency_group, cancel_in_progress, has_schedule_guard, parse_error,
+       first_seen_at_ms, last_seen_sha, updated_at)
+     VALUES
+      ('repo-1','.github/workflows/bench-gaia-main.yml','bench-gaia-main.yml','Bench Nullius GAIA (main)','["0 19 * * *"]','[]',1,'[]','[]',0,NULL,'unset',0,NULL,?,?,?),
+      ('repo-1','.github/workflows/dup-a.yml','dup-a.yml','Shared CI','["0 1 * * *"]','[]',1,'[]','[]',0,NULL,'unset',0,NULL,?,?,?),
+      ('repo-1','.github/workflows/dup-b.yml','dup-b.yml','Shared CI','["0 2 * * *"]','[]',1,'[]','[]',0,NULL,'unset',0,NULL,?,?,?)`,
+    baseNow, 'a'.repeat(40), nowIso,
+    baseNow, 'a'.repeat(40), nowIso,
+    baseNow, 'a'.repeat(40), nowIso,
+  );
+  const realJob3 = makeRealGitHubJobPayload({
+    id: 99003,
+    run_id: 70003,
+    workflow_name: 'Bench Nullius GAIA (main)',
+    name: 'Bench Nullius GAIA (main)',
+  });
+  assert.equal(resolveWorkflowJobMetadata(store, 'repo-1', realJob3).source, 'schedule_guard_workflow_name');
+  const out3 = evaluateWebhookEventTriggers(store, 'repo-1', 'workflow_job', realJob3, 'del-real-3', { now: baseNow + 3000 });
+  assert.equal(out3.createdTaskIds.length, 1);
+
+  const ambiguousJob = makeRealGitHubJobPayload({ id: 99004, run_id: 70004, workflow_name: 'Shared CI', name: 'lint' });
+  const ambiguousResolved = resolveWorkflowJobMetadata(store, 'repo-1', ambiguousJob);
+  assert.equal(ambiguousResolved.workflow_path, null);
+  assert.equal(ambiguousResolved.source, 'none');
+
+  // 4. subscribe_event wakes cleanly on real GitHub workflow_job payload (no payload.workflow) using workflow_run_metadata.
+  store.run(
+    `INSERT INTO tasks(id,repository_id,kind,summary,input,status,phase,attempt,wait_count,next_run_at,created_at,updated_at)
+     VALUES('task-sub-wfj','repo-1','task.request','wait job',?,'waiting_event','model',1,0,0,?,?)`,
+    storedInput(store, { target: { type: 'repo' } }, 'repo-1'),
+    nowIso,
+    nowIso,
+  );
+  assert.throws(
+    () => executeTaskSubscriptionTool(
+      store,
+      store.get("SELECT * FROM tasks WHERE id='task-sub-wfj'"),
+      'subscribe_event',
+      {
+        events: ['workflow_job'],
+        workflow: '.github/workflows/nightly.yml',
+        job_name: 'Bench Nullius*',
+        trigger_event: 'schedule',
+        note: 'Wait for Nightly GAIA job',
+        timeout_seconds: 600,
+      },
+    ),
+    err => err.code === 'event_subscription_pending',
+  );
+  store.run("UPDATE tasks SET status='waiting_event' WHERE id='task-sub-wfj'");
+  const wake = matchWebhookSubscriptions(store, 'repo-1', 'workflow_job', realJob1, 'del-sub-wfj');
+  assert.equal(wake.matched.length, 1);
+  assert.deepEqual(wake.tasksWoken, ['task-sub-wfj']);
+  const wokenInput = JSON.parse(store.get("SELECT input FROM tasks WHERE id='task-sub-wfj'").input);
+  assert.equal(wokenInput.event_wakeups[0].payload_excerpt.workflow_job.workflow_path, '.github/workflows/nightly.yml');
+
+  // 5. matchBotDispatchedWebhook fallback (run_id IS NULL) resolves real workflow_job path AND skips when trigger_event is 'schedule'.
+  recordBotWorkflowDispatch(store, {
+    repositoryId: 'repo-1',
+    taskId: out1.createdTaskIds[0],
+    triggerId: null,
+    source: 'task',
+    dispatchKey: 'rerun-204-no-run',
+    workflow: '.github/workflows/nightly.yml',
+    ref: 'main',
+    state: 'sent',
+    runId: null,
+    dispatchedAtMs: baseNow + 10_000,
+  });
+  // Run 70001 has cached trigger_event='schedule' -> must NOT be false-positive suppressed as bot workflow_dispatch!
+  assert.equal(matchBotDispatchedWebhook(store, 'repo-1', 'workflow_job', realJob1, baseNow + 20_000), null);
+  // Run 70005 has cached trigger_event='workflow_dispatch' and path='.github/workflows/nightly.yml' -> matched & correlated!
+  recordWorkflowRunMetadata(store, 'repo-1', 'workflow_run', {
+    action: 'requested',
+    workflow: { id: 101, name: 'Nightly', path: '.github/workflows/nightly.yml' },
+    workflow_run: {
+      id: 70005,
+      name: 'Nightly',
+      path: '.github/workflows/nightly.yml',
+      event: 'workflow_dispatch',
+      head_branch: 'main',
+    },
+  }, baseNow + 15_000);
+  const rerunRealJob = makeRealGitHubJobPayload({
+    id: 99005,
+    run_id: 70005,
+    workflow_name: 'Nightly',
+    started_at: new Date(baseNow + 16_000).toISOString(),
+  });
+  const botMatch = matchBotDispatchedWebhook(store, 'repo-1', 'workflow_job', rerunRealJob, baseNow + 25_000);
+  assert.ok(botMatch, '204 fallback must correlate real workflow_job payload via cached workflow_run_metadata');
+  assert.equal(botMatch.task_id, out1.createdTaskIds[0]);
+
+  // 6. deleteProjectRecords cleans up workflow_run_metadata rows for the deleted project.
+  assert.ok(store.get("SELECT COUNT(*) n FROM workflow_run_metadata WHERE repository_id='repo-1'").n >= 2);
+  deleteProjectRecords(store, 'repo-1');
+  assert.equal(store.get("SELECT COUNT(*) n FROM workflow_run_metadata WHERE repository_id='repo-1'").n, 0);
+});
+
+test('event trigger preflight reports missing workflow_job and workflow_run GitHub App webhook subscriptions and clears once subscribed', t => {
+  const { store, adminActor } = createFixture(t, 'issue');
+  store.run("UPDATE accounts SET type='github_app', app_id='6067921' WHERE id='acc-1'");
+  store.run(
+    "UPDATE installed_repositories SET installation_id='189231147', events=? WHERE account_id='acc-1' AND repository_id='repo-1'",
+    JSON.stringify(['push', 'workflow_run']),
+  );
+
+  // Before any active workflow_job trigger exists, capability flag is false and warnings list is empty.
+  const initial = listEventTriggers(store, 'repo-1');
+  assert.equal(initial.preflight.account_type, 'github_app');
+  assert.equal(initial.preflight.workflow_run_webhook_ok, true);
+  assert.equal(initial.preflight.workflow_job_webhook_ok, false);
+  assert.deepEqual(initial.preflight.warnings, []);
+
+  // Saving an enabled workflow_job trigger immediately returns workflow_job_webhook_missing warning.
+  const savedJob = saveEventTrigger(store, adminActor, 'repo-1', {
+    name: 'GAIA Job Trigger',
+    event: 'workflow_job',
+    actor_id: 'auto',
+    owner_id: 'self',
+    maintainer_id: 'self',
+    filters: { workflow: '.github/workflows/nightly.yml', job_name: 'Bench*' },
+    task: { instruction: 'Analyze GAIA job' },
+  });
+  assert.equal(savedJob.preflight.workflow_job_webhook_ok, false);
+  assert.deepEqual(savedJob.preflight.warnings.map(w => w.code), ['workflow_job_webhook_missing']);
+
+  const afterSave = listEventTriggers(store, 'repo-1');
+  assert.deepEqual(afterSave.preflight.warnings.map(w => w.code), ['workflow_job_webhook_missing']);
+
+  // Pausing clears active-trigger warning; resuming surfaces it again.
+  const paused = controlEventTrigger(store, adminActor, 'repo-1', 'pause', savedJob.trigger.id, savedJob.trigger.revision);
+  assert.deepEqual(paused.preflight.warnings, []);
+  const resumed = controlEventTrigger(store, adminActor, 'repo-1', 'resume', savedJob.trigger.id, paused.trigger.revision);
+  assert.deepEqual(resumed.preflight.warnings.map(w => w.code), ['workflow_job_webhook_missing']);
+
+  // Once the GitHub App installation subscribes to workflow_job (in github_installations), warning clears.
+  store.run(
+    `INSERT INTO github_installations
+      (ref, github_host, app_id, installation_id, account_id, target_id, target_type, target_login,
+       repository_selection, permissions, events, status, completeness, scope_pending, updated_at)
+     VALUES('github.com:6067921:189231147','github.com','6067921','189231147','acc-1','9001','Organization','openJiuwen-ai',
+       'selected',?,?,'active','complete',0,'2026-12-09T01:16:04Z')`,
+    JSON.stringify({ actions: 'write', contents: 'read' }),
+    JSON.stringify(['push', 'workflow_run', 'workflow_job']),
+  );
+  store.run(
+    `INSERT INTO installation_repositories
+      (installation_ref, repository_id, full_name, owner_id, owner_login, private, present, last_success_at)
+     VALUES('github.com:6067921:189231147','repo-1','openJiuwen-ai/DigitalMate','9001','openJiuwen-ai',0,1,'2026-12-09T01:16:04Z')`,
+  );
+  const afterSubscribe = listEventTriggers(store, 'repo-1');
+  assert.equal(afterSubscribe.preflight.workflow_job_webhook_ok, true);
+  assert.deepEqual(afterSubscribe.preflight.warnings, []);
+
+  // Missing workflow_run warning triggers when workflow_run is removed from installation events.
+  store.run(
+    "UPDATE github_installations SET events=? WHERE account_id='acc-1' AND installation_id='189231147'",
+    JSON.stringify(['push', 'workflow_job']),
+  );
+  const savedRun = saveEventTrigger(store, adminActor, 'repo-1', {
+    name: 'GAIA Run Trigger',
+    event: 'workflow_run',
+    actor_id: 'auto',
+    owner_id: 'self',
+    maintainer_id: 'self',
+    filters: { workflow: '.github/workflows/nightly.yml' },
+    task: { instruction: 'Analyze GAIA run' },
+  });
+  assert.equal(savedRun.preflight.workflow_run_webhook_ok, false);
+  assert.deepEqual(savedRun.preflight.warnings.map(w => w.code), ['workflow_run_webhook_missing']);
 });

@@ -507,3 +507,86 @@ test('event triggers UI renders triggers, guardrails, and run ledger with #/task
   assert.match(txt, /已防递归跳过/);
   assert.match(txt, /查看任务 task-123/);
 });
+
+test('event triggers UI renders webhook preflight warnings and live editor warning for unsubscribed workflow_job', async () => {
+  const page = loadConsole(['static/app.js', 'static/views.js', 'static/project.js', 'static/event-triggers.js'], (method, path) => {
+    if (method === 'GET' && path === '/api/repositories/101/board/task-data-rules') {
+      return [200, { rules: [] }];
+    }
+    return [200, {}];
+  });
+  const host = page.run(`(() => {
+    const panel = element('div', '');
+    $('project-page').replaceChildren(panel);
+    renderEventTriggerEditor(panel, {
+      project: '101',
+      read: async (op) => {
+        if (op === 'list_event_triggers') {
+          return {
+            revision: 'rev-2',
+            preflight: {
+              account_type: 'github_app',
+              workflow_run_webhook_ok: true,
+              workflow_job_webhook_ok: false,
+              warnings: [{
+                code: 'workflow_job_webhook_missing',
+                event: 'workflow_job',
+                message: '当前 GitHub App 未订阅 workflow_job（Workflow job）Webhook 事件，workflow_job 事件触发器将无法收到 GitHub 回调。',
+              }],
+            },
+            triggers: [{
+              id: 'et_job_1',
+              name: 'GAIA Nightly Job',
+              state: 'active',
+              revision: 1,
+              spec: {
+                name: 'GAIA Nightly Job',
+                event: 'workflow_job',
+                filters: { workflow: '.github/workflows/nightly.yml', job_name: 'Bench Nullius*' },
+                guardrails: { exclude_bot_dispatched: true, cooldown_ms: 60000, max_runs_per_day: 10 },
+                task: { instruction: 'Analyze GAIA job', writes: [] },
+              },
+            }],
+          };
+        }
+        return { revision: 'rev-2', runs: [] };
+      },
+      command: async () => {},
+      busy: () => false,
+      invalidate: () => false,
+      active: () => true,
+    });
+    return panel;
+  })()`);
+  await settle();
+  await settle();
+  assert.match(textOf(host), /Webhook 订阅提示/);
+  assert.match(textOf(host), /未订阅 workflow_job/);
+
+  // Open new trigger form and switch between workflow_run (ok) and workflow_job (missing).
+  const formState = page.run(`(() => {
+    const host = $('project-page');
+    const find = (el, pred) => {
+      if (pred(el)) return el;
+      for (const c of el.children || []) { const r = find(c, pred); if (r) return r; }
+      return null;
+    };
+    const newBtn = find(host, e => e.tagName === 'BUTTON' && e.textContent === '新建事件触发器');
+    newBtn.click();
+    const sel = find(host, e => e.tagName === 'SELECT');
+    const warn = find(host, e => e.getAttribute && e.getAttribute('data-testid') === 'event-trigger-form-webhook-warning');
+    const initialHidden = warn.hidden;
+    sel.value = 'workflow_job';
+    sel.onchange();
+    const jobHidden = warn.hidden;
+    const jobText = warn.textContent;
+    sel.value = 'workflow_run';
+    sel.onchange();
+    const runHidden = warn.hidden;
+    return { initialHidden, jobHidden, jobText, runHidden };
+  })()`);
+  assert.equal(formState.initialHidden, true);
+  assert.equal(formState.jobHidden, false);
+  assert.match(formState.jobText, /未订阅 workflow_job/);
+  assert.equal(formState.runHidden, true);
+});

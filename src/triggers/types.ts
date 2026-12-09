@@ -190,3 +190,16 @@ export interface BoardDataUploadedTriggerEvent {
   actor?: string | null;
   created_at_ms: number;
 }
+
+export interface EventTriggerPreflightWarning {
+  code: 'workflow_job_webhook_missing' | 'workflow_run_webhook_missing';
+  event: 'workflow_job' | 'workflow_run';
+  message: string;
+}
+
+export interface EventTriggerWebhookPreflight {
+  account_type: string | null;
+  workflow_run_webhook_ok: boolean | null;
+  workflow_job_webhook_ok: boolean | null;
+  warnings: EventTriggerPreflightWarning[];
+}
