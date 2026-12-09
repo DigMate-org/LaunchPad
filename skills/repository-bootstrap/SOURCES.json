@@ -6,7 +6,10 @@
     "AGENTS.md",
     "docs/features/onboarding-and-access.md",
     "https://github.com/apache/magpie/blob/cc864e1cdf598a06dd08cb1698ab298bebcbb51b/plugins/magpie-utilities/skills/prepare-for-agents/SKILL.md",
-    "https://github.com/poteto/verification-skill-example/blob/d5abe70d0d8c671672b6cef4069363f26c488feb/README.md"
+    "https://github.com/poteto/verification-skill-example/blob/d5abe70d0d8c671672b6cef4069363f26c488feb/.cursor/skills/verify-atlas/references/features/README.md",
+    "https://github.com/poteto/verification-skill-example/blob/d5abe70d0d8c671672b6cef4069363f26c488feb/.cursor/skills/verify-atlas/references/features/sign-in.md",
+    "https://github.com/yetone/magpie/blob/383bc23acffbcff7e540a68641cc018d624a5c97/docs/subsystems/README.md",
+    "https://github.com/yetone/magpie/blob/383bc23acffbcff7e540a68641cc018d624a5c97/docs/code-standards.md"
   ],
-  "adaptation": "Original LaunchPad wording and scaffold. The inventory-first flow and feature verification index are based on the referenced workflows."
+  "adaptation": "Original LaunchPad wording and scaffold. The referenced workflows inform the inventory-first flow, the feature verification index and example, the owning design references, and the baseline and fix evidence in pull requests."
 }

@@ -1,11 +1,17 @@
-## Behavior
+## Behavior change
 
-Describe the trigger and what a user or caller sees before and after.
+| Entry point and trigger | Before | After |
+| --- | --- | --- |
+| | | |
 
 ## Affected subsystem
 
-Link any updated design and verification pages. Note interface, state, or failure behavior changes.
+Link the relevant design and verification pages. Call out any change in the interface, state, failure behavior, or compatibility.
 
 ## Verification
 
-Record commands or steps, actual results, and any checks left unrun. For a bug fix, include the regression test's result against the old behavior.
+| Tested revision | Command or action | Actual result |
+| --- | --- | --- |
+| | | |
+
+For a fix, record the failing assertion on the base and the passing result with the fix. List relevant checks left unrun and the reason.
