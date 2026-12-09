@@ -1,0 +1,12 @@
+{
+  "repository": "https://github.com/DigMate-org/LaunchPad",
+  "revision": "1abf9d7f18c266e40ac017bc734f6b1177e451a0",
+  "license": "Apache-2.0",
+  "references": [
+    "AGENTS.md",
+    "docs/features/onboarding-and-access.md",
+    "https://github.com/apache/magpie/blob/cc864e1cdf598a06dd08cb1698ab298bebcbb51b/plugins/magpie-utilities/skills/prepare-for-agents/SKILL.md",
+    "https://github.com/poteto/verification-skill-example/blob/d5abe70d0d8c671672b6cef4069363f26c488feb/README.md"
+  ],
+  "adaptation": "Original LaunchPad wording and scaffold. The inventory-first flow and feature verification index are based on the referenced workflows."
+}

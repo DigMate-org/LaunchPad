@@ -79,6 +79,18 @@ jobs:
           docker compose -f docker/compose.yaml -f docker/compose.build.yaml config --quiet
           BOT_BUILD_CONTEXT=. docker compose --project-directory . -f docker/compose.yaml -f docker/compose.build.yaml config --quiet
 
+      - name: Verify generated Node.js repository
+        if: matrix.shard == 1
+        run: |
+          scaffold_root="$(mktemp -d)"
+          trap 'rm -rf "$scaffold_root"' EXIT
+          node skills/repository-bootstrap/scripts/scaffold.mjs --name ci-example --to "$scaffold_root/example"
+          cd "$scaffold_root/example"
+          npm ci
+          npm run check
+          npm test
+          test "$(node dist/cli.js Ada)" = 'Hello, Ada!'
+
   # Keep the required check named unit. Success requires both jobs and a disjoint,
   # complete report for the current source/weight plan, including on merge_group.
   unit:

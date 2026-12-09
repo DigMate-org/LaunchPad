@@ -42,15 +42,17 @@ const bindManagerWithPlanning = (s, bundle) => saveConfiguration(s, 'r', {
 test('default projects directly bind built-in skill_refs per role without writing previews or changing prompts (#1359, #1555)', t => {
   const s = fixture(t), before = roleConfiguration(s, 'r');
   assert.deepEqual(before.skills, []);
-  assert.deepEqual(before.roles.find(r => r.role_id === 'manager').skill_refs.map(r => r.slug), ['roadmap-decomposition', 'layered-ci-gates']);
-  assert.deepEqual(before.roles.find(r => r.role_id === 'dev').skill_refs.map(r => r.slug), ['layered-ci-gates', 'test-driven-development', 'systematic-debugging']);
-  assert.deepEqual(before.roles.find(r => r.role_id === 'reviewer').skill_refs.map(r => r.slug), ['layered-ci-gates']);
-  assert.deepEqual(before.roles.find(r => r.role_id === 'test').skill_refs.map(r => r.slug), ['test-driven-development', 'systematic-debugging']);
+  assert.deepEqual(before.roles.find(r => r.role_id === 'manager').skill_refs.map(r => r.slug), ['roadmap-decomposition', 'layered-ci-gates', 'repository-bootstrap', 'repository-review']);
+  assert.deepEqual(before.roles.find(r => r.role_id === 'dev').skill_refs.map(r => r.slug), ['layered-ci-gates', 'test-driven-development', 'systematic-debugging', 'repository-development']);
+  assert.deepEqual(before.roles.find(r => r.role_id === 'reviewer').skill_refs.map(r => r.slug), ['layered-ci-gates', 'repository-review']);
+  assert.deepEqual(before.roles.find(r => r.role_id === 'test').skill_refs.map(r => r.slug), ['test-driven-development', 'systematic-debugging', 'repository-development']);
   assert.deepEqual(before.roles.find(r => r.role_id === 'qa').skill_refs, []);
 
   const preview = resolve(s, { persist: false });
   assert.ok(preview.snapshot.skills.files.some(f => f.path === 'defaults/roadmap-decomposition/SKILL.md'));
   assert.ok(preview.snapshot.skills.files.some(f => f.path === 'defaults/layered-ci-gates/SKILL.md'));
+  assert.ok(preview.snapshot.skills.files.some(f => f.path === 'defaults/repository-bootstrap/templates/node-ts/package-lock.json'));
+  assert.ok(preview.snapshot.skills.files.some(f => f.path === 'defaults/repository-review/references/evidence.md'));
   assert.equal(s.get('SELECT count(*) n FROM skill_bundle_revisions').n, 0, 'preview stores no skill revisions');
   assert.equal(s.get('SELECT count(*) n FROM role_snapshots').n, 0);
 
@@ -64,16 +66,17 @@ test('default projects directly bind built-in skill_refs per role without writin
   const saved = saveConfiguration(s, 'r', { expected_revision: 0, roles: [{ role_id: 'manager', harness_ref: { id: 'pi' } }] }, 'fixture');
   const stored = s.get("SELECT value FROM settings WHERE key='roles:r'").value;
   assert.deepEqual(saved.skills, []);
-  assert.deepEqual(saved.roles.find(r => r.role_id === 'manager').skill_refs.map(r => r.slug), ['roadmap-decomposition', 'layered-ci-gates']);
+  assert.deepEqual(saved.roles.find(r => r.role_id === 'manager').skill_refs, before.roles.find(r => r.role_id === 'manager').skill_refs);
   const current = resolve(s);
   assert.ok(current.snapshot.skills);
   assert.equal(s.get("SELECT value FROM settings WHERE key='roles:r'").value, stored);
 
-  // Dev receives layered-ci-gates + TDD + systematic-debugging explicitly; QA has no skills by default.
+  // Dev receives the development workflow and its supporting skills; QA has no skills by default.
   const devSnap = resolveRole(s, 'r', 'dev', 'development.issue').snapshot.skills;
   assert.ok(devSnap.files.some(f => f.path === 'defaults/test-driven-development/SKILL.md'));
   assert.ok(devSnap.files.some(f => f.path === 'defaults/systematic-debugging/SKILL.md'));
   assert.ok(devSnap.files.some(f => f.path === 'defaults/layered-ci-gates/SKILL.md'));
+  assert.ok(devSnap.files.some(f => f.path === 'defaults/repository-development/SKILL.md'));
   assert.equal(resolveRole(s, 'r', 'qa', 'development.issue').snapshot.skills, null);
 
   // Explicitly clearing skill_refs on Manager removes built-in skills (no hidden hardcoded fallback).
