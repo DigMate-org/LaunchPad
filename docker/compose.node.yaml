@@ -19,7 +19,7 @@
 # and no longer needs BOT_NODE_PAIRING_TOKEN on subsequent restarts.
 services:
   node-agent:
-    image: ghcr.io/agent-ci-infra/bot-computer-manager:${BOT_IMAGE_TAG:-latest}
+    image: ghcr.io/digmate-org/bot-computer-manager:${BOT_IMAGE_TAG:-latest}
     command: ["node", "manager/node-agent.mjs"]
     depends_on:
       project-image:
@@ -40,7 +40,7 @@ services:
       BOT_NODE_DATA_DIR: /data
       BOT_MANAGER_DATABASE: /data/manager.sqlite
       BOT_SYNC_CACHE_DIR: /data/sync-cache
-      BOT_PROJECT_IMAGE: ghcr.io/agent-ci-infra/bot-project-computer:${BOT_IMAGE_TAG:-latest}
+      BOT_PROJECT_IMAGE: ghcr.io/digmate-org/bot-project-computer:${BOT_IMAGE_TAG:-latest}
       BOT_IMAGE_TAG: "${BOT_IMAGE_TAG:-latest}"
       BOT_AGENT_TOOLS_DIR: /opt/agent-tools
       BOT_PROJECT_TOOLS_DIR: /project-tools
@@ -71,7 +71,7 @@ services:
 
   # Pulls the matching project computer image into this node's local Docker daemon before node-agent starts.
   project-image:
-    image: ghcr.io/agent-ci-infra/bot-project-computer:${BOT_IMAGE_TAG:-latest}
+    image: ghcr.io/digmate-org/bot-project-computer:${BOT_IMAGE_TAG:-latest}
     entrypoint: ["true"]
     network_mode: none
     read_only: true

@@ -6,7 +6,7 @@
 # the master key, the internal credentials and the databases. docker/compose.build.yaml builds the same services from source.
 services:
   key-init:
-    image: ghcr.io/agent-ci-infra/bot-control-plane:${BOT_IMAGE_TAG:-latest}
+    image: ghcr.io/digmate-org/bot-control-plane:${BOT_IMAGE_TAG:-latest}
     command: ["node", "dist/keygen.js", "/keys/master.key", "/internal/manager.token"]
     environment:
       BOT_TOOL_RESULTS_DIR: /tool-results
@@ -27,7 +27,7 @@ services:
       disable: true
     restart: "no"
   bot:
-    image: ghcr.io/agent-ci-infra/bot-control-plane:${BOT_IMAGE_TAG:-latest}
+    image: ghcr.io/digmate-org/bot-control-plane:${BOT_IMAGE_TAG:-latest}
     depends_on:
       key-init:
         condition: service_completed_successfully
@@ -248,7 +248,7 @@ services:
     init: true
     restart: unless-stopped
   tunnel:
-    image: ghcr.io/agent-ci-infra/bot-cloudflare-tunnel:${BOT_IMAGE_TAG:-latest}
+    image: ghcr.io/digmate-org/bot-cloudflare-tunnel:${BOT_IMAGE_TAG:-latest}
     volumes:
       - tunnel-keys:/tunnel:ro
     networks: [edge]
@@ -261,7 +261,7 @@ services:
   # control-plane image but stays a separate container, so the tunnel never joins the control network and cannot reach
   # the manager. Cloudflare routes keep the service URL http://webhook:8791.
   webhook:
-    image: ghcr.io/agent-ci-infra/bot-control-plane:${BOT_IMAGE_TAG:-latest}
+    image: ghcr.io/digmate-org/bot-control-plane:${BOT_IMAGE_TAG:-latest}
     command: ["node", "webhook/main.mjs"]
     networks: [control, edge]
     healthcheck:
@@ -272,7 +272,7 @@ services:
     init: true
     restart: unless-stopped
   manager:
-    image: ghcr.io/agent-ci-infra/bot-computer-manager:${BOT_IMAGE_TAG:-latest}
+    image: ghcr.io/digmate-org/bot-computer-manager:${BOT_IMAGE_TAG:-latest}
     healthcheck:
       test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8793/ready', { signal: AbortSignal.timeout(2000) }).then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
       interval: 5s
@@ -290,7 +290,7 @@ services:
       SQLITE_TMPDIR: /tmp
       BOT_MANAGER_TOKEN_FILE: /internal/manager.token
       # The manager only inspects this image and never pulls; it must equal the project-image reference below, tag included.
-      BOT_PROJECT_IMAGE: ghcr.io/agent-ci-infra/bot-project-computer:${BOT_IMAGE_TAG:-latest}
+      BOT_PROJECT_IMAGE: ghcr.io/digmate-org/bot-project-computer:${BOT_IMAGE_TAG:-latest}
       BOT_TOOL_RESULTS_DIR: /tool-results
       BOT_PROJECT_TOOLS_DIR: /project-tools
       BOT_SKILL_STORE_DIR: /skill-store
@@ -328,7 +328,7 @@ services:
     restart: unless-stopped
   # Exits at once; it exists so Compose pulls the project image into the local Docker before the manager starts.
   project-image:
-    image: ghcr.io/agent-ci-infra/bot-project-computer:${BOT_IMAGE_TAG:-latest}
+    image: ghcr.io/digmate-org/bot-project-computer:${BOT_IMAGE_TAG:-latest}
     command: ["node", "-e", "process.exit(0)"]
     network_mode: none
     read_only: true
