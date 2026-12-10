@@ -102,7 +102,7 @@ async function startSshServer(t, { hostKey = genSshEd25519(), users, allowTcpip 
 
 function runShell(cmd, env) {
   return new Promise(resolveDone => {
-    const child = spawn('/bin/sh', ['-c', cmd], { env, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    const child = spawn('/bin/sh', ['-c', cmd], { env, detached: true, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
     let stdout = '', stderr = '';
     child.stdout.on('data', d => { stdout += d; });
     child.stderr.on('data', d => { stderr += d; });

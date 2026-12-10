@@ -49,7 +49,7 @@ console.log(JSON.stringify({ keys: keys.map(k => k.comment), signed })); s.end()
 // Paths reach shell scripts as environment variables, never spliced into the script text.
 const shell = (script, env = {}) => run('/bin/sh', ['-c', script], { ...process.env, NODE: process.execPath, ...env });
 function run(command, args, env = process.env) {
-  const child = spawn(command, args, { detached: true, env, stdio: ['ignore', 'pipe', 'pipe'] });
+  const child = spawn(command, args, { detached: true, windowsHide: true, env, stdio: ['ignore', 'pipe', 'pipe'] });
   let stdout = '', stderr = '';
   child.stdout.on('data', data => { stdout += data; });
   child.stderr.on('data', data => { stderr += data; });
@@ -121,9 +121,9 @@ test('an agent process passes its grant to the groups of its direct children, no
   // The agent starts a detached child (a command's shell, as runner/command.mjs does), which starts a detached grandchild.
   const script = `
     const { spawn } = await import('node:child_process');
-    const start = (args, env) => new Promise(resolve => { const c = spawn(process.execPath, args, { detached: true, env, stdio: ['ignore', 'pipe', 'inherit'] }); let out = ''; c.stdout.on('data', d => out += d); c.on('close', () => resolve(out.trim())); });
+    const start = (args, env) => new Promise(resolve => { const c = spawn(process.execPath, args, { detached: true, windowsHide: true, env, stdio: ['ignore', 'pipe', 'inherit'] }); let out = ''; c.stdout.on('data', d => out += d); c.on('close', () => resolve(out.trim())); });
     const child = await start(['--input-type=module', '-e', process.env.CLIENT], process.env);
-    const nested = await start(['--input-type=module', '-e', "const { spawn } = await import('node:child_process'); const c = spawn(process.execPath, ['--input-type=module', '-e', process.env.CLIENT], { detached: true, stdio: ['ignore', 'inherit', 'inherit'] }); c.on('close', () => {});"], process.env);
+    const nested = await start(['--input-type=module', '-e', "const { spawn } = await import('node:child_process'); const c = spawn(process.execPath, ['--input-type=module', '-e', process.env.CLIENT], { detached: true, windowsHide: true, stdio: ['ignore', 'inherit', 'inherit'] }); c.on('close', () => {});"], process.env);
     console.log(child); console.log(nested);`;
   const agent = shell('sleep 0.2; exec "$NODE" --input-type=module -e "$AGENT"', { AGENT: script, CLIENT: client(socket) });
   assert.ok(broker.register(agent.child.pid, grant, 'agent'));
@@ -269,10 +269,10 @@ test('a running agent moves to a newer grant only for its own task directory; an
   // The agent waits for a line on stdin before each child, so the test can re-arm between them.
   const script = `
     const { spawn } = await import('node:child_process');
-    const child = () => new Promise(resolve => { const c = spawn(process.execPath, ['--input-type=module', '-e', process.env.CLIENT], { detached: true, stdio: ['ignore', 'pipe', 'inherit'] }); let out = ''; c.stdout.on('data', d => out += d); c.on('close', () => resolve(out.trim())); });
+    const child = () => new Promise(resolve => { const c = spawn(process.execPath, ['--input-type=module', '-e', process.env.CLIENT], { detached: true, windowsHide: true, stdio: ['ignore', 'pipe', 'inherit'] }); let out = ''; c.stdout.on('data', d => out += d); c.on('close', () => resolve(out.trim())); });
     const lines = (await import('node:readline')).createInterface({ input: process.stdin });
     for await (const _ of lines) console.log(await child());`;
-  const agent = spawn(process.execPath, ['--input-type=module', '-e', script], { detached: true, env: { ...process.env, CLIENT: client(socket) }, stdio: ['pipe', 'pipe', 'inherit'] });
+  const agent = spawn(process.execPath, ['--input-type=module', '-e', script], { detached: true, windowsHide: true, env: { ...process.env, CLIENT: client(socket) }, stdio: ['pipe', 'pipe', 'inherit'] });
   t.after(() => { try { process.kill(-agent.pid, 'SIGKILL'); } catch {} });
   assert.ok(broker.register(agent.pid, first, 'agent', own));
   const answers = [];
@@ -287,7 +287,7 @@ test('a running agent moves to a newer grant only for its own task directory; an
   await ask(3);
   assert.deepEqual(answers, [['host-1'], ['host-1'], ['host-2']]);
   // Only a process registered as an agent can be re-armed: not a pid read from a file a task could write.
-  const stranger = spawn('sleep', ['5'], { detached: true });
+  const stranger = spawn('sleep', ['5'], { detached: true, windowsHide: true });
   t.after(() => { try { process.kill(stranger.pid, 'SIGKILL'); } catch {} });
   assert.equal(broker.rearm(stranger.pid, second, own), false);
   assert.equal(broker.rearm(agent.pid, { ...second, grant: 'not-a-grant' }, own), false);
@@ -353,11 +353,11 @@ test('broker releaseWorkspace revokes only that workspace while clear removes ev
   const ownGrant = payload([id(2)], [target(2)], 'o');
   const script = `
     const { spawn } = await import('node:child_process');
-    const child = () => new Promise(resolve => { const c = spawn(process.execPath, ['--input-type=module', '-e', process.env.CLIENT], { detached: true, stdio: ['ignore', 'pipe', 'inherit'] }); let out = ''; c.stdout.on('data', d => out += d); c.on('close', () => resolve(out.trim())); });
+    const child = () => new Promise(resolve => { const c = spawn(process.execPath, ['--input-type=module', '-e', process.env.CLIENT], { detached: true, windowsHide: true, stdio: ['ignore', 'pipe', 'inherit'] }); let out = ''; c.stdout.on('data', d => out += d); c.on('close', () => resolve(out.trim())); });
     const lines = (await import('node:readline')).createInterface({ input: process.stdin });
     for await (const _ of lines) console.log(await child());`;
-  const mainAgent = spawn(process.execPath, ['--input-type=module', '-e', script], { detached: true, env: { ...process.env, CLIENT: client(socket) }, stdio: ['pipe', 'pipe', 'inherit'] });
-  const ownAgent = spawn(process.execPath, ['--input-type=module', '-e', script], { detached: true, env: { ...process.env, CLIENT: client(socket) }, stdio: ['pipe', 'pipe', 'inherit'] });
+  const mainAgent = spawn(process.execPath, ['--input-type=module', '-e', script], { detached: true, windowsHide: true, env: { ...process.env, CLIENT: client(socket) }, stdio: ['pipe', 'pipe', 'inherit'] });
+  const ownAgent = spawn(process.execPath, ['--input-type=module', '-e', script], { detached: true, windowsHide: true, env: { ...process.env, CLIENT: client(socket) }, stdio: ['pipe', 'pipe', 'inherit'] });
   t.after(() => { for (const proc of [mainAgent, ownAgent]) try { process.kill(-proc.pid, 'SIGKILL'); } catch {} });
   assert.ok(broker.register(mainAgent.pid, mainGrant, 'agent', wsMain));
   assert.ok(broker.register(ownAgent.pid, ownGrant, 'agent', wsOwn));
@@ -368,7 +368,7 @@ test('broker releaseWorkspace revokes only that workspace while clear removes ev
   assert.deepEqual(await ask(mainAgent), ['host-1']);
   assert.deepEqual(await ask(ownAgent), ['host-2']);
   // Post-command reap with keepAgents=true releases command registrations in wsMain without revoking mainAgent.
-  const cmdProc = spawn('sleep', ['30'], { detached: true, stdio: 'ignore' });
+  const cmdProc = spawn('sleep', ['30'], { detached: true, windowsHide: true, stdio: 'ignore' });
   t.after(() => { try { process.kill(cmdProc.pid, 'SIGKILL'); } catch {} });
   assert.ok(broker.register(cmdProc.pid, mainGrant, 'command', wsMain));
   broker.releaseWorkspace(wsMain, { keepAgents: true });

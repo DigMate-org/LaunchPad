@@ -55,7 +55,7 @@ function close(error) {
 }
 
 function start(executable, args, env, name, protocol = false, cwd = root) {
-  const child = spawn(executable, args, { cwd, env, stdio: [protocol ? 'pipe' : 'ignore', 'pipe', 'pipe'] });
+  const child = spawn(executable, args, { cwd, env, windowsHide: true, stdio: [protocol ? 'pipe' : 'ignore', 'pipe', 'pipe'] });
   children.push(child);
   child.stderr.pipe(process.stderr, { end: false });
   if (!protocol) child.stdout.pipe(process.stderr, { end: false });

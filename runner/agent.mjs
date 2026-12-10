@@ -187,7 +187,7 @@ async function startAgent(dir,root,boot,workspaceId,{onSpawn,onAttach,env}={}){
   const out=await open(dir+'/process.log','a',0o600);
   // A task gets its worktree when it first needs one (#769): until then the session starts in the task directory.
   const cwd=await stat(root+'/repo').then(()=>root+'/repo',()=>root);
-  try{const child=spawn('node',[runnerRoot+'/pi-entry.mjs',root],{cwd,env:{...environment,...env,...workspaceTag(workspaceId)},detached:true,stdio:['ignore',out.fd,out.fd]});
+  try{const child=spawn('node',[runnerRoot+'/pi-entry.mjs',root],{cwd,env:{...environment,...env,...workspaceTag(workspaceId)},detached:true,windowsHide:true,stdio:['ignore',out.fd,out.fd]});
     if(child.pid)try{onSpawn?.(child.pid);}catch{}
     await writeFile(dir+'/state.json',JSON.stringify({state:'running',pid:child.pid,boot}),{mode:0o600});child.unref();}
   finally{await out.close();}return {started:true};
@@ -448,6 +448,7 @@ export async function agentOperation(input,root){
         cwd:root+'/repo',
         env:{...environment,...(input._sshEnv||{}),...workspaceTag(input.workspace_id),...extraLocalEnv},
         detached:true,
+        windowsHide:true,
         stdio:['ignore',out.fd,out.fd],
       });
       childPid=child.pid;

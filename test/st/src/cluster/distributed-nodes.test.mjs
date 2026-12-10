@@ -686,6 +686,7 @@ test('assistant single-writer cross-node handoff (stop-old-before-start-new), UD
       const child = spawn('/bin/sh', ['-c', `ssh -v -F "${cfgPath}" remote-box hello-${label}`], {
         env: { PATH: process.env.PATH, HOME: sshDir, LANG: 'C.UTF-8', ...broker.environment() },
         detached: true,
+        windowsHide: true,
         stdio: ['ignore', 'pipe', 'pipe'],
       });
       assert.ok(broker.register(child.pid, sshGrant.payload, 'command'));

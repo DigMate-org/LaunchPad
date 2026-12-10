@@ -73,7 +73,7 @@ async function startSshServer(t, { hostKey = genSshEd25519(), users }) {
 
 function runShell(cmd, env, timeoutMs = 30_000) {
   return new Promise(resolveDone => {
-    const child = spawn('/bin/sh', ['-c', cmd], { env, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    const child = spawn('/bin/sh', ['-c', cmd], { env, detached: true, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
     let stdout = '', stderr = '', settled = false;
     const finish = code => {
       if (settled) return;

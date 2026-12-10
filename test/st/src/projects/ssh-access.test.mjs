@@ -133,7 +133,7 @@ function sshServer({ hostKey = keyPair(), users, workdir, allowTcpip = false, al
 
 function run(file, args, env) {
   return new Promise(resolve => {
-    const child = spawn(file, args, { env, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    const child = spawn(file, args, { env, detached: true, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
     let stdout = '', stderr = '';
     child.stdout.on('data', data => { stdout += data; });
     child.stderr.on('data', data => { stderr += data; });
@@ -393,7 +393,7 @@ test('verified key-only targets hide real addresses, work for all roles, support
   // 8. Real `ssh -L` local port forwarding through the unified tunnel.
   const localForwardPort = await freePort();
   const fwdChild = spawn('/bin/sh', ['-c', `exec ssh -F "$SSH_CONFIG_FILE" -o ExitOnForwardFailure=yes -L 127.0.0.1:${localForwardPort}:127.0.0.1:${backendEcho.address().port} -N build-box`], {
-    env, detached: true, stdio: ['ignore', 'pipe', 'pipe'],
+    env, detached: true, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'],
   });
   let fwdStderr = '';
   fwdChild.stderr.on('data', d => { fwdStderr += d; });
@@ -424,7 +424,7 @@ test('verified key-only targets hide real addresses, work for all roles, support
   // 9. Real `ssh -R` remote port forwarding through the jump-host tunnel, and verify grant.close() kills jump tunnel cleanly!
   const remoteForwardPort = await freePort();
   const revChild = spawn('/bin/sh', ['-c', `exec ssh -F "$SSH_CONFIG_FILE" -o ExitOnForwardFailure=yes -R 127.0.0.1:${remoteForwardPort}:127.0.0.1:${localService.address().port} -N lab-behind`], {
-    env, detached: true, stdio: ['ignore', 'pipe', 'pipe'],
+    env, detached: true, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'],
   });
   let revStderr = '';
   revChild.stderr.on('data', d => { revStderr += d; });

@@ -62,7 +62,7 @@ npm run test:e2e
 - 运行单个测试文件：`npm test -- test/st/src/channels/channel-setup.test.mjs`
 - 调整并行度：`npm test -- --jobs 4` 或 `BOT_TEST_JOBS=4`（默认上限为 `min(CPU 核数, 8)`；E2E 默认上限为 `min(CPU 核数, 4)`，可用 `BOT_E2E_WORKERS` 或 `--workers` 调整）
 - 回环测试默认注入 `BOT_GITHUB_PACING_DISABLED=1` 关闭 GitHub 写限速的 1.5s 真实睡眠；需要验证真实 `runner.mjs --stdin` 单次子进程冷启动路径时可传 `BOT_LOCAL_RUNNER_ONESHOT=1`。
-- 单个测试集默认最多运行 1800 秒，到点先 `SIGTERM`、10 秒后 `SIGKILL`（连同它拉起及逃逸的进程），该集记为失败，其余集照常运行；机器很忙或调试挂住的集时用 `BOT_TEST_SET_TIMEOUT=<秒>` 调整。本机默认仍是 1800 秒；CI 的 `npm test` 把它设为 900 秒，让开跑后 590 秒内启动的集挂住时，能在外层 1500 秒的 `timeout --signal=KILL` 之前被点名。
+- 单个测试集默认最多运行 1800 秒，到点先 `SIGTERM`、10 秒后 `SIGKILL`（连同它拉起及逃逸的进程；Windows 上无进程组，用 `taskkill /T /F` 结束整棵进程树），该集记为失败，其余集照常运行；机器很忙或调试挂住的集时用 `BOT_TEST_SET_TIMEOUT=<秒>` 调整。本机默认仍是 1800 秒；CI 的 `npm test` 把它设为 900 秒，让开跑后 590 秒内启动的集挂住时，能在外层 1500 秒的 `timeout --signal=KILL` 之前被点名。
 - 仅运行单个 E2E spec：`npm run test:e2e -- test/e2e/console/console-shell.spec.mjs`（E2E 临时文件自动隔离在 `.tmp/e2e-tmp/` 并在结束后清理）
 
 ### 测试分层与编写约定
@@ -89,6 +89,8 @@ npm run test:e2e
    - 临时日志、失败 trace 等产物一律写入被 git 忽略的 `.tmp/`，禁止提交进仓库。
 
 ### 其他常用开发约束
+
+- **spawn 必带 `windowsHide`**：任何 `child_process` 调用点只要选项含 `detached: true`，就必须同时传 `windowsHide: true`（`test/ut/framework/spawn-windows-hide.test.mjs` 对全仓静态扫描强制）。Windows 上 `detached` 进程没有控制台——且实测 `DETACHED_PROCESS` 会压制 `windowsHide`——它派生的每个控制台子进程都会新建一个可见终端窗口（2026-12 的"弹窗洪水"事故根因）；`windowsHide` 在 POSIX 上被忽略，无跨平台副作用。需要进程树整体不弹窗的场景（如测试集运行器的 `node --test` 子进程）在 Windows 上放弃 `detached`、只用 `windowsHide`，由子孙进程继承其隐藏控制台。
 
 - **新增静态资源**：新增 `static/` 下的脚本或样式时，必须同步更新 `static/index.html` 与 `src/server.ts` 中的静态资源白名单。
 - **新增飞书权限**：只在 `src/channels/feishu.ts` 的 `FEISHU_SCOPES` 新增条目，并同步更新 [`docs/features/assistants-and-channels.md`](docs/features/assistants-and-channels.md) 中的权限表（`test/st/src/channels/channel-setup.test.mjs` 会校验两者严格一致）。

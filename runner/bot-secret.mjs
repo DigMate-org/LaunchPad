@@ -301,6 +301,9 @@ async function cmdRun(args) {
   const child = spawn(cmdArgs[0], cmdArgs.slice(1), {
     stdio: 'inherit',
     shell: false,
+    // Runs under the runner's detached command tree (no console of its own); without windowsHide the command
+    // would allocate a visible console window on Windows. POSIX ignores the option.
+    windowsHide: true,
     env: { ...process.env, ...injected },
   });
 

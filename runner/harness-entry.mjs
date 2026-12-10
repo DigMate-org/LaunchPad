@@ -509,9 +509,12 @@ try {
     stderrTail = (stderrTail + text).slice(-4000);
   });
 
+  // The harness-entry process is spawned detached (runner/agent.mjs), so it owns no console: without windowsHide
+  // every CLI child it spawns would allocate a new, visible console window on Windows. POSIX ignores the option.
   cliChild = spawn(spawnCmd, spawnArgs, {
     cwd: repoDir,
     env: childEnv,
+    windowsHide: true,
     stdio: ['pipe', 'pipe', 'pipe'],
   });
 

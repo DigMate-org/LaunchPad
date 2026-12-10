@@ -2,7 +2,7 @@
 // and different sets run at the same time. Each set gets its own TMPDIR and HOME inside one run directory under .tmp/,
 // and its processes may only connect to loopback (test/framework/test-network-guard.mjs). Rules for writing tests that fit
 // this: CONTRIBUTING.md, section 检查与测试.
-import { execFileSync, spawn } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { availableParallelism, cpus } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -10,6 +10,7 @@ import { discoverSets, planShards } from './test-plan.mjs';
 
 const usage = 'usage: node test/framework/test-sets.mjs [--jobs N] [--shard INDEX/TOTAL] [test/.../<name>.test.mjs ...]';
 const DEFAULT_MAX_JOBS = 8;
+const isWindows = process.platform === 'win32';
 const hasProc = existsSync('/proc');
 const myUid = typeof process.getuid === 'function' ? process.getuid() : null;
 const defaultJobs = Math.min(availableParallelism(), DEFAULT_MAX_JOBS);
@@ -78,7 +79,13 @@ async function runSet(set) {
   delete env.BOT_TEST_REPORT; delete env.BOT_TEST_SUMMARY; delete env.BOT_TEST_SHARD;
   mkdirSync(env.TMPDIR, { recursive: true }); mkdirSync(env.HOME);
   const start = Date.now(), output = [];
-  const child = spawn(process.execPath, ['--test', '--test-reporter=tap', '--test-concurrency=1', ...set.files], { env, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
+  // Windows cannot keep the detached process group: measured on Win11 (GetConsoleCP), detached:true defeats
+  // windowsHide:true there (DETACHED_PROCESS wins, the set process gets no console), so every node --test file
+  // child it spawns allocates a new, visible console window — the popup flood. Windows therefore drops detached
+  // and takes the hidden console windowsHide creates instead, which every descendant inherits; its process-tree
+  // cleanup switches to taskkill /T /F (stop, settle). POSIX keeps the detached process group unchanged.
+  const child = spawn(process.execPath, ['--test', '--test-reporter=tap', '--test-concurrency=1', ...set.files],
+    { env, windowsHide: true, detached: !isWindows, stdio: ['ignore', 'pipe', 'pipe'] });
   child.setRoot = root;
   children.add(child); active++; peak = Math.max(peak, active);
   child.stdout.on('data', chunk => output.push(chunk)); child.stderr.on('data', chunk => output.push(chunk));
@@ -137,6 +144,14 @@ else rmSync(run, { recursive: true, force: true });
 // so matching process-tree descendants, process-group members, and processes tagged with that root catches escaped helpers
 // without touching sibling sets or unrelated host processes.
 function stop(child, signal) {
+  if (isWindows) {
+    winTreeKill(child);
+    child.killer ??= setTimeout(() => {
+      winTreeKill(child);
+      child.stdout.destroy(); child.stderr.destroy();
+    }, grace);
+    return;
+  }
   const running = child.exitCode === null && child.signalCode === null;
   const { pids, groups } = collectSetProcesses(child, running);
   child.tree = [...new Set([...(child.tree || []), ...pids])];
@@ -157,6 +172,7 @@ function stop(child, signal) {
 // After a set has closed (normally, on failure, on timeout or on interrupt): nothing it started may outlive it.
 function settle(child) {
   clearTimeout(child.killer);
+  if (isWindows) { winTreeKill(child); return 0; }
   if (child.pid) send(-child.pid, 'SIGKILL');
   const { pids, groups } = collectSetProcesses(child, false);
   for (const pgid of new Set([...groups, ...(child.groups || [])])) send(-pgid, 'SIGKILL');
@@ -247,5 +263,12 @@ function collectSetProcesses(child, includeRootPid) {
 }
 
 function send(pid, signal) { try { process.kill(pid, signal); } catch { /* already gone */ } }
+
+// Windows has neither process groups nor /proc: taskkill /T /F ends the set's whole process tree, anchored at the
+// set's node --test process (never detached there, so its pid is the tree root and no reused-pid window opens
+// while the ChildProcess object is still reporting that pid).
+function winTreeKill(child) {
+  if (child.pid) try { spawnSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], { stdio: 'ignore' }); } catch { /* already gone */ }
+}
 
 function fail(message) { console.error(message); process.exit(2); }

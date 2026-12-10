@@ -152,7 +152,7 @@ test('the manager forwards a run\'s SSH grant only to the daemon, writes address
     assert.equal((await execute({ operation_id: opId(), generation: 1, request: { type: 'workspace_init', workspace_id: task } })).ok, true);
     mkdirSync(join(work, 'tasks', task, 'agent'), { recursive: true });
   }
-  const agentA = spawn('sleep', ['30'], { detached: true, stdio: 'ignore' });
+  const agentA = spawn('sleep', ['30'], { detached: true, windowsHide: true, stdio: 'ignore' });
   undo.push(() => { try { process.kill(-agentA.pid, 'SIGKILL'); } catch {} });
   assert.ok(daemon.ssh.register(agentA.pid, ssh, 'agent', taskA));
   for (const task of [taskA, taskB]) writeFileSync(join(work, 'tasks', task, 'agent', 'state.json'), JSON.stringify({ state: 'running', pid: agentA.pid }));
@@ -175,11 +175,11 @@ test('the manager forwards a run\'s SSH grant only to the daemon, writes address
       const r = spawnSync(process.execPath, [process.env.GATE, 'check', process.env.SOCK, process.env.TARGET], { stdio: 'ignore' });
       console.log(String(r.status));
     }
-  `], { detached: true, env: { ...process.env, GATE: gate, SOCK: daemon.ssh.socketPath, TARGET: target.id }, stdio: ['pipe', 'pipe', 'inherit'] });
+  `], { detached: true, windowsHide: true, env: { ...process.env, GATE: gate, SOCK: daemon.ssh.socketPath, TARGET: target.id }, stdio: ['pipe', 'pipe', 'inherit'] });
   undo.push(() => { try { process.kill(-agentRunner.pid, 'SIGKILL'); } catch {} });
   const keepGrant = { ...ssh, grant: 'rsg_' + randomBytes(32).toString('base64url') };
   assert.ok(daemon.ssh.register(agentRunner.pid, keepGrant, 'agent', keepWs));
-  const bgCmd = spawn('sleep', ['30'], { detached: true, stdio: 'ignore' });
+  const bgCmd = spawn('sleep', ['30'], { detached: true, windowsHide: true, stdio: 'ignore' });
   undo.push(() => { try { process.kill(-bgCmd.pid, 'SIGKILL'); } catch {} });
   assert.ok(daemon.ssh.register(bgCmd.pid, keepGrant, 'command', keepWs));
   const askAgentCheck = () => new Promise(resolve => {
