@@ -178,6 +178,9 @@ if (process.argv[1] && resolve(fileURLToPath(import.meta.url)) === resolve(proce
   const child = spawn(realGh, args, {
     stdio: ['inherit', 'pipe', 'pipe'],
     env: cleanEnv,
+    // The wrapper runs under the runner's detached command tree (no console of its own); without windowsHide gh
+    // would allocate a visible console window on Windows. POSIX ignores the option.
+    windowsHide: true,
   });
 
   child.stdout.on('data', chunk => outMask.data(chunk));

@@ -5,12 +5,13 @@
 // itself would not stop.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const root = fileURLToPath(new URL('../../../', import.meta.url)), runner = join(root, 'test/framework/test-sets.mjs');
+const isWindows = process.platform === 'win32';
 
 function fixtures(t) {
   mkdirSync(join(root, '.tmp'), { recursive: true });
@@ -29,14 +30,21 @@ await new Promise(() => setInterval(() => {}, 1000));
 
 // The runner works in the fixture directory, so its .tmp/ (timings, run directories) stays out of the checkout's own.
 // If the limit under test stops working, the nested runner never ends, and waiting for it would keep this file's
-// process alive past the test's own timeout, hanging the outer set just like #1371. So the runner gets its own process
-// group and a deadline that SIGKILLs the whole group: the test then fails on its assertions within a minute.
+// process alive past the test's own timeout, hanging the outer set just like #1371. So the nested runner is killed
+// on a deadline: POSIX gives it its own process group and SIGKILLs the whole group, Windows (where detached:true
+// defeats windowsHide and would flash a console window per node --test child) kills the whole tree with taskkill.
+// The test then fails on its assertions within a minute either way.
+function treeKill(pid) {
+  if (isWindows) { try { spawnSync('taskkill', ['/PID', String(pid), '/T', '/F'], { stdio: 'ignore' }); } catch { /* already gone */ } }
+  else try { process.kill(-pid, 'SIGKILL'); } catch {}
+}
+
 function start({ dir, files }, timeout) {
   const env = { ...process.env, BOT_TEST_SET_TIMEOUT: String(timeout), BOT_TEST_JOBS: '2' };
   // A nested runner must not inherit the outer node --test context, or the fixtures are reported as skipped.
   delete env.NODE_TEST_CONTEXT; delete env.NODE_OPTIONS; delete env.BOT_TEST_REPORT; delete env.BOT_TEST_SUMMARY; delete env.BOT_TEST_SHARD;
-  const child = spawn(process.execPath, [runner, ...files], { cwd: dir, env, detached: true, stdio: ['ignore', 'pipe', 'pipe'] }), output = [];
-  const deadline = setTimeout(() => { try { process.kill(-child.pid, 'SIGKILL'); } catch {} }, 45_000);
+  const child = spawn(process.execPath, [runner, ...files], { cwd: dir, env, windowsHide: true, detached: !isWindows, stdio: ['ignore', 'pipe', 'pipe'] }), output = [];
+  const deadline = setTimeout(() => { treeKill(child.pid); }, 45_000);
   child.stdout.on('data', chunk => output.push(chunk)); child.stderr.on('data', chunk => output.push(chunk));
   const ended = new Promise((resolve, reject) => {
     child.on('error', error => { clearTimeout(deadline); reject(error); });
@@ -111,6 +119,7 @@ test('spawns a detached reparented child', () => {
     const { writeFileSync } = require('node:fs');
     const c = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)', process.argv[1]], {
       detached: true,
+      windowsHide: true,
       env: { PATH: process.env.PATH, BOT_LOCAL_WORKSPACE: process.argv[1] },
       stdio: 'ignore',
     });

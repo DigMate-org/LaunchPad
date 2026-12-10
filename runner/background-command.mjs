@@ -27,12 +27,12 @@ process.once('message', ({ command, secrets }) => {
   const send = message => { if (process.connected) process.send(message, () => {}); };
   let child;
   if (Buffer.byteLength(command, 'utf8') <= INLINE_ARGV_COMMAND_LIMIT) {
-    child = spawn('/bin/sh', ['-c', command], { env: process.env, stdio: ['ignore', 'pipe', 'pipe'] });
+    child = spawn('/bin/sh', ['-c', command], { env: process.env, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
   } else {
     let scriptFd;
     try {
       scriptFd = openScriptFd(command);
-      child = spawn('/bin/sh', ['/dev/fd/3'], { env: process.env, stdio: ['ignore', 'pipe', 'pipe', scriptFd] });
+      child = spawn('/bin/sh', ['/dev/fd/3'], { env: process.env, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe', scriptFd] });
     } catch (error) {
       writeSync(2, String(error?.message || error));
       send({ type: 'exit', code: 127, signal: null });

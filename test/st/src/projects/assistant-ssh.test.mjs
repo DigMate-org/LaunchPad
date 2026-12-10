@@ -178,7 +178,7 @@ function sshServer({ hostKey = ed25519Key(), users, workdir, allowTcpip = false,
 
 function runProcess(file, args, env) {
   return new Promise(resolve => {
-    const child = spawn(file, args, { env, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    const child = spawn(file, args, { env, detached: true, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
     let stdout = '', stderr = '';
     child.stdout.on('data', data => { stdout += data; });
     child.stderr.on('data', data => { stderr += data; });
@@ -810,7 +810,7 @@ test('real OpenSSH ssh/scp/rsync/-L/-R and jump host work with prefixed assistan
     '-L', `127.0.0.1:${localFwdPort}:127.0.0.1:${backendEcho.address().port}`,
     '-R', `127.0.0.1:${remoteFwdPort}:127.0.0.1:${localService.address().port}`,
     'acme__web--prod-box',
-  ], { env: sshEnv, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
+  ], { env: sshEnv, detached: true, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
   t.after(() => { try { process.kill(-fwdProc.pid, 'SIGKILL'); } catch {} });
   assert.ok(broker.register(fwdProc.pid, grant.payload, 'command'));
 

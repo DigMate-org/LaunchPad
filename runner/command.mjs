@@ -91,12 +91,12 @@ export function command(value, cwd, timeoutMs = 10000, { outputFile, keepBackgro
       if (logPath) fd = openSync(logPath, 'w', 0o600);
       let child;
       if (Buffer.byteLength(value, 'utf8') <= INLINE_ARGV_COMMAND_LIMIT) {
-        child = spawn('/bin/sh', ['-c', value], { cwd, detached: true, env: childEnv, stdio: ['ignore', 'pipe', 'pipe'] });
+        child = spawn('/bin/sh', ['-c', value], { cwd, detached: true, windowsHide: true, env: childEnv, stdio: ['ignore', 'pipe', 'pipe'] });
       } else {
         let scriptFd;
         try {
           scriptFd = openShellScriptFd(value, cwd);
-          child = spawn('/bin/sh', ['/dev/fd/3'], { cwd, detached: true, env: childEnv, stdio: ['ignore', 'pipe', 'pipe', scriptFd] });
+          child = spawn('/bin/sh', ['/dev/fd/3'], { cwd, detached: true, windowsHide: true, env: childEnv, stdio: ['ignore', 'pipe', 'pipe', scriptFd] });
         } catch (error) {
           if (fd !== undefined) { closeSync(fd); fd = undefined; }
           reject(error);
@@ -152,7 +152,7 @@ function backgroundCommand(value, cwd, timeoutMs, { outputFile, extra, childEnv,
     let child;
     try {
       child = spawn(process.execPath, [fileURLToPath(new URL('./background-command.mjs', import.meta.url))],
-        { cwd, detached: true, env: childEnv, stdio: ['ignore', fd, fd, 'ipc'] });
+        { cwd, detached: true, windowsHide: true, env: childEnv, stdio: ['ignore', fd, fd, 'ipc'] });
       if (child.pid) try { onSpawn?.(child.pid); } catch {}
     } finally { closeSync(fd); }
     let done = false, code = null, signal = null, timedOut = false;

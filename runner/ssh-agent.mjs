@@ -60,7 +60,7 @@ export function peerCredentials(socket, python = 'python3') {
   if (!Number.isSafeInteger(fd) || fd < 0) return Promise.resolve(null);
   return new Promise(resolve => {
     let output = '', child;
-    try { child = spawn(python, ['-I', '-S', '-c', peerScript], { stdio: ['ignore', 'pipe', 'ignore', fd] }); }
+    try { child = spawn(python, ['-I', '-S', '-c', peerScript], { windowsHide: true, stdio: ['ignore', 'pipe', 'ignore', fd] }); }
     catch { resolve(null); return; }
     const timer = setTimeout(() => child.kill('SIGKILL'), 5000);
     child.stdout.on('data', data => { output += data; });

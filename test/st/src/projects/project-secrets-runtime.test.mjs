@@ -201,6 +201,7 @@ test('Gateway /v1/secrets/*, SecretBroker SO_PEERCRED ancestor verification, bot
       // Wait briefly until parent registers our PID (avoid race in test; daemon registers synchronously on spawn!).
       const child = spawn('/bin/sh', ['-c', `sleep 0.05; /bin/sh -c ${JSON.stringify(shellCmd)}`], {
         detached: true,
+        windowsHide: true,
         env: {
           PATH: process.env.PATH,
           BOT_LOCAL_EXECUTION: 'true',
@@ -368,6 +369,7 @@ test('Gateway /v1/secrets/*, SecretBroker SO_PEERCRED ancestor verification, bot
       const remoteRes = await new Promise((resolve, reject) => {
         const child = spawn('/bin/sh', ['-c', `sleep 0.05; "${process.execPath}" "${botSecretBin}" get staging API_KEY`], {
           detached: true,
+          windowsHide: true,
           env: { PATH: process.env.PATH, BOT_LOCAL_EXECUTION: 'true', ...remoteBroker.environment() },
           stdio: ['ignore', 'pipe', 'pipe'],
         });

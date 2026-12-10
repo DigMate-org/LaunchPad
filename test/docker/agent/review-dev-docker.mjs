@@ -180,7 +180,7 @@ try{
   passed('interrupted container work is rechecked and resumed in a fresh attempt without a duplicate comment');
   const execute=async command=>{const r=await fetch('http://127.0.0.1:18893/v1/projects/101/execute',{method:'POST',headers:{Authorization:'Bearer '+managerToken,'Content-Type':'application/json'},body:JSON.stringify({operation_id:id(),generation:1,request:{type:'command',command}})});assert.equal(r.status,200);return (await r.json()).result;};
   const orphanScript=Buffer.from("setTimeout(()=>require('node:fs').writeFileSync('/workspace/orphan-marker','unexpected'),2000)").toString('base64');
-  const detached=await execute(`node -e "require('node:child_process').spawn(process.execPath,['-e',Buffer.from('${orphanScript}','base64').toString()],{detached:true,stdio:'ignore'}).unref()"`);
+  const detached=await execute(`node -e "require('node:child_process').spawn(process.execPath,['-e',Buffer.from('${orphanScript}','base64').toString()],{detached:true,windowsHide:true,stdio:'ignore'}).unref()"`);
   assert.equal(detached.ok,true);assert.equal(detached.result.exit_code,0);
   const isolated=await execute(`node -e "setTimeout(()=>process.exit(require('node:fs').existsSync('/workspace/orphan-marker')?1:0),2500)"`);assert.equal(isolated.result.exit_code,0);
   passed('detached processes cannot outlive a command and overlap the next project execution');
