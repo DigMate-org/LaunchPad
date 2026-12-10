@@ -67,6 +67,14 @@
 
 响应面由隔离测试矩阵钉死：列表与集合读取永远不携带 `expected`，任务详情（`GET /api/eval/tasks/:id`）是唯一的 `expected` 读取入口（`test/st/src/eval/eval-isolation.test.mjs`）；所有运行面（列表、详情、报告、结果、用量行）同样永不携带 `expected`，结果摘要不携带 `observed` 原文（`test/st/src/eval/eval-run-isolation.test.mjs`）。
 
+## 控制台题库界面（实验性 · 默认关闭）
+
+`static/project/eval-admin.js` 是 `/api/eval` 的纯前端消费者，挂靠在超管设置页（`static/project/admin.js`）新增的「评测题库」页签下，由一个默认关闭的平台开关控制：
+
+- 开关存于全局设置键 `eval.task_bank_ui`（`src/app/settings.ts`，`GET /api/settings` 视图暴露为 `eval_task_bank_ui`，`PATCH /api/settings` 仅超管可写并审计）。`/api/auth/me` 只对 `super_admin` 会话附带该标志，因此前端读取它**零额外请求**。
+- 关闭时零影响：`projectAdminSection()` 不渲染页签、不发任何 `/api/eval` 请求；陈旧的 `?tab=eval` 地址回落到「管控与状态」。唯一始终渲染的是「管控与状态」页签末尾的开关卡片——它是关闭后重新进入该功能的唯一入口。
+- 消费者纪律与接口隔离一致：题集/题目列表按字段白名单渲染（即使接口异常泄漏 `expected` 也到不了 DOM），期望答案编辑只存在于单题详情视图；创建与导入表单不设 expected 编辑器（答案在详情中补充）；错误码映射为可读中文，`eval_task_exists`（409）等去重冲突原样呈现。
+
 ## 期望检查契约与确定性评分器
 
 `expected` 支持一个可选的 `checks` 字段，把"这道题做对了"表达为结构化的分层检查契约。它由 `src/eval/scoring.ts` 定义、校验并复算，是演进计划第 1 步（确定性评分器）的落点。

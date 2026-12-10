@@ -6,15 +6,20 @@ function projectAdminSection() {
   if (!isSuperAdminUser()) return [pageNotFoundState(current.id)];
   const id = String(current.id);
   const rawTab = projectQueryParams().get('tab') || '';
-  const activeTab = ['compute', 'ssh'].includes(rawTab) ? rawTab : 'controls';
+  // The experimental eval task bank (#83) exists only while its default-off flag is on: without it
+  // the tab is not listed and an old ?tab=eval address falls back to the controls tab unchanged.
+  const evalBank = evalBankUiEnabled();
+  const activeTab = ['compute', 'ssh'].includes(rawTab) || (evalBank && rawTab === 'eval') ? rawTab : 'controls';
   const tabs = projectSubTabs('超管设置页签', [
     { key: 'controls', label: '管控与状态', href: `#/projects/${id}/admin`, testId: 'admin-tab-controls' },
     { key: 'compute', label: '资源与节点', href: `#/projects/${id}/admin?tab=compute`, testId: 'admin-tab-compute' },
     { key: 'ssh', label: 'SSH 主机', href: `#/projects/${id}/admin?tab=ssh`, testId: 'admin-tab-ssh' },
+    ...(evalBank ? [{ key: 'eval', label: '评测题库（实验性）', href: `#/projects/${id}/admin?tab=eval`, testId: 'admin-tab-eval' }] : []),
   ], activeTab);
 
   if (activeTab === 'compute') return [tabs, ...adminComputeTab()];
   if (activeTab === 'ssh') return [tabs, sshTargetsCard(id, true)];
+  if (activeTab === 'eval') return [tabs, ...adminEvalBankTab(id)];
   return [tabs, ...adminControlsTab()];
 }
 
@@ -25,6 +30,7 @@ function adminControlsTab() {
     adminProjectDangerCard(),
     adminLegacyMembersCard(),
     adminTechInfoFold(),
+    adminEvalBankFlagCard(),
   );
   return [layout];
 }

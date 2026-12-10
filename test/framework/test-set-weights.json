@@ -58,6 +58,7 @@
   "channel-ledger": 22.736,
   "channel-media": 12.143,
   "channel-missed-events": 7.125,
+  "eval-bank-ui": 1.1,
   "channel-participation-modes": 7.566,
   "channel-reactions": 13.214,
   "channel-reply-targets": 9.472,

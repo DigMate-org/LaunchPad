@@ -293,6 +293,105 @@ test.describe('project-danger-tasks', () => {
   });
 });
 
+test.describe('eval-task-bank-ui', () => {
+  // #83 评测题库界面：默认关闭的实验性功能。关闭时超管设置页与开启前完全一致（零布局差异、零新请求），
+  // 开关卡片是唯一新增物；开启后出现「评测题库」页签，走真实 /api/eval 消费链路。
+  const evalRequests = page => {
+    const paths = [];
+    page.on('request', request => { if (request.url().includes('/api/eval')) paths.push(request.url()); });
+    return paths;
+  };
+
+  test('the default-off flag leaves the super-admin settings page byte-identical apart from the toggle card', async ({ page }) => {
+    const f = await identityFixture(), errors = []; page.on('pageerror', err => errors.push(err.message));
+    try {
+      const evalPaths = evalRequests(page);
+      await login(page, f, '/#/projects/101/admin');
+      // The toggle card is the only new element; it names the feature and its default-off state.
+      const flagCard = page.getByTestId('admin-eval-bank-flag');
+      await expect(flagCard).toContainText('实验性 · 未正式发布');
+      await expect(flagCard).toContainText('已关闭（默认关闭）');
+      // No eval tab in the settings sub-navigation, and no eval bank content anywhere.
+      const tabs = page.getByRole('navigation', { name: '超管设置页签' });
+      await expect(tabs.getByRole('link')).toHaveText(['管控与状态', '资源与节点', 'SSH 主机']);
+      await expect(page.getByTestId('admin-eval-bank')).toHaveCount(0);
+      // A stale ?tab=eval address falls back to the controls tab instead of rendering eval content.
+      await page.goto(f.h.admin + '/#/projects/101/admin?tab=eval');
+      await expect(page).toHaveURL(/#\/projects\/101\/admin\?tab=eval$/);
+      await expect(tabs.locator('[aria-current=page]')).toHaveText('管控与状态');
+      await expect(page.getByTestId('admin-eval-bank')).toHaveCount(0);
+      // Red line: with the flag off the console never asks the eval API at all.
+      expect(evalPaths).toEqual([]);
+      expect(errors).toEqual([]);
+    } finally { await f.close(); }
+  });
+
+  test('enabling the flag reveals the experimental tab: create set, create task, edit expected in detail, import, retire', async ({ page }) => {
+    const f = await identityFixture(), errors = []; page.on('pageerror', err => errors.push(err.message));
+    try {
+      // A finished task in the project history becomes an importable benchmark candidate.
+      f.h.store.run(
+        `INSERT INTO tasks(id,repository_id,object_number,kind,status,summary,input,result,created_at,updated_at)
+         VALUES('import-src-1','101',1,'review.issue','succeeded','修复登录超时','{}',NULL,'2026-11-11T12:00:00.000Z','2026-11-11T12:00:00.000Z')`);
+      await login(page, f, '/#/projects/101/admin');
+      await page.getByTestId('admin-eval-bank-flag').getByRole('button', { name: '开启评测题库界面', exact: true }).click();
+      // The toggle persists and the settings page re-renders with the experimental tab.
+      await expect(page.getByTestId('admin-tab-eval')).toBeVisible();
+      expect(f.h.store.get("SELECT value FROM settings WHERE key='eval.task_bank_ui'").value).toBe('1');
+      await page.getByTestId('admin-tab-eval').click();
+      await expect(page).toHaveURL(/#\/projects\/101\/admin\?tab=eval$/);
+      await expect(page.getByTestId('admin-eval-bank')).toContainText('实验性 · 未正式发布');
+
+      // Create a set; the list shows it with its counts.
+      await page.getByRole('button', { name: '新建题集', exact: true }).click();
+      await page.getByLabel('名称（必填，不超过 120 字符）', { exact: true }).fill('冒烟题集');
+      await page.getByRole('button', { name: '保存题集', exact: true }).click();
+      await expect(page.getByTestId('admin-eval-sets')).toContainText('题集已创建。');
+      await expect(page.getByTestId('admin-eval-sets')).toContainText('冒烟题集');
+
+      // Manage its tasks: the create form has no expected editor (the answer is completed in detail).
+      await page.getByRole('button', { name: '管理题目', exact: true }).click();
+      await expect(page.getByTestId('admin-eval-tasks')).toContainText('评测题目 — 冒烟题集');
+      await page.getByRole('button', { name: '新建题目', exact: true }).click();
+      await expect(page.getByTestId('admin-eval-task-create')).toBeVisible();
+      await expect(page.getByTestId('admin-eval-task-create').getByLabel(/expected（期望答案/)).toHaveCount(0);
+      await page.getByLabel('标题（必填，不超过 200 字符）', { exact: true }).fill('修复登录超时');
+      await page.getByLabel('题面（必填，不超过 60000 字符）', { exact: true }).fill('登录 30 秒后掉线，请定位会话过期处理。');
+      await page.getByRole('button', { name: '保存题目', exact: true }).click();
+      await expect(page.getByTestId('admin-eval-tasks')).toContainText('题目已创建。期望答案请在题目详情中补充。');
+
+      // Import from task history: only "what happened"; the answer still needs a human in detail.
+      await page.getByTestId('admin-eval-import').getByLabel('任务 ID（必填）', { exact: true }).fill('import-src-1');
+      await page.getByRole('button', { name: '导入这道任务', exact: true }).click();
+      await expect(page.getByTestId('admin-eval-import')).toContainText('已导入。期望答案请在题目详情中补充。');
+
+      // The detail view is the only surface that shows and edits the benchmark-private answer.
+      await expect(page.getByTestId('admin-eval-tasks')).toContainText('修复登录超时');
+      await expect(page.getByTestId('admin-eval-tasks')).not.toContainText('"verdict":"complete"');
+      await page.getByRole('button', { name: '详情', exact: true }).first().click();
+      const expectedEditor = page.getByLabel('expected（期望答案，仅此处可见与编辑）');
+      await expect(expectedEditor).toHaveValue('{}');
+      await expectedEditor.fill('{"verdict":"complete","checks":[{"id":"session","kind":"regex","value":"token 刷新"}]}');
+      await page.getByRole('button', { name: '保存修改', exact: true }).click();
+      await expect(page.getByTestId('admin-eval-tasks')).toContainText('题目已保存。');
+      const stored = f.h.store.get("SELECT expected FROM eval_tasks WHERE source='manual'");
+      expect(JSON.parse(stored.expected).verdict).toBe('complete');
+
+      // Back on the list the answer stays server-side only; retiring needs a confirmation.
+      await expect(page.getByTestId('admin-eval-tasks')).not.toContainText('"verdict":"complete"');
+      await page.getByRole('button', { name: '退役', exact: true }).first().click();
+      const dialog = page.getByRole('dialog');
+      await expect(dialog).toContainText('退役这道题目？');
+      await expect(dialog).toContainText('不能恢复为活跃');
+      await dialog.getByRole('button', { name: '退役', exact: true }).click();
+      await expect(page.getByTestId('admin-eval-tasks')).toContainText('题目已退役。');
+      await expect(page.getByTestId('admin-eval-tasks')).toContainText('已退役');
+      expect(f.h.store.get("SELECT COUNT(*) AS n FROM eval_tasks WHERE status='retired'").n).toBe(1);
+      expect(errors).toEqual([]);
+    } finally { await f.close(); }
+  });
+});
+
 test.describe('flatten-settings-nav', () => {
   const ordinarySettings = [['自动化与权限','basic'],['角色与工作流','roles'],['模型','model'],['运行环境','machine'],['定时与通知','schedules'],['成员与集成','members']];
   const superSettings = [...ordinarySettings, ['超管设置','admin']];
