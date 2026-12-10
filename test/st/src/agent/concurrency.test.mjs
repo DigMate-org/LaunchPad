@@ -166,7 +166,7 @@ test('only super administrators read and change global settings; project adminis
   const h = await harness(t, undefined, { imageTag: 'v9.9.9' }), { admin } = await setup(h), a = await account(admin);
   await repository(admin, a.id, '101'); await repository(admin, a.id, '202');
   // Without a manager the default computer resources cannot be read.
-  assert.deepEqual((await admin('/api/settings')).value, { settings: { task_concurrency: 1, task_concurrency_bounds: [1, 32], project_tools_quota_gb: 20, project_tools_quota_bounds: [1, 200], computer_defaults: null, assistant_computers: null }, version: { image_tag: 'v9.9.9', source: 'image' } });
+  assert.deepEqual((await admin('/api/settings')).value, { settings: { task_concurrency: 1, task_concurrency_bounds: [1, 32], project_tools_quota_gb: 20, project_tools_quota_bounds: [1, 200], eval_task_bank_ui: false, computer_defaults: null, assistant_computers: null }, version: { image_tag: 'v9.9.9', source: 'image' } });
   assert.equal((await admin('/api/settings', 'PATCH', { computer_defaults: { cpus: 1 } })).status, 503);
   // Nor are there assistant computers without a manager and the HOME volume (#457).
   assert.equal((await admin('/api/settings', 'PATCH', { assistant_computers: { idle_minutes: 5 } })).status, 503);
@@ -174,13 +174,25 @@ test('only super administrators read and change global settings; project adminis
   for (const value of [0, 33, 1.5, '2', null]) assert.equal((await admin('/api/settings', 'PATCH', { task_concurrency: value })).status, 400);
   assert.equal((await admin('/api/settings', 'PATCH', { task_concurrency: 4 })).value.settings.task_concurrency, 4);
   assert.ok(h.store.get("SELECT 1 FROM audit WHERE action='settings.updated'"));
+  // The experimental eval task-bank console (#83) ships dark: off until a super admin opts in, and
+  // only then does the super-admin /api/auth/me payload grow the flag (other sessions never see it).
+  assert.equal((await admin('/api/auth/me')).value.eval_task_bank_ui, false);
+  assert.equal((await admin('/api/settings', 'PATCH', { eval_task_bank_ui: 'yes' })).status, 400);
+  assert.equal((await admin('/api/settings', 'PATCH', { eval_task_bank_ui: true })).value.settings.eval_task_bank_ui, true);
+  assert.equal(h.store.get("SELECT value FROM settings WHERE key='eval.task_bank_ui'")?.value, '1');
+  assert.equal((await admin('/api/auth/me')).value.eval_task_bank_ui, true);
+  assert.equal((await admin('/api/settings', 'PATCH', { eval_task_bank_ui: false })).value.settings.eval_task_bank_ui, false);
+  assert.equal((await admin('/api/auth/me')).value.eval_task_bank_ui, false);
   const password = testPassword();
   await admin('/api/users', 'POST', { username: 'project-admin', password, role: 'project_admin', repository_ids: ['101'] });
   const member = h.client(); assert.equal((await member('/api/auth/login', 'POST', { username: 'project-admin', password })).status, 200);
   assert.equal((await member('/api/settings')).status, 403);
   assert.equal((await member('/api/settings', 'PATCH', { task_concurrency: 8 })).status, 403);
+  assert.equal((await member('/api/settings', 'PATCH', { eval_task_bank_ui: true })).status, 403);
   assert.equal((await member('/api/version')).status, 403);
   assert.equal((await admin('/api/settings')).value.settings.task_concurrency, 4);
+  // A project admin's identity payload stays byte-identical to its pre-flag shape: no flag key at all.
+  assert.equal('eval_task_bank_ui' in (await member('/api/auth/me')).value, false);
   const own = await member('/api/repositories/101/policy', 'PATCH', { task_concurrency: 3 });
   assert.equal(own.status, 200); assert.equal(own.value.policy.task_concurrency, 3); assert.equal(own.value.task_concurrency_default, 4);
   assert.equal((await member('/api/repositories/202/policy', 'PATCH', { task_concurrency: 3 })).status, 403);

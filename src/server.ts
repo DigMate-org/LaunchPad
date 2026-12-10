@@ -34,7 +34,7 @@ import { integrationsApi } from './app/integrations.js';
 import { retiredApi } from './app/retired.js';
 import { RuleService } from './rules/service.js';
 import { managerApi } from './dispatch/api.js';
-import { settingsApi } from './app/settings.js';
+import { evalTaskBankUiEnabled, settingsApi } from './app/settings.js';
 import { agentToolsApi } from './app/agent-tools.js';
 import { AgentToolManager, DEFAULT_AGENT_TOOLS_ROOT } from './harness/agent-tools.js';
 import { activeCliVersions } from './roles/role-run.js';
@@ -571,6 +571,9 @@ export function createControlPlane(options: Options, security: { trustedProxies?
       respond(res, 200, {
         ...publicActor(user),
         can_manage_org_github_apps: canManageAnyOrgGithubApp(store, user),
+        // The experimental eval task-bank console ships dark (#83): only super admins learn the flag
+        // exists, so every other session's identity payload stays byte-identical with the flag off.
+        ...(user.role === 'super_admin' ? { eval_task_bank_ui: evalTaskBankUiEnabled(store) } : {}),
         github_verification: githubIdentity?.verification(user.id) ?? null,
       });
       return;
