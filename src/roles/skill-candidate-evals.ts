@@ -28,17 +28,17 @@ import {
 import { getSkill, getSkillVersion, type SkillFileEncoding, type SkillVersionFile } from './skill-library.js';
 
 /**
- * Paired skill-variant evaluation (docs/design/evaluation-and-rsi.md, RSI evolution step 3, second
- * knife): a candidate draft is replayed against an eval set arm-by-arm against its baseline, in one
+ * Paired skill-variant evaluation (docs/design/evaluation-and-rsi.md, RSI evolution step 3): a
+ * candidate draft is replayed against an eval set arm-by-arm against its baseline, in one
  * synchronous super-admin call, and every artifact lands on the candidate entity.
  *
  * Red lines pinned by tests (test/ut/src/roles/skill-candidate-evals.test.mjs,
  * test/st/src/roles/skill-candidate-evals-api.test.mjs):
  *  - the whole surface sits behind `eval.skill_variants_pairing` (default off) and additionally
  *    requires the candidate switch: while either is off every endpoint fails closed with 409 and
- *    behavior is byte-identical to the previous knife;
- *  - the only state transition this knife activates is `draft -> evaluating`; `promoted` and every
- *    transition out of `evaluating` stay reserved for the promotion-gate knife;
+ *    behavior is byte-identical to the pre-switch deployment;
+ *  - the only state transition pairing activates is `draft -> evaluating`; `promoted` and every
+ *    transition out of `evaluating` stay reserved for the promotion gate;
  *  - while a candidate is `evaluating` the baseline skill's `latest_version` is frozen
  *    (`skill_baseline_frozen` in src/roles/skill-library.ts), so a pairing run keeps comparing the
  *    variant against the exact version it snapshotted;
@@ -821,7 +821,7 @@ function pairingPage(url: URL) {
  * Every route is gated three times: `super_admin` first (non-admins get 403 and learn nothing about
  * the feature), then the `eval.skill_variants_pairing` switch, then the candidate switch — while
  * either is off every endpoint fails closed with 409, so an upgraded deployment behaves exactly as
- * the previous knife did.
+ * it did before the switch existed.
  */
 export async function skillCandidateEvalsApi(store: Store, user: Actor, method: string, url: URL, input: Json): Promise<Json | undefined> {
   const match = pairingRoute.exec(url.pathname);

@@ -702,7 +702,7 @@ export function syncBuiltinSkills(
     } catch (error) {
       // A builtin whose content changed while one of its candidates is evaluating keeps its frozen
       // baseline: the pairing run must keep comparing against the version it snapshotted. The
-      // freeze lifts when the promotion-gate knife resolves the candidate; until then the change
+      // freeze lifts when the promotion gate resolves the candidate; until then the change
       // is reported, not applied.
       if (error instanceof HttpError && error.code === 'skill_baseline_frozen') {
         errors.push({ slug: item.slug, error: error.code });

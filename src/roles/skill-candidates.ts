@@ -16,9 +16,9 @@ import {
 } from './skill-library.js';
 
 // Experimental skill candidates (RSI evolution step 3, docs/design/evaluation-and-rsi.md): a
-// proposal to add one new version on top of an existing skill library entry. This knife ships the
+// proposal to add one new version on top of an existing skill library entry. This stage ships the
 // entity, the three-level scope enforcement and the fail-closed API; evaluation hooks and the
-// promotion gate are later knives and have no trigger path here.
+// promotion gate are later stages and have no trigger path here.
 //
 // Red lines pinned by tests (test/ut/src/roles/skill-candidates.test.mjs,
 // test/st/src/roles/skill-candidates-api.test.mjs):
@@ -41,8 +41,8 @@ export const SKILL_CANDIDATE_STATUSES = ['draft', 'evaluating', 'promoted', 'rej
 export type SkillCandidateStatus = typeof SKILL_CANDIDATE_STATUSES[number];
 
 // Status transitions this pipeline can produce: `created` (draft), `withdrawn` (draft -> rejected)
-// and `eval_started` (draft -> evaluating, the paired-variant evaluation knife). `promoted` and
-// every transition out of `evaluating` stay reserved for the promotion-gate knife: no API path,
+// and `eval_started` (draft -> evaluating, the paired-variant evaluation). `promoted` and
+// every transition out of `evaluating` stay reserved for the promotion gate: no API path,
 // no setting and no request field can produce them today.
 const TERMINAL_TRANSITIONS = new Set<string>(['draft:rejected', 'draft:evaluating']);
 
@@ -300,7 +300,7 @@ function recordEvent(
 
 /**
  * Appends a non-transition audit event to a candidate's trail (from_status stays null, so no
- * state-machine rule applies): the paired-evaluation knife records `eval_completed` summaries this
+ * state-machine rule applies): the paired-evaluation run records `eval_completed` summaries this
  * way — the results are written back onto the candidate entity itself.
  */
 export function recordSkillCandidateEvent(
@@ -315,8 +315,8 @@ export function recordSkillCandidateEvent(
 }
 
 /**
- * Moves a draft candidate into `evaluating` for one paired evaluation: the only transition the
- * pairing knife activates. Refuses anything not in `draft` (409 skill_candidate_not_draft) and
+ * Moves a draft candidate into `evaluating` for one paired evaluation: the only transition
+ * pairing activates. Refuses anything not in `draft` (409 skill_candidate_not_draft) and
  * records the `eval_started` event with the evaluation's identity in `detail`.
  */
 export function beginSkillCandidateEvaluation(
@@ -459,7 +459,7 @@ export function listSkillCandidateEvents(store: Store, repositoryId: string, ski
 
 /**
  * Withdraws a draft candidate with a reason (`draft -> rejected`). An `evaluating` candidate is
- * frozen with its baseline until the promotion-gate knife resolves it, so withdrawal refuses
+ * frozen with its baseline until the promotion gate resolves it, so withdrawal refuses
  * everything that is not in `draft`.
  */
 export function withdrawSkillCandidate(

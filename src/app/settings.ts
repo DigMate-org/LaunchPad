@@ -47,7 +47,7 @@ export const EVAL_SKILL_CANDIDATES_UI_KEY = 'eval.skill_candidates_ui';
 export function evalSkillCandidatesUiEnabled(store: Store): boolean {
   return store.get('SELECT value FROM settings WHERE key=?', EVAL_SKILL_CANDIDATES_UI_KEY)?.value === '1';
 }
-// The paired skill-variant evaluation (RSI step 3, second knife) ships dark the same way: one
+// The paired skill-variant evaluation (RSI step 3) ships dark the same way: one
 // super-admin switch in the settings table, the key being absent reads as off. While off every
 // pairing endpoint fails closed (409 skill_candidate_pairing_disabled) and the pairing engine is
 // unreachable, so evaluation runs behave exactly as before. Like the candidate switch it surfaces
