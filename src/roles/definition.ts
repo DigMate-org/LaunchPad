@@ -16,6 +16,7 @@ import { cachedRuleFiles, maxSkillFiles, skillFilePath, trustedCachedRuleFiles }
 import { assertHarnessModelSourceImplemented, isHarnessModelSource, LOCAL_CONFIG_CAPABLE_HARNESSES, normalizeHarnessModelSource, type HarnessModelSource } from '../harness/subscription.js';
 import { roleSkills, type BoundRoleBundle } from './skill-defaults.js';
 import { getSkillVersion, MAX_SKILL_BUNDLES, resolveLibraryBundleItems, skillLibraryStorage, type SkillFileEncoding, type SkillOrigin } from './skill-library.js';
+import { skillCandidatesStorage } from './skill-candidates.js';
 import { buildDefaultProjectBundles, defaultProjectRoleBundleIds, defaultProjectRoleSkillRefs } from './builtin-bundles.js';
 import { migrateRoleBundlesToDirectSkillRefs, migrateSkillsToLibraryV3 } from './skill-migration.js';
 
@@ -114,6 +115,7 @@ export function roleStorageV2(s: Store) {
   CREATE TABLE IF NOT EXISTS role_snapshots(id TEXT PRIMARY KEY,repository_id TEXT NOT NULL,role TEXT NOT NULL,config_revision INTEGER NOT NULL,role_revision INTEGER NOT NULL,snapshot TEXT NOT NULL,created_at TEXT NOT NULL);
   `);
   skillLibraryStorage(s);
+  skillCandidatesStorage(s);
   resetBuiltinRolePermissions(s);
   actionsWriteFollowsIssues(s);
   // After #381 and #1072 have brought saved permissions to the defaults it compares with.
