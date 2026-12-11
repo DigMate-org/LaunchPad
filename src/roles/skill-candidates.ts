@@ -128,10 +128,14 @@ function stripFileContent(files: SkillVersionFile[]): SkillVersionFileSummary[] 
  *    every location outside the skill root.
  */
 export function classifySkillCandidatePath(slug: string, repoPath: string): SkillCandidateScope {
-  const segments = repoPath.split('/');
-  if (segments.length < 3 || segments[0] !== SKILL_CANDIDATES_ROOT || segments[1] !== 'skills') return 'no_access';
-  const base = segments[2]!;
-  if (base === slug) return segments.length > 3 ? 'editable' : 'no_access';
+  const prefix = `${SKILL_CANDIDATES_ROOT}/`;
+  if (!repoPath.startsWith(prefix)) return 'no_access';
+  const segments = repoPath.slice(prefix.length).split('/');
+  // Fail closed on traversal and empty segments: a path containing `.` / `..` / `` parts is never
+  // editable, no matter how plausible its prefix looks. Shape-level rejection happens separately.
+  if (segments.some(part => !part || part === '.' || part === '..')) return 'no_access';
+  const base = segments[0]!;
+  if (base === slug) return segments.length > 1 ? 'editable' : 'no_access';
   if (SKILL_SLUG_PATTERN.test(base)) return 'readonly';
   return 'no_access';
 }
@@ -190,12 +194,9 @@ export function validateSkillCandidateProposal(
     }
     const relative = skillCandidateRelativePath(slug, repoPath);
     assertSafeSkillFilePath(relative, `${itemField}.path`);
-    skillRelative.push({
-      path: relative,
-      content: item.content,
-      ...(item.encoding === undefined ? {} : { encoding: item.encoding }),
-      ...(item.executable === undefined ? {} : { executable: item.executable }),
-    });
+    // All raw fields ride along (path rewritten): validateSkillFiles rejects unknown keys itself,
+    // so a typo like `path2` cannot slip through silently.
+    skillRelative.push({ ...item, path: relative });
   }
   const validated = validateSkillFiles(skillRelative, { redact: options.redact, field });
   const files: SkillVersionFile[] = validated.files.map(file => ({ ...file, path: prefix + file.path }));
@@ -358,6 +359,9 @@ export function listSkillCandidates(
 ): { skill_id: string; candidates: SkillCandidateSummary[]; total: number; next_offset: number | null } {
   const where = ['c.repository_id=?', 'c.skill_id=?'];
   const args: (string | number)[] = [repositoryId, skillId];
+  // The target skill must be visible from this project, mirroring the skill library API: a skill
+  // of another project answers 404 instead of an empty list, so nothing about it leaks.
+  getSkill(store, repositoryId, skillId, { include_content: false });
   if (options.status !== undefined && options.status !== null && options.status !== '') {
     if (typeof options.status !== 'string' || !(SKILL_CANDIDATE_STATUSES as readonly string[]).includes(options.status)) {
       fail(400, 'invalid_skill_candidate_status', 'status');
@@ -439,7 +443,7 @@ export function withdrawSkillCandidate(
   });
 }
 
-const candidateRoute = /^\/api\/repositories\/([^/]+)\/skills\/([^/]+)\/candidates(?:\/([^/]+)(?:\/(withdraw))?)?$/;
+const candidateRoute = /^\/api\/repositories\/([^/]+)\/skills\/([^/]+)\/candidates(?:\/([^/]+)(?:\/([^/]+))?)?$/;
 
 function candidatePage(url: URL) {
   const page = (raw: string | null, fallback: number, max: number): number => {
