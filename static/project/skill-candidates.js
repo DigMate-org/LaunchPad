@@ -298,8 +298,10 @@ function skillCandidatesCard(repositoryId, skillId) {
     for (const text of ['路径', '大小', 'SHA-256']) fileHead.append(element('th', text));
     fileTable.append(fileHead);
     for (const file of candidate.files || []) {
+      const hashCell = element('td', '');
+      hashCell.append(element('code', String(file.sha256).slice(0, 16) + '…'));
       const tr = element('tr', '');
-      tr.append(element('td', file.path), element('td', `${(Number(file.bytes) / 1024).toFixed(1)} KiB`), element('td', element('code', String(file.sha256).slice(0, 16) + '…')));
+      tr.append(element('td', file.path), element('td', `${(Number(file.bytes) / 1024).toFixed(1)} KiB`), hashCell);
     }
     if (draft) headActions.append(withdraw);
     detail.append(
