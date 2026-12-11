@@ -25,7 +25,7 @@ import {
   validateSkillCandidateProposal,
   type SkillCandidateDetail,
 } from './skill-candidates.js';
-import { getSkill, getSkillVersion, type SkillVersionFile } from './skill-library.js';
+import { getSkill, getSkillVersion, type SkillFileEncoding, type SkillVersionFile } from './skill-library.js';
 
 /**
  * Paired skill-variant evaluation (docs/design/evaluation-and-rsi.md, RSI evolution step 3, second
@@ -52,6 +52,8 @@ import { getSkill, getSkillVersion, type SkillVersionFile } from './skill-librar
  *    `eval_runs` / `eval_run_results` / `eval_run_usage` history of the task bank is never written,
  *    and the production `model_requests` ledger never sees a single row from any of this.
  */
+
+/** The paired-evaluation primitives: deterministic prompt injection, plus the stored-proposal re-validation shape. */
 
 export const SKILL_CANDIDATE_EVAL_ARMS = ['baseline', 'candidate'] as const;
 export type SkillCandidateEvalArm = typeof SKILL_CANDIDATE_EVAL_ARMS[number];
@@ -137,6 +139,21 @@ export interface SkillCandidateEvalUsageSummary {
 }
 
 const nowIso = () => new Date().toISOString();
+
+/**
+ * Stored candidate rows carry bookkeeping keys (`sha256`/`bytes`) the raw proposal shape does not
+ * have; the write gate only accepts `path`/`content`/`encoding`/`executable`. Re-validation at
+ * eval start hands the files over in exactly the shape the write gate accepted, so the same pure
+ * validators can run again on what is actually stored.
+ */
+export function storedProposalFiles(files: SkillVersionFile[]): Array<{ path: string; content: string; encoding: SkillFileEncoding; executable?: true }> {
+  return files.map(file => ({
+    path: file.path,
+    content: file.content,
+    encoding: file.encoding,
+    ...(file.executable ? { executable: true as const } : {}),
+  }));
+}
 
 /** Abort handles of the pairings a start call is currently executing in this process. */
 const activeControllers = new Map<string, AbortController>();
@@ -552,10 +569,12 @@ export async function startSkillCandidateEval(
 
   // Re-validate the stored proposal end to end instead of trusting what was declared at generation
   // time: the same pure scope gate and the same skill-library contract run again here, and the
-  // recomputed hash must still be the proposal's identity.
+  // recomputed hash must still be the proposal's identity. Stored rows carry bookkeeping keys
+  // (sha256/bytes) the raw proposal shape does not have, so the files are handed over in exactly
+  // the shape the write gate accepted.
   let revalidated: ReturnType<typeof validateSkillCandidateProposal>;
   try {
-    revalidated = validateSkillCandidateProposal(candidate.slug, candidate.files);
+    revalidated = validateSkillCandidateProposal(candidate.slug, storedProposalFiles(candidate.files as SkillVersionFile[]));
   } catch (error) {
     if (error instanceof HttpError && error.code === 'skill_candidate_invalid_scope') {
       store.audit(actor, 'skill_candidate_eval.scope_rejected', candidateId, repositoryId);
