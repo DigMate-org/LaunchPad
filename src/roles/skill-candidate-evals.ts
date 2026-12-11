@@ -424,7 +424,7 @@ function pairUsageRow(store: Store, evalId: string, arm: SkillCandidateEvalArm, 
   store.run(
     `INSERT INTO skill_candidate_eval_usage(id,eval_id,task_id,arm,model_id,model_name,request_id,requested_at,duration_ms,http_status,state,
       input_tokens,output_tokens,cached_input_tokens,currency,input_per_million,output_per_million,cache_per_million,cost,error)
-     VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+     VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
     randomId(), evalId, taskId, arm, model.id, model.model, randomId(), nowIso(),
     outcome.ok ? outcome.duration_ms : null,
     outcome.http_status,
