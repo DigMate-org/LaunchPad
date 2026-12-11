@@ -25,4 +25,5 @@
  * project/schedules-section.js
  * project/admin.js
  * project/eval-admin.js
+ * project/skill-candidates.js
  */
