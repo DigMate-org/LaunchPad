@@ -100,6 +100,7 @@ launchpad 把单个仓库的行为集中收敛在控制台的项目配置里（�
 - **角色直接勾选、推荐预设与生效预览**：
   - 单个角色在「高级设置 → 技能」中直接勾选技能库内的 Skill 并选择锁定版本（单角色上限 64 项 / 512 文件 / 16 MiB），同时提供「一键勾选推荐技能」与「恢复本角色默认」快捷按钮，实时展示**当前草稿生效技能**（含可信 `.agents/skills/` 自动叠加说明）与同名冲突提示；同一角色引用同名 slug 的不同版本或来源时，保存返回 `400 skill_version_conflict`。历史旧地址 `#/projects/<id>/roles?view=skills` 与 `?view=library` 自动平滑跳转至技能页签（`?tab=library`）。
 - **限制与边界**：独立技能库支持普通 UTF-8 文本与白名单受控静态资源（拒绝符号链接、子模块、路径逃逸、文件/目录前缀冲突及未知二进制），单文件上限 512 KiB、单 Skill 上限 8 MiB 且最多 256 个文件；仓库自动挂载规则缓存（`.agents/skills/`）维持最多 256 个文本文件、单文件 512 KiB、总计 1 MiB 边界，仓库其他业务目录里的 `SKILL.md` 不当作协作 Skill 加载。Skill 只指导工作方法，不能扩大权限或绕过控制面规则。
+- **技能候选（实验版，默认关闭）**：超级管理员可为既有技能库条目提交「叠加一个新版本」的候选提案（`src/roles/skill-candidates.ts`）：一个候选只针对一个技能，提案文件必须全部落在该技能自己的 `.agents/skills/<slug>/` 目录内（平台源码、其他技能目录、评测资产与 `.github/` 等一律按三级 Scope 拒绝并写入审计），文件本身沿用技能库的 frontmatter、类型与大小上限，候选内容不能扩大工具或权限。功能由平台开关 `eval.skill_candidates_ui` 控制（默认关闭，键缺失即关闭）：关闭时不渲染任何候选视图，全部候选接口按 `409 skill_candidates_disabled` 关闭；开启后在「项目 → 超管设置 → 管控与状态」出现带「实验版 · 研发中」标识与风险提示的开关卡片，开启后出现「技能候选」页签（创建草稿、按状态筛选、查看详情与审计事件、填写原因撤回）。本阶段仅支持 `draft` 创建与 `draft → rejected` 撤回；`evaluating` / `promoted` 为预留状态位，无任何 API 触发路径。
 - **刷新与查看**：在「角色与工作流 → Manager 提示词与规则」的「仓库 skill」区查看当前已加载列表并手动刷新，在顶栏切至「技能」页签，或通过 `/api/repositories/:id/skills*` 及管理助手 `list_skills`/`get_skill`/`list_skill_versions` 与 `skill.save`/`skill.import`/`skill.delete` 管理版本库。
 
 ## 6. 标签与虚拟电脑规格

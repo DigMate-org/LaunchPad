@@ -178,5 +178,5 @@
 
 1. ✅ 确定性评分器（分层信号、`zero_is_failure`）——已落地为 `expected.checks` 契约与 `src/eval/scoring.ts` 的纯函数评分器（见「期望检查契约与确定性评分器」）。
 2. ✅ 评测运行与独立用量账本——已落地为 `src/eval/run-service.ts`（编排）与 `eval_run_usage` 独立账本（见「评测运行与独立用量账本」）；默认休眠：唯一触发入口是超管 start API，生产 `model_requests` 零写入。
-3. 技能候选与 Scope 校验（`Editable` / `Readonly` / `NoAccess`）。
+3. 技能候选与 Scope 校验（`Editable` / `Readonly` / `NoAccess`）——候选实体与三级 Scope 校验已落地：`skill_candidates` / `skill_candidate_events` 表、`src/roles/skill-candidates.ts` 的纯函数 Scope 门（仅 `.agents/skills/<slug>/**` 可写，兄弟技能目录只读，其余硬编码拒绝且无放宽路径）与超管 API / 控制台入口（见「独立 Skill 版本库」设计文档）；整体默认关闭（`eval.skill_candidates_ui`），本阶段仅 `draft` 创建与撤回，评测挂钩与晋升回滚（对照评测门禁 + retention + 成本比）在后续刀次落地。
 4. 对照评测门禁与晋升回滚（严格提升 + retention + 成本比）。

@@ -9,17 +9,21 @@ function projectAdminSection() {
   // The experimental eval task bank (#83) exists only while its default-off flag is on: without it
   // the tab is not listed and an old ?tab=eval address falls back to the controls tab unchanged.
   const evalBank = evalBankUiEnabled();
-  const activeTab = ['compute', 'ssh'].includes(rawTab) || (evalBank && rawTab === 'eval') ? rawTab : 'controls';
+  // Same pattern for the experimental skill-candidate pipeline: no flag, no tab, no candidate view.
+  const skillCandidates = skillCandidatesUiEnabled();
+  const activeTab = ['compute', 'ssh'].includes(rawTab) || (evalBank && rawTab === 'eval') || (skillCandidates && rawTab === 'skill-candidates') ? rawTab : 'controls';
   const tabs = projectSubTabs('超管设置页签', [
     { key: 'controls', label: '管控与状态', href: `#/projects/${id}/admin`, testId: 'admin-tab-controls' },
     { key: 'compute', label: '资源与节点', href: `#/projects/${id}/admin?tab=compute`, testId: 'admin-tab-compute' },
     { key: 'ssh', label: 'SSH 主机', href: `#/projects/${id}/admin?tab=ssh`, testId: 'admin-tab-ssh' },
     ...(evalBank ? [{ key: 'eval', label: '评测题库（实验性）', href: `#/projects/${id}/admin?tab=eval`, testId: 'admin-tab-eval' }] : []),
+    ...(skillCandidates ? [{ key: 'skill-candidates', label: '技能候选（实验版）', href: `#/projects/${id}/admin?tab=skill-candidates`, testId: 'admin-tab-skill-candidates' }] : []),
   ], activeTab);
 
   if (activeTab === 'compute') return [tabs, ...adminComputeTab()];
   if (activeTab === 'ssh') return [tabs, sshTargetsCard(id, true)];
   if (activeTab === 'eval') return [tabs, ...adminEvalBankTab(id)];
+  if (activeTab === 'skill-candidates') return [tabs, ...adminSkillCandidatesTab(id)];
   return [tabs, ...adminControlsTab()];
 }
 
@@ -31,6 +35,7 @@ function adminControlsTab() {
     adminLegacyMembersCard(),
     adminTechInfoFold(),
     adminEvalBankFlagCard(),
+    adminSkillCandidatesFlagCard(),
   );
   return [layout];
 }
