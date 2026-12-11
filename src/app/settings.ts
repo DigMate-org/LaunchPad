@@ -41,6 +41,8 @@ export function evalTaskBankUiEnabled(store: Store): boolean {
 // switch in the settings table, the key being absent reads as off. Unlike the eval task bank the
 // switch locks an API, not just a console view — while off, every skill-candidate endpoint fails
 // closed (409 skill_candidates_disabled) and nothing can widen the library behind anyone's back.
+// The flag surfaces only through the super-admin /api/auth/me payload: the /api/settings view keeps
+// its exact pre-flag shape, so the global settings response stays byte-identical for everyone.
 export const EVAL_SKILL_CANDIDATES_UI_KEY = 'eval.skill_candidates_ui';
 export function evalSkillCandidatesUiEnabled(store: Store): boolean {
   return store.get('SELECT value FROM settings WHERE key=?', EVAL_SKILL_CANDIDATES_UI_KEY)?.value === '1';
@@ -62,7 +64,6 @@ export async function settingsApi(store: Store, user: Actor, method: string, pat
   const view = async (computer?: Json) => ({ settings: { task_concurrency: defaultConcurrency(store), task_concurrency_bounds: [...concurrencyBounds],
     project_tools_quota_gb: projectToolsQuotaGb(store), project_tools_quota_bounds: [...projectToolsQuotaBounds],
     eval_task_bank_ui: evalTaskBankUiEnabled(store),
-    eval_skill_candidates_ui: evalSkillCandidatesUiEnabled(store),
     computer_defaults: computer ?? await manager?.call('GET', '/v1/defaults').catch(() => null) ?? null,
     assistant_computers: await assistants?.settingsView().catch(() => null) ?? null }, version: runningVersion(imageTag) });
   if (method === 'GET') return view();

@@ -14,7 +14,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fixtureStore } from '../../../fixtures/database-fixture.mjs';
 import { skillCandidatesApi } from '../../../../dist/roles/skill-candidates.js';
-import { settingsApi } from '../../../../dist/app/settings.js';
+import { evalSkillCandidatesUiEnabled, settingsApi } from '../../../../dist/app/settings.js';
 import { createConsoleSkill, getSkill } from '../../../../dist/roles/skill-library.js';
 import { HttpError } from '../../../../dist/core/security.js';
 
@@ -90,13 +90,19 @@ test('switch off: every candidate endpoint fails closed and the skill library st
   );
   assert.equal(store.get("SELECT value FROM settings WHERE key='eval.skill_candidates_ui'")?.value, undefined);
 
-  const view = await settingsApi(store, superUser, 'PATCH', '/api/settings', { eval_skill_candidates_ui: true });
-  assert.equal(view.settings.eval_skill_candidates_ui, true);
+  await settingsApi(store, superUser, 'PATCH', '/api/settings', { eval_skill_candidates_ui: true });
+  // The switch lives in the settings table (audited) and reads as on from the module getter.
+  assert.equal(store.get("SELECT value FROM settings WHERE key='eval.skill_candidates_ui'")?.value, '1');
+  assert.equal(evalSkillCandidatesUiEnabled(store), true);
   assert.deepEqual(
     store.all("SELECT action, resource_id FROM audit WHERE action='settings.updated' AND resource_id='eval.skill_candidates_ui'")
       .map(row => [row.action, row.resource_id]),
     [['settings.updated', 'eval.skill_candidates_ui']],
   );
+  // The /api/settings view keeps its exact pre-flag shape: the flag rides /api/auth/me only.
+  const view = await settingsApi(store, superUser, 'GET', '/api/settings');
+  assert.equal('eval_skill_candidates_ui' in view.settings, false);
+  assert.equal(evalSkillCandidatesUiEnabled(store), true);
 
   // Immediately after the flip the same surface serves the draft lifecycle.
   const created = callApi(store, superUser, 'POST', skillPath(skillId), { files: proposalFiles('Enabled flow.') });

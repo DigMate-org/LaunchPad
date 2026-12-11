@@ -95,8 +95,10 @@ function adminSkillCandidatesFlagCard() {
     errLine.textContent = '';
     feedback.textContent = '正在保存开关状态…';
     try {
-      const data = await api('/api/settings', 'PATCH', { eval_skill_candidates_ui: !enabled });
-      if (me) me.eval_skill_candidates_ui = !!data?.settings?.eval_skill_candidates_ui;
+      // The switch state rides the super-admin identity payload (/api/auth/me), not /api/settings:
+      // after the audited PATCH succeeds, flip the local identity in place and reload.
+      await api('/api/settings', 'PATCH', { eval_skill_candidates_ui: !enabled });
+      if (me) me.eval_skill_candidates_ui = !enabled;
       feedback.textContent = me?.eval_skill_candidates_ui ? '已开启，正在刷新页面…' : '已关闭，正在刷新页面…';
       await reloadProject();
     } catch (err) {
