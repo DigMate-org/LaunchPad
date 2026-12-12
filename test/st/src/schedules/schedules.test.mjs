@@ -162,6 +162,65 @@ test('misfire skips an unbounded history; once runs only one due instance, updat
   f.worker.dispatch(claim); assert.equal(f.h.store.get('SELECT state FROM schedule_occurrences WHERE id=?', claim.id).state, 'succeeded');
   assert.equal(JSON.parse(f.h.store.get('SELECT snapshot FROM schedule_occurrences WHERE id=?', claim.id).snapshot).plan.timezone, 'UTC');
 });
+
+test('the final scheduled business run finishes before its plan expires', async t => {
+  const f = await fixture(t);
+  f.worker.service.register('final.fixture', { capability: 'tasks.read', dispatch: trigger => ({ run_id: trigger.run_id, state: 'queued' }) });
+  const plan = await f.create(f.plan({ workflow: 'final.fixture', end_at: f.now() + 90000 }));
+  f.advance(60000); await f.worker.tick();
+  const occurrence = f.h.store.get('SELECT * FROM schedule_occurrences WHERE schedule_id=?', plan.id);
+  assert.equal(occurrence.state, 'dispatched');
+  assert.equal(f.h.store.get('SELECT next_at FROM schedules WHERE id=?', plan.id).next_at, null);
+  // No future trigger remains, but the already accepted run still needs its tool/model actions.
+  for (const elapsed of [1000, 30000]) {
+    f.advance(elapsed); await f.worker.tick();
+    assert.doesNotThrow(() => f.worker.service.authorizeAction(occurrence.id, 'tasks.read'));
+    assert.equal(f.h.store.get('SELECT state FROM schedules WHERE id=?', plan.id).state, 'active');
+  }
+  f.worker.service.settleRun(occurrence.id, 'succeeded', { evidence: 'final run completed' });
+  await f.worker.tick();
+  assert.equal(f.h.store.get('SELECT state FROM schedules WHERE id=?', plan.id).state, 'expired');
+  assert.equal(f.h.store.get('SELECT count(*) n FROM schedule_occurrences WHERE schedule_id=?', plan.id).n, 1);
+});
+
+test('the final occurrence survives pending dispatch, lease recovery and retry', async t => {
+  const f = await fixture(t); let attempts = 0;
+  f.worker.service.register('retry.fixture', { capability: 'tasks.read', dispatch: trigger => {
+    if (++attempts === 1) throw new Error('transient');
+    return { run_id: trigger.run_id, state: 'succeeded' };
+  } });
+  const plan = await f.create(f.plan({ workflow: 'retry.fixture', end_at: f.now() + 90000 }));
+  f.advance(60000); f.worker.produce();
+  f.advance(1000); f.worker.produce();
+  const first = f.worker.claimOccurrence(); assert.ok(first);
+  // A worker restart after claiming the last occurrence must not discard it.
+  const second = new Scheduler(f.worker.service); t.after(() => second.close());
+  f.advance(30001); second.produce();
+  const reclaimed = second.claimOccurrence(); assert.equal(reclaimed?.id, first.id);
+  second.dispatch(reclaimed);
+  assert.equal(f.h.store.get('SELECT state FROM schedule_occurrences WHERE id=?', first.id).state, 'retry');
+  f.advance(4000); await f.worker.tick();
+  assert.equal(f.h.store.get('SELECT state FROM schedule_occurrences WHERE id=?', first.id).state, 'succeeded');
+  await f.worker.tick();
+  assert.equal(f.h.store.get('SELECT state FROM schedules WHERE id=?', plan.id).state, 'expired');
+  assert.equal(f.h.store.get('SELECT count(*) n FROM schedule_business_runs').n, 1);
+});
+
+test('the final business run still obeys manual suspension and runtime budgets', async t => {
+  for (const stop of ['pause', 'delete', 'budget']) await t.test(stop, async t => {
+    const f = await fixture(t);
+    f.worker.service.register('final.fixture', { capability: 'tasks.read', dispatch: trigger => ({ run_id: trigger.run_id, state: 'running' }) });
+    const plan = await f.create(f.plan({ workflow: 'final.fixture', end_at: f.now() + 90000, limits: { ...defaultLimits, runtime_ms: 1000 } }));
+    f.advance(60000); await f.worker.tick();
+    const occurrence = f.h.store.get('SELECT * FROM schedule_occurrences WHERE schedule_id=?', plan.id);
+    if (stop === 'budget') f.advance(1000);
+    else assert.equal((await command(f, 'schedule.' + stop, { id: plan.id, revision: 1 })).value.state, 'succeeded');
+    await f.worker.tick();
+    assert.equal(f.h.store.get('SELECT state FROM schedules WHERE id=?', plan.id).state, stop === 'budget' ? 'expired' : stop === 'pause' ? 'paused' : 'deleted');
+    if (stop === 'budget') assert.equal(f.h.store.get('SELECT state FROM schedule_occurrences WHERE id=?', occurrence.id).state, 'budget_exhausted');
+    assert.throws(() => f.worker.service.authorizeAction(occurrence.id, 'tasks.read'), /schedule_not_active/);
+  });
+});
 // #1361: on a busy project the computer manager reports a new state every few seconds. A revision read before those
 // reports still registers a plan; a stale revision is refused with the current one.
 test('computer state reports leave the project revision alone, and a stale command learns the current revision', async t => {

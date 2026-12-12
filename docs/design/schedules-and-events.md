@@ -11,6 +11,7 @@
   - 每个逻辑触发点以 `UNIQUE(schedule_id, logical_key)` 持久化为一条 `schedule_occurrences` 记录，保存当时的计划 revision、配置和授权快照；
   - Worker 在 `BEGIN IMMEDIATE` 事务内获取带过期时间的租约执行，崩溃后过期租约由新 Worker 接管，旧租约提交的结果一律拒绝；
   - 遗漏策略默认 `misfire = skip`（60 秒宽限期），可选 `once` 补跑单次，绝不回放历史积压；`run-now` 携带独立幂等键产生实例且不移动周期游标。
+  - `next_at` 为空只表示没有后续触发点；自动转为 `expired` 前须等待已产生的待执行、重试、租约执行中及已分派业务实例结束，避免提前使其运行期授权失效。此等待不放宽权限、计划版本与运行预算校验。
 
 ## 2. 受控业务触发契约（`ControlledTrigger`）
 
