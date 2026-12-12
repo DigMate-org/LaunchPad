@@ -57,6 +57,31 @@ test('classifyGithubRequest separates REST reads/writes, GraphQL queries/mutatio
   );
 });
 
+test('GraphQL classification inspects every definition without treating names or string contents as operations', () => {
+  const mutation = 'mutation Write { addComment(input:{subjectId:"id",body:"hi"}) { clientMutationId } }';
+  for (const query of [
+    'fragment Result on AddCommentPayload { clientMutationId } mutation Write { addComment(input:{subjectId:"id",body:"hi"}) { ...Result } }',
+    `query Read { viewer { login } } ${mutation}`,
+    `# comment ending at CR\r, ${mutation}`,
+    `query Read($input: Input = {value: "x"}) { viewer { login } } ${mutation}`,
+  ]) {
+    assert.equal(classifyGithubRequest('POST', '/graphql', { query, operationName: 'Write' }).lane, 'write', query);
+  }
+  for (const query of [
+    'fragment UserName on User { login } query { viewer { ...UserName } }',
+    'query mutation($mutation: String = "mutation { }") { viewer { mutation: login } }',
+    '# mutation { deleteIssue }\rquery { viewer { login } }',
+    'query { repository(owner: "octo", name: "mutation") { name } }',
+    'query { search(query: """mutation { } \\""" still a string""", type: ISSUE) { issueCount } }',
+    '{ viewer { login } }',
+  ]) {
+    assert.equal(classifyGithubRequest('POST', '/graphql', { query }).lane, 'read', query);
+  }
+  for (const query of ['', 'query { viewer { login }', 'query { search(query: "unclosed) { issueCount } }', 'subscription { viewer { login } }']) {
+    assert.equal(classifyGithubRequest('POST', '/graphql', { query }).lane, 'write', 'unknown documents must not enter the read-only lane');
+  }
+});
+
 test('GithubPacer serializes concurrent writes per bucket with minWriteIntervalMs spacing', async () => {
   const pacer = new GithubPacer();
   const clock = fakeClock();
