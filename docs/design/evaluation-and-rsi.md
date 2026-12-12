@@ -166,13 +166,13 @@
 
 ## 技能变体注入评测与配对执行
 
-`src/roles/skill-candidate-evals.ts`（配对引擎）加上 `src/roles/skill-candidates.ts` 的流转扩展，构成演进计划第 3 步的第二刀：把评测运行真正接到技能候选上——候选提案作为「技能变体」注入提示，与基线版本在同一题库上成对对照，为晋升门禁提供可复算的比较证据。
+`src/roles/skill-candidate-evals.ts`（配对引擎）加上 `src/roles/skill-candidates.ts` 的流转扩展，构成演进计划第 3 步的配对评测阶段：把评测运行真正接到技能候选上——候选提案作为「技能变体」注入提示，与基线版本在同一题库上成对对照，为晋升门禁提供可复算的比较证据。
 
 ### 默认休眠（hard red line）
 
-- 新增独立开关 `eval.skill_variants_pairing`（默认关闭，键缺失即关闭）：关闭时全部配对端点先回答 `409 skill_candidate_pairing_disabled`，行为与上一刀逐字节一致；开启路径只有超管设置 PATCH（写入审计）。配对还要求候选开关同时开启（否则 `409 skill_candidates_disabled`）。开关状态经 `/api/auth/me` 超管 payload 暴露，`GET /api/settings` 的视图形状保持不变。
+- 新增独立开关 `eval.skill_variants_pairing`（默认关闭，键缺失即关闭）：关闭时全部配对端点先回答 `409 skill_candidate_pairing_disabled`，行为与开关引入前逐字节一致；开启路径只有超管设置 PATCH（写入审计）。配对还要求候选开关同时开启（否则 `409 skill_candidates_disabled`）。开关状态经 `/api/auth/me` 超管 payload 暴露，`GET /api/settings` 的视图形状保持不变。
 - 与评测运行一样：无定时器、无任务钩子；唯一触发入口是超管 `POST .../candidates/:candidateId/evaluate`，单次调用内建档并同步执行整个两臂循环后返回终态。存储初始化把孤儿 `pending`/`running` 残行 fail-closed 为 `failed`（`eval_run_interrupted`），并把结果写回候选事件。
-- 全部产物落在候选私有的 `skill_candidate_evals` / `skill_candidate_eval_results` / `skill_candidate_eval_usage` 三张表；`eval_runs` / `eval_run_results` / `eval_run_usage` 与生产 `model_requests` 零写入。usage 表带 `arm` 列（`baseline`/`candidate`），为下一刀的成本比预留。
+- 全部产物落在候选私有的 `skill_candidate_evals` / `skill_candidate_eval_results` / `skill_candidate_eval_usage` 三张表；`eval_runs` / `eval_run_results` / `eval_run_usage` 与生产 `model_requests` 零写入。usage 表带 `arm` 列（`baseline`/`candidate`），为晋升门禁的成本比预留。
 
 ### 配对语义
 
@@ -187,7 +187,7 @@
 
 ### 状态机推进与取消
 
-- 本刀激活唯一新流转 `draft → evaluating`（事件 `eval_started`，审计 `skill_candidate.evaluation_started` + `skill_candidate_eval.started`）；终态后写 `eval_finished` 事件回写候选（含两臂计数摘要），候选停在 `evaluating`——退出 `evaluating`（晋升/驳回）是下一刀晋升门禁的职责。
+- 配对评测激活唯一新流转 `draft → evaluating`（事件 `eval_started`，审计 `skill_candidate.evaluation_started` + `skill_candidate_eval.started`）；终态后写 `eval_finished` 事件回写候选（含两臂计数摘要），候选停在 `evaluating`——退出 `evaluating`（晋升/驳回）是晋升门禁的职责。
 - 取消是协作式，语义与评测运行一致：任务间检查 + `AbortController` 中断在飞请求；被取消的在飞尝试仍记账（state `cancelled`）且无结果行，已产生的计数保留、聚合三量保持 NULL。
 - API 面（全部仅超管，门禁顺序：`super_admin` → 配对开关 → 候选开关 → `repository()`）：`POST .../candidates/:c/evaluate`、`GET .../evaluations`、`GET .../evaluations/:e`、`GET .../evaluations/:e/report`、`POST .../evaluations/:e/cancel`、`GET .../evaluations/:e/results/:r`，挂载在技能候选命名空间下（评测路由先于候选路由匹配）。
 
@@ -205,5 +205,5 @@
 
 1. ✅ 确定性评分器（分层信号、`zero_is_failure`）——已落地为 `expected.checks` 契约与 `src/eval/scoring.ts` 的纯函数评分器（见「期望检查契约与确定性评分器」）。
 2. ✅ 评测运行与独立用量账本——已落地为 `src/eval/run-service.ts`（编排）与 `eval_run_usage` 独立账本（见「评测运行与独立用量账本」）；默认休眠：唯一触发入口是超管 start API，生产 `model_requests` 零写入。
-3. ✅ 技能候选与 Scope 校验（`Editable` / `Readonly` / `NoAccess`）——候选实体与三级 Scope 校验已落地：`skill_candidates` / `skill_candidate_events` 表、`src/roles/skill-candidates.ts` 的纯函数 Scope 门（仅 `.agents/skills/<slug>/**` 可写，兄弟技能目录只读，其余硬编码拒绝且无放宽路径）与超管 API / 控制台入口（见「独立 Skill 版本库」设计文档）；整体默认关闭（`eval.skill_candidates_ui`），本阶段仅 `draft` 创建与撤回。第二刀配对评测运行已落地（见下节）：独立开关 `eval.skill_variants_pairing` 默认关闭，激活 `draft → evaluating` 与基线冻结，配对产物全部落在候选私有表。
+3. ✅ 技能候选与 Scope 校验（`Editable` / `Readonly` / `NoAccess`）——候选实体与三级 Scope 校验已落地：`skill_candidates` / `skill_candidate_events` 表、`src/roles/skill-candidates.ts` 的纯函数 Scope 门（仅 `.agents/skills/<slug>/**` 可写，兄弟技能目录只读，其余硬编码拒绝且无放宽路径）与超管 API / 控制台入口（见「独立 Skill 版本库」设计文档）；整体默认关闭（`eval.skill_candidates_ui`），本阶段仅 `draft` 创建与撤回。配对评测运行已落地（见下节）：独立开关 `eval.skill_variants_pairing` 默认关闭，激活 `draft → evaluating` 与基线冻结，配对产物全部落在候选私有表。
 4. 对照评测门禁与晋升回滚（严格提升 + retention + 成本比）——消费配对报告（两臂 `valid` 差值 + 成本比）驱动 `evaluating → promoted | rejected` 与晋升回滚。
