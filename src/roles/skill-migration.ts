@@ -16,6 +16,7 @@ import {
 
 const MIGRATION_MARKER = 'migration:1359:skill-bundles-v3';
 const MIGRATION_ACTOR = 'migration:1359';
+const MIGRATION_1359_BUILTINS = new Set(['planning', 'ci-gates', 'dev-practices']);
 const DIRECT_REFS_MIGRATION_MARKER = 'migration:1555:direct-skill-refs';
 const DIRECT_REFS_MIGRATION_ACTOR = 'migration:1555';
 
@@ -147,7 +148,8 @@ export function migrateSkillsToLibraryV3(store: Store): void {
 
   store.transaction(() => {
     if (store.get('SELECT 1 FROM settings WHERE key=?', MIGRATION_MARKER)) return;
-    const defaultBundles = buildDefaultProjectBundles(store);
+    // Keep the original backfill for legacy custom configurations when new presets ship.
+    const defaultBundles = buildDefaultProjectBundles(store).filter(bundle => MIGRATION_1359_BUILTINS.has(bundle.id));
     const defaultBundleById = new Map(defaultBundles.map(b => [b.id, b]));
 
     for (const row of store.all("SELECT key,value FROM settings WHERE key LIKE 'roles:%'")) {
