@@ -560,6 +560,14 @@ function upsertSkillVersion(
       return { skill: toSkillSummary(existing, latestRow), version: toVersionDetail(latestRow), created: false };
     }
 
+    // Baseline freeze (paired skill-variant evaluation): while any candidate of this skill sits in
+    // `evaluating`, its baseline `latest_version` is pinned so a pairing run keeps comparing the
+    // variant against the exact version it snapshotted. No candidate can be evaluating unless the
+    // pairing switch was explicitly turned on, so with the feature off this scan reads an empty
+    // indexed range and every write path behaves exactly as before.
+    const frozenBy = store.get("SELECT id FROM skill_candidates WHERE skill_id=? AND status='evaluating' ORDER BY created_at, id LIMIT 1", id);
+    if (frozenBy) fail(409, 'skill_baseline_frozen', 'id', { candidate_id: String(frozenBy.id) });
+
     const nextVersion = latestNum + 1;
     store.run(
       `INSERT INTO skill_versions(skill_id,version,name,description,content_hash,files,file_count,total_bytes,source_meta,created_at,created_by)
@@ -678,17 +686,31 @@ export function syncBuiltinSkills(
       ...(imageTag ? { image_tag: imageTag } : {}),
       ...(item.sourceRevision ? { source_revision: item.sourceRevision } : {}),
     };
-    const res = upsertSkillVersion(store, {
-      id: item.id,
-      scope_kind: 'builtin',
-      repository_id: null,
-      slug: item.slug,
-      origin: 'builtin',
-      source_path: `skills/${item.slug}`,
-      source_meta: sourceMeta,
-      validated: item.validated,
-      actor,
-    });
+    let res: ReturnType<typeof upsertSkillVersion>;
+    try {
+      res = upsertSkillVersion(store, {
+        id: item.id,
+        scope_kind: 'builtin',
+        repository_id: null,
+        slug: item.slug,
+        origin: 'builtin',
+        source_path: `skills/${item.slug}`,
+        source_meta: sourceMeta,
+        validated: item.validated,
+        actor,
+      });
+    } catch (error) {
+      // A builtin whose content changed while one of its candidates is evaluating keeps its frozen
+      // baseline: the pairing run must keep comparing against the version it snapshotted. The
+      // freeze lifts when the promotion gate resolves the candidate; until then the change
+      // is reported, not applied.
+      if (error instanceof HttpError && error.code === 'skill_baseline_frozen') {
+        errors.push({ slug: item.slug, error: error.code });
+        console.warn(`[skill-library] kept frozen baseline for built-in skill "${item.slug}": ${error.code}`);
+        continue;
+      }
+      throw error;
+    }
     skills.push(res.skill);
     if (res.created) {
       if (existed) updated++;
@@ -942,6 +964,10 @@ export function deleteProjectSkill(
     if (Number(current!.latest_version) !== Number(expectedVersion)) {
       fail(409, 'skill_revision_conflict', 'expected_version', { current_version: Number(current!.latest_version) });
     }
+    // Deleting the skill would cascade-delete any candidate that is still evaluating against it,
+    // so the same baseline freeze that pins `latest_version` pins the row's existence too.
+    const frozenBy = store.get("SELECT id FROM skill_candidates WHERE skill_id=? AND status='evaluating' ORDER BY created_at, id LIMIT 1", skillId);
+    if (frozenBy) fail(409, 'skill_baseline_frozen', 'id', { candidate_id: String(frozenBy.id) });
     if (isSkillReferencedByActiveConfig(store, repositoryId, skillId)) {
       fail(409, 'skill_in_use', 'id');
     }

@@ -160,7 +160,7 @@ test('draft lifecycle: create, list with status filter, withdraw, and the audit 
   assert.deepEqual(eventsAfter[1].from_status, 'draft');
   assert.deepEqual(eventsAfter[1].to_status, 'rejected');
 
-  // Rejected is terminal in this knife: no further transition, and the reason is required.
+  // Rejected is terminal in this stage: no further transition, and the reason is required.
   assert.throws(() => withdrawSkillCandidate(store, '101', skillId, created.id, { reason: 'again' }, 'admin-1'), /skill_candidate_not_draft/);
   assert.equal(listSkillCandidates(store, '101', skillId, { status: 'rejected' }).total, 1);
   assert.equal(getSkill(store, '101', skillId, { include_content: false }).skill.latest_version, before);

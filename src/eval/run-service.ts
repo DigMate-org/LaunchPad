@@ -58,9 +58,10 @@ function requireSet(store: Store, setId: unknown): Row {
 /**
  * Resolves the model a run replays its roster against: an explicit super-admin choice, or the
  * repository's configured default model. Strict failure-closed: the model must be visible to the
- * set's repository, and nothing silently falls back to another model.
+ * set's repository, and nothing silently falls back to another model. The paired skill-variant
+ * evaluation reuses this verbatim, so both execution paths share one model-resolution contract.
  */
-function resolveRunModel(store: Store, repositoryId: string, modelId: unknown): { model_id: string; model_name: string } {
+export function resolveRunModel(store: Store, repositoryId: string, modelId: unknown): { model_id: string; model_name: string } {
   let id: string;
   if (modelId === undefined || modelId === null) {
     const policy = store.get('SELECT model_id FROM policies WHERE repository_id=?', repositoryId);
